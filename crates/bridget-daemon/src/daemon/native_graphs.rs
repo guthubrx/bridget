@@ -938,6 +938,74 @@ fn apply_commit_to_delegation(delegation: &mut AutoDelegateV2, commit: Option<&s
     }
 }
 
+fn step_origin_base_commit(delegation: &AutoDelegateV2) -> Option<String> {
+    delegation
+        .expected_base_commit
+        .as_deref()
+        .filter(|sha| is_valid_git_sha40(sha))
+        .or_else(|| match &delegation.workspace {
+            Some(WorkspaceRequest::Worktree { base_ref, .. }) => {
+                base_ref.as_deref().filter(|sha| is_valid_git_sha40(sha))
+            }
+            _ => None,
+        })
+        .map(str::to_owned)
+}
+
+/// Si la tâche productrice de cette étape de convergence a produit `commit` sur
+/// un worker distant (`remote_placement.is_some()`), ce commit existe dans le
+/// dépôt distant du worker et pas dans le dépôt source de l'hôte parent.
+///
+/// - Si `target_delegation.machine_id` n'est pas imposé, épingle la machine du
+///   producteur afin que le vérificateur/l'escalade lise le commit là où il vit.
+/// - Si `target_delegation.machine_id` correspond au producteur, retourne la
+///   preuve interne permettant de valider le commit d'origine sur l'hôte parent
+///   et le commit produit sur le worker, sans jamais affaiblir les droits parent.
+/// - Si l'appelant a explicitement imposé une autre machine, respecte sa
+///   contrainte et renvoie `None`.
+fn resolve_graph_producer_commit_source(
+    store: &crate::delegation::DelegationStore,
+    graph_owner: &str,
+    step_initial_delegation: &AutoDelegateV2,
+    producer_task_id: Option<&str>,
+    commit: Option<&str>,
+    target_delegation: &mut AutoDelegateV2,
+) -> Option<super::native_delegation::GraphProducerCommitSource> {
+    let sha = commit.filter(|s| is_valid_git_sha40(s))?;
+    let ptid = producer_task_id?;
+    let task = store.get(ptid).ok().flatten()?;
+    if task.owner != graph_owner {
+        return None;
+    }
+    let placement = task.remote_placement.as_ref()?;
+    let workspace = task.workspace.as_ref()?;
+    let attested = workspace.head_commit.as_deref() == Some(sha)
+        || workspace.branch_commit.as_deref() == Some(sha)
+        || workspace.commits.iter().any(|c| c.sha == sha);
+    if !attested {
+        return None;
+    }
+    if target_delegation.machine_id.is_none() {
+        target_delegation.machine_id = Some(placement.machine_id.clone());
+    }
+    if target_delegation.machine_id.as_deref() != Some(placement.machine_id.as_str()) {
+        return None;
+    }
+    let origin_base_commit = step_origin_base_commit(step_initial_delegation).or_else(|| {
+        placement
+            .base_commit
+            .as_deref()
+            .filter(|s| is_valid_git_sha40(s))
+            .map(str::to_owned)
+    });
+    Some(super::native_delegation::GraphProducerCommitSource {
+        machine_id: placement.machine_id.clone(),
+        project_id: placement.project_id.clone(),
+        origin_base_commit,
+        produced_commit: sha.to_string(),
+    })
+}
+
 fn ensure_convergence_producer_keep_alive(delegation: &mut AutoDelegateV2) {
     let current = delegation
         .keep_alive_secs
@@ -5159,6 +5227,7 @@ enum GraphLaunchJob {
         tier: u8,
         iteration: u8,
         delegation: AutoDelegateV2,
+        producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
     },
     ConvergenceNextProduce {
         graph: NativeGraphRecord,
@@ -5169,6 +5238,7 @@ enum GraphLaunchJob {
         continue_request_id: String,
         continue_task: String,
         fallback_delegation: AutoDelegateV2,
+        producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
     },
     MapItemDispatch {
         graph: NativeGraphRecord,
@@ -5185,6 +5255,7 @@ enum GraphLaunchJob {
         idx: usize,
         candidate_id: u8,
         delegation: AutoDelegateV2,
+        producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
     },
     EscalationCandidateGate {
         graph: NativeGraphRecord,
@@ -5199,6 +5270,7 @@ enum GraphLaunchJob {
         idx: usize,
         candidate_id: u8,
         delegation: AutoDelegateV2,
+        producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
     },
 }
 
@@ -5568,6 +5640,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             &mut verify_del,
                             cs.last_producer_commit.as_deref(),
                         );
+                        let producer_source = resolve_graph_producer_commit_source(
+                            &st.delegation_store,
+                            &graph.owner,
+                            &graph.steps[idx].delegation,
+                            cs.producer_task_id.as_deref(),
+                            cs.last_producer_commit.as_deref(),
+                            &mut verify_del,
+                        );
                         verify_del.task = build_verifier_task(
                             &graph.steps[idx],
                             &conv.verify,
@@ -5591,6 +5671,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             tier: cs.escalation_tier,
                             iteration: cs.current_iteration,
                             delegation: verify_del,
+                            producer_source,
                         });
                     } else if matches!(cs.phase.as_str(), "pending_produce" | "launching_produce") {
                         let launch_key = format!(
@@ -5677,6 +5758,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             &mut fallback_del,
                             cs.last_producer_commit.as_deref(),
                         );
+                        let producer_source = resolve_graph_producer_commit_source(
+                            &st.delegation_store,
+                            &graph.owner,
+                            &graph.steps[idx].delegation,
+                            cs.producer_task_id.as_deref(),
+                            cs.last_producer_commit.as_deref(),
+                            &mut fallback_del,
+                        );
                         fallback_del.task = build_producer_revision_task(
                             &step_id,
                             cs.escalation_tier,
@@ -5701,6 +5790,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             continue_request_id,
                             continue_task,
                             fallback_delegation: fallback_del,
+                            producer_source,
                         });
                     } else if cs.phase == "escalating_candidates" {
                         // Escalade Best-of-N bornée (Spec 317) : candidats indépendants en parallèle,
@@ -5887,6 +5977,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         &mut cand_del,
                                         cs.last_producer_commit.as_deref(),
                                     );
+                                    let producer_source = resolve_graph_producer_commit_source(
+                                        &st.delegation_store,
+                                        &graph.owner,
+                                        &graph.steps[idx].delegation,
+                                        cs.producer_task_id.as_deref(),
+                                        cs.last_producer_commit.as_deref(),
+                                        &mut cand_del,
+                                    );
                                     cand_del.request_id = convergence_step_request_id(
                                         &graph.request_id,
                                         &step_id,
@@ -5925,6 +6023,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         idx,
                                         candidate_id: cid,
                                         delegation: cand_del,
+                                        producer_source,
                                     });
                                 }
                                 "pending_gate" => {
@@ -6070,6 +6169,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         &mut verify_del,
                                         cand.producer_commit.as_deref(),
                                     );
+                                    let producer_source = resolve_graph_producer_commit_source(
+                                        &st.delegation_store,
+                                        &graph.owner,
+                                        &graph.steps[idx].delegation,
+                                        cand.producer_task_id.as_deref(),
+                                        cand.producer_commit.as_deref(),
+                                        &mut verify_del,
+                                    );
                                     verify_del.task = build_candidate_verifier_task(
                                         &graph.steps[idx],
                                         &conv.verify,
@@ -6089,6 +6196,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         idx,
                                         candidate_id: cid,
                                         delegation: verify_del,
+                                        producer_source,
                                     });
                                 }
                                 _ => {}
@@ -6294,6 +6402,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 tier,
                 iteration,
                 delegation,
+                producer_source,
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
@@ -6312,7 +6421,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         let response =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                                 Ok((exec_conn, _guard)) => {
-                                    super::native_delegation::handle_with_fact_pub(
+                                    super::native_delegation::handle_with_fact_and_producer_commit_pub(
                                         &exec_conn,
                                         NativeDelegationRequest::AutoDelegateV2(delegation),
                                         graph_snapshot.attested_permissions.clone(),
@@ -6320,6 +6429,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         None,
                                         &state_bg,
                                         None,
+                                        producer_source.as_ref(),
                                     )
                                 }
                                 Err(code) => DaemonToWrapper::NativeDelegationResult {
@@ -6369,8 +6479,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     let msg = result["message"].as_str().unwrap_or(code);
                                     let hint = if code == "expected_base_commit_mismatch"
                                         || code == "base_commit_not_found"
+                                        || code == "workspace_base_unavailable"
                                     {
-                                        " Conseil : épinglez workspace.base_ref au même SHA que expected_base_commit (ou utilisez strategy='commit_view') ; si le producteur a tourné sur une machine distante différente de l'hôte d'origine, poussez ou placez producteur/vérificateur sur l'hôte source."
+                                        " Conseil : laissez verify.machine_id vide ou alignez-le sur la machine du producteur (avec strategy='commit_view') ; si une autre machine est exigée, poussez d'abord le commit du producteur dans le dépôt source."
                                     } else {
                                         ""
                                     };
@@ -6426,6 +6537,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 continue_request_id,
                 continue_task,
                 fallback_delegation,
+                producer_source,
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
@@ -6474,7 +6586,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 }
                                 if continued.is_none() {
                                     fallback_response =
-                                        Some(super::native_delegation::handle_with_fact_pub(
+                                        Some(super::native_delegation::handle_with_fact_and_producer_commit_pub(
                                             &exec_conn,
                                             NativeDelegationRequest::AutoDelegateV2(
                                                 fallback_delegation,
@@ -6484,6 +6596,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             None,
                                             &state_bg,
                                             None,
+                                            producer_source.as_ref(),
                                         ));
                                 }
                             }
@@ -6862,6 +6975,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 idx,
                 candidate_id,
                 delegation,
+                producer_source,
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
@@ -6880,7 +6994,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         let response =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                                 Ok((exec_conn, _guard)) => {
-                                    super::native_delegation::handle_with_fact_pub(
+                                    super::native_delegation::handle_with_fact_and_producer_commit_pub(
                                         &exec_conn,
                                         NativeDelegationRequest::AutoDelegateV2(delegation),
                                         graph_snapshot.attested_permissions.clone(),
@@ -6888,6 +7002,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         None,
                                         &state_bg,
                                         None,
+                                        producer_source.as_ref(),
                                     )
                                 }
                                 Err(code) => DaemonToWrapper::NativeDelegationResult {
@@ -7046,6 +7161,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 idx,
                 candidate_id,
                 delegation,
+                producer_source,
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
@@ -7064,7 +7180,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         let response =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                                 Ok((exec_conn, _guard)) => {
-                                    super::native_delegation::handle_with_fact_pub(
+                                    super::native_delegation::handle_with_fact_and_producer_commit_pub(
                                         &exec_conn,
                                         NativeDelegationRequest::AutoDelegateV2(delegation),
                                         graph_snapshot.attested_permissions.clone(),
@@ -7072,6 +7188,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         None,
                                         &state_bg,
                                         None,
+                                        producer_source.as_ref(),
                                     )
                                 }
                                 Err(code) => DaemonToWrapper::NativeDelegationResult {
@@ -9407,5 +9524,205 @@ mod tests {
         assert_eq!(cancel_ok["status"], "ok");
         assert_eq!(cancel_ok["state"], "cancelled");
         assert!(cancel_ok["cancelled_tasks"].is_u64());
+    }
+
+    #[test]
+    fn convergence_remote_producer_commit_source_commit_view_and_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-conv-remote-commit-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = DelegationStore::open(&dir.join("bridget.db")).unwrap();
+
+        let sha_origin = "5bcdeb22cc196f0cef0f078653505b32c18fbf6f";
+        let sha_prod = "004d2485b408bcc650f6706530b4c01b230d62c0";
+        let sha_prod2 = "1111111111111111111111111111111111111111";
+
+        let mut producer = crate::delegation::lineage_test_task(
+            "aad84539-856f-4ed7-99a8-f17bdd2adca7",
+            "multiverse",
+            "inst-1",
+            "inst-1",
+            "child-prod",
+            Some("child-inst-1"),
+            "result_available",
+            100,
+        );
+        producer.remote_placement = Some(bridget_transport::protocol::RemotePlacement {
+            machine_id: "cartae".into(),
+            worker_id: "worker-cartae".into(),
+            provisioning_revision: 1,
+            project_id: "auto-54c0347616de987c5493e28c7690a30a".into(),
+            mapping_revision: 1,
+            origin_host: "monordinateur".into(),
+            origin_cwd: "/Users/moi/Nextcloud/10.Scripts/73.parix".into(),
+            source_root_identity: "/home/moi/.local/share/bridget-projects/auto-54c0/mirror.git"
+                .into(),
+            relative_cwd: ".".into(),
+            execution_cwd:
+                "/home/moi/.local/share/bridget-projects/auto-54c0/repository/.worktrees/aad84539"
+                    .into(),
+            base_commit: Some(sha_origin.into()),
+            definition_digest: "def".into(),
+            permission_digest: "perm".into(),
+        });
+        producer.workspace = Some(crate::delegation::WorkspaceRecord {
+            strategy: crate::delegation::WorkspaceStrategy::Worktree,
+            commit_view: None,
+            state: crate::delegation::WorkspaceState::Kept,
+            toplevel: "/home/moi/.local/share/bridget-projects/auto-54c0/repository".into(),
+            path: "/home/moi/.local/share/bridget-projects/auto-54c0/repository/.worktrees/aad84539"
+                .into(),
+            branch: "bridget/aad84539".into(),
+            base_commit: sha_origin.into(),
+            head_commit: Some(sha_prod.into()),
+            branch_commit: Some(sha_prod.into()),
+            head_on_branch: Some(true),
+            commit_count: Some(1),
+            commits: vec![],
+            truncated: false,
+            dirty: Some(false),
+        });
+        store.insert(&producer, "req-prod", b"c1").unwrap();
+
+        let mut step_initial = sample_auto("impl");
+        step_initial.cwd = "/Users/moi/Nextcloud/10.Scripts/73.parix".into();
+        step_initial.expected_base_commit = Some(sha_origin.into());
+        step_initial.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(sha_origin.into()),
+            branch: None,
+        });
+
+        // 1) Vérificateur sur la même machine (`cartae`) avec `commit_view` -> preuve interne résolue
+        let mut verify_same = sample_auto("verify");
+        verify_same.cwd = step_initial.cwd.clone();
+        verify_same.machine_id = Some("cartae".into());
+        verify_same.workspace = Some(WorkspaceRequest::CommitView {});
+        apply_commit_to_delegation(&mut verify_same, Some(sha_prod));
+        let src = resolve_graph_producer_commit_source(
+            &store,
+            "multiverse",
+            &step_initial,
+            Some(&producer.task_id),
+            Some(sha_prod),
+            &mut verify_same,
+        )
+        .expect("preuve producteur distante attendue sur cartae");
+        assert_eq!(src.machine_id, "cartae");
+        assert_eq!(src.project_id, "auto-54c0347616de987c5493e28c7690a30a");
+        assert_eq!(src.origin_base_commit.as_deref(), Some(sha_origin));
+        assert_eq!(src.produced_commit, sha_prod);
+
+        // La validation côté hôte parent vérifie le commit d'origine (`sha_origin`),
+        // tandis que la requête vers le worker conserve `sha_prod`.
+        let val_source = super::native_delegation::routing_source_base_for_validation(
+            &verify_same,
+            Some(&src),
+        )
+        .unwrap();
+        assert_eq!(val_source.expected_base_commit.as_deref(), Some(sha_origin));
+        assert_eq!(verify_same.expected_base_commit.as_deref(), Some(sha_prod));
+
+        // La préparation de projet saute uniquement le worker producteur déjà mappé.
+        assert!(
+            super::native_delegation::skip_project_preparation_for_producer(
+                &verify_same,
+                "cartae",
+                Some("auto-54c0347616de987c5493e28c7690a30a"),
+                Some(&src),
+            )
+        );
+        assert!(
+            !super::native_delegation::skip_project_preparation_for_producer(
+                &verify_same,
+                "ksstore",
+                Some("auto-54c0347616de987c5493e28c7690a30a"),
+                Some(&src),
+            )
+        );
+
+        // 2) Vérificateur sans `machine_id` -> auto-épinglé sur `cartae`
+        let mut verify_auto = sample_auto("verify");
+        verify_auto.cwd = step_initial.cwd.clone();
+        verify_auto.machine_id = None;
+        verify_auto.workspace = Some(WorkspaceRequest::CommitView {});
+        apply_commit_to_delegation(&mut verify_auto, Some(sha_prod));
+        let src_auto = resolve_graph_producer_commit_source(
+            &store,
+            "multiverse",
+            &step_initial,
+            Some(&producer.task_id),
+            Some(sha_prod),
+            &mut verify_auto,
+        );
+        assert!(src_auto.is_some());
+        assert_eq!(verify_auto.machine_id.as_deref(), Some("cartae"));
+
+        // 3) Vérificateur avec `machine_id` explicite différent (`ksstore`) -> contrainte respectée, pas de contournement
+        let mut verify_other = sample_auto("verify");
+        verify_other.cwd = step_initial.cwd.clone();
+        verify_other.machine_id = Some("ksstore".into());
+        verify_other.workspace = Some(WorkspaceRequest::CommitView {});
+        apply_commit_to_delegation(&mut verify_other, Some(sha_prod));
+        assert!(
+            resolve_graph_producer_commit_source(
+                &store,
+                "multiverse",
+                &step_initial,
+                Some(&producer.task_id),
+                Some(sha_prod),
+                &mut verify_other,
+            )
+            .is_none()
+        );
+        assert_eq!(verify_other.machine_id.as_deref(), Some("ksstore"));
+
+        // 4) Gardes de sécurité : autre propriétaire ou commit non attesté par la tâche -> refusé (`None`)
+        assert!(
+            resolve_graph_producer_commit_source(
+                &store,
+                "autre-agent",
+                &step_initial,
+                Some(&producer.task_id),
+                Some(sha_prod),
+                &mut verify_same,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_graph_producer_commit_source(
+                &store,
+                "multiverse",
+                &step_initial,
+                Some(&producer.task_id),
+                Some(sha_prod2),
+                &mut verify_same,
+            )
+            .is_none()
+        );
+
+        // 5) Escalade / worktree dérivé d'un commit distant -> `base_ref` substitué pour l'hôte parent uniquement
+        let mut esc_prod = sample_auto("esc");
+        esc_prod.cwd = step_initial.cwd.clone();
+        esc_prod.machine_id = Some("cartae".into());
+        esc_prod.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(sha_prod.into()),
+            branch: None,
+        });
+        esc_prod.expected_base_commit = Some(sha_prod.into());
+        let val_wt =
+            super::native_delegation::routing_source_base_for_validation(&esc_prod, Some(&src))
+                .unwrap();
+        assert_eq!(val_wt.expected_base_commit.as_deref(), Some(sha_origin));
+        assert_eq!(
+            val_wt.workspace,
+            Some(WorkspaceRequest::Worktree {
+                base_ref: Some(sha_origin.into()),
+                branch: None,
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
