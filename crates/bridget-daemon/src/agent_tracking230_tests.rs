@@ -161,10 +161,19 @@ fn tracking230_synchronise_dans_les_deux_sens_sans_echo_ni_reveil_par_message() 
     );
     f.observe("2026-11-03T08:02:00.000Z", None, None);
     assert!(
-        dormant(c, AGENT).unwrap(),
-        "un message client ne réveille pas Bridget"
+        !dormant(c, AGENT).unwrap(),
+        "sortir de settled (settledOverride effacé à null) réveille automatiquement Bridget"
     );
-    f.observe("2026-11-03T08:03:00.000Z", Some("active"), None);
+    let wake_rev = view(c, AGENT).unwrap().unwrap().revision;
+    f.observe("2026-11-03T08:02:30.000Z", None, None);
+    assert_eq!(
+        view(c, AGENT).unwrap().unwrap().revision,
+        wake_rev,
+        "aucun écho sur observations actives répétées"
+    );
+    f.observe("2026-11-03T08:03:00.000Z", Some("settled"), None);
+    assert!(dormant(c, AGENT).unwrap(), "le rangement explicite endort");
+    f.observe("2026-11-03T08:03:30.000Z", Some("active"), None);
     assert!(
         !dormant(c, AGENT).unwrap(),
         "la restauration explicite réveille"
