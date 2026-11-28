@@ -12,8 +12,10 @@ let state = {
   activityDetail: null,
   activitySelected: null, // { kind, id }
   activityStepId: null,
-  activityFilter: "all", // all | active | graph | task | failed
+  activityFilter: "all", // all | multi | active | graph | task | failed
   activityEngine: "all",
+  activityQuery: "",
+  activityRailOpen: true,
   activityWatermark: null,
   activityReplay: { enabled: false, index: 0, playing: false },
   activityLoading: false,
@@ -33,6 +35,7 @@ let activityPollTimer = null;
 let activityReplayTimer = null;
 let activityPollInFlight = false;
 let activityPollFailures = 0;
+let activitySearchTimer = null;
 let lastActivityRenderSig = "";
 let loginCtx = { sessionId: null, pollTimer: null, offset: 0, authUrl: null, deviceCode: null, popup: null, running: false };
 let deployCtx = { jobId: null, pollTimer: null, offset: 0, running: false };
@@ -943,11 +946,19 @@ function render() {
       selectedStepId: state.activityStepId,
       filter: state.activityFilter,
       engineFilter: state.activityEngine,
+      query: state.activityQuery,
+      railOpen: state.activityRailOpen,
       replay: state.activityReplay,
       loading: state.activityLoading,
       error: state.activityError,
       onFilter: (f) => { state.activityFilter = f || "all"; loadActivity(false); },
       onEngineFilter: (e) => { state.activityEngine = e || "all"; loadActivity(false); },
+      onQuery: (q) => {
+        state.activityQuery = q || "";
+        if (activitySearchTimer) clearTimeout(activitySearchTimer);
+        activitySearchTimer = setTimeout(() => { loadActivity(true); }, 220);
+      },
+      onToggleRail: () => { state.activityRailOpen = !state.activityRailOpen; render(); },
       onSelectItem: (kind, id) => {
         stopActivityReplay();
         state.activitySelected = { kind, id };
@@ -1177,16 +1188,20 @@ async function loadActivity(silent = false) {
   state.activityError = null;
   try {
     const params = new URLSearchParams({ limit: "60" });
-    if (state.activityFilter === "active" || state.activityFilter === "failed") params.set("state", state.activityFilter);
+    if (state.activityFilter === "multi") params.set("multi", "1");
+    else if (state.activityFilter === "active" || state.activityFilter === "failed") params.set("state", state.activityFilter);
     else if (state.activityFilter === "graph" || state.activityFilter === "task") params.set("kind", state.activityFilter);
     if (state.activityEngine && state.activityEngine !== "all") params.set("engine", state.activityEngine);
+    if (state.activityQuery && state.activityQuery.trim()) params.set("q", state.activityQuery.trim());
     const res = await apiRequest(`/api/activity?${params.toString()}`);
     state.activityData = res;
     if (res && res.watermark) state.activityWatermark = res.watermark.token;
     updateActivityBadge(res && res.summary);
     const items = (res && res.items) || [];
-    if (!state.activitySelected && items.length > 0) {
+    const selStillPresent = state.activitySelected && items.some((x) => x.kind === state.activitySelected.kind && x.id === state.activitySelected.id);
+    if ((!state.activitySelected || !selStillPresent) && items.length > 0) {
       state.activitySelected = { kind: items[0].kind, id: items[0].id };
+      state.activityStepId = null;
     }
     if (state.activitySelected && !state.activityReplay.enabled) {
       await loadActivityDetail(state.activitySelected.kind, state.activitySelected.id, true);

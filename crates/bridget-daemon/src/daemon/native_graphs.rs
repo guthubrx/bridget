@@ -2812,9 +2812,16 @@ fn short_project_name(path: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    std::path::Path::new(trimmed)
+    let p = std::path::Path::new(trimmed);
+    let target = if p.file_name().and_then(|s| s.to_str()) == Some(".git") {
+        p.parent().unwrap_or(p)
+    } else {
+        p
+    };
+    target
         .file_name()
         .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != ".git")
         .map(str::to_string)
         .or_else(|| Some(trimmed.to_string()))
 }
@@ -3123,6 +3130,8 @@ pub(super) fn handle_activity_list(
     kind_filter: Option<&str>,
     engine_filter: Option<&str>,
     project_filter: Option<&str>,
+    query_filter: Option<&str>,
+    multi_only: bool,
     limit: Option<u32>,
     watermark_only: bool,
     state: &Arc<Mutex<DaemonState>>,
@@ -3157,9 +3166,18 @@ pub(super) fn handle_activity_list(
     let project_norm = project_filter
         .map(|p| p.trim().to_ascii_lowercase())
         .filter(|p| !p.is_empty() && p != "all");
+    let query_tokens: Vec<String> = query_filter
+        .unwrap_or("")
+        .split_whitespace()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
     let capped_limit = limit.unwrap_or(40).clamp(1, 100) as usize;
-    // Fenêtre SQL bornée (P1-2) : assez large pour engine/project en mémoire, jamais illimitée.
-    let sql_limit = if engine_norm.is_some() || project_norm.is_some() {
+    // En recherche libre ou multi-nœuds, balayer toute la fenêtre historique bornée (<= 512)
+    // afin de retrouver les graphes anciens par ID, titre, projet ou étape.
+    let sql_limit = if !query_tokens.is_empty() || multi_only {
+        512
+    } else if engine_norm.is_some() || project_norm.is_some() {
         (capped_limit * 4).clamp(100, 256)
     } else {
         capped_limit
@@ -3171,12 +3189,15 @@ pub(super) fn handle_activity_list(
     }
 
     let mut items: Vec<(bool, i64, String, Value, PageSource)> = Vec::new();
-    if kind_norm == "all" || kind_norm == "graph" {
+    if kind_norm == "all" || kind_norm == "graph" || multi_only {
         if let Ok(graphs) = st
             .delegation_store
             .list_activity_graphs(&state_norm, sql_limit)
         {
             for g in graphs {
+                if multi_only && g.steps.len() <= 1 {
+                    continue;
+                }
                 let row = graph_summary_item(&g);
                 items.push((
                     row["is_active"].as_bool().unwrap_or(false),
@@ -3188,7 +3209,7 @@ pub(super) fn handle_activity_list(
             }
         }
     }
-    if kind_norm == "all" || kind_norm == "task" {
+    if !multi_only && (kind_norm == "all" || kind_norm == "task") {
         if let Ok(tasks) = st
             .delegation_store
             .list_standalone_tasks(&state_norm, sql_limit)
@@ -3206,7 +3227,7 @@ pub(super) fn handle_activity_list(
         }
     }
 
-    items.retain(|(_, _, _, item, _)| {
+    items.retain(|(_, _, _, item, src)| {
         if !item_matches_state(item, &state_norm) {
             return false;
         }
@@ -3223,6 +3244,45 @@ pub(super) fn handle_activity_list(
                 .as_str()
                 .is_some_and(|p| p.to_ascii_lowercase().contains(proj));
             if !p_match {
+                return false;
+            }
+        }
+        if !query_tokens.is_empty() {
+            let mut hay = String::with_capacity(256);
+            for field in ["id", "title", "project", "model", "machine_id", "state"] {
+                if let Some(v) = item[field].as_str() {
+                    hay.push_str(v);
+                    hay.push(' ');
+                }
+            }
+            if let Some(engs) = item["engines"].as_array() {
+                for e in engs {
+                    if let Some(s) = e.as_str() {
+                        hay.push_str(s);
+                        hay.push(' ');
+                    }
+                }
+            }
+            match src {
+                PageSource::Graph(g) => {
+                    for s in &g.steps {
+                        hay.push_str(&s.step_id);
+                        hay.push(' ');
+                        if let Some(err) = s.error.as_deref() {
+                            hay.push_str(err);
+                            hay.push(' ');
+                        }
+                    }
+                }
+                PageSource::Task(t) => {
+                    if let Some(err) = t.error.as_deref() {
+                        hay.push_str(err);
+                        hay.push(' ');
+                    }
+                }
+            }
+            let hay_low = hay.to_ascii_lowercase();
+            if !query_tokens.iter().all(|tok| hay_low.contains(tok)) {
                 return false;
             }
         }
@@ -9257,7 +9317,7 @@ mod tests {
 
         // 1) Refus agent enregistré sur les 3 endpoints
         for res in [
-            handle_activity_list("agent-conn", None, None, None, None, None, false, &shared),
+            handle_activity_list("agent-conn", None, None, None, None, None, false, None, false, &shared),
             handle_activity_detail("agent-conn", "graph", "g-act-1", &shared),
             handle_activity_graph_cancel("agent-conn", "g-act-1", &shared),
         ] {
@@ -9266,13 +9326,13 @@ mod tests {
         }
 
         // 2) Watermark O(1) humain
-        let wm = handle_activity_list("human-cli", None, None, None, None, None, true, &shared);
+        let wm = handle_activity_list("human-cli", None, None, None, None, None, false, None, true, &shared);
         assert_eq!(wm["status"], "ok");
         assert_eq!(wm["watermark"]["active_graphs"], 1);
         assert_eq!(wm["watermark"]["active_tasks"], 1);
 
         // 3) Liste unifiée : la sous-tâche `aaaa...` NE doit PAS apparaître comme tâche unitaire !
-        let list = handle_activity_list("human-cli", None, None, None, None, Some(10), false, &shared);
+        let list = handle_activity_list("human-cli", None, None, None, None, None, false, Some(10), false, &shared);
         assert_eq!(list["status"], "ok");
         let items = list["items"].as_array().unwrap();
         assert_eq!(items.len(), 3, "2 graphes + 1 tâche unitaire (sous-tâche exclue)");
@@ -9289,6 +9349,8 @@ mod tests {
             Some("graph"),
             None,
             None,
+            None,
+            false,
             Some(1),
             false,
             &shared,
@@ -9296,6 +9358,23 @@ mod tests {
         let f_items = filtered["items"].as_array().unwrap();
         assert_eq!(f_items.len(), 1);
         assert_eq!(f_items[0]["id"], "g-done-1");
+
+        // Recherche par mots-clés (titre/étape/ID) + multi_only + nom de projet `.git`
+        let searched = handle_activity_list(
+            "human-cli",
+            None,
+            None,
+            None,
+            None,
+            Some("g-done-1 plan_b"),
+            true,
+            Some(10),
+            false,
+            &shared,
+        );
+        assert_eq!(searched["items"].as_array().unwrap().len(), 1);
+        assert_eq!(searched["items"][0]["id"], "g-done-1");
+        assert_eq!(short_project_name("/Volumes/8TB2/opus2D/.git").as_deref(), Some("opus2D"));
 
         // 4) Détail graphe : timeline reconstituée déterministe + finished_at dérivé + exit_conditions
         let det_g = handle_activity_detail("human-cli", "graph", "g-done-1", &shared);

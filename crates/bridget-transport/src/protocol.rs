@@ -2068,6 +2068,10 @@ pub enum NativeDelegationRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default)]
+        multi_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
         #[serde(default)]
         watermark_only: bool,

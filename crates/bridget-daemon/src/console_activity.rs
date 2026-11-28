@@ -194,6 +194,8 @@ pub(crate) struct ActivityListQuery {
     pub kind: Option<String>,
     pub engine: Option<String>,
     pub project: Option<String>,
+    pub q: Option<String>,
+    pub multi: Option<u8>,
     pub limit: Option<u32>,
 }
 
@@ -223,6 +225,8 @@ pub(crate) async fn route_api_activity_list(
         kind: query.kind,
         engine: query.engine,
         project: query.project,
+        query: query.q.map(|s| s.trim().chars().take(160).collect()),
+        multi_only: query.multi.unwrap_or(0) != 0,
         limit: query.limit.map(|l| l.clamp(1, 100)),
         watermark_only: false,
     };
@@ -257,6 +261,8 @@ pub(crate) async fn route_api_activity_watermark(
         kind: None,
         engine: None,
         project: None,
+        query: None,
+        multi_only: false,
         limit: None,
         watermark_only: true,
     };

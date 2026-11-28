@@ -3340,7 +3340,7 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         state_filter: &str,
         limit: usize,
     ) -> Result<Vec<NativeGraphRecord>, String> {
-        let capped = limit.clamp(1, 256) as i64;
+        let capped = limit.clamp(1, 512) as i64;
         let where_sql = match state_filter {
             "active" => "WHERE state = 'running'",
             "completed" => "WHERE state = 'completed'",
@@ -3374,7 +3374,7 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         state_filter: &str,
         limit: usize,
     ) -> Result<Vec<Task>, String> {
-        let capped = limit.clamp(1, 256) as i64;
+        let capped = limit.clamp(1, 512) as i64;
         let state_clause = match state_filter {
             "active" => "AND json_extract(t.payload,'$.state') IN ('queued','starting','mission_pending','working','waiting_for_children','cancelling')",
             "completed" => "AND json_extract(t.payload,'$.state') = 'result_available'",
