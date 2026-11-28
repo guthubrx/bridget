@@ -8879,6 +8879,8 @@ fn handle_with_fact_inner(
             kind,
             engine,
             project,
+            query,
+            multi_only,
             limit,
             watermark_only,
         } => {
@@ -8888,6 +8890,8 @@ fn handle_with_fact_inner(
                 kind.as_deref(),
                 engine.as_deref(),
                 project.as_deref(),
+                query.as_deref(),
+                multi_only,
                 limit,
                 watermark_only,
                 state,
