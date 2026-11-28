@@ -495,6 +495,8 @@ struct AgyProbeResult {
     account_fingerprint: Option<String>,
     account_email: Option<String>,
     windows: Vec<CachedWindow>,
+    /// Refus du compte par Google (machine joignable, compte bloqué) : jamais de cache conservé.
+    account_error: Option<String>,
 }
 
 struct ClaudeAuthProbeResult {
@@ -1148,32 +1150,6 @@ fn parse_codex_rate_limits_response(value: &Value, now: i64) -> Option<CodexProb
     })
 }
 
-fn parse_antigravity_google_account_email(raw: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(raw.trim()).ok()?;
-    val.get("active")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn read_local_antigravity_email(profile_dir: Option<&str>) -> Option<String> {
-    if let Some(dir) = profile_dir.filter(|s| !s.trim().is_empty()) {
-        let p = Path::new(dir).join("google_accounts.json");
-        if let Ok(raw) = fs::read_to_string(p)
-            && let Some(email) = parse_antigravity_google_account_email(&raw)
-        {
-            return Some(email);
-        }
-    }
-    let home = std::env::var("HOME").ok()?;
-    let p = PathBuf::from(home)
-        .join(".gemini")
-        .join("google_accounts.json");
-    let raw = fs::read_to_string(p).ok()?;
-    parse_antigravity_google_account_email(&raw)
-}
-
 /// Parse la sortie officielle `agy -p /usage --output-format json` (`num_turns: 0`, `total_tokens: 0`).
 fn parse_antigravity_usage_response(value: &Value, now: i64) -> Option<AgyProbeResult> {
     let groups = value
@@ -1251,7 +1227,138 @@ fn parse_antigravity_usage_response(value: &Value, now: i64) -> Option<AgyProbeR
         account_fingerprint,
         account_email: None,
         windows,
+        account_error: None,
     })
+}
+
+/// Message lisible d'une réponse `agy -p /usage` dont le `status` n'est pas `SUCCESS`.
+fn antigravity_error_message(value: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["error", "message", "response"] {
+        match value.get(key) {
+            Some(Value::String(s)) if !s.trim().is_empty() => parts.push(s.trim().to_string()),
+            Some(Value::Object(o)) => {
+                if let Some(m) = o.get("message").and_then(Value::as_str) {
+                    parts.push(m.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.dedup();
+    let msg = parts.join(" · ");
+    if msg.is_empty() {
+        let status = value.get("status").and_then(Value::as_str).unwrap_or("?");
+        format!("statut {status} sans message")
+    } else {
+        msg.chars().take(400).collect()
+    }
+}
+
+/// Vrai si le texte décrit un refus du compte Google (et non une panne réseau ou machine).
+fn is_antigravity_account_refusal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "verify your account",
+        "not eligible",
+        "eligibility check failed",
+        "permission_denied",
+        "unauthenticated",
+        "not logged in",
+        "login required",
+        "sign in",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Analyse la sortie du script de sonde : JSON `/usage`, puis bloc email, code retour et erreur standard.
+fn parse_antigravity_probe_output(raw: &str, now: i64) -> Result<AgyProbeResult, String> {
+    const ACC_START: &str = "__BRIDGET_AGY_ACC_START__";
+    const ACC_END: &str = "__BRIDGET_AGY_ACC_END__";
+    const RC: &str = "__BRIDGET_AGY_RC__";
+    let Some(acc_at) = raw.find(ACC_START) else {
+        return Err(
+            "sonde interrompue avant sa fin (SSH refusé, machine hors ligne ou délai dépassé)"
+                .to_string(),
+        );
+    };
+    let body = raw[..acc_at].trim();
+    let after = &raw[acc_at + ACC_START.len()..];
+    let (email_block, tail) = after.split_once(ACC_END).unwrap_or((after, ""));
+    let email = email_block
+        .trim()
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|e| e.contains('@') && !e.contains(' ') && e.len() <= 160)
+        .map(str::to_string);
+    let (rc, stderr) = match tail.split_once(RC) {
+        Some((_, rest)) => {
+            let rest = rest.trim_start();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            (
+                digits.parse::<i32>().ok(),
+                rest[digits.len()..].trim().to_string(),
+            )
+        }
+        None => (None, String::new()),
+    };
+    let account_label = email
+        .clone()
+        .unwrap_or_else(|| "le compte actif".to_string());
+    let refusal = |msg: String| AgyProbeResult {
+        account_fingerprint: None,
+        account_email: email.clone(),
+        windows: Vec::new(),
+        account_error: Some(format!(
+            "Google refuse {account_label} : {msg}. Action : ouvrez agy une fois sur un poste avec navigateur pour vérifier ce compte, ou connectez un autre compte (bouton Changer dans Comptes)."
+        )),
+    };
+    let json_val = body
+        .find('{')
+        .and_then(|idx| serde_json::from_str::<Value>(&body[idx..]).ok());
+    let Some(val) = json_val else {
+        if is_antigravity_account_refusal(&stderr) || is_antigravity_account_refusal(body) {
+            let msg: String = format!("{body} {stderr}")
+                .trim()
+                .chars()
+                .take(300)
+                .collect();
+            return Ok(refusal(msg));
+        }
+        let rc_txt = rc.map_or_else(|| "?".to_string(), |c| c.to_string());
+        let detail: String = if stderr.is_empty() {
+            body
+        } else {
+            stderr.as_str()
+        }
+        .chars()
+        .take(300)
+        .collect();
+        return Err(if detail.is_empty() {
+            format!(
+                "agy /usage n'a rien renvoyé (code {rc_txt}) ; machine joignable, cause non lue"
+            )
+        } else {
+            format!("agy /usage illisible (code {rc_txt}) : {detail}")
+        });
+    };
+    let status = val
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("SUCCESS");
+    if !status.eq_ignore_ascii_case("SUCCESS") {
+        let msg = antigravity_error_message(&val);
+        if is_antigravity_account_refusal(&msg) || is_antigravity_account_refusal(&stderr) {
+            return Ok(refusal(msg));
+        }
+        return Err(format!("agy /usage en erreur ({status}) : {msg}"));
+    }
+    let mut parsed = parse_antigravity_usage_response(&val, now)
+        .ok_or_else(|| "réponse agy /usage sans groupes de quota".to_string())?;
+    parsed.account_email = email;
+    Ok(parsed)
 }
 
 fn probe_antigravity_usage(
@@ -1261,38 +1368,28 @@ fn probe_antigravity_usage(
     machine_id: &str,
     now: i64,
 ) -> Result<AgyProbeResult, String> {
-    let local_email = if is_local {
-        read_local_antigravity_email(profile_dir)
+    let profile = profile_dir.filter(|s| !s.trim().is_empty()).unwrap_or("");
+    let env_prefix = if profile.is_empty() {
+        String::new()
     } else {
-        None
+        format!("ANTIGRAVITY_HOME={} ", shell_single_quote(profile))
     };
+    // Un seul script local ou distant : la même lecture de l'email réel partout
+    // (jeton Linux ou journal cli.log sur macOS), jamais le fichier de Gemini CLI.
+    let script = format!(
+        "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; _err=$(mktemp 2>/dev/null || echo \"/tmp/bridget-agy-err.$$\"); {env_prefix}{} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?; {}; printf '\\n__BRIDGET_AGY_ACC_START__\\n%s\\n__BRIDGET_AGY_ACC_END__\\n__BRIDGET_AGY_RC__%s\\n' \"$_age\" \"$_rc\"; tail -c 600 \"$_err\" 2>/dev/null | tr '\\r\\n' '  '; rm -f \"$_err\"",
+        shell_single_quote(command),
+        crate::accounts_connect::antigravity_email_shell(profile),
+    );
     let mut child = if is_local {
-        let mut cmd = Command::new(command);
-        cmd.args(["-p", "/usage", "--output-format", "json"])
+        Command::new("/bin/sh")
+            .args(["-c", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if let Some(dir) = profile_dir.filter(|s| !s.trim().is_empty()) {
-            cmd.env("ANTIGRAVITY_HOME", dir);
-        }
-        cmd.spawn()
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|e| format!("lancement agy /usage local impossible : {e}"))?
     } else {
-        let env_prefix = match profile_dir.filter(|s| !s.trim().is_empty()) {
-            Some(dir) => format!("ANTIGRAVITY_HOME={} ", shell_single_quote(dir)),
-            None => String::new(),
-        };
-        let acc_check = match profile_dir.filter(|s| !s.trim().is_empty()) {
-            Some(dir) => format!(
-                "f={}/google_accounts.json; [ -r \"$f\" ] || f=\"$HOME/.gemini/google_accounts.json\";",
-                shell_single_quote(dir)
-            ),
-            None => "f=\"$HOME/.gemini/google_accounts.json\";".to_string(),
-        };
-        let remote_cmd = format!(
-            "{acc_check} [ -r \"$f\" ] && printf '__BRIDGET_AGY_ACC_START__\\n' && cat \"$f\" && printf '\\n__BRIDGET_AGY_ACC_END__\\n'; PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} -p /usage --output-format json",
-            shell_single_quote(command)
-        );
         Command::new("ssh")
             .args([
                 "-o",
@@ -1302,7 +1399,7 @@ fn probe_antigravity_usage(
                 "-o",
                 "StrictHostKeyChecking=accept-new",
                 machine_id,
-                &remote_cmd,
+                &script,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1345,31 +1442,10 @@ fn probe_antigravity_usage(
         }
     };
     let _ = child.wait();
-    let mut remote_email: Option<String> = None;
-    let body_after_acc = if let Some(start) = raw.find("__BRIDGET_AGY_ACC_START__")
-        && let Some(end) = raw[start..].find("__BRIDGET_AGY_ACC_END__")
-    {
-        let block = &raw[start + "__BRIDGET_AGY_ACC_START__".len()..start + end];
-        remote_email = parse_antigravity_google_account_email(block);
-        &raw[start + end + "__BRIDGET_AGY_ACC_END__".len()..]
-    } else {
-        raw.as_str()
-    };
-    let trimmed = body_after_acc.trim();
-    if trimmed.is_empty() {
-        return Err("machine hors ligne ou agy /usage vide".to_string());
+    if raw.trim().is_empty() && !is_local {
+        return Err("machine hors ligne ou SSH refusé (aucune réponse)".to_string());
     }
-    // Tolérer une éventuelle ligne de log avant l'objet JSON.
-    let json_slice = trimmed
-        .find('{')
-        .map(|idx| &trimmed[idx..])
-        .unwrap_or(trimmed);
-    let val: Value =
-        serde_json::from_str(json_slice).map_err(|_| "sortie agy /usage non JSON".to_string())?;
-    let mut parsed = parse_antigravity_usage_response(&val, now)
-        .ok_or_else(|| "réponse agy /usage sans groupes de quota".to_string())?;
-    parsed.account_email = local_email.or(remote_email);
-    Ok(parsed)
+    parse_antigravity_probe_output(&raw, now)
 }
 
 fn probe_codex_app_server(
@@ -3356,17 +3432,47 @@ pub(crate) fn collect_usage_targeted(
             }
             "antigravity" => {
                 let mut probe_err: Option<String> = None;
+                let mut account_refused = false;
                 if let Some(res) = agy_results.remove(&group.id) {
                     match res {
+                        Ok(pr) if pr.account_error.is_some() => {
+                            // Compte refusé par Google : effacer les fenêtres et l'empreinte
+                            // pour ne jamais rattacher cette machine à un ancien compte en cache.
+                            account_refused = true;
+                            probe_err = pr.account_error.clone();
+                            cache.entries.insert(
+                                ckey.clone(),
+                                CachedQuotaEntry {
+                                    engine: "antigravity".to_string(),
+                                    machine_id: group.machine_id.clone(),
+                                    agent_type: group
+                                        .agent_types
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    connection_id: group.connection_ids.first().cloned(),
+                                    profile_dir: group.profile_dir.clone(),
+                                    account_email: pr.account_email,
+                                    logged_in: Some(false),
+                                    source: "antigravity_account_refused".to_string(),
+                                    auth_checked_at: Some(now),
+                                    observed_at: now,
+                                    ..CachedQuotaEntry::default()
+                                },
+                            );
+                            cache_dirty = true;
+                        }
                         Ok(pr) => {
                             let mut map = BTreeMap::new();
                             for w in pr.windows {
                                 map.insert(w.window.clone(), w);
                             }
-                            let prev_email = cache
-                                .entries
-                                .get(&ckey)
-                                .and_then(|e| e.account_email.clone());
+                            // Ne reprendre l'ancien email que pour le même compte (même empreinte).
+                            let prev_email = cache.entries.get(&ckey).and_then(|e| {
+                                (e.account_id.is_some() && e.account_id == pr.account_fingerprint)
+                                    .then(|| e.account_email.clone())
+                                    .flatten()
+                            });
                             cache.entries.insert(
                                 ckey.clone(),
                                 CachedQuotaEntry {
@@ -3407,7 +3513,13 @@ pub(crate) fn collect_usage_targeted(
                         .entry(group.machine_id.clone())
                         .or_insert(true);
                 }
-                let (source_state, source_label, detail) = if any_live {
+                let (source_state, source_label, detail) = if account_refused {
+                    (
+                        "unavailable".to_string(),
+                        "Compte refusé par Google".to_string(),
+                        probe_err,
+                    )
+                } else if any_live {
                     (
                         "live_probe".to_string(),
                         "Sonde agy /usage (0 jeton)".to_string(),
@@ -4707,6 +4819,45 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_probe_refusal_success_and_offline() {
+        let refused = parse_antigravity_probe_output(
+            "{\"status\":\"ERROR\",\"response\":\"Eligibility check failed: Verify your account to continue.\"}\n__BRIDGET_AGY_ACC_START__\nfullflare@runbox.com\n__BRIDGET_AGY_ACC_END__\n__BRIDGET_AGY_RC__1\n",
+            100,
+        )
+        .unwrap();
+        assert!(refused.windows.is_empty());
+        assert!(refused.account_fingerprint.is_none());
+        assert_eq!(
+            refused.account_email.as_deref(),
+            Some("fullflare@runbox.com")
+        );
+        assert!(
+            refused
+                .account_error
+                .unwrap()
+                .contains("Verify your account")
+        );
+
+        let ok = parse_antigravity_probe_output(
+            "{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.98,\"reset_time\":\"2026-12-05T19:00:58Z\"}]}]}}}\n__BRIDGET_AGY_ACC_START__\nfullflare@runbox.com\n__BRIDGET_AGY_ACC_END__\n__BRIDGET_AGY_RC__0\n",
+            100,
+        )
+        .unwrap();
+        assert_eq!(ok.windows.len(), 1);
+        assert!(ok.account_error.is_none());
+        assert_eq!(ok.account_email.as_deref(), Some("fullflare@runbox.com"));
+
+        let empty = parse_antigravity_probe_output(
+            "\n__BRIDGET_AGY_ACC_START__\n\n__BRIDGET_AGY_ACC_END__\n__BRIDGET_AGY_RC__127\nagy: not found",
+            100,
+        )
+        .err()
+        .unwrap();
+        assert!(empty.contains("127") && empty.contains("not found"));
+        assert!(parse_antigravity_probe_output("", 100).is_err());
+    }
+
+    #[test]
     fn spec345_parse_antigravity_usage_json_and_iso8601_utc() {
         let now = parse_iso8601_utc("2026-11-24T14:48:25Z").unwrap();
         assert_eq!(parse_iso8601_utc("1970-01-01T00:00:00Z"), Some(0));
@@ -4939,11 +5090,6 @@ mod tests {
 
         let auth_no = parse_claude_auth_status_response(&json!({ "loggedIn": false })).unwrap();
         assert!(!auth_no.logged_in);
-        assert_eq!(
-            parse_antigravity_google_account_email(r#"{"active":"fullflare@gmail.com","old":[]}"#)
-                .as_deref(),
-            Some("fullflare@gmail.com")
-        );
         assert!(parse_cursor_list_models_logged_in(
             "auto\nclaude-4-sonnet\n"
         ));

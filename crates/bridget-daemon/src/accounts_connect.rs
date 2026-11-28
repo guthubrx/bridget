@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const PROBE_TIMEOUT_SECS: u64 = 8;
+const PROBE_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_SSH_CONNECT_TIMEOUT: &str = "4";
 
 const CLEAR_AUTH_ENV: &[&str] = &[
@@ -67,6 +67,9 @@ pub(crate) struct ConnectionStatus {
     pub account_label: String,
     #[serde(default)]
     pub covered_connections: Vec<String>,
+    /// Email du compte fournisseur réellement connecté, lu par la sonde (sans secret).
+    #[serde(default)]
+    pub account_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,8 +513,44 @@ fn cmd_missing_condition(raw_cmd: &str) -> String {
     }
 }
 
+/// Fragment shell qui place dans `$_age` l'email Google réellement utilisé par Antigravity.
+///
+/// Sources, dans l'ordre : `antigravity-oauth-token` (`id_token_email`, Linux) puis la ligne
+/// `applyAuthResult: email=` du dernier journal `cli.log` (macOS, jeton dans le trousseau).
+/// `~/.gemini/google_accounts.json` appartient à Gemini CLI et n'est jamais lu ici.
+pub(crate) fn antigravity_email_shell(profile: &str) -> String {
+    let dirs = if profile.trim().is_empty() {
+        "\"$HOME/.gemini/antigravity-cli\"".to_string()
+    } else {
+        let p = sh_quote(profile);
+        format!("{p}/antigravity-bridget {p}/antigravity-cli {p}")
+    };
+    format!(
+        "_age=''; for _d in {dirs}; do \
+         if [ -r \"$_d/antigravity-oauth-token\" ]; then _age=$(sed -n 's/.*\"id_token_email\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$_d/antigravity-oauth-token\" 2>/dev/null | head -n 1); fi; \
+         if [ -z \"$_age\" ] && [ -r \"$_d/cli.log\" ]; then _age=$(grep -h 'applyAuthResult: email=' \"$_d/cli.log\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); fi; \
+         [ -n \"$_age\" ] && break; done"
+    )
+}
+
+/// Lance une commande avec une limite de temps portable (macOS n'a pas `timeout`)
+/// et affiche sa sortie combinée tronquée aux 4000 derniers caractères.
+const PY_BOUNDED_RUN: &str = "python3 -c 'import subprocess,sys\ntry:\n r=subprocess.run(sys.argv[1:],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=10,text=True)\n print(r.stdout[-4000:])\nexcept Exception as e:\n print(\"BRIDGET_PROBE_FAILED\",e)'";
+
+/// Fragment shell qui place dans `$_cem` l'email du compte ChatGPT de Codex (`auth.json`, jeton `id_token`).
+fn codex_email_shell(profile: &str) -> String {
+    let home = if profile.trim().is_empty() {
+        "\"$HOME/.codex\"".to_string()
+    } else {
+        sh_quote(profile)
+    };
+    format!(
+        "_cem=$(python3 -c 'import json,base64,sys\ntry:\n t=json.load(open(sys.argv[1]))[\"tokens\"][\"id_token\"].split(\".\")[1]\n t+=\"=\"*(-len(t)%4)\n print(json.loads(base64.urlsafe_b64decode(t)).get(\"email\",\"\"))\nexcept Exception:\n pass' {home}/auth.json 2>/dev/null)"
+    )
+}
+
 /// Construit le script shell de diagnostic léger pour toutes les connexions d'une machine.
-/// Aucun secret n'est affiché : uniquement `id<TAB>state<TAB>detail`.
+/// Aucun secret n'est affiché : uniquement `id<TAB>state<TAB>detail<TAB>email`.
 fn build_probe_script(targets: &[ConnectionTarget]) -> String {
     let mut script = String::from(
         "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH\"\n",
@@ -531,13 +570,14 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                        printf '%s\\tunauthenticated\\tnon connecte\\n' {id}\n\
                      elif printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*true|logged in|authenticated'; then\n\
                        email=$(printf '%s' \"$out\" | sed -n 's/.*\"email\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n\
-                       printf '%s\\tauthenticated\\t%s\\n' {id} \"${{email:-connecte}}\"\n\
+                       printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"${{email:-connecte}}\" \"$email\"\n\
                      else\n\
                        printf '%s\\tunauthenticated\\tnon connecte\\n' {id}\n\
                      fi; fi\n"
                 ));
             }
             "codex" => {
+                let email_sh = codex_email_shell(profile);
                 script.push_str(&format!(
                     "if {missing}; then printf '%s\\tbinary_missing\\tbinaire absent\\n' {id}; else\n\
                      out=$({env_prefix} {cmd} login status 2>&1 || true)\n\
@@ -545,43 +585,59 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                        printf '%s\\tunauthenticated\\tnon connecte\\n' {id}\n\
                      elif printf '%s' \"$out\" | grep -qi 'logged in'; then\n\
                        line=$(printf '%s' \"$out\" | head -n 1 | tr '\\t\\r\\n' '   ')\n\
-                       printf '%s\\tauthenticated\\t%s\\n' {id} \"$line\"\n\
+                       {email_sh}\n\
+                       printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"$line\" \"$_cem\"\n\
                      else\n\
                        printf '%s\\tunauthenticated\\tnon connecte\\n' {id}\n\
                      fi; fi\n"
                 ));
             }
             "antigravity" => {
-                // Vérifie d'abord la présence du binaire puis une sonde légère de session
-                // en nettoyant les variables interdites (CLEAR_AUTH_ENV).
-                let dir_check = if profile.is_empty() {
-                    format!(
-                        "out=$({env_prefix} python3 -c 'import subprocess,sys\ntry:\n r=subprocess.run([sys.argv[1],\"models\"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=4,text=True)\n print(r.returncode)\n print(r.stdout[:400])\nexcept Exception as e:\n print(99)\n print(e)' {cmd} 2>&1)\n\
-                         code=$(printf '%s\\n' \"$out\" | head -n 1)\n\
-                         if [ \"$code\" = \"0\" ] && printf '%s' \"$out\" | grep -q 'gemini-'; then\n\
-                           cnt=$(printf '%s\\n' \"$out\" | grep -c 'gemini-' || true)\n\
-                           printf '%s\\tauthenticated\\t%s modeles visibles\\n' {id} \"$cnt\"\n\
-                         else\n\
-                           printf '%s\\tunauthenticated\\tconnexion Google requise\\n' {id}\n\
-                         fi"
-                    )
-                } else {
+                // Sonde réelle `agy -p /usage` (0 jeton) : seule elle révèle un compte refusé
+                // par Google (HTTP 403, vérification demandée). `agy models` répond même dans ce cas.
+                let email_sh = antigravity_email_shell(profile);
+                if !profile.is_empty() {
+                    // Profil isolé : la sonde /usage ne sait pas encore cibler ce dossier
+                    // (connexion via `--gemini-dir`) ; on garde le contrôle des fichiers du profil.
                     let p = sh_quote(profile);
-                    format!(
-                        "if [ -d {p} ] && [ -n \"$(find {p} -maxdepth 3 -type f \\( -name 'oauth_creds.json' -o -name 'google_accounts.json' -o -name 'jetski_state.pbtxt' -o -name 'credentials.json' \\) -size +0c 2>/dev/null | head -n 1)\" ]; then\n\
-                           printf '%s\\tauthenticated\\tprofil isole present\\n' {id}\n\
+                    script.push_str(&format!(
+                        "if {missing}; then printf '%s\\tbinary_missing\\tagy absent\\n' {id}; else\n\
+                         {email_sh}\n\
+                         if [ -d {p} ] && [ -n \"$(find {p} -maxdepth 3 -type f \\( -name 'antigravity-oauth-token' -o -name 'oauth_creds.json' -o -name 'jetski_state.pbtxt' -o -name 'credentials.json' \\) -size +0c 2>/dev/null | head -n 1)\" ]; then\n\
+                           printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"${{_age:-profil isole present}}\" \"$_age\"\n\
                          else\n\
                            printf '%s\\tunauthenticated\\tprofil isole vide (connexion Google requise)\\n' {id}\n\
-                         fi"
-                    )
-                };
+                         fi; fi\n"
+                    ));
+                    continue;
+                }
+                let usage_env = env_prefix.clone();
                 script.push_str(&format!(
-                    "if {missing}; then printf '%s\\tbinary_missing\\tagy absent\\n' {id}; else\n{dir_check}\nfi\n"
+                    "if {missing}; then printf '%s\\tbinary_missing\\tagy absent\\n' {id}; else\n\
+                     out=$({usage_env} {PY_BOUNDED_RUN} {cmd} -p /usage --output-format json 2>&1)\n\
+                     {email_sh}\n\
+                     if printf '%s' \"$out\" | grep -q '\"status\"[[:space:]]*:[[:space:]]*\"SUCCESS\"'; then\n\
+                       printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"${{_age:-compte Google actif (email non lu)}}\" \"$_age\"\n\
+                     elif printf '%s' \"$out\" | grep -qiE 'verify your account|not eligible|eligibility'; then\n\
+                       printf '%s\\tunauthenticated\\tGoogle refuse %s : vérification du compte demandée. Ouvrez agy sur un poste avec navigateur et suivez la page Google, ou cliquez Changer pour un autre compte.\\t%s\\n' {id} \"${{_age:-ce compte}}\" \"$_age\"\n\
+                     elif printf '%s' \"$out\" | grep -qiE 'BRIDGET_PROBE_FAILED'; then\n\
+                       printf '%s\\tunknown\\tsonde agy /usage sans réponse en 10 s (état du compte inconnu)\\t%s\\n' {id} \"$_age\"\n\
+                     elif printf '%s' \"$out\" | grep -qiE 'sign in|log ?in|unauthenticated|oauth|credentials'; then\n\
+                       printf '%s\\tunauthenticated\\tconnexion Google requise\\t%s\\n' {id} \"$_age\"\n\
+                     else\n\
+                       msg=$(printf '%s' \"$out\" | tr '\\t\\r\\n' '   ' | cut -c1-160)\n\
+                       printf '%s\\tunknown\\tréponse agy /usage inattendue : %s\\t%s\\n' {id} \"$msg\" \"$_age\"\n\
+                     fi; fi\n"
                 ));
             }
             "cursor" => {
                 script.push_str(&format!(
                     "if {missing}; then printf '%s\\tbinary_missing\\tcursor-agent absent\\n' {id}; else\n\
+                     _cst=$({env_prefix} {PY_BOUNDED_RUN} {cmd} status 2>&1 | tr -d '\\033' | sed 's/\\[[0-9;]*[a-zA-Z]//g')\n\
+                     _cue=$(printf '%s\\n' \"$_cst\" | sed -n 's/.*Logged in as \\([^ ]*@[^ ]*\\).*/\\1/p' | head -n 1)\n\
+                     if [ -n \"$_cue\" ]; then\n\
+                       printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"$_cue\" \"$_cue\"\n\
+                     else\n\
                      out=$({env_prefix} {cmd} --list-models 2>&1 || true)\n\
                      if printf '%s' \"$out\" | grep -qiE 'Authentication required|not logged in|run .?agent login'; then\n\
                        printf '%s\\tunauthenticated\\tsession expiree ou non connectee (cursor-agent login)\\n' {id}\n\
@@ -592,14 +648,15 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                        else\n\
                          printf '%s\\tunauthenticated\\tsession Cursor non authentifiee\\n' {id}\n\
                        fi\n\
-                     fi; fi\n"
+                     fi; fi; fi\n"
                 ));
             }
             "gemini" => {
                 script.push_str(&format!(
                     "if {missing}; then printf '%s\\tbinary_missing\\tgemini absent\\n' {id}; else\n\
+                     _gem=$(sed -n 's/.*\"active\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$HOME/.gemini/google_accounts.json\" 2>/dev/null | head -n 1)\n\
                      if [ -s \"$HOME/.gemini/oauth_creds.json\" ] || [ -s \"$HOME/.gemini/google_accounts.json\" ]; then\n\
-                       printf '%s\\tauthenticated\\tsession Google presente (~/.gemini)\\n' {id}\n\
+                       printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"${{_gem:-session Google presente (~/.gemini)}}\" \"$_gem\"\n\
                      else\n\
                        printf '%s\\tunauthenticated\\tnon connecte (lancer gemini)\\n' {id}\n\
                      fi; fi\n"
@@ -819,21 +876,10 @@ fn probe_machine(
         Err(std::io::Error::other("identifiant machine invalide"))
     };
 
-    let mut parsed: HashMap<String, (String, String)> = HashMap::new();
+    let mut parsed: HashMap<String, (String, String, Option<String>)> = HashMap::new();
     let reachable = match output {
         Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let mut parts = line.splitn(3, '\t');
-                if let (Some(id), Some(state), Some(detail)) =
-                    (parts.next(), parts.next(), parts.next())
-                {
-                    parsed.insert(
-                        id.to_string(),
-                        (state.to_string(), detail.trim().to_string()),
-                    );
-                }
-            }
+            parsed = parse_probe_output(&String::from_utf8_lossy(&out.stdout));
             true
         }
         _ => false,
@@ -842,15 +888,20 @@ fn probe_machine(
     let mut statuses: Vec<ConnectionStatus> = grouped
         .into_iter()
         .map(|(t, covered, any_enabled)| {
-            let (auth_state, detail) = if !reachable {
+            let (auth_state, detail, account_email) = if !reachable {
                 (
                     "machine_unreachable".to_string(),
                     "machine injoignable en SSH".to_string(),
+                    None,
                 )
-            } else if let Some((s, d)) = parsed.remove(&t.connection_id) {
-                (s, d)
+            } else if let Some(row) = parsed.remove(&t.connection_id) {
+                row
             } else {
-                ("unknown".to_string(), "statut non retourne".to_string())
+                (
+                    "unknown".to_string(),
+                    "statut non retourne".to_string(),
+                    None,
+                )
             };
             let account_label = friendly_account_label(&t);
             ConnectionStatus {
@@ -868,6 +919,7 @@ fn probe_machine(
                 detail,
                 account_label,
                 covered_connections: covered,
+                account_email,
             }
         })
         .collect();
@@ -876,7 +928,8 @@ fn probe_machine(
     // afin qu'il apparaisse immédiatement dans Comptes (« À connecter » ou « Connecté »).
     if reachable {
         for cand in detected_candidates {
-            if let Some((auth_state, raw_detail)) = parsed.remove(&cand.connection_id)
+            if let Some((auth_state, raw_detail, account_email)) =
+                parsed.remove(&cand.connection_id)
                 && auth_state != "binary_missing"
             {
                 let account_label = friendly_account_label(&cand);
@@ -900,11 +953,32 @@ fn probe_machine(
                     detail,
                     account_label,
                     covered_connections: vec![cand.connection_id],
+                    account_email,
                 });
             }
         }
     }
     statuses
+}
+
+/// Lit les lignes `id<TAB>état<TAB>détail[<TAB>email]` produites par le script de sonde.
+fn parse_probe_output(text: &str) -> HashMap<String, (String, String, Option<String>)> {
+    let mut parsed = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(4, '\t');
+        if let (Some(id), Some(state), Some(detail)) = (parts.next(), parts.next(), parts.next()) {
+            let email = parts
+                .next()
+                .map(str::trim)
+                .filter(|e| e.contains('@') && e.len() <= 160 && !e.contains(' '))
+                .map(str::to_string);
+            parsed.insert(
+                id.to_string(),
+                (state.to_string(), detail.trim().to_string(), email),
+            );
+        }
+    }
+    parsed
 }
 
 pub(crate) fn collect_fleet_status(
@@ -1001,9 +1075,13 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
         } else {
             String::new()
         };
+        let detail = match row.account_email.as_deref() {
+            Some(email) if !row.detail.contains(email) => format!("{email} · {}", row.detail),
+            _ => row.detail.clone(),
+        };
         println!(
             "  [{:<11}] {:<14} {:<18} ({:<24}) : {}{}",
-            badge, row.machine_id, label, row.connection_id, row.detail, extra
+            badge, row.machine_id, label, row.connection_id, detail, extra
         );
     }
     Ok(())
@@ -1467,6 +1545,29 @@ pub(crate) fn extract_logged_in_account(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_output_reads_optional_email_column() {
+        let parsed = parse_probe_output(
+            "agy\tauthenticated\tfullflare@runbox.com\tfullflare@runbox.com\n\
+             cx\tauthenticated\tLogged in using ChatGPT\tmoi@cartae.app\n\
+             old\tauthenticated\t7 modeles visibles\n\
+             bad\tunauthenticated\tnon connecte\tpas un email\n",
+        );
+        assert_eq!(parsed["agy"].2.as_deref(), Some("fullflare@runbox.com"));
+        assert_eq!(parsed["cx"].1, "Logged in using ChatGPT");
+        assert_eq!(parsed["cx"].2.as_deref(), Some("moi@cartae.app"));
+        assert_eq!(parsed["old"].2, None);
+        assert_eq!(parsed["bad"].2, None);
+    }
+
+    #[test]
+    fn antigravity_email_shell_never_reads_gemini_cli_accounts() {
+        let sh = antigravity_email_shell("");
+        assert!(sh.contains("antigravity-oauth-token"));
+        assert!(sh.contains("applyAuthResult: email="));
+        assert!(!sh.contains("google_accounts.json"));
+    }
 
     #[test]
     fn spec308_sh_quote_and_machine_validation() {
