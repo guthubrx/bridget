@@ -68,5 +68,5 @@
 ## Phase 6 : Livraison, Activation Flotte & Ménage
 
 - [x] **T017** Audit final (sécurité, complexité, minimalisme), commit ciblé sur `main` (sans toucher `skills/bridget/*`), push sur `github` et `origin`, vérification `git ls-remote`.
-- [ ] **T018** Compilations release en parallèle : Linux Debian 12 (`rust:1.92-bookworm` Docker sur `ksstore` + `scripts/check-linux-abi.py`) et macOS arm64 (`python3 scripts/build.py cargo --local build --release --bin bridget`).
-- [ ] **T019** Activation flotte `374-console-ui-activite-graphes` via `scripts/deploy-fleet.py --canary ksstore --backup-db --json` (`cartae`, `ksstore`, `monordinateur`, sans toucher `com.bridget.t3`), vérification live `bridget status` + `GET /api/activity`, puis `menage.py` + `scripts/build.py clean` + rapport final complet.
+- [x] **T018** Compilations release en parallèle : Linux Debian 12 (`rust:1.92-bookworm` Docker sur `ksstore` + `scripts/check-linux-abi.py`) et macOS arm64 (`python3 scripts/build.py cargo --local build --release --bin bridget`).
+- [x] **T019** Activation flotte `374-console-ui-activite-graphes` via `scripts/deploy-fleet.py --canary ksstore --backup-db --json` (`cartae`, `ksstore`, `monordinateur`, sans toucher `com.bridget.t3`), vérification live `bridget status` + `GET /api/activity`, puis `menage.py` + `scripts/build.py clean` + rapport final complet.
