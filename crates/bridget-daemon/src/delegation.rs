@@ -63,6 +63,8 @@ pub(crate) struct DelegationStore {
     notify: std::sync::mpsc::SyncSender<()>,
     receiver: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>>,
     wait_epoch: WaitEpoch,
+    boot_nonce: String,
+    watermark_cache: std::cell::RefCell<Option<(u64, u32, u32)>>,
 }
 
 /// Ligne durable155. L'identifiant fournisseur contient son JSON canonique,
@@ -1506,6 +1508,8 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             notify,
             receiver: std::cell::RefCell::new(Some(receiver)),
             wait_epoch: WaitEpoch::default(),
+            boot_nonce: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+            watermark_cache: std::cell::RefCell::new(None),
         };
         store.initialize_lineage()?;
         Ok(store)
@@ -3148,6 +3152,7 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
                 ],
             )
             .map_err(|e| e.to_string())?;
+        self.wait_epoch.bump();
         Ok(())
     }
 
@@ -3278,7 +3283,140 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             crate::convergence_metrics::insert_raw_in_tx(&tx, row)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
+        self.wait_epoch.bump();
         Ok(())
+    }
+
+    /// Sonde O(1) en mémoire pour la vue « Activité & Graphes » (`bridget ui`, Spec 319) :
+    /// les compteurs actifs sont mis en cache et recalculés uniquement lorsque `wait_epoch` change.
+    pub fn activity_watermark(&self) -> (String, u64, u32, u32) {
+        let generation = self.wait_epoch.get();
+        if let Some((cached_gen, active_graphs, active_tasks)) = *self.watermark_cache.borrow()
+            && cached_gen == generation
+        {
+            return (
+                self.boot_nonce.clone(),
+                generation,
+                active_graphs,
+                active_tasks,
+            );
+        }
+        let active_graphs: u32 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM native_delegation_graphs WHERE state='running'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            .unwrap_or(0)
+            .max(0) as u32;
+        let active_tasks: u32 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM native_delegations t
+                 LEFT JOIN native_delegation_graph_tasks gt ON gt.task_id = t.task_id
+                 WHERE gt.task_id IS NULL
+                   AND json_extract(t.payload,'$.state') IN ('queued','starting','mission_pending','working','waiting_for_children','cancelling')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            .unwrap_or(0)
+            .max(0) as u32;
+        *self.watermark_cache.borrow_mut() = Some((generation, active_graphs, active_tasks));
+        (
+            self.boot_nonce.clone(),
+            generation,
+            active_graphs,
+            active_tasks,
+        )
+    }
+
+    /// Lecture SQL triée et bornée des graphes pour la console « Activité & Graphes » (Spec 319).
+    pub fn list_activity_graphs(
+        &self,
+        state_filter: &str,
+        limit: usize,
+    ) -> Result<Vec<NativeGraphRecord>, String> {
+        let capped = limit.clamp(1, 256) as i64;
+        let where_sql = match state_filter {
+            "active" => "WHERE state = 'running'",
+            "completed" => "WHERE state = 'completed'",
+            "failed" => "WHERE state IN ('failed', 'partial_failure')",
+            "cancelled" => "WHERE state = 'cancelled'",
+            _ => "",
+        };
+        let sql = format!(
+            "SELECT payload FROM native_delegation_graphs
+             {where_sql}
+             ORDER BY CASE WHEN state='running' THEN 0 ELSE 1 END, updated_at DESC, graph_id DESC
+             LIMIT ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([capped], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| e.to_string())?;
+            if let Ok(record) = serde_json::from_str::<NativeGraphRecord>(&raw) {
+                out.push(record);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lecture SQL triée et bornée des tâches unitaires (excluant en SQL via `LEFT JOIN` toute sous-tâche de graphe).
+    pub fn list_standalone_tasks(
+        &self,
+        state_filter: &str,
+        limit: usize,
+    ) -> Result<Vec<Task>, String> {
+        let capped = limit.clamp(1, 256) as i64;
+        let state_clause = match state_filter {
+            "active" => "AND json_extract(t.payload,'$.state') IN ('queued','starting','mission_pending','working','waiting_for_children','cancelling')",
+            "completed" => "AND json_extract(t.payload,'$.state') = 'result_available'",
+            "failed" => "AND json_extract(t.payload,'$.state') = 'failed'",
+            "cancelled" => "AND json_extract(t.payload,'$.state') = 'cancelled'",
+            _ => "",
+        };
+        let sql = format!(
+            "SELECT t.payload
+             FROM native_delegations t
+             LEFT JOIN native_delegation_graph_tasks gt ON gt.task_id = t.task_id
+             WHERE gt.task_id IS NULL
+               {state_clause}
+             ORDER BY CASE WHEN json_extract(t.payload,'$.state') IN ('queued','starting','mission_pending','working','waiting_for_children','cancelling') THEN 0 ELSE 1 END,
+                      COALESCE(json_extract(t.payload,'$.updated_at'), json_extract(t.payload,'$.created_at'), 0) DESC,
+                      t.task_id DESC
+             LIMIT ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([capped], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| e.to_string())?;
+            if let Ok(task) = serde_json::from_str::<Task>(&raw) {
+                out.push(task);
+            }
+        }
+        Ok(out)
+    }
+
+    /// O(1) : indique si une tâche appartient à un graphe (`Some((graph_id, step_id))`).
+    pub fn task_graph_link(&self, task_id: &str) -> Result<Option<(String, String)>, String> {
+        self.conn
+            .query_row(
+                "SELECT graph_id, step_id FROM native_delegation_graph_tasks WHERE task_id=?1",
+                [task_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
     pub fn load_convergence_metrics_policy(

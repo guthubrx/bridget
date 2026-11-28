@@ -1,5 +1,6 @@
 import { apiRequest } from "/assets/api.js";
 import { renderAccountsView } from "/assets/views/accounts.js";
+import { renderActivityView } from "/assets/views/activity.js";
 import { renderMachinesView } from "/assets/views/machines.js";
 import { renderSettingsView } from "/assets/views/settings.js";
 import { renderUsageView } from "/assets/views/usage.js";
@@ -7,6 +8,16 @@ import { renderUsageView } from "/assets/views/usage.js";
 const mediaDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 let state = {
   data: null,
+  activityData: null,
+  activityDetail: null,
+  activitySelected: null, // { kind, id }
+  activityStepId: null,
+  activityFilter: "all", // all | active | graph | task | failed
+  activityEngine: "all",
+  activityWatermark: null,
+  activityReplay: { enabled: false, index: 0, playing: false },
+  activityLoading: false,
+  activityError: null,
   machinesData: null,
   settingsData: null,
   updatesData: null,
@@ -18,6 +29,11 @@ let state = {
   themePref: document.documentElement.getAttribute("data-theme-pref") || "system",
 };
 let usageAutoTimer = null;
+let activityPollTimer = null;
+let activityReplayTimer = null;
+let activityPollInFlight = false;
+let activityPollFailures = 0;
+let lastActivityRenderSig = "";
 let loginCtx = { sessionId: null, pollTimer: null, offset: 0, authUrl: null, deviceCode: null, popup: null, running: false };
 let deployCtx = { jobId: null, pollTimer: null, offset: 0, running: false };
 
@@ -787,13 +803,59 @@ function updateTopbarAction() {
     btn.textContent = "+ Ajouter une machine";
     btn.classList.remove("hidden");
     btn.onclick = () => handleOpenSshModal(null);
-  } else if (state.activeView === "settings" || state.activeView === "usage") {
+  } else if (state.activeView === "settings" || state.activeView === "usage" || state.activeView === "activity") {
     btn.classList.add("hidden");
   } else {
     btn.textContent = "+ Nouveau compte";
     btn.classList.remove("hidden");
     btn.onclick = handleOpenPrepare;
   }
+}
+
+function stopActivityReplay() {
+  if (activityReplayTimer) { clearInterval(activityReplayTimer); activityReplayTimer = null; }
+  state.activityReplay.playing = false;
+}
+
+function syncActivityAutoRefresh() {
+  if (activityPollTimer) { clearInterval(activityPollTimer); activityPollTimer = null; }
+  if (state.activeView !== "activity" || document.hidden) {
+    stopActivityReplay();
+    return;
+  }
+  activityPollTimer = setInterval(async () => {
+    if (state.activeView !== "activity" || document.hidden || activityPollInFlight) return;
+    activityPollInFlight = true;
+    try {
+      const wm = await apiRequest("/api/activity/watermark");
+      activityPollFailures = 0;
+      if (state.activityError) { state.activityError = null; render(); }
+      const token = wm && wm.watermark ? wm.watermark.token : null;
+      updateActivityBadge(wm && wm.watermark);
+      if (token && token !== state.activityWatermark && !state.activityReplay.enabled) {
+        state.activityWatermark = token;
+        await loadActivity(true);
+      }
+    } catch (e) {
+      activityPollFailures += 1;
+      if (activityPollFailures >= 3) {
+        state.activityError = `Connexion au daemon interrompue (${e.message || "erreur réseau"}).`;
+        if (state.activeView === "activity" && !state.activityReplay.enabled) render();
+      }
+    } finally {
+      activityPollInFlight = false;
+    }
+  }, 2000);
+}
+
+function updateActivityBadge(wmOrSummary) {
+  const badge = document.getElementById("countActivity");
+  if (!badge || !wmOrSummary) return;
+  const total = typeof wmOrSummary.total_active === "number"
+    ? wmOrSummary.total_active
+    : ((wmOrSummary.active_graphs || 0) + (wmOrSummary.active_tasks || 0));
+  badge.textContent = String(total);
+  badge.classList.toggle("warn", total > 0);
 }
 
 function syncUsageAutoRefresh() {
@@ -814,7 +876,9 @@ function selectView(view) {
   }
   updateTopbarAction();
   syncUsageAutoRefresh();
+  syncActivityAutoRefresh();
   render();
+  if (view === "activity") loadActivity(false);
   if (view === "machines" && !state.machinesData) loadMachines();
   if (view === "settings" && !state.settingsData) loadSettings();
   if (view === "usage" && !state.usageData) loadUsage(false);
@@ -870,6 +934,66 @@ function render() {
   const usageBadge = document.getElementById("countUsage");
   if (usageBadge && state.usageData && state.usageData.summary) {
     usageBadge.textContent = `${state.usageData.summary.with_live_quota}/${state.usageData.summary.total_subscriptions}`;
+  }
+  if (state.activeView === "activity") {
+    renderActivityView({
+      data: state.activityData,
+      detail: state.activityDetail,
+      selected: state.activitySelected,
+      selectedStepId: state.activityStepId,
+      filter: state.activityFilter,
+      engineFilter: state.activityEngine,
+      replay: state.activityReplay,
+      loading: state.activityLoading,
+      error: state.activityError,
+      onFilter: (f) => { state.activityFilter = f || "all"; loadActivity(false); },
+      onEngineFilter: (e) => { state.activityEngine = e || "all"; loadActivity(false); },
+      onSelectItem: (kind, id) => {
+        stopActivityReplay();
+        state.activitySelected = { kind, id };
+        state.activityStepId = null;
+        state.activityReplay = { enabled: false, index: 0, playing: false };
+        loadActivityDetail(kind, id);
+      },
+      onSelectStep: (stepId) => { state.activityStepId = stepId; render(); },
+      onToggleReplay: (enabled) => {
+        stopActivityReplay();
+        const events = (state.activityDetail && state.activityDetail.graph && state.activityDetail.graph.timeline) || [];
+        state.activityReplay = { enabled: Boolean(enabled), index: enabled ? 0 : Math.max(0, events.length - 1), playing: false };
+        render();
+      },
+      onReplaySeek: (idx) => {
+        const events = (state.activityDetail && state.activityDetail.graph && state.activityDetail.graph.timeline) || [];
+        const maxIdx = Math.max(0, events.length - 1);
+        state.activityReplay.index = Math.max(0, Math.min(maxIdx, Number(idx) || 0));
+        render();
+      },
+      onReplayTogglePlay: () => {
+        const events = (state.activityDetail && state.activityDetail.graph && state.activityDetail.graph.timeline) || [];
+        if (events.length <= 1) return;
+        if (state.activityReplay.playing) {
+          stopActivityReplay();
+          render();
+          return;
+        }
+        state.activityReplay.enabled = true;
+        if (state.activityReplay.index >= events.length - 1) state.activityReplay.index = 0;
+        state.activityReplay.playing = true;
+        render();
+        activityReplayTimer = setInterval(() => {
+          const evs = (state.activityDetail && state.activityDetail.graph && state.activityDetail.graph.timeline) || [];
+          if (!state.activityReplay.enabled || state.activityReplay.index >= evs.length - 1) {
+            stopActivityReplay();
+            render();
+            return;
+          }
+          state.activityReplay.index += 1;
+          render();
+        }, 1200);
+      },
+      onCancel: handleCancelActivity,
+    });
+    return;
   }
   if (state.activeView === "usage") {
     renderUsageView({
@@ -1047,7 +1171,92 @@ async function loadStatus() {
   }
 }
 
+async function loadActivity(silent = false) {
+  const btn = document.getElementById("refreshBtn");
+  if (!silent) { state.activityLoading = true; if (btn) btn.disabled = true; }
+  state.activityError = null;
+  try {
+    const params = new URLSearchParams({ limit: "60" });
+    if (state.activityFilter === "active" || state.activityFilter === "failed") params.set("state", state.activityFilter);
+    else if (state.activityFilter === "graph" || state.activityFilter === "task") params.set("kind", state.activityFilter);
+    if (state.activityEngine && state.activityEngine !== "all") params.set("engine", state.activityEngine);
+    const res = await apiRequest(`/api/activity?${params.toString()}`);
+    state.activityData = res;
+    if (res && res.watermark) state.activityWatermark = res.watermark.token;
+    updateActivityBadge(res && res.summary);
+    const items = (res && res.items) || [];
+    if (!state.activitySelected && items.length > 0) {
+      state.activitySelected = { kind: items[0].kind, id: items[0].id };
+    }
+    if (state.activitySelected && !state.activityReplay.enabled) {
+      await loadActivityDetail(state.activitySelected.kind, state.activitySelected.id, true);
+    }
+  } catch (e) {
+    state.activityError = e.message;
+    if (!silent) showFeedback("err", "✕", `Activité : ${e.message}`);
+  } finally {
+    state.activityLoading = false;
+    if (!silent && btn) btn.disabled = false;
+    if (state.activeView === "activity" && !(silent && state.activityReplay.enabled)) {
+      const sig = JSON.stringify([state.activityData && state.activityData.watermark, state.activityData && state.activityData.items && state.activityData.items.length, state.activityDetail, state.activityError]);
+      if (!silent || sig !== lastActivityRenderSig) {
+        lastActivityRenderSig = sig;
+        render();
+      }
+    }
+  }
+}
+
+async function loadActivityDetail(kind, id, silent = false) {
+  if (!kind || !id) return;
+  try {
+    const res = await apiRequest(`/api/activity/detail?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`);
+    if (!state.activitySelected || state.activitySelected.kind !== kind || state.activitySelected.id !== id) {
+      return;
+    }
+    state.activityDetail = res;
+    if (kind === "graph" && res && res.graph && !state.activityStepId) {
+      const steps = res.graph.steps || [];
+      const active = steps.find((s) => s.state === "running" || s.state === "launching") || steps[0];
+      if (active) state.activityStepId = active.step_id;
+    }
+    if (state.activeView === "activity" && !(silent && state.activityReplay.enabled)) render();
+  } catch (e) {
+    if (!silent) showFeedback("err", "✕", `Détail : ${e.message}`);
+  }
+}
+
+function handleCancelActivity(kind, id, title, activeStepsCount) {
+  const kindLabel = kind === "graph" ? "le graphe" : "la tâche unitaire";
+  const extra = kind === "graph" && activeStepsCount > 0
+    ? `<p class="row-sub">${Number(activeStepsCount)} étape(s) active(s) ou en attente seront arrêtées proprement. Aucun workspace n'est supprimé.</p>`
+    : `<p class="row-sub">La mission passera en annulation contrôlée via le daemon Bridget. Aucun workspace n'est supprimé.</p>`;
+  const body = `<p>Confirmer l'annulation de <strong>${esc(kindLabel)}</strong> :</p>
+    <div class="activity-confirm-box"><strong>${esc(title || id)}</strong><div class="mono row-sub">${esc(id)}</div></div>${extra}`;
+  openModal(`Annuler ${kind === "graph" ? "le graphe" : "la tâche"}`, body, [
+    { label: "Conserver", onClick: closeModal },
+    {
+      label: "Confirmer l'annulation",
+      primary: true,
+      onClick: async () => {
+        closeModal();
+        try {
+          await apiRequest("/api/activity/cancel", {
+            method: "POST",
+            body: JSON.stringify({ kind, id }),
+          });
+          showFeedback("ok", "✓", `Annulation envoyée pour ${kind === "graph" ? "le graphe" : "la tâche"}.`);
+          await loadActivity(false);
+        } catch (e) {
+          showFeedback("err", "✕", `Annulation refusée : ${e.message}`);
+        }
+      },
+    },
+  ]);
+}
+
 function refreshCurrentView() {
+  if (state.activeView === "activity") return loadActivity(false);
   if (state.activeView === "usage") return loadUsage(true);
   if (state.activeView === "machines") return loadMachines(true);
   if (state.activeView === "settings") return loadSettings();
@@ -1072,10 +1281,14 @@ if (mediaDark) mediaDark.addEventListener("change", () => { if (state.themePref 
 document.getElementById("refreshBtn").onclick = refreshCurrentView;
 document.getElementById("modalCloseBtn").onclick = closeModal;
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+document.addEventListener("visibilitychange", () => {
+  syncActivityAutoRefresh();
+  if (!document.hidden && state.activeView === "activity") loadActivity(true);
+});
 
 applyTheme(state.themePref);
 const initialParamView = new URLSearchParams(window.location.search).get("view");
-const allowedInitViews = new Set(["usage", "all", "actions", "machines", "settings"]);
+const allowedInitViews = new Set(["activity", "usage", "all", "actions", "machines", "settings"]);
 if (initialParamView && allowedInitViews.has(initialParamView)) {
   selectView(initialParamView);
 } else {
@@ -1083,3 +1296,4 @@ if (initialParamView && allowedInitViews.has(initialParamView)) {
 }
 loadStatus();
 loadUsage(false, true);
+apiRequest("/api/activity/watermark").then((wm) => { if (wm && wm.watermark) { state.activityWatermark = wm.watermark.token; updateActivityBadge(wm.watermark); } }).catch(() => {});

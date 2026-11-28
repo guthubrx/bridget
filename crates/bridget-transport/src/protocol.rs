@@ -2057,6 +2057,30 @@ pub enum NativeDelegationRequest {
         #[serde(default)]
         run_now: bool,
     },
+    /// Lecture consolidée (humain local uniquement) des graphes et tâches unitaires pour `bridget ui` (Spec 319).
+    ActivityList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default)]
+        watermark_only: bool,
+    },
+    /// Lecture détaillée (humain local uniquement) d'un graphe ou d'une tâche pour `bridget ui` (Spec 319).
+    ActivityDetail {
+        kind: String,
+        id: String,
+    },
+    /// Annulation humaine locale d'un graphe actif depuis `bridget ui` (Spec 319).
+    ActivityGraphCancel {
+        graph_id: String,
+    },
 }
 
 /// Politique paramétrable de rétention et d'auto-agrégation multi-paliers façon Time Machine.

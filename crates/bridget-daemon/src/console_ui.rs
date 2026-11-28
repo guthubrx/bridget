@@ -36,6 +36,7 @@ const APP_JS: &str = include_str!("../assets/console/app.js");
 const API_JS: &str = include_str!("../assets/console/api.js");
 const LOGOS_JS: &str = include_str!("../assets/console/logos.js");
 const VIEW_ACCOUNTS_JS: &str = include_str!("../assets/console/views/accounts.js");
+const VIEW_ACTIVITY_JS: &str = include_str!("../assets/console/views/activity.js");
 const VIEW_MACHINES_JS: &str = include_str!("../assets/console/views/machines.js");
 const VIEW_SETTINGS_JS: &str = include_str!("../assets/console/views/settings.js");
 const VIEW_USAGE_JS: &str = include_str!("../assets/console/views/usage.js");
@@ -76,11 +77,25 @@ pub(crate) struct ConsoleState {
     routing_previews: Arc<Mutex<HashMap<String, crate::console_admin::BoundRoutingPreview>>>,
     deploy_jobs: Arc<Mutex<HashMap<String, Arc<Mutex<crate::console_admin::DeployJob>>>>>,
     login_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<crate::console_login::LoginSession>>>>>,
+    activity_override: Option<Arc<dyn crate::console_activity::ActivityBackend>>,
 }
 
 impl ConsoleState {
     pub(crate) fn registry_override_ref(&self) -> Option<PathBuf> {
         self.registry_override.clone()
+    }
+    pub(crate) fn activity_backend_override(
+        &self,
+    ) -> Option<Arc<dyn crate::console_activity::ActivityBackend>> {
+        self.activity_override.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn with_activity_backend(
+        mut self,
+        backend: Arc<dyn crate::console_activity::ActivityBackend>,
+    ) -> Self {
+        self.activity_override = Some(backend);
+        self
     }
     pub(crate) fn attested_default_registry_ref(&self) -> Option<PathBuf> {
         self.attested_default_registry.clone()
@@ -611,6 +626,16 @@ async fn route_usage_js(State(state): State<ConsoleState>, headers: HeaderMap) -
     .await
 }
 
+async fn route_activity_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        VIEW_ACTIVITY_JS,
+    )
+    .await
+}
+
 async fn route_api_status(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
         return error_response(status, code, msg, &format!("Refusé : {msg}"));
@@ -956,10 +981,27 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route("/assets/api.js", get(route_api_js))
         .route("/assets/logos.js", get(route_logos_js))
         .route("/assets/views/accounts.js", get(route_accounts_js))
+        .route("/assets/views/activity.js", get(route_activity_js))
         .route("/assets/views/machines.js", get(route_machines_js))
         .route("/assets/views/settings.js", get(route_settings_js))
         .route("/assets/views/usage.js", get(route_usage_js))
         .route("/api/status", get(route_api_status))
+        .route(
+            "/api/activity",
+            get(crate::console_activity::route_api_activity_list),
+        )
+        .route(
+            "/api/activity/watermark",
+            get(crate::console_activity::route_api_activity_watermark),
+        )
+        .route(
+            "/api/activity/detail",
+            get(crate::console_activity::route_api_activity_detail),
+        )
+        .route(
+            "/api/activity/cancel",
+            post(crate::console_activity::route_api_activity_cancel),
+        )
         .route("/api/usage", get(crate::console_admin::route_api_usage_get))
         .route(
             "/api/usage/refresh",
@@ -1075,6 +1117,7 @@ pub(crate) fn new_console_state(
         routing_previews: Arc::new(Mutex::new(HashMap::new())),
         deploy_jobs: Arc::new(Mutex::new(HashMap::new())),
         login_sessions: Arc::new(Mutex::new(HashMap::new())),
+        activity_override: None,
     }
 }
 
@@ -1088,7 +1131,7 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "bridget ui [usage|accounts|machines|settings] [--port N] [--no-open] [--registry CHEMIN]\n  Ouvre la console web locale unifiée Bridget (Quotas, Comptes, Machines & CLI, Paramètres et Mises à jour)."
+                    "bridget ui [activity|usage|accounts|machines|settings] [--port N] [--no-open] [--registry CHEMIN]\n  Ouvre la console web locale unifiée Bridget (Activité & Graphes, Quotas, Comptes, Machines & CLI, Paramètres et Mises à jour)."
                 );
                 return Ok(());
             }
@@ -1169,13 +1212,14 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
 
 fn normalize_console_view(raw: &str) -> Result<String, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "activity" | "activite" | "graphs" | "graphes" => Ok("activity".to_string()),
         "usage" | "quotas" | "quota" => Ok("usage".to_string()),
         "accounts" | "comptes" | "all" => Ok("all".to_string()),
         "actions" => Ok("actions".to_string()),
         "machines" | "cli" => Ok("machines".to_string()),
         "settings" | "parametres" | "updates" => Ok("settings".to_string()),
         other => Err(format!(
-            "vue inconnue '{other}' (attendues : usage, accounts, actions, machines, settings)"
+            "vue inconnue '{other}' (attendues : activity, usage, accounts, actions, machines, settings)"
         )),
     }
 }

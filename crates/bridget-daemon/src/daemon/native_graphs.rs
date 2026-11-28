@@ -2290,7 +2290,7 @@ fn require_local_control_principal(st: &DaemonState, conn: &str) -> Result<(), V
     {
         return Err(graph_failure(
             "human_principal_required",
-            "Cette opération d'administration des métriques de graphe est réservée à la CLI locale du principal humain.",
+            "Cette opération d'administration est réservée au contrôle local du principal humain.",
         ));
     }
     Ok(())
@@ -2611,6 +2611,110 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
     }
 }
 
+/// Phase 1 (sous verrou `DaemonState`) partagée entre `bridget_graph_cancel` (agent)
+/// et `ActivityGraphCancel` (principal humain local, Spec 319).
+/// Retourne la liste des `task_id` en cours à annuler hors verrou.
+fn cancel_graph_phase1(
+    st: &DaemonState,
+    graph: &mut NativeGraphRecord,
+    reject_terminal: bool,
+) -> Result<Vec<String>, Value> {
+    if reject_terminal && graph.state != "running" {
+        return Err(graph_failure(
+            "graph_not_active",
+            "Ce graphe est déjà terminé et ne peut plus être annulé.",
+        ));
+    }
+    let cancel_reason = if reject_terminal {
+        "graph_cancelled_by_human_console"
+    } else {
+        "graph_cancelled"
+    };
+    let now = unix_timestamp();
+    let mut tasks_to_cancel = Vec::new();
+    for step in &mut graph.steps {
+        match step.state.as_str() {
+            "waiting_dependencies" | "launching" => {
+                step.state = "cancelled".into();
+                step.error.get_or_insert_with(|| cancel_reason.into());
+                step.finished_at = Some(now);
+            }
+            "running" => {
+                if let Some(tid) = step.task_id.clone() {
+                    tasks_to_cancel.push(tid);
+                }
+                if let Some(cs) = step.convergence_state.as_mut() {
+                    let mut candidates: Vec<String> = Vec::new();
+                    if let Some(ptid) = cs.producer_task_id.as_ref() {
+                        candidates.push(ptid.clone());
+                    }
+                    if let Some(vtid) = cs.verifier_task_id.as_ref() {
+                        candidates.push(vtid.clone());
+                    }
+                    for prior in &cs.prior_producer_task_ids {
+                        candidates.push(prior.clone());
+                    }
+                    for cand in &mut cs.escalation_candidates {
+                        if let Some(ptid) = cand.producer_task_id.as_ref() {
+                            candidates.push(ptid.clone());
+                        }
+                        if let Some(vtid) = cand.verifier_task_id.as_ref() {
+                            candidates.push(vtid.clone());
+                        }
+                        if !candidate_is_terminal(&cand.phase) {
+                            cand.phase = "cancelled".into();
+                        }
+                    }
+                    for cid in candidates {
+                        if !tasks_to_cancel.contains(&cid)
+                            && st
+                                .delegation_store
+                                .get(&cid)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|t| t.state == "working")
+                        {
+                            tasks_to_cancel.push(cid);
+                        }
+                    }
+                    cs.phase = "done".into();
+                    cs.outcome.get_or_insert_with(|| "cancelled".into());
+                }
+                if let Some(ms) = step.map_state.as_mut() {
+                    for item in &mut ms.items {
+                        if let Some(tid) = item.task_id.as_ref()
+                            && !tasks_to_cancel.contains(tid)
+                            && st
+                                .delegation_store
+                                .get(tid)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|t| t.state == "working")
+                        {
+                            tasks_to_cancel.push(tid.clone());
+                        }
+                        if matches!(item.state.as_str(), "pending" | "launching" | "running") {
+                            item.state = "cancelled".into();
+                            item.finished_at.get_or_insert(now);
+                        }
+                    }
+                    for slot in &mut ms.worker_slots {
+                        slot.busy = false;
+                    }
+                }
+                step.state = "cancelled".into();
+                step.error.get_or_insert_with(|| cancel_reason.into());
+                step.finished_at = Some(now);
+            }
+            _ => {}
+        }
+    }
+    graph.state = "cancelled".into();
+    graph.updated_at = now;
+    persist_graph_with_pending_metrics(st, graph, now);
+    Ok(tasks_to_cancel)
+}
+
 /// Annulation d'un graphe appartenant au parent (`bridget_graph_cancel`).
 pub(super) fn handle_cancel(
     conn: &str,
@@ -2633,89 +2737,10 @@ pub(super) fn handle_cancel(
         if graph.owner != owner {
             return graph_failure("graph_not_found", "Graphe introuvable.");
         }
-        let now = unix_timestamp();
-        let mut tasks_to_cancel = Vec::new();
-        for step in &mut graph.steps {
-            match step.state.as_str() {
-                "waiting_dependencies" | "launching" => {
-                    step.state = "cancelled".into();
-                    step.error.get_or_insert_with(|| "graph_cancelled".into());
-                    step.finished_at = Some(now);
-                }
-                "running" => {
-                    if let Some(tid) = step.task_id.clone() {
-                        tasks_to_cancel.push(tid);
-                    }
-                    if let Some(cs) = step.convergence_state.as_mut() {
-                        let mut candidates: Vec<String> = Vec::new();
-                        if let Some(ptid) = cs.producer_task_id.as_ref() {
-                            candidates.push(ptid.clone());
-                        }
-                        if let Some(vtid) = cs.verifier_task_id.as_ref() {
-                            candidates.push(vtid.clone());
-                        }
-                        for prior in &cs.prior_producer_task_ids {
-                            candidates.push(prior.clone());
-                        }
-                        for cand in &mut cs.escalation_candidates {
-                            if let Some(ptid) = cand.producer_task_id.as_ref() {
-                                candidates.push(ptid.clone());
-                            }
-                            if let Some(vtid) = cand.verifier_task_id.as_ref() {
-                                candidates.push(vtid.clone());
-                            }
-                            if !candidate_is_terminal(&cand.phase) {
-                                cand.phase = "cancelled".into();
-                            }
-                        }
-                        for cid in candidates {
-                            if !tasks_to_cancel.contains(&cid)
-                                && st
-                                    .delegation_store
-                                    .get(&cid)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|t| t.state == "working")
-                            {
-                                tasks_to_cancel.push(cid);
-                            }
-                        }
-                        cs.phase = "done".into();
-                        cs.outcome.get_or_insert_with(|| "cancelled".into());
-                    }
-                    if let Some(ms) = step.map_state.as_mut() {
-                        for item in &mut ms.items {
-                            if let Some(tid) = item.task_id.as_ref()
-                                && !tasks_to_cancel.contains(tid)
-                                && st
-                                    .delegation_store
-                                    .get(tid)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|t| t.state == "working")
-                            {
-                                tasks_to_cancel.push(tid.clone());
-                            }
-                            if matches!(item.state.as_str(), "pending" | "launching" | "running") {
-                                item.state = "cancelled".into();
-                                item.finished_at.get_or_insert(now);
-                            }
-                        }
-                        for slot in &mut ms.worker_slots {
-                            slot.busy = false;
-                        }
-                    }
-                    step.state = "cancelled".into();
-                    step.error.get_or_insert_with(|| "graph_cancelled".into());
-                    step.finished_at = Some(now);
-                }
-                _ => {}
-            }
+        match cancel_graph_phase1(&st, &mut graph, false) {
+            Ok(tasks) => (graph, tasks),
+            Err(err) => return err,
         }
-        graph.state = "cancelled".into();
-        graph.updated_at = now;
-        persist_graph_with_pending_metrics(&st, &mut graph, now);
-        (graph, tasks_to_cancel)
     };
 
     for tid in running_tasks {
@@ -2728,6 +2753,1129 @@ pub(super) fn handle_cancel(
         persist_graph_with_pending_metrics(&st, &mut graph, done_at);
     }
     graph_view(&graph)
+}
+
+/// Annulation d'un graphe actif par le principal humain local depuis `bridget ui` (Spec 319).
+pub(super) fn handle_activity_graph_cancel(
+    conn: &str,
+    graph_id: &str,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Value {
+    let (mut graph, running_tasks) = {
+        let st = state.lock().recover_poison();
+        if let Err(refusal) = require_local_control_principal(&st, conn) {
+            return refusal;
+        }
+        let Ok(Some(mut graph)) = st.delegation_store.get_graph(graph_id) else {
+            return graph_failure("graph_not_found", "Graphe introuvable.");
+        };
+        match cancel_graph_phase1(&st, &mut graph, true) {
+            Ok(tasks) => (graph, tasks),
+            Err(err) => return err,
+        }
+    };
+
+    let mut cancelled_tasks = 0u32;
+    let mut cancel_errors: Vec<String> = Vec::new();
+    for tid in running_tasks {
+        match cancel_task_for_graph(&graph, &tid, state) {
+            Ok(()) => cancelled_tasks = cancelled_tasks.saturating_add(1),
+            Err(err) => cancel_errors.push(format!("{tid}: {err}")),
+        }
+    }
+    let done_at = unix_timestamp();
+    graph.updated_at = done_at;
+    {
+        let st = state.lock().recover_poison();
+        persist_graph_with_pending_metrics(&st, &mut graph, done_at);
+    }
+    let mut view = graph_view(&graph);
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("cancelled_tasks".into(), json!(cancelled_tasks));
+        obj.insert("cancel_errors".into(), json!(cancel_errors));
+    }
+    view
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn short_project_name(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .or_else(|| Some(trimmed.to_string()))
+}
+
+fn first_line_title(text: &str, fallback: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(fallback);
+    truncate_chars(line, 110)
+}
+
+fn derive_graph_finished_at(graph: &NativeGraphRecord) -> Option<i64> {
+    if graph.state == "running" {
+        return None;
+    }
+    graph
+        .steps
+        .iter()
+        .filter_map(|s| s.finished_at)
+        .max()
+        .or(Some(graph.updated_at))
+}
+
+fn infer_engine_from_task(task: &crate::delegation::Task) -> String {
+    let raw = match &task.request {
+        NativeDelegationRequest::Delegate {
+            agent_type, model, ..
+        } => {
+            if !agent_type.is_empty() {
+                agent_type.as_str()
+            } else {
+                model.as_str()
+            }
+        }
+        NativeDelegationRequest::AutoDelegateV2(req) => req
+            .engine
+            .as_deref()
+            .or(req.model.as_deref())
+            .unwrap_or(&task.definition.command),
+        _ => task.definition.command.as_str(),
+    };
+    let norm = super::native_delegation::normalize_engine_family(raw);
+    if norm.is_empty() {
+        let cmd_norm = super::native_delegation::normalize_engine_family(&task.definition.command);
+        if cmd_norm.is_empty() {
+            "auto".to_string()
+        } else {
+            cmd_norm.to_string()
+        }
+    } else {
+        norm.to_string()
+    }
+}
+
+fn extract_task_model_prompt_machine(
+    task: &crate::delegation::Task,
+) -> (Option<String>, String, Option<String>) {
+    let (model, prompt, req_machine) = match &task.request {
+        NativeDelegationRequest::Delegate {
+            model,
+            task: prompt,
+            machine_id,
+            ..
+        } => (
+            if model.is_empty() {
+                None
+            } else {
+                Some(model.clone())
+            },
+            prompt.clone(),
+            machine_id.clone(),
+        ),
+        NativeDelegationRequest::AutoDelegateV2(req) => (
+            req.model.clone(),
+            req.task.clone(),
+            req.machine_id.clone(),
+        ),
+        _ => (None, String::new(), None),
+    };
+    let machine = task
+        .remote_placement
+        .as_ref()
+        .map(|p| p.machine_id.clone())
+        .or(req_machine);
+    (model, prompt, machine)
+}
+
+fn task_phase_label(state: &str) -> &'static str {
+    match state {
+        "queued" | "admitted" => "Admise",
+        "starting" | "mission_pending" => "Démarrage",
+        "working" => "En cours",
+        "waiting_for_children" => "Attente sous-tâches",
+        "cancelling" => "Annulation…",
+        "result_available" => "Terminée",
+        "failed" => "Échec",
+        "cancelled" => "Annulée",
+        _ => "Inconnu",
+    }
+}
+
+fn graph_summary_item(graph: &NativeGraphRecord) -> Value {
+    let total = graph.steps.len();
+    let completed = graph.steps.iter().filter(|s| s.state == "completed").count();
+    let skipped = graph
+        .steps
+        .iter()
+        .filter(|s| matches!(s.state.as_str(), "skipped_condition_not_met" | "skipped_dependency_failed"))
+        .count();
+    let running = graph
+        .steps
+        .iter()
+        .filter(|s| matches!(s.state.as_str(), "running" | "launching"))
+        .count();
+    let waiting = graph
+        .steps
+        .iter()
+        .filter(|s| s.state == "waiting_dependencies")
+        .count();
+    let failed = graph.steps.iter().filter(|s| s.state == "failed").count();
+    let cancelled = graph.steps.iter().filter(|s| s.state == "cancelled").count();
+    let done = completed + skipped + failed + cancelled;
+
+    let mut engines_set = BTreeSet::new();
+    let mut models_set = BTreeSet::new();
+    let mut machine_id: Option<String> = None;
+    let mut has_convergence = false;
+    let mut has_map = false;
+    let mut has_fallback_branch = false;
+    let mut tier_escalated = false;
+    for s in &graph.steps {
+        if let Some(eng) = s.delegation.engine.as_deref() {
+            let norm = super::native_delegation::normalize_engine_family(eng);
+            if !norm.is_empty() {
+                engines_set.insert(norm.to_string());
+            }
+        }
+        if let Some(m) = s.delegation.model.as_deref().filter(|m| !m.is_empty()) {
+            models_set.insert(m.to_string());
+        }
+        if machine_id.is_none() {
+            machine_id = s.delegation.machine_id.clone();
+        }
+        if let Some(cs) = s.convergence_state.as_ref() {
+            has_convergence = true;
+            if cs.tier_escalated {
+                tier_escalated = true;
+            }
+            for it in &cs.iterations {
+                for eng in [it.producer_engine.as_deref(), it.verifier_engine.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let norm = super::native_delegation::normalize_engine_family(eng);
+                    if !norm.is_empty() {
+                        engines_set.insert(norm.to_string());
+                    }
+                }
+            }
+        }
+        if s.map_state.is_some() || s.map.is_some() {
+            has_map = true;
+        }
+        if s.when != GraphStepCondition::AllSucceeded {
+            has_fallback_branch = true;
+        }
+    }
+    let fallback_recovered = graph
+        .steps
+        .iter()
+        .any(|s| s.when != GraphStepCondition::AllSucceeded && s.state == "completed")
+        && graph.steps.iter().any(|s| s.state == "failed");
+
+    let project = graph
+        .communication_project
+        .as_ref()
+        .and_then(|p| short_project_name(&p.root))
+        .or_else(|| {
+            graph
+                .steps
+                .first()
+                .and_then(|s| short_project_name(&s.delegation.cwd))
+        });
+    let title = graph
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| truncate_chars(t, 110))
+        .unwrap_or_else(|| {
+            graph
+                .steps
+                .first()
+                .map(|s| first_line_title(&s.delegation.task, &graph.graph_id))
+                .unwrap_or_else(|| graph.graph_id.clone())
+        });
+    let engines: Vec<String> = engines_set.into_iter().collect();
+    let model = if models_set.len() == 1 {
+        models_set.into_iter().next()
+    } else if models_set.len() > 1 {
+        Some(format!("{} modèles", models_set.len()))
+    } else {
+        None
+    };
+
+    json!({
+        "kind": "graph",
+        "id": graph.graph_id,
+        "title": title,
+        "state": graph.state,
+        "is_active": graph.state == "running",
+        "holds_slot": graph.state == "running",
+        "owner": graph.owner,
+        "project": project,
+        "engines": engines,
+        "model": model,
+        "machine_id": machine_id,
+        "created_at": graph.created_at,
+        "updated_at": graph.updated_at,
+        "finished_at": derive_graph_finished_at(graph),
+        "progress": {
+            "mode": "ratio",
+            "done": done,
+            "total": total,
+            "completed": completed,
+            "skipped": skipped,
+            "running": running,
+            "waiting": waiting,
+            "failed": failed,
+            "cancelled": cancelled,
+            "label": format!("{done}/{total} étapes"),
+            "budget_rounds_used": graph.budget_usage.total_rounds_used,
+            "budget_max_rounds": graph.budget.as_ref().and_then(|b| b.max_total_rounds),
+        },
+        "features": {
+            "has_convergence": has_convergence,
+            "has_map": has_map,
+            "has_fallback_branch": has_fallback_branch,
+            "fallback_recovered": fallback_recovered,
+            "tier_escalated": tier_escalated,
+            "has_budget": graph.budget.is_some(),
+        }
+    })
+}
+
+fn task_summary_item(task: &crate::delegation::Task) -> Value {
+    let engine = infer_engine_from_task(task);
+    let (model, prompt, machine_id) = extract_task_model_prompt_machine(task);
+    let project = short_project_name(&task.cwd);
+    let title = first_line_title(&prompt, &task.task_id);
+    let is_active = !task.terminal();
+    let updated_at = task.updated_at.max(task.created_at);
+    json!({
+        "kind": "task",
+        "id": task.task_id,
+        "title": title,
+        "state": task.state,
+        "is_active": is_active,
+        "holds_slot": task.holds_slot(),
+        "owner": task.owner,
+        "project": project,
+        "engines": [engine],
+        "model": model,
+        "machine_id": machine_id,
+        "created_at": task.created_at,
+        "updated_at": updated_at,
+        "finished_at": task.completed_at,
+        "progress": {
+            "mode": "phase",
+            "phase": task.state,
+            "phase_label": task_phase_label(&task.state),
+            "rounds": task.round_no(),
+            "label": task_phase_label(&task.state),
+        },
+        "features": {
+            "has_convergence": false,
+            "has_map": false,
+            "has_fallback_branch": false,
+            "fallback_recovered": false,
+            "tier_escalated": false,
+            "has_budget": false,
+        }
+    })
+}
+
+fn item_matches_state(item: &Value, state_filter: &str) -> bool {
+    let is_active = item["is_active"].as_bool().unwrap_or(false);
+    let state = item["state"].as_str().unwrap_or("");
+    match state_filter {
+        "all" | "" => true,
+        "active" => is_active,
+        "completed" => matches!(state, "completed" | "result_available"),
+        "failed" => matches!(state, "failed" | "partial_failure"),
+        "cancelled" => state == "cancelled",
+        other => state == other,
+    }
+}
+
+/// Lecture unifiée (humain local uniquement) des graphes et tâches unitaires (`bridget ui`, Spec 319).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_activity_list(
+    conn: &str,
+    state_filter: Option<&str>,
+    kind_filter: Option<&str>,
+    engine_filter: Option<&str>,
+    project_filter: Option<&str>,
+    limit: Option<u32>,
+    watermark_only: bool,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Value {
+    let st = state.lock().recover_poison();
+    if let Err(refusal) = require_local_control_principal(&st, conn) {
+        return refusal;
+    }
+    let (boot_nonce, generation, active_graphs, active_tasks) =
+        st.delegation_store.activity_watermark();
+    let watermark = json!({
+        "boot_nonce": boot_nonce,
+        "generation": generation,
+        "active_graphs": active_graphs,
+        "active_tasks": active_tasks,
+        "token": format!("{boot_nonce}:{generation}"),
+    });
+    if watermark_only {
+        return json!({
+            "version": 1,
+            "status": "ok",
+            "watermark": watermark,
+        });
+    }
+
+    let now = unix_timestamp();
+    let kind_norm = kind_filter.unwrap_or("all").trim().to_ascii_lowercase();
+    let state_norm = state_filter.unwrap_or("all").trim().to_ascii_lowercase();
+    let engine_norm = engine_filter
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e != "all");
+    let project_norm = project_filter
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty() && p != "all");
+    let capped_limit = limit.unwrap_or(40).clamp(1, 100) as usize;
+    // Fenêtre SQL bornée (P1-2) : assez large pour engine/project en mémoire, jamais illimitée.
+    let sql_limit = if engine_norm.is_some() || project_norm.is_some() {
+        (capped_limit * 4).clamp(100, 256)
+    } else {
+        capped_limit
+    };
+
+    enum PageSource {
+        Graph(NativeGraphRecord),
+        Task(crate::delegation::Task),
+    }
+
+    let mut items: Vec<(bool, i64, String, Value, PageSource)> = Vec::new();
+    if kind_norm == "all" || kind_norm == "graph" {
+        if let Ok(graphs) = st
+            .delegation_store
+            .list_activity_graphs(&state_norm, sql_limit)
+        {
+            for g in graphs {
+                let row = graph_summary_item(&g);
+                items.push((
+                    row["is_active"].as_bool().unwrap_or(false),
+                    row["updated_at"].as_i64().unwrap_or(0),
+                    g.graph_id.clone(),
+                    row,
+                    PageSource::Graph(g),
+                ));
+            }
+        }
+    }
+    if kind_norm == "all" || kind_norm == "task" {
+        if let Ok(tasks) = st
+            .delegation_store
+            .list_standalone_tasks(&state_norm, sql_limit)
+        {
+            for t in tasks {
+                let row = task_summary_item(&t);
+                items.push((
+                    row["is_active"].as_bool().unwrap_or(false),
+                    row["updated_at"].as_i64().unwrap_or(0),
+                    t.task_id.clone(),
+                    row,
+                    PageSource::Task(t),
+                ));
+            }
+        }
+    }
+
+    items.retain(|(_, _, _, item, _)| {
+        if !item_matches_state(item, &state_norm) {
+            return false;
+        }
+        if let Some(eng) = engine_norm.as_deref() {
+            let has_eng = item["engines"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(eng)));
+            if !has_eng {
+                return false;
+            }
+        }
+        if let Some(proj) = project_norm.as_deref() {
+            let p_match = item["project"]
+                .as_str()
+                .is_some_and(|p| p.to_ascii_lowercase().contains(proj));
+            if !p_match {
+                return false;
+            }
+        }
+        true
+    });
+
+    items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    let total_matched = items.len();
+    let mut page_entries: Vec<(Value, PageSource)> = items
+        .into_iter()
+        .take(capped_limit)
+        .map(|(_, _, _, v, src)| (v, src))
+        .collect();
+
+    // Enrichissement en 1 seule requête SQL groupée (0 N+1) des tokens, coûts et durées pour la page.
+    let mut all_agents: Vec<(String, Option<String>)> = Vec::new();
+    let mut item_agents: Vec<Vec<String>> = Vec::with_capacity(page_entries.len());
+    let mut min_created_at = now;
+    for (row, src) in &page_entries {
+        if let Some(c) = row["created_at"].as_i64() {
+            min_created_at = min_created_at.min(c);
+        }
+        let mut keys = Vec::new();
+        match src {
+            PageSource::Graph(g) => {
+                let mut seen = BTreeSet::new();
+                for step in &g.steps {
+                    for (agent_id, inst_id) in collect_step_usage_agents(&st, step) {
+                        if seen.insert(agent_id.clone()) {
+                            keys.push(agent_id.clone());
+                            all_agents.push((agent_id, inst_id));
+                        }
+                    }
+                }
+            }
+            PageSource::Task(t) => {
+                if !t.child.is_empty() {
+                    keys.push(t.child.clone());
+                    all_agents.push((t.child.clone(), t.child_instance.clone()));
+                }
+            }
+        }
+        item_agents.push(keys);
+    }
+    let usage_map = st
+        .store
+        .usage_map_for_agents(&all_agents, min_created_at)
+        .unwrap_or_default();
+
+    let mut page_total_tokens: u64 = 0;
+    let mut page_total_cost_usd: f64 = 0.0;
+    let mut page_total_duration_secs: i64 = 0;
+    let mut page: Vec<Value> = Vec::with_capacity(page_entries.len());
+    for ((mut row, src), agent_keys) in page_entries.drain(..).zip(item_agents.into_iter()) {
+        let mut tok = bridget_transport::protocol::UsageTokens::default();
+        for k in &agent_keys {
+            if let Some(u) = usage_map.get(k) {
+                tok.input_tokens = tok.input_tokens.saturating_add(u.input_tokens);
+                tok.output_tokens = tok.output_tokens.saturating_add(u.output_tokens);
+                tok.cache_creation_input_tokens = tok
+                    .cache_creation_input_tokens
+                    .saturating_add(u.cache_creation_input_tokens);
+                tok.cache_read_input_tokens = tok
+                    .cache_read_input_tokens
+                    .saturating_add(u.cache_read_input_tokens);
+            }
+        }
+        let total_tok = tok
+            .input_tokens
+            .saturating_add(tok.output_tokens)
+            .saturating_add(tok.cache_creation_input_tokens)
+            .saturating_add(tok.cache_read_input_tokens);
+        let model_hint = match &src {
+            PageSource::Graph(g) => g
+                .steps
+                .iter()
+                .find_map(|s| s.delegation.model.as_deref())
+                .unwrap_or(""),
+            PageSource::Task(_) => row["model"].as_str().unwrap_or(""),
+        };
+        let cost = if total_tok > 0 {
+            let c = crate::convergence_metrics::estimate_tokens_cost_usd(
+                model_hint,
+                tok.input_tokens,
+                tok.output_tokens,
+                tok.cache_creation_input_tokens,
+                tok.cache_read_input_tokens,
+            );
+            page_total_cost_usd += c;
+            Some(c)
+        } else {
+            None
+        };
+        let start_ts = match &src {
+            PageSource::Task(t) => t.started_at.unwrap_or(t.created_at),
+            PageSource::Graph(g) => g.created_at,
+        };
+        let end_ts = row["finished_at"].as_i64().unwrap_or(now);
+        let duration_secs = end_ts.saturating_sub(start_ts).max(0);
+        page_total_tokens = page_total_tokens.saturating_add(total_tok);
+        page_total_duration_secs = page_total_duration_secs.saturating_add(duration_secs);
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("duration_secs".into(), json!(duration_secs));
+            obj.insert("tokens_total".into(), json!(total_tok));
+            obj.insert("estimated_cost_usd".into(), json!(cost));
+        }
+        page.push(row);
+    }
+
+    json!({
+        "version": 1,
+        "status": "ok",
+        "now": now,
+        "watermark": watermark,
+        "summary": {
+            "active_graphs": active_graphs,
+            "active_tasks": active_tasks,
+            "total_active": active_graphs.saturating_add(active_tasks),
+            "total_matched": total_matched,
+            "returned": page.len(),
+            "page_total_tokens": page_total_tokens,
+            "page_total_cost_usd": if page_total_tokens > 0 { json!(page_total_cost_usd) } else { Value::Null },
+            "page_total_duration_secs": page_total_duration_secs,
+        },
+        "items": page,
+    })
+}
+
+fn usage_json_for_agents(
+    st: &DaemonState,
+    agents: &[(String, Option<String>)],
+    since_ts: i64,
+    model_hint: &str,
+) -> Value {
+    let tokens = st
+        .store
+        .sum_task_usage_tokens(agents, since_ts)
+        .unwrap_or_default();
+    let total = tokens
+        .input_tokens
+        .saturating_add(tokens.output_tokens)
+        .saturating_add(tokens.cache_creation_input_tokens)
+        .saturating_add(tokens.cache_read_input_tokens);
+    let cost = if total > 0 {
+        Some(crate::convergence_metrics::estimate_tokens_cost_usd(
+            model_hint,
+            tokens.input_tokens,
+            tokens.output_tokens,
+            tokens.cache_creation_input_tokens,
+            tokens.cache_read_input_tokens,
+        ))
+    } else {
+        None
+    };
+    json!({
+        "total_tokens": total,
+        "input_tokens": tokens.input_tokens,
+        "output_tokens": tokens.output_tokens,
+        "cache_creation_tokens": tokens.cache_creation_input_tokens,
+        "cache_read_tokens": tokens.cache_read_input_tokens,
+        "estimated_cost_usd": cost,
+    })
+}
+
+fn build_reconstructed_timeline(graph: &NativeGraphRecord) -> Vec<Value> {
+    // Tuple de tri déterministe (P1-8) : (ts, priority, step_id, iteration, label, kind, state, estimated)
+    type Ev = (i64, u8, String, u8, String, String, Option<String>, bool);
+    let mut events: Vec<Ev> = Vec::new();
+    events.push((
+        graph.created_at,
+        0,
+        String::new(),
+        0,
+        format!(
+            "Graphe créé ({} étape{})",
+            graph.steps.len(),
+            if graph.steps.len() > 1 { "s" } else { "" }
+        ),
+        "graph_created".to_string(),
+        Some("running".to_string()),
+        false,
+    ));
+
+    for step in &graph.steps {
+        if let Some(ts) = step.started_at {
+            events.push((
+                ts,
+                1,
+                step.step_id.clone(),
+                0,
+                format!("Étape {} démarrée", step.step_id),
+                "step_started".to_string(),
+                Some("running".to_string()),
+                false,
+            ));
+        }
+        if let Some(cs) = step.convergence_state.as_ref() {
+            for it in &cs.iterations {
+                if let Some(ts) = it.started_at {
+                    let tier_txt = if it.tier > 0 {
+                        format!(" · palier {}", it.tier)
+                    } else {
+                        String::new()
+                    };
+                    events.push((
+                        ts,
+                        2,
+                        step.step_id.clone(),
+                        it.iteration,
+                        format!(
+                            "Étape {} · itération {}/{}{tier_txt}",
+                            step.step_id, it.iteration, cs.total_max_iterations.max(cs.max_iterations)
+                        ),
+                        "iteration_started".to_string(),
+                        Some("running".to_string()),
+                        false,
+                    ));
+                }
+                if let Some(ts) = it.finished_at {
+                    let gate_txt = match (it.gate_passed, it.gate_exit_code) {
+                        (Some(true), Some(code)) => format!(" · gate OK (exit {code})"),
+                        (Some(false), Some(code)) => format!(" · gate échec (exit {code})"),
+                        (Some(false), None) if it.gate_timed_out => " · gate timeout".to_string(),
+                        _ => String::new(),
+                    };
+                    let verdict_txt = it
+                        .verdict
+                        .as_deref()
+                        .map(|v| format!(" · verdict {v}"))
+                        .unwrap_or_default();
+                    events.push((
+                        ts,
+                        5,
+                        step.step_id.clone(),
+                        it.iteration,
+                        format!(
+                            "Étape {} · fin itération {}{gate_txt}{verdict_txt}",
+                            step.step_id, it.iteration
+                        ),
+                        "iteration_finished".to_string(),
+                        Some("running".to_string()),
+                        false,
+                    ));
+                }
+            }
+            if !cs.escalation_candidates.is_empty() {
+                let ts = step.finished_at.unwrap_or(graph.updated_at);
+                events.push((
+                    ts,
+                    6,
+                    step.step_id.clone(),
+                    cs.current_iteration,
+                    format!(
+                        "Étape {} · escalade Best-of-{} (non datée individuellement)",
+                        step.step_id,
+                        cs.escalation_candidates.len()
+                    ),
+                    "escalation_candidate".to_string(),
+                    Some("running".to_string()),
+                    true,
+                ));
+            }
+        }
+        if let Some(ms) = step.map_state.as_ref() {
+            for item in &ms.items {
+                if let Some(ts) = item.started_at {
+                    events.push((
+                        ts,
+                        3,
+                        step.step_id.clone(),
+                        (item.index + 1).min(255) as u8,
+                        format!("Étape {} · Map #{} démarré", step.step_id, item.index + 1),
+                        "map_item_started".to_string(),
+                        Some("running".to_string()),
+                        false,
+                    ));
+                }
+                if let Some(ts) = item.finished_at {
+                    events.push((
+                        ts,
+                        4,
+                        step.step_id.clone(),
+                        (item.index + 1).min(255) as u8,
+                        format!(
+                            "Étape {} · Map #{} ({})",
+                            step.step_id,
+                            item.index + 1,
+                            item.state
+                        ),
+                        "map_item_finished".to_string(),
+                        Some("running".to_string()),
+                        false,
+                    ));
+                }
+            }
+        }
+        if let Some(ts) = step.finished_at {
+            events.push((
+                ts,
+                8,
+                step.step_id.clone(),
+                0,
+                format!("Étape {} · {}", step.step_id, step.state),
+                "step_finished".to_string(),
+                Some(step.state.clone()),
+                false,
+            ));
+        }
+    }
+
+    for (key, entry) in &graph.blackboard {
+        events.push((
+            entry.updated_at,
+            7,
+            entry.updated_by_step.clone(),
+            0,
+            format!(
+                "Tableau noir `{key}` écrit par {} (dernière écriture)",
+                entry.updated_by_step
+            ),
+            "blackboard_write".to_string(),
+            None,
+            false,
+        ));
+    }
+
+    if let Some(fin_ts) = derive_graph_finished_at(graph) {
+        events.push((
+            fin_ts,
+            9,
+            String::new(),
+            0,
+            format!("Graphe terminé : {}", graph.state),
+            "graph_finished".to_string(),
+            Some(graph.state.clone()),
+            false,
+        ));
+    }
+
+    events.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    events
+        .into_iter()
+        .enumerate()
+        .map(|(seq, (ts, priority, step_id, iteration, label, kind, ev_state, estimated))| {
+            json!({
+                "seq": seq,
+                "ts": ts,
+                "priority": priority,
+                "kind": kind,
+                "step_id": if step_id.is_empty() { Value::Null } else { json!(step_id) },
+                "iteration": if iteration == 0 { Value::Null } else { json!(iteration) },
+                "state": ev_state,
+                "label": label,
+                "estimated": estimated,
+            })
+        })
+        .collect()
+}
+
+/// Lecture détaillée (humain local uniquement) d'un graphe ou d'une tâche (`bridget ui`, Spec 319).
+pub(super) fn handle_activity_detail(
+    conn: &str,
+    kind: &str,
+    id: &str,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Value {
+    let st = state.lock().recover_poison();
+    if let Err(refusal) = require_local_control_principal(&st, conn) {
+        return refusal;
+    }
+    match kind {
+        "graph" => {
+            let Ok(Some(graph)) = st.delegation_store.get_graph(id) else {
+                return graph_failure("graph_not_found", "Graphe introuvable.");
+            };
+            let base = graph_view(&graph);
+            let mut all_agents: Vec<(String, Option<String>)> = Vec::new();
+            let mut step_agents_list: Vec<Vec<(String, Option<String>)>> =
+                Vec::with_capacity(graph.steps.len());
+            let mut primary_model = String::new();
+            for step in &graph.steps {
+                let agents = collect_step_usage_agents(&st, step);
+                all_agents.extend(agents.iter().cloned());
+                step_agents_list.push(agents);
+                if primary_model.is_empty()
+                    && let Some(m) = step.delegation.model.as_deref().filter(|m| !m.is_empty())
+                {
+                    primary_model = m.to_string();
+                }
+            }
+            // Une seule lecture SQL groupée des tokens pour tout le graphe (P2-4)
+            let usage_map = st
+                .store
+                .usage_map_for_agents(&all_agents, graph.created_at)
+                .unwrap_or_default();
+            let sum_from_map = |agents: &[(String, Option<String>)], model_hint: &str| -> Value {
+                let mut seen = BTreeSet::new();
+                let mut tok = bridget_transport::protocol::UsageTokens::default();
+                for (a, _) in agents {
+                    if !seen.insert(a.as_str()) {
+                        continue;
+                    }
+                    if let Some(u) = usage_map.get(a) {
+                        tok.input_tokens = tok.input_tokens.saturating_add(u.input_tokens);
+                        tok.output_tokens = tok.output_tokens.saturating_add(u.output_tokens);
+                        tok.cache_creation_input_tokens = tok
+                            .cache_creation_input_tokens
+                            .saturating_add(u.cache_creation_input_tokens);
+                        tok.cache_read_input_tokens = tok
+                            .cache_read_input_tokens
+                            .saturating_add(u.cache_read_input_tokens);
+                    }
+                }
+                let total = tok
+                    .input_tokens
+                    .saturating_add(tok.output_tokens)
+                    .saturating_add(tok.cache_creation_input_tokens)
+                    .saturating_add(tok.cache_read_input_tokens);
+                let cost = if total > 0 {
+                    Some(crate::convergence_metrics::estimate_tokens_cost_usd(
+                        model_hint,
+                        tok.input_tokens,
+                        tok.output_tokens,
+                        tok.cache_creation_input_tokens,
+                        tok.cache_read_input_tokens,
+                    ))
+                } else {
+                    None
+                };
+                json!({
+                    "total_tokens": total,
+                    "input_tokens": tok.input_tokens,
+                    "output_tokens": tok.output_tokens,
+                    "cache_creation_tokens": tok.cache_creation_input_tokens,
+                    "cache_read_tokens": tok.cache_read_input_tokens,
+                    "estimated_cost_usd": cost,
+                })
+            };
+
+            let mut enriched_steps: Vec<Value> = Vec::with_capacity(graph.steps.len());
+            for (step, agents) in graph.steps.iter().zip(step_agents_list.iter()) {
+                let step_model = step.delegation.model.clone().unwrap_or_default();
+                let step_usage = sum_from_map(agents, &step_model);
+                let linked_task = step
+                    .task_id
+                    .as_deref()
+                    .and_then(|tid| st.delegation_store.get(tid).ok().flatten());
+                let step_engine = step
+                    .delegation
+                    .engine
+                    .as_deref()
+                    .map(super::native_delegation::normalize_engine_family)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| linked_task.as_ref().map(infer_engine_from_task));
+                let resolved_model = step.delegation.model.clone().or_else(|| {
+                    linked_task
+                        .as_ref()
+                        .and_then(|t| extract_task_model_prompt_machine(t).0)
+                });
+                let resolved_machine = step.delegation.machine_id.clone().or_else(|| {
+                    linked_task
+                        .as_ref()
+                        .and_then(|t| extract_task_model_prompt_machine(t).2)
+                });
+                let exit_conditions = json!({
+                    "when": step.when,
+                    "when_outcomes": step.when_outcomes,
+                    "on_failure": graph.on_failure,
+                    "convergence": step.convergence.as_ref().map(|cfg| {
+                        let cs = step.convergence_state.as_ref();
+                        json!({
+                            "target_verdict": "approve",
+                            "max_iterations": cfg.max_iterations,
+                            "total_max_iterations": cs.map(|c| c.total_max_iterations.max(c.max_iterations)).unwrap_or(cfg.max_iterations),
+                            "stop_on_stagnation": cfg.stop_on_stagnation,
+                            "has_gate": cfg.gate.is_some(),
+                            "gate_argv": cfg.gate.as_ref().map(|g| g.argv.clone()),
+                            "has_escalation": cfg.escalation.is_some(),
+                            "escalation_candidates": cfg.escalation.as_ref().map(|e| e.candidates),
+                            "different_provider": cfg.different_provider,
+                            "actual_outcome": cs.and_then(|c| c.outcome.clone()),
+                            "stagnation_saved_iterations": cs.map(|c| c.stagnation_saved_iterations).unwrap_or(0),
+                        })
+                    }),
+                });
+                enriched_steps.push(json!({
+                    "step_id": step.step_id,
+                    "depends_on": step.depends_on,
+                    "when": step.when,
+                    "when_outcomes": step.when_outcomes,
+                    "model_tier": step.model_tier,
+                    "blackboard_reads": step.blackboard_reads,
+                    "blackboard_writes": step.blackboard_writes,
+                    "state": step.state,
+                    "task_id": step.task_id,
+                    "engine": step_engine,
+                    "model": resolved_model,
+                    "effort": step.delegation.effort,
+                    "machine_id": resolved_machine,
+                    "posture": step.delegation.posture,
+                    "cwd": step.delegation.cwd,
+                    "task_prompt_excerpt": truncate_chars(&step.delegation.task, 4000),
+                    "error": step.error,
+                    "factual_summary": step.factual_summary,
+                    "result_excerpt": step.result_excerpt.as_deref().map(|r| truncate_chars(r, 4000)),
+                    "convergence": step.convergence_state,
+                    "map": step.map_state,
+                    "exit_conditions": exit_conditions,
+                    "usage": step_usage,
+                    "started_at": step.started_at,
+                    "finished_at": step.finished_at,
+                }));
+            }
+
+            let graph_usage = sum_from_map(&all_agents, &primary_model);
+            let timeline = build_reconstructed_timeline(&graph);
+            let project = graph
+                .communication_project
+                .as_ref()
+                .and_then(|p| short_project_name(&p.root))
+                .or_else(|| {
+                    graph
+                        .steps
+                        .first()
+                        .and_then(|s| short_project_name(&s.delegation.cwd))
+                });
+            let mut detail = base;
+            if let Some(obj) = detail.as_object_mut() {
+                obj.insert("owner".into(), json!(graph.owner));
+                obj.insert("project".into(), json!(project));
+                obj.insert("is_active".into(), json!(graph.state == "running"));
+                obj.insert("created_at".into(), json!(graph.created_at));
+                obj.insert("updated_at".into(), json!(graph.updated_at));
+                obj.insert("finished_at".into(), json!(derive_graph_finished_at(&graph)));
+                obj.insert("topological_order".into(), json!(graph.topological_order));
+                obj.insert("steps".into(), json!(enriched_steps));
+                obj.insert("usage".into(), graph_usage);
+                obj.insert("timeline_reconstructed".into(), json!(true));
+                obj.insert("timeline".into(), json!(timeline));
+            }
+            json!({
+                "version": 1,
+                "status": "ok",
+                "kind": "graph",
+                "graph": detail,
+            })
+        }
+        "task" => {
+            let Ok(Some(task)) = st.delegation_store.get(id) else {
+                return graph_failure("task_not_found", "Tâche introuvable.");
+            };
+            let graph_link = st
+                .delegation_store
+                .task_graph_link(id)
+                .ok()
+                .flatten()
+                .map(|(graph_id, step_id)| json!({ "graph_id": graph_id, "step_id": step_id }));
+            let engine = infer_engine_from_task(&task);
+            let (model, prompt, machine_id) = extract_task_model_prompt_machine(&task);
+            let model_hint = model.as_deref().unwrap_or("");
+            let agents = if task.child.is_empty() {
+                Vec::new()
+            } else {
+                vec![(task.child.clone(), task.child_instance.clone())]
+            };
+            let usage = usage_json_for_agents(&st, &agents, task.created_at, model_hint);
+            let is_active = !task.terminal();
+            let phases = json!([
+                { "id": "admitted", "label": "Admise", "status": "done", "ts": task.created_at },
+                {
+                    "id": "working",
+                    "label": "En cours",
+                    "status": if matches!(task.state.as_str(), "queued" | "admitted") {
+                        "pending"
+                    } else if is_active {
+                        "active"
+                    } else {
+                        "done"
+                    },
+                    "ts": task.started_at,
+                },
+                {
+                    "id": "terminal",
+                    "label": if task.state == "failed" {
+                        "Échec"
+                    } else if task.state == "cancelled" {
+                        "Annulée"
+                    } else {
+                        "Terminée"
+                    },
+                    "status": if task.state == "result_available" {
+                        "done"
+                    } else if task.state == "failed" {
+                        "failed"
+                    } else if task.state == "cancelled" {
+                        "cancelled"
+                    } else {
+                        "pending"
+                    },
+                    "ts": task.completed_at,
+                }
+            ]);
+            json!({
+                "version": 1,
+                "status": "ok",
+                "kind": "task",
+                "task": {
+                    "task_id": task.task_id,
+                    "title": first_line_title(&prompt, &task.task_id),
+                    "state": task.state,
+                    "phase_label": task_phase_label(&task.state),
+                    "is_active": is_active,
+                    "holds_slot": task.holds_slot(),
+                    "owner": task.owner,
+                    "parent_task_id": task.parent_task_id,
+                    "graph_link": graph_link,
+                    "engine": engine,
+                    "model": model,
+                    "service_tier": task.service_tier,
+                    "posture": task.effective_posture,
+                    "machine_id": machine_id,
+                    "cwd": task.cwd,
+                    "project": short_project_name(&task.cwd),
+                    "created_at": task.created_at,
+                    "started_at": task.started_at,
+                    "updated_at": task.updated_at.max(task.created_at),
+                    "completed_at": task.completed_at,
+                    "reply_timeout": task.reply_timeout,
+                    "rounds": task.round_no(),
+                    "phases": phases,
+                    "usage": usage,
+                    "prompt_excerpt": truncate_chars(&prompt, 4000),
+                    "result_excerpt": task.result.as_deref().map(|r| truncate_chars(r, 4000)),
+                    "error": task.error,
+                }
+            })
+        }
+        _ => graph_failure(
+            "invalid_activity_kind",
+            "Le type d'activité doit être 'graph' ou 'task'.",
+        ),
+    }
 }
 
 fn candidate_is_terminal(phase: &str) -> bool {
@@ -3907,7 +5055,7 @@ fn cancel_task_for_graph(
     state: &Arc<Mutex<DaemonState>>,
 ) -> Result<(), String> {
     let (exec_conn, _guard) = prepare_exec_conn(graph, &format!("cancel-{task_id}"), state)?;
-    let _ = super::native_delegation::handle_with_fact_pub(
+    let resp = super::native_delegation::handle_with_fact_pub(
         &exec_conn,
         NativeDelegationRequest::Cancel {
             task_id: task_id.to_string(),
@@ -3918,6 +5066,15 @@ fn cancel_task_for_graph(
         state,
         None,
     );
+    if let DaemonToWrapper::NativeDelegationResult { result } = resp
+        && result.get("status").and_then(Value::as_str) == Some("refused")
+    {
+        let code = result
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("cancel_refused");
+        return Err(code.to_string());
+    }
     Ok(())
 }
 
@@ -7866,5 +9023,310 @@ mod tests {
         assert_eq!(cs_done.winning_candidate_id, Some(1));
         assert_eq!(cs_done.candidates_cancelled, 1);
         assert_eq!(cs_done.escalation_candidates[2].phase, "cancelled");
+    }
+
+    #[test]
+    fn spec319_activity_list_detail_cancel_and_agent_refusal() {
+        let (mut st, _config) =
+            super::super::presence_tests::state_with_registered_agent("spec319-activity");
+        let agent = st.presences["instance-1"].name.clone();
+
+        // Connexion humaine locale autorisée (ControlStateV1 + issuer_scope bridget-control-cli).
+        st.connection_roles
+            .insert("human-cli".into(), ConnectionRole::Client);
+        st.client_negotiations.insert(
+            "human-cli".into(),
+            super::super::NegotiatedClient {
+                version: CLIENT_CONTRACT_VERSION,
+                issuer_scope: crate::communication::issuer_scope("bridget-control-cli"),
+                capabilities: vec![ClientCapability::ControlStateV1],
+            },
+        );
+        // Connexion d'agent enregistrée (doit être refusée sur ActivityList / Detail / Cancel).
+        st.connection_roles
+            .insert("agent-conn".into(), ConnectionRole::Client);
+        st.conn_names.insert("agent-conn".into(), agent.clone());
+        st.client_negotiations.insert(
+            "agent-conn".into(),
+            super::super::NegotiatedClient {
+                version: CLIENT_CONTRACT_VERSION,
+                issuer_scope: crate::communication::issuer_scope("bridget-control-cli"),
+                capabilities: vec![ClientCapability::ControlStateV1],
+            },
+        );
+
+        // Construire 1 graphe actif (convergence + Plan B écarté) et 1 graphe terminé + 2 tâches
+        // (1 liée au graphe, 1 unitaire).
+        let now = 1_795_872_000i64;
+        let graph_active = NativeGraphRecord {
+            graph_id: "g-act-1".into(),
+            owner: agent.clone(),
+            owner_instance: "instance-1".into(),
+            request_id: "req-g1".into(),
+            title: Some("Graphe actif <script>x</script>".into()),
+            bridget_build_id: "build-test".into(),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: Some(bridget_transport::protocol::GraphBudget {
+                max_total_rounds: Some(8),
+                max_frontier_rounds: Some(2),
+                max_duration_secs: None,
+            }),
+            budget_usage: NativeGraphBudgetUsage {
+                total_rounds_used: 2,
+                frontier_rounds_used: 0,
+                exhausted_reason: None,
+            },
+            blackboard: std::collections::BTreeMap::from([(
+                "plan_verdict".into(),
+                NativeGraphBlackboardEntry {
+                    value: json!("ok"),
+                    updated_by_step: "dev".into(),
+                    updated_at: now + 15,
+                },
+            )]),
+            state: "running".into(),
+            topological_order: vec!["dev".into(), "plan_b".into()],
+            steps: vec![
+                NativeGraphStepRecord {
+                    step_id: "dev".into(),
+                    depends_on: vec![],
+                    when: GraphStepCondition::AllSucceeded,
+                    when_outcomes: vec![],
+                    pass_dependency_results: true,
+                    model_tier: Some(bridget_transport::protocol::GraphModelTier::Standard),
+                    blackboard_reads: vec![],
+                    blackboard_writes: vec!["plan_verdict".into()],
+                    blackboard_reads_injected: 0,
+                    blackboard_writes_applied: 1,
+                    metrics_recorded: false,
+                    delegation: sample_auto("Implémenter la feature"),
+                    convergence: Some(GraphConvergenceLoop {
+                        verify: sample_auto("Vérifier"),
+                        gate: None,
+                        escalation: None,
+                        max_iterations: 3,
+                        stop_on_stagnation: true,
+                        different_provider: true,
+                    }),
+                    convergence_state: Some(NativeGraphConvergenceState {
+                        current_iteration: 2,
+                        max_iterations: 3,
+                        total_max_iterations: 3,
+                        stop_on_stagnation: true,
+                        phase: "verifying".into(),
+                        escalation_tier: 0,
+                        tier_escalated: false,
+                        escalated_from_reason: None,
+                        producer_task_id: None,
+                        prior_producer_task_ids: vec![],
+                        producer_expected_round: 1,
+                        verifier_task_id: None,
+                        last_producer_commit: None,
+                        last_blocking_fingerprint: None,
+                        seen_commits: vec![],
+                        seen_blocking_fingerprints: vec![],
+                        gate_runs: 1,
+                        gate_failures: 0,
+                        gate_saved_verifier_calls: 0,
+                        stagnation_saved_iterations: 0,
+                        metrics_recorded: false,
+                        outcome: None,
+                        iterations: vec![NativeGraphConvergenceIteration {
+                            iteration: 1,
+                            tier: 0,
+                            producer_task_id: None,
+                            producer_round: 1,
+                            producer_commit: None,
+                            producer_engine: Some("codex".into()),
+                            producer_model: Some("gpt-5".into()),
+                            gate_passed: Some(true),
+                            gate_exit_code: Some(0),
+                            gate_timed_out: false,
+                            gate_duration_ms: Some(120),
+                            gate_output_excerpt: Some("ok".into()),
+                            verifier_task_id: None,
+                            verifier_engine: Some("claude".into()),
+                            verifier_model: Some("claude-sonnet".into()),
+                            verifier_orthogonal: Some(true),
+                            verdict: Some("revise".into()),
+                            reason: Some("ajouter un test".into()),
+                            blocking_points: vec!["test manquant".into()],
+                            blocking_fingerprint: None,
+                            started_at: Some(now + 2),
+                            finished_at: Some(now + 10),
+                        }],
+                        escalation_candidates: vec![],
+                        winning_candidate_id: None,
+                        candidates_cancelled: 0,
+                    }),
+                    map: None,
+                    map_state: None,
+                    state: "running".into(),
+                    task_id: Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into()),
+                    error: None,
+                    result_excerpt: None,
+                    factual_summary: None,
+                    started_at: Some(now + 1),
+                    finished_at: None,
+                },
+                NativeGraphStepRecord {
+                    step_id: "plan_b".into(),
+                    depends_on: vec!["dev".into()],
+                    when: GraphStepCondition::AnyFailed,
+                    when_outcomes: vec![],
+                    pass_dependency_results: true,
+                    model_tier: None,
+                    blackboard_reads: vec![],
+                    blackboard_writes: vec![],
+                    blackboard_reads_injected: 0,
+                    blackboard_writes_applied: 0,
+                    metrics_recorded: false,
+                    delegation: sample_auto("Plan B"),
+                    convergence: None,
+                    convergence_state: None,
+                    map: None,
+                    map_state: None,
+                    state: "waiting_dependencies".into(),
+                    task_id: None,
+                    error: None,
+                    result_excerpt: None,
+                    factual_summary: None,
+                    started_at: None,
+                    finished_at: None,
+                },
+            ],
+            attested_permissions: None,
+            parent_thread: None,
+            communication_project: None,
+            notice_sent: false,
+            canonical: vec![1],
+            created_at: now,
+            updated_at: now + 15,
+        };
+        let mut graph_done = graph_active.clone();
+        graph_done.graph_id = "g-done-1".into();
+        graph_done.request_id = "req-g2".into();
+        graph_done.state = "completed".into();
+        graph_done.steps[0].state = "completed".into();
+        graph_done.steps[0].finished_at = Some(now + 20);
+        graph_done.steps[1].state = "skipped_condition_not_met".into();
+        graph_done.steps[1].finished_at = Some(now + 20);
+
+        let wm0 = st.delegation_store.activity_watermark();
+        st.delegation_store.save_graph(&graph_active).unwrap();
+        let wm1 = st.delegation_store.activity_watermark();
+        assert!(wm1.1 > wm0.1, "watermark generation doit croître même dans la même seconde");
+        st.delegation_store.save_graph(&graph_done).unwrap();
+
+        // Insérer 1 tâche unitaire et 1 sous-tâche liée au graphe.
+        let mut task_standalone = crate::delegation::lineage_test_task(
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            &agent,
+            "instance-1",
+            "instance-1",
+            "child-standalone",
+            Some("child-inst-1"),
+            "working",
+            now + 5,
+        );
+        task_standalone.updated_at = now + 5;
+        st.delegation_store
+            .insert(&task_standalone, "req-standalone", b"c1")
+            .unwrap();
+
+        let mut task_sub = crate::delegation::lineage_test_task(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            &agent,
+            "instance-1",
+            "instance-1",
+            "child-sub",
+            Some("child-inst-2"),
+            "working",
+            now + 1,
+        );
+        task_sub.updated_at = now + 1;
+        st.delegation_store
+            .insert(&task_sub, "req-sub", b"c2")
+            .unwrap();
+        st.delegation_store
+            .bind_graph_step_task(&task_sub.task_id, "g-act-1", "dev", true)
+            .unwrap();
+
+        let shared = Arc::new(Mutex::new(st));
+
+        // 1) Refus agent enregistré sur les 3 endpoints
+        for res in [
+            handle_activity_list("agent-conn", None, None, None, None, None, false, &shared),
+            handle_activity_detail("agent-conn", "graph", "g-act-1", &shared),
+            handle_activity_graph_cancel("agent-conn", "g-act-1", &shared),
+        ] {
+            assert_eq!(res["status"], "refused");
+            assert_eq!(res["code"], "human_principal_required");
+        }
+
+        // 2) Watermark O(1) humain
+        let wm = handle_activity_list("human-cli", None, None, None, None, None, true, &shared);
+        assert_eq!(wm["status"], "ok");
+        assert_eq!(wm["watermark"]["active_graphs"], 1);
+        assert_eq!(wm["watermark"]["active_tasks"], 1);
+
+        // 3) Liste unifiée : la sous-tâche `aaaa...` NE doit PAS apparaître comme tâche unitaire !
+        let list = handle_activity_list("human-cli", None, None, None, None, Some(10), false, &shared);
+        assert_eq!(list["status"], "ok");
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "2 graphes + 1 tâche unitaire (sous-tâche exclue)");
+        assert!(!items.iter().any(|it| it["id"] == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
+        // Actifs en tête
+        assert_eq!(items[0]["is_active"], true);
+        assert_eq!(items[1]["is_active"], true);
+        assert_eq!(items[2]["is_active"], false);
+
+        // Filtre `kind=graph` + `state=completed` appliqué AVANT `limit=1`
+        let filtered = handle_activity_list(
+            "human-cli",
+            Some("completed"),
+            Some("graph"),
+            None,
+            None,
+            Some(1),
+            false,
+            &shared,
+        );
+        let f_items = filtered["items"].as_array().unwrap();
+        assert_eq!(f_items.len(), 1);
+        assert_eq!(f_items[0]["id"], "g-done-1");
+
+        // 4) Détail graphe : timeline reconstituée déterministe + finished_at dérivé + exit_conditions
+        let det_g = handle_activity_detail("human-cli", "graph", "g-done-1", &shared);
+        assert_eq!(det_g["status"], "ok");
+        assert_eq!(det_g["graph"]["timeline_reconstructed"], true);
+        assert_eq!(det_g["graph"]["finished_at"], now + 20);
+        let tl = det_g["graph"]["timeline"].as_array().unwrap();
+        assert!(tl.len() >= 5);
+        assert_eq!(tl[0]["kind"], "graph_created");
+        assert_eq!(tl.last().unwrap()["kind"], "graph_finished");
+        assert_eq!(det_g["graph"]["steps"][0]["exit_conditions"]["convergence"]["max_iterations"], 3);
+
+        // 5) Détail tâche liée -> expose `graph_link`
+        let det_sub = handle_activity_detail(
+            "human-cli",
+            "task",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            &shared,
+        );
+        assert_eq!(det_sub["status"], "ok");
+        assert_eq!(det_sub["task"]["graph_link"]["graph_id"], "g-act-1");
+
+        // 6) Annulation graphe terminal refusée (`graph_not_active`)
+        let cancel_done = handle_activity_graph_cancel("human-cli", "g-done-1", &shared);
+        assert_eq!(cancel_done["status"], "refused");
+        assert_eq!(cancel_done["code"], "graph_not_active");
+
+        // 7) Annulation graphe actif réussit et passe les étapes en `cancelled`
+        let cancel_ok = handle_activity_graph_cancel("human-cli", "g-act-1", &shared);
+        assert_eq!(cancel_ok["status"], "ok");
+        assert_eq!(cancel_ok["state"], "cancelled");
+        assert!(cancel_ok["cancelled_tasks"].is_u64());
     }
 }

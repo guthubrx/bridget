@@ -7614,11 +7614,11 @@ fn emit_project_warnings(warnings: &[bridget_transport::protocol::ProjectWarning
 // terminal interactif, même borne que l'approbation d'activation le service compagnon.
 // ---------------------------------------------------------------------------
 
-fn send_control_request(request: WrapperToDaemon) -> Result<DaemonToWrapper, String> {
+pub(crate) fn send_control_request(request: WrapperToDaemon) -> Result<DaemonToWrapper, String> {
     send_control_request_within(request, crate::communication::client::DAEMON_BUDGET)
 }
 
-fn send_control_request_within(
+pub(crate) fn send_control_request_within(
     request: WrapperToDaemon,
     budget: std::time::Duration,
 ) -> Result<DaemonToWrapper, String> {

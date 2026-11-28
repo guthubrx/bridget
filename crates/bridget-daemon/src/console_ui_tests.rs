@@ -765,11 +765,260 @@ fn spec310_ui_line_budget_respected() {
         + APP_JS.lines().count()
         + API_JS.lines().count()
         + VIEW_ACCOUNTS_JS.lines().count()
+        + VIEW_ACTIVITY_JS.lines().count()
         + VIEW_MACHINES_JS.lines().count()
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 2600,
-        "budget UI dépassé : {ui_lines} lignes (max 2600 pour 4 onglets)"
+        ui_lines <= 3800,
+        "budget UI dépassé : {ui_lines} lignes (max 3800 pour 5 onglets incluant Activité & Graphes SVG)"
     );
+}
+
+struct FakeActivityBackend {
+    list_payload: Value,
+    watermark_payload: Value,
+    detail_graph_payload: Value,
+    detail_task_standalone: Value,
+    detail_task_in_graph: Value,
+}
+
+impl crate::console_activity::ActivityBackend for FakeActivityBackend {
+    fn call_native(
+        &self,
+        request: bridget_transport::protocol::NativeDelegationRequest,
+    ) -> Result<Value, crate::console_activity::BackendError> {
+        use bridget_transport::protocol::NativeDelegationRequest as R;
+        match request {
+            R::ActivityList {
+                watermark_only: true,
+                ..
+            } => Ok(self.watermark_payload.clone()),
+            R::ActivityList {
+                watermark_only: false,
+                ..
+            } => Ok(self.list_payload.clone()),
+            R::ActivityDetail { kind, id } if kind == "graph" && id == "g-1" => {
+                Ok(self.detail_graph_payload.clone())
+            }
+            R::ActivityDetail { kind, id }
+                if kind == "task" && id == "11111111-1111-4111-8111-111111111111" =>
+            {
+                Ok(self.detail_task_standalone.clone())
+            }
+            R::ActivityDetail { kind, id }
+                if kind == "task" && id == "22222222-2222-4222-8222-222222222222" =>
+            {
+                Ok(self.detail_task_in_graph.clone())
+            }
+            R::ActivityGraphCancel { graph_id } if graph_id == "g-1" => Ok(json!({
+                "version": 1,
+                "status": "ok",
+                "graph_id": "g-1",
+                "state": "cancelled",
+                "cancelled_tasks": 1
+            })),
+            R::ActivityGraphCancel { graph_id } if graph_id == "g-done" => Ok(json!({
+                "status": "refused",
+                "code": "graph_not_active",
+                "message": "Ce graphe est déjà terminé."
+            })),
+            _ => Ok(json!({
+                "status": "refused",
+                "code": "graph_not_found",
+                "message": "Introuvable."
+            })),
+        }
+    }
+
+    fn cancel_standalone_task(
+        &self,
+        task_id: &str,
+        _request_id: &str,
+    ) -> Result<Value, crate::console_activity::BackendError> {
+        Ok(json!({
+            "status": "ok",
+            "task": { "task_id": task_id },
+            "state": "cancelling",
+            "cancel_initiated": true
+        }))
+    }
+}
+
+#[tokio::test]
+async fn spec319_activity_console_routes_auth_cancel_and_xss_guards() {
+    let dir = temp_private_dir("spec319");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let launch_token = uuid::Uuid::new_v4().simple().to_string();
+    let backend = Arc::new(FakeActivityBackend {
+        list_payload: json!({
+            "version": 1,
+            "status": "ok",
+            "now": 1795871000,
+            "watermark": { "token": "boot1:7", "active_graphs": 1, "active_tasks": 1 },
+            "summary": { "active_graphs": 1, "active_tasks": 1, "total_active": 2, "returned": 1 },
+            "items": [{ "kind": "graph", "id": "g-1", "title": "<script>alert(1)</script>", "state": "running", "is_active": true }]
+        }),
+        watermark_payload: json!({
+            "version": 1,
+            "status": "ok",
+            "watermark": { "boot_nonce": "boot1", "generation": 7, "active_graphs": 1, "active_tasks": 1, "token": "boot1:7" }
+        }),
+        detail_graph_payload: json!({
+            "version": 1,
+            "status": "ok",
+            "kind": "graph",
+            "graph": { "graph_id": "g-1", "title": "<script>alert(1)</script>", "state": "running", "is_active": true, "steps": [], "timeline": [] }
+        }),
+        detail_task_standalone: json!({
+            "version": 1,
+            "status": "ok",
+            "kind": "task",
+            "task": { "task_id": "11111111-1111-4111-8111-111111111111", "state": "working", "graph_link": null }
+        }),
+        detail_task_in_graph: json!({
+            "version": 1,
+            "status": "ok",
+            "kind": "task",
+            "task": { "task_id": "22222222-2222-4222-8222-222222222222", "state": "working", "graph_link": { "graph_id": "g-1", "step_id": "dev" } }
+        }),
+    });
+    let state = new_console_state(
+        port,
+        launch_token.clone(),
+        None,
+        None,
+        dir.join("ui-prefs.json"),
+        Duration::from_secs(300),
+    )
+    .with_activity_backend(backend);
+    let router = build_console_router(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // 1) Sans cookie ni jeton -> 401
+    let unauth = raw_http(port, "GET", "/api/activity", &[], None).await;
+    assert_eq!(unauth.status, 401);
+    let unauth_wm = raw_http(port, "GET", "/api/activity/watermark", &[], None).await;
+    assert_eq!(unauth_wm.status, 401);
+
+    // Bootstrap session
+    let boot = raw_http(port, "GET", &format!("/?token={launch_token}"), &[], None).await;
+    assert_eq!(boot.status, 303);
+    let cookie = boot
+        .headers
+        .get("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let origin = format!("http://127.0.0.1:{port}");
+    let auth_get = [
+        ("Cookie", cookie.as_str()),
+        ("X-Bridget-Token", state.client_token_ref()),
+    ];
+    let auth_post = [
+        ("Cookie", cookie.as_str()),
+        ("X-Bridget-Token", state.client_token_ref()),
+        ("Origin", origin.as_str()),
+    ];
+
+    // 2) Asset view + GET list / watermark / detail
+    let js_res = raw_http(port, "GET", "/assets/views/activity.js", &[("Cookie", cookie.as_str())], None).await;
+    assert_eq!(js_res.status, 200);
+    assert!(js_res.body.contains("renderActivityView"));
+    assert!(js_res.body.contains("esc("));
+
+    let list_res = raw_http(port, "GET", "/api/activity?state=active", &auth_get, None).await;
+    assert_eq!(list_res.status, 200);
+    let list_json: Value = serde_json::from_str(&list_res.body).unwrap();
+    assert_eq!(list_json["summary"]["total_active"], 2);
+
+    let wm_res = raw_http(port, "GET", "/api/activity/watermark", &auth_get, None).await;
+    assert_eq!(wm_res.status, 200);
+    let wm_json: Value = serde_json::from_str(&wm_res.body).unwrap();
+    assert_eq!(wm_json["watermark"]["token"], "boot1:7");
+
+    let det_res = raw_http(port, "GET", "/api/activity/detail?kind=graph&id=g-1", &auth_get, None).await;
+    assert_eq!(det_res.status, 200);
+
+    // 3) Validation d'ID invalide -> 400
+    let bad_det = raw_http(port, "GET", "/api/activity/detail?kind=graph&id=../etc", &auth_get, None).await;
+    assert_eq!(bad_det.status, 400);
+
+    // 4) POST /api/activity/cancel sans Origin / CSRF -> refusé (403)
+    let no_origin = raw_http(
+        port,
+        "POST",
+        "/api/activity/cancel",
+        &auth_get,
+        Some(&json!({"kind": "graph", "id": "g-1"}).to_string()),
+    )
+    .await;
+    assert_eq!(no_origin.status, 403);
+
+    // 5) Annulation graphe actif -> 200
+    let cancel_g = raw_http(
+        port,
+        "POST",
+        "/api/activity/cancel",
+        &auth_post,
+        Some(&json!({"kind": "graph", "id": "g-1"}).to_string()),
+    )
+    .await;
+    assert_eq!(cancel_g.status, 200);
+
+    // 6) Annulation graphe déjà terminal -> 409 graph_not_active
+    let cancel_done = raw_http(
+        port,
+        "POST",
+        "/api/activity/cancel",
+        &auth_post,
+        Some(&json!({"kind": "graph", "id": "g-done"}).to_string()),
+    )
+    .await;
+    assert_eq!(cancel_done.status, 409);
+
+    // 7) Annulation sous-tâche appartenant à un graphe -> 409 task_in_graph (P1-6)
+    let cancel_sub = raw_http(
+        port,
+        "POST",
+        "/api/activity/cancel",
+        &auth_post,
+        Some(&json!({"kind": "task", "id": "22222222-2222-4222-8222-222222222222"}).to_string()),
+    )
+    .await;
+    assert_eq!(cancel_sub.status, 409);
+    assert!(cancel_sub.body.contains("task_in_graph"));
+
+    // 8) Annulation tâche unitaire -> 200 via DelegationCancel
+    let cancel_t = raw_http(
+        port,
+        "POST",
+        "/api/activity/cancel",
+        &auth_post,
+        Some(&json!({"kind": "task", "id": "11111111-1111-4111-8111-111111111111"}).to_string()),
+    )
+    .await;
+    assert_eq!(cancel_t.status, 200);
+
+    // 9) UUID non canonique sur kind=task -> 400
+    let bad_uuid = raw_http(
+        port,
+        "POST",
+        "/api/activity/cancel",
+        &auth_post,
+        Some(&json!({"kind": "task", "id": "not-a-uuid"}).to_string()),
+    )
+    .await;
+    assert_eq!(bad_uuid.status, 400);
+
+    // 10) Vérifier l'échappement XSS dans la modale d'annulation (app.js) et dans activity.js
+    assert!(APP_JS.contains("<strong>${esc(title || id)}</strong>"));
+    assert!(!VIEW_ACTIVITY_JS.contains("${g.title}"));
+
+    let _ = fs::remove_dir_all(&dir);
 }

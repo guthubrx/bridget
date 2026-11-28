@@ -262,17 +262,35 @@ impl Store {
         }))
     }
 
-    /// Somme les tokens attestés pour un ensemble de tâches de graphe (`(child_agent_id, child_instance_id)`),
-    /// en lisant en priorité `execution_usage_totals` (via `executions.agent_instance_id`) puis en
-    /// repli `usage_samples` (borné à `observed_at >= since_ts`) si aucune ligne d'exécution n'existe (Spec 316).
-    pub fn sum_task_usage_tokens(
+    /// Retourne les tokens attestés par `child_agent_id` en 1 requête groupée par table
+    /// (`execution_usage_totals` prioritaire via `executions.agent_instance_id`, puis repli
+    /// `usage_samples` pour les agents sans ligne d'exécution). Zéro N+1 (Spec 316 & Spec 319).
+    pub fn usage_map_for_agents(
         &self,
         task_agents: &[(String, Option<String>)],
         since_ts: i64,
-    ) -> Result<bridget_transport::protocol::UsageTokens, StoreError> {
-        let mut totals = bridget_transport::protocol::UsageTokens::default();
+    ) -> Result<std::collections::HashMap<String, bridget_transport::protocol::UsageTokens>, StoreError>
+    {
+        let mut per_agent: std::collections::HashMap<
+            String,
+            bridget_transport::protocol::UsageTokens,
+        > = std::collections::HashMap::new();
         if task_agents.is_empty() {
-            return Ok(totals);
+            return Ok(per_agent);
+        }
+        let mut unique_agents: Vec<(&str, Option<&str>)> = Vec::new();
+        let mut seen_agents = std::collections::BTreeSet::new();
+        for (agent, instance_opt) in task_agents {
+            if agent.is_empty() || !seen_agents.insert(agent.as_str()) {
+                continue;
+            }
+            unique_agents.push((
+                agent.as_str(),
+                instance_opt.as_deref().filter(|s| !s.is_empty()),
+            ));
+        }
+        if unique_agents.is_empty() {
+            return Ok(per_agent);
         }
         let has_exec_totals = self
             .conn
@@ -283,66 +301,125 @@ impl Store {
             )
             .map_err(StoreError::Sqlite)?
             > 0;
-        let mut seen_agents = std::collections::BTreeSet::new();
-        for (agent, instance_opt) in task_agents {
-            if agent.is_empty() || !seen_agents.insert(agent.as_str()) {
-                continue;
+
+        let mut instance_to_agents: std::collections::HashMap<&str, Vec<&str>> =
+            std::collections::HashMap::new();
+        for (agent, inst) in &unique_agents {
+            if let Some(inst_id) = inst {
+                instance_to_agents.entry(*inst_id).or_default().push(*agent);
             }
-            let mut found_exec = false;
-            if has_exec_totals
-                && let Some(instance_id) = instance_opt.as_deref()
-                && !instance_id.is_empty()
-            {
-                let row: (i64, i64, i64, i64, i64) = self
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*),
-                                COALESCE(SUM(u.input_tokens), 0),
-                                COALESCE(SUM(u.output_tokens), 0),
-                                COALESCE(SUM(u.cache_creation_input_tokens), 0),
-                                COALESCE(SUM(u.cache_read_input_tokens), 0)
-                         FROM execution_usage_totals u
-                         JOIN executions e ON e.execution_id = u.execution_id
-                         WHERE e.agent_instance_id = ?1",
-                        [instance_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                    )
+        }
+
+        let mut matched_instances = std::collections::BTreeSet::new();
+        if has_exec_totals && !instance_to_agents.is_empty() {
+            let instance_ids: Vec<&str> = instance_to_agents.keys().copied().collect();
+            for chunk in instance_ids.chunks(200) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT e.agent_instance_id,
+                            COALESCE(SUM(u.input_tokens), 0),
+                            COALESCE(SUM(u.output_tokens), 0),
+                            COALESCE(SUM(u.cache_creation_input_tokens), 0),
+                            COALESCE(SUM(u.cache_read_input_tokens), 0)
+                     FROM execution_usage_totals u
+                     JOIN executions e ON e.execution_id = u.execution_id
+                     WHERE e.agent_instance_id IN ({placeholders})
+                     GROUP BY e.agent_instance_id"
+                );
+                let mut stmt = self.conn.prepare(&sql).map_err(StoreError::Sqlite)?;
+                let mut rows = stmt
+                    .query(rusqlite::params_from_iter(chunk.iter().copied()))
                     .map_err(StoreError::Sqlite)?;
-                if row.0 > 0 {
-                    totals.input_tokens = totals.input_tokens.saturating_add(row.1.max(0) as u64);
-                    totals.output_tokens = totals.output_tokens.saturating_add(row.2.max(0) as u64);
-                    totals.cache_creation_input_tokens = totals
-                        .cache_creation_input_tokens
-                        .saturating_add(row.3.max(0) as u64);
-                    totals.cache_read_input_tokens = totals
-                        .cache_read_input_tokens
-                        .saturating_add(row.4.max(0) as u64);
-                    found_exec = true;
+                while let Some(row) = rows.next().map_err(StoreError::Sqlite)? {
+                    let inst_id: String = row.get(0).map_err(StoreError::Sqlite)?;
+                    let inp = row.get::<_, i64>(1).map_err(StoreError::Sqlite)?.max(0) as u64;
+                    let out = row.get::<_, i64>(2).map_err(StoreError::Sqlite)?.max(0) as u64;
+                    let cw = row.get::<_, i64>(3).map_err(StoreError::Sqlite)?.max(0) as u64;
+                    let cr = row.get::<_, i64>(4).map_err(StoreError::Sqlite)?.max(0) as u64;
+                    if let Some(agents) = instance_to_agents.get(inst_id.as_str()) {
+                        for agent in agents {
+                            let entry = per_agent.entry((*agent).to_string()).or_default();
+                            entry.input_tokens = entry.input_tokens.saturating_add(inp);
+                            entry.output_tokens = entry.output_tokens.saturating_add(out);
+                            entry.cache_creation_input_tokens =
+                                entry.cache_creation_input_tokens.saturating_add(cw);
+                            entry.cache_read_input_tokens =
+                                entry.cache_read_input_tokens.saturating_add(cr);
+                        }
+                    }
+                    matched_instances.insert(inst_id);
                 }
             }
-            if !found_exec {
-                let row: (i64, i64, i64, i64) = self
-                    .conn
-                    .query_row(
-                        "SELECT COALESCE(SUM(input_tokens), 0),
-                                COALESCE(SUM(output_tokens), 0),
-                                COALESCE(SUM(cache_creation_input_tokens), 0),
-                                COALESCE(SUM(cache_read_input_tokens), 0)
-                         FROM usage_samples
-                         WHERE agent = ?1 AND observed_at >= ?2",
-                        params![agent, since_ts],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .map_err(StoreError::Sqlite)?;
-                totals.input_tokens = totals.input_tokens.saturating_add(row.0.max(0) as u64);
-                totals.output_tokens = totals.output_tokens.saturating_add(row.1.max(0) as u64);
-                totals.cache_creation_input_tokens = totals
-                    .cache_creation_input_tokens
-                    .saturating_add(row.2.max(0) as u64);
-                totals.cache_read_input_tokens = totals
-                    .cache_read_input_tokens
-                    .saturating_add(row.3.max(0) as u64);
+        }
+
+        let fallback_agents: Vec<&str> = unique_agents
+            .iter()
+            .filter_map(|(agent, inst)| {
+                let found = inst.is_some_and(|id| matched_instances.contains(id));
+                if found { None } else { Some(*agent) }
+            })
+            .collect();
+        for chunk in fallback_agents.chunks(200) {
+            let placeholders = (2..=chunk.len() + 1)
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT agent,
+                        COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(cache_creation_input_tokens), 0),
+                        COALESCE(SUM(cache_read_input_tokens), 0)
+                 FROM usage_samples
+                 WHERE observed_at >= ?1 AND agent IN ({placeholders})
+                 GROUP BY agent"
+            );
+            let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            params_vec.push(rusqlite::types::Value::Integer(since_ts));
+            for a in chunk {
+                params_vec.push(rusqlite::types::Value::Text((*a).to_string()));
             }
+            let mut stmt = self.conn.prepare(&sql).map_err(StoreError::Sqlite)?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(params_vec))
+                .map_err(StoreError::Sqlite)?;
+            while let Some(row) = rows.next().map_err(StoreError::Sqlite)? {
+                let agent: String = row.get(0).map_err(StoreError::Sqlite)?;
+                let inp = row.get::<_, i64>(1).map_err(StoreError::Sqlite)?.max(0) as u64;
+                let out = row.get::<_, i64>(2).map_err(StoreError::Sqlite)?.max(0) as u64;
+                let cw = row.get::<_, i64>(3).map_err(StoreError::Sqlite)?.max(0) as u64;
+                let cr = row.get::<_, i64>(4).map_err(StoreError::Sqlite)?.max(0) as u64;
+                let entry = per_agent.entry(agent).or_default();
+                entry.input_tokens = entry.input_tokens.saturating_add(inp);
+                entry.output_tokens = entry.output_tokens.saturating_add(out);
+                entry.cache_creation_input_tokens =
+                    entry.cache_creation_input_tokens.saturating_add(cw);
+                entry.cache_read_input_tokens = entry.cache_read_input_tokens.saturating_add(cr);
+            }
+        }
+        Ok(per_agent)
+    }
+
+    /// Somme les tokens attestés pour un ensemble de tâches de graphe (`(child_agent_id, child_instance_id)`),
+    /// en réutilisant `usage_map_for_agents` (zéro N+1, cohérence totale avec `bridget graphs metrics`).
+    pub fn sum_task_usage_tokens(
+        &self,
+        task_agents: &[(String, Option<String>)],
+        since_ts: i64,
+    ) -> Result<bridget_transport::protocol::UsageTokens, StoreError> {
+        let mut totals = bridget_transport::protocol::UsageTokens::default();
+        for entry in self.usage_map_for_agents(task_agents, since_ts)?.values() {
+            totals.input_tokens = totals.input_tokens.saturating_add(entry.input_tokens);
+            totals.output_tokens = totals.output_tokens.saturating_add(entry.output_tokens);
+            totals.cache_creation_input_tokens = totals
+                .cache_creation_input_tokens
+                .saturating_add(entry.cache_creation_input_tokens);
+            totals.cache_read_input_tokens = totals
+                .cache_read_input_tokens
+                .saturating_add(entry.cache_read_input_tokens);
         }
         Ok(totals)
     }
