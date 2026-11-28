@@ -98,6 +98,7 @@ mod accounts_connect;
 mod client_compatibility;
 mod console_activity;
 mod console_admin;
+mod fleet_remove;
 mod console_login;
 mod console_ui;
 mod provider_accounts;

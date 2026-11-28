@@ -1079,6 +1079,14 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             post(crate::console_admin::route_api_machines_repair),
         )
         .route(
+            "/api/machines/remove/preview",
+            post(crate::console_admin::route_api_machines_remove_preview),
+        )
+        .route(
+            "/api/machines/remove/apply",
+            post(crate::console_admin::route_api_machines_remove_apply),
+        )
+        .route(
             "/api/clients/deploy",
             post(crate::console_admin::route_api_clients_deploy),
         )

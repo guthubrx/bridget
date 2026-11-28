@@ -1470,7 +1470,10 @@ pub(crate) async fn route_api_machines_get(
 
         let mut all_machines: BTreeSet<String> = BTreeSet::new();
         all_machines.insert(local_m.clone());
+        // Spec 320 : un hôte SSH absent des registres reste affiché, hors fédération.
+        let mut federation: BTreeSet<String> = BTreeSet::new();
         if let Ok((_, known, _)) = load_fleet_connections_with_machines(reg_override.as_deref()) {
+            federation.extend(known.iter().cloned());
             for m in known {
                 all_machines.insert(m);
             }
@@ -1519,7 +1522,10 @@ pub(crate) async fn route_api_machines_get(
             .collect();
         let mut machines = Vec::new();
         for h in handles {
-            if let Ok(item) = h.join() {
+            if let Ok(mut item) = h.join() {
+                let id = item["machine_id"].as_str().unwrap_or_default().to_owned();
+                item["in_federation"] = json!(federation.contains(&id));
+                item["is_master"] = json!(id == FEDERATION_MASTER);
                 machines.push(item);
             }
         }
@@ -2540,3 +2546,114 @@ pub(crate) async fn route_api_updates_install(
 #[cfg(test)]
 #[path = "console_admin_tests.rs"]
 mod tests;
+
+/// Spec 320 : retrait d'un serveur de la fédération, exécuté sur le maître.
+#[derive(Deserialize)]
+pub(crate) struct MachineRemoveRequest {
+    pub machine_id: String,
+    #[serde(default)]
+    pub confirm: Option<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+}
+
+const FEDERATION_MASTER: &str = "cartae";
+
+/// Exécute `bridget fleet remove-machine` sur le maître : localement si la console
+/// y tourne, sinon par SSH avec le namespace du daemon maître.
+fn run_fleet_remove(args: &[String]) -> Result<Value, String> {
+    let output = if local_machine_name() == FEDERATION_MASTER {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        Command::new(exe).arg("fleet").arg("remove-machine").args(args).stdin(Stdio::null()).output()
+    } else {
+        let quoted = args.iter().map(|a| crate::accounts_connect::sh_quote(a)).collect::<Vec<_>>().join(" ");
+        let cmd = format!("BRIDGET_HOME=\"$HOME/.cache/bridget-core\" \"$HOME/.local/bin/bridget\" fleet remove-machine {quoted}");
+        Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", FEDERATION_MASTER, &cmd])
+            .stdin(Stdio::null())
+            .output()
+    }
+    .map_err(|e| format!("master_unreachable : lancement impossible ({e})"))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let value: Value = serde_json::from_str(text.trim()).map_err(|_| {
+        format!(
+            "master_unreachable : le maître {FEDERATION_MASTER} n'a pas rendu de réponse lisible. Vérifiez qu'il répond en SSH et qu'il exécute Bridget 0.8.54 ou plus récent ; aucune modification n'est confirmée."
+        )
+    })?;
+    match value["error"].as_str() {
+        Some(error) if value["status"] == "error" => Err(error.to_owned()),
+        _ => Ok(value),
+    }
+}
+
+async fn machines_remove(
+    state: ConsoleState,
+    headers: HeaderMap,
+    req: MachineRemoveRequest,
+    apply: bool,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let machine = req.machine_id.trim().to_owned();
+    let sha_ok = req
+        .expected_sha256
+        .as_deref()
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !valid_machine_id(&machine) || (apply && !sha_ok) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "machine_remove_invalid",
+            "Nom de machine ou empreinte invalide.",
+            "Refusé : relancez l'aperçu",
+        );
+    }
+    let mut args = vec![machine, "--json".to_owned()];
+    if apply {
+        args.extend([
+            "--apply".to_owned(),
+            "--confirm".to_owned(),
+            req.confirm.unwrap_or_default().trim().to_owned(),
+            "--expect-sha".to_owned(),
+            req.expected_sha256.unwrap_or_default(),
+        ]);
+    }
+    match tokio::task::spawn_blocking(move || run_fleet_remove(&args)).await {
+        Ok(Ok(value)) => json_with_headers(StatusCode::OK, value),
+        Ok(Err(error)) => {
+            let code = error
+                .split(" : ")
+                .next()
+                .unwrap_or("machine_remove_refused")
+                .to_owned();
+            let status = if code.ends_with("changed") || code.ends_with("busy") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error_response(status, &code, &error, "Refusé : rien n'a été retiré")
+        }
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "machine_remove_interrupted",
+            &e.to_string(),
+            "Résultat incertain : relancez l'aperçu",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_machines_remove_preview(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MachineRemoveRequest>,
+) -> Response {
+    machines_remove(state, headers, req, false).await
+}
+
+pub(crate) async fn route_api_machines_remove_apply(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MachineRemoveRequest>,
+) -> Response {
+    machines_remove(state, headers, req, true).await
+}
