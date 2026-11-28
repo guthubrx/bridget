@@ -425,6 +425,22 @@ fn run_with_args(args: Vec<String>) {
         "restore" => crate::backup::run_restore(&args[2..]),
         "completions" => crate::completions::run(&args[2..]),
         "federate" => crate::federate::run(&args[2..]),
+        "fleet" => match args.get(2).map(String::as_str) {
+            // Spec 320 : sortie JSON sur stdout, y compris le refus, pour la console.
+            Some("remove-machine") => match crate::fleet_remove::run_cli(&args[3..]) {
+                Ok(value) => println!("{value}"),
+                Err(error) => {
+                    println!("{}", serde_json::json!({"status":"error","error":error}));
+                    crate::cli_table::exit(1);
+                }
+            },
+            _ => {
+                eprintln!(
+                    "Usage : bridget fleet remove-machine <machine> [--apply --confirm <machine> --expect-sha <sha>]"
+                );
+                crate::cli_table::exit(2);
+            }
+        },
         "federation" => match args.get(2).map(String::as_str) {
             Some("links") => match crate::sentinel::run_federation_links(&args[3..]) {
                 Ok(value) => println!("{value}"),

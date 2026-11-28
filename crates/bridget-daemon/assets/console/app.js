@@ -527,6 +527,49 @@ function handleOpenSshModal(existing) {
   ]);
 }
 
+// Spec 320 : aperçu sans effet, puis retrait confirmé par le nom exact, exécuté sur le maître.
+async function handleRemoveMachine(id) {
+  openModal(`Retirer ${id} de la fédération`, `<p>Lecture de ce qui sera retiré sur le maître…</p>`, [{ label: "Fermer", onClick: closeModal }]);
+  let plan;
+  try {
+    plan = await apiRequest("/api/machines/remove/preview", { method: "POST", body: JSON.stringify({ machine_id: id }) });
+  } catch (e) {
+    openModal(`Retirer ${id}`, `<p>${esc(e.message)}</p><p>Rien n'a été modifié.</p>`, [{ label: "Fermer", primary: true, onClick: closeModal }]);
+    return;
+  }
+  const r = plan.registry || {};
+  const list = (xs) => (xs && xs.length ? xs.map((x) => `<code>${esc(x)}</code>`).join(", ") : "aucune");
+  const step = { to_remove: "sera retirée", absent: "absente" };
+  const body = `<p>Le serveur <strong>${esc(id)}</strong> quittera la fédération. Bridget ne lui confiera plus de mission. Ses tâches, résultats et fichiers sont conservés ; rien n'est désinstallé sur le serveur.</p>
+    <dl class="kv">
+      <dt>Connexions</dt><dd>${list(r.connections)}</dd>
+      <dt>Agents retirés</dt><dd>${list(r.agent_types_removed)}</dd>
+      <dt>Agents gardés (partagés)</dt><dd>${list(r.agent_types_kept_shared)}</dd>
+      <dt>Travaux lourds</dt><dd>${esc(step[plan.heavy_work?.state] || plan.heavy_work?.state)}</dd>
+      <dt>Liaison SSH</dt><dd>${esc(step[plan.federation?.state] || plan.federation?.state)}</dd>
+    </dl>
+    <div class="field"><label for="removeConfirm">Tapez <strong>${esc(id)}</strong> pour confirmer</label><input id="removeConfirm" type="text" autocomplete="off" /></div>
+    <div id="removeMsg" class="row-sub"></div>`;
+  openModal(`Retirer ${id} de la fédération`, body, [
+    { label: "Annuler", onClick: closeModal },
+    { label: "Retirer définitivement", primary: true, onClick: async () => {
+      const msg = document.getElementById("removeMsg");
+      const confirm = document.getElementById("removeConfirm").value.trim();
+      if (confirm !== id) { msg.textContent = `Tapez exactement « ${id} ».`; return; }
+      msg.textContent = "Retrait en cours sur le maître…";
+      try {
+        const res = await apiRequest("/api/machines/remove/apply", { method: "POST",
+          body: JSON.stringify({ machine_id: id, confirm, expected_sha256: plan.registry_sha256 }) });
+        closeModal();
+        const fed = res.federation || {};
+        showFeedback(fed.state === "stopped_files_kept" ? "warn" : "ok", "✓",
+          `${id} retiré de la fédération. Sauvegarde du registre : ${res.registry_backup}.${fed.action ? " " + fed.action : ""}`);
+        loadMachines();
+      } catch (e) { msg.textContent = `${e.message} Rien n'a été retiré.`; }
+    } },
+  ]);
+}
+
 function handleRepairMachine(machine, repair) {
   if (repair.action === "macos_keychain_unlock_guide") {
     const cmd = `ssh -t ${machine.machine_id} 'security unlock-keychain ~/Library/Keychains/login.keychain-db && security set-keychain-settings ~/Library/Keychains/login.keychain-db'`;
@@ -1104,6 +1147,7 @@ function render() {
       onRepair: handleRepairMachine,
       onDeployClient: handleDeployClient,
       onBatchUpdate: handleBatchUpdateClients,
+      onRemoveMachine: handleRemoveMachine,
     });
     return;
   }

@@ -7,7 +7,7 @@ function esc(value) {
 }
 
 export function renderMachinesView(ctx) {
-  const { data, onAddSsh, onEditSsh, onRepair, onDeployClient, onBatchUpdate } = ctx;
+  const { data, onAddSsh, onEditSsh, onRepair, onDeployClient, onBatchUpdate, onRemoveMachine } = ctx;
   const root = document.getElementById("accountsRoot");
   const banner = document.getElementById("alertBanner");
   if (banner) banner.classList.add("hidden");
@@ -92,6 +92,10 @@ export function renderMachinesView(ctx) {
       }
     }
 
+    // Spec 320 : retrait réservé aux serveurs distants de la fédération, hors maître.
+    const removeBtn = m.in_federation && !m.is_local && !m.is_master
+      ? `<button class="btn danger" type="button" data-remove-m="${esc(m.machine_id)}">Retirer de la fédération</button>`
+      : (m.in_federation === false ? `<span class="badge">Hors fédération · hôte SSH seul</span>` : "");
     const sshBtn = !m.is_local
       ? `<button class="btn subtle" type="button" data-edit-ssh="${esc(m.machine_id)}">SSH</button>`
       : "";
@@ -143,7 +147,7 @@ export function renderMachinesView(ctx) {
           <h2>${esc(m.machine_id)}</h2>
           <span class="machine-meta">${esc(metaParts.join(" · "))}</span>
         </div>
-        <div class="badges">${machineUpdateBtn}${workerBadge}${sshBtn}</div>
+        <div class="badges">${machineUpdateBtn}${workerBadge}${sshBtn}${removeBtn}</div>
       </div>
       ${macNote}
       ${repairs ? `<div class="repair-bar">${repairs}</div>` : ""}
@@ -198,6 +202,9 @@ export function renderMachinesView(ctx) {
       const client = m && m.clients ? m.clients.find((x) => x.id === cid) : null;
       if (m && client) onDeployClient(m, client, mode);
     };
+  }
+  for (const b of root.querySelectorAll("[data-remove-m]")) {
+    b.onclick = () => onRemoveMachine && onRemoveMachine(b.getAttribute("data-remove-m"));
   }
   const addBtn = document.getElementById("primaryActionBtn");
   if (addBtn) addBtn.onclick = () => onAddSsh();
