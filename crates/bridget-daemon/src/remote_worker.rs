@@ -9017,6 +9017,7 @@ impl WorkerRuntime {
                 {
                     Some(match kind.as_str() {
                         "command_missing" => Failure::CommandMissing,
+                        "model_not_accepted" => Failure::ModelNotAccepted,
                         _ => Failure::NegotiationFailed,
                     })
                 }

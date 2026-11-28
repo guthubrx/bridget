@@ -4493,7 +4493,9 @@ fn spawn_managed_session_transport(
                 }
                 if let Some(model) = model_arg {
                     let cli_model = match effort_arg.as_deref() {
-                        Some(effort) if !model.contains('[') && !model.eq_ignore_ascii_case("auto") => {
+                        Some(effort)
+                            if !model.contains('[') && !model.eq_ignore_ascii_case("auto") =>
+                        {
                             format!("{model}[effort={effort}]")
                         }
                         _ => model.clone(),
@@ -4654,6 +4656,8 @@ pub fn launch_managed_acp(
             && (detail.contains("os error 2") || detail.contains("No such file"))
         {
             "command_missing"
+        } else if detail.contains(bridget_transport::acp::MODEL_NOT_ACCEPTED) {
+            "model_not_accepted"
         } else {
             "negotiation_failed"
         };

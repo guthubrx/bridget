@@ -178,6 +178,31 @@ pub(super) fn model_option_account(
     Ok(Some(account))
 }
 
+/// Couples (connexion, modèle) déclarés mais absents d'une liste fraîche du
+/// programme. Sert seulement à ordonner un choix automatique de modèle :
+/// ce n'est ni un refus ni une preuve d'abonnement. O(C*M), une projection.
+pub(super) fn unannounced_models(
+    st: &DaemonState,
+    registry: &AgentRegistry,
+) -> HashSet<(String, String)> {
+    project(st, registry)
+        .iter()
+        .filter(|view| view["status"] == "reported_models")
+        .flat_map(|view| {
+            let connection = view["connection_id"].as_str().unwrap_or_default();
+            view["model_checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|check| check["status"] == "not_announced")
+                .filter_map(move |check| {
+                    Some((connection.to_owned(), check["model"].as_str()?.to_owned()))
+                })
+        })
+        .filter(|(connection, _)| !connection.is_empty())
+        .collect()
+}
+
 pub(super) fn project(st: &DaemonState, registry: &AgentRegistry) -> Vec<Value> {
     project_at(st, registry, unix_timestamp(), Instant::now())
 }

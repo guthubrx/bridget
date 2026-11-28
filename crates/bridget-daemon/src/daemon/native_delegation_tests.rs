@@ -29431,3 +29431,16 @@ fn spec356_connection_dedup_and_auto_admission_invalid_field_diagnostics() {
         assert_eq!(view["detail"]["cause"], expected_cause, "code={code}");
     }
 }
+
+#[test]
+fn spec376_model_not_accepted_start_failure_gives_model_action() {
+    let message = remote_start_error_message("remote_start_failed:model_not_accepted:exit=1")
+        .expect("guidage attendu pour un modèle refusé");
+    assert!(message.starts_with("Choisir un autre modèle"), "{message}");
+    assert!(message.contains("--catalogue --observed"), "{message}");
+    assert!(message.contains("cette tâche"), "{message}");
+    assert_eq!(
+        bridget_transport::protocol::WorkerStartupFailure::ModelNotAccepted.code(),
+        "model_not_accepted"
+    );
+}
