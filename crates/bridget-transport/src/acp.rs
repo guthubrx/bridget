@@ -22,6 +22,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Marqueur fermé : le programme a répondu par une erreur au choix du modèle.
+pub const MODEL_NOT_ACCEPTED: &str = "acp_model_not_accepted";
 #[cfg(test)]
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
 #[cfg(not(test))]
@@ -515,7 +517,18 @@ impl AcpTransport {
                             "configId": "model",
                             "value": model
                         }),
-                    )?;
+                    )
+                    .map_err(|error| match error {
+                        // Une réponse d'erreur du programme, pas une échéance locale.
+                        TransportError::DeliveryFailed(detail)
+                            if !detail.starts_with("timeout ACP") =>
+                        {
+                            TransportError::DeliveryFailed(format!(
+                                "{MODEL_NOT_ACCEPTED} {model}: {detail}"
+                            ))
+                        }
+                        other => other,
+                    })?;
                 } else {
                     let _ = request(
                         &writer,

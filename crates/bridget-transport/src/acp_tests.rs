@@ -2151,6 +2151,42 @@ while read remaining; do :; done
 }
 
 #[test]
+fn spec376_acp_model_refused_by_program_is_reported_as_model_not_accepted() {
+    // agy 1.5.19 : un modèle absent du compte répond -32602 « Unknown model ID ».
+    let script = r#"
+read initialize
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read session
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-session","configOptions":[{"id":"model","type":"select"}]}}'
+read set_model
+echo '{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Unknown model ID: gemini-4-neon-high"}}'
+while read remaining; do :; done
+"#;
+    let error = AcpTransport::spawn_with_session_config(
+        AcpOptions {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            queue_capacity: 2,
+            permissions: "allow".into(),
+            notify_timeout_secs: 2,
+            provider_observation: None,
+        },
+        false,
+        &[],
+        Vec::new(),
+        AcpSessionConfig {
+            model: Some("gemini-4-neon-high".into()),
+            ..AcpSessionConfig::default()
+        },
+    )
+    .err()
+    .expect("le refus du modèle doit faire échouer l'ouverture de session")
+    .to_string();
+    assert!(error.contains(MODEL_NOT_ACCEPTED), "{error}");
+    assert!(error.contains("gemini-4-neon-high"), "{error}");
+}
+
+#[test]
 fn spec325_acp_empty_turn_after_denied_permission_returns_explicit_rejection() {
     let script = r#"
 read initialize

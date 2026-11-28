@@ -10367,6 +10367,23 @@ struct PreparedDispatch {
 /// l'UUID canonique du relais UI. Ne jamais modifier le message : son libellé
 /// reste une donnée métier et historique. Cette translation est strictement
 /// interne au routage et vaut dans les deux sens.
+/// Le routeur n'adresse que des UUID. Un nom affiché reçu tel quel (MCP)
+/// échouait en « agent introuvable » avec un conseil de connexion trompeur :
+/// nommer la vraie cause et, si le profil le connaît, l'UUID à recopier.
+fn display_name_recipient_refusal(st: &DaemonState, target: &str) -> String {
+    let known = crate::agent_profile::AgentProfileStore::open(&st.db_path)
+        .ok()
+        .and_then(|profiles| profiles.agent_id_for_display_name(target).ok().flatten());
+    match known {
+        Some(agent_id) => format!(
+            "Renvoyer ce message avec to=\"{agent_id}\". « {target} » est un nom affiché, pas un identifiant d'agent : la remise exige l'UUID. Rien n'a été envoyé ; ce refus ne dit rien de la connexion de cet agent. Pour un agent d'un autre projet, ajouter aussi cross_project_reason."
+        ),
+        None => format!(
+            "Relire bridget_who (scope=global pour un autre projet), puis renvoyer avec l'UUID de l'agent ou un début d'UUID d'au moins 6 caractères. « {target} » n'est ni un identifiant d'agent ni un nom affiché connu. Rien n'a été envoyé ; ce refus concerne cet envoi."
+        ),
+    }
+}
+
 fn routing_agent_id(agent_id: &str) -> &str {
     if agent_id == UI_HUMAN_SENDER {
         UI_HUMAN_AGENT_ID
@@ -12315,6 +12332,11 @@ fn prepare_dispatch(
         conn_id,
     ) {
         RouterAction::Deliver { target_conn } => target_conn,
+        RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(target))
+            if bridget_core::router::validate_agent_id(&target).is_err() =>
+        {
+            return Err(("routing", display_name_recipient_refusal(st, &target)));
+        }
         RouterAction::Reject(error) => return Err(("routing", error.to_string())),
     };
     Ok(PreparedDispatch {

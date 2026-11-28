@@ -2003,7 +2003,7 @@ pub(crate) fn resolve_name_in_directory<'a>(
     matches.dedup();
     match matches.as_slice() {
         [] => Err(format!(
-            "membre inconnu « {name} » : donner l'UUID de l'agent"
+            "membre inconnu « {name} » : aucun nom ni début d'UUID ne correspond dans l'annuaire. Relire bridget_who (scope=global pour un autre projet), puis donner l'UUID de l'agent. Rien n'a été envoyé."
         )),
         [single] => Ok((*single).to_string()),
         several => Err(format!(

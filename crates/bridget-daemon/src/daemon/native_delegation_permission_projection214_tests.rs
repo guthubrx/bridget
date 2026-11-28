@@ -1841,3 +1841,32 @@ fn claude_catalogue_projects_reported_present_and_sign_in_required_without_fake_
     drop(shared);
     super::tests::cleanup(&config);
 }
+
+#[test]
+fn spec376_declared_model_missing_from_fresh_list_is_reported_unannounced() {
+    use super::super::native_provider_catalogue as catalogue;
+    let (shared, config, _now, _clock) = observed221_fixture();
+    {
+        let mut st = shared.lock().unwrap();
+        let registry = st.registry.clone();
+        assert!(
+            catalogue::unannounced_models(&st, &registry).is_empty(),
+            "m000 est annoncé : rien à écarter"
+        );
+        st.remote_workers
+            .get_mut("local")
+            .unwrap()
+            .catalogues
+            .get_mut("main")
+            .unwrap()
+            .value
+            .models
+            .retain(|model| model.model != "m000");
+        let unannounced = catalogue::unannounced_models(&st, &registry);
+        assert!(
+            unannounced.contains(&("main".to_string(), "m000".to_string())),
+            "{unannounced:?}"
+        );
+    }
+    super::tests::cleanup(&config);
+}

@@ -4025,10 +4025,13 @@ pub enum WorkerStartupFailure {
     NegotiationFailed,
     InvalidStatus,
     ExitedBeforeReady,
+    /// Le programme a refusé le modèle demandé à l'ouverture de session.
+    ModelNotAccepted,
 }
 impl WorkerStartupFailure {
     pub fn code(self) -> &'static str {
         match self {
+            Self::ModelNotAccepted => "model_not_accepted",
             Self::CommandMissing => "command_missing",
             Self::NegotiationFailed => "negotiation_failed",
             Self::InvalidStatus => "invalid_status",

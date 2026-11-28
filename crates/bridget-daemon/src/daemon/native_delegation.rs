@@ -1871,8 +1871,32 @@ fn observe_routing_candidates_for_project(
                 )
             })
             .collect::<HashSet<_>>();
+        // Modèle laissé au choix de Bridget : un modèle absent de la liste
+        // fraîche du programme échoue au démarrage (ex. Antigravity « Unknown
+        // model ID »). On l'écarte du choix tant qu'un candidat annoncé reste ;
+        // un modèle imposé par la demande garde le parcours d'admission habituel.
+        let unannounced = if request.model.is_none() {
+            let set = super::native_provider_catalogue::unannounced_models(&st, &registry);
+            let skipped = |c: &crate::registry::RoutingCandidate| {
+                set.contains(&(c.connection_id.clone(), c.model.clone()))
+            };
+            if plan.candidates.iter().all(skipped) {
+                HashSet::new()
+            } else {
+                set
+            }
+        } else {
+            HashSet::new()
+        };
         for (index, candidate) in plan.candidates.iter().enumerate() {
             let candidate_id = routing_candidate_id(index);
+            if unannounced.contains(&(candidate.connection_id.clone(), candidate.model.clone())) {
+                eprintln!(
+                    "bridget_routing_model_not_announced connection={} model={} candidate={candidate_id}",
+                    candidate.connection_id, candidate.model
+                );
+                continue;
+            }
             let option_account = match super::native_provider_catalogue::model_option_account(
                 &st,
                 &registry,
@@ -6442,6 +6466,11 @@ fn remote_start_error_message(error: &str) -> Option<&'static str> {
             None => detail,
             _ => "",
         };
+        if code == "model_not_accepted" {
+            return Some(
+                "Choisir un autre modèle parmi ceux que le programme annonce pour cette connexion (bridget delegate --catalogue --observed), ou laisser Bridget choisir le modèle. Le programme du fournisseur a refusé le modèle de cette tâche à l’ouverture de session : il n’apparaît pas dans la liste de son compte actuel. Ce constat ne prouve ni quota épuisé ni panne de la machine. Si ce modèle est indispensable, demander à l’utilisateur de vérifier l’abonnement de ce compte. Conserver tâche, clé et fichiers ; ce refus concerne cette tâche, les autres travaux autorisés suivent leur propre état.",
+            );
+        }
         if code == "negotiation_failed" {
             return Some(
                 "Faites lire le diagnostic de démarrage du worker corrélé à cette tâche, commande, instance et génération. La négociation du client a échoué avant la disponibilité native ; le détail exact, notamment une éventuelle échéance thread/start, reste à vérifier dans ce diagnostic. Ce constat ne prouve ni quota ni manque de capacité. Conservez tâche, clé et fichiers ; aucun remplacement avant confirmation de l’arrêt. Les autres travaux autorisés suivent leur propre état.",

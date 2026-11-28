@@ -2613,3 +2613,21 @@ fn spec146_recent_hello_and_negotiated_client_skip_attach_maintenance() {
         "pending-negotiated"
     );
 }
+
+#[test]
+fn spec376_display_name_recipient_refusal_gives_uuid_to_resend() {
+    const HOLDER: &str = "37600000-0000-4000-8000-000000000016";
+    let (state, _root, _peer) = fixture("h376name");
+    let st = state.lock().unwrap();
+    let mut profiles = crate::agent_profile::AgentProfileStore::open(&st.db_path).unwrap();
+    profiles.ensure_agent_ids([HOLDER]).unwrap();
+    profiles
+        .rename_display_name(HOLDER, "bridge1016", |_| false)
+        .unwrap();
+    let known = display_name_recipient_refusal(&st, "bridge1016");
+    assert!(known.starts_with(&format!("Renvoyer ce message avec to=\"{HOLDER}\"")), "{known}");
+    assert!(known.contains("ne dit rien de la connexion"), "{known}");
+    let unknown = display_name_recipient_refusal(&st, "nom-absent-376");
+    assert!(unknown.starts_with("Relire bridget_who (scope=global"), "{unknown}");
+    assert!(unknown.contains("Rien n'a été envoyé"), "{unknown}");
+}

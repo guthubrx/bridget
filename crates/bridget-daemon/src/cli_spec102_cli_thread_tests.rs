@@ -466,3 +466,18 @@ fn spec138_thread_accepts_explicit_reason_outside_exact_body() {
     .unwrap();
     assert!(matches!(parsed, ThreadAction::Post { body, .. } if body == "exact body"));
 }
+
+#[test]
+fn spec376_display_name_resolves_and_unknown_name_points_to_global_directory() {
+    let directory = [
+        ("bridge1016", "11111111-2222-4333-8444-555555555555"),
+        ("autre", "66666666-7777-4888-9999-aaaaaaaaaaaa"),
+    ];
+    assert_eq!(
+        resolve_name_in_directory("bridge1016", directory.iter().copied()).unwrap(),
+        "11111111-2222-4333-8444-555555555555"
+    );
+    let error = resolve_name_in_directory("absent", directory.iter().copied()).unwrap_err();
+    assert!(error.contains("scope=global"), "{error}");
+    assert!(error.contains("Rien n'a été envoyé"), "{error}");
+}
