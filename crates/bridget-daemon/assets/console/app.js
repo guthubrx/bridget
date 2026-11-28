@@ -111,6 +111,7 @@ function closeModal() {
   }
   stopLoginPolling();
   closeLoginPopup();
+  if (loginCtx.abort) { const abort = loginCtx.abort; loginCtx.abort = null; abort(); }
   if (loginCtx.running && loginCtx.sessionId) {
     const sid = loginCtx.sessionId;
     loginCtx.running = false;
@@ -136,13 +137,8 @@ function openAuthPopup(url) {
   return p;
 }
 
-async function handleLogin(conn, logoutFirst, enableOnSuccess) {
-  stopLoginPolling();
-  closeLoginPopup();
-  loginCtx = { sessionId: null, pollTimer: null, offset: 0, authUrl: null, deviceCode: null, popup: null, running: true };
-  const popup = openAuthPopup("about:blank");
-  const title = `${logoutFirst ? "Changer de compte" : "Connexion"} · ${conn.account_label || conn.engine} (${conn.machine_id})`;
-  const body = `<div id="loginBanner" class="login-banner"><strong>Préparation de la session…</strong>Démarrage de la connexion sur ${esc(conn.machine_id)}.</div>
+function loginWidgetsHtml(conn) {
+  return `<div id="loginBanner" class="login-banner"><strong>Préparation de la session…</strong>Démarrage de la connexion sur ${esc(conn.machine_id)}.</div>
     <div id="loginDeviceBox" class="device-code-box hidden">
       <div class="device-code-meta"><span>Code à usage unique à saisir dans la fenêtre OpenAI</span><strong id="loginDeviceCode" class="device-code-value"></strong></div>
       <button class="btn primary" type="button" id="copyDeviceCodeBtn">Copier le code</button>
@@ -153,161 +149,242 @@ async function handleLogin(conn, logoutFirst, enableOnSuccess) {
       <button class="btn primary" type="button" id="sendCodeBtn">Envoyer</button>
     </div>
     <details id="loginLogDetails" class="tech-log"><summary>Journal technique</summary><pre id="loginLog" class="log-pre"></pre></details>`;
-  openModal(title, body, [
-    { label: "Annuler", onClick: closeModal },
-  ]);
+}
 
-  const setBanner = (cls, heading, sub) => {
-    const el = document.getElementById("loginBanner");
-    if (!el) return;
-    el.className = `login-banner${cls ? ` ${cls}` : ""}`;
-    el.innerHTML = `<strong>${esc(heading)}</strong>${esc(sub)}`;
-  };
-  const setFootDone = () => {
-    const foot = document.getElementById("modalFoot");
-    if (!foot) return;
-    foot.innerHTML = "";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn primary";
-    btn.textContent = "Fermer";
-    btn.onclick = closeModal;
-    foot.appendChild(btn);
-  };
+function setLoginBanner(cls, heading, sub) {
+  const el = document.getElementById("loginBanner");
+  if (!el) return;
+  el.className = `login-banner${cls ? ` ${cls}` : ""}`;
+  el.innerHTML = `<strong>${esc(heading)}</strong>${esc(sub)}`;
+}
 
-  try {
-    const started = await apiRequest("/api/login/start", {
-      method: "POST",
-      body: JSON.stringify({
-        connection_id: conn.connection_id,
-        machine_id: conn.machine_id,
-        logout_first: Boolean(logoutFirst),
-        enable_on_success: Boolean(enableOnSuccess),
-        open_in_browser: !popup,
-      }),
-    });
-    loginCtx.sessionId = started.session_id;
-    const openBtn = document.getElementById("openAuthUrlBtn");
-    if (openBtn) openBtn.onclick = () => { if (loginCtx.authUrl) openAuthPopup(loginCtx.authUrl); };
-    const copyDeviceBtn = document.getElementById("copyDeviceCodeBtn");
-    if (copyDeviceBtn) {
-      copyDeviceBtn.onclick = async () => {
-        if (!loginCtx.deviceCode) return;
+function setModalFootClose() {
+  const foot = document.getElementById("modalFoot");
+  if (!foot) return;
+  foot.innerHTML = "";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn primary";
+  btn.textContent = "Fermer";
+  btn.onclick = closeModal;
+  foot.appendChild(btn);
+}
+
+// Déroule une session de connexion dans les widgets `login*` de la fenêtre ouverte.
+// `keepPopup` garde la fenêtre OAuth ouverte pour la machine suivante d'un lot.
+function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false } = {}) {
+  stopLoginPolling();
+  const popup = loginCtx.popup && !loginCtx.popup.closed ? loginCtx.popup : null;
+  loginCtx = { sessionId: null, pollTimer: null, offset: 0, authUrl: null, deviceCode: null, popup, running: true, abort: null };
+  return new Promise(async (resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      loginCtx.abort = null;
+      resolve(result);
+    };
+    loginCtx.abort = () => finish({ ok: false, cancelled: true, state: "Annulé" });
+    try {
+      const started = await apiRequest("/api/login/start", {
+        method: "POST",
+        body: JSON.stringify({
+          connection_id: conn.connection_id,
+          machine_id: conn.machine_id,
+          logout_first: Boolean(logoutFirst),
+          enable_on_success: Boolean(enableOnSuccess),
+          open_in_browser: !(loginCtx.popup && !loginCtx.popup.closed),
+        }),
+      });
+      if (settled) {
+        apiRequest("/api/login/cancel", { method: "POST", body: JSON.stringify({ session_id: started.session_id }) }).catch(() => {});
+        return;
+      }
+      loginCtx.sessionId = started.session_id;
+      const openBtn = document.getElementById("openAuthUrlBtn");
+      if (openBtn) openBtn.onclick = () => { if (loginCtx.authUrl) openAuthPopup(loginCtx.authUrl); };
+      const copyDeviceBtn = document.getElementById("copyDeviceCodeBtn");
+      if (copyDeviceBtn) {
+        copyDeviceBtn.onclick = async () => {
+          if (!loginCtx.deviceCode) return;
+          try {
+            await navigator.clipboard.writeText(loginCtx.deviceCode);
+            copyDeviceBtn.textContent = "Code copié ✓";
+            setTimeout(() => { if (copyDeviceBtn) copyDeviceBtn.textContent = "Copier le code"; }, 2000);
+          } catch {
+            const codeEl = document.getElementById("loginDeviceCode");
+            if (codeEl && window.getSelection) {
+              const r = document.createRange();
+              r.selectNodeContents(codeEl);
+              const sel = window.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(r);
+            }
+          }
+        };
+      }
+      const sendBtn = document.getElementById("sendCodeBtn");
+      const inputEl = document.getElementById("loginCodeInput");
+      const sendCode = async () => {
+        if (!loginCtx.sessionId || !inputEl || !inputEl.value.trim()) return;
+        const text = inputEl.value;
+        inputEl.value = "";
         try {
-          await navigator.clipboard.writeText(loginCtx.deviceCode);
-          copyDeviceBtn.textContent = "Code copié ✓";
-          setTimeout(() => { if (copyDeviceBtn) copyDeviceBtn.textContent = "Copier le code"; }, 2000);
-        } catch {
-          const codeEl = document.getElementById("loginDeviceCode");
-          if (codeEl && window.getSelection) {
-            const r = document.createRange();
-            r.selectNodeContents(codeEl);
-            const sel = window.getSelection();
-            sel.removeAllRanges();
-            sel.addRange(r);
-          }
-        }
+          await apiRequest("/api/login/input", { method: "POST", body: JSON.stringify({ session_id: loginCtx.sessionId, text }) });
+          setLoginBanner("", "Code envoyé…", "Validation en cours sur la machine cible.");
+        } catch (e) { setLoginBanner("err", "Envoi impossible", e.message); }
       };
-    }
-    const sendBtn = document.getElementById("sendCodeBtn");
-    const inputEl = document.getElementById("loginCodeInput");
-    const sendCode = async () => {
-      if (!loginCtx.sessionId || !inputEl || !inputEl.value.trim()) return;
-      const text = inputEl.value;
-      inputEl.value = "";
-      try {
-        await apiRequest("/api/login/input", { method: "POST", body: JSON.stringify({ session_id: loginCtx.sessionId, text }) });
-        setBanner("", "Code envoyé…", "Validation en cours sur la machine cible.");
-      } catch (e) { setBanner("err", "Envoi impossible", e.message); }
-    };
-    if (sendBtn) sendBtn.onclick = sendCode;
-    if (inputEl) inputEl.onkeydown = (ev) => { if (ev.key === "Enter") sendCode(); };
+      if (sendBtn) sendBtn.onclick = sendCode;
+      if (inputEl) inputEl.onkeydown = (ev) => { if (ev.key === "Enter") sendCode(); };
 
-    const poll = async () => {
-      if (!loginCtx.sessionId) return;
-      try {
-        const res = await apiRequest(`/api/login/poll?session=${encodeURIComponent(loginCtx.sessionId)}&offset=${loginCtx.offset}`);
-        loginCtx.offset = res.next_offset || loginCtx.offset;
-        if (res.chunk) {
-          const pre = document.getElementById("loginLog");
-          if (pre) { pre.textContent += res.chunk; pre.scrollTop = pre.scrollHeight; }
-        }
-        if (res.auth_url && res.auth_url !== loginCtx.authUrl) {
-          loginCtx.authUrl = res.auth_url;
-          if (loginCtx.popup && !loginCtx.popup.closed) {
-            try { loginCtx.popup.location.href = loginCtx.authUrl; loginCtx.popup.focus(); } catch {}
+      const poll = async () => {
+        if (!loginCtx.sessionId || settled) return;
+        try {
+          const res = await apiRequest(`/api/login/poll?session=${encodeURIComponent(loginCtx.sessionId)}&offset=${loginCtx.offset}`);
+          if (settled) return;
+          loginCtx.offset = res.next_offset || loginCtx.offset;
+          if (res.chunk) {
+            const pre = document.getElementById("loginLog");
+            if (pre) { pre.textContent += res.chunk; pre.scrollTop = pre.scrollHeight; }
           }
-          const urlRow = document.getElementById("loginUrlRow");
-          if (urlRow) urlRow.classList.remove("hidden");
-          const isDeviceFlow = Boolean(res.device_code) || res.auth_url.includes("/device");
-          const needsCode = res.engine !== "codex" && res.engine !== "cursor";
-          const codeBox = document.getElementById("loginCodeBox");
-          if (codeBox) codeBox.classList.toggle("hidden", !needsCode);
-          if (isDeviceFlow) {
-            setBanner(
-              "",
-              "Validez dans la fenêtre ouverte avec le code ci-dessous",
-              "Copiez le code à usage unique et collez-le sur la page OpenAI pour finaliser la connexion."
-            );
-          } else {
-            setBanner(
-              "",
-              needsCode ? "Validez dans la fenêtre ouverte puis cliquez « Copier »" : "Validez dans la fenêtre ouverte",
-              needsCode ? "Dès que vous copiez le code, Bridget l'envoie automatiquement (ou collez-le ci-dessous)." : "La redirection navigateur est automatique pour cette connexion."
-            );
+          if (res.auth_url && res.auth_url !== loginCtx.authUrl) {
+            loginCtx.authUrl = res.auth_url;
+            if (loginCtx.popup && !loginCtx.popup.closed) {
+              try { loginCtx.popup.location.href = loginCtx.authUrl; loginCtx.popup.focus(); } catch {}
+            }
+            const urlRow = document.getElementById("loginUrlRow");
+            if (urlRow) urlRow.classList.remove("hidden");
+            const isDeviceFlow = Boolean(res.device_code) || res.auth_url.includes("/device");
+            const needsCode = res.engine !== "codex" && res.engine !== "cursor";
+            const codeBox = document.getElementById("loginCodeBox");
+            if (codeBox) codeBox.classList.toggle("hidden", !needsCode);
+            if (isDeviceFlow) {
+              setLoginBanner("", `Validez dans la fenêtre ouverte avec le code ci-dessous (${conn.machine_id})`, "Copiez le code à usage unique et collez-le sur la page OpenAI pour finaliser la connexion.");
+            } else {
+              setLoginBanner(
+                "",
+                needsCode ? `Validez dans la fenêtre ouverte puis cliquez « Copier » (${conn.machine_id})` : `Validez dans la fenêtre ouverte (${conn.machine_id})`,
+                needsCode ? "Dès que vous copiez le code, Bridget l'envoie automatiquement à cette machine (ou collez-le ci-dessous)." : "La redirection navigateur est automatique pour cette connexion."
+              );
+            }
           }
-        }
-        if (res.device_code && res.device_code !== loginCtx.deviceCode) {
-          loginCtx.deviceCode = res.device_code;
-          const deviceBox = document.getElementById("loginDeviceBox");
-          const deviceCodeEl = document.getElementById("loginDeviceCode");
-          if (deviceCodeEl) deviceCodeEl.textContent = res.device_code;
-          if (deviceBox) deviceBox.classList.remove("hidden");
-          setBanner(
-            "",
-            "Validez dans la fenêtre ouverte avec le code ci-dessous",
-            "Copiez le code à usage unique et collez-le sur la page OpenAI pour finaliser la connexion."
-          );
-        }
-        if (res.running && res.code_auto_sent) {
-          closeLoginPopup();
-          setBanner("", "Code détecté et envoyé automatiquement", "Finalisation de la session sur le serveur…");
-          const codeBox = document.getElementById("loginCodeBox");
-          if (codeBox) codeBox.classList.add("hidden");
-        }
-        if (!res.running) {
-          loginCtx.running = false;
-          stopLoginPolling();
-          closeLoginPopup();
-          const urlRow = document.getElementById("loginUrlRow");
-          const codeBox = document.getElementById("loginCodeBox");
-          const deviceBox = document.getElementById("loginDeviceBox");
-          if (urlRow) urlRow.classList.add("hidden");
-          if (codeBox) codeBox.classList.add("hidden");
-          if (deviceBox) deviceBox.classList.add("hidden");
-          setFootDone();
-          if (res.exit_code === 0) {
-            const who = res.logged_in_as ? `Compte connecté : ${res.logged_in_as}.` : "Session enregistrée et prête à l'emploi.";
-            const extra = res.auto_enabled ? " Le nouveau compte dédié a été activé." : "";
-            setBanner("ok", "✓ Connexion réussie", who + extra);
-          } else {
-            setBanner("err", `✕ Connexion interrompue (code ${res.exit_code})`, "Ouvrez le journal technique ci-dessous pour voir le détail.");
-            const det = document.getElementById("loginLogDetails");
-            if (det) det.open = true;
+          if (res.device_code && res.device_code !== loginCtx.deviceCode) {
+            loginCtx.deviceCode = res.device_code;
+            const deviceBox = document.getElementById("loginDeviceBox");
+            const deviceCodeEl = document.getElementById("loginDeviceCode");
+            if (deviceCodeEl) deviceCodeEl.textContent = res.device_code;
+            if (deviceBox) deviceBox.classList.remove("hidden");
+            setLoginBanner("", `Validez dans la fenêtre ouverte avec le code ci-dessous (${conn.machine_id})`, "Copiez le code à usage unique et collez-le sur la page OpenAI pour finaliser la connexion.");
           }
-          loadStatus();
-          if (state.activeView === "usage") loadUsage(true, true);
-        }
-      } catch {}
-    };
-    loginCtx.pollTimer = setInterval(poll, 800);
-    poll();
-  } catch (e) {
-    loginCtx.running = false;
-    closeLoginPopup();
-    setBanner("err", "Impossible de démarrer la connexion", e.message);
-    setFootDone();
+          if (res.running && res.code_auto_sent) {
+            if (!keepPopup) closeLoginPopup();
+            setLoginBanner("", "Code détecté et envoyé automatiquement", `Finalisation de la session sur ${conn.machine_id}…`);
+            const codeBox = document.getElementById("loginCodeBox");
+            if (codeBox) codeBox.classList.add("hidden");
+          }
+          if (!res.running) {
+            loginCtx.running = false;
+            stopLoginPolling();
+            if (!keepPopup) closeLoginPopup();
+            for (const id of ["loginUrlRow", "loginCodeBox", "loginDeviceBox"]) {
+              const el = document.getElementById(id);
+              if (el) el.classList.add("hidden");
+            }
+            const ok = res.exit_code === 0;
+            if (!ok) {
+              const det = document.getElementById("loginLogDetails");
+              if (det) det.open = true;
+            }
+            finish({ ok, exitCode: res.exit_code, who: res.logged_in_as || null, autoEnabled: Boolean(res.auto_enabled), state: ok ? "OK" : `code ${res.exit_code}` });
+          }
+        } catch {}
+      };
+      loginCtx.pollTimer = setInterval(poll, 800);
+      poll();
+    } catch (e) {
+      loginCtx.running = false;
+      if (!keepPopup) closeLoginPopup();
+      setLoginBanner("err", "Impossible de démarrer la connexion", e.message);
+      finish({ ok: false, state: e.message || "Refusé" });
+    }
+  });
+}
+
+async function handleLogin(conn, logoutFirst, enableOnSuccess) {
+  stopLoginPolling();
+  closeLoginPopup();
+  loginCtx = { sessionId: null, pollTimer: null, offset: 0, authUrl: null, deviceCode: null, popup: null, running: true, abort: null };
+  openAuthPopup("about:blank");
+  const title = `${logoutFirst ? "Changer de compte" : "Connexion"} · ${conn.account_label || conn.engine} (${conn.machine_id})`;
+  openModal(title, loginWidgetsHtml(conn), [{ label: "Annuler", onClick: closeModal }]);
+  const res = await runLoginSession(conn, logoutFirst, enableOnSuccess);
+  if (res.cancelled) return;
+  setModalFootClose();
+  if (res.ok) {
+    const who = res.who ? `Compte connecté : ${res.who}.` : "Session enregistrée et prête à l'emploi.";
+    const extra = res.autoEnabled ? " Le nouveau compte dédié a été activé." : "";
+    setLoginBanner("ok", "✓ Connexion réussie", who + extra);
+  } else if (res.exitCode !== undefined) {
+    setLoginBanner("err", `✕ Connexion interrompue (code ${res.exitCode})`, "Ouvrez le journal technique ci-dessous pour voir le détail.");
   }
+  loadStatus();
+  if (state.activeView === "usage") loadUsage(true, true);
+}
+
+// Connexion groupée : une seule fenêtre OAuth, machines traitées l'une après l'autre.
+// L'ordre séquentiel garantit que le code copié depuis la page du fournisseur
+// part vers la bonne machine (un code ne porte pas l'identité de son serveur).
+async function handleBatchLogin(conns) {
+  if (!conns || !conns.length) return;
+  if (conns.length === 1) {
+    const c = conns[0];
+    handleLogin(c, c.auth_state === "authenticated", false);
+    return;
+  }
+  stopLoginPolling();
+  closeLoginPopup();
+  loginCtx = { sessionId: null, pollTimer: null, offset: 0, authUrl: null, deviceCode: null, popup: null, running: false, abort: null };
+  openAuthPopup("about:blank");
+  let cancelled = false;
+  batchCancelHook = () => { cancelled = true; };
+  const listHtml = conns.map((c, idx) =>
+    `<div class="batch-item" id="blItem${idx}"><span><strong>${esc(c.machine_id)}</strong> · ${esc(c.account_label || c.engine)}${c.account_email ? ` <span class="row-sub">(${esc(c.account_email)})</span>` : ""}</span><span class="row-sub" id="blStat${idx}">En attente</span></div>`
+  ).join("");
+  const body = `<p>Une seule fenêtre de connexion s'ouvre. Bridget y charge chaque machine à son tour : validez le compte, cliquez « Copier » sur la page du fournisseur, puis la machine suivante s'affiche.</p>
+    <div class="batch-list">${listHtml}</div>
+    <div id="batchLoginWidgets"></div>`;
+  openModal(`Connexion groupée · ${conns.length} comptes`, body, [{ label: "Annuler", onClick: closeModal }]);
+  let okCount = 0;
+  const failures = [];
+  for (let i = 0; i < conns.length; i += 1) {
+    if (cancelled) break;
+    const c = conns[i];
+    const holder = document.getElementById("batchLoginWidgets");
+    if (holder) holder.innerHTML = loginWidgetsHtml(c);
+    const row = document.getElementById(`blItem${i}`);
+    const st = document.getElementById(`blStat${i}`);
+    if (row) row.classList.add("running");
+    if (st) st.innerHTML = `<span class="spinner" aria-hidden="true"></span> En cours (${i + 1}/${conns.length})…`;
+    const r = await runLoginSession(c, c.auth_state === "authenticated", false, { keepPopup: true });
+    if (r.cancelled || cancelled) break;
+    if (row) { row.classList.remove("running"); row.classList.add(r.ok ? "done" : "err"); }
+    if (st) st.textContent = r.ok ? `✓ ${r.who || "Connecté"}` : `✕ ${r.state}`;
+    if (r.ok) okCount += 1; else failures.push(c.machine_id);
+  }
+  batchCancelHook = null;
+  closeLoginPopup();
+  if (cancelled) { loadStatus(); return; }
+  const holder = document.getElementById("batchLoginWidgets");
+  if (holder) holder.innerHTML = `<div id="loginBanner" class="login-banner"></div>`;
+  setModalFootClose();
+  if (failures.length === 0) {
+    setLoginBanner("ok", `✓ ${okCount}/${conns.length} connexions réussies`, "Les comptes sont enregistrés sur chaque machine.");
+  } else {
+    setLoginBanner("warn", `▲ ${okCount}/${conns.length} connexions réussies`, `Échec sur : ${failures.join(", ")}. Relancez ces lignes seules pour voir leur journal.`);
+  }
+  showFeedback(failures.length ? "warn" : "ok", failures.length ? "▲" : "✓", `Connexion groupée : ${okCount}/${conns.length} réussies.`);
+  loadStatus();
+  if (state.activeView === "usage") loadUsage(true, true);
 }
 
 function handleOpenPrepare() {
@@ -1050,6 +1127,7 @@ function render() {
     activeView: state.activeView,
     onSelectView: selectView,
     onLogin: handleLogin,
+    onBatchLogin: handleBatchLogin,
     onTogglePreview: handleTogglePreview,
     onShowCli: handleShowCli,
   });
