@@ -8874,6 +8874,34 @@ fn handle_with_fact_inner(
             let result = super::native_graphs::handle_metrics_policy(conn, update, run_now, state);
             DaemonToWrapper::NativeDelegationResult { result }
         }
+        NativeDelegationRequest::ActivityList {
+            state: state_filter,
+            kind,
+            engine,
+            project,
+            limit,
+            watermark_only,
+        } => {
+            let result = super::native_graphs::handle_activity_list(
+                conn,
+                state_filter.as_deref(),
+                kind.as_deref(),
+                engine.as_deref(),
+                project.as_deref(),
+                limit,
+                watermark_only,
+                state,
+            );
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
+        NativeDelegationRequest::ActivityDetail { kind, id } => {
+            let result = super::native_graphs::handle_activity_detail(conn, &kind, &id, state);
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
+        NativeDelegationRequest::ActivityGraphCancel { graph_id } => {
+            let result = super::native_graphs::handle_activity_graph_cancel(conn, &graph_id, state);
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
         other => {
             let request = other;
             return handle_with_fact_inner_core(
@@ -13349,7 +13377,10 @@ fn handle_locked_with_remote_proof(
         | NativeDelegationRequest::GraphStatus { .. }
         | NativeDelegationRequest::GraphCancel { .. }
         | NativeDelegationRequest::GraphMetrics { .. }
-        | NativeDelegationRequest::GraphMetricsPolicy { .. } => {
+        | NativeDelegationRequest::GraphMetricsPolicy { .. }
+        | NativeDelegationRequest::ActivityList { .. }
+        | NativeDelegationRequest::ActivityDetail { .. }
+        | NativeDelegationRequest::ActivityGraphCancel { .. } => {
             unreachable!()
         }
     }
