@@ -443,6 +443,18 @@ fn validate_routing_source(request: &AutoDelegateV2) -> Result<(), String> {
     crate::lifecycle::validate_source_base(&routing_source_base(request))
 }
 
+/// Commit produit par une tâche productrice déjà attestée par un graphe sur un
+/// worker distant (absent du dépôt source du parent). Utilisé uniquement en interne
+/// par `native_graphs` pour valider la base source d'origine sur l'hôte parent
+/// tout en laissant le worker producteur attester et matérialiser `produced_commit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GraphProducerCommitSource {
+    pub machine_id: String,
+    pub project_id: String,
+    pub origin_base_commit: Option<String>,
+    pub produced_commit: String,
+}
+
 fn routing_source_base(request: &AutoDelegateV2) -> bridget_transport::protocol::WorkerSourceBase {
     bridget_transport::protocol::WorkerSourceBase {
         cwd: request.cwd.clone(),
@@ -452,15 +464,53 @@ fn routing_source_base(request: &AutoDelegateV2) -> bridget_transport::protocol:
     }
 }
 
+pub(super) fn routing_source_base_for_validation(
+    request: &AutoDelegateV2,
+    producer_source: Option<&GraphProducerCommitSource>,
+) -> Option<bridget_transport::protocol::WorkerSourceBase> {
+    let mut source = routing_source_base(request);
+    let Some(ps) = producer_source else {
+        return Some(source);
+    };
+    if request.machine_id.as_deref() != Some(ps.machine_id.as_str())
+        || request.expected_base_commit.as_deref() != Some(ps.produced_commit.as_str())
+    {
+        return Some(source);
+    }
+    let Some(origin_commit) = ps.origin_base_commit.as_ref() else {
+        return None;
+    };
+    source.expected_base_commit = Some(origin_commit.clone());
+    if let Some(WorkspaceRequest::Worktree { base_ref, .. }) = &mut source.workspace {
+        *base_ref = Some(origin_commit.clone());
+    }
+    Some(source)
+}
+
+pub(super) fn skip_project_preparation_for_producer(
+    request: &AutoDelegateV2,
+    machine: &str,
+    project_id: Option<&str>,
+    producer_source: Option<&GraphProducerCommitSource>,
+) -> bool {
+    producer_source.is_some_and(|ps| {
+        ps.machine_id == machine
+            && project_id == Some(ps.project_id.as_str())
+            && request.expected_base_commit.as_deref() == Some(ps.produced_commit.as_str())
+    })
+}
+
 /// Le chemin appartient à la machine du parent attesté. Jamais au disque
 /// homonyme du coordinateur. La preuve distante est liée à la commande active.
-fn validate_routing_parent_source(
+fn validate_routing_parent_source_with_producer(
     conn: &str,
     request: &AutoDelegateV2,
     attested: Option<&bridget_transport::protocol::ProviderPermissions>,
     state: &Arc<Mutex<DaemonState>>,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> Result<(), String> {
     use bridget_transport::protocol::*;
+    let validation_source = routing_source_base_for_validation(request, producer_source);
     let remote = {
         let st = state.lock().recover_poison();
         let (owner, instance) =
@@ -500,19 +550,22 @@ fn validate_routing_parent_source(
                 .ok_or("permission_attestation_unavailable")?;
             (owner, parent)
         };
-        if let Some((_, error)) = super::origin_proof::sources(
-            state,
-            &owner,
-            &parent,
-            Some(routing_source_base(request)),
-            None,
-        )? {
+        if let Some((_, error)) =
+            super::origin_proof::sources(state, &owner, &parent, validation_source.clone(), None)?
+        {
+            if validation_source.is_none() {
+                crate::lifecycle::source_root(&parent, Path::new(&request.cwd))?;
+            }
             return error.map_or(Ok(()), Err);
         }
-        return crate::lifecycle::validate_parent_source_base(
-            &parent,
-            &routing_source_base(request),
-        );
+        return match validation_source.as_ref() {
+            Some(source) => crate::lifecycle::validate_parent_source_base(&parent, source),
+            None => crate::lifecycle::source_root(&parent, Path::new(&request.cwd)).map(|_| ()),
+        };
+    };
+    let Some(source) = validation_source else {
+        crate::lifecycle::source_root(&parent, Path::new(&request.cwd))?;
+        return Ok(());
     };
     let response = remote_worker_roundtrip(
         state,
@@ -520,7 +573,7 @@ fn validate_routing_parent_source(
         &command,
         WorkerRequestOperation::ParentSourceProof {
             parent: parent.clone(),
-            source: routing_source_base(request),
+            source,
         },
         Instant::now() + Duration::from_secs(30),
     )
@@ -1044,13 +1097,15 @@ fn routing_project_mapping(
 
 /// Préparation d'infrastructure depuis le parent attesté, sans dépendance T3.
 /// Aucun mutex du daemon pendant Git/SSH. Les droits seront encore relus avant lancement.
-fn prepare_routing_projects(
+#[allow(clippy::too_many_arguments)]
+fn prepare_routing_projects_with_producer(
     conn: &str,
     request: &AutoDelegateV2,
     plan: &mut RoutingAdmissionPlan,
     attested: Option<&bridget_transport::protocol::ProviderPermissions>,
     thread: Option<&str>,
     state: &Arc<Mutex<DaemonState>>,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> Result<(), String> {
     let (registry, host, origin_host, owner, parent) = {
         let st = state.lock().recover_poison();
@@ -1157,6 +1212,16 @@ fn prepare_routing_projects(
                 continue;
             }
         };
+        // Un commit produit sur ce worker dans ce graphe y existe déjà avec son mapping :
+        // ne pas demander à l'hôte parent (qui n'a pas ce commit) de le pousser.
+        if skip_project_preparation_for_producer(
+            request,
+            &machine,
+            project_id.as_deref(),
+            producer_source,
+        ) {
+            continue;
+        }
         targets.push((machine, project_id));
     }
     if targets.len() <= 1 {
@@ -1754,12 +1819,24 @@ fn identified_workload_requirements(
 
 /// O(C+P) hors probes groupés et gardes natives ; aucune réservation ni Task.
 /// Les refus d'une sonde ne deviennent pas des candidats inconnus admissibles.
+#[cfg_attr(not(test), allow(dead_code))]
 fn observe_routing_candidates(
     conn: &str,
     request: &AutoDelegateV2,
     plan: &mut RoutingAdmissionPlan,
     attested: Option<&bridget_transport::protocol::ProviderPermissions>,
     state: &Arc<Mutex<DaemonState>>,
+) -> Result<(), String> {
+    observe_routing_candidates_with_producer(conn, request, plan, attested, state, None)
+}
+
+fn observe_routing_candidates_with_producer(
+    conn: &str,
+    request: &AutoDelegateV2,
+    plan: &mut RoutingAdmissionPlan,
+    attested: Option<&bridget_transport::protocol::ProviderPermissions>,
+    state: &Arc<Mutex<DaemonState>>,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> Result<(), String> {
     observe_routing_candidates_for_project(
         conn,
@@ -1768,6 +1845,7 @@ fn observe_routing_candidates(
         attested,
         state,
         request.project_id.as_deref(),
+        producer_source,
     )
 }
 
@@ -1780,6 +1858,7 @@ fn observe_routing_candidates_for_project(
     attested: Option<&bridget_transport::protocol::ProviderPermissions>,
     state: &Arc<Mutex<DaemonState>>,
     project_id: Option<&str>,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> Result<(), String> {
     use bridget_transport::protocol::*;
     let canonical = serde_json::to_vec(&NativeDelegationRequest::AutoDelegateV2(request.clone()))
@@ -1915,6 +1994,7 @@ fn observe_routing_candidates_for_project(
             if origin_host == host
                 && routing_is_local(&candidate.machine_id, &host)
                 && !matches!(request.workspace, Some(WorkspaceRequest::CommitView {}))
+                && producer_source.is_none_or(|ps| ps.machine_id != candidate.machine_id)
             {
                 if local_tools
                     .iter()
@@ -3050,6 +3130,8 @@ fn routing_change_error(stage: &str, checks: &[(&str, bool)]) -> Option<String> 
 
 /// Un seul candidat déjà choisi est re-sondé. Un refus ne déclenche jamais de
 /// sélection de remplacement. Le registre de départ ne peut pas être élargi.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 fn refresh_routing_selected(
     conn: &str,
     request: &AutoDelegateV2,
@@ -3059,6 +3141,31 @@ fn refresh_routing_selected(
     attested: Option<&bridget_transport::protocol::ProviderPermissions>,
     state: &Arc<Mutex<DaemonState>>,
     allow_epoch_change: bool,
+) -> Result<RoutingCandidateObservation, String> {
+    refresh_routing_selected_with_producer(
+        conn,
+        request,
+        plan,
+        index,
+        effort,
+        attested,
+        state,
+        allow_epoch_change,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_routing_selected_with_producer(
+    conn: &str,
+    request: &AutoDelegateV2,
+    plan: &RoutingAdmissionPlan,
+    index: usize,
+    effort: Option<&str>,
+    attested: Option<&bridget_transport::protocol::ProviderPermissions>,
+    state: &Arc<Mutex<DaemonState>>,
+    allow_epoch_change: bool,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> Result<RoutingCandidateObservation, String> {
     let original = plan.candidates.get(index).ok_or("auto_admission_invalid")?;
     let previous = plan
@@ -3077,8 +3184,16 @@ fn refresh_routing_selected(
     single.connections.clear();
     single.scores.clear();
     single.decision_notes.clear();
-    observe_routing_candidates_for_project(conn, request, &mut single, attested, state, project_id)
-        .map_err(|code| routing_probe_error(&single, code))?;
+    observe_routing_candidates_for_project(
+        conn,
+        request,
+        &mut single,
+        attested,
+        state,
+        project_id,
+        producer_source,
+    )
+    .map_err(|code| routing_probe_error(&single, code))?;
     let observed = single
         .observations
         .first()
@@ -3140,6 +3255,7 @@ fn refresh_routing_selected(
             attested,
             state,
             project_id,
+            producer_source,
         )
         .map_err(|code| routing_probe_error(&single, code))?;
         let observed_effort = |wanted: Option<&str>| {
@@ -3345,6 +3461,8 @@ impl Drop for RoutingAdmissionClaim {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 fn route_selected_admission(
     conn: &str,
     request: &AutoDelegateV2,
@@ -3355,6 +3473,33 @@ fn route_selected_admission(
     thread: Option<&str>,
     permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
     state: &Arc<Mutex<DaemonState>>,
+) -> Result<Value, String> {
+    route_selected_admission_with_producer(
+        conn,
+        request,
+        plan,
+        receipt,
+        project,
+        attested,
+        thread,
+        permission_proof,
+        state,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_selected_admission_with_producer(
+    conn: &str,
+    request: &AutoDelegateV2,
+    plan: &RoutingAdmissionPlan,
+    receipt: &AutoAdmissionReceipt,
+    project: Option<&bridget_transport::protocol::CommunicationProject>,
+    attested: Option<&bridget_transport::protocol::ProviderPermissions>,
+    thread: Option<&str>,
+    permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
+    state: &Arc<Mutex<DaemonState>>,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> Result<Value, String> {
     let _claim = {
         let mut st = state.lock().recover_poison();
@@ -3384,7 +3529,13 @@ fn route_selected_admission(
         let decision = snapshot.decision.ok_or("auto_admission_invalid")?;
         let index = routing_choice_index(plan, &decision.candidate_id)?;
         let candidate = &plan.candidates[index];
-        validate_routing_parent_source(conn, request, attested, state)?;
+        validate_routing_parent_source_with_producer(
+            conn,
+            request,
+            attested,
+            state,
+            producer_source,
+        )?;
         let (host, recovering) = {
             let st = state.lock().recover_poison();
             (
@@ -3392,7 +3543,7 @@ fn route_selected_admission(
                 st.coordinator_epoch != receipt.coordinator_epoch,
             )
         };
-        let observed = refresh_routing_selected(
+        let observed = refresh_routing_selected_with_producer(
             conn,
             request,
             plan,
@@ -3401,6 +3552,7 @@ fn route_selected_admission(
             attested,
             state,
             recovering,
+            producer_source,
         )?;
         if matches!(request.workspace, Some(WorkspaceRequest::CommitView {}))
             && observed.project_id.is_none()
@@ -3484,6 +3636,8 @@ fn route_selected_admission(
 }
 
 // 13 paramètres : regroupement différé (programme 260, lot 9).
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 fn choose_routing_admission(
     conn: &str,
     request: &AutoDelegateV2,
@@ -3497,6 +3651,39 @@ fn choose_routing_admission(
     permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
     state: &Arc<Mutex<DaemonState>>,
     recovering: bool,
+) -> Result<Value, String> {
+    choose_routing_admission_with_producer(
+        conn,
+        request,
+        plan,
+        receipt,
+        choice,
+        source,
+        project,
+        attested,
+        thread,
+        permission_proof,
+        state,
+        recovering,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_routing_admission_with_producer(
+    conn: &str,
+    request: &AutoDelegateV2,
+    plan: &RoutingAdmissionPlan,
+    receipt: &AutoAdmissionReceipt,
+    choice: RoutingDecisionChoice,
+    source: bridget_transport::protocol::LineageDecisionSourceV4,
+    project: Option<&bridget_transport::protocol::CommunicationProject>,
+    attested: Option<&bridget_transport::protocol::ProviderPermissions>,
+    thread: Option<&str>,
+    permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
+    state: &Arc<Mutex<DaemonState>>,
+    recovering: bool,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> Result<Value, String> {
     use bridget_transport::protocol::{LineageDecisionSourceV4, LineageDecisionV4};
     {
@@ -3586,7 +3773,7 @@ fn choose_routing_admission(
                 unix_timestamp(),
             )?
         };
-        match route_selected_admission(
+        match route_selected_admission_with_producer(
             conn,
             request,
             plan,
@@ -3596,6 +3783,7 @@ fn choose_routing_admission(
             thread,
             permission_proof,
             state,
+            producer_source,
         ) {
             Ok(view) => Ok(view),
             Err(code) => {
@@ -3622,6 +3810,7 @@ fn choose_routing_admission(
 /// Chaîne168 unique. Le reçu/canon est lu avant toute politique ou sonde.
 /// Le thread du seul secours détient son permis jusqu'au drain physique ;
 /// il ne reçoit jamais le store et ne peut donc pas appliquer un retour tardif.
+#[cfg_attr(not(test), allow(dead_code))]
 fn admit_auto_routing(
     conn: &str,
     request: &AutoDelegateV2,
@@ -3630,6 +3819,29 @@ fn admit_auto_routing(
     thread: Option<&str>,
     permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
     state: &Arc<Mutex<DaemonState>>,
+) -> Result<Value, String> {
+    admit_auto_routing_with_producer(
+        conn,
+        request,
+        project,
+        attested,
+        thread,
+        permission_proof,
+        state,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_auto_routing_with_producer(
+    conn: &str,
+    request: &AutoDelegateV2,
+    project: Option<&bridget_transport::protocol::CommunicationProject>,
+    attested: Option<&bridget_transport::protocol::ProviderPermissions>,
+    thread: Option<&str>,
+    permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
+    state: &Arc<Mutex<DaemonState>>,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> Result<Value, String> {
     use bridget_transport::protocol::LineageDecisionSourceV4;
     let canonical = serde_json::to_vec(&NativeDelegationRequest::AutoDelegateV2(request.clone()))
@@ -3683,7 +3895,7 @@ fn admit_auto_routing(
             // source, droits et cible avant toute matérialisation de tâche.
             drop(st);
             let plan = frozen_routing_plan(&receipt)?;
-            return route_selected_admission(
+            return route_selected_admission_with_producer(
                 conn,
                 request,
                 &plan,
@@ -3693,6 +3905,7 @@ fn admit_auto_routing(
                 thread,
                 permission_proof,
                 state,
+                producer_source,
             );
         }
         // Ce puits rend également les tombstones sans relire la politique.
@@ -3719,10 +3932,25 @@ fn admit_auto_routing(
         let coordinator = routing_coordinator(&registry, &st.host);
         (registry, coordinator)
     };
-    validate_routing_parent_source(conn, request, attested, state)?;
+    validate_routing_parent_source_with_producer(conn, request, attested, state, producer_source)?;
     let mut plan = routing_admission_plan(&registry, &coordinator, request)?;
-    prepare_routing_projects(conn, request, &mut plan, attested, thread, state)?;
-    if let Err(code) = observe_routing_candidates(conn, request, &mut plan, attested, state) {
+    prepare_routing_projects_with_producer(
+        conn,
+        request,
+        &mut plan,
+        attested,
+        thread,
+        state,
+        producer_source,
+    )?;
+    if let Err(code) = observe_routing_candidates_with_producer(
+        conn,
+        request,
+        &mut plan,
+        attested,
+        state,
+        producer_source,
+    ) {
         return if code == "routing_candidate_unavailable" {
             let mut view = routing_probe_failure(&plan);
             let observed_quota = plan.connections.iter().any(|fact| {
@@ -3796,7 +4024,7 @@ fn admit_auto_routing(
             && request.connection_id.is_some()
             && request.effort.is_some());
     if fixed || plan.candidates.len() == 1 {
-        return choose_routing_admission(
+        return choose_routing_admission_with_producer(
             conn,
             request,
             &plan,
@@ -3817,6 +4045,7 @@ fn admit_auto_routing(
             permission_proof,
             state,
             false,
+            producer_source,
         );
     }
     let (client, permit) = {
@@ -3931,7 +4160,7 @@ fn admit_auto_routing(
             LineageDecisionSourceV4::Deterministic,
         )
     });
-    choose_routing_admission(
+    choose_routing_admission_with_producer(
         conn,
         request,
         &plan,
@@ -3944,6 +4173,7 @@ fn admit_auto_routing(
         permission_proof,
         state,
         false,
+        producer_source,
     )
 }
 
@@ -8776,10 +9006,41 @@ fn handle_with_fact(
     state: &Arc<Mutex<DaemonState>>,
     peer: Option<&UnixStream>,
 ) -> DaemonToWrapper {
+    handle_with_fact_ext(
+        conn,
+        request,
+        fact,
+        thread,
+        permission_proof,
+        state,
+        peer,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_with_fact_ext(
+    conn: &str,
+    request: NativeDelegationRequest,
+    fact: Option<bridget_transport::protocol::ProviderPermissions>,
+    thread: Option<&str>,
+    permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
+    state: &Arc<Mutex<DaemonState>>,
+    peer: Option<&UnixStream>,
+    producer_source: Option<&GraphProducerCommitSource>,
+) -> DaemonToWrapper {
     let explicit =
         matches!(&request, NativeDelegationRequest::Delegate { .. }).then(|| request.clone());
-    let mut response =
-        handle_with_fact_inner(conn, request, fact, thread, permission_proof, state, peer);
+    let mut response = handle_with_fact_inner(
+        conn,
+        request,
+        fact,
+        thread,
+        permission_proof,
+        state,
+        peer,
+        producer_source,
+    );
     if let (Some(request), DaemonToWrapper::NativeDelegationResult { result }) =
         (explicit, &mut response)
     {
@@ -8836,6 +9097,29 @@ pub(super) fn handle_with_fact_pub(
     handle_with_fact(conn, request, fact, thread, permission_proof, state, peer)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_with_fact_and_producer_commit_pub(
+    conn: &str,
+    request: NativeDelegationRequest,
+    fact: Option<bridget_transport::protocol::ProviderPermissions>,
+    thread: Option<&str>,
+    permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
+    state: &Arc<Mutex<DaemonState>>,
+    peer: Option<&UnixStream>,
+    producer_source: Option<&GraphProducerCommitSource>,
+) -> DaemonToWrapper {
+    handle_with_fact_ext(
+        conn,
+        request,
+        fact,
+        thread,
+        permission_proof,
+        state,
+        peer,
+        producer_source,
+    )
+}
+
 pub(super) fn recheck_attested_thread_pub(
     st: &DaemonState,
     conn: &str,
@@ -8854,6 +9138,7 @@ pub(super) fn parent_fact_pub(
     parent_fact(st, owner, instance, request_id, attested)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_with_fact_inner(
     conn: &str,
     request: NativeDelegationRequest,
@@ -8862,6 +9147,7 @@ fn handle_with_fact_inner(
     permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
     state: &Arc<Mutex<DaemonState>>,
     peer: Option<&UnixStream>,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> DaemonToWrapper {
     match request {
         NativeDelegationRequest::DelegateGraph(graph_req) => {
@@ -8945,11 +9231,13 @@ fn handle_with_fact_inner(
                 permission_proof,
                 state,
                 peer,
+                producer_source,
             );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_with_fact_inner_core(
     conn: &str,
     request: NativeDelegationRequest,
@@ -8958,6 +9246,7 @@ fn handle_with_fact_inner_core(
     permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
     state: &Arc<Mutex<DaemonState>>,
     peer: Option<&UnixStream>,
+    producer_source: Option<&GraphProducerCommitSource>,
 ) -> DaemonToWrapper {
     if let NativeDelegationRequest::Specialists { request: operation } = &request {
         if matches!(
@@ -9298,7 +9587,7 @@ fn handle_with_fact_inner_core(
         return DaemonToWrapper::NativeDelegationResult { result };
     }
     if let NativeDelegationRequest::AutoDelegateV2(request) = &request {
-        let result = admit_auto_routing(
+        let result = admit_auto_routing_with_producer(
             conn,
             request,
             candidate_project.as_ref(),
@@ -9306,6 +9595,7 @@ fn handle_with_fact_inner_core(
             thread,
             permission_proof,
             state,
+            producer_source,
         )
         .unwrap_or_else(|code| failure(&code));
         let result = routing_failure_admission(conn, request, thread, result, state);
