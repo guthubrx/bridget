@@ -137,14 +137,21 @@ pub(crate) fn sync(
             continue;
         }
         let newer_choice = confirmed.get(o.thread_id.as_str()).is_some_and(|d| {
-            o.explicit_state.as_deref() == Some(if *d { "active" } else { "settled" })
+            let observed_sleep = o.explicit_state.as_deref() == Some("settled");
+            observed_sleep != *d
         });
+        // Sortir un fil T3 de « settled » (y compris lorsque T3 efface
+        // `settledOverride` à `null` lors d'une reprise utilisateur) réveille
+        // automatiquement sa fiche Bridget synchronisée.
+        let left_settled = dormant
+            && last_state.as_deref() == Some("settled")
+            && o.explicit_state.is_none();
         if synchronize
             && !pending(&tx, &agent).map_err(|_| "storage_unavailable")?
             && ((o.explicit_state != last_state
                 && last_revision.as_ref() != Some(&o.source_revision))
                 || newer_choice)
-            && o.explicit_state.is_some()
+            && (o.explicit_state.is_some() || left_settled)
         {
             let sleep = o.explicit_state.as_deref() == Some("settled");
             if sleep != dormant {
