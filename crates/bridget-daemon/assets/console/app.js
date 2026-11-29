@@ -673,10 +673,12 @@ function handleBatchUpdateClients(items, title) {
     cancelled = true;
     if (activeResolve) { const done = activeResolve; activeResolve = null; done({ ok: false, state: "Annulé" }); }
   };
-  const rowsHtml = items.map((it, idx) =>
-    `<div class="batch-item" id="bItem${idx}"><span><strong>${esc(it.machine.machine_id)}</strong> · ${esc(it.client.label)} ${it.client.latest_version ? `<span class="row-sub">(${esc(it.client.version || "?")} -> ${esc(it.client.latest_version)})</span>` : ""}</span><span class="row-sub" id="bStat${idx}">En attente</span></div>`
-  ).join("");
-  const body = `<p>Mise à jour officielle séquentielle sur les machines joignables. Aucun compte ni service Bridget existant ne sera modifié.</p><div class="batch-list">${rowsHtml}</div><details id="batchLogDetails" class="tech-log"><summary>Voir la sortie en direct</summary><pre id="batchLog" class="live-terminal"></pre></details><div id="batchResult" class="login-banner hidden"></div>`;
+  const rowsHtml = items.map((it, idx) => {
+    const ver = it.client.latest_version ? ` (${esc(it.client.version || "?")} -> ${esc(it.client.latest_version)})` : (it.client.version ? ` (${esc(it.client.version)})` : "");
+    return `<div class="batch-item" id="bItem${idx}"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0"><input type="checkbox" id="bChk${idx}" checked /><span><strong>${esc(it.machine.machine_id)}</strong> · ${esc(it.client.label)}<span class="row-sub">${ver}</span></span></label><span class="row-sub" id="bStat${idx}">En attente</span></div>`;
+  }).join("");
+  const toggleBar = items.length > 1 ? `<div style="display:flex;gap:8px;margin-bottom:8px"><button type="button" class="btn subtle" id="bSelAll">Tout cocher</button><button type="button" class="btn subtle" id="bSelNone">Tout décocher</button></div>` : "";
+  const body = `<p>Mise à jour officielle séquentielle sur les machines joignables. Cochez les cibles souhaitées. Aucun compte ni service Bridget existant ne sera modifié.</p>${toggleBar}<div class="batch-list">${rowsHtml}</div><details id="batchLogDetails" class="tech-log"><summary>Voir la sortie en direct</summary><pre id="batchLog" class="live-terminal"></pre></details><div id="batchResult" class="login-banner hidden"></div>`;
 
   const runOne = (item) => new Promise(async (resolve) => {
     let settled = false;
@@ -711,12 +713,20 @@ function handleBatchUpdateClients(items, title) {
       label: `Lancer (${items.length})`, primary: true,
       onClick: async (ev) => {
         if (running) return;
+        const selected = items.map((_, i) => i).filter((i) => document.getElementById(`bChk${i}`)?.checked);
+        if (!selected.length) return;
         running = true;
         const btn = ev.currentTarget;
         btn.disabled = true;
         btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Mise à jour…`;
-        let okCount = 0, errCount = 0;
+        for (const id of ["bSelAll", "bSelNone"]) { const el = document.getElementById(id); if (el) el.disabled = true; }
         for (let i = 0; i < items.length; i += 1) {
+          const chk = document.getElementById(`bChk${i}`);
+          if (chk) chk.disabled = true;
+          if (!selected.includes(i)) { const st = document.getElementById(`bStat${i}`); if (st) st.textContent = "Ignoré"; }
+        }
+        let okCount = 0, errCount = 0;
+        for (const i of selected) {
           if (cancelled) break;
           const row = document.getElementById(`bItem${i}`), st = document.getElementById(`bStat${i}`);
           if (row) row.classList.add("running");
@@ -728,16 +738,31 @@ function handleBatchUpdateClients(items, title) {
         }
         running = false; batchCancelHook = null;
         if (cancelled) { loadMachines(true); return; }
+        const total = selected.length;
         const resBox = document.getElementById("batchResult");
-        if (resBox) { resBox.className = `login-banner ${errCount === 0 ? "ok" : "warn"}`; resBox.innerHTML = `<strong>${errCount === 0 ? "✓" : "▲"} ${okCount}/${items.length} client(s) mis à jour${errCount > 0 ? ` · ${errCount} échec(s)` : ""}</strong>`; resBox.classList.remove("hidden"); }
+        if (resBox) { resBox.className = `login-banner ${errCount === 0 ? "ok" : "warn"}`; resBox.innerHTML = `<strong>${errCount === 0 ? "✓" : "▲"} ${okCount}/${total} client(s) mis à jour${errCount > 0 ? ` · ${errCount} échec(s)` : ""}</strong>`; resBox.classList.remove("hidden"); }
         if (errCount > 0) { const det = document.getElementById("batchLogDetails"); if (det) det.open = true; }
         const foot = document.getElementById("modalFoot");
         if (foot) { foot.innerHTML = ""; const closeB = document.createElement("button"); closeB.type = "button"; closeB.className = "btn primary"; closeB.textContent = "Fermer"; closeB.onclick = closeModal; foot.appendChild(closeB); }
-        showFeedback(errCount === 0 ? "ok" : "warn", errCount === 0 ? "✓" : "▲", `Mises à jour CLI terminées : ${okCount}/${items.length} réussies.`);
+        showFeedback(errCount === 0 ? "ok" : "warn", errCount === 0 ? "✓" : "▲", `Mises à jour CLI terminées : ${okCount}/${total} réussies.`);
         loadMachines(true); loadStatus();
       },
     },
   ]);
+  const syncCount = () => {
+    if (running) return;
+    const n = items.filter((_, i) => document.getElementById(`bChk${i}`)?.checked).length;
+    const launchBtn = document.querySelector("#modalFoot .btn.primary");
+    if (launchBtn) { launchBtn.textContent = `Lancer (${n})`; launchBtn.disabled = n === 0; }
+  };
+  for (let i = 0; i < items.length; i += 1) {
+    const chk = document.getElementById(`bChk${i}`);
+    if (chk) chk.onchange = syncCount;
+  }
+  const setAll = (val) => { for (let i = 0; i < items.length; i += 1) { const c = document.getElementById(`bChk${i}`); if (c && !c.disabled) c.checked = val; } syncCount(); };
+  const sAll = document.getElementById("bSelAll"), sNone = document.getElementById("bSelNone");
+  if (sAll) sAll.onclick = () => setAll(true);
+  if (sNone) sNone.onclick = () => setAll(false);
 }
 
 function handleDeployClient(machine, client, mode) {
