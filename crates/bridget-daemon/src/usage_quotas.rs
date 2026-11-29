@@ -482,7 +482,14 @@ struct UsageCacheFile {
     version: u32,
     #[serde(default)]
     entries: BTreeMap<String, CachedQuotaEntry>,
+    /// Dernier relevé connu par compte distinct `(engine, email)` afin de conserver
+    /// la visibilité des dates de réinitialisation quand toutes les machines basculent
+    /// sur un autre compte. Jamais lu par le routage actif (`routing_quota_from_cache_at`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    remembered_accounts: BTreeMap<String, CachedQuotaEntry>,
 }
+
+const REMEMBERED_ACCOUNT_TTL_SECS: i64 = 14 * 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HistoryPoint {
@@ -745,12 +752,12 @@ fn load_cache_from(path: &Path) -> UsageCacheFile {
     let Ok(raw) = fs::read_to_string(path) else {
         return UsageCacheFile {
             version: 1,
-            entries: BTreeMap::new(),
+            ..Default::default()
         };
     };
     serde_json::from_str::<UsageCacheFile>(&raw).unwrap_or(UsageCacheFile {
         version: 1,
-        entries: BTreeMap::new(),
+        ..Default::default()
     })
 }
 
@@ -2135,7 +2142,7 @@ fn materialize_windows(
         if w.window == "unknown" && w.status != "rejected" && w.used_percent.is_none() {
             continue;
         }
-        let expired = w.resets_at.is_some_and(|at| at <= now);
+        let expired = w.resets_at.is_some_and(|at| at > 0 && at <= now);
         if expired {
             out.push(QuotaWindow {
                 window: w.window.clone(),
@@ -2164,6 +2171,210 @@ fn materialize_windows(
     }
     out.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.window.cmp(&b.window)));
     (out, any_live)
+}
+
+fn materialize_remembered_windows(
+    windows: &BTreeMap<String, CachedWindow>,
+    now: i64,
+    engine: &str,
+) -> Vec<QuotaWindow> {
+    let mut out = Vec::new();
+    for w in windows.values() {
+        if w.window == "unknown" && w.status != "rejected" && w.used_percent.is_none() {
+            continue;
+        }
+        let expired = w.resets_at.is_some_and(|at| at > 0 && at <= now);
+        if expired {
+            out.push(QuotaWindow {
+                window: w.window.clone(),
+                label: format_window_label(&w.window),
+                pool: w.pool.clone(),
+                used_percent: Some(0),
+                remaining_percent: Some(100),
+                resets_at: w.resets_at,
+                status: "reset_elapsed".to_string(),
+                delta_1h: None,
+            });
+        } else {
+            let remaining = w.used_percent.map(|u| 100u8.saturating_sub(u.min(100)));
+            out.push(QuotaWindow {
+                window: w.window.clone(),
+                label: format_window_label(&w.window),
+                pool: w.pool.clone(),
+                used_percent: w.used_percent,
+                remaining_percent: remaining,
+                resets_at: w.resets_at,
+                status: w.status.clone(),
+                delta_1h: None,
+            });
+        }
+    }
+    sort_windows_for_engine(engine, &mut out);
+    out
+}
+
+fn update_remembered_accounts(
+    cache: &mut UsageCacheFile,
+    subs: &[SubscriptionQuota],
+    now: i64,
+) -> bool {
+    let mut dirty = false;
+    for s in subs {
+        if !matches!(s.engine.as_str(), "antigravity" | "codex" | "claude") {
+            continue;
+        }
+        if !matches!(s.source_state.as_str(), "live_probe" | "observed") || s.windows.is_empty() {
+            continue;
+        }
+        let Some(email) = s
+            .account_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && e.contains('@'))
+        else {
+            continue;
+        };
+        let key = format!("{}:{}", s.engine, email.to_ascii_lowercase());
+        let obs = s.observed_at.unwrap_or(now);
+        let mut wmap = BTreeMap::new();
+        for w in &s.windows {
+            let used = w
+                .used_percent
+                .or_else(|| w.remaining_percent.map(|r| 100u8.saturating_sub(r.min(100))));
+            wmap.insert(
+                w.window.clone(),
+                CachedWindow {
+                    window: w.window.clone(),
+                    pool: w.pool.clone(),
+                    used_percent: used,
+                    resets_at: w.resets_at,
+                    status: w.status.clone(),
+                    observed_at: obs,
+                },
+            );
+        }
+        let should_update = cache.remembered_accounts.get(&key).is_none_or(|prev| {
+            prev.observed_at < obs
+                || prev.account_id != s.account_id
+                || prev.windows.len() != wmap.len()
+        });
+        if should_update {
+            cache.remembered_accounts.insert(
+                key,
+                CachedQuotaEntry {
+                    engine: s.engine.clone(),
+                    machine_id: s.machine_id.clone(),
+                    account_id: s.account_id.clone(),
+                    account_email: Some(email.to_string()),
+                    logged_in: Some(false),
+                    plan_type: s.plan_type.clone(),
+                    source: "remembered_account".to_string(),
+                    windows: wmap,
+                    credits_balance: s.credits_balance.clone(),
+                    credits_unlimited: s.credits_unlimited,
+                    manual_resets_available: s.manual_resets_available,
+                    manual_reset_expirations: s.manual_reset_expirations.clone(),
+                    observed_at: obs,
+                    ..CachedQuotaEntry::default()
+                },
+            );
+            dirty = true;
+        }
+    }
+    let before = cache.remembered_accounts.len();
+    cache.remembered_accounts.retain(|_, entry| {
+        let has_future_reset = entry
+            .windows
+            .values()
+            .any(|w| w.resets_at.is_some_and(|at| at > now));
+        has_future_reset || now.saturating_sub(entry.observed_at) <= REMEMBERED_ACCOUNT_TTL_SECS
+    });
+    if cache.remembered_accounts.len() != before {
+        dirty = true;
+    }
+    dirty
+}
+
+fn append_inactive_remembered_accounts(
+    cache: &UsageCacheFile,
+    subs: &mut Vec<SubscriptionQuota>,
+    filter: Option<&str>,
+    engine_connections: &BTreeMap<String, Vec<String>>,
+    now: i64,
+) {
+    let active_emails: BTreeSet<(String, String)> = subs
+        .iter()
+        .filter_map(|s| {
+            s.account_email
+                .as_deref()
+                .map(|e| (s.engine.clone(), e.trim().to_ascii_lowercase()))
+        })
+        .collect();
+    let active_ids: BTreeSet<(String, String)> = subs
+        .iter()
+        .filter_map(|s| {
+            s.account_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| (s.engine.clone(), id.to_string()))
+        })
+        .collect();
+
+    for (key, entry) in &cache.remembered_accounts {
+        if let Some(f) = filter
+            && entry.engine != f
+        {
+            continue;
+        }
+        let Some(email) = entry
+            .account_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        else {
+            continue;
+        };
+        if active_emails.contains(&(entry.engine.clone(), email.to_ascii_lowercase())) {
+            continue;
+        }
+        if entry
+            .account_id
+            .as_deref()
+            .is_some_and(|id| active_ids.contains(&(entry.engine.clone(), id.to_string())))
+        {
+            continue;
+        }
+        let windows = materialize_remembered_windows(&entry.windows, now, &entry.engine);
+        if windows.is_empty() {
+            continue;
+        }
+        let conns = engine_connections
+            .get(&entry.engine)
+            .cloned()
+            .unwrap_or_default();
+        subs.push(SubscriptionQuota {
+            id: format!("remembered:{key}"),
+            engine: entry.engine.clone(),
+            provider_label: provider_display_name(&entry.engine).to_string(),
+            account_label: email.to_string(),
+            account_email: Some(email.to_string()),
+            logged_in: Some(false),
+            machine_id: "Hors session active".to_string(),
+            machines: Vec::new(),
+            account_id: entry.account_id.clone(),
+            connection_ids: conns,
+            plan_type: entry.plan_type.clone(),
+            source_state: "inactive_cached".to_string(),
+            source_label: "Hors session active (dernier relevé)".to_string(),
+            windows,
+            credits_balance: entry.credits_balance.clone(),
+            credits_unlimited: entry.credits_unlimited,
+            manual_resets_available: entry.manual_resets_available,
+            manual_reset_expirations: entry.manual_reset_expirations.clone(),
+            observed_at: Some(entry.observed_at),
+            detail: Some("Compte observé précédemment, actuellement hors session active.".into()),
+        });
+    }
 }
 
 fn sort_machines_local_first(machines: &mut [String], local_machine: &str) {
@@ -2871,6 +3082,7 @@ pub(crate) fn collect_usage_targeted(
         .unwrap_or(UsageCacheFile {
             version: 1,
             entries: BTreeMap::new(),
+            remembered_accounts: BTreeMap::new(),
         });
 
     let (local_machine, machines, targets) =
@@ -2893,6 +3105,15 @@ pub(crate) fn collect_usage_targeted(
                 .is_none_or(|cur| cur.observed_at < entry.observed_at);
             if replace {
                 cache.entries.insert(k, entry);
+            }
+        }
+        for (k, entry) in remote_cache.remembered_accounts {
+            let replace = cache
+                .remembered_accounts
+                .get(&k)
+                .is_none_or(|cur| cur.observed_at < entry.observed_at);
+            if replace {
+                cache.remembered_accounts.insert(k, entry);
             }
         }
     }
@@ -3853,7 +4074,25 @@ pub(crate) fn collect_usage_targeted(
         Vec::new()
     };
 
+    let mut engine_connections: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for s in &raw_subscriptions {
+        let slot = engine_connections.entry(s.engine.clone()).or_default();
+        for cid in &s.connection_ids {
+            if !slot.contains(cid) {
+                slot.push(cid.clone());
+            }
+        }
+    }
+
     let mut subscriptions = deduplicate_shared_accounts(raw_subscriptions, &local_machine);
+
+    if update_remembered_accounts(&mut cache, &subscriptions, now)
+        && let Some(path) = cpath.as_deref()
+    {
+        cache.version = 1;
+        let _ = save_cache_to(path, &cache);
+    }
+    append_inactive_remembered_accounts(&cache, &mut subscriptions, filter, &engine_connections, now);
 
     // Enregistrer et annoter l'historique léger (tendance sur 1h) à 0 jeton.
     if let Ok(hpath) = history_path() {
@@ -3880,9 +4119,10 @@ pub(crate) fn collect_usage_targeted(
             "live_probe" | "observed" => 0,
             "connected_no_quota" => 1,
             "stale_reset" => 2,
-            "disconnected" => 3,
-            "not_exposed_by_provider" => 4,
-            _ => 5,
+            "inactive_cached" => 3,
+            "disconnected" => 4,
+            "not_exposed_by_provider" => 5,
+            _ => 6,
         };
         let rem_desc = |sub: &SubscriptionQuota| {
             sub.windows
@@ -4044,7 +4284,11 @@ fn vendor_visible_subs<'a>(
         .filter(|s| {
             matches!(
                 s.source_state.as_str(),
-                "live_probe" | "observed" | "connected_no_quota" | "stale_reset"
+                "live_probe"
+                    | "observed"
+                    | "connected_no_quota"
+                    | "stale_reset"
+                    | "inactive_cached"
             )
         })
         .collect();
@@ -5502,7 +5746,7 @@ mod tests {
         let now = 1_795_769_900_i64;
         let mut cache = UsageCacheFile {
             version: 1,
-            entries: BTreeMap::new(),
+            ..Default::default()
         };
         cache.entries.insert(
             "codex:monordinateur:default".into(),
@@ -5669,7 +5913,7 @@ mod tests {
         let now = 1_795_938_000_i64;
         let mut cache = UsageCacheFile {
             version: 1,
-            entries: BTreeMap::new(),
+            ..Default::default()
         };
         // Observation passive ancienne (> 30 min) sans account_id, avec resets_at dans 7 jours :
         // ne doit plus verrouiller codex-mac-normal.
@@ -5722,5 +5966,88 @@ mod tests {
             .is_some_and(|q| q.launch_blocked)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembered_accounts_survive_account_switch_and_never_affect_routing() {
+        let now = 1_795_954_000_i64;
+        let mut cache = UsageCacheFile {
+            version: 1,
+            ..Default::default()
+        };
+        let mk_sub = |email: &str, rem_5h: u8, rem_7d: u8, reset_7d: i64, reset_5h: i64| SubscriptionQuota {
+            id: format!("antigravity:{email}"),
+            engine: "antigravity".into(),
+            provider_label: "Antigravity".into(),
+            account_label: email.into(),
+            account_email: Some(email.into()),
+            logged_in: Some(true),
+            machine_id: "monordinateur".into(),
+            machines: vec!["monordinateur".into()],
+            account_id: Some(format!("agy:gemini-weekly:{reset_7d}")),
+            connection_ids: vec!["antigravity-mac".into()],
+            plan_type: None,
+            source_state: "live_probe".into(),
+            source_label: "Sonde agy /usage (0 jeton)".into(),
+            windows: vec![
+                QuotaWindow {
+                    window: "gemini-5h".into(),
+                    label: "Gemini · 5h".into(),
+                    pool: Some("Gemini".into()),
+                    used_percent: Some(100 - rem_5h),
+                    remaining_percent: Some(rem_5h),
+                    resets_at: Some(reset_5h),
+                    status: if rem_5h == 0 { "rejected" } else { "available" }.into(),
+                    delta_1h: None,
+                },
+                QuotaWindow {
+                    window: "gemini-weekly".into(),
+                    label: "Gemini · 7j".into(),
+                    pool: Some("Gemini".into()),
+                    used_percent: Some(100 - rem_7d),
+                    remaining_percent: Some(rem_7d),
+                    resets_at: Some(reset_7d),
+                    status: "available".into(),
+                    delta_1h: None,
+                },
+            ],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            observed_at: Some(now - 300),
+            detail: None,
+        };
+
+        // 1) Compte 1 actif et mémorisé.
+        let sub1 = mk_sub("fullflare@gmail.com", 0, 12, now + 300_000, now - 60);
+        assert!(update_remembered_accounts(&mut cache, &[sub1], now));
+        assert!(cache.remembered_accounts.contains_key("antigravity:fullflare@gmail.com"));
+
+        // 2) Bascule complète sur Compte 2 : Compte 1 réapparaît en `inactive_cached`,
+        // avec sa fenêtre 5h expirée passée automatiquement à 100 % / reset_elapsed,
+        // et sa fenêtre 7j conservée à 12 % avec son reset futur.
+        let mut active_subs = vec![mk_sub("fullflare@runbox.com", 80, 64, now + 500_000, now + 10_000)];
+        let conns = BTreeMap::from([("antigravity".into(), vec!["antigravity-mac".into()])]);
+        assert!(update_remembered_accounts(&mut cache, &active_subs, now));
+        append_inactive_remembered_accounts(&cache, &mut active_subs, Some("antigravity"), &conns, now);
+
+        assert_eq!(active_subs.len(), 2);
+        let gmail = active_subs
+            .iter()
+            .find(|s| s.account_email.as_deref() == Some("fullflare@gmail.com"))
+            .expect("compte gmail mémorisé visible");
+        assert_eq!(gmail.source_state, "inactive_cached");
+        assert_eq!(gmail.logged_in, Some(false));
+        let w5 = gmail.windows.iter().find(|w| w.window == "gemini-5h").unwrap();
+        assert_eq!(w5.remaining_percent, Some(100));
+        assert_eq!(w5.status, "reset_elapsed");
+        let w7 = gmail.windows.iter().find(|w| w.window == "gemini-weekly").unwrap();
+        assert_eq!(w7.remaining_percent, Some(12));
+        assert_eq!(w7.resets_at, Some(now + 300_000));
+
+        // 3) Ne doit jamais déclencher d'alerte ni bloquer le routage actif.
+        assert!(build_low_quota_alerts(&active_subs).is_empty());
+        assert_eq!(vendor_visible_subs(&active_subs, "antigravity").len(), 2);
     }
 }
