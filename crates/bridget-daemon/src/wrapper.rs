@@ -897,22 +897,363 @@ fn ordinary_queue_message(message: &bridget_core::BridgetMessage) -> bool {
     )
 }
 
+fn current_local_host_aliases(worker_machine_id: Option<&str>) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let mut push_alias = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !aliases.contains(&lower) {
+            aliases.push(lower.clone());
+        }
+        if let Some(short) = lower.split('.').next()
+            && !short.is_empty()
+            && !aliases.iter().any(|a| a == short)
+        {
+            aliases.push(short.to_string());
+        }
+    };
+    if let Some(mid) = worker_machine_id {
+        push_alias(mid);
+    }
+    if let Ok(mid) = std::env::var("BRIDGET_MACHINE_ID") {
+        push_alias(&mid);
+    }
+    let mut buf = [0u8; 256];
+    // SAFETY: tampon local valide de taille 256 octets passé à gethostname.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(name) = std::str::from_utf8(&buf[..end]) {
+            push_alias(name);
+        }
+    }
+    aliases
+}
+
+/// Extrait les références `kind="file"` d'un bloc `[Bridget handoff v1]` présent dans `body`.
+fn extract_handoff_file_references(body: &str) -> Vec<(String, String, String)> {
+    let Some(start) = body.find(crate::handoff::MARKER) else {
+        return Vec::new();
+    };
+    let json_slice = &body[start + crate::handoff::MARKER.len()..];
+    let json_end = json_slice
+        .find("\n\n--- Consigne ---")
+        .unwrap_or(json_slice.len());
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_slice[..json_end].trim()) else {
+        return Vec::new();
+    };
+    let Some(refs) = value.get("references").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in refs {
+        if item.get("kind").and_then(serde_json::Value::as_str) != Some("file") {
+            continue;
+        }
+        let Some(label) = item.get("label").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(host) = item.get("host").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(path) = item.get("path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        out.push((label.to_string(), host.to_string(), path.to_string()));
+    }
+    out
+}
+
+fn is_sensitive_brief_ref_path(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    let s = path.to_string_lossy();
+    for forbidden_prefix in [
+        "/etc",
+        "/private/etc",
+        "/System",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/var/run",
+        "/private/var/run",
+    ] {
+        if s == forbidden_prefix || s.starts_with(&format!("{forbidden_prefix}/")) {
+            return true;
+        }
+    }
+    let mut prev_config = false;
+    for comp in path.components() {
+        if let std::path::Component::Normal(part) = comp {
+            let p = part.to_string_lossy();
+            let lower = p.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                ".ssh"
+                    | ".gnupg"
+                    | ".aws"
+                    | ".kube"
+                    | ".docker"
+                    | "bridget-core"
+                    | "bridget-worker"
+                    | "bridget-communication"
+            ) {
+                return true;
+            }
+            if prev_config && lower == "bridget" {
+                return true;
+            }
+            prev_config = lower == ".config";
+        }
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let lower_name = file_name.to_ascii_lowercase();
+    if lower_name == ".env"
+        || lower_name.starts_with(".env.")
+        || lower_name == "auth.json"
+        || lower_name == ".credentials.json"
+        || lower_name == "id_rsa"
+        || lower_name == "id_ed25519"
+        || lower_name.starts_with("id_rsa.")
+        || lower_name.starts_with("id_ed25519.")
+        || lower_name.ends_with(".pem")
+        || lower_name.ends_with(".key")
+        || lower_name.ends_with(".p12")
+        || lower_name.ends_with(".pfx")
+    {
+        return true;
+    }
+    false
+}
+
+fn sanitize_brief_ref_filename(index: usize, path: &Path) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ref.txt");
+    let mut clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    while clean.starts_with('.') {
+        clean.remove(0);
+    }
+    if clean.is_empty() {
+        clean = "ref.txt".to_string();
+    }
+    format!("{index:02}-{clean}")
+}
+
+/// Lorsque la tâche s'exécute dans une vue `commit_view` (dossier contenant
+/// `.bridget-commit-view.json`), copie en lecture seule dans `.bridget-brief-refs/`
+/// les fichiers locaux référencés via `brief.references` (`kind="file"`), afin
+/// qu'Antigravity/ACP (strictement cantonné au dossier courant en `discovery`) et
+/// les autres moteurs puissent les lire par chemin relatif.
+fn materialize_commit_view_brief_refs(
+    view_dir: &Path,
+    local_hosts: &[String],
+    body: &str,
+) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    if !view_dir.join(".bridget-commit-view.json").is_file() {
+        return None;
+    }
+    let refs = extract_handoff_file_references(body);
+    if refs.is_empty() {
+        return None;
+    }
+    let refs_dir = view_dir.join(crate::workspace_git::BRIEF_REFS_DIR);
+    let mut existing_count = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(&refs_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                existing_count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    let mut copied_lines = Vec::new();
+    let mut skipped_lines = Vec::new();
+    let mut next_index = existing_count + 1;
+
+    for (label, host, raw_path) in refs {
+        let host_lower = host.trim().to_ascii_lowercase();
+        let host_short = host_lower.split('.').next().unwrap_or("");
+        let host_matches = local_hosts
+            .iter()
+            .any(|h| h == &host_lower || (!host_short.is_empty() && h == host_short));
+        if !host_matches {
+            skipped_lines.push(format!(
+                "- `{label}` : fichier sur `{host}` (hors hôte local), non copié"
+            ));
+            continue;
+        }
+        let src_path = Path::new(&raw_path);
+        if is_sensitive_brief_ref_path(src_path) {
+            skipped_lines.push(format!(
+                "- `{label}` : chemin refusé par garde de sécurité, non copié"
+            ));
+            continue;
+        }
+        if existing_count >= crate::workspace_git::MAX_BRIEF_REF_FILES {
+            skipped_lines.push(format!(
+                "- `{label}` : plafond de {} fichiers de référence atteint",
+                crate::workspace_git::MAX_BRIEF_REF_FILES
+            ));
+            continue;
+        }
+        let file_res = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(src_path);
+        let mut src_file = match file_res {
+            Ok(f) => f,
+            Err(_) => {
+                skipped_lines.push(format!(
+                    "- `{label}` : fichier introuvable ou lien symbolique (`{raw_path}`), non copié"
+                ));
+                continue;
+            }
+        };
+        let Ok(meta) = src_file.metadata() else {
+            skipped_lines.push(format!("- `{label}` : métadonnées illisibles, non copié"));
+            continue;
+        };
+        if !meta.is_file() {
+            skipped_lines.push(format!(
+                "- `{label}` : pas un fichier régulier (`{raw_path}`), non copié"
+            ));
+            continue;
+        }
+        let len = meta.len();
+        if len > crate::workspace_git::MAX_BRIEF_REF_FILE_BYTES
+            || total_bytes.saturating_add(len) > crate::workspace_git::MAX_BRIEF_REF_TOTAL_BYTES
+        {
+            skipped_lines.push(format!(
+                "- `{label}` : taille {len} o au-dessus du plafond de copie dans la vue"
+            ));
+            continue;
+        }
+        let mut content = Vec::with_capacity(len as usize);
+        if std::io::Read::by_ref(&mut src_file)
+            .take(crate::workspace_git::MAX_BRIEF_REF_FILE_BYTES + 1)
+            .read_to_end(&mut content)
+            .is_err()
+            || content.len() as u64 > crate::workspace_git::MAX_BRIEF_REF_FILE_BYTES
+        {
+            skipped_lines.push(format!("- `{label}` : lecture impossible, non copié"));
+            continue;
+        }
+        if !refs_dir.exists() {
+            if std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&refs_dir)
+                .is_err()
+            {
+                skipped_lines.push(format!(
+                    "- `{label}` : création du dossier `{}` impossible",
+                    crate::workspace_git::BRIEF_REFS_DIR
+                ));
+                continue;
+            }
+        }
+        let fname = sanitize_brief_ref_filename(next_index, src_path);
+        let dest = refs_dir.join(&fname);
+        let write_ok = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&dest)
+            .and_then(|mut out| {
+                out.write_all(&content)?;
+                out.sync_all()?;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o400));
+                Ok(())
+            })
+            .is_ok();
+        if write_ok {
+            existing_count += 1;
+            next_index += 1;
+            total_bytes = total_bytes.saturating_add(content.len() as u64);
+            copied_lines.push(format!(
+                "- `{}/{fname}` (référence `{label}`, source `{raw_path}`)",
+                crate::workspace_git::BRIEF_REFS_DIR
+            ));
+        } else {
+            skipped_lines.push(format!("- `{label}` : écriture dans la vue impossible"));
+        }
+    }
+
+    if copied_lines.is_empty() && skipped_lines.is_empty() {
+        return None;
+    }
+    let mut note = String::from(
+        "[Bridget — Fichiers de référence du brief dans la vue commit_view]\n\
+         Lisez ces chemins relatifs dans votre dossier courant (sans lire hors du dossier courant) :",
+    );
+    for line in copied_lines {
+        note.push('\n');
+        note.push_str(&line);
+    }
+    for line in skipped_lines {
+        note.push('\n');
+        note.push_str(&line);
+    }
+    Some(note)
+}
+
 fn deliver_provider_message<S: Transport + ?Sized>(
     transport: &mut S,
     message: &bridget_core::BridgetMessage,
     pending: &mut Option<DeferredNativeMissionContext>,
+    local_machine_id: Option<&str>,
 ) -> Result<(), String> {
+    let mut enriched_message;
+    let effective_message = if let Ok(cwd) = std::env::current_dir()
+        && let Some(refs_note) = materialize_commit_view_brief_refs(
+            &cwd,
+            &current_local_host_aliases(local_machine_id),
+            &message.body,
+        ) {
+        enriched_message = message.clone();
+        enriched_message.body = format!("{}\n\n{refs_note}", message.body);
+        &enriched_message
+    } else {
+        message
+    };
     if let Some(context) = pending
         .as_ref()
-        .filter(|context| context.mission_id == message.id)
+        .filter(|context| context.mission_id == effective_message.id)
     {
-        let projected = context.project(message);
+        let projected = context.project(effective_message);
         deliver_injected_message(transport, &projected, "mission avec contexte natif")?;
         *pending = None;
         Ok(())
     } else {
         transport
-            .deliver(&message_for_provider(message))
+            .deliver(&message_for_provider(effective_message))
             .map_err(|error| error.to_string())
     }
 }
@@ -4815,7 +5156,12 @@ fn handle_deliver_execution_frame(
     if let Some(identity) = transport.provider_identity() {
         publish_provider_context(writer, execution_bindings, &identity);
     }
-    if let Err(error) = deliver_provider_message(transport, &message, deferred_native_context) {
+    if let Err(error) = deliver_provider_message(
+        transport,
+        &message,
+        deferred_native_context,
+        remote_result_context.map(|c| c.worker.machine_id.as_str()),
+    ) {
         let rejection =
             bound_delivery_rejection(execution_bindings, message_id.clone(), error.to_string());
         idempotent_deliveries.historic_injection_failed(&message_id);
@@ -4925,9 +5271,12 @@ fn handle_deliver_idempotent_frame(
             // Seen est durable ; aucun PromptDispatched/ACK d’injection encore.
             #[cfg(feature = "test-support")]
             crate::test_sync::checkpoint("after_receipt_seen_before_injection");
-            if let Err(error) =
-                deliver_provider_message(transport, &message, deferred_native_context)
-            {
+            if let Err(error) = deliver_provider_message(
+                transport,
+                &message,
+                deferred_native_context,
+                remote_result_context.map(|c| c.worker.machine_id.as_str()),
+            ) {
                 if ordinary {
                     idempotent_deliveries.finish_ordinary(&message_id);
                 }
@@ -5523,7 +5872,12 @@ fn handle_deliver_ordinary_frame(
     if ordinary {
         idempotent_deliveries.admit_ordinary(&message);
     }
-    if let Err(error) = deliver_provider_message(transport, &message, deferred_native_context) {
+    if let Err(error) = deliver_provider_message(
+        transport,
+        &message,
+        deferred_native_context,
+        remote_result_context.map(|c| c.worker.machine_id.as_str()),
+    ) {
         idempotent_deliveries.historic_injection_failed(&message.id);
         if ordinary {
             idempotent_deliveries.finish_ordinary(&message.id);

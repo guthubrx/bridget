@@ -2332,6 +2332,10 @@ pub struct DelegateGraphStep {
     pub step_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Étape amont (présente dans `depends_on`) dont le commit Git validé (`head_commit`)
+    /// sert de base (`expected_base_commit` / `workspace.base_ref`) au worktree ou commit_view de cette étape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_from_step: Option<String>,
     /// Condition de déclenchement sur les dépendances (`all_succeeded` par défaut).
     #[serde(default)]
     pub when: GraphStepCondition,

@@ -10,6 +10,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
 
 const NOTICE: &str = ".bridget-commit-view.json";
+pub(crate) const BRIEF_REFS_DIR: &str = ".bridget-brief-refs";
+pub(crate) const MAX_BRIEF_REF_FILES: usize = 16;
+pub(crate) const MAX_BRIEF_REF_FILE_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_BRIEF_REF_TOTAL_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 65_536;
 const MAX_LINK: u64 = 4096;
 const DEADLINE: Duration = Duration::from_secs(30 * 60);
@@ -59,6 +63,7 @@ fn path_valid(path: &str) -> bool {
                 && p != ".."
                 && !p.eq_ignore_ascii_case(".git")
                 && !p.eq_ignore_ascii_case(NOTICE)
+                && !p.eq_ignore_ascii_case(BRIEF_REFS_DIR)
         })
         && !path.starts_with('/')
 }
@@ -1210,6 +1215,29 @@ fn audit_inventory(manifest: &Manifest, root: &Path) -> Result<Audit, String> {
                 .map_err(compact::io_failure)?;
             if actual != *expected {
                 return Err(refusal("view_integrity_failed"));
+            }
+        } else if relative == BRIEF_REFS_DIR && kind == libc::S_IFDIR {
+            let refs_dir = directory.child(&name)?;
+            let ref_names = refs_dir.names()?;
+            if ref_names.len() > MAX_BRIEF_REF_FILES {
+                return Err(refusal("view_integrity_failed"));
+            }
+            let mut ref_total_bytes = 0u64;
+            for ref_name in &ref_names {
+                if refs_dir.kind(ref_name)? != libc::S_IFREG {
+                    return Err(refusal("view_integrity_failed"));
+                }
+                let file = refs_dir.file(ref_name, false)?;
+                let meta = file.metadata().map_err(compact::io_failure)?;
+                if !meta.is_file() || meta.len() > MAX_BRIEF_REF_FILE_BYTES {
+                    return Err(refusal("view_integrity_failed"));
+                }
+                ref_total_bytes = ref_total_bytes
+                    .checked_add(meta.len())
+                    .ok_or_else(|| refusal("byte_count_overflow"))?;
+                if ref_total_bytes > MAX_BRIEF_REF_TOTAL_BYTES {
+                    return Err(refusal("view_integrity_failed"));
+                }
             }
         } else if kind == libc::S_IFDIR
             && known_paths.contains(&relative)

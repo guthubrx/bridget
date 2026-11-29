@@ -1078,6 +1078,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
                 k.as_str(),
                 "step_id"
                     | "depends_on"
+                    | "base_from_step"
                     | "pass_dependency_results"
                     | "when"
                     | "when_outcomes"
@@ -1089,7 +1090,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
                     | "map"
             ) {
                 return Err(ClientError::InvalidParams(format!(
-                    "steps[{idx}] : champ inconnu '{k}'. Champs acceptés : step_id, depends_on, pass_dependency_results, when, when_outcomes, model_tier, blackboard_reads, blackboard_writes, delegation, convergence, map. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                    "steps[{idx}] : champ inconnu '{k}'. Champs acceptés : step_id, depends_on, base_from_step, pass_dependency_results, when, when_outcomes, model_tier, blackboard_reads, blackboard_writes, delegation, convergence, map. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
                 )));
             }
         }
@@ -1233,13 +1234,60 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
             &format!("steps[{idx}].blackboard_writes"),
             8,
         )?;
+        let mut base_from_step = match step_obj.get("base_from_step") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 64 => {
+                Some(s.trim().to_string())
+            }
+            _ => {
+                return Err(ClientError::InvalidParams(format!(
+                    "steps[{idx}].base_from_step doit être un step_id non vide (1..=64). {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                )));
+            }
+        };
         let raw_del = step_obj.get("delegation").ok_or_else(|| {
             ClientError::InvalidParams(format!(
                 "steps[{idx}].delegation requis. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
             ))
         })?;
+        // Accepter aussi `delegation.workspace.base_from_step` comme sucre syntaxique et le remonter
+        // au niveau de l'étape sans altérer `WorkspaceRequest` sur le fil protocolaire.
+        let mut normalized_del;
+        let del_for_parse = if raw_del
+            .pointer("/workspace/base_from_step")
+            .is_some()
+        {
+            normalized_del = raw_del.clone();
+            let ws_base = normalized_del
+                .as_object_mut()
+                .and_then(|o| o.get_mut("workspace"))
+                .and_then(Value::as_object_mut)
+                .and_then(|ws| ws.remove("base_from_step"));
+            match ws_base {
+                Some(Value::Null) | None => {}
+                Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 64 => {
+                    let s = s.trim().to_string();
+                    if let Some(existing) = &base_from_step
+                        && existing != &s
+                    {
+                        return Err(ClientError::InvalidParams(format!(
+                            "steps[{idx}] : base_from_step ('{existing}') contredit delegation.workspace.base_from_step ('{s}'). {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                        )));
+                    }
+                    base_from_step = Some(s);
+                }
+                _ => {
+                    return Err(ClientError::InvalidParams(format!(
+                        "steps[{idx}].delegation.workspace.base_from_step doit être un step_id non vide (1..=64). {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                    )));
+                }
+            }
+            &normalized_del
+        } else {
+            raw_del
+        };
         let delegation = parse_auto_delegate_object(
-            raw_del,
+            del_for_parse,
             &format!("steps[{idx}].delegation"),
             format!("{request_id}:{step_id}"),
         )?;
@@ -1290,6 +1338,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         steps.push(DelegateGraphStep {
             step_id,
             depends_on,
+            base_from_step,
             pass_dependency_results,
             when,
             when_outcomes,
@@ -1473,6 +1522,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
         "properties":{
             "step_id":{"type":"string","minLength":1,"maxLength":64},
             "depends_on":{"type":"array","items":{"type":"string"}},
+            "base_from_step":{"type":"string","minLength":1,"maxLength":64,"description":"Étape amont (dans depends_on) dont le commit validé (head_commit) initialise le worktree ou commit_view de cette étape sans fusion intermédiaire (accepté aussi dans delegation.workspace.base_from_step)."},
             "pass_dependency_results":{"type":"boolean","default":true},
             "when":{"type":"string","enum":["all_succeeded","any_failed","on_outcome"],"default":"all_succeeded","description":"Condition de déclenchement sur depends_on : all_succeeded (défaut), any_failed (repli si une dépendance échoue, jamais sur cancelled) ou on_outcome (repli ciblé sur when_outcomes)."},
             "when_outcomes":{"type":"array","items":{"type":"string","enum":["failed","stagnated","max_iterations_reached","escalated","gate_unavailable","verdict_unparseable","budget_exhausted"]},"description":"Issues d'échec déclenchant l'étape lorsque when='on_outcome'."},
@@ -3734,6 +3784,59 @@ mod workspace_text321_tests {
             },
             "steps": [
                 { "step_id": "build", "delegation": { "task": "build", "cwd": "/tmp" } }
+            ]
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn graph_workspace_base_from_step_hoists_cleanly_to_step_and_rejects_conflict() {
+        let sha = "a".repeat(40);
+        let parsed = parse_delegate_graph(&json!({
+            "request_id": "g-chain-hoist",
+            "steps": [
+                {
+                    "step_id": "vague3a",
+                    "delegation": {
+                        "task": "lot A",
+                        "cwd": "/tmp",
+                        "expected_base_commit": sha,
+                        "workspace": { "strategy": "worktree" }
+                    }
+                },
+                {
+                    "step_id": "vague3b",
+                    "depends_on": ["vague3a"],
+                    "delegation": {
+                        "task": "lot B",
+                        "cwd": "/tmp",
+                        "workspace": { "strategy": "worktree", "base_from_step": "vague3a" }
+                    }
+                }
+            ]
+        }))
+        .expect("workspace.base_from_step accepté");
+        assert_eq!(parsed.steps[1].base_from_step.as_deref(), Some("vague3a"));
+        assert!(matches!(
+            parsed.steps[1].delegation.workspace,
+            Some(WorkspaceRequest::Worktree { .. })
+        ));
+
+        // Conflit entre step.base_from_step et delegation.workspace.base_from_step -> refusé.
+        assert!(parse_delegate_graph(&json!({
+            "request_id": "g-chain-conflict",
+            "steps": [
+                { "step_id": "a", "delegation": { "task": "a", "cwd": "/tmp" } },
+                {
+                    "step_id": "b",
+                    "depends_on": ["a"],
+                    "base_from_step": "a",
+                    "delegation": {
+                        "task": "b",
+                        "cwd": "/tmp",
+                        "workspace": { "strategy": "worktree", "base_from_step": "autre" }
+                    }
+                }
             ]
         }))
         .is_err());

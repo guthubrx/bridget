@@ -279,7 +279,62 @@ pub(crate) fn validate_and_order_graph(
                 format!("étape '{}' : cwd est obligatoire.", step.step_id),
             ));
         }
-        validate_step_delegation_static(&step.step_id, "delegation", &step.delegation, false)?;
+        validate_step_delegation_static(
+            &step.step_id,
+            "delegation",
+            &step.delegation,
+            step.base_from_step.is_some(),
+        )?;
+        if let Some(parent_id) = step.base_from_step.as_deref() {
+            if !valid_step_id(parent_id) {
+                return Err((
+                    "graph_invalid".into(),
+                    format!(
+                        "étape '{}' : base_from_step invalide '{}'.",
+                        step.step_id, parent_id
+                    ),
+                ));
+            }
+            if !step.depends_on.iter().any(|d| d == parent_id) {
+                return Err((
+                    "graph_invalid".into(),
+                    format!(
+                        "étape '{}' : base_from_step='{}' doit figurer dans depends_on.",
+                        step.step_id, parent_id
+                    ),
+                ));
+            }
+            if step.when != GraphStepCondition::AllSucceeded {
+                return Err((
+                    "graph_invalid".into(),
+                    format!(
+                        "étape '{}' : base_from_step exige when='all_succeeded' (impossible d'hériter d'un commit d'une étape en échec).",
+                        step.step_id
+                    ),
+                ));
+            }
+            if !matches!(
+                step.delegation.workspace,
+                Some(WorkspaceRequest::Worktree { .. } | WorkspaceRequest::CommitView {})
+            ) {
+                return Err((
+                    "graph_invalid".into(),
+                    format!(
+                        "étape '{}' : base_from_step exige workspace.strategy='worktree' ou 'commit_view'.",
+                        step.step_id
+                    ),
+                ));
+            }
+            if step.map.is_some() {
+                return Err((
+                    "graph_invalid".into(),
+                    format!(
+                        "étape '{}' : base_from_step n'est pas cumulable avec map.",
+                        step.step_id
+                    ),
+                ));
+            }
+        }
         if step.blackboard_reads.len() > MAX_BLACKBOARD_READS_PER_STEP {
             return Err((
                 "graph_invalid".into(),
@@ -1039,10 +1094,11 @@ fn step_origin_base_commit(delegation: &AutoDelegateV2) -> Option<String> {
 ///   et le commit produit sur le worker, sans jamais affaiblir les droits parent.
 /// - Si l'appelant a explicitement imposé une autre machine, respecte sa
 ///   contrainte et renvoie `None`.
-fn resolve_graph_producer_commit_source(
+fn resolve_graph_producer_commit_source_with_origin(
     store: &crate::delegation::DelegationStore,
     graph_owner: &str,
     step_initial_delegation: &AutoDelegateV2,
+    origin_base_override: Option<&str>,
     producer_task_id: Option<&str>,
     commit: Option<&str>,
     target_delegation: &mut AutoDelegateV2,
@@ -1067,19 +1123,158 @@ fn resolve_graph_producer_commit_source(
     if target_delegation.machine_id.as_deref() != Some(placement.machine_id.as_str()) {
         return None;
     }
-    let origin_base_commit = step_origin_base_commit(step_initial_delegation).or_else(|| {
-        placement
-            .base_commit
-            .as_deref()
-            .filter(|s| is_valid_git_sha40(s))
-            .map(str::to_owned)
-    });
+    let origin_base_commit = origin_base_override
+        .filter(|s| is_valid_git_sha40(s))
+        .map(str::to_owned)
+        .or_else(|| step_origin_base_commit(step_initial_delegation))
+        .or_else(|| {
+            placement
+                .base_commit
+                .as_deref()
+                .filter(|s| is_valid_git_sha40(s))
+                .map(str::to_owned)
+        });
     Some(super::native_delegation::GraphProducerCommitSource {
         machine_id: placement.machine_id.clone(),
         project_id: placement.project_id.clone(),
         origin_base_commit,
         produced_commit: sha.to_string(),
     })
+}
+
+fn resolve_graph_producer_commit_source(
+    store: &crate::delegation::DelegationStore,
+    graph_owner: &str,
+    step_initial_delegation: &AutoDelegateV2,
+    producer_task_id: Option<&str>,
+    commit: Option<&str>,
+    target_delegation: &mut AutoDelegateV2,
+) -> Option<super::native_delegation::GraphProducerCommitSource> {
+    resolve_graph_producer_commit_source_with_origin(
+        store,
+        graph_owner,
+        step_initial_delegation,
+        None,
+        producer_task_id,
+        commit,
+        target_delegation,
+    )
+}
+
+/// Résout le commit validé (`head_commit`) et la preuve interne de l'étape parente
+/// référencée par `base_from_step` afin de chaîner un `worktree` ou un `commit_view`
+/// directement sur le commit produit par cette étape (y compris en chaîne multi-étapes `A -> B -> C`).
+fn resolve_step_base_from_parent(
+    steps: &[NativeGraphStepRecord],
+    store: &crate::delegation::DelegationStore,
+    graph_owner: &str,
+    step_id: &str,
+    parent_step_id: &str,
+    target_delegation: &mut AutoDelegateV2,
+) -> Result<
+    (
+        String,
+        Option<String>,
+        Option<super::native_delegation::GraphProducerCommitSource>,
+    ),
+    String,
+> {
+    let parent = steps
+        .iter()
+        .find(|s| s.step_id == parent_step_id)
+        .ok_or_else(|| {
+            format!(
+                "base_from_step_missing: étape parente '{parent_step_id}' introuvable pour '{step_id}'."
+            )
+        })?;
+    let parent_task_id = parent
+        .convergence_state
+        .as_ref()
+        .and_then(|cs| cs.producer_task_id.as_deref())
+        .or(parent.task_id.as_deref());
+    let parent_task = parent_task_id.and_then(|tid| store.get(tid).ok().flatten());
+    let parent_commit = parent
+        .convergence_state
+        .as_ref()
+        .and_then(|cs| cs.last_producer_commit.as_deref())
+        .filter(|s| is_valid_git_sha40(s))
+        .or_else(|| {
+            parent
+                .factual_summary
+                .as_ref()
+                .and_then(extract_commit_from_factual_summary)
+        })
+        .or_else(|| {
+            parent_task
+                .as_ref()
+                .and_then(|t| t.workspace.as_ref())
+                .and_then(|ws| {
+                    ws.head_commit
+                        .as_deref()
+                        .or(ws.branch_commit.as_deref())
+                        .filter(|s| is_valid_git_sha40(s))
+                })
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            format!(
+                "base_from_step_commit_missing: l'étape parente '{parent_step_id}' n'a produit aucun commit Git attesté (head_commit absent) ; impossible d'initialiser '{step_id}'."
+            )
+        })?;
+
+    // Remonter la chaîne `base_from_step` jusqu'à la racine pour retrouver le commit d'origine
+    // réellement présent dans le dépôt source du parent (chaînes A -> B -> C).
+    let mut root_origin = parent
+        .origin_base_commit
+        .as_deref()
+        .filter(|s| is_valid_git_sha40(s))
+        .map(str::to_owned);
+    if root_origin.is_none() {
+        let mut cursor = parent;
+        let mut hops = 0usize;
+        while hops < steps.len() {
+            if let Some(orig) = cursor
+                .origin_base_commit
+                .as_deref()
+                .filter(|s| is_valid_git_sha40(s))
+            {
+                root_origin = Some(orig.to_string());
+                break;
+            }
+            if cursor.base_from_step.is_none() {
+                root_origin = step_origin_base_commit(&cursor.delegation);
+                break;
+            }
+            if let Some(prev_id) = cursor.base_from_step.as_deref()
+                && let Some(prev) = steps.iter().find(|s| s.step_id == prev_id)
+            {
+                cursor = prev;
+                hops += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if root_origin.is_none() {
+        root_origin = parent_task
+            .as_ref()
+            .and_then(|t| t.remote_placement.as_ref())
+            .and_then(|p| p.base_commit.as_deref())
+            .filter(|s| is_valid_git_sha40(s))
+            .map(str::to_owned);
+    }
+
+    apply_commit_to_delegation(target_delegation, Some(&parent_commit));
+    let producer_source = resolve_graph_producer_commit_source_with_origin(
+        store,
+        graph_owner,
+        &parent.delegation,
+        root_origin.as_deref(),
+        parent_task_id,
+        Some(&parent_commit),
+        target_delegation,
+    );
+    Ok((parent_commit, root_origin, producer_source))
 }
 
 fn ensure_convergence_producer_keep_alive(delegation: &mut AutoDelegateV2) {
@@ -1866,6 +2061,7 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
             json!({
                 "step_id": s.step_id,
                 "depends_on": s.depends_on,
+                "base_from_step": s.base_from_step,
                 "when": s.when,
                 "when_outcomes": s.when_outcomes,
                 "model_tier": s.model_tier,
@@ -2347,9 +2543,16 @@ pub(super) fn handle_submit(
                             candidates_cancelled: 0,
                         });
                 let is_root = s.depends_on.is_empty() && s.when == GraphStepCondition::AllSucceeded;
+                let origin_base_commit = if s.base_from_step.is_none() {
+                    step_origin_base_commit(&delegation)
+                } else {
+                    None
+                };
                 NativeGraphStepRecord {
                     step_id: s.step_id.clone(),
                     depends_on: s.depends_on.clone(),
+                    base_from_step: s.base_from_step.clone(),
+                    origin_base_commit,
                     pass_dependency_results: s.pass_dependency_results,
                     when: s.when,
                     when_outcomes: s.when_outcomes.clone(),
@@ -5730,6 +5933,7 @@ enum GraphLaunchJob {
         graph: NativeGraphRecord,
         idx: usize,
         delegation: AutoDelegateV2,
+        producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
     },
     ConvergenceGate {
         graph: NativeGraphRecord,
@@ -5861,6 +6065,38 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             continue;
                         }
                         let mut delegation = graph.steps[idx].delegation.clone();
+                        let mut producer_source = None;
+                        if let Some(parent_id) = graph.steps[idx].base_from_step.clone() {
+                            match resolve_step_base_from_parent(
+                                &graph.steps,
+                                &st.delegation_store,
+                                &graph.owner,
+                                &step_id,
+                                &parent_id,
+                                &mut delegation,
+                            ) {
+                                Ok((parent_commit, root_origin, ps)) => {
+                                    graph.steps[idx].origin_base_commit = root_origin;
+                                    apply_commit_to_delegation(
+                                        &mut graph.steps[idx].delegation,
+                                        Some(&parent_commit),
+                                    );
+                                    graph.steps[idx].delegation.machine_id =
+                                        delegation.machine_id.clone();
+                                    producer_source = ps;
+                                }
+                                Err(err_msg) => {
+                                    st.graph_launching_steps.remove(&launch_key);
+                                    graph.steps[idx].state = "failed".into();
+                                    graph.steps[idx].error = Some(err_msg);
+                                    graph.steps[idx].started_at.get_or_insert(now);
+                                    graph.steps[idx].finished_at = Some(now);
+                                    let _ = propagate_graph_state(&mut graph, now);
+                                    dirty = true;
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(tier) = graph.steps[idx].model_tier {
                             super::native_delegation::resolve_model_tier_pub(
                                 &st,
@@ -5897,6 +6133,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             graph: graph.clone(),
                             idx,
                             delegation,
+                            producer_source,
                         });
                     }
                 }
@@ -6131,10 +6368,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             &mut verify_del,
                             cs.last_producer_commit.as_deref(),
                         );
-                        let producer_source = resolve_graph_producer_commit_source(
+                        let producer_source = resolve_graph_producer_commit_source_with_origin(
                             &st.delegation_store,
                             &graph.owner,
                             &graph.steps[idx].delegation,
+                            graph.steps[idx].origin_base_commit.as_deref(),
                             cs.producer_task_id.as_deref(),
                             cs.last_producer_commit.as_deref(),
                             &mut verify_del,
@@ -6310,10 +6548,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             &mut fallback_del,
                             cs.last_producer_commit.as_deref(),
                         );
-                        let producer_source = resolve_graph_producer_commit_source(
+                        let producer_source = resolve_graph_producer_commit_source_with_origin(
                             &st.delegation_store,
                             &graph.owner,
                             &graph.steps[idx].delegation,
+                            graph.steps[idx].origin_base_commit.as_deref(),
                             cs.producer_task_id.as_deref(),
                             cs.last_producer_commit.as_deref(),
                             &mut fallback_del,
@@ -6530,10 +6769,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         &mut cand_del,
                                         cs.last_producer_commit.as_deref(),
                                     );
-                                    let producer_source = resolve_graph_producer_commit_source(
+                                    let producer_source = resolve_graph_producer_commit_source_with_origin(
                                         &st.delegation_store,
                                         &graph.owner,
                                         &graph.steps[idx].delegation,
+                                        graph.steps[idx].origin_base_commit.as_deref(),
                                         cs.producer_task_id.as_deref(),
                                         cs.last_producer_commit.as_deref(),
                                         &mut cand_del,
@@ -6691,10 +6931,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         &mut verify_del,
                                         cand.producer_commit.as_deref(),
                                     );
-                                    let producer_source = resolve_graph_producer_commit_source(
+                                    let producer_source = resolve_graph_producer_commit_source_with_origin(
                                         &st.delegation_store,
                                         &graph.owner,
                                         &graph.steps[idx].delegation,
+                                        graph.steps[idx].origin_base_commit.as_deref(),
                                         cand.producer_task_id.as_deref(),
                                         cand.producer_commit.as_deref(),
                                         &mut verify_del,
@@ -6867,6 +7108,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 graph: graph_snapshot,
                 idx,
                 delegation,
+                producer_source,
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
@@ -6890,7 +7132,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 None,
                                 &state_bg,
                                 None,
-                                None,
+                                producer_source.as_ref(),
                                 false,
                             )
                             .0,
@@ -7915,6 +8157,7 @@ mod tests {
         DelegateGraphStep {
             step_id: id.into(),
             depends_on: deps.iter().map(|s| (*s).into()).collect(),
+            base_from_step: None,
             pass_dependency_results: true,
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
@@ -7971,6 +8214,8 @@ mod tests {
                 .map(|s| NativeGraphStepRecord {
                     step_id: s.step_id,
                     depends_on: s.depends_on,
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: s.pass_dependency_results,
                     when: s.when,
                     when_outcomes: s.when_outcomes,
@@ -8074,6 +8319,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "A".into(),
                     depends_on: vec![],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -8099,6 +8346,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "B".into(),
                     depends_on: vec!["A".into()],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -8124,6 +8373,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "C".into(),
                     depends_on: vec!["B".into()],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -8149,6 +8400,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "X".into(),
                     depends_on: vec![],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -8373,6 +8626,8 @@ mod tests {
         let mk_step = |max_iterations: u8, stop_on_stagnation: bool| NativeGraphStepRecord {
             step_id: "build-review".into(),
             depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: None,
             pass_dependency_results: true,
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
@@ -8599,6 +8854,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "A".into(),
                     depends_on: vec![],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -8630,6 +8887,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "D".into(),
                     depends_on: vec!["B".into()],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -8721,6 +8980,8 @@ mod tests {
                             max_iterations: u8| NativeGraphStepRecord {
             step_id: "impl".into(),
             depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: None,
             pass_dependency_results: true,
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
@@ -8984,6 +9245,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "A".into(),
                     depends_on: vec![],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -9036,6 +9299,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "B_repli".into(),
                     depends_on: vec!["A".into()],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::OnOutcome,
                     when_outcomes: vec!["stagnated".into()],
@@ -9061,6 +9326,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "C_post_repli".into(),
                     depends_on: vec!["B_repli".into()],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -9176,6 +9443,8 @@ mod tests {
         let mut step_v = NativeGraphStepRecord {
             step_id: "impl".into(),
             depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: None,
             pass_dependency_results: true,
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
@@ -9252,6 +9521,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "B_light".into(),
                     depends_on: vec!["impl".into()],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: false,
                     when: GraphStepCondition::OnOutcome,
                     when_outcomes: vec!["budget_exhausted".into()],
@@ -9466,6 +9737,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "map_step".into(),
                     depends_on: vec![],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -9491,6 +9764,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "reduce_step".into(),
                     depends_on: vec!["map_step".into()],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     pass_dependency_results: true,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
@@ -9616,6 +9891,8 @@ mod tests {
         let mut bn_step = NativeGraphStepRecord {
             step_id: "hard_fix".into(),
             depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: None,
             pass_dependency_results: true,
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
@@ -9880,6 +10157,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "dev".into(),
                     depends_on: vec![],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: vec![],
                     pass_dependency_results: true,
@@ -9962,6 +10241,8 @@ mod tests {
                 NativeGraphStepRecord {
                     step_id: "plan_b".into(),
                     depends_on: vec!["dev".into()],
+                    base_from_step: None,
+                    origin_base_commit: None,
                     when: GraphStepCondition::AnyFailed,
                     when_outcomes: vec![],
                     pass_dependency_results: true,
@@ -10430,6 +10711,8 @@ mod tests {
         let mut step = NativeGraphStepRecord {
             step_id: "s1".into(),
             depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: None,
             pass_dependency_results: true,
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
@@ -10571,6 +10854,8 @@ mod tests {
         let mut step = NativeGraphStepRecord {
             step_id: "fix_ux".into(),
             depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: None,
             pass_dependency_results: true,
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
@@ -10815,5 +11100,138 @@ mod tests {
         let truncated = truncate_reason_clean(&long_reason, MAX_VERIFIER_REASON_CHARS);
         assert!(truncated.chars().count() <= MAX_VERIFIER_REASON_CHARS);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn base_from_step_validation_and_multi_hop_commit_chaining() {
+        let base_m0 = "1".repeat(40);
+        let commit_a = "2".repeat(40);
+        let commit_b = "3".repeat(40);
+
+        let mut step_a = sample_step("vague3a", &[], "lot A");
+        step_a.delegation.expected_base_commit = Some(base_m0.clone());
+        step_a.delegation.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: None,
+            branch: None,
+        });
+
+        let mut step_b = sample_step("vague3b", &["vague3a"], "lot B");
+        step_b.base_from_step = Some("vague3a".into());
+        step_b.delegation.expected_base_commit = None;
+        step_b.delegation.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: None,
+            branch: None,
+        });
+
+        let mut step_c = sample_step("vague3c", &["vague3b"], "lot C");
+        step_c.base_from_step = Some("vague3b".into());
+        step_c.delegation.expected_base_commit = None;
+        step_c.delegation.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: None,
+            branch: None,
+        });
+
+        let req = DelegateGraphRequest {
+            request_id: "g-chain-ok".into(),
+            title: Some("Chaînage A -> B -> C".into()),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            on_complete_handoff: None,
+            steps: vec![step_a.clone(), step_b.clone(), step_c.clone()],
+        };
+        let order = validate_and_order_graph(&req).expect("chaînage base_from_step valide");
+        assert_eq!(order, vec!["vague3a", "vague3b", "vague3c"]);
+
+        // Refus si base_from_step n'est pas dans depends_on.
+        let mut bad_dep = step_b.clone();
+        bad_dep.depends_on = vec![];
+        let mut bad_req = req.clone();
+        bad_req.steps = vec![step_a.clone(), bad_dep];
+        assert!(validate_and_order_graph(&bad_req).is_err());
+
+        // Refus si workspace='shared'.
+        let mut bad_ws = step_b.clone();
+        bad_ws.delegation.workspace = Some(WorkspaceRequest::Shared {});
+        bad_req.steps = vec![step_a.clone(), bad_ws];
+        assert!(validate_and_order_graph(&bad_req).is_err());
+
+        // Résolution multi-sauts A -> B -> C : C hérite du commit_b tout en conservant base_m0 comme origin_base_commit.
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-graph-chain-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::delegation::DelegationStore::open(&dir.join("test.db")).unwrap();
+        let mut rec_a = NativeGraphStepRecord {
+            step_id: "vague3a".into(),
+            depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: Some(base_m0.clone()),
+            pass_dependency_results: true,
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: vec![],
+            model_tier: None,
+            blackboard_reads: vec![],
+            blackboard_writes: vec![],
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: step_a.delegation.clone(),
+            convergence: None,
+            convergence_state: None,
+            map: None,
+            map_state: None,
+            state: "completed".into(),
+            task_id: None,
+            error: None,
+            result_excerpt: None,
+            factual_summary: Some(serde_json::json!({"git": {"head_commit": commit_a}})),
+            started_at: Some(1),
+            finished_at: Some(2),
+        };
+        let mut rec_b = rec_a.clone();
+        rec_b.step_id = "vague3b".into();
+        rec_b.depends_on = vec!["vague3a".into()];
+        rec_b.base_from_step = Some("vague3a".into());
+        rec_b.origin_base_commit = None; // Vérifier que la remontée jusqu'à A retrouve bien base_m0.
+        rec_b.delegation = step_b.delegation.clone();
+        rec_b.factual_summary = Some(serde_json::json!({"git": {"head_commit": commit_b}}));
+
+        let mut del_c = step_c.delegation.clone();
+        let (resolved_commit, resolved_origin, _ps) = resolve_step_base_from_parent(
+            &[rec_a.clone(), rec_b.clone()],
+            &store,
+            "owner-1",
+            "vague3c",
+            "vague3b",
+            &mut del_c,
+        )
+        .expect("résolution chaîne B -> C");
+        assert_eq!(resolved_commit, commit_b);
+        assert_eq!(resolved_origin.as_deref(), Some(base_m0.as_str()));
+        assert_eq!(del_c.expected_base_commit.as_deref(), Some(commit_b.as_str()));
+        assert_eq!(
+            del_c.workspace,
+            Some(WorkspaceRequest::Worktree {
+                base_ref: Some(commit_b.clone()),
+                branch: None,
+            })
+        );
+
+        // Si l'étape parente n'a aucun head_commit, refus explicite.
+        rec_a.factual_summary = None;
+        let mut del_b = step_b.delegation.clone();
+        let err = resolve_step_base_from_parent(
+            &[rec_a],
+            &store,
+            "owner-1",
+            "vague3b",
+            "vague3a",
+            &mut del_b,
+        )
+        .unwrap_err();
+        assert!(err.contains("base_from_step_commit_missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2386,3 +2386,29 @@ fn spec331_commit_view_omits_submodule_gitlinks_and_classifies_object_type_failu
         ExportFailure::SourceUnavailable
     );
 }
+
+#[test]
+fn commit_view_audit_accepts_readonly_brief_refs_and_rejects_symlink_inside_brief_refs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let manifest = plan(&f.repo, &head).expect("plan valide");
+    let destination = f.root.join("view-brief-refs");
+    export(&f.repo, &manifest, &destination).expect("export valide");
+
+    let refs_dir = destination.join(BRIEF_REFS_DIR);
+    fs::create_dir_all(&refs_dir).unwrap();
+    let ref_file = refs_dir.join("01-objet-r2.md");
+    fs::write(&ref_file, "cadrage ronde 2\n").unwrap();
+    fs::set_permissions(&ref_file, fs::Permissions::from_mode(0o400)).unwrap();
+
+    audit(&manifest, &destination).expect("audit doit accepter .bridget-brief-refs régulier");
+
+    // Un lien symbolique dans .bridget-brief-refs doit être refusé par l'audit d'intégrité.
+    std::os::unix::fs::symlink(&ref_file, refs_dir.join("02-lien.md")).unwrap();
+    assert!(
+        audit(&manifest, &destination).is_err(),
+        "un lien symbolique dans .bridget-brief-refs doit échouer l'audit"
+    );
+}

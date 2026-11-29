@@ -23,7 +23,10 @@ mod repair;
 /// Toute livraison exige la qualification du chemin complet et du retour.
 pub(crate) const COMMIT_VIEW_LAUNCH_ENABLED: bool = true;
 
-pub(crate) use commit_view::MAX_VIEW_RESERVATION_BYTES;
+pub(crate) use commit_view::{
+    BRIEF_REFS_DIR, MAX_BRIEF_REF_FILE_BYTES, MAX_BRIEF_REF_FILES, MAX_BRIEF_REF_TOTAL_BYTES,
+    MAX_VIEW_RESERVATION_BYTES,
+};
 pub(crate) use commit_view::{
     ExportFailure, JobPoll, ViewBinding, ViewIntent, ViewJob, ViewJobRequest, ViewPlan, ViewProofs,
     run_commit_view_export, run_commit_view_materialize, run_commit_view_plan, view_export_failure,
