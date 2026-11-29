@@ -7095,7 +7095,9 @@ pub(super) fn factual_summary(task: &Task, result_bytes: Option<usize>) -> Value
         )
     };
 
-    if task.terminal() && !task.cleanup_done {
+    let intentionally_kept_alive =
+        task.state == "result_available" && task.guarded && !task.guard_released;
+    if task.terminal() && !task.cleanup_done && !intentionally_kept_alive {
         warnings.push("Arrêt du processus enfant non encore confirmé".into());
     }
 
@@ -19166,17 +19168,26 @@ pub(super) fn maintain_retention(st: &mut DaemonState, now: i64) {
 /// Normalise un nom de moteur / fournisseur vers sa famille canonique pour l'orthogonalité
 /// producteur / vérificateur (`different_provider: true`) et les métriques durables.
 pub(super) fn normalize_engine_family(raw: &str) -> &'static str {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.starts_with("claude") || lower.starts_with("anthropic") {
+    let trimmed = raw.trim();
+    let candidate = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed);
+    let lower = candidate.to_ascii_lowercase();
+    if lower.starts_with("gclaude") || lower.starts_with("glm") || lower.starts_with("zhipu") {
+        "glm"
+    } else if lower.starts_with("claude") || lower.starts_with("anthropic") {
         "claude"
     } else if lower.starts_with("codex") || lower.starts_with("openai") {
         "codex"
-    } else if lower.starts_with("antigravity") || lower.starts_with("gemini") {
+    } else if lower.starts_with("antigravity")
+        || lower.starts_with("gemini")
+        || lower == "agy"
+        || lower.starts_with("agy-")
+    {
         "antigravity"
     } else if lower.starts_with("cursor") {
         "cursor"
-    } else if lower.starts_with("glm") || lower.starts_with("zhipu") {
-        "glm"
     } else {
         ""
     }

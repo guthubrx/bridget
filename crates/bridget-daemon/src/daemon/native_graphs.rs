@@ -842,19 +842,33 @@ fn blocking_fingerprint(reason: &str, blocking_points: &[String]) -> String {
     format!("{:x}", Sha256::digest(payload.as_bytes()))
 }
 
+const MAX_VERIFIER_REASON_CHARS: usize = 1536;
+
+fn truncate_reason_clean(raw: &str, max_chars: usize) -> String {
+    let char_count = raw.chars().count();
+    if char_count <= max_chars {
+        return raw.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = raw.chars().take(keep).collect();
+    let trimmed = match prefix.rfind(|c: char| c.is_whitespace() || matches!(c, '.' | ';' | ',')) {
+        Some(idx) if idx > prefix.len() / 2 => prefix[..idx].trim_end(),
+        _ => prefix.trim_end(),
+    };
+    format!("{trimmed}…")
+}
+
 fn try_parse_verdict_json(candidate: &str) -> Option<ParsedVerdict> {
     let value: Value = serde_json::from_str(candidate.trim()).ok()?;
     let obj = value.as_object()?;
     let verdict = obj.get("verdict").and_then(Value::as_str)?.trim();
-    let reason = obj
+    let raw_reason = obj
         .get("reason")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("motif non précisé")
-        .chars()
-        .take(512)
-        .collect::<String>();
+        .unwrap_or("motif non précisé");
+    let reason = truncate_reason_clean(raw_reason, MAX_VERIFIER_REASON_CHARS);
     match verdict {
         "approve" => Some(ParsedVerdict::Approve { reason }),
         "escalate" => Some(ParsedVerdict::Escalate { reason }),
@@ -2922,7 +2936,12 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
             let verifier_orthogonal = cs
                 .iterations
                 .iter()
-                .any(|it| it.verifier_orthogonal == Some(true));
+                .any(|it| it.verifier_orthogonal == Some(true))
+                || (producer_engine != "auto"
+                    && verifier_engine != "auto"
+                    && !producer_engine.is_empty()
+                    && !verifier_engine.is_empty()
+                    && producer_engine != verifier_engine);
             let tier1_iterations = cs.iterations.iter().filter(|it| it.tier == 0).count() as u32;
             let tier2_iterations = cs.iterations.iter().filter(|it| it.tier > 0).count() as u32;
             let iterations_used = (cs.iterations.len() as u32)
@@ -6125,16 +6144,31 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         let mut orthogonal_flag: Option<bool> = None;
                         let mut auto_orthogonal = false;
                         if conv.different_provider {
-                            let prod_engine_raw = cs
+                            let producer_task = cs
                                 .producer_task_id
                                 .as_deref()
-                                .and_then(|ptid| st.delegation_store.get(ptid).ok().flatten())
-                                .map(|t| t.definition.command)
-                                .or_else(|| graph.steps[idx].delegation.engine.clone());
-                            let prod_fam = prod_engine_raw
-                                .as_deref()
-                                .map(super::native_delegation::normalize_engine_family)
+                                .and_then(|ptid| st.delegation_store.get(ptid).ok().flatten());
+                            let prod_fam = producer_task
+                                .as_ref()
+                                .map(|t| super::native_delegation::normalize_engine_family(&t.definition.command))
+                                .filter(|f| !f.is_empty())
+                                .or_else(|| {
+                                    producer_task.as_ref().and_then(|t| {
+                                        let inferred = infer_engine_from_task(t);
+                                        let f = super::native_delegation::normalize_engine_family(&inferred);
+                                        (!f.is_empty()).then_some(f)
+                                    })
+                                })
+                                .or_else(|| {
+                                    graph.steps[idx]
+                                        .delegation
+                                        .engine
+                                        .as_deref()
+                                        .map(super::native_delegation::normalize_engine_family)
+                                        .filter(|f| !f.is_empty())
+                                })
                                 .unwrap_or("");
+                            let prod_engine_raw = (!prod_fam.is_empty()).then(|| prod_fam.to_string());
                             let verify_fam = verify_del
                                 .engine
                                 .as_deref()
@@ -10742,5 +10776,44 @@ mod tests {
         let view = graph_view(&graph);
         assert_eq!(view["handoff_receipt"]["status"], "refused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_engine_family_handles_absolute_paths_and_verdict_reason_truncates_cleanly() {
+        assert_eq!(
+            super::native_delegation::normalize_engine_family("/home/moi/.local/bin/codex-pro"),
+            "codex"
+        );
+        assert_eq!(
+            super::native_delegation::normalize_engine_family("/usr/local/bin/claude"),
+            "claude"
+        );
+        assert_eq!(
+            super::native_delegation::normalize_engine_family("/Users/moi/.local/bin/agy"),
+            "antigravity"
+        );
+        assert_eq!(
+            super::native_delegation::normalize_engine_family("/Users/moi/.local/bin/gclaude"),
+            "glm"
+        );
+
+        let reason_900 = format!(
+            "Tous les 231 tests Rust passent, {}",
+            "le comportement vérifié reste conforme aux budgets attendus. ".repeat(14)
+        );
+        assert!(reason_900.len() > 700 && reason_900.len() < 1500);
+        let verdict = parse_convergence_verdict(
+            &serde_json::json!({"verdict": "approve", "reason": reason_900}).to_string(),
+        );
+        match verdict {
+            ParsedVerdict::Approve { reason } => assert_eq!(reason, reason_900.trim()),
+            other => panic!("approve attendu, reçu {other:?}"),
+        }
+
+        let long_reason = "Motif très détaillé de contre-revue avec preuves et SHA 324398cf. ".repeat(35);
+        assert!(long_reason.chars().count() > MAX_VERIFIER_REASON_CHARS);
+        let truncated = truncate_reason_clean(&long_reason, MAX_VERIFIER_REASON_CHARS);
+        assert!(truncated.chars().count() <= MAX_VERIFIER_REASON_CHARS);
+        assert!(truncated.ends_with('…'));
     }
 }
