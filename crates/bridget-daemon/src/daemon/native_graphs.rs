@@ -5004,8 +5004,17 @@ pub(crate) fn apply_producer_iteration_result(
                 && cs.current_iteration >= 2
                 && cs.last_producer_commit.as_deref() == Some(commit))
     });
+    let prev_failed_at_gate = has_gate
+        && cs
+            .iterations
+            .iter()
+            .rev()
+            .skip(1)
+            .next()
+            .is_some_and(|prev| prev.verdict.as_deref() == Some("gate_failed"));
     if cs.stop_on_stagnation
         && repeated_commit
+        && !prev_failed_at_gate
         && let Some(commit) = producer_commit.as_deref()
     {
         let err = format!(
@@ -10256,5 +10265,115 @@ mod tests {
         assert!(is_orthogonal_fallback_refusal("model_unavailable"));
         assert!(!is_orthogonal_fallback_refusal("workspace_base_unavailable"));
         assert!(!is_orthogonal_fallback_refusal("admission_pending"));
+    }
+
+    #[test]
+    fn spec382_repeated_commit_after_gate_failure_reruns_gate_before_stagnating() {
+        let sha = "bcc6e4398e5e4cb6a751e80592ecdf3264a50eab";
+        let mut step = NativeGraphStepRecord {
+            step_id: "fix_ux".into(),
+            depends_on: vec![],
+            pass_dependency_results: true,
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: vec![],
+            model_tier: None,
+            blackboard_reads: vec![],
+            blackboard_writes: vec![],
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: sample_auto("impl"),
+            convergence: Some(GraphConvergenceLoop {
+                verify: sample_auto("verify"),
+                max_iterations: 4,
+                different_provider: true,
+                stop_on_stagnation: true,
+                gate: Some(bridget_transport::protocol::GraphDeterministicGate {
+                    argv: vec!["node".into(), "--test".into()],
+                    timeout_secs: 60,
+                }),
+                escalation: None,
+            }),
+            convergence_state: Some(NativeGraphConvergenceState {
+                current_iteration: 2,
+                max_iterations: 4,
+                total_max_iterations: 4,
+                stop_on_stagnation: true,
+                phase: "producing".into(),
+                escalation_tier: 0,
+                tier_escalated: false,
+                escalated_from_reason: None,
+                producer_task_id: Some("prod-1".into()),
+                prior_producer_task_ids: vec![],
+                producer_expected_round: 2,
+                verifier_task_id: None,
+                last_producer_commit: Some(sha.into()),
+                last_blocking_fingerprint: Some("fp-missing-node-addon".into()),
+                seen_commits: vec![sha.into()],
+                seen_blocking_fingerprints: vec!["fp-missing-node-addon".into()],
+                gate_runs: 1,
+                gate_failures: 1,
+                gate_saved_verifier_calls: 1,
+                stagnation_saved_iterations: 0,
+                metrics_recorded: false,
+                outcome: None,
+                iterations: vec![
+                    {
+                        let mut it1 = mk_test_iter(1, 0, "prod-1", 1, Some(sha.into()), None);
+                        it1.gate_passed = Some(false);
+                        it1.verdict = Some("gate_failed".into());
+                        it1
+                    },
+                    mk_test_iter(2, 0, "prod-1", 2, None, None),
+                ],
+                escalation_candidates: vec![],
+                winning_candidate_id: None,
+                candidates_cancelled: 0,
+            }),
+            map: None,
+            map_state: None,
+            state: "running".into(),
+            task_id: Some("prod-1".into()),
+            error: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(100),
+            finished_at: None,
+        };
+
+        // L'itération précédente a échoué à la porte (ex. binaire ignoré par Git absent) :
+        // même commit sur itération 2 -> on relance d'abord la porte déterministe à 0 jeton.
+        apply_producer_iteration_result(
+            &mut step,
+            2,
+            Some(sha.into()),
+            Some("binaire copié, 37/37 verts".into()),
+            json!({"commit": sha}),
+            200,
+        );
+        assert_eq!(step.state, "running");
+        assert_eq!(
+            step.convergence_state.as_ref().unwrap().phase,
+            "pending_gate"
+        );
+
+        // Si la porte passe maintenant -> bascule vers pending_verify !
+        apply_gate_result(
+            &mut step,
+            crate::deterministic_gate::GateExecOutput {
+                passed: true,
+                exit_code: Some(0),
+                timed_out: false,
+                duration_ms: 420,
+                output_excerpt: "37/37 ok".into(),
+                unavailable_reason: None,
+            },
+            210,
+        );
+        assert_eq!(step.state, "running");
+        assert_eq!(
+            step.convergence_state.as_ref().unwrap().phase,
+            "pending_verify"
+        );
     }
 }

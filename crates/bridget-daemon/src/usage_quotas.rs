@@ -35,6 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) const USAGE_CACHE_TTL_SECS: u64 = 300;
 const ROUTING_POSITIVE_CACHE_MAX_AGE_SECS: i64 = 1800;
 const ROUTING_UNKNOWN_EXHAUSTION_TTL_SECS: i64 = 300;
+const ROUTING_UNATTRIBUTED_EXHAUSTION_MAX_AGE_SECS: i64 = 1800;
 const CODEX_PROBE_TIMEOUT_SECS: u64 = 6;
 const AGY_PROBE_TIMEOUT_SECS: u64 = 12;
 const CLAUDE_AUTH_PROBE_TIMEOUT_SECS: u64 = 5;
@@ -202,11 +203,22 @@ pub(crate) fn routing_quota_from_cache_at(
     for (win, entry) in best_windows.values() {
         let is_exhausted = matches!(win.status.as_str(), "rejected" | "rate_limit_reached")
             || win.used_percent.is_some_and(|p| p >= 100);
+        let has_attested_account = entry
+            .account_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
         let fresh_enough = if is_exhausted {
-            win.resets_at.map_or_else(
+            let not_expired = win.resets_at.map_or_else(
                 || now.saturating_sub(win.observed_at) <= ROUTING_UNKNOWN_EXHAUSTION_TTL_SECS,
                 |at| at > now,
-            )
+            );
+            // Une observation passive sans `account_id` attesté (ex. machine distante non sondable
+            // en SSH retour après un changement de compte) ne doit jamais verrouiller la cible
+            // pendant 7 jours complets.
+            not_expired
+                && (has_attested_account
+                    || now.saturating_sub(win.observed_at)
+                        <= ROUTING_UNATTRIBUTED_EXHAUSTION_MAX_AGE_SECS)
         } else {
             now.saturating_sub(win.observed_at) <= ROUTING_POSITIVE_CACHE_MAX_AGE_SECS
         };
@@ -5638,6 +5650,77 @@ mod tests {
             .is_none()
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec382_unattributed_stale_exhaustion_does_not_lock_machine_for_7_days() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-quota-unattr-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("usage-quotas.json");
+        let now = 1_795_938_000_i64;
+        let mut cache = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+        };
+        // Observation passive ancienne (> 30 min) sans account_id, avec resets_at dans 7 jours :
+        // ne doit plus verrouiller codex-mac-normal.
+        cache.entries.insert(
+            "codex:monordinateur:default".into(),
+            CachedQuotaEntry {
+                engine: "codex".into(),
+                machine_id: "monordinateur".into(),
+                agent_type: "codex".into(),
+                connection_id: Some("codex-mac-normal".into()),
+                account_id: None,
+                observed_at: now - 3600,
+                windows: BTreeMap::from([(
+                    "primary/10080m".into(),
+                    CachedWindow {
+                        window: "primary/10080m".into(),
+                        pool: None,
+                        used_percent: Some(100),
+                        resets_at: Some(now + 400_000),
+                        status: "rate_limit_reached".into(),
+                        observed_at: now - 3600,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        save_cache_to(&path, &cache).unwrap();
+        assert!(
+            routing_quota_from_cache_at(
+                &path,
+                "codex-mac-normal",
+                "codex",
+                "monordinateur",
+                None,
+                now,
+            )
+            .is_none(),
+            "une saturation passive ancienne sans account_id ne doit pas bloquer pendant 7 jours"
+        );
+        // Mais une observation passive récente (< 30 min) continue bien de protéger contre le spam.
+        assert!(
+            routing_quota_from_cache_at(
+                &path,
+                "codex-mac-normal",
+                "codex",
+                "monordinateur",
+                None,
+                now - 3500,
+            )
+            .is_some_and(|q| q.launch_blocked)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
