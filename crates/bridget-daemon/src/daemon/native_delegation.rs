@@ -7231,6 +7231,9 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         "result_bytes":body.map(str::len),
         "detail":(workspace_report_ready(task) && matches!(task.state.as_str(),"result_available"|"failed")).then(|| json!({"tool":"bridget_task_status","task_id":task.task_id})),
         "mailbox":mailbox});
+    if let Some(warned_at) = task.pre_timeout_warned_at {
+        view["pre_timeout_warned_at"] = json!(warned_at);
+    }
     let release_unconfirmed = task.projected_error().is_some_and(|error| {
         error.starts_with("remote_start_failed:remote_release:")
             || error == "remote_start_failed:remote_release_unconfirmed"
@@ -13026,6 +13029,7 @@ fn admit_delegate(
             child_instance: None,
             mission: Uuid::new_v4().to_string(),
             mission_deadline_at: None,
+            pre_timeout_warned_at: None,
             launch_issued_at: None,
             mission_issued_at: None,
             restart_resumes: 0,
@@ -17187,6 +17191,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         continue;
                     }
                 }
+            } else if task.state == "working" {
+                if let Err(error) =
+                    maybe_send_pre_timeout_warning(&mut st, &mut task, unix_timestamp(), &mut controls)
+                {
+                    warn!("pré-alerte d'échéance native ignorée pour {}: {error}", task.task_id);
+                }
             }
             if quota_enabled(&task)
                 && task.state == "working"
@@ -17682,10 +17692,15 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         let _ = st.delegation_store.save(&task);
                         continue;
                     };
+                    let parent_body = format_parent_result_notice(
+                        &st,
+                        &task,
+                        task.result.as_deref().unwrap_or(""),
+                    );
                     let mut response = bridget_core::BridgetMessage::new(
                         &task.child,
                         &task.owner,
-                        task.result.as_deref().unwrap_or(""),
+                        parent_body,
                     );
                     response.id = task.result_message_id();
                     response.in_reply_to = Some(task.mission.clone());
@@ -18596,6 +18611,179 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
             let _ = complete_commit_view_conservation(state, &view);
         }
     }
+}
+
+/// Seuil au-delà duquel un avis de résultat remis au parent est compacté
+/// (avec persistance intégrale dans `<state_dir>/task-results/`).
+pub(super) const PARENT_NOTICE_COMPACT_THRESHOLD_BYTES: usize = 2048;
+const PARENT_NOTICE_EXCERPT_BYTES: usize = 1150;
+
+fn truncate_utf8_clean(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+/// Persiste un rapport volumineux dans `<state_dir>/task-results/<filename>` (mode 0600)
+/// et retourne un avis parent compact (`<= ~2 Ko`) avec en-tête, chemin complet et extrait.
+/// Les corps courts (`<= 2048` octets) sont retournés intacts.
+pub(super) fn persist_and_compact_parent_notice(
+    db_path: &Path,
+    filename: &str,
+    header: &str,
+    footer: &str,
+    raw_body: &str,
+) -> String {
+    if raw_body.len() <= PARENT_NOTICE_COMPACT_THRESHOLD_BYTES {
+        return raw_body.to_string();
+    }
+    let dir = db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join("task-results");
+    let report_path = dir.join(filename);
+    let saved_path = match std::fs::create_dir_all(&dir).and_then(|_| {
+        std::fs::write(&report_path, raw_body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&report_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }) {
+        Ok(()) => Some(report_path.to_string_lossy().into_owned()),
+        Err(error) => {
+            warn!("persistance du rapport complet refusée ({filename}): {error}");
+            None
+        }
+    };
+    let excerpt = truncate_utf8_clean(raw_body.trim(), PARENT_NOTICE_EXCERPT_BYTES);
+    let mut out = String::with_capacity(1800);
+    out.push_str(header);
+    out.push('\n');
+    if let Some(path) = saved_path {
+        out.push_str(&format!("rapport_complet: {path}\n"));
+    }
+    out.push_str(&format!(
+        "Extrait ({}/{} octets) :\n{}\n[... rapport complet conservé ; {}]",
+        excerpt.len(),
+        raw_body.len(),
+        excerpt,
+        footer
+    ));
+    out
+}
+
+fn format_parent_result_notice(st: &DaemonState, task: &Task, raw_body: &str) -> String {
+    if raw_body.len() <= PARENT_NOTICE_COMPACT_THRESHOLD_BYTES {
+        return raw_body.to_string();
+    }
+    let commit = task
+        .workspace
+        .as_ref()
+        .and_then(|w| w.commits.last().map(|c| c.sha.as_str()));
+    let machine = task
+        .remote_placement
+        .as_ref()
+        .map(|p| p.machine_id.as_str())
+        .unwrap_or(st.host.as_str());
+    let mut header = format!(
+        "[Bridget : synthèse compacte] task_id={} · round={} · machine={} · taille={} octets",
+        task.task_id,
+        task.round_no(),
+        machine,
+        raw_body.len()
+    );
+    if let Some(sha) = commit {
+        header.push_str(&format!(" · commit={sha}"));
+    }
+    let safe_id: String = task
+        .task_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let filename = format!("{safe_id}-r{}.md", task.round_no());
+    let footer = format!("lire rapport_complet ou bridget_task_status(task_id=\"{}\")", task.task_id);
+    persist_and_compact_parent_notice(&st.db_path, &filename, &header, &footer, raw_body)
+}
+
+/// Envoie au plus une pré-alerte douce (`SteerCurrent`) à l'enfant avant expiration
+/// d'une mission longue, afin qu'il committe proprement son worktree et rende un bilan
+/// factuel au lieu de perdre son travail sur timeout dur.
+fn maybe_send_pre_timeout_warning(
+    st: &mut DaemonState,
+    task: &mut Task,
+    now: i64,
+    controls: &mut Vec<DeferredControl>,
+) -> Result<bool, String> {
+    if task.state != "working"
+        || task.pre_timeout_warned_at.is_some()
+        || task.child_instance.is_none()
+    {
+        return Ok(false);
+    }
+    if quota_enabled(task)
+        && task
+            .quota_waits
+            .last()
+            .is_some_and(|wait| wait.phase != QuotaWaitPhase::Done)
+    {
+        return Ok(false);
+    }
+    let budget = task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS);
+    let Some(lead) = crate::delegation::pre_timeout_warning_lead_secs(budget) else {
+        return Ok(false);
+    };
+    let Some(deadline) = effective_deadline(st, task, now)? else {
+        return Ok(false);
+    };
+    let remaining = deadline.saturating_sub(now);
+    if remaining <= 0 || remaining > lead {
+        return Ok(false);
+    }
+    if st.router.get_agent(&task.child).is_none() {
+        return Ok(false);
+    }
+    let mut warning = bridget_core::BridgetMessage::new(
+        &task.owner,
+        &task.child,
+        crate::delegation::format_pre_timeout_warning(&task.task_id, remaining),
+    );
+    warning.id = format!("native-pre-timeout-{}-r{}", task.task_id, task.round_no());
+    warning.in_reply_to = Some(task.mission.clone());
+    warning.reply = false;
+    warning.intent = Some(bridget_core::MessageIntent::SteerCurrent);
+    warning.origin = Some(bridget_core::MessageOrigin::System);
+    let outcome = send_as(
+        st,
+        &task.owner,
+        &task.owner_instance,
+        &task.task_id,
+        warning,
+        now,
+        controls,
+    );
+    if matches!(
+        outcome,
+        DaemonToWrapper::IdempotencyResult {
+            issue: IdempotencyIssue::Accepted { .. } | IdempotencyIssue::OutcomeUnknown { .. },
+            ..
+        }
+    ) {
+        task.pre_timeout_warned_at = Some(now);
+        st.delegation_store.save(task)?;
+        info!(
+            "pré-alerte d'échéance envoyée à {} pour {} ({}s restantes)",
+            task.child, task.task_id, remaining
+        );
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Délai explicite seulement : le suivi durable de la demande suit l'échéance de la

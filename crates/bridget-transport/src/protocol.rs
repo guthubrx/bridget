@@ -2364,6 +2364,31 @@ fn default_true() -> bool {
     true
 }
 
+fn default_handoff_true() -> bool {
+    true
+}
+
+fn default_handoff_states() -> Vec<String> {
+    vec!["completed".into()]
+}
+
+/// Passation automatique en fin de graphe vers un spécialiste persistant résolu par `role_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphSpecialistHandoff {
+    pub role_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default = "default_handoff_true")]
+    pub include_blackboard: bool,
+    #[serde(default = "default_handoff_true")]
+    pub include_commits: bool,
+    #[serde(default = "default_handoff_states")]
+    pub on_states: Vec<String>,
+}
+
 /// Charge de l'opération native `bridget_delegate_graph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2378,6 +2403,9 @@ pub struct DelegateGraphRequest {
     /// Budget dur optionnel de protection des quotas sur l'ensemble du graphe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<GraphBudget>,
+    /// Passation automatique optionnelle vers un spécialiste persistant à la fin du graphe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_complete_handoff: Option<GraphSpecialistHandoff>,
     pub steps: Vec<DelegateGraphStep>,
 }
 
@@ -5168,6 +5196,40 @@ pub enum WakeCadence {
     At { time: String, weekdays: Vec<u8> },
 }
 
+/// Mode de déclenchement d'une sonde déterministe `bridget_wake` (0 jeton LLM tant que muette).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeProbeTrigger {
+    /// Réveille uniquement si le code de sortie est non nul, timeout ou erreur d'exécution.
+    #[default]
+    Nonzero,
+    /// Réveille uniquement si l'empreinte de sortie/code change par rapport au passage précédent
+    /// (le premier passage sain enregistre silencieusement la ligne de base).
+    Change,
+    /// Exécute la sonde et joint son résultat à chaque réveil.
+    Always,
+}
+
+pub const DEFAULT_WAKE_PROBE_TIMEOUT_SECS: u64 = 15;
+pub const MAX_WAKE_PROBE_TIMEOUT_SECS: u64 = 60;
+
+fn default_wake_probe_timeout_secs() -> u64 {
+    DEFAULT_WAKE_PROBE_TIMEOUT_SECS
+}
+
+/// Sonde déterministe sans shell exécutée par le daemon avant tout réveil LLM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeProbeSpec {
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default = "default_wake_probe_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub trigger_on: WakeProbeTrigger,
+}
+
 /// Actions fermées : la connexion, jamais un booléen client, donne l'autorité.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -5181,6 +5243,8 @@ pub enum WakeAction {
             deserialize_with = "deserialize_present_optional"
         )]
         label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe: Option<WakeProbeSpec>,
     },
     List {},
     Cancel {

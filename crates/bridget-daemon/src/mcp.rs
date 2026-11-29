@@ -1066,11 +1066,17 @@ fn execute_tool_at_with_identity_once(
                     target,
                     cadence,
                     label,
+                    probe,
                 } => {
                     if label.as_ref().is_some_and(|value| value.len() > 2048) {
                         return Err(ToolError::InvalidParams(
                             "wake : label limité à 2048 octets UTF-8".into(),
                         ));
+                    }
+                    if let Some(spec) = probe.as_ref()
+                        && let Err(reason) = crate::deterministic_gate::validate_wake_probe(spec)
+                    {
+                        return Err(ToolError::InvalidParams(format!("wake : {reason}")));
                     }
                     if let WakeTarget::Agent { id } | WakeTarget::Thread { id } = target {
                         crate::threads::require_uuid(id, "target").map_err(|_| {
@@ -3081,8 +3087,7 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
             "Lire les quotas restants par abonnement (0 jeton LLM consommé).".to_owned()
         }
         "bridget_capabilities" => {
-            "Lire le catalogue natif : verdicts locaux (providers) et options distantes (fleet.options)."
-                .to_owned()
+            "Catalogue natif (filtres : machine_id, engine, compact).".to_owned()
         }
         "bridget_task_wait" => {
             "Attendre la fin d'une ou plusieurs tâches natives (task_ids), sans polling ni annulation sur timeout."
@@ -3095,7 +3100,7 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
         "bridget_auto_delegate" => "Déléguer (flotte V2).".to_owned(),
         "bridget_delegate" => "Déléguer (explicite).".to_owned(),
         "bridget_delegate_graph" => {
-            "DAG 1-16 étapes (budget, tier, blackboard, map, convergence).".to_owned()
+            "DAG 1-16 étapes (convergence, map, handoff).".to_owned()
         }
         _ => truncate_compact_description(raw, 128),
     }
@@ -3104,7 +3109,7 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
 fn compact_field_hint(tool_name: &str, field: &str) -> Option<&'static str> {
     match (tool_name, field) {
         ("bridget_delegate_graph", "steps") => Some(
-            "[{step_id,depends_on?,when?,delegation,map?:{items,max_concurrency?},convergence?:{verify,gate?,escalation?,max_iterations?}}]",
+            "[{step_id,depends_on?,when?,delegation,map?,convergence?:{verify,gate?,escalation?,max_iterations?}}]",
         ),
         ("bridget_task_continue", "brief") => Some(
             "Objet fermé : objective et summary (requis), results, decisions, questions, next_step, references, limitations.",
@@ -3542,7 +3547,7 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_wake",
-            "description": "Programmer un réveil, lister ou annuler ses propres programmations. self est résolu par le daemon. Agent ou fil : droits de projet et de membre vérifiés. Intervalle minimum de 60 secondes, libellé entier de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list. Aucune relance d'un agent hors ligne. Une remise différée ou inconnue ne prouve pas l'exécution.",
+            "description": "Programmer un réveil, lister ou annuler ses propres programmations. Option probe (sonde déterministe sans shell à 0 jeton LLM : argv, cwd?, timeout_secs?, trigger_on=nonzero|change|always) : n'éveille la cible que sur anomalie ou changement. self est résolu par le daemon. Agent ou fil : droits de projet et de membre vérifiés. Intervalle minimum de 60 secondes, libellé entier de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list. Aucune relance d'un agent hors ligne. Une remise différée ou inconnue ne prouve pas l'exécution.",
             "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true},
             "inputSchema": {"type":"object","properties":{
                 "action":{"enum":["schedule","list","cancel"]},
@@ -3556,11 +3561,12 @@ pub(crate) fn tools() -> Vec<Value> {
                     {"type":"object","properties":{"kind":{"const":"at"},"time":{"type":"string","pattern":"^([01][0-9]|2[0-3]):[0-5][0-9]$"},"weekdays":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7},"minItems":1,"maxItems":7,"uniqueItems":true}},"required":["kind","time","weekdays"],"additionalProperties":false}
                 ]},
                 "label":{"type":"string","maxLength":2048,"description":"Maximum 2048 octets UTF-8, sans troncature"},
+                "probe":{"type":"object","description":"Sonde déterministe sans shell (0 jeton tant que muette) : exécute argv et ne réveille la cible que selon trigger_on (nonzero par défaut, change ou always).","properties":{"argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},"cwd":{"type":"string","minLength":1,"maxLength":4096},"timeout_secs":{"type":"integer","minimum":1,"maximum":60,"default":15},"trigger_on":{"enum":["nonzero","change","always"],"default":"nonzero"}},"required":["argv"],"additionalProperties":false},
                 "schedule_id":{"type":"string","minLength":36,"maxLength":36}
             },"required":["action"],"additionalProperties":false,"oneOf":[
                 {"properties":{"action":{"const":"schedule"}},"required":["target","cadence"],"not":{"required":["schedule_id"]}},
-                {"properties":{"action":{"const":"list"}},"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]},{"required":["schedule_id"]}]}},
-                {"properties":{"action":{"const":"cancel"}},"required":["schedule_id"],"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]}]}}
+                {"properties":{"action":{"const":"list"}},"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]},{"required":["probe"]},{"required":["schedule_id"]}]}},
+                {"properties":{"action":{"const":"cancel"}},"required":["schedule_id"],"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]},{"required":["probe"]}]}}
             ]}
         }),
         json!({

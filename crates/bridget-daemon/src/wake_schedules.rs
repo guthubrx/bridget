@@ -1,5 +1,7 @@
 //! Domaine des réveils : occurrence figée et calendrier civil borné.
-use bridget_transport::protocol::{CommunicationProject, WakeCadence, WakeTarget};
+use bridget_transport::protocol::{
+    CommunicationProject, WakeCadence, WakeProbeSpec, WakeProbeTrigger, WakeTarget,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::CStr;
@@ -83,6 +85,10 @@ impl FrozenWake {
         Ok(())
     }
 }
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WakeSchedule {
@@ -100,6 +106,36 @@ pub(crate) struct WakeSchedule {
     pub previous_calendar_date: Option<String>,
     pub occurrence: Option<FrozenWake>,
     pub cancelled_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<WakeProbeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_exit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub probe_suppressed_count: u64,
+}
+
+/// Décide si une sonde déterministe doit réveiller l'agent cible (ou rester muette à 0 jeton).
+pub(crate) fn probe_should_wake(
+    trigger: WakeProbeTrigger,
+    previous_digest: Option<&str>,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    spawn_error: Option<&str>,
+    current_digest: &str,
+) -> bool {
+    let failed = timed_out || spawn_error.is_some() || exit_code != Some(0);
+    match trigger {
+        WakeProbeTrigger::Nonzero => failed,
+        WakeProbeTrigger::Change => match previous_digest {
+            None => failed,
+            Some(prev) => prev != current_digest,
+        },
+        WakeProbeTrigger::Always => true,
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CalendarSnapshot {
@@ -114,6 +150,11 @@ pub(crate) fn validate_schedule(schedule: &WakeSchedule) -> Result<(), &'static 
     if uuid::Uuid::parse_str(&schedule.schedule_id).is_err()
         || schedule.owner.is_empty()
         || schedule.label.len() > 2048
+    {
+        return Err("invalid_request");
+    }
+    if let Some(probe) = schedule.probe.as_ref()
+        && crate::deterministic_gate::validate_wake_probe(probe).is_err()
     {
         return Err("invalid_request");
     }

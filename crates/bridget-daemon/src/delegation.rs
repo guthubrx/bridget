@@ -1131,6 +1131,9 @@ pub(crate) struct Task {
     pub mission: String,
     #[serde(default)]
     pub mission_deadline_at: Option<i64>,
+    /// Horodatage de la pré-alerte douce avant échéance de mission (au plus une fois par ronde).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_timeout_warned_at: Option<i64>,
     pub created_at: i64,
     pub state: String,
     pub result: Option<String>,
@@ -1181,6 +1184,24 @@ pub(crate) struct Task {
     pub guard_released: bool,
     #[serde(default)]
     pub unacked_rounds: Vec<u32>,
+}
+
+/// Fenêtre de pré-alerte douce avant expiration d'une mission longue (secondes).
+/// Aucune pré-alerte pour les missions courtes (< 5 min). Entre 3 et 5 min pour
+/// les missions de 10 min et plus (bornée à un tiers du budget entre 5 et 9 min).
+pub(crate) fn pre_timeout_warning_lead_secs(reply_timeout_secs: i64) -> Option<i64> {
+    if reply_timeout_secs < 300 {
+        return None;
+    }
+    Some((reply_timeout_secs / 10).clamp(180, 300).min(reply_timeout_secs / 3))
+}
+
+/// Message de réorientation douce (`steer`) injecté à l'enfant avant l'échéance.
+pub(crate) fn format_pre_timeout_warning(task_id: &str, remaining_secs: i64) -> String {
+    let mins = (remaining_secs + 30) / 60;
+    format!(
+        "[Bridget : pré-alerte échéance] Il reste environ {mins} min ({remaining_secs} s) avant la limite de réponse de cette mission ({task_id}). Arrête les explorations secondaires, fais un `git commit` propre sur ton worktree si tu as modifié des fichiers (arbre propre requis pour les portes de vérification), et remets immédiatement un compte-rendu factuel de l'avancement, du SHA courant et des points restants."
+    )
 }
 
 impl Task {
@@ -3720,6 +3741,21 @@ pub struct NativeGraphStepRecord {
     pub finished_at: Option<i64>,
 }
 
+/// Reçu durable de passation automatique en fin de graphe vers un spécialiste persistant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeGraphHandoffReceipt {
+    pub role_id: String,
+    /// `delivered` | `skipped_state` | `refused`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialist_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub recorded_at: i64,
+}
+
 /// Enregistrement durable d'un graphe orienté acyclique (DAG) de missions Bridget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeGraphRecord {
@@ -3737,6 +3773,10 @@ pub struct NativeGraphRecord {
     pub budget: Option<bridget_transport::protocol::GraphBudget>,
     #[serde(default)]
     pub budget_usage: NativeGraphBudgetUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_complete_handoff: Option<bridget_transport::protocol::GraphSpecialistHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_receipt: Option<NativeGraphHandoffReceipt>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub blackboard: std::collections::BTreeMap<String, NativeGraphBlackboardEntry>,
     /// `running` | `completed` | `partial_failure` | `failed` | `cancelled`

@@ -167,6 +167,110 @@ impl Store {
         tx.commit().map_err(StoreError::Sqlite)?;
         Ok(changed == 1)
     }
+    /// O(log128+B). Avance une programmation munie d'une sonde déterministe muette
+    /// (0 jeton LLM) en mémorisant l'empreinte observée et en incrémentant le compteur.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_wake_probe_suppressed(
+        &self,
+        id: &str,
+        expected_next_at: i64,
+        calculated_tz: &str,
+        current_tz: &str,
+        next_at: i64,
+        calendar_date: Option<&str>,
+        next_calendar_date: Option<&str>,
+        digest: &str,
+        exit_code: Option<i32>,
+        observed_at: i64,
+    ) -> Result<bool, StoreError> {
+        if calculated_tz != current_tz {
+            return Ok(false);
+        }
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(StoreError::Sqlite)?;
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM wake_schedules WHERE schedule_id=?1 AND next_at=?2 AND cancelled_at IS NULL",
+                params![id, expected_next_at],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Sqlite)?;
+        let Some(payload) = payload else {
+            return Ok(false);
+        };
+        let mut schedule = decode(&payload)?;
+        if schedule
+            .occurrence
+            .as_ref()
+            .is_some_and(|w| !w.phase.terminal())
+        {
+            return Ok(false);
+        }
+        if matches!(
+            &schedule.cadence,
+            bridget_transport::protocol::WakeCadence::At { .. }
+        ) && next_calendar_date.is_none()
+        {
+            return Err(StoreError::Invariant("calendar_unavailable"));
+        }
+        schedule.next_at = next_at;
+        schedule.next_calendar_date = next_calendar_date.map(str::to_owned);
+        schedule.timezone = current_tz.into();
+        if let Some(day) = calendar_date {
+            schedule.previous_calendar_date = Some(day.into());
+        }
+        schedule.last_probe_digest = Some(digest.to_owned());
+        schedule.last_probe_exit = exit_code;
+        schedule.last_probe_at = Some(observed_at);
+        schedule.probe_suppressed_count = schedule.probe_suppressed_count.saturating_add(1);
+        let payload = serde_json::to_string(&schedule)
+            .map_err(|_| StoreError::Invariant("invalid_request"))?;
+        let changed = tx
+            .execute(
+                "UPDATE wake_schedules SET next_at=?1,payload=?2 WHERE schedule_id=?3 AND next_at=?4 AND cancelled_at IS NULL",
+                params![next_at, payload, id, expected_next_at],
+            )
+            .map_err(StoreError::Sqlite)?;
+        tx.commit().map_err(StoreError::Sqlite)?;
+        Ok(changed == 1)
+    }
+    /// O(log128+B). Mémorise la dernière observation d'une sonde ayant déclenché un réveil.
+    pub(crate) fn update_wake_probe_observation(
+        &self,
+        id: &str,
+        digest: &str,
+        exit_code: Option<i32>,
+        observed_at: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(StoreError::Sqlite)?;
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM wake_schedules WHERE schedule_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Sqlite)?;
+        let Some(payload) = payload else {
+            return Ok(false);
+        };
+        let mut schedule = decode(&payload)?;
+        schedule.last_probe_digest = Some(digest.to_owned());
+        schedule.last_probe_exit = exit_code;
+        schedule.last_probe_at = Some(observed_at);
+        let payload = serde_json::to_string(&schedule)
+            .map_err(|_| StoreError::Invariant("invalid_request"))?;
+        let changed = tx
+            .execute(
+                "UPDATE wake_schedules SET payload=?1 WHERE schedule_id=?2",
+                params![payload, id],
+            )
+            .map_err(StoreError::Sqlite)?;
+        tx.commit().map_err(StoreError::Sqlite)?;
+        Ok(changed == 1)
+    }
     /// O(log128+B). CAS de l'échéance ET du canon ; fingerprint observé au puits.
     pub(crate) fn freeze_wake_occurrence(
         &self,

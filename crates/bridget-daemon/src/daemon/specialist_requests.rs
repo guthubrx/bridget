@@ -2673,6 +2673,66 @@ fn journal_memory_text(event: &Value) -> Option<String> {
     Some(text.to_owned())
 }
 
+/// Résout un spécialiste persistant actif et joignable pour un rôle donné (`role_id`),
+/// selon l'ordre natif (officiel -> activé -> projet correspondant -> présence live -> durable).
+/// Retourne un code factuel en cas d'absence, de mise en sommeil ou d'indisponibilité.
+pub(super) fn resolve_live_specialist_for_role(
+    st: &DaemonState,
+    role_id: &str,
+    project: Option<&str>,
+) -> Result<String, &'static str> {
+    let store = profiles(st).map_err(|_| "specialists_unavailable")?;
+    let dormant = crate::agent_tracking::dormant_ids(st.store.connection())
+        .map_err(|_| "tracking_storage_unavailable")?;
+    let candidates = store
+        .specialist_candidates_optional_project(role_id, project)
+        .map_err(|_| "specialists_unavailable")?;
+    if candidates.is_empty() {
+        return Err("role_not_found");
+    }
+    let all_dormant = candidates
+        .iter()
+        .all(|(c, _)| dormant.contains(&c.agent_id));
+    let (selected, _official) = candidates
+        .into_iter()
+        .filter(|(c, _)| !dormant.contains(&c.agent_id))
+        .min_by_key(|(c, official)| {
+            (
+                !*official,
+                !c.enabled,
+                project.is_some_and(|p| !c.scope.projects.iter().any(|v| v == p)),
+                st.router
+                    .get_agent(&c.agent_id)
+                    .and_then(|r| live_connection_identity(st, &r.connection_id))
+                    .is_none(),
+                !c.durable,
+                c.agent_id.clone(),
+            )
+        })
+        .ok_or(if all_dormant {
+            "role_dormant"
+        } else {
+            "role_not_found"
+        })?;
+    if !selected.enabled {
+        return Err("specialist_disabled");
+    }
+    if let Some(p) = project
+        && !selected.scope.permits(p)
+    {
+        return Err("role_scope_denied");
+    }
+    let live = st
+        .router
+        .get_agent(&selected.agent_id)
+        .and_then(|r| live_connection_identity(st, &r.connection_id))
+        .is_some();
+    if !live {
+        return Err("specialist_offline");
+    }
+    Ok(selected.agent_id)
+}
+
 #[cfg(test)]
 #[path = "specialists222_tests222.rs"]
 mod tests222;

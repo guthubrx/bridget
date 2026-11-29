@@ -801,6 +801,7 @@ impl DelegationStore {
         next.failure_sent = false;
         next.error = None;
         next.mission_deadline_at = None;
+        next.pre_timeout_warned_at = None;
         next.mission_issued_at = None;
         next.idle_deadline_at = None;
         next.cleanup_done = false;

@@ -10,13 +10,15 @@ use super::*;
 use crate::convergence_metrics::ConvergenceMetricRawRow;
 use crate::delegation::{
     NativeGraphBlackboardEntry, NativeGraphBudgetUsage, NativeGraphConvergenceIteration,
-    NativeGraphConvergenceState, NativeGraphEscalationCandidate, NativeGraphMapItemRecord,
-    NativeGraphMapState, NativeGraphMapWorkerSlot, NativeGraphRecord, NativeGraphStepRecord,
+    NativeGraphConvergenceState, NativeGraphEscalationCandidate, NativeGraphHandoffReceipt,
+    NativeGraphMapItemRecord, NativeGraphMapState, NativeGraphMapWorkerSlot, NativeGraphRecord,
+    NativeGraphStepRecord,
 };
 use bridget_transport::protocol::{
     AutoDelegateV2, ConvergenceMetricsPolicyUpdate, DelegateGraphRequest, GraphBudget,
     GraphConvergenceEscalation, GraphDeterministicGate, GraphFailurePolicy, GraphMapSpec,
-    GraphModelTier, GraphNotifyPolicy, GraphStepCondition, MAX_CONVERGENCE_ITERATIONS,
+    GraphModelTier, GraphNotifyPolicy, GraphSpecialistHandoff, GraphStepCondition,
+    MAX_CONVERGENCE_ITERATIONS,
     MAX_ESCALATION_CANDIDATES, MAX_ESCALATION_CANDIDATES_WITHOUT_GATE,
     MAX_ESCALATION_EXTRA_ITERATIONS, MAX_GRAPH_BUDGET_DURATION_SECS,
     MAX_GRAPH_BUDGET_FRONTIER_ROUNDS, MAX_GRAPH_BUDGET_ROUNDS, MAX_GRAPH_MAP_CONCURRENCY,
@@ -1872,7 +1874,7 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
     } else {
         "Graphe terminé : consultez le bilan des étapes ci-dessus ou bridget_task_status(task_id) pour le détail complet d'une étape."
     };
-    json!({
+    let mut view = json!({
         "version": 1,
         "status": "ok",
         "graph_id": graph.graph_id,
@@ -1911,7 +1913,14 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
         "created_at": graph.created_at,
         "updated_at": graph.updated_at,
         "next_action": next_action,
-    })
+    });
+    if let Some(ref handoff) = graph.on_complete_handoff {
+        view["on_complete_handoff"] = json!(handoff);
+    }
+    if let Some(ref receipt) = graph.handoff_receipt {
+        view["handoff_receipt"] = json!(receipt);
+    }
+    view
 }
 
 fn graph_failure(code: &str, message: &str) -> Value {
@@ -2001,11 +2010,202 @@ fn format_graph_summary_message(graph: &NativeGraphRecord) -> String {
         }
         out.push('\n');
     }
+    if let Some(ref receipt) = graph.handoff_receipt {
+        out.push_str(&format!(
+            "Passation spécialiste (`{}`) : {}",
+            receipt.role_id, receipt.status
+        ));
+        if let Some(ref agent) = receipt.specialist_agent_id {
+            out.push_str(&format!(" · agent={agent}"));
+        }
+        if let Some(ref reason) = receipt.reason {
+            out.push_str(&format!(" · motif={reason}"));
+        }
+        out.push('\n');
+    }
     out.push_str(&format!(
         "Consultez `bridget_graph_status(graph_id=\"{}\")` ou `bridget_task_status(task_id)` pour le détail complet.",
         graph.graph_id
     ));
     out
+}
+
+fn format_graph_handoff_message(
+    graph: &NativeGraphRecord,
+    handoff: &GraphSpecialistHandoff,
+) -> String {
+    let title = graph
+        .title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(&graph.request_id);
+    let mut out = format!(
+        "[Bridget : passation automatique fin de graphe]\nGraphe : `{}` ({}) · état : `{}` · rôle cible : `{}`\n",
+        title, graph.graph_id, graph.state, handoff.role_id
+    );
+    if let Some(ref custom) = handoff.message {
+        out.push_str("\nConsigne du chef d'orchestre :\n");
+        out.push_str(custom.trim());
+        out.push('\n');
+    }
+    out.push_str("\nBilan des étapes :\n");
+    for step in &graph.steps {
+        out.push_str(&format!("- `{}` : {}", step.step_id, step.state));
+        if handoff.include_commits
+            && let Some(commit) = step.factual_summary.as_ref().and_then(|v| {
+                extract_commit_from_factual_summary(v)
+                    .or_else(|| v.get("commit").and_then(Value::as_str))
+            })
+        {
+            out.push_str(&format!(" · commit={commit}"));
+        }
+        if let Some(cs) = step.convergence_state.as_ref() {
+            let outcome = cs.outcome.as_deref().unwrap_or(cs.phase.as_str());
+            out.push_str(&format!(
+                " · convergence={outcome} ({}/{})",
+                cs.current_iteration, cs.max_iterations
+            ));
+        }
+        if let Some(err) = step.error.as_deref() {
+            out.push_str(&format!(" · erreur={err}"));
+        }
+        out.push('\n');
+    }
+    if handoff.include_blackboard && !graph.blackboard.is_empty() {
+        out.push_str("\nTableau noir (blackboard) :\n");
+        for (k, entry) in &graph.blackboard {
+            let encoded = serde_json::to_string(&entry.value).unwrap_or_default();
+            let preview = if encoded.len() > 256 {
+                let mut end = 256;
+                while end > 0 && !encoded.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}...", &encoded[..end])
+            } else {
+                encoded
+            };
+            out.push_str(&format!("- `{k}` ({}) : {preview}\n", entry.updated_by_step));
+        }
+    }
+    out
+}
+
+/// Exécute au plus une fois la passation automatique en fin de graphe vers un spécialiste
+/// persistant résolu par `role_id`, puis persiste le reçu factuel sur `graph.handoff_receipt`.
+fn maybe_dispatch_graph_handoff(
+    st: &mut DaemonState,
+    graph: &mut NativeGraphRecord,
+    now: i64,
+    controls: &mut Vec<DeferredControl>,
+) -> bool {
+    if graph.state == "running" || graph.handoff_receipt.is_some() {
+        return false;
+    }
+    let Some(handoff) = graph.on_complete_handoff.clone() else {
+        return false;
+    };
+    if !handoff.on_states.iter().any(|s| s == &graph.state) {
+        graph.handoff_receipt = Some(NativeGraphHandoffReceipt {
+            role_id: handoff.role_id,
+            status: "skipped_state".into(),
+            specialist_agent_id: None,
+            message_id: None,
+            reason: Some(format!("graph_state={}", graph.state)),
+            recorded_at: now,
+        });
+        return true;
+    }
+    let project_hint = handoff.project_id.as_deref().or_else(|| {
+        graph
+            .communication_project
+            .as_ref()
+            .and_then(|p| std::path::Path::new(&p.root).file_name().and_then(|n| n.to_str()))
+    });
+    let resolved = super::specialist_requests::resolve_live_specialist_for_role(
+        st,
+        &handoff.role_id,
+        project_hint,
+    )
+    .or_else(|err| {
+        if project_hint.is_some() && matches!(err, "role_not_found" | "role_scope_denied") {
+            super::specialist_requests::resolve_live_specialist_for_role(
+                st,
+                &handoff.role_id,
+                None,
+            )
+        } else {
+            Err(err)
+        }
+    });
+    match resolved {
+        Ok(specialist_agent_id) => {
+            let msg_id = format!("native-graph-handoff-{}", graph.graph_id);
+            let mut msg = bridget_core::BridgetMessage::new(
+                &graph.owner,
+                &specialist_agent_id,
+                format_graph_handoff_message(graph, &handoff),
+            );
+            msg.id = msg_id.clone();
+            msg.reply = false;
+            msg.intent = Some(bridget_core::MessageIntent::TriggerTurn);
+            msg.origin = Some(bridget_core::MessageOrigin::System);
+            let outcome = super::native_delegation::send_as(
+                st,
+                &graph.owner,
+                &graph.owner_instance,
+                &graph.graph_id,
+                msg,
+                now,
+                controls,
+            );
+            if matches!(
+                outcome,
+                DaemonToWrapper::IdempotencyResult {
+                    issue: IdempotencyIssue::Accepted { .. }
+                        | IdempotencyIssue::OutcomeUnknown { .. },
+                    ..
+                }
+            ) {
+                graph.handoff_receipt = Some(NativeGraphHandoffReceipt {
+                    role_id: handoff.role_id,
+                    status: "delivered".into(),
+                    specialist_agent_id: Some(specialist_agent_id),
+                    message_id: Some(msg_id),
+                    reason: None,
+                    recorded_at: now,
+                });
+            } else {
+                let reason = match outcome {
+                    DaemonToWrapper::Nack { reason, .. } => reason,
+                    DaemonToWrapper::IdempotencyResult {
+                        issue: IdempotencyIssue::Rejected { reason, .. },
+                        ..
+                    } => reason,
+                    _ => "handoff_delivery_refused".into(),
+                };
+                graph.handoff_receipt = Some(NativeGraphHandoffReceipt {
+                    role_id: handoff.role_id,
+                    status: "refused".into(),
+                    specialist_agent_id: Some(specialist_agent_id),
+                    message_id: None,
+                    reason: Some(reason),
+                    recorded_at: now,
+                });
+            }
+            true
+        }
+        Err(reason) => {
+            graph.handoff_receipt = Some(NativeGraphHandoffReceipt {
+                role_id: handoff.role_id,
+                status: "refused".into(),
+                specialist_agent_id: None,
+                message_id: None,
+                reason: Some(reason.into()),
+                recorded_at: now,
+            });
+            true
+        }
+    }
 }
 
 /// Soumission d'un nouveau graphe de missions (`bridget_delegate_graph`).
@@ -2184,6 +2384,8 @@ pub(super) fn handle_submit(
             notify_policy: request.notify_policy,
             budget: request.budget.clone(),
             budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: request.on_complete_handoff.clone(),
+            handoff_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order,
@@ -6527,6 +6729,15 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 }
             }
 
+            // Passation automatique éventuelle vers un spécialiste persistant en fin de graphe.
+            if graph.state != "running"
+                && graph.on_complete_handoff.is_some()
+                && graph.handoff_receipt.is_none()
+                && maybe_dispatch_graph_handoff(&mut st, &mut graph, now, &mut controls)
+            {
+                dirty = true;
+            }
+
             // Envoi unique consolidé au parent dès que le graphe atteint un état terminal.
             if graph.state != "running" && !graph.notice_sent {
                 let parent_live = st
@@ -6544,10 +6755,36 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     } else {
                         "native-graph-failure"
                     };
+                    let raw_summary = format_graph_summary_message(&graph);
+                    let safe_gid: String = graph
+                        .graph_id
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let header = format!(
+                        "[Bridget : synthèse compacte de graphe] graph_id={} · état={} · étapes={}",
+                        graph.graph_id,
+                        graph.state,
+                        graph.steps.len()
+                    );
+                    let footer = format!("lire bridget_graph_status(graph_id=\"{}\")", graph.graph_id);
+                    let notice_body = super::native_delegation::persist_and_compact_parent_notice(
+                        &st.db_path,
+                        &format!("graph-{safe_gid}.md"),
+                        &header,
+                        &footer,
+                        &raw_summary,
+                    );
                     let mut notice = bridget_core::BridgetMessage::new(
                         &graph.owner,
                         &graph.owner,
-                        format_graph_summary_message(&graph),
+                        notice_body,
                     );
                     notice.id = format!("{prefix}-{}", graph.graph_id);
                     notice.origin = Some(bridget_core::MessageOrigin::System);
@@ -7664,6 +7901,7 @@ mod tests {
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
+            on_complete_handoff: None,
             steps: vec![
                 sample_step("D", &["B", "C"], "Synthèse finale"),
                 sample_step("B", &["A"], "Tests unitaires"),
@@ -7688,6 +7926,8 @@ mod tests {
             notify_policy: req.notify_policy,
             budget: None,
             budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: order,
@@ -7756,6 +7996,7 @@ mod tests {
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
+            on_complete_handoff: None,
             steps: vec![
                 sample_step("A", &["B"], "step A"),
                 sample_step("B", &["A"], "step B"),
@@ -7770,6 +8011,7 @@ mod tests {
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
+            on_complete_handoff: None,
             steps: vec![sample_step("A", &["Z"], "step A")],
         };
         let err = validate_and_order_graph(&unknown).unwrap_err();
@@ -7789,6 +8031,8 @@ mod tests {
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
             budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into(), "B".into(), "C".into(), "X".into()],
@@ -7939,6 +8183,8 @@ mod tests {
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
             budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into()],
@@ -7987,6 +8233,7 @@ mod tests {
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
+            on_complete_handoff: None,
             steps: vec![bad],
         };
         assert_eq!(
@@ -8309,6 +8556,8 @@ mod tests {
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
             budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into(), "B".into(), "D".into()],
@@ -8651,6 +8900,7 @@ mod tests {
             on_failure: GraphFailurePolicy::CancelGraph,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
+            on_complete_handoff: None,
             steps: vec![sample_step("A", &[], "plan A"), fb_step.clone()],
         };
         assert_eq!(
@@ -8665,6 +8915,7 @@ mod tests {
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
+            on_complete_handoff: None,
             steps: vec![sample_step("A", &[], "plan A"), bad_cancelled],
         };
         assert_eq!(
@@ -8690,6 +8941,8 @@ mod tests {
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
             budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into(), "B_repli".into(), "C_post_repli".into()],
@@ -8955,6 +9208,8 @@ mod tests {
                 max_duration_secs: Some(600),
             }),
             budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into(), "B_light".into()],
@@ -9086,6 +9341,7 @@ mod tests {
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
+            on_complete_handoff: None,
             steps: vec![both],
         };
         assert_eq!(
@@ -9108,6 +9364,7 @@ mod tests {
                 on_failure: GraphFailurePolicy::StopDependents,
                 notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
                 budget: None,
+                on_complete_handoff: None,
                 steps: vec![too_few],
             })
             .unwrap_err()
@@ -9166,6 +9423,8 @@ mod tests {
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
             budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["map_step".into(), "reduce_step".into()],
@@ -9305,6 +9564,7 @@ mod tests {
                 on_failure: GraphFailurePolicy::StopDependents,
                 notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
                 budget: None,
+                on_complete_handoff: None,
                 steps: vec![shared_map],
             })
             .unwrap_err()
@@ -9570,6 +9830,8 @@ mod tests {
                 frontier_rounds_used: 0,
                 exhausted_reason: None,
             },
+            on_complete_handoff: None,
+            handoff_receipt: None,
             blackboard: std::collections::BTreeMap::from([(
                 "plan_verdict".into(),
                 NativeGraphBlackboardEntry {
@@ -10051,6 +10313,7 @@ mod tests {
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
+            on_complete_handoff: None,
             steps: vec![step],
         };
 
@@ -10376,5 +10639,108 @@ mod tests {
             step.convergence_state.as_ref().unwrap().phase,
             "pending_verify"
         );
+    }
+
+    #[test]
+    fn pre_timeout_lead_and_compact_parent_notice_and_graph_handoff() {
+        // 1) Fenêtre de pré-alerte douce avant timeout (Priorité 1)
+        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(120), None);
+        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(299), None);
+        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(300), Some(100));
+        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(1800), Some(180));
+        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(3600), Some(300));
+        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(14400), Some(300));
+        let warn_msg = crate::delegation::format_pre_timeout_warning("task-42", 240);
+        assert!(warn_msg.contains("git commit"));
+        assert!(warn_msg.contains("task-42"));
+
+        // 2) Compaction d'un avis parent volumineux avec persistance sur disque (Priorité 2)
+        let dir = std::env::temp_dir().join(format!("bridget-test-handoff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("bridget.db");
+        let short = "court résultat ok";
+        assert_eq!(
+            super::native_delegation::persist_and_compact_parent_notice(
+                &db_path,
+                "t-short.md",
+                "hdr",
+                "ftr",
+                short
+            ),
+            short
+        );
+        let big = "Ligne détaillée de rapport d'exécution.\n".repeat(400);
+        assert!(big.len() > 10_000);
+        let compacted = super::native_delegation::persist_and_compact_parent_notice(
+            &db_path,
+            "t-big-r1.md",
+            "[Bridget : synthèse compacte] task_id=t-big",
+            "bridget_task_status(task_id=\"t-big\")",
+            &big,
+        );
+        assert!(compacted.len() <= 2048, "len={}", compacted.len());
+        let saved = dir.join("task-results").join("t-big-r1.md");
+        assert!(saved.is_file());
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), big);
+
+        // 3) Passation spécialiste en fin de graphe : skipped_state et refused (Priorité 4)
+        let mut graph = NativeGraphRecord {
+            graph_id: "g-handoff-test".into(),
+            owner: "owner-1".into(),
+            owner_instance: "inst-1".into(),
+            request_id: "req-h1".into(),
+            title: Some("Lot 2D".into()),
+            bridget_build_id: "test-build".into(),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: Some(GraphSpecialistHandoff {
+                role_id: "role-mep-inexistant".into(),
+                project_id: None,
+                message: Some("Mettre en production".into()),
+                include_blackboard: true,
+                include_commits: true,
+                on_states: vec!["completed".into()],
+            }),
+            handoff_receipt: None,
+            blackboard: BTreeMap::new(),
+            state: "failed".into(),
+            topological_order: vec!["dev".into()],
+            steps: vec![],
+            attested_permissions: None,
+            parent_thread: None,
+            communication_project: None,
+            notice_sent: false,
+            canonical: vec![],
+            created_at: 100,
+            updated_at: 100,
+        };
+        let config = DaemonConfig {
+            db_path: db_path.clone(),
+            socket_path: dir.join("bridget.sock"),
+            ..DaemonConfig::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = DaemonState::new(&config, tx).unwrap();
+        let mut controls = Vec::new();
+        assert!(maybe_dispatch_graph_handoff(&mut st, &mut graph, 200, &mut controls));
+        assert_eq!(
+            graph.handoff_receipt.as_ref().unwrap().status,
+            "skipped_state"
+        );
+
+        // Si le graphe est `completed` mais le rôle n'a pas de spécialiste -> refused factuel.
+        graph.state = "completed".into();
+        graph.handoff_receipt = None;
+        assert!(maybe_dispatch_graph_handoff(&mut st, &mut graph, 210, &mut controls));
+        let receipt = graph.handoff_receipt.as_ref().unwrap();
+        assert_eq!(receipt.status, "refused");
+        assert_eq!(receipt.reason.as_deref(), Some("role_not_found"));
+        let summary = format_graph_summary_message(&graph);
+        assert!(summary.contains("Passation spécialiste (`role-mep-inexistant`) : refused"));
+        let view = graph_view(&graph);
+        assert_eq!(view["handoff_receipt"]["status"], "refused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
