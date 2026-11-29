@@ -1,46 +1,31 @@
 import { vendorLogoSvg } from "/assets/logos.js";
 
-function esc(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  }[ch]));
-}
-
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function formatResetShort(resetsAt, now, withPrefix) {
   if (!resetsAt) return "";
   const diff = resetsAt - (now || Math.floor(Date.now() / 1000));
   if (diff <= 0) return "réinitialisé";
-  const hours = Math.floor(diff / 3600);
-  const mins = Math.floor((diff % 3600) / 60);
-  const dur = hours >= 24
-    ? `${Math.floor(hours / 24)}j ${hours % 24}h`
-    : (hours > 0 ? `${hours}h ${String(mins).padStart(2, "0")}m` : `${mins} min`);
+  const hours = Math.floor(diff / 3600), mins = Math.floor((diff % 3600) / 60);
+  const dur = hours >= 24 ? `${Math.floor(hours / 24)}j ${hours % 24}h (${formatShortDate(resetsAt)})` : (hours > 0 ? `${hours}h ${String(mins).padStart(2, "0")}m` : `${mins} min`);
   return withPrefix ? `reset ${dur}` : dur;
 }
-
 function formatShortDate(epochSecs) {
-  try {
-    return new Date(epochSecs * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
-  } catch {
-    return "";
-  }
+  try { return new Date(epochSecs * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short" }); } catch { return ""; }
 }
-
-function toneForRem(rem, status) {
-  if (status === "rejected" || rem <= 10) return "err";
-  if (rem <= 30) return "warn";
-  return "ok";
-}
+const toneForRem = (rem, status) => (status === "rejected" || rem <= 10 ? "err" : (rem <= 30 ? "warn" : "ok"));
 
 function vendorSubs(subs, engine) {
   const all = subs.filter((s) => s.engine === engine);
   const active = all.filter((s) =>
-    ["live_probe", "observed", "connected_no_quota", "stale_reset"].includes(s.source_state)
+    ["live_probe", "observed", "connected_no_quota", "stale_reset", "inactive_cached"].includes(s.source_state)
   );
   return active.length ? active : all;
 }
 
 function renderChips(sub) {
+  if (sub.source_state === "inactive_cached") {
+    return `<div class="u-chips"><span class="u-chip">Hors session</span></div>`;
+  }
   const hosts = (sub.machines && sub.machines.length) ? sub.machines : (sub.machine_id ? [sub.machine_id] : []);
   return `<div class="u-chips">${hosts.map((m) => `<span class="u-chip">${esc(m)}</span>`).join("")}</div>`;
 }
@@ -57,7 +42,7 @@ function renderResets(sub, now) {
 
 function renderActs(sub, refreshing, refreshingId, withRefresh) {
   const isBusy = refreshing && refreshingId === sub.id;
-  const refBtn = withRefresh
+  const refBtn = withRefresh && sub.source_state !== "inactive_cached"
     ? `<button class="u-btn" type="button" title="Actualiser" data-refresh-sub="${esc(sub.id)}" ${refreshing ? "disabled" : ""}>${isBusy ? '<span class="spinner"></span>' : "↻"}</button>`
     : "";
   const disconnected = sub.logged_in === false;
@@ -166,12 +151,14 @@ export function renderUsageView(ctx) {
       const rows = list.map((s) => {
         const gauges = (s.windows || []).length
           ? `<div class="u-gauges-2">${s.windows.map((w) => {
-              const rem = typeof w.remaining_percent === "number" ? w.remaining_percent : 0;
-              const tone = toneForRem(rem, w.status);
+              const isReset = w.status === "reset_elapsed";
+              const rem = typeof w.remaining_percent === "number" ? w.remaining_percent : (isReset ? 100 : 0);
+              const tone = isReset ? "ok" : toneForRem(rem, w.status);
+              const subLbl = w.resets_at ? formatResetShort(w.resets_at, now, false) : (rem === 100 ? "disponible" : "");
               return `<div class="u-gauge">
                 <div class="u-gtop"><span class="u-muted">${esc(w.label)}</span><span class="u-${tone} u-nw">${rem} %</span></div>
                 <div class="u-track"><div class="u-fill ${tone}" style="width:${rem}%"></div></div>
-                <div class="u-gsub"><span>${esc(formatResetShort(w.resets_at, now, false))}</span></div>
+                <div class="u-gsub"><span>${esc(subLbl)}</span></div>
               </div>`;
             }).join("")}</div>`
           : `<div class="u-muted">${esc(s.source_label)}</div>`;
