@@ -2,19 +2,31 @@
 
 [English](console-and-quotas.md) · [Français](console-and-quotas.fr.md) · [Documentation](README.fr.md)
 
-Bridget embarque une console web locale (`bridget ui`) et une sonde de quotas sans consommation de jetons LLM (`bridget usage` / `bridget_usage`) pour suivre vos abonnements, gérer vos comptes sur toutes vos machines fédérées en SSH, déployer les clients CLI et piloter les mises à jour depuis une interface unique.
+Bridget embarque une console web locale (`bridget ui`) et une sonde de quotas sans consommation de jetons LLM (`bridget usage` / `bridget_usage`) pour suivre en direct les graphes de tâches et boucles de convergence, consulter vos abonnements (y compris les comptes précédemment observés hors session active), gérer vos comptes sur toutes vos machines fédérées en SSH, mettre à jour les clients CLI sur toute la flotte et piloter les mises à jour depuis une interface unique.
 
 ## Ouvrir la console web locale
 
 ```sh
 bridget ui             # Ouvre la vue par défaut
+bridget ui activity    # Ouvre directement Activité & Graphes en direct
 bridget ui usage       # Ouvre directement Quotas & Abonnements
 bridget ui accounts    # Ouvre l'onglet Comptes
 bridget ui machines    # Ouvre l'onglet Machines & Clients CLI
-bridget ui settings    # Ouvre les Paramètres et mises à jour de la flotte
+bridget ui settings    # Ouvre les Paramètres, l'Apparence et les mises à jour de la flotte
 ```
 
-La console écoute uniquement sur `127.0.0.1`, utilise un jeton de session éphémère transmis par fragment d'URL (`#bt=...` aussitôt déplacé dans `sessionStorage`) et propose les thèmes **Système**, **Clair** et **Sombre**.
+La console écoute uniquement sur `127.0.0.1`, utilise un jeton de session éphémère transmis par fragment d'URL (`#bt=...` aussitôt déplacé dans `sessionStorage`), propose un rail latéral d'icônes pliable (`60px` compact ou déplié avec l'état des machines) et regroupe les thèmes **Système**, **Clair** et **Sombre** dans **Paramètres**.
+
+---
+
+## Activité & Graphes en direct (`bridget ui activity`)
+
+![Console Web Bridget — Activité en direct, Graphes de tâches et Convergence en thème sombre](assets/console-activity-dark.png)
+
+- **Graphe DAG logarithmique et frise de convergence** : chaque étape s'affiche sous forme de carte dont la largeur reflète sa durée sur une échelle logarithmique, reliée par ses dépendances et ses branches conditionnelles (`Plan B`, `si échec`).
+- **Couleur = statut, motif = nature** : les segments pleins représentent la production de code, les pilules verticales les tests déterministes **Gate** (0 jeton), les hachures vertes la **Vérification** orthogonale inter-fournisseurs, et les hachures ambrées les **Révisions** corrigées à l'itération suivante. Le survol de chaque segment ouvre une bulle opaque avec durée, commit, verdict et points bloquants.
+- **Inspecteur ancré et mode Replay** : cliquez sur un nœud pour consulter ses itérations, sa commande Gate, ses jetons, son coût estimé, ses consignes/résultats et le tableau noir partagé ; basculez en mode **Replay** pour rejouer les jalons enregistrés ou ouvrez **? Légende** sur la même barre.
+- **Filtres par chips cumulables, tri et recherche** : combinez les filtres (`Multi-nœuds`, `En cours`, `Échecs`, `Graphes`, `Unitaires`, moteur, recherche globale `⌘K`), retirez chaque critère individuellement (`×`), et triez par date, activité, durée ou coût. Les graphes et tâches actifs peuvent être annulés directement depuis l'en-tête.
 
 ---
 
@@ -24,9 +36,10 @@ La console écoute uniquement sur `127.0.0.1`, utilise un jeton de session éph�
 
 Les comptes sont regroupés par fournisseur et dédupliqués automatiquement lorsque plusieurs machines partagent le même abonnement :
 
-- **Codex** : interroge le protocole local `codex app-server` (`account/rateLimits/read` et `account/read`) sans consommer aucun jeton LLM. Affiche le quota restant sur 7 jours, l'évolution horaire, le compte à rebours avant réinitialisation, l'e-mail du compte, le forfait et les resets accumulés avec leur date d'expiration.
-- **Antigravity** : exécute la sonde locale `/usage` (`agy -p /usage`), sépare les fenêtres **Gemini** et **Claude/GPT** et fusionne les doublons multi-machines.
+- **Codex** : interroge le protocole local `codex app-server` (`account/rateLimits/read` et `account/read`) sans consommer aucun jeton LLM. Affiche le quota restant sur 7 jours, l'évolution horaire, le compte à rebours avec date courte au-delà de 24 h, l'e-mail du compte, le forfait et les resets accumulés avec leur date d'expiration.
+- **Antigravity** : exécute la sonde locale `/usage` (`agy -p /usage`), sépare les fenêtres **Gemini** et **Claude/GPT** 5h/7j et fusionne les doublons multi-machines.
 - **Claude** : lit l'état local (`claude auth status`) et interroge l'API d'usage OAuth sans jeton LLM (`GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1`), dédupliquée à un seul appel par e-mail de compte avec un cache de 5 minutes. Affiche les pourcentages exacts **5h** et **7j** ainsi que le nombre de resets disponibles et leurs dates d'expiration.
+- **Comptes mémorisés hors session active (`Hors session active`)** : lorsque vous basculez de compte sur un fournisseur, Bridget conserve le dernier relevé et les échéances de réinitialisation pendant 14 jours afin de suivre la recharge du compte inactif, avec un bouton **Connecter** en un clic pour y revenir. Les fenêtres dont la date de reset est dépassée passent automatiquement à `100 % · réinitialisé` sans appel réseau. Ces comptes hors session sont strictement isolés du routage, des totaux de capacité et des alertes quota bas.
 - **Cursor & GLM** : affiche l'état de connexion et les profils isolés.
 - **Matrice Machines** : croise chaque machine de la flotte avec chaque fournisseur pour identifier d'un coup d'œil quel compte tourne où, avec cellules cliquables pour connecter ou changer de compte.
 
@@ -35,7 +48,7 @@ Les comptes sont regroupés par fournisseur et dédupliqués automatiquement lor
 ```sh
 bridget usage                        # Résumé compact en terminal (cache 5 min)
 bridget usage --refresh              # Force un relevé frais zéro-jeton sur la flotte
-bridget usage --provider claude      # Filtre par fournisseur (codex, claude, antigravity, cursor, glm)
+bridget usage claude                 # Filtre par fournisseur (codex, claude, antigravity, cursor, all)
 bridget usage --html > quotas.html   # Export HTML autonome
 bridget usage --json                 # Sortie JSON structurée pour les scripts
 ```
@@ -48,8 +61,8 @@ Dans une session d'agent enregistrée, l'outil MCP `bridget_usage` expose exacte
 
 ![Console Web Bridget — Comptes multi-machines en thème clair](assets/console-accounts-light.png)
 
-- **Vue multi-machines** : contrôle tous les comptes connectés, à connecter, désactivés ou hors ligne par machine, avec un filtre **Actions requises**.
-- **Connexion OAuth et changement de compte en un clic** : déclenche l'authentification ou la bascule de compte localement ou sur un worker distant via SSH.
+- **Synthèse des comptes connectés et vue multi-machines** : visualisez un compte par ligne avec l'ensemble des machines où il est actif (`Comptes connectés`), contrôlez les états connecté, à connecter, désactivé ou hors ligne, et isolez les actions urgentes via **Actions requises**.
+- **Connexion OAuth groupée multi-serveurs** : cochez plusieurs lignes ou utilisez les raccourcis par fournisseur (`Codex partout`, `Claude partout`, `Antigravity partout`) pour connecter ou basculer un compte sur plusieurs machines à la suite.
 - **Profils dédiés isolés** : ajoute des comptes isolés par fournisseur (`Compte dédié (isolé)`) à côté du compte principal et les active ou désactive pour le routage avec aperçu préalable sur le registre gardé.
 
 ---
@@ -58,9 +71,9 @@ Dans une session d'agent enregistrée, l'outil MCP `bridget_usage` expose exacte
 
 ![Console Web Bridget — Machines SSH et clients CLI en thème sombre](assets/console-machines-dark.png)
 
-- **Inventaire de flotte** : OS, architecture, version Bridget, état du worker, joignabilité SSH et versions installées des CLI (`claude`, `codex`, `agy`, `agent`).
-- **Installation et mise à jour distante en un clic** : installe ou met à jour les CLI fournisseurs sur vos machines SSH via leurs commandes officielles avec suivi de progression en direct.
-- **Diagnostic trousseau macOS distant** : détecte automatiquement un trousseau verrouillé ou à verrouillage automatique sur un Mac distant et propose la remédiation adaptée.
+- **Inventaire de flotte** : OS, architecture, version Bridget, état du worker, joignabilité SSH et versions installées des CLI (`claude`, `codex`, `agy`, `agent`) avec vérification des versions amont.
+- **Mises à jour CLI par machine ou sur toute la flotte** : installez ou mettez à jour les CLI officiels par machine, en lot (`Tout mettre à jour`), ou par client sur tous les serveurs joignables (`Par client (tous serveurs)`), avec sélection par cases et suivi en direct.
+- **Cycle de vie fédération et diagnostic trousseau macOS** : ajoutez ou retirez un serveur de la fédération (y compris purge locale d'un hôte hors ligne) et détectez un trousseau macOS distant verrouillé ou à verrouillage automatique avec remédiation guidée.
 
 ---
 
@@ -68,6 +81,7 @@ Dans une session d'agent enregistrée, l'outil MCP `bridget_usage` expose exacte
 
 L'onglet **Paramètres** regroupe :
 
+- **Apparence** : choix du thème **Système**, **Clair** ou **Sombre**.
 - **Mises à jour Bridget par machine** : choix `Automatique`, `Manuel` ou `Défaut` pour chaque serveur, vérification manuelle et installation contrôlée. Voir [Mises à jour automatiques](automatic-updates.fr.md).
 - **Automatismes de flotte (`automanaged.json`)** : mise à jour périodique des CLI officiels et synchronisation strictement additive des nouveaux modèles publiés.
 - **Politique de routage** : mise en pause ou reprise du routage par machine ou connexion et réglage de `compilation_capacity` avec aperçu avant écriture.

@@ -2,19 +2,31 @@
 
 [English](console-and-quotas.md) · [Français](console-and-quotas.fr.md) · [Documentation](README.md)
 
-Bridget includes a local web console (`bridget ui`) and a zero-LLM-token quota probe (`bridget usage` / `bridget_usage`) to inspect subscriptions, manage accounts across SSH-federated machines, deploy provider CLIs and configure fleet updates from one interface.
+Bridget includes a local web console (`bridget ui`) and a zero-LLM-token quota probe (`bridget usage` / `bridget_usage`) to watch live task graphs and convergence loops, inspect subscriptions (including previously observed inactive accounts), manage accounts across SSH-federated machines, update provider CLIs across the fleet and configure host updates from one interface.
 
 ## Launch the local web console
 
 ```sh
 bridget ui             # Open the default console view
+bridget ui activity    # Open directly on Live Activity & Task Graphs
 bridget ui usage       # Open directly on Quotas & Subscriptions
 bridget ui accounts    # Open on Accounts across machines
 bridget ui machines    # Open on SSH Machines & CLI deployment
-bridget ui settings    # Open on Fleet Settings & Update policies
+bridget ui settings    # Open on Fleet Settings, Appearance & Update policies
 ```
 
-The console binds exclusively to `127.0.0.1`, issues an ephemeral session token passed via the URL fragment (`#bt=...` immediately stripped into `sessionStorage`), and exposes **System**, **Light**, and **Dark** themes.
+The console binds exclusively to `127.0.0.1`, issues an ephemeral session token passed via the URL fragment (`#bt=...` immediately stripped into `sessionStorage`), provides a collapsible vertical icon rail (`60px` compact or expanded with live machine status), and centralizes **System**, **Light**, and **Dark** themes under **Settings**.
+
+---
+
+## Live Activity & Task Graphs (`bridget ui activity`)
+
+![Bridget Web Console — Live Activity, Task Graphs & Convergence in dark theme](assets/console-activity-dark.png)
+
+- **Logarithmic DAG & convergence timeline**: every graph step renders as a card whose width scales logarithmically with its duration, connected by dependency and conditional (`Plan B` / `si échec`) edges.
+- **Color = status, motif = phase**: solid bars mark code production, pill ticks mark zero-token deterministic **Gate** checks, diagonal hatches mark orthogonal cross-provider **Verification**, and amber hatches highlight **Revisions** resolved on a later iteration. Hovering any segment opens an opaque detail card with exact timing, commit, verifier verdict and blocking points.
+- **Anchored step inspector & Replay**: click any node to inspect its iterations, gate command, tokens, estimated cost, prompt/result excerpts and shared blackboard entries; toggle **Replay** to scrub through recorded timeline milestones, or open **? Légende** on the same bar.
+- **Combinable chip filters, sorting & search**: filter workflows by combining chips (`Multi-nœuds`, `En cours`, `Échecs`, `Graphes`, `Unitaires`, engine selector, global search `⌘K`), remove active chips individually (`×`), and sort by recency, activity, duration or cost. Human cancellation is available directly from the header for active graphs and standalone tasks.
 
 ---
 
@@ -24,9 +36,10 @@ The console binds exclusively to `127.0.0.1`, issues an ephemeral session token 
 
 Accounts are grouped by vendor and deduplicated across machines that share the same credentials:
 
-- **Codex**: queries the local `codex app-server` protocol (`account/rateLimits/read` and `account/read`) with zero LLM tokens consumed. Displays remaining 7-day quota, hourly delta, reset countdown, account email, plan badge, and banked manual resets with their expiration dates.
-- **Antigravity**: queries the local `/usage` probe (`agy -p /usage`), reports independent **Gemini** and **Claude/GPT** windows, and deduplicates identical accounts across connected machines.
+- **Codex**: queries the local `codex app-server` protocol (`account/rateLimits/read` and `account/read`) with zero LLM tokens consumed. Displays remaining 7-day quota, hourly delta, reset countdown with short date for windows over 24 h, account email, plan badge, and banked manual resets with their expiration dates.
+- **Antigravity**: queries the local `/usage` probe (`agy -p /usage`), reports independent **Gemini** and **Claude/GPT** 5h/7d windows, and deduplicates identical accounts across connected machines.
 - **Claude**: reads the local account status (`claude auth status`) and runs a zero-token OAuth usage probe (`GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1`) deduplicated to one request per unique account email with a 5-minute cache. Displays exact **5h** and **7d** remaining percentages along with banked manual resets and expiration dates.
+- **Remembered inactive accounts (`Hors session active`)**: when you switch accounts on a provider, Bridget remembers the last observed quota snapshot and reset timestamps for up to 14 days so you can track when an inactive account refills, with one-click **Connecter** to switch back. Windows whose `resets_at` has elapsed automatically display as `100 % · réinitialisé` without extra network calls. Inactive remembered accounts are strictly isolated from routing decisions, capacity totals and low-quota alerts.
 - **Cursor & GLM**: displays live connection status and dedicated isolated profiles.
 - **Machines matrix**: maps every host in the federation against each provider so you can see which account runs where and click any cell to connect or switch accounts.
 
@@ -35,7 +48,7 @@ Accounts are grouped by vendor and deduplicated across machines that share the s
 ```sh
 bridget usage                        # Compact terminal summary (uses 5-minute cache)
 bridget usage --refresh              # Force fresh zero-token probes across hosts
-bridget usage --provider claude      # Filter by provider (codex, claude, antigravity, cursor, glm)
+bridget usage claude                 # Filter by provider (codex, claude, antigravity, cursor, all)
 bridget usage --html > quotas.html   # Standalone HTML report
 bridget usage --json                 # Structured JSON payload for scripts
 ```
@@ -48,8 +61,8 @@ Inside a registered agent session, the `bridget_usage` MCP tool exposes the same
 
 ![Bridget Web Console — Accounts across machines in light theme](assets/console-accounts-light.png)
 
-- **Multi-machine view**: inspect every connected, unauthenticated, disabled, or offline account per machine from one screen, with an **Actions required** filter for credentials needing login.
-- **One-click OAuth login & account switching**: launch provider sign-in or switch accounts directly on the local host or over SSH on remote workers.
+- **Connected identities summary & multi-machine view**: see one row per provider account across all machines (`Comptes connectés`), inspect connected, unauthenticated, disabled, or offline entries, and jump straight to credentials needing login via **Actions requises**.
+- **Grouped multi-server OAuth login**: select individual rows or use per-provider shortcuts (`Codex partout`, `Claude partout`, `Antigravity partout`) to sign in or switch accounts across multiple machines in sequence from one flow.
 - **Dedicated isolated profiles**: create isolated per-provider accounts (`Compte dédié (isolé)`) alongside primary accounts and toggle them on or off for fleet routing with a preview step before modifying the guarded registry.
 
 ---
@@ -58,9 +71,9 @@ Inside a registered agent session, the `bridget_usage` MCP tool exposes the same
 
 ![Bridget Web Console — SSH Machines & CLI Deployment in dark theme](assets/console-machines-dark.png)
 
-- **Fleet inventory**: inspect OS, architecture, Bridget daemon/worker version, SSH reachability, and installed provider CLIs (`claude`, `codex`, `agy`, `agent`).
-- **One-click official CLI installation & updates**: install or update provider CLIs remotely over SSH with live progress feedback, using each provider's official installation path.
-- **Remote macOS keychain diagnostics**: detects locked or auto-locking keychains on remote macOS workers and offers targeted one-click or copyable SSH remediation.
+- **Fleet inventory**: inspect OS, architecture, Bridget daemon/worker version, SSH reachability, and installed provider CLIs (`claude`, `codex`, `agy`, `agent`) with upstream version checks.
+- **Fleet-wide & per-client CLI updates**: trigger official CLI installation or updates per host, across all outdated clients (`Tout mettre à jour`), or targeted by provider across all reachable servers (`Par client (tous serveurs)`), with checkbox selection and live progress output.
+- **Federation lifecycle & macOS keychain diagnostics**: add or remove SSH workers (including offline cleanup of local federation entries) and detect locked or auto-locking macOS keychains on remote hosts with targeted remediation.
 
 ---
 
@@ -68,6 +81,7 @@ Inside a registered agent session, the `bridget_usage` MCP tool exposes the same
 
 The **Settings** tab centralizes:
 
+- **Appearance**: switch between **System**, **Light**, and **Dark** themes.
 - **Per-host Bridget updates**: switch each machine between `auto`, `manual`, or fleet `default`, trigger a check, or start a verified release installation. See [Automatic updates](automatic-updates.md).
 - **Fleet automation (`automanaged.json`)**: enable or disable periodic official CLI updates and additive model catalog synchronization across reachable hosts.
 - **Routing policy**: pause or resume routing per machine or per connection and adjust `compilation_capacity` with preview confirmation.

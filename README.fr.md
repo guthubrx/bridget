@@ -23,16 +23,16 @@ Les clients terminal, MCP, console web locale et Android utilisent les contrats
 natifs Bridget.
 
 <p align="center">
-  <img src="docs/assets/console-usage-dark.png" alt="Console Web Bridget — Quotas &amp; Abonnements (données de démonstration anonymisées)" width="900">
+  <img src="docs/assets/console-activity-dark.png" alt="Console Web Bridget — Activité en direct, Graphes de tâches et Convergence (données de démonstration anonymisées)" width="900">
 </p>
 
 ## Ce que permet Bridget
 
 - **Communiquer :** adresser un agent, demander une réponse et vérifier l'issue enregistrée.
 - **Partager le contexte :** fils partagés, brief de passation et extraits bornés du journal.
-- **Déléguer et enchaîner des graphes de tâches (DAG) :** confier une mission (`bridget_auto_delegate` / `bridget_delegate`) ou décrire un graphe de dépendances complet (`bridget_delegate_graph`) dont les étapes aval démarrent automatiquement avec les résultats amont injectés et un unique réveil consolidé du parent.
+- **Déléguer et enchaîner des graphes de tâches (DAG) à convergence adaptative :** confier une mission (`bridget_auto_delegate` / `bridget_delegate`) ou décrire un graphe de dépendances complet (`bridget_delegate_graph`) avec porte déterministe zéro-jeton (`gate`), contre-revue orthogonale inter-fournisseurs, escalade bornée, lots `map`, branches conditionnelles Plan B (`when: "any_failed"` / `"on_outcome"`), tableau noir partagé et un unique réveil consolidé du parent.
 - **Résilience quota intégrée :** `resume_on_limit` est actif par défaut sur la délégation automatique et les étapes de graphe (pause automatique jusqu'au reset de fenêtre, puis reprise), avec bascule inter-comptes/moteurs autorisée en option (`quota_fallback_authorized` / `fallback`).
-- **Console Web locale et quotas zéro-jeton (`bridget ui` / `bridget usage`) :** affiche les quotas restants réels, les resets accumulés et leurs dates d'expiration pour Codex, Claude et Antigravity sans consommer aucun jeton LLM ; gère les comptes OAuth, profils isolés, machines SSH, déploiements CLI et mises à jour par hôte en thèmes Clair ou Sombre.
+- **Console Web locale et quotas zéro-jeton (`bridget ui` / `bridget usage`) :** visualise en direct les graphes DAG, leurs itérations de convergence et le mode Replay dans une interface à rail pliable ; suit les quotas restants réels, les resets accumulés, leurs dates d'expiration et les comptes hors session active (avec bascule automatique à réinitialisation) pour Codex, Claude et Antigravity sans consommer aucun jeton LLM ; gère les comptes OAuth, la connexion groupée multi-serveurs, les profils isolés, les machines SSH, la mise à jour CLI sur toute la flotte et les mises à jour Bridget par hôte en thèmes Clair ou Sombre.
 - **Travailler à distance :** fédérer vos machines en SSH et exécuter les tâches dans des worktrees Git séparés avec préparation automatique par bundle.
 - **Répondre aux questions humaines :** conserver les choix et descriptions du modèle, éditer ou dicter la réponse depuis Android ou le terminal.
 - **Garder le contrôle :** inspecter les files, annuler tâches ou graphes et suspendre les nouvelles délégations.
@@ -45,25 +45,31 @@ Gemini et GLM utilisent les parcours d'intégration pris en charge.
 Ouvrez la console locale sur `127.0.0.1` ou consultez vos abonnements directement depuis le terminal :
 
 ```sh
-bridget ui                 # Ouvre la Console Web locale (Quotas, Comptes, Machines, Paramètres)
+bridget ui                 # Ouvre la Console Web locale (Activité & Graphes, Quotas, Comptes, Machines, Paramètres)
+bridget ui activity        # Ouvre directement Activité & Graphes en direct
 bridget ui usage           # Ouvre directement Quotas & Abonnements
 bridget usage              # Résumé terminal zéro-jeton (cache 5 min)
+bridget usage antigravity  # Filtre par fournisseur (codex, claude, antigravity, cursor, all)
 bridget usage --refresh    # Force un relevé frais sur toutes les machines connectées
 bridget usage --html       # Exporte un rapport HTML autonome
 ```
 
+<p align="center">
+  <img src="docs/assets/console-usage-dark.png" alt="Console Web Bridget — Quotas &amp; Abonnements avec comptes actifs et comptes hors session active (données de démonstration anonymisées)" width="900">
+</p>
+
 <details>
-<summary><strong>Autres captures de la console</strong> (Comptes en thème clair &amp; Machines/CLI en thème sombre — données de démonstration 100 % synthétiques)</summary>
+<summary><strong>Autres captures de la console</strong> (Comptes &amp; connexion groupée en thème clair, Machines &amp; mises à jour CLI sur toute la flotte en thème sombre — données de démonstration 100 % synthétiques)</summary>
 <br>
 <p align="center">
-  <img src="docs/assets/console-accounts-light.png" alt="Console Web Bridget — Comptes et profils isolés en thème clair" width="880">
+  <img src="docs/assets/console-accounts-light.png" alt="Console Web Bridget — Comptes, connexion groupée et profils isolés en thème clair" width="880">
 </p>
 <p align="center">
-  <img src="docs/assets/console-machines-dark.png" alt="Console Web Bridget — Machines SSH et clients CLI en thème sombre" width="880">
+  <img src="docs/assets/console-machines-dark.png" alt="Console Web Bridget — Machines SSH et mises à jour CLI sur toute la flotte en thème sombre" width="880">
 </p>
 </details>
 
-Voir le [guide Console Web et quotas zéro-jeton](docs/console-and-quotas.fr.md) pour le détail des sondes (Codex `app-server`, Claude OAuth & resets accumulés, Antigravity `/usage`, Cursor & GLM) et les garanties de confidentialité locale.
+Voir le [guide Console Web et quotas zéro-jeton](docs/console-and-quotas.fr.md) pour la vue Activité & Graphes, le détail des sondes (Codex `app-server`, Claude OAuth & resets accumulés, Antigravity `/usage`, comptes mémorisés hors session active, Cursor & GLM) et les garanties de confidentialité locale.
 
 ## Commencer
 
@@ -142,7 +148,7 @@ flowchart LR
     C --> D
 ```
 
-Inspectez ou arrêtez un graphe en cours avec `bridget_graph_status` et `bridget_graph_cancel`.
+Inspectez ou arrêtez un graphe en cours avec `bridget_graph_status`, `bridget_graph_cancel`, `bridget graphs metrics` ou la vue **Activité & Graphes** de `bridget ui`.
 
 ## Commander depuis Android
 

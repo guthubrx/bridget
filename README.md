@@ -25,16 +25,16 @@ owns its communication, delegation and human-question contracts across terminal,
 web console and Android clients.
 
 <p align="center">
-  <img src="docs/assets/console-usage-dark.png" alt="Bridget Web Console — Quotas &amp; Subscriptions (sanitized demo data)" width="900">
+  <img src="docs/assets/console-activity-dark.png" alt="Bridget Web Console — Live Activity, Task Graphs &amp; Convergence (sanitized demo data)" width="900">
 </p>
 
 ## What you can do
 
 - **Communicate:** address an agent, request a reply and inspect the recorded outcome.
 - **Share context:** use shared threads, a handoff brief or a bounded journal excerpt.
-- **Delegate & chain task graphs (DAG):** give a child a mission (`bridget_auto_delegate` / `bridget_delegate`), or submit an entire dependency graph (`bridget_delegate_graph`) where downstream steps launch automatically with upstream results injected and wake the parent once.
+- **Delegate & chain task graphs (DAG) with adaptive convergence:** give a child a mission (`bridget_auto_delegate` / `bridget_delegate`), or submit a dependency graph (`bridget_delegate_graph`) with deterministic zero-token `gate` checks, orthogonal cross-provider verification, bounded escalation, `map` fan-out, conditional `Plan B` branches (`when: "any_failed"` / `"on_outcome"`), shared blackboard and a single consolidated wakeup for the parent.
 - **Built-in quota resilience:** `resume_on_limit` is enabled by default on automatic delegations and graph steps (auto-pauses on exhausted quota windows and resumes after reset), with optional cross-account/engine fallback (`quota_fallback_authorized` / `fallback`).
-- **Local Web Console & zero-token quotas (`bridget ui` / `bridget usage`):** inspect real remaining quotas, banked resets and expiration dates for Codex, Claude and Antigravity without spending LLM tokens; manage OAuth accounts, isolated profiles, SSH machines, CLI deployments and per-host updates in Light or Dark mode.
+- **Local Web Console & zero-token quotas (`bridget ui` / `bridget usage`):** inspect live DAGs, convergence iterations and Replay timelines in a collapsible-rail console; monitor real remaining quotas, banked resets, expiration dates and remembered inactive accounts (with automatic reset tracking) for Codex, Claude and Antigravity without spending LLM tokens; manage OAuth accounts, grouped multi-server sign-in, isolated profiles, SSH machines, fleet-wide CLI updates and per-host Bridget updates in Light or Dark mode.
 - **Work remotely:** connect machines over SSH and run supported tasks in separate Git worktrees with automatic bundle preparation.
 - **Answer human questions:** keep the model’s choices and descriptions, add your own text, and confirm a response from Android or a terminal. Drafts stay on their device.
 - **Keep control:** inspect queues, cancel owned tasks or graphs and use human controls to halt new delegations.
@@ -49,26 +49,32 @@ machine.
 Open the local web console on `127.0.0.1` or check subscriptions directly from your terminal:
 
 ```sh
-bridget ui                 # Launch the local Web Console (Quotas, Accounts, Machines, Settings)
+bridget ui                 # Launch the local Web Console (Activity & Graphs, Quotas, Accounts, Machines, Settings)
+bridget ui activity        # Jump directly to Live Activity & Task Graphs
 bridget ui usage           # Jump directly to Quotas & Subscriptions
 bridget usage              # Zero-LLM-token terminal summary (5-minute cache)
+bridget usage antigravity  # Filter by provider (codex, claude, antigravity, cursor, all)
 bridget usage --refresh    # Force a fresh probe across all connected hosts
 bridget usage --html       # Export a standalone HTML report
 ```
 
+<p align="center">
+  <img src="docs/assets/console-usage-dark.png" alt="Bridget Web Console — Quotas &amp; Subscriptions with active and remembered inactive accounts (sanitized demo data)" width="900">
+</p>
+
 <details>
-<summary><strong>More console screenshots</strong> (Light theme Accounts &amp; Dark theme Machines/CLI — 100% synthetic demo data)</summary>
+<summary><strong>More console screenshots</strong> (Light theme Accounts &amp; Grouped Connect, Dark theme Machines &amp; Fleet CLI Updates — 100% synthetic demo data)</summary>
 <br>
 <p align="center">
-  <img src="docs/assets/console-accounts-light.png" alt="Bridget Web Console — Accounts &amp; Isolated Profiles in light theme" width="880">
+  <img src="docs/assets/console-accounts-light.png" alt="Bridget Web Console — Accounts, Grouped Connect &amp; Isolated Profiles in light theme" width="880">
 </p>
 <p align="center">
-  <img src="docs/assets/console-machines-dark.png" alt="Bridget Web Console — SSH Machines &amp; CLI Deployment in dark theme" width="880">
+  <img src="docs/assets/console-machines-dark.png" alt="Bridget Web Console — SSH Machines &amp; Fleet CLI Updates in dark theme" width="880">
 </p>
 </details>
 
-See the [Web Console & Quotas guide](docs/console-and-quotas.md) for probe details
-(Codex `app-server`, Claude OAuth usage & banked resets, Antigravity `/usage`,
+See the [Web Console & Quotas guide](docs/console-and-quotas.md) for the live Activity & Graphs view, probe details
+(Codex `app-server`, Claude OAuth usage & banked resets, Antigravity `/usage`, remembered inactive accounts,
 Cursor & GLM) and local-only credential boundaries.
 
 ## Start here
@@ -162,8 +168,7 @@ flowchart LR
     C --> D
 ```
 
-Inspect or stop a running graph at any time with `bridget_graph_status` and
-`bridget_graph_cancel`.
+Inspect or stop a running graph at any time with `bridget_graph_status`, `bridget_graph_cancel`, `bridget graphs metrics` or the **Activity & Graphs** view in `bridget ui`.
 
 ## What a receipt proves
 
