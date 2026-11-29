@@ -2970,6 +2970,30 @@ fn native149_f2_autorite_retenue_recoupe_chaque_champ_du_resultat() {
     st.delegation_store.save(&task).unwrap();
     assert_eq!(verifier(&st, &conn, &message), Ok(()));
 
+    // Compaction parent (> 2048 octets) : le corps compact déterministe est autorisé,
+    // tandis qu'une altération d'un seul caractère reste rejetée en native_result_invalid.
+    let mut grande = task.clone();
+    let big_result = "Bilan complet de mission native sur Cartae avec 3 commits propres.\n".repeat(80);
+    assert!(big_result.len() > PARENT_NOTICE_COMPACT_THRESHOLD_BYTES);
+    grande.result = Some(big_result.clone());
+    st.delegation_store.save(&grande).unwrap();
+    let mut msg_compact = message.clone();
+    msg_compact.body = format_parent_result_notice(&st, &grande, &big_result);
+    assert!(msg_compact.body.len() <= PARENT_NOTICE_COMPACT_THRESHOLD_BYTES);
+    assert_eq!(
+        verifier(&st, &conn, &msg_compact),
+        Ok(()),
+        "le corps compact déterministe issu de task.result doit être accepté"
+    );
+    msg_compact.body.push('X');
+    assert_eq!(
+        verifier(&st, &conn, &msg_compact),
+        Err("native_result_invalid".into()),
+        "un corps compact altéré doit rester rejeté"
+    );
+    st.delegation_store.save(&task).unwrap();
+    assert_eq!(verifier(&st, &conn, &message), Ok(()));
+
     // Propriété : le propriétaire vivant doit être celui de la tâche.
     let mut autre_instance = task.clone();
     autre_instance.owner_instance = "instance-autre-149".into();
