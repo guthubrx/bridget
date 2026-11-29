@@ -6422,6 +6422,20 @@ fn failure(code: &str) -> Value {
         }
         return json!({"status":"refused","code":canonical_code});
     }
+    if code == "admission_pending" {
+        let message = "Une admission avec cette request_id est déjà en cours de finalisation dans Bridget.";
+        let recovery = "Ne créez pas de nouvelle request_id pour la même demande (risque de doublon). Rejouez strictement cette même demande (même request_id et mêmes paramètres) après un court instant pour récupérer la tâche admise ou le refus définitif. Les autres travaux autorisés suivent leur propre état.";
+        return json!({
+            "status": "refused",
+            "code": "admission_pending",
+            "message": message,
+            "detail": {
+                "scope": "this_request",
+                "message": message,
+                "recovery": recovery
+            }
+        });
+    }
     let message = "Bridget a refusé l'opération, sans fournir de diagnostic complémentaire exploitable pour ce code technique.";
     let recovery = "Conservez le code exact, la clé de requête et toute tâche déjà connue. Relisez le statut depuis son parent propriétaire et vérifiez les prérequis de l'opération concernée. La cause précise reste inconnue : ne la présentez pas comme un problème de réseau, de compte ou de droits. Ne répétez pas l'opération et ne créez pas de remplacement avant d'avoir clarifié ce refus.";
     let human_action = "Si aucune vérification autorisée ne permet de préciser la cause, présentez ces éléments au responsable ou à l'utilisateur et demandez le diagnostic ou la décision manquante. Ne demandez pas un élargissement de droits par défaut.";
@@ -18973,49 +18987,145 @@ pub(super) fn normalize_engine_family(raw: &str) -> &'static str {
 /// Sélectionne un moteur orthogonal disponible (non épuisé/bloqué) différent de la famille
 /// productrice pour la vérification croisée (`different_provider: true`).
 /// Repli gracieux : renvoie `None` si aucun autre moteur sain n'est disponible.
-pub(super) fn pick_orthogonal_engine_pub(
+fn healthy_families_for_routing(
     st: &DaemonState,
-    producer_engine: Option<&str>,
-) -> Option<String> {
-    let prod_family = producer_engine.map(normalize_engine_family).unwrap_or("");
+    exclude_families: &[&str],
+    target_machine: Option<&str>,
+) -> std::collections::BTreeSet<&'static str> {
     let now = unix_timestamp();
     let mut healthy_families = std::collections::BTreeSet::new();
+    let live_instances: HashSet<String> = st.conn_instances.values().cloned().collect();
+    let cache_path = usage_cache_path_for_registry(&st.registry);
 
-    if let Ok(defs) = st.registry.resolved_definitions() {
-        for (name, _) in defs {
-            let fam = normalize_engine_family(&name);
-            if fam.is_empty() || fam == prod_family {
+    // 1) Source prioritaire : candidats de routage réels du registre (activés, filtrés par machine
+    //    si épinglée, et croisés avec le cache réel de quotas `usage_quotas`).
+    let mut saw_routing_candidates = false;
+    if let Some(candidates) = st.registry.routing_candidates() {
+        for cand in candidates.into_iter().filter(|c| c.enabled) {
+            saw_routing_candidates = true;
+            if let Some(m) = target_machine
+                && cand.machine_id != m
+            {
                 continue;
             }
-            let blocked = st
+            let fam = normalize_engine_family(&cand.engine);
+            if fam.is_empty() || exclude_families.contains(&fam) {
+                continue;
+            }
+            let in_mem_blocked = st
                 .provider_limits
-                .quota(&name, now)
+                .quota(&cand.agent_type, now)
                 .is_some_and(|q| q.launch_blocked || q.exhausted)
                 || st
                     .provider_limits
                     .quota(fam, now)
                     .is_some_and(|q| q.launch_blocked || q.exhausted);
-            if !blocked {
-                healthy_families.insert(fam);
-            }
-        }
-    }
-    for worker in st.remote_workers.values() {
-        for key in worker.catalogues.keys() {
-            let fam = normalize_engine_family(key);
-            if fam.is_empty() || fam == prod_family {
+            if in_mem_blocked {
                 continue;
             }
-            let blocked = st
-                .provider_limits
-                .quota(fam, now)
-                .is_some_and(|q| q.launch_blocked || q.exhausted);
-            if !blocked {
-                healthy_families.insert(fam);
+            let scope = st
+                .registry
+                .routing_connection_scope(&cand.connection_id)
+                .unwrap_or_default();
+            let def_digest = st
+                .registry
+                .resolved_definition(&cand.agent_type)
+                .map(|d| d.digest)
+                .unwrap_or_default();
+            let rq = st.provider_limits.routing_quota(
+                &cand.connection_id,
+                &def_digest,
+                st.coordinator_epoch,
+                &scope,
+                &live_instances,
+                now,
+                30,
+            );
+            let account = st.registry.routing_account_scope244(&cand.connection_id);
+            let rq = st.provider_limits.account_quota244(rq, account.as_deref(), now);
+            let cached = cache_path.as_deref().and_then(|path| {
+                crate::usage_quotas::routing_quota_from_cache_at(
+                    path,
+                    &cand.connection_id,
+                    &cand.engine,
+                    &cand.machine_id,
+                    candidate_profile_dir(&st.registry, &cand),
+                    now,
+                )
+            });
+            let merged = merge_routing_quota(rq, cached);
+            if merged.as_ref().is_some_and(|q| q.launch_blocked) {
+                continue;
             }
+            healthy_families.insert(fam);
         }
     }
 
+    // 2) Repli minimal quand aucune politique de routage n'est déclarée (ex. tests unitaires).
+    if !saw_routing_candidates {
+        if let Ok(defs) = st.registry.resolved_definitions() {
+            for (name, _) in defs {
+                let fam = normalize_engine_family(&name);
+                if fam.is_empty() || exclude_families.contains(&fam) {
+                    continue;
+                }
+                let blocked = st
+                    .provider_limits
+                    .quota(&name, now)
+                    .is_some_and(|q| q.launch_blocked || q.exhausted)
+                    || st
+                        .provider_limits
+                        .quota(fam, now)
+                        .is_some_and(|q| q.launch_blocked || q.exhausted);
+                if !blocked {
+                    healthy_families.insert(fam);
+                }
+            }
+        }
+        for (machine_id, worker) in &st.remote_workers {
+            if let Some(m) = target_machine
+                && machine_id != m
+            {
+                continue;
+            }
+            for key in worker.catalogues.keys() {
+                let fam = normalize_engine_family(key);
+                if fam.is_empty() || exclude_families.contains(&fam) {
+                    continue;
+                }
+                let blocked = st
+                    .provider_limits
+                    .quota(fam, now)
+                    .is_some_and(|q| q.launch_blocked || q.exhausted);
+                if !blocked {
+                    healthy_families.insert(fam);
+                }
+            }
+        }
+    }
+    healthy_families
+}
+
+#[allow(dead_code)]
+pub(super) fn pick_orthogonal_engine_pub(
+    st: &DaemonState,
+    producer_engine: Option<&str>,
+) -> Option<String> {
+    pick_orthogonal_engine_for_machine_pub(st, producer_engine, None)
+}
+
+pub(super) fn pick_orthogonal_engine_for_machine_pub(
+    st: &DaemonState,
+    producer_engine: Option<&str>,
+    target_machine: Option<&str>,
+) -> Option<String> {
+    let prod_family = producer_engine.map(normalize_engine_family).unwrap_or("");
+    let excluded: Vec<&str> = if prod_family.is_empty() {
+        Vec::new()
+    } else {
+        vec![prod_family]
+    };
+    let healthy_families = healthy_families_for_routing(st, &excluded, target_machine);
     for preferred in ["claude", "codex", "antigravity", "cursor", "glm"] {
         if healthy_families.contains(preferred) {
             return Some(preferred.to_string());
@@ -19026,46 +19136,20 @@ pub(super) fn pick_orthogonal_engine_pub(
 
 /// Sélectionne un moteur sain disponible différent de tous ceux listés dans `exclude_families`
 /// (utilisé pour diversifier les candidats parallèles d'une escalade `Best-of-N`, Spec 317).
+#[allow(dead_code)]
 pub(super) fn pick_diverse_healthy_engine_pub(
     st: &DaemonState,
     exclude_families: &[&str],
 ) -> Option<String> {
-    let now = unix_timestamp();
-    let mut healthy_families = std::collections::BTreeSet::new();
-    if let Ok(defs) = st.registry.resolved_definitions() {
-        for (name, _) in defs {
-            let fam = normalize_engine_family(&name);
-            if fam.is_empty() || exclude_families.contains(&fam) {
-                continue;
-            }
-            let blocked = st
-                .provider_limits
-                .quota(&name, now)
-                .is_some_and(|q| q.launch_blocked || q.exhausted)
-                || st
-                    .provider_limits
-                    .quota(fam, now)
-                    .is_some_and(|q| q.launch_blocked || q.exhausted);
-            if !blocked {
-                healthy_families.insert(fam);
-            }
-        }
-    }
-    for worker in st.remote_workers.values() {
-        for key in worker.catalogues.keys() {
-            let fam = normalize_engine_family(key);
-            if fam.is_empty() || exclude_families.contains(&fam) {
-                continue;
-            }
-            let blocked = st
-                .provider_limits
-                .quota(fam, now)
-                .is_some_and(|q| q.launch_blocked || q.exhausted);
-            if !blocked {
-                healthy_families.insert(fam);
-            }
-        }
-    }
+    pick_diverse_healthy_engine_for_machine_pub(st, exclude_families, None)
+}
+
+pub(super) fn pick_diverse_healthy_engine_for_machine_pub(
+    st: &DaemonState,
+    exclude_families: &[&str],
+    target_machine: Option<&str>,
+) -> Option<String> {
+    let healthy_families = healthy_families_for_routing(st, exclude_families, target_machine);
     for preferred in ["claude", "codex", "antigravity", "cursor", "glm"] {
         if healthy_families.contains(preferred) {
             return Some(preferred.to_string());
@@ -19840,4 +19924,18 @@ fn spec334_task_ack_not_ready_distinguishes_cancelled_from_working() {
 
     let only_working = task_ack_not_ready_recovery(&[json!({"task_id":"t2","state":"working"})]);
     assert!(only_working.contains("Une continuation peut avoir ouvert"));
+}
+
+#[cfg(test)]
+#[test]
+fn spec381_admission_pending_refusal_has_actionable_guidance() {
+    let val = failure("admission_pending");
+    assert_eq!(val["status"], "refused");
+    assert_eq!(val["code"], "admission_pending");
+    let msg = val["message"].as_str().unwrap_or("");
+    let rec = val["detail"]["recovery"].as_str().unwrap_or("");
+    assert!(!msg.contains("sans fournir de diagnostic"));
+    assert!(msg.contains("request_id"));
+    assert!(rec.contains("Rejouez strictement"));
+    assert_eq!(val["detail"]["scope"], "this_request");
 }
