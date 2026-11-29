@@ -18,68 +18,42 @@
 <link rel="stylesheet" href="/assets/styles.css" />
 </head>
 <body>
-<div class="shell">
-  <aside class="sidebar" aria-label="Navigation principale">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
-      <div class="brand-text">
-        <span class="brand-name">Bridget</span>
-        <span class="brand-sep" aria-hidden="true">|</span>
-        <span class="brand-section">Console</span>
+<div class="shell" id="appShell">
+  <aside class="sidebar" id="mainSidebar" aria-label="Navigation principale">
+    <div class="brand" title="Bridget Console">
+      <span class="brand-mark" aria-hidden="true">B</span>
+      <div class="brand-text nav-txt">
+        <span class="brand-name">Bridget</span><span class="brand-sep" aria-hidden="true">/</span><span class="brand-section">Console</span>
       </div>
     </div>
-    <div class="host-pill" id="hostBadge" title="Hôte exécutant cette console">Console locale</div>
-    <div class="nav-group">
-      <div class="nav-label">CONSOLE</div>
-      <button class="nav-item" type="button" data-view="activity">
-        <span>Activité &amp; Graphes</span>
-        <span class="nav-count" id="countActivity">0</span>
-      </button>
-      <button class="nav-item" type="button" data-view="usage">
-        <span>Quotas</span>
-        <span class="nav-count" id="countUsage">—</span>
-      </button>
-      <button class="nav-item active" type="button" data-view="all">
-        <span>Comptes</span>
-        <span class="nav-count" id="countAll">0</span>
-      </button>
-      <button class="nav-item" type="button" data-view="actions">
-        <span>Actions requises</span>
-        <span class="nav-count warn" id="countActions">0</span>
-      </button>
-      <button class="nav-item" type="button" data-view="machines">
-        <span>Machines &amp; CLI</span>
-      </button>
-      <button class="nav-item" type="button" data-view="settings">
-        <span>Paramètres</span>
-      </button>
-    </div>
-    <div class="nav-group">
+    <nav class="nav-group">
+      <button class="nav-item" type="button" data-view="activity" title="Activité & Graphes"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span class="nav-txt">Activité &amp; Graphes</span><span class="nav-count" id="countActivity">0</span></button>
+      <button class="nav-item" type="button" data-view="usage" title="Quotas"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg><span class="nav-txt">Quotas</span><span class="nav-count" id="countUsage">—</span></button>
+      <button class="nav-item active" type="button" data-view="all" title="Comptes"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg><span class="nav-txt">Comptes</span><span class="nav-count" id="countAll">0</span></button>
+      <button class="nav-item" type="button" data-view="actions" title="Actions requises"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/></svg><span class="nav-txt">Actions requises</span><span class="nav-count" id="countActions">0</span></button>
+      <button class="nav-item" type="button" data-view="machines" title="Machines & CLI"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg><span class="nav-txt">Machines &amp; CLI</span></button>
+    </nav>
+    <div class="rail-sep"></div>
+    <nav class="nav-group">
+      <button class="nav-item" type="button" data-view="settings" title="Paramètres & Apparence"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="nav-txt">Paramètres</span></button>
+    </nav>
+    <div class="nav-group rail-machines">
       <div class="nav-label">MACHINES</div>
       <div id="machineNav" class="machine-nav"></div>
     </div>
-    <div class="sidebar-footer">
-      <div class="theme-block">
-        <div class="theme-header">
-          <span class="theme-title">Apparence</span>
-          <span class="theme-resolved" id="themeResolved"></span>
-        </div>
-        <div class="theme-group" role="radiogroup" aria-label="Thème de la console">
-          <button class="theme-opt" type="button" role="radio" aria-checked="false" data-theme-value="system">
-            <span class="ico" aria-hidden="true">◐</span><span>Système</span>
-          </button>
-          <button class="theme-opt" type="button" role="radio" aria-checked="false" data-theme-value="light">
-            <span class="ico" aria-hidden="true">☀</span><span>Clair</span>
-          </button>
-          <button class="theme-opt" type="button" role="radio" aria-checked="false" data-theme-value="dark">
-            <span class="ico" aria-hidden="true">☾</span><span>Sombre</span>
-          </button>
-        </div>
+    <div class="sidebar-bottom">
+      <div class="host-row" id="hostRow" title="Hôte exécutant cette console">
+        <span class="host-dot" aria-hidden="true"></span>
+        <span class="nav-txt host-label" id="hostBadge">Console locale</span>
       </div>
+      <button class="nav-item rail-toggle" type="button" id="railCollapseBtn" title="Déplier le menu" aria-expanded="false">
+        <svg class="nav-ico rail-chev" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+        <span class="nav-txt">Replier le menu</span>
+      </button>
     </div>
   </aside>
 
-  <main class="main">
+  <main class="main" id="mainPane">
     <header class="topbar">
       <div>
         <h1 id="viewTitle">Tous les comptes</h1>

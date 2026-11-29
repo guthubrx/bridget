@@ -71,9 +71,34 @@ function applyTheme(pref) {
     btn.setAttribute("aria-checked", String(btn.getAttribute("data-theme-value") === pref));
   }
   const lbl = document.getElementById("themeResolved");
-  lbl.textContent = pref === "system"
-    ? (resolved === "dark" ? "Système · Sombre actif" : "Système · Clair actif")
-    : "";
+  if (lbl) {
+    lbl.textContent = pref === "system"
+      ? (resolved === "dark" ? "Système · Sombre actif" : "Système · Clair actif")
+      : "";
+  }
+}
+
+async function setThemePref(value) {
+  applyTheme(value);
+  try {
+    await apiRequest("/api/ui-prefs", { method: "POST", body: JSON.stringify({ theme: value }) });
+  } catch (e) {
+    showFeedback("warn", "▲", `Thème appliqué mais non enregistré : ${e.message}`);
+  }
+}
+
+let railExpanded = false;
+try { railExpanded = localStorage.getItem("bridget_rail_expanded") === "1"; } catch {}
+function applySidebarState() {
+  const sb = document.getElementById("mainSidebar");
+  const sh = document.getElementById("appShell");
+  const btn = document.getElementById("railCollapseBtn");
+  if (sb) sb.classList.toggle("expanded", railExpanded);
+  if (sh) sh.classList.toggle("rail-expanded", railExpanded);
+  if (btn) {
+    btn.setAttribute("aria-expanded", String(railExpanded));
+    btn.title = railExpanded ? "Replier le menu" : "Déplier le menu";
+  }
 }
 
 function showFeedback(kind, icon, text) {
@@ -1092,8 +1117,13 @@ async function handleManageMachineCell(machineId, engine, cell) {
 
 function render() {
   updateTopbarAction();
+  const sh = document.getElementById("appShell");
+  if (sh) sh.classList.toggle("is-activity", state.activeView === "activity");
   if (state.data) {
-    document.getElementById("hostBadge").textContent = `Hôte console : ${state.data.local_machine}`;
+    const hb = document.getElementById("hostBadge");
+    if (hb) hb.textContent = state.data.local_machine;
+    const hr = document.getElementById("hostRow");
+    if (hr) hr.title = `Hôte console : ${state.data.local_machine}`;
   }
   const usageBadge = document.getElementById("countUsage");
   if (usageBadge && state.usageData && state.usageData.summary) {
@@ -1196,6 +1226,9 @@ function render() {
     renderSettingsView({
       data: state.settingsData,
       updatesData: state.updatesData,
+      themePref: state.themePref,
+      resolvedTheme: resolveTheme(state.themePref),
+      onSetTheme: setThemePref,
       onSaveAutomanaged: handleSaveAutomanaged,
       onSyncFleet: handleSyncFleet,
       onRoutingPreview: handleRoutingPreview,
@@ -1395,7 +1428,9 @@ async function loadActivityDetail(kind, id, silent = false) {
     state.activityDetail = res;
     if (kind === "graph" && res && res.graph && !state.activityStepId) {
       const steps = res.graph.steps || [];
-      const active = steps.find((s) => s.state === "running" || s.state === "launching") || steps[0];
+      const active = steps.find((s) => s.state === "running" || s.state === "launching")
+        || steps.find((s) => s.state === "failed")
+        || steps[0];
       if (active) state.activityStepId = active.step_id;
     }
     if (state.activeView === "activity" && !(silent && state.activityReplay.enabled)) render();
@@ -1444,21 +1479,25 @@ function refreshCurrentView() {
 for (const btn of document.querySelectorAll(".sidebar [data-view]")) {
   btn.onclick = () => selectView(btn.getAttribute("data-view"));
 }
-for (const btn of document.querySelectorAll(".theme-opt")) {
-  btn.onclick = async () => {
-    const value = btn.getAttribute("data-theme-value");
-    applyTheme(value);
-    try {
-      await apiRequest("/api/ui-prefs", { method: "POST", body: JSON.stringify({ theme: value }) });
-    } catch (e) {
-      showFeedback("warn", "▲", `Thème appliqué mais non enregistré : ${e.message}`);
-    }
+const railBtn = document.getElementById("railCollapseBtn");
+if (railBtn) {
+  railBtn.onclick = () => {
+    railExpanded = !railExpanded;
+    try { localStorage.setItem("bridget_rail_expanded", railExpanded ? "1" : "0"); } catch {}
+    applySidebarState();
   };
 }
+applySidebarState();
 if (mediaDark) mediaDark.addEventListener("change", () => { if (state.themePref === "system") applyTheme("system"); });
 document.getElementById("refreshBtn").onclick = refreshCurrentView;
 document.getElementById("modalCloseBtn").onclick = closeModal;
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeModal();
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && state.activeView === "activity") {
+    const inp = document.getElementById("actSearchInput");
+    if (inp) { e.preventDefault(); inp.focus(); inp.select(); }
+  }
+});
 document.addEventListener("visibilitychange", () => {
   syncActivityAutoRefresh();
   if (!document.hidden && state.activeView === "activity") loadActivity(true);
