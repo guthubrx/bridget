@@ -92,10 +92,10 @@ export function renderMachinesView(ctx) {
       }
     }
 
-    // Spec 320 : retrait réservé aux serveurs distants de la fédération, hors maître.
-    const removeBtn = m.in_federation && !m.is_local && !m.is_master
-      ? `<button class="btn danger" type="button" data-remove-m="${esc(m.machine_id)}">Retirer de la fédération</button>`
-      : (m.in_federation === false ? `<span class="badge">Hors fédération · hôte SSH seul</span>` : "");
+    // Spec 320 : retrait / suppression disponible pour tout serveur distant hors maître (fédéré ou SSH seul).
+    const removeBtn = !m.is_local && !m.is_master
+      ? `${m.in_federation === false ? `<span class="badge">Hors fédération · hôte SSH seul</span>` : ""}<button class="btn danger" type="button" data-remove-m="${esc(m.machine_id)}">${m.in_federation ? "Retirer de la fédération" : "Supprimer"}</button>`
+      : "";
     const sshBtn = !m.is_local
       ? `<button class="btn subtle" type="button" data-edit-ssh="${esc(m.machine_id)}">SSH</button>`
       : "";
@@ -204,7 +204,10 @@ export function renderMachinesView(ctx) {
     };
   }
   for (const b of root.querySelectorAll("[data-remove-m]")) {
-    b.onclick = () => onRemoveMachine && onRemoveMachine(b.getAttribute("data-remove-m"));
+    b.onclick = () => {
+      const m = machines.find((x) => x.machine_id === b.getAttribute("data-remove-m"));
+      if (m && onRemoveMachine) onRemoveMachine(m);
+    };
   }
   const addBtn = document.getElementById("primaryActionBtn");
   if (addBtn) addBtn.onclick = () => onAddSsh();

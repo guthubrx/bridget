@@ -238,7 +238,7 @@ fn heavy_work_step(namespace_root: &Path, machine: &str, apply: bool) -> Value {
     }
 }
 
-fn federation_step(machine: &str, apply: bool) -> Value {
+fn federation_step(machine: &str, apply: bool, local_only: bool) -> Value {
     let Some(dir) = federation_dir(machine).filter(|d| d.is_dir()) else {
         return json!({"state":"absent"});
     };
@@ -248,30 +248,39 @@ fn federation_step(machine: &str, apply: bool) -> Value {
     let Ok(exe) = std::env::current_exe() else {
         return json!({"state":"failed","detail":"exécutable Bridget introuvable"});
     };
-    let output = std::process::Command::new(exe)
-        .args(["federate", "remove", "--label", machine])
-        .stdin(std::process::Stdio::null())
-        .output();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["federate", "remove", "--label", machine]);
+    if local_only {
+        cmd.arg("--local-only");
+    }
+    let output = cmd.stdin(std::process::Stdio::null()).output();
     match output {
-        Ok(out) if out.status.success() && !dir.exists() => json!({"state":"removed"}),
+        Ok(out) if out.status.success() && !dir.exists() => {
+            json!({"state": if local_only { "removed_local_only" } else { "removed" }})
+        }
         Ok(out) => json!({
             "state":"stopped_files_kept",
             "path":dir,
             "detail":String::from_utf8_lossy(&out.stderr).trim().chars().take(600).collect::<String>(),
-            "action":format!("Le tunnel est arrêté mais ses fichiers restent, car le serveur ne répond pas. Quand il répondra, lancer sur le maître : bridget federate remove --label {machine}"),
+            "action": if local_only {
+                format!("La purge locale a échoué ; vérifiez les fichiers dans {}", dir.display())
+            } else {
+                format!("Le tunnel est arrêté mais ses fichiers restent, car le serveur ne répond pas. Si le serveur est définitivement supprimé, relancez avec « Serveur sans accès SSH » (ou sur le maître : bridget federate remove --label {machine} --local-only).")
+            },
         }),
         Err(e) => json!({"state":"failed","detail":e.to_string()}),
     }
 }
 
-/// `bridget fleet remove-machine <id> [--apply --confirm <id> --expect-sha <sha>]`.
+/// `bridget fleet remove-machine <id> [--apply --confirm <id> --expect-sha <sha>] [--local-only]`.
 pub(crate) fn run_cli(args: &[String]) -> Result<Value, String> {
     let mut machine = None;
-    let (mut apply, mut confirm, mut expected) = (false, None, None);
+    let (mut apply, mut local_only, mut confirm, mut expected) = (false, false, None, None);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--apply" => apply = true,
+            "--local-only" => local_only = true,
             "--json" => {}
             "--confirm" if i + 1 < args.len() => {
                 confirm = Some(args[i + 1].clone());
@@ -288,7 +297,7 @@ pub(crate) fn run_cli(args: &[String]) -> Result<Value, String> {
         }
         i += 1;
     }
-    let machine = machine.ok_or("usage : bridget fleet remove-machine <machine> [--apply --confirm <machine> --expect-sha <sha>]")?;
+    let machine = machine.ok_or("usage : bridget fleet remove-machine <machine> [--apply --confirm <machine> --expect-sha <sha>] [--local-only]")?;
     if !crate::accounts_connect::valid_machine_id(&machine) {
         return Err("machine_id_invalid".into());
     }
@@ -308,15 +317,38 @@ pub(crate) fn run_cli(args: &[String]) -> Result<Value, String> {
     let registry_path = namespace_root.join("agents.json");
     let raw = crate::registry::read_private_registry(&registry_path)?;
     let sha = sha256_hex(raw.as_bytes());
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("registry_invalid : {e}"))?;
+    let in_registry = value["machines"]
+        .as_object()
+        .is_some_and(|m| m.contains_key(&machine));
     if !apply {
-        let value: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("registry_invalid : {e}"))?;
-        let (_, summary) = plan_registry_removal(&value, &machine)?;
-        return Ok(
-            json!({"applied":false,"registry_sha256":sha,"registry":summary,
-            "heavy_work":heavy_work_step(&namespace_root, &machine, false),
-            "federation":federation_step(&machine, false)}),
-        );
+        let mut reg_summary = if in_registry {
+            let (_, mut summary) = plan_registry_removal(&value, &machine)?;
+            summary["state"] = json!("to_remove");
+            summary
+        } else {
+            json!({
+                "machine_id": machine,
+                "state": "absent",
+                "connections": [],
+                "agent_types_removed": [],
+                "agent_types_kept_shared": [],
+            })
+        };
+        let hw = heavy_work_step(&namespace_root, &machine, false);
+        let fed = federation_step(&machine, false, local_only);
+        let nothing_on_master =
+            !in_registry && hw["state"] == "absent" && fed["state"] == "absent";
+        reg_summary["in_registry"] = json!(in_registry);
+        return Ok(json!({
+            "applied": false,
+            "nothing_on_master": nothing_on_master,
+            "registry_sha256": sha,
+            "registry": reg_summary,
+            "heavy_work": hw,
+            "federation": fed
+        }));
     }
     if confirm.as_deref() != Some(machine.as_str()) {
         return Err(format!(
@@ -325,12 +357,32 @@ pub(crate) fn run_cli(args: &[String]) -> Result<Value, String> {
     }
     let expected = expected
         .ok_or("expect_sha_required : relancez l'aperçu pour obtenir l'empreinte du registre.")?;
-    let (backup, summary) = apply_registry(&registry_path, &expected, &machine)?;
-    Ok(
-        json!({"applied":true,"registry":summary,"registry_backup":backup,
-        "heavy_work":heavy_work_step(&namespace_root, &machine, true),
-        "federation":federation_step(&machine, true)}),
-    )
+    let (backup, summary) = if in_registry {
+        let (backup, mut summary) = apply_registry(&registry_path, &expected, &machine)?;
+        summary["state"] = json!("removed");
+        (Some(backup), summary)
+    } else {
+        if sha != expected {
+            return Err("registry_changed : le registre a changé depuis l'aperçu ; relancez l'aperçu avant de confirmer.".into());
+        }
+        (
+            None,
+            json!({
+                "machine_id": machine,
+                "state": "absent",
+                "connections": [],
+                "agent_types_removed": [],
+                "agent_types_kept_shared": [],
+            }),
+        )
+    };
+    Ok(json!({
+        "applied": true,
+        "registry": summary,
+        "registry_backup": backup,
+        "heavy_work": heavy_work_step(&namespace_root, &machine, true),
+        "federation": federation_step(&machine, true, local_only)
+    }))
 }
 
 #[cfg(test)]

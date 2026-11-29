@@ -373,6 +373,166 @@ pub(crate) fn upsert_ssh_config_file(
     Ok(())
 }
 
+fn host_line_aliases(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("host ") && !lower.starts_with("host\t") {
+        return None;
+    }
+    let without_comment = trimmed.split('#').next().unwrap_or("");
+    let tokens: Vec<String> = without_comment
+        .split_whitespace()
+        .skip(1)
+        .filter(|h| !h.contains('*') && !h.contains('?'))
+        .map(str::to_owned)
+        .collect();
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+pub(crate) fn describe_ssh_config_host(config_path: &Path, alias: &str) -> Value {
+    let Ok(existing) = fs::read_to_string(config_path) else {
+        return json!({"state":"absent"});
+    };
+    let mut matched_aliases: Option<Vec<String>> = None;
+    let mut hostname: Option<String> = None;
+    let mut in_block = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(aliases) = host_line_aliases(line) {
+            if aliases.iter().any(|a| a == alias) {
+                matched_aliases = Some(aliases);
+                in_block = true;
+            } else {
+                in_block = false;
+            }
+            continue;
+        }
+        if lower.starts_with("match ") || lower.starts_with("match\t") {
+            in_block = false;
+            continue;
+        }
+        if in_block && hostname.is_none() {
+            let mut parts = trimmed.split('#').next().unwrap_or("").split_whitespace();
+            if parts
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case("hostname"))
+                && let Some(val) = parts.next()
+            {
+                hostname = Some(val.to_owned());
+            }
+        }
+    }
+    match matched_aliases {
+        Some(aliases) => json!({
+            "state": "to_remove",
+            "aliases": aliases,
+            "hostname": hostname,
+            "path": config_path.to_string_lossy(),
+        }),
+        None => json!({"state":"absent"}),
+    }
+}
+
+pub(crate) fn remove_ssh_config_host(
+    config_path: &Path,
+    alias: &str,
+) -> Result<Option<(Vec<String>, PathBuf)>, String> {
+    if !valid_machine_id(alias) {
+        return Err("alias SSH invalide".into());
+    }
+    let existing = match fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("lecture ~/.ssh/config impossible : {e}")),
+    };
+    let parent = config_path
+        .parent()
+        .ok_or("dossier parent .ssh introuvable")?;
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut removed_aliases: Vec<String> = Vec::new();
+    let mut skipping = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(aliases) = host_line_aliases(line) {
+            if aliases.iter().any(|a| a == alias) {
+                skipping = true;
+                for a in aliases {
+                    if !removed_aliases.contains(&a) {
+                        removed_aliases.push(a);
+                    }
+                }
+                if kept_lines
+                    .last()
+                    .is_some_and(|prev| prev.trim_start().starts_with('#'))
+                {
+                    kept_lines.pop();
+                }
+                continue;
+            }
+            skipping = false;
+        } else if lower.starts_with("match ") || lower.starts_with("match\t") {
+            skipping = false;
+        }
+        if !skipping {
+            kept_lines.push(line);
+        }
+    }
+    if removed_aliases.is_empty() {
+        return Ok(None);
+    }
+    while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        kept_lines.pop();
+    }
+    let mut next = kept_lines.join("\n");
+    if !next.is_empty() {
+        next.push('\n');
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = parent.join(format!(
+        "config.bridget-bak-{ts}-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let mut bak_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&backup)
+        .map_err(|e| format!("sauvegarde ~/.ssh/config impossible : {e}"))?;
+    bak_file
+        .write_all(existing.as_bytes())
+        .and_then(|_| bak_file.sync_all())
+        .map_err(|e| format!("synchronisation sauvegarde ~/.ssh/config impossible : {e}"))?;
+    drop(bak_file);
+
+    let tmp = parent.join(format!(
+        ".config.bridget-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .map_err(|e| format!("écriture temporaire ~/.ssh/config impossible : {e}"))?;
+    file.write_all(next.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("synchronisation ~/.ssh/config impossible : {e}"))?;
+    drop(file);
+    fs::rename(&tmp, config_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("remplacement ~/.ssh/config impossible : {e}")
+    })?;
+    let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(0o600));
+    Ok(Some((removed_aliases, backup)))
+}
+
 // ---------------------------------------------------------------------------
 // Lot A — Paramètres Bridget (automanaged + politique de routage)
 // ---------------------------------------------------------------------------
@@ -2555,9 +2715,19 @@ pub(crate) struct MachineRemoveRequest {
     pub confirm: Option<String>,
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub local_only: bool,
+    #[serde(default)]
+    pub remove_ssh_config: bool,
 }
 
 const FEDERATION_MASTER: &str = "cartae";
+
+fn local_ssh_config_path() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".ssh/config"))
+}
 
 /// Exécute `bridget fleet remove-machine` sur le maître : localement si la console
 /// y tourne, sinon par SSH avec le namespace du daemon maître.
@@ -2608,7 +2778,15 @@ async fn machines_remove(
             "Refusé : relancez l'aperçu",
         );
     }
-    let mut args = vec![machine, "--json".to_owned()];
+    if apply && req.confirm.as_deref().map(str::trim) != Some(machine.as_str()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "confirmation_mismatch",
+            &format!("confirmation_mismatch : tapez exactement « {machine} » pour confirmer."),
+            "Refusé : rien n'a été retiré",
+        );
+    }
+    let mut args = vec![machine.clone(), "--json".to_owned()];
     if apply {
         args.extend([
             "--apply".to_owned(),
@@ -2617,8 +2795,48 @@ async fn machines_remove(
             "--expect-sha".to_owned(),
             req.expected_sha256.unwrap_or_default(),
         ]);
+        if req.local_only {
+            args.push("--local-only".to_owned());
+        }
     }
-    match tokio::task::spawn_blocking(move || run_fleet_remove(&args)).await {
+    let remove_ssh = req.remove_ssh_config;
+    match tokio::task::spawn_blocking(move || {
+        let mut value = run_fleet_remove(&args)?;
+        let ssh_path = local_ssh_config_path();
+        if !apply {
+            let ssh_info = ssh_path
+                .as_deref()
+                .map(|p| describe_ssh_config_host(p, &machine))
+                .unwrap_or_else(|| json!({"state":"absent"}));
+            let nothing_on_master = value["nothing_on_master"].as_bool().unwrap_or(false);
+            if nothing_on_master && ssh_info["state"] == "absent" {
+                return Err(format!(
+                    "machine_not_found : « {machine} » est déjà absent du maître et de ~/.ssh/config."
+                ));
+            }
+            value["ssh_config"] = ssh_info;
+            return Ok(value);
+        }
+        if remove_ssh {
+            value["ssh_config"] = match ssh_path.as_deref() {
+                Some(path) => match remove_ssh_config_host(path, &machine) {
+                    Ok(Some((aliases, backup))) => json!({
+                        "state": "removed",
+                        "aliases": aliases,
+                        "backup": backup,
+                    }),
+                    Ok(None) => json!({"state": "absent"}),
+                    Err(e) => json!({"state": "failed", "detail": e}),
+                },
+                None => json!({"state": "absent"}),
+            };
+        } else {
+            value["ssh_config"] = json!({"state": "kept"});
+        }
+        Ok(value)
+    })
+    .await
+    {
         Ok(Ok(value)) => json_with_headers(StatusCode::OK, value),
         Ok(Err(error)) => {
             let code = error

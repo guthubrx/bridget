@@ -527,43 +527,59 @@ function handleOpenSshModal(existing) {
   ]);
 }
 
-// Spec 320 : aperçu sans effet, puis retrait confirmé par le nom exact, exécuté sur le maître.
-async function handleRemoveMachine(id) {
-  openModal(`Retirer ${id} de la fédération`, `<p>Lecture de ce qui sera retiré sur le maître…</p>`, [{ label: "Fermer", onClick: closeModal }]);
+// Spec 320 : aperçu sans effet, puis retrait/suppression confirmé par le nom exact (supporte serveur sans accès SSH).
+async function handleRemoveMachine(machineOrId) {
+  const id = typeof machineOrId === "string" ? machineOrId : machineOrId.machine_id;
+  const reachable = typeof machineOrId === "object" ? !!machineOrId.reachable : false;
+  const inFed = typeof machineOrId === "object" ? machineOrId.in_federation !== false : true;
+  openModal(`Supprimer ${id}`, `<p>Lecture des éléments présents sur le maître et en local…</p>`, [{ label: "Fermer", onClick: closeModal }]);
   let plan;
   try {
     plan = await apiRequest("/api/machines/remove/preview", { method: "POST", body: JSON.stringify({ machine_id: id }) });
   } catch (e) {
-    openModal(`Retirer ${id}`, `<p>${esc(e.message)}</p><p>Rien n'a été modifié.</p>`, [{ label: "Fermer", primary: true, onClick: closeModal }]);
+    openModal(`Supprimer ${id}`, `<p>${esc(e.message)}</p><p>Rien n'a été modifié.</p>`, [{ label: "Fermer", primary: true, onClick: closeModal }]);
     return;
   }
-  const r = plan.registry || {};
+  const r = plan.registry || {}, ssh = plan.ssh_config || {}, fed = plan.federation || {};
   const list = (xs) => (xs && xs.length ? xs.map((x) => `<code>${esc(x)}</code>`).join(", ") : "aucune");
   const step = { to_remove: "sera retirée", absent: "absente" };
-  const body = `<p>Le serveur <strong>${esc(id)}</strong> quittera la fédération. Bridget ne lui confiera plus de mission. Ses tâches, résultats et fichiers sont conservés ; rien n'est désinstallé sur le serveur.</p>
+  const sshLabel = ssh.state === "to_remove"
+    ? `${list(ssh.aliases)}${ssh.hostname ? ` (${esc(ssh.hostname)})` : ""}`
+    : "absente";
+  const opts = [
+    fed.state === "to_remove" ? `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-weight:400"><input id="removeLocalOnly" type="checkbox"${!reachable ? " checked" : ""} /><span>Serveur disparu / sans accès SSH : purger le tunnel localement sur le maître sans le contacter</span></label>` : "",
+    ssh.state === "to_remove" ? `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-weight:400"><input id="removeSshCfg" type="checkbox"${!inFed || !reachable ? " checked" : ""} /><span>Supprimer aussi l'entrée SSH locale (<code>~/.ssh/config</code>, sauvegarde automatique)</span></label>` : "",
+  ].filter(Boolean).join("");
+  const body = `<p>Les éléments cochés pour <strong>${esc(id)}</strong> seront retirés. Ses tâches, résultats, fichiers et clés SSH sont conservés.</p>
     <dl class="kv">
-      <dt>Connexions</dt><dd>${list(r.connections)}</dd>
-      <dt>Agents retirés</dt><dd>${list(r.agent_types_removed)}</dd>
-      <dt>Agents gardés (partagés)</dt><dd>${list(r.agent_types_kept_shared)}</dd>
+      <dt>Registre maître</dt><dd>${r.state === "absent" ? "déjà absent" : `connexions : ${list(r.connections)} · agents : ${list(r.agent_types_removed)}`}</dd>
       <dt>Travaux lourds</dt><dd>${esc(step[plan.heavy_work?.state] || plan.heavy_work?.state)}</dd>
-      <dt>Liaison SSH</dt><dd>${esc(step[plan.federation?.state] || plan.federation?.state)}</dd>
+      <dt>Liaison SSH maître</dt><dd>${esc(step[fed.state] || fed.state)}</dd>
+      <dt>Config SSH locale</dt><dd>${sshLabel}</dd>
     </dl>
+    ${opts ? `<div class="field">${opts}</div>` : ""}
     <div class="field"><label for="removeConfirm">Tapez <strong>${esc(id)}</strong> pour confirmer</label><input id="removeConfirm" type="text" autocomplete="off" /></div>
     <div id="removeMsg" class="row-sub"></div>`;
-  openModal(`Retirer ${id} de la fédération`, body, [
+  openModal(`Supprimer ${id}`, body, [
     { label: "Annuler", onClick: closeModal },
-    { label: "Retirer définitivement", primary: true, onClick: async () => {
+    { label: "Supprimer définitivement", primary: true, onClick: async () => {
       const msg = document.getElementById("removeMsg");
       const confirm = document.getElementById("removeConfirm").value.trim();
       if (confirm !== id) { msg.textContent = `Tapez exactement « ${id} ».`; return; }
-      msg.textContent = "Retrait en cours sur le maître…";
+      const local_only = !!document.getElementById("removeLocalOnly")?.checked;
+      const remove_ssh_config = !!document.getElementById("removeSshCfg")?.checked;
+      msg.textContent = "Suppression en cours…";
       try {
         const res = await apiRequest("/api/machines/remove/apply", { method: "POST",
-          body: JSON.stringify({ machine_id: id, confirm, expected_sha256: plan.registry_sha256 }) });
+          body: JSON.stringify({ machine_id: id, confirm, expected_sha256: plan.registry_sha256, local_only, remove_ssh_config }) });
         closeModal();
-        const fed = res.federation || {};
-        showFeedback(fed.state === "stopped_files_kept" ? "warn" : "ok", "✓",
-          `${id} retiré de la fédération. Sauvegarde du registre : ${res.registry_backup}.${fed.action ? " " + fed.action : ""}`);
+        const rf = res.federation || {}, rs = res.ssh_config || {};
+        const notes = [
+          res.registry_backup ? `Sauvegarde registre : ${res.registry_backup}.` : "",
+          rf.state === "removed_local_only" ? "Tunnel purgé localement sur le maître (sans SSH)." : (rf.action || ""),
+          rs.state === "removed" ? `Config SSH nettoyée (sauvegarde : ${rs.backup}).` : (rs.detail || ""),
+        ].filter(Boolean).join(" ");
+        showFeedback(rf.state === "stopped_files_kept" || rs.state === "failed" ? "warn" : "ok", "✓", `${id} supprimé. ${notes}`);
         loadMachines();
       } catch (e) { msg.textContent = `${e.message} Rien n'a été retiré.`; }
     } },
