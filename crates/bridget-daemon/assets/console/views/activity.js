@@ -40,7 +40,16 @@ function segProgressBar(p) {
   }
   return `<div class="step-segs" title="${esc(`1 tiret = 1 étape (${(p && p.label) || list.length})`)}">${list.map((c) => `<span class="step-seg ${c}"></span>`).join("")}</div>`;
 }
-const whenLabel = (w, o) => w === "any_failed" ? "Plan B · si échec" : (w === "always" ? "toujours" : (w === "on_outcome" ? `sur ${(o || []).join("|") || "issue"}` : ""));
+const whenLabel = (w, o) => w === "any_failed" ? "Plan B" : (w === "always" ? "toujours" : (w === "on_outcome" ? ((o || []).includes("failed") ? "si échec" : "condition") : ""));
+const fmtShortDate = (ts, nowTs) => {
+  if (!ts) return "";
+  try {
+    const d = new Date(ts * 1000), n = new Date((nowTs || Math.floor(Date.now() / 1000)) * 1000);
+    const hm = d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+    return d.toDateString() === n.toDateString() ? hm : `${d.toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" })} ${hm}`;
+  } catch { return ""; }
+};
+const shortProj = (p) => { const s = String(p || ""); return s.length > 18 ? `${s.slice(0, 14)}…` : s; };
 const phaseLabelFr = (p) => ({ waiting: "Attente", producing: "Production", pending_gate: "Prêt gate", running_gate: "Gate", pending_verify: "Prêt vérif.", launching_verify: "Lancement vérif.", verifying: "Vérification", pending_produce: "Révision", launching_produce: "Lancement révision", escalating_candidates: "Escalade Best-of-N", done: "Clôturée" }[p] || p || "—");
 const outcomeLabelFr = (o) => ({ approved: "Approuvée (approve)", escalated: "Escaladée", stagnated: "Stagnation détectée", max_iterations_reached: "Plafond atteint", gate_unavailable: "Gate indisponible", verdict_unparseable: "Verdict illisible", budget_exhausted: "Budget épuisé", failed: "Échec d'exécution", cancelled: "Annulée" }[o] || o || "En cours");
 const relRange = (s, e, g, n) => (!s ? "" : (!g ? `${fmtTime(s)} → ${fmtTime(e || n || s)}` : `${fmtSecs(Math.max(0, s - g))} → ${fmtSecs(Math.max(0, (e || n || s) - g))}`));
@@ -218,7 +227,7 @@ function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs) {
       const dx = Math.max(30, (x2 - x1) * 0.48);
       edges.push(`<path class="${edgeCls}" data-edge-from="${esc(dId)}" data-edge-to="${esc(s.step_id)}" d="M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}" />`);
       if (wLbl) {
-        const mx = Math.round((x1 + x2) / 2), my = Math.round((y1 + y2) / 2) - 8;
+        const mx = Math.round((x1 + x2) / 2), my = Math.min(y1, y2) - 10;
         edges.push(`<text class="dag-edge-lbl${isSkip ? " skipped" : ""}" x="${mx}" y="${my}" text-anchor="middle">${esc(wLbl)}</text>`);
       }
     }
@@ -234,16 +243,9 @@ function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs) {
     const pillCls = isOk ? "act-st-ok" : (isFail ? "act-st-err" : (isRun ? "act-st-run" : (isSkip ? "act-st-skip" : "act-st-wait")));
     const costTxt = usage.estimated_cost_usd != null ? fmtCost(usage.estimated_cost_usd) : (isFail ? "Refusé" : (isSkip ? "Sautée" : ""));
     const { segs, summary, rightTag } = buildStepSegments(s, st, nowTs, gStart);
-    const ovAlign = p.x < 130 ? "ov-left" : (p.x + p.w > W - 150 ? "ov-right" : "");
     const segHtml = segs.map((sg) => {
       const ovTone = sg.tone === "ok" ? "act-st-ok" : (sg.tone === "warn" ? "act-st-warn" : (sg.tone === "err" ? "act-st-err" : (sg.tone === "run" ? "act-st-run" : "act-st-muted")));
-      return `<div class="p3-seg ${sg.cls}" style="width:${sg.pct.toFixed(1)}%" tabindex="0">
-        <div class="seg-overlay ${ovAlign}">
-          <div class="seg-ov-head"><span class="seg-ov-title">${esc(sg.title)}</span><span class="act-badge ${ovTone}">${esc(sg.badge)}</span></div>
-          <div class="seg-ov-meta">${esc(sg.meta)}</div>
-          <div class="seg-ov-desc">${esc(sg.desc)}</div>
-        </div>
-      </div>`;
+      return `<div class="p3-seg ${sg.cls}" style="width:${sg.pct.toFixed(1)}%" tabindex="0" data-tip-title="${esc(sg.title)}" data-tip-badge="${esc(sg.badge)}" data-tip-tone="${ovTone}" data-tip-meta="${esc(sg.meta)}" data-tip-desc="${esc(sg.desc)}"></div>`;
     }).join("");
     const sel = s.step_id === selectedStepId;
     return `<div class="wf-node st-${stCls}${sel ? " active-selected" : ""}" style="left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${nodeH}px" data-sync-step="${esc(s.step_id)}" data-flow-node="${esc(s.step_id)}" tabindex="0" role="button" aria-label="Étape ${num} ${esc(s.step_id)}">
@@ -265,18 +267,19 @@ function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs) {
   return { html, ptrPct };
 }
 
-function renderLegendBar() {
-  return `<div class="s2a-legend"><div class="s2a-legend-items"><span><strong class="lg-ok">●</strong> Réussi</span><span><strong class="lg-run">●</strong> En cours</span><span><strong class="lg-err">●</strong> Échec</span><span><strong class="lg-skip">●</strong> Sauté</span><span class="lg-sep">|</span><span><span class="swatch swatch-solid"></span>Écriture</span><span><span class="swatch swatch-tick"></span>Test (Gate)</span><span><span class="swatch swatch-hatch"></span>Vérification</span><span><span class="swatch swatch-amber"></span>Révision corrigée</span></div><span class="mono lg-hint">Survolez une zone pour le détail</span></div>`;
+function renderLegendPopover() {
+  return `<div class="legend-pop-wrap" tabindex="0"><button class="btn subtle legend-btn" type="button" aria-label="Afficher la légende">? Légende</button><div class="legend-pop"><div class="lg-sec"><strong>Couleur = statut</strong><div class="lg-row"><span><strong class="lg-ok">●</strong> Réussi</span><span><strong class="lg-run">●</strong> En cours</span><span><strong class="lg-err">●</strong> Échec</span><span><strong class="lg-skip">●</strong> Sauté</span></div></div><div class="lg-sec"><strong>Motif = nature</strong><div class="lg-row"><span><span class="swatch swatch-solid"></span>Écriture</span><span><span class="swatch swatch-tick"></span>Test (Gate)</span><span><span class="swatch swatch-hatch"></span>Vérification</span><span><span class="swatch swatch-amber"></span>Révision corrigée</span></div></div><div class="row-sub">Largeur des boîtes = durée (échelle logarithmique). Survolez chaque segment pour son détail.</div></div></div>`;
 }
 
 function renderReplayBar(graph, replay, replaySnap) {
   const tl = graph.timeline || [];
-  if (!tl.length) return "";
   const enabled = Boolean(replay && replay.enabled), idx = replaySnap ? replaySnap.index : Math.max(0, tl.length - 1), ev = tl[idx] || tl[tl.length - 1];
-  const ctrls = enabled
-    ? `<button class="btn subtle" type="button" id="actPrevBtn" ${idx <= 0 ? "disabled" : ""}>◀</button><button class="btn subtle" type="button" id="actPlayBtn">${replay.playing ? "⏸ Pause" : "▶ Lire"}</button><button class="btn subtle" type="button" id="actNextBtn" ${idx >= tl.length - 1 ? "disabled" : ""}>▶</button><input id="actReplaySlider" class="replay-slider" type="range" min="0" max="${Math.max(0, tl.length - 1)}" value="${idx}" /><span class="mono row-sub">${idx + 1}/${tl.length}</span>`
-    : `<span class="row-sub">${tl.length} jalons enregistrés</span>`;
-  return `<div class="replay-bar"><div class="replay-controls"><button class="btn subtle${!enabled ? " active-pill" : ""}" type="button" id="actLiveBtn">En direct</button><button class="btn subtle${enabled ? " active-pill" : ""}" type="button" id="actReplayBtn">Replay</button>${ctrls}</div>${enabled && ev ? `<div class="replay-caption"><span class="act-badge act-st-muted">Chronologie reconstituée</span><span class="mono">${esc(fmtTime(ev.ts))}</span><span>${esc(ev.label)}</span>${ev.estimated ? `<span class="act-badge act-st-warn">estimé</span>` : ""}</div>` : ""}</div>`;
+  const ctrls = tl.length
+    ? (enabled
+      ? `<button class="btn subtle" type="button" id="actPrevBtn" ${idx <= 0 ? "disabled" : ""}>◀</button><button class="btn subtle" type="button" id="actPlayBtn">${replay.playing ? "⏸ Pause" : "▶ Lire"}</button><button class="btn subtle" type="button" id="actNextBtn" ${idx >= tl.length - 1 ? "disabled" : ""}>▶</button><input id="actReplaySlider" class="replay-slider" type="range" min="0" max="${Math.max(0, tl.length - 1)}" value="${idx}" /><span class="mono row-sub">${idx + 1}/${tl.length}</span>`
+      : `<span class="row-sub">${tl.length} jalons</span>`)
+    : `<span class="row-sub">Chronologie en direct</span>`;
+  return `<div class="replay-bar"><div class="replay-controls">${tl.length ? `<button class="btn subtle${!enabled ? " active-pill" : ""}" type="button" id="actLiveBtn">En direct</button><button class="btn subtle${enabled ? " active-pill" : ""}" type="button" id="actReplayBtn">Replay</button>` : ""}${ctrls}<span style="flex:1"></span>${renderLegendPopover()}</div>${enabled && ev ? `<div class="replay-caption"><span class="act-badge act-st-muted">Chronologie</span><span class="mono">${esc(fmtTime(ev.ts))}</span><span>${esc(ev.label)}</span>${ev.estimated ? `<span class="act-badge act-st-warn">estimé</span>` : ""}</div>` : ""}</div>`;
 }
 
 function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
@@ -284,84 +287,71 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
   const ec = step.exit_conditions || {}, convCfg = ec.convergence, cs = step.convergence, ms = step.map, usage = step.usage || {};
   const logo = vendorLogoSvg(step.engine, 16);
   const stepEnd = step.finished_at || (["completed", "failed", "cancelled"].includes(step.state) ? graph.finished_at : null);
-  const isErr = step.state === "failed" || step.state === "cancelled";
-  const gStart = graph.created_at || step.started_at;
-  const durTxt = fmtDuration(step.started_at, stepEnd, nowTs);
-  const rng = relRange(step.started_at, stepEnd, gStart, nowTs);
-
-  const errHtml = step.error ? `<div class="err-alert">
-    <div class="err-alert-head">▲ Cause de l'échec (${esc(durTxt)}${rng ? ` · ${esc(rng)}` : ""})</div>
-    <div class="err-alert-code">${esc(step.error)}</div>
-  </div>` : "";
-
+  const isErr = step.state === "failed" || step.state === "cancelled", durTxt = fmtDuration(step.started_at, stepEnd, nowTs);
+  const rng = relRange(step.started_at, stepEnd, graph.created_at || step.started_at, nowTs);
+  const errHtml = step.error ? `<div class="err-alert"><div class="err-alert-head">▲ Cause de l'échec (${esc(durTxt)}${rng ? ` · ${esc(rng)}` : ""})</div><div class="err-alert-code">${esc(step.error)}</div></div>` : "";
   const metaCard = `<div class="s2a-meta-card">
     <div class="insp-kv"><span class="row-sub">Dépend de</span><strong>${esc((step.depends_on || []).join(", ") || "Racine")}</strong></div>
-    <div class="insp-kv"><span class="row-sub">Condition / Politique</span><code>${esc(ec.when || "all_succeeded")} · ${esc(ec.on_failure || "stop_dependents")}</code></div>
+    <div class="insp-kv"><span class="row-sub">Condition / Politique</span><code>${esc(ec.when || "all_succeeded")}${ec.when_outcomes && ec.when_outcomes.length ? ` (${esc(ec.when_outcomes.join("|"))})` : ""} · ${esc(ec.on_failure || "stop_dependents")}</code></div>
     <div class="insp-kv"><span class="row-sub">Temps / Tokens / Coût</span><strong class="mono">${esc(durTxt)}${usage.total_tokens ? ` · ${esc(fmtTokens(usage.total_tokens))}` : ""}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}</strong></div>
     ${convCfg ? `<div class="insp-kv"><span class="row-sub">Convergence</span><span>${esc(outcomeLabelFr(convCfg.actual_outcome))} · max ${esc(convCfg.total_max_iterations)} it.</span></div>` : ""}
     ${convCfg && convCfg.gate_argv && convCfg.gate_argv.length ? `<div class="insp-kv"><span class="row-sub">Gate</span><code class="wrap-code">${esc(convCfg.gate_argv.join(" "))}</code></div>` : ""}
   </div>`;
-
   let iterHtml = "";
   if (cs && cs.iterations && cs.iterations.length) {
     const rows = cs.iterations.map((it) => {
       const gateStr = it.gate_passed === true ? `gate ✓ (${it.gate_exit_code ?? 0})` : (it.gate_passed === false ? `gate ✕ (${it.gate_exit_code ?? "?"})` : "sans gate");
       const verdictLbl = it.verdict || (stepEnd ? (cs.outcome || step.state) : "en cours");
-      return `<div class="iter-row">
-        <div class="iter-head"><strong>It. ${esc(it.iteration)}</strong>${it.tier > 0 ? `<span class="act-badge act-st-warn">P${esc(it.tier)}</span>` : ""}<span class="mono">${esc(gateStr)}</span><strong>${esc(verdictLbl)}</strong></div>
-        <div class="row-sub">${esc(it.producer_engine || "—")}${it.verifier_engine ? ` → vérif. ${esc(it.verifier_engine)}` : ""} · ${esc(fmtDuration(it.started_at, it.finished_at || stepEnd, nowTs))}</div>
-        ${it.reason ? `<div class="row-sub wrap-text">${esc(it.reason)}</div>` : ""}
-      </div>`;
+      return `<div class="iter-row"><div class="iter-head"><strong>It. ${esc(it.iteration)}</strong>${it.tier > 0 ? `<span class="act-badge act-st-warn">P${esc(it.tier)}</span>` : ""}<span class="mono">${esc(gateStr)}</span><strong>${esc(verdictLbl)}</strong></div><div class="row-sub">${esc(it.producer_engine || "—")}${it.verifier_engine ? ` → vérif. ${esc(it.verifier_engine)}` : ""} · ${esc(fmtDuration(it.started_at, it.finished_at || stepEnd, nowTs))}</div>${it.reason ? `<div class="row-sub wrap-text">${esc(it.reason)}</div>` : ""}</div>`;
     }).join("");
     iterHtml = `<div class="insp-box"><div class="insp-sub">Itérations · ${esc(phaseLabelFr(cs.phase))} (${esc(cs.current_iteration)}/${esc(cs.total_max_iterations || cs.max_iterations)})</div>${rows}</div>`;
   }
-
   let mapHtml = "";
   if (ms && ms.items && ms.items.length) {
-    const done = ms.items.filter((i) => i.state === "completed").length;
-    const pct = Math.round((done * 100) / ms.items.length);
+    const done = ms.items.filter((i) => i.state === "completed").length, pct = Math.round((done * 100) / ms.items.length);
     mapHtml = `<div class="insp-box"><div class="insp-sub">Lot Map-Reduce · ${done}/${ms.items.length} (${pct} %)</div><div class="act-bar"><span style="width:${pct}%"></span></div><div class="map-grid">${ms.items.map((it) => `<div class="map-chip st-${esc(it.state)}">#${esc(it.index + 1)} ${esc(it.item.slice(0, 16))}</div>`).join("")}</div></div>`;
   }
-
   const bbEntries = Object.entries(graph.blackboard || {});
   const bbHtml = bbEntries.length ? `<details class="insp-details" data-det-key="bb-${esc(graph.graph_id)}"><summary>Tableau noir (${bbEntries.length})</summary>${bbEntries.map(([k, e]) => `<div class="bb-row"><div class="iter-head"><code>${esc(k)}</code><span class="row-sub">${esc(e.updated_by_step || "—")} · ${esc(fmtTime(e.updated_at))}</span></div><pre class="log-pre">${esc(JSON.stringify(e.value, null, 2).slice(0, 600))}</pre></div>`).join("")}</details>` : "";
-
   const leftCol = errHtml || iterHtml || mapHtml || (step.factual_summary ? `<div class="insp-box"><div class="insp-sub">Résumé factuel</div><div class="wrap-text">${esc(step.factual_summary)}</div></div>` : "");
   const extraBelow = (errHtml && (iterHtml || mapHtml)) ? `${iterHtml}${mapHtml}` : "";
-
-  return `<section class="s2a-popover${isErr ? " is-err" : ""}">
-    <div class="s2a-pointer" style="left:${ptrPct.toFixed(1)}%"></div>
-    <div class="s2a-pop-head">
-      <div class="s2a-pop-title">
-        ${stateBadge(step.state)}
-        ${logo}
-        <strong class="wrap-text">${stepNumTag(stepNum)} ${esc(step.step_id)}</strong>
-        <span class="mono row-sub">${esc(step.engine || "auto")} · ${esc(step.model || "auto")} · ${esc(step.machine_id || "auto")}</span>
-      </div>
-    </div>
-    <div class="s2a-pop-grid${leftCol ? "" : " single"}">${leftCol}${metaCard}</div>
-    ${extraBelow}
-    <div class="s2a-pop-details">
-      <details class="insp-details" data-det-key="prompt-${esc(step.step_id)}"><summary>Consigne de l'étape</summary><pre class="log-pre">${esc(step.task_prompt_excerpt || "—")}</pre></details>
-      ${step.result_excerpt ? `<details class="insp-details" data-det-key="res-${esc(step.step_id)}"><summary>Résultat de l'étape</summary><pre class="log-pre">${esc(step.result_excerpt)}</pre></details>` : ""}
-      ${bbHtml}
-    </div>
+  return `<section class="s2a-popover${isErr ? " is-err" : ""}"><div class="s2a-pointer" style="left:${ptrPct.toFixed(1)}%"></div>
+    <div class="s2a-pop-head"><div class="s2a-pop-title">${stateBadge(step.state)}${logo}<strong class="wrap-text">${stepNumTag(stepNum)} ${esc(step.step_id)}</strong><span class="mono row-sub">${esc(step.engine || "auto")} · ${esc(step.model || "auto")} · ${esc(step.machine_id || "auto")}</span></div></div>
+    <div class="s2a-pop-grid${leftCol ? "" : " single"}">${leftCol}${metaCard}</div>${extraBelow}
+    <div class="s2a-pop-details"><details class="insp-details" data-det-key="prompt-${esc(step.step_id)}"><summary>Consigne de l'étape</summary><pre class="log-pre">${esc(step.task_prompt_excerpt || "—")}</pre></details>${step.result_excerpt ? `<details class="insp-details" data-det-key="res-${esc(step.step_id)}"><summary>Résultat de l'étape</summary><pre class="log-pre">${esc(step.result_excerpt)}</pre></details>` : ""}${bbHtml}</div>
   </section>`;
 }
 
 function renderTaskDetail(task, nowTs, railOpen) {
   const logo = vendorLogoSvg(task.engine, 18), usage = task.usage || {};
-  const phases = (task.phases || []).map((ph) => `<div class="phase-step ph-${esc(ph.status)}"><strong>${esc(ph.label)}</strong><span>${ph.ts ? esc(fmtTime(ph.ts)) : "—"}</span></div>`).join(`<span class="phase-arrow">→</span>`);
+  const phases = (task.phases || []);
+  const phaseHtml = phases.map((ph) => {
+    const cls = ph.status === "done" ? "p3-code-ok" : (ph.status === "active" ? "p3-code-run" : (ph.status === "failed" ? "p3-fail-red" : "p3-skip"));
+    const tone = ph.status === "done" ? "act-st-ok" : (ph.status === "active" ? "act-st-run" : (ph.status === "failed" ? "act-st-err" : "act-st-muted"));
+    const badge = ph.status === "done" ? "✓ Atteinte" : (ph.status === "active" ? "● En cours" : (ph.status === "failed" ? "✕ Échec" : "En attente"));
+    return `<div class="p3-seg ${cls}" style="flex:1" tabindex="0" data-tip-title="Phase · ${esc(ph.label)}" data-tip-badge="${esc(badge)}" data-tip-tone="${tone}" data-tip-meta="${esc(ph.ts ? fmtTime(ph.ts) : "—")} · ${esc(task.engine || "auto")} @ ${esc(task.machine_id || "local")}" data-tip-desc="Tâche unitaire (1 seul agent, sans sous-étapes ni boucle de convergence)."></div>`;
+  }).join("");
+  const phaseSteps = phases.map((ph) => `<div class="phase-step ph-${esc(ph.status)}"><strong>${esc(ph.label)}</strong><span class="mono">${ph.ts ? esc(fmtTime(ph.ts)) : "—"}</span></div>`).join(`<span class="phase-arrow">→</span>`);
   const tokStr = usage.total_tokens ? `${esc(fmtTokens(usage.total_tokens))}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}` : "—";
-  return `<div class="b3-unified" style="padding:16px">
-    <div class="act-detail-head"><div style="display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button><div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span></div><div class="row-sub mono">${esc(task.task_id)}${task.project ? ` · ${esc(task.project)}` : ""}</div></div></div><div class="act-detail-actions">${stateBadge(task.state)}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
-    <div class="phase-strip">${phases}</div>
-    <div class="row-sub" style="margin-top:6px">Tâche LLM unitaire : phases factuelles et durée écoulée (<strong>${esc(fmtDuration(task.started_at || task.created_at, task.completed_at, nowTs))}</strong>).</div>
-    <div class="insp-grid" style="margin-top:14px"><div><span class="row-sub">Moteur / modèle</span><div>${esc(task.engine || "—")} · <code>${esc(task.model || "—")}</code></div></div><div><span class="row-sub">Machine / posture</span><div>${esc(task.machine_id || "local")} · ${esc(task.posture || "—")}</div></div><div><span class="row-sub">Rondes</span><div>Ronde ${esc(task.rounds || 1)}${task.holds_slot && !task.is_active ? " · gardée" : ""}</div></div><div><span class="row-sub">Tokens / coût</span><div>${tokStr}</div></div></div>
-    ${task.graph_link ? `<div class="insp-box">Sous-tâche rattachée au graphe <code>${esc(task.graph_link.graph_id)}</code> (étape <code>${esc(task.graph_link.step_id)}</code>).</div>` : ""}
-    ${task.error ? `<div class="insp-err"><strong>Erreur :</strong> ${esc(task.error)}</div>` : ""}
-    <details class="insp-details" data-det-key="tprompt-${esc(task.task_id)}"><summary>Voir consigne envoyée</summary><pre class="log-pre">${esc(task.prompt_excerpt || "—")}</pre></details>
-    ${task.result_excerpt ? `<details class="insp-details" data-det-key="tres-${esc(task.task_id)}"><summary>Voir résultat</summary><pre class="log-pre">${esc(task.result_excerpt)}</pre></details>` : ""}
+  const durTxt = fmtDuration(task.started_at || task.created_at, task.completed_at, nowTs);
+  return `<div class="b3-unified">
+    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span></div><div class="row-sub mono">${esc(task.task_id)}${task.project ? ` · ${esc(shortProj(task.project))}` : ""}</div></div></div><div class="act-detail-actions"><span class="mono row-sub">${esc(durTxt)}</span>${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
+    <div class="task-body">
+      <div class="task-info-note"><span><strong>Tâche unitaire</strong> (1 seul agent, sans graphe multi-étapes ni sous-étapes).</span><button class="btn subtle" type="button" id="actQuickMultiBtn">Filtrer sur les graphes multi-nœuds →</button></div>
+      <div class="phase-strip">${phaseSteps}</div>
+      ${phases.length ? `<div class="p3-bar" style="margin-top:8px">${phaseHtml}</div>` : ""}
+      <div class="s2a-meta-card" style="margin-top:12px">
+        <div class="insp-kv"><span class="row-sub">Moteur / modèle</span><span>${esc(task.engine || "—")} · <code>${esc(task.model || "—")}</code></span></div>
+        <div class="insp-kv"><span class="row-sub">Machine / posture / ronde</span><span>${esc(task.machine_id || "local")} · ${esc(task.posture || "—")} · Ronde ${esc(task.rounds || 1)}${task.holds_slot && !task.is_active ? " (gardée)" : ""}</span></div>
+        <div class="insp-kv"><span class="row-sub">Durée / Tokens / Coût</span><strong class="mono">${esc(durTxt)} · ${tokStr}</strong></div>
+      </div>
+      ${task.graph_link ? `<div class="insp-box" style="margin-top:10px">Sous-tâche rattachée au graphe <code>${esc(task.graph_link.graph_id)}</code> (étape <code>${esc(task.graph_link.step_id)}</code>).</div>` : ""}
+      ${task.error ? `<div class="err-alert" style="margin-top:10px"><div class="err-alert-head">▲ Erreur</div><div class="err-alert-code">${esc(task.error)}</div></div>` : ""}
+      <div class="s2a-pop-details" style="margin-top:10px">
+        <details class="insp-details" data-det-key="tprompt-${esc(task.task_id)}"><summary>Consigne envoyée</summary><pre class="log-pre">${esc(task.prompt_excerpt || "—")}</pre></details>
+        ${task.result_excerpt ? `<details class="insp-details" data-det-key="tres-${esc(task.task_id)}"><summary>Résultat</summary><pre class="log-pre">${esc(task.result_excerpt)}</pre></details>` : ""}
+      </div>
+    </div>
   </div>`;
 }
 
@@ -384,11 +374,26 @@ function applySyncFocus(root, steps, focusId, selectedStepId) {
   }
 }
 
+function sortItems(rawItems, sortMode, nowTs) {
+  const list = [...rawItems];
+  const ts = (x) => Number(x.updated_at || x.created_at || 0);
+  const dur = (x) => (x.duration_secs != null ? Number(x.duration_secs) : (x.created_at ? (x.finished_at || nowTs) - x.created_at : 0));
+  const cost = (x) => (x.estimated_cost_usd != null ? Number(x.estimated_cost_usd) : (Number(x.tokens_total || 0) / 1e8));
+  if (sortMode === "oldest") list.sort((a, b) => ts(a) - ts(b));
+  else if (sortMode === "active") list.sort((a, b) => Number(Boolean(b.is_active)) - Number(Boolean(a.is_active)) || ts(b) - ts(a));
+  else if (sortMode === "duration") list.sort((a, b) => dur(b) - dur(a) || ts(b) - ts(a));
+  else if (sortMode === "cost") list.sort((a, b) => cost(b) - cost(a) || ts(b) - ts(a));
+  else list.sort((a, b) => ts(b) - ts(a));
+  return list;
+}
+
 export function renderActivityView(ctx) {
+  hideFloatTip();
   const root = document.getElementById("accountsRoot");
-  const data = ctx.data, items = (data && data.items) || [];
-  const summary = (data && data.summary) || { active_graphs: 0, active_tasks: 0, total_active: 0 };
+  const data = ctx.data, summary = (data && data.summary) || { active_graphs: 0, active_tasks: 0, total_active: 0 };
   const nowTs = (data && data.now) || Math.floor(Date.now() / 1000);
+  const sortMode = ctx.sort || "recent";
+  const items = sortItems((data && data.items) || [], sortMode, nowTs);
   const railOpen = ctx.railOpen !== false;
 
   document.getElementById("viewTitle").textContent = "Activité & Graphes";
@@ -396,36 +401,51 @@ export function renderActivityView(ctx) {
     ? `${summary.active_graphs} graphe(s) actif(s) · ${summary.active_tasks} tâche(s) active(s) · ⏱ ${fmtSecs(summary.page_total_duration_secs || 0)} · ${fmtTokens(summary.page_total_tokens || 0)} tok${summary.page_total_cost_usd != null ? ` (${fmtCost(summary.page_total_cost_usd)})` : ""}`
     : (ctx.error ? `Erreur : ${ctx.error}` : "Chargement de l'activité Bridget…");
 
-  const filters = [["all", "Tout"], ["multi", "Multi-nœuds"], ["active", "En cours"], ["graph", "Graphes"], ["task", "Unitaires"], ["failed", "Échecs"]];
   const engines = ["all", "claude", "codex", "gemini", "antigravity", "cursor"];
+  const sorts = [["recent", "Plus récents ↓"], ["oldest", "Plus anciens ↑"], ["active", "En cours d'abord"], ["duration", "Plus longs ↓"], ["cost", "Plus coûteux ↓"]];
+  const chips = [];
+  if (ctx.multi) chips.push(["multi", "Multi-nœuds"]);
+  if (ctx.kindFilter === "graph") chips.push(["kind", "Graphes"]);
+  if (ctx.kindFilter === "task") chips.push(["kind", "Unitaires"]);
+  if (ctx.stateFilter === "active") chips.push(["state", "En cours"]);
+  if (ctx.stateFilter === "failed") chips.push(["state", "Échecs"]);
+  if (ctx.engineFilter && ctx.engineFilter !== "all") chips.push(["engine", ctx.engineFilter]);
+  if (ctx.query && ctx.query.trim()) chips.push(["query", `« ${ctx.query.trim().slice(0, 14)} »`]);
+  const chipsHtml = chips.length
+    ? `<div class="act-chips">${chips.map(([k, lbl]) => `<button class="filter-chip" type="button" data-rm-chip="${k}"><span>${esc(lbl)}</span><span class="chip-x">×</span></button>`).join("")}<button class="btn subtle chip-clear" type="button" id="actClearFilters">Effacer</button></div>`
+    : "";
+
   const railHtml = railOpen ? `<aside class="b3-rail">
-    <div class="act-rail-head">
-      <strong>Workflows (${items.length}${summary.total_matched > items.length ? `/${summary.total_matched}` : ""})</strong>
-      <kbd class="kbd">⌘K</kbd>
+    <div class="act-rail-head"><strong>Workflows (${items.length}${summary.total_matched > items.length ? `/${summary.total_matched}` : ""})</strong><kbd class="kbd">⌘K</kbd></div>
+    <div class="act-search-wrap"><input id="actSearchInput" class="act-search" type="search" value="${esc(ctx.query || "")}" placeholder="ID, titre, projet, étape…" autocomplete="off" /></div>
+    <div class="act-pills">
+      <button class="btn subtle${ctx.multi ? " active-pill" : ""}" type="button" id="fMulti">Multi-nœuds</button>
+      <button class="btn subtle${ctx.stateFilter === "active" ? " active-pill" : ""}" type="button" data-f-state="active">En cours</button>
+      <button class="btn subtle${ctx.stateFilter === "failed" ? " active-pill" : ""}" type="button" data-f-state="failed">Échecs</button>
+      <button class="btn subtle${ctx.kindFilter === "graph" ? " active-pill" : ""}" type="button" data-f-kind="graph">Graphes</button>
+      <button class="btn subtle${ctx.kindFilter === "task" ? " active-pill" : ""}" type="button" data-f-kind="task">Unitaires</button>
     </div>
-    <div class="act-search-wrap">
-      <input id="actSearchInput" class="act-search" type="search" value="${esc(ctx.query || "")}" placeholder="ID, titre, projet, étape…" autocomplete="off" />
-    </div>
-    <div class="act-pills">${filters.map(([k, lbl]) => `<button class="btn subtle${ctx.filter === k ? " active-pill" : ""}" type="button" data-act-filter="${k}">${lbl}</button>`).join("")}</div>
+    ${chipsHtml}
     <div class="act-rail-meta">
-      <select id="actEngineSelect" class="act-select" aria-label="Filtrer par moteur">${engines.map((e) => `<option value="${e}"${ctx.engineFilter === e ? " selected" : ""}>${e === "all" ? "Tous les moteurs" : e}</option>`).join("")}</select>
+      <select id="actSortSelect" class="act-select" aria-label="Trier la liste">${sorts.map(([v, l]) => `<option value="${v}"${sortMode === v ? " selected" : ""}>${l}</option>`).join("")}</select>
+      <select id="actEngineSelect" class="act-select" aria-label="Filtrer par moteur">${engines.map((e) => `<option value="${e}"${ctx.engineFilter === e ? " selected" : ""}>${e === "all" ? "Moteur : tous" : e}</option>`).join("")}</select>
     </div>
     <div class="act-list">${items.map((it) => {
       const sel = ctx.selected && ctx.selected.kind === it.kind && ctx.selected.id === it.id;
       const durTxt = it.duration_secs != null ? fmtSecs(it.duration_secs) : fmtDuration(it.created_at, it.finished_at, nowTs);
       const tokTxt = it.tokens_total > 0 ? `${fmtTokens(it.tokens_total)}${it.estimated_cost_usd != null ? ` · ${fmtCost(it.estimated_cost_usd)}` : ""}` : "";
+      const whenTxt = fmtShortDate(it.updated_at || it.created_at, nowTs);
       const progHtml = it.progress && it.progress.mode === "ratio"
-        ? `${segProgressBar(it.progress)}<div class="act-metrics-line mono"><span>${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span></div>`
-        : `<div class="act-metrics-line mono"><span>${esc((it.progress && it.progress.phase_label) || it.state)} · ${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span></div>`;
-      const metaTag = it.kind === "graph"
-        ? `${(it.progress && it.progress.total) || 1} étapes${it.project ? ` · ${it.project}` : ""}`
-        : `Unitaire${it.project ? ` · ${it.project}` : ""}`;
+        ? `${segProgressBar(it.progress)}<div class="act-metrics-line mono"><span>${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span><span>${esc(whenTxt)}</span></div>`
+        : `<div class="act-metrics-line mono"><span>${esc((it.progress && it.progress.phase_label) || it.state)} · ${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span><span>${esc(whenTxt)}</span></div>`;
+      const pName = shortProj(it.project);
+      const metaTag = it.kind === "graph" ? `${(it.progress && it.progress.total) || 1} étapes${pName ? ` · ${pName}` : ""}` : `Unitaire${pName ? ` · ${pName}` : ""}`;
       return `<button class="act-item${sel ? " selected" : ""}" type="button" data-act-kind="${esc(it.kind)}" data-act-id="${esc(it.id)}">
-        <div class="act-item-top"><span class="row-sub mono">${esc(metaTag)}</span>${stateBadge(it.state)}</div>
+        <div class="act-item-top"><span class="row-sub mono act-meta-trunc" title="${esc(it.project || "")}">${esc(metaTag)}</span>${stateBadge(it.state)}</div>
         <div class="act-item-title">${esc(it.title)}</div>
         ${progHtml}
       </button>`;
-    }).join("") || `<div class="empty-card">Aucune mission pour ce filtre.</div>`}</div>
+    }).join("") || `<div class="empty-card">Aucune mission pour ces filtres.</div>`}</div>
   </aside>` : "";
 
   const errBanner = ctx.error && data ? `<div class="insp-err">${esc(ctx.error)}</div>` : "";
@@ -451,26 +471,8 @@ export function renderActivityView(ctx) {
     const detailCard = renderAnchoredDetail(g, step, stepIdx + 1, nowTs, ptrPct);
 
     centerHtml = `<section class="b3-unified">
-      <div class="b3-uhead">
-        <div class="b3-uhead-left">
-          <button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button>
-          ${stateBadge(g.state)}
-          <div>
-            <strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong>
-            <div class="row-sub mono">${esc(g.graph_id)}${g.project ? ` · ${esc(g.project)}` : ""}</div>
-          </div>
-        </div>
-        <div class="act-detail-actions">
-          <span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>
-          ${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}
-        </div>
-      </div>
-      <div class="s2a-canvas">
-        ${renderReplayBar(g, ctx.replay, replaySnap)}
-        ${graphHtml}
-        ${renderLegendBar()}
-        ${detailCard}
-      </div>
+      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong><div class="row-sub mono">${esc(g.graph_id)}${g.project ? ` · ${esc(shortProj(g.project))}` : ""}</div></div></div><div class="act-detail-actions"><span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
+      <div class="s2a-canvas">${renderReplayBar(g, ctx.replay, replaySnap)}${graphHtml}${detailCard}</div>
     </section>`;
   } else if (det && det.kind === "task" && det.task) {
     centerHtml = renderTaskDetail(det.task, nowTs, railOpen);
@@ -497,17 +499,45 @@ export function renderActivityView(ctx) {
   bindCommon(ctx, root, graphSteps, activeStepId);
 }
 
+function getFloatTip() {
+  let el = document.getElementById("s2aFloatTip");
+  if (!el) { el = document.createElement("div"); el.id = "s2aFloatTip"; el.className = "s2a-float-tip hidden"; document.body.appendChild(el); }
+  return el;
+}
+function hideFloatTip() { const el = document.getElementById("s2aFloatTip"); if (el) el.classList.add("hidden"); }
+function showFloatTip(segEl) {
+  const tip = getFloatTip();
+  tip.innerHTML = `<div class="seg-ov-head"><span class="seg-ov-title">${esc(segEl.getAttribute("data-tip-title"))}</span><span class="act-badge ${esc(segEl.getAttribute("data-tip-tone"))}">${esc(segEl.getAttribute("data-tip-badge"))}</span></div><div class="seg-ov-meta">${esc(segEl.getAttribute("data-tip-meta"))}</div><div class="seg-ov-desc">${esc(segEl.getAttribute("data-tip-desc"))}</div>`;
+  tip.classList.remove("hidden");
+  const r = segEl.getBoundingClientRect(), tw = tip.offsetWidth || 280, th = tip.offsetHeight || 110;
+  const left = Math.max(12, Math.min(window.innerWidth - tw - 12, r.left + r.width / 2 - tw / 2));
+  const below = r.bottom + 10 + th <= window.innerHeight - 10;
+  const top = below ? r.bottom + 10 : Math.max(10, r.top - th - 10);
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
 function bindCommon(ctx, root, graphSteps, activeStepId) {
-  const sEl = document.getElementById("actSearchInput");
-  if (sEl) sEl.oninput = (e) => ctx.onQuery(e.target.value);
-  const tRail = document.getElementById("actToggleRailBtn");
-  if (tRail) tRail.onclick = () => ctx.onToggleRail();
-  for (const b of root.querySelectorAll("[data-act-filter]")) b.onclick = () => ctx.onFilter(b.getAttribute("data-act-filter"));
-  const eng = document.getElementById("actEngineSelect");
-  if (eng) eng.onchange = () => ctx.onEngineFilter(eng.value);
-  for (const b of root.querySelectorAll("[data-act-id]")) {
-    b.onclick = () => ctx.onSelectItem(b.getAttribute("data-act-kind"), b.getAttribute("data-act-id"));
+  const sEl = document.getElementById("actSearchInput"); if (sEl) sEl.oninput = (e) => ctx.onQuery(e.target.value);
+  const tRail = document.getElementById("actToggleRailBtn"); if (tRail) tRail.onclick = () => ctx.onToggleRail();
+  const fMulti = document.getElementById("fMulti"); if (fMulti) fMulti.onclick = () => ctx.onToggleMulti();
+  const qMulti = document.getElementById("actQuickMultiBtn"); if (qMulti) qMulti.onclick = () => { if (!ctx.multi) ctx.onToggleMulti(); };
+  for (const b of root.querySelectorAll("[data-f-state]")) b.onclick = () => ctx.onStateFilter(b.getAttribute("data-f-state"));
+  for (const b of root.querySelectorAll("[data-f-kind]")) b.onclick = () => ctx.onKindFilter(b.getAttribute("data-f-kind"));
+  for (const b of root.querySelectorAll("[data-rm-chip]")) {
+    const k = b.getAttribute("data-rm-chip");
+    b.onclick = () => {
+      if (k === "multi") ctx.onToggleMulti();
+      else if (k === "kind") ctx.onKindFilter("all");
+      else if (k === "state") ctx.onStateFilter("all");
+      else if (k === "engine") ctx.onEngineFilter("all");
+      else if (k === "query") ctx.onQuery("");
+    };
   }
+  const clr = document.getElementById("actClearFilters"); if (clr) clr.onclick = () => ctx.onClearFilters();
+  const eng = document.getElementById("actEngineSelect"); if (eng) eng.onchange = () => ctx.onEngineFilter(eng.value);
+  const srt = document.getElementById("actSortSelect"); if (srt) srt.onchange = () => ctx.onSort(srt.value);
+  for (const b of root.querySelectorAll("[data-act-id]")) b.onclick = () => ctx.onSelectItem(b.getAttribute("data-act-kind"), b.getAttribute("data-act-id"));
   for (const el of root.querySelectorAll("[data-sync-step]")) {
     const sid = el.getAttribute("data-sync-step");
     el.onclick = () => ctx.onSelectStep(sid);
@@ -515,6 +545,13 @@ function bindCommon(ctx, root, graphSteps, activeStepId) {
     el.onmouseenter = () => applySyncFocus(root, graphSteps, sid, activeStepId);
     el.onmouseleave = () => applySyncFocus(root, graphSteps, null, activeStepId);
   }
+  for (const seg of root.querySelectorAll("[data-tip-title]")) {
+    seg.onmouseenter = () => showFloatTip(seg);
+    seg.onmouseleave = hideFloatTip;
+    seg.onfocus = () => showFloatTip(seg);
+    seg.onblur = hideFloatTip;
+  }
+  const sc = root.querySelector(".s2a-stage-scroll"); if (sc) sc.onscroll = hideFloatTip;
   const liveBtn = document.getElementById("actLiveBtn"); if (liveBtn) liveBtn.onclick = () => ctx.onToggleReplay(false);
   const repBtn = document.getElementById("actReplayBtn"); if (repBtn) repBtn.onclick = () => ctx.onToggleReplay(true);
   const prevBtn = document.getElementById("actPrevBtn"); if (prevBtn) prevBtn.onclick = () => ctx.onReplaySeek((ctx.replay.index || 0) - 1);

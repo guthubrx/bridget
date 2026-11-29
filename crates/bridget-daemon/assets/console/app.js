@@ -12,8 +12,11 @@ let state = {
   activityDetail: null,
   activitySelected: null, // { kind, id }
   activityStepId: null,
-  activityFilter: "all", // all | multi | active | graph | task | failed
+  activityMulti: false,
+  activityKind: "all", // all | graph | task
+  activityState: "all", // all | active | failed
   activityEngine: "all",
+  activitySort: "recent", // recent | oldest | active | duration | cost
   activityQuery: "",
   activityRailOpen: true,
   activityWatermark: null,
@@ -1131,19 +1134,16 @@ function render() {
   }
   if (state.activeView === "activity") {
     renderActivityView({
-      data: state.activityData,
-      detail: state.activityDetail,
-      selected: state.activitySelected,
-      selectedStepId: state.activityStepId,
-      filter: state.activityFilter,
-      engineFilter: state.activityEngine,
-      query: state.activityQuery,
-      railOpen: state.activityRailOpen,
-      replay: state.activityReplay,
-      loading: state.activityLoading,
-      error: state.activityError,
-      onFilter: (f) => { state.activityFilter = f || "all"; loadActivity(false); },
+      data: state.activityData, detail: state.activityDetail, selected: state.activitySelected, selectedStepId: state.activityStepId,
+      multi: state.activityMulti, kindFilter: state.activityKind, stateFilter: state.activityState,
+      engineFilter: state.activityEngine, sort: state.activitySort, query: state.activityQuery,
+      railOpen: state.activityRailOpen, replay: state.activityReplay, loading: state.activityLoading, error: state.activityError,
+      onToggleMulti: () => { state.activityMulti = !state.activityMulti; if (state.activityMulti && state.activityKind === "task") state.activityKind = "all"; loadActivity(false); },
+      onKindFilter: (k) => { state.activityKind = (state.activityKind === k ? "all" : (k || "all")); if (state.activityKind === "task") state.activityMulti = false; loadActivity(false); },
+      onStateFilter: (s) => { state.activityState = (state.activityState === s ? "all" : (s || "all")); loadActivity(false); },
       onEngineFilter: (e) => { state.activityEngine = e || "all"; loadActivity(false); },
+      onSort: (s) => { state.activitySort = s || "recent"; render(); },
+      onClearFilters: () => { state.activityMulti = false; state.activityKind = "all"; state.activityState = "all"; state.activityEngine = "all"; state.activityQuery = ""; loadActivity(false); },
       onQuery: (q) => {
         state.activityQuery = q || "";
         if (activitySearchTimer) clearTimeout(activitySearchTimer);
@@ -1383,17 +1383,19 @@ async function loadActivity(silent = false) {
   if (!silent) { state.activityLoading = true; if (btn) btn.disabled = true; }
   state.activityError = null;
   try {
-    const params = new URLSearchParams({ limit: "60" });
-    if (state.activityFilter === "multi") params.set("multi", "1");
-    else if (state.activityFilter === "active" || state.activityFilter === "failed") params.set("state", state.activityFilter);
-    else if (state.activityFilter === "graph" || state.activityFilter === "task") params.set("kind", state.activityFilter);
+    const params = new URLSearchParams({ limit: "100" });
+    if (state.activityMulti) params.set("multi", "1");
+    if (state.activityState && state.activityState !== "all") params.set("state", state.activityState);
+    if (state.activityKind && state.activityKind !== "all") params.set("kind", state.activityKind);
     if (state.activityEngine && state.activityEngine !== "all") params.set("engine", state.activityEngine);
     if (state.activityQuery && state.activityQuery.trim()) params.set("q", state.activityQuery.trim());
     const res = await apiRequest(`/api/activity?${params.toString()}`);
     state.activityData = res;
     if (res && res.watermark) state.activityWatermark = res.watermark.token;
     updateActivityBadge(res && res.summary);
-    const items = (res && res.items) || [];
+    const items = [...((res && res.items) || [])];
+    const tsOf = (x) => Number(x.updated_at || x.created_at || 0);
+    items.sort((a, b) => tsOf(b) - tsOf(a));
     const selStillPresent = state.activitySelected && items.some((x) => x.kind === state.activitySelected.kind && x.id === state.activitySelected.id);
     if ((!state.activitySelected || !selStillPresent) && items.length > 0) {
       state.activitySelected = { kind: items[0].kind, id: items[0].id };
