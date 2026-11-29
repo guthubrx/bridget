@@ -1142,6 +1142,7 @@ fn resolve_graph_producer_commit_source_with_origin(
     })
 }
 
+#[cfg(test)]
 fn resolve_graph_producer_commit_source(
     store: &crate::delegation::DelegationStore,
     graph_owner: &str,
@@ -1554,6 +1555,175 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
         }
         format!("{invariant_prefix}{clipped_tail}\n...")
     }
+}
+
+/// Formate la section attestée de preuve Git (`commits`, résultat de la porte `gate`,
+/// `git diff --stat` et `git diff --unified=3`) injectée en pied du prompt vérificateur
+/// afin qu'un vérificateur en `commit_view` sans shell (notamment Antigravity/ACP)
+/// puisse vérifier un commit de code sans escalader.
+fn format_verifier_git_diff_section(
+    base_commit: Option<&str>,
+    head_commit: &str,
+    commits: &[crate::delegation::WorkspaceCommit],
+    gate_summary: Option<&str>,
+    diff_stat: Option<&str>,
+    diff_patch: Option<&str>,
+) -> String {
+    let mut out = String::from("\n## Preuve Git et diff attestés par Bridget (vue lecture seule)\n");
+    if let Some(base) = base_commit {
+        let b12: String = base.chars().take(12).collect();
+        let h12: String = head_commit.chars().take(12).collect();
+        if base == head_commit {
+            out.push_str(&format!(
+                "- Plage : `{b12}..{h12}` (aucun nouveau commit par rapport à la base)\n"
+            ));
+        } else {
+            out.push_str(&format!("- Plage : `{b12}..{h12}`\n"));
+        }
+    } else {
+        let h12: String = head_commit.chars().take(12).collect();
+        out.push_str(&format!("- Commit produit : `{h12}`\n"));
+    }
+    if !commits.is_empty() {
+        out.push_str(&format!("- Commits ({}) :\n", commits.len()));
+        for c in commits.iter().take(16) {
+            let s12: String = c.sha.chars().take(12).collect();
+            out.push_str(&format!("  - `{s12}` {}\n", c.subject.trim()));
+        }
+    }
+    if let Some(gate) = gate_summary.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("- Porte déterministe (`gate`) : {gate}\n"));
+    }
+    if let Some(stat) = diff_stat.filter(|s| !s.trim().is_empty()) {
+        out.push_str(
+            "\n### Fichiers modifiés (`git diff --stat`, lisibles par chemin relatif dans votre dossier courant)\n```text\n",
+        );
+        out.push_str(stat.trim_end());
+        out.push_str("\n```\n");
+    }
+    if let Some(patch) = diff_patch.filter(|s| !s.trim().is_empty()) {
+        out.push_str(
+            "\n### Diff unifié attesté (`git diff --unified=3`, extrait borné ; lire les fichiers listés ci-dessus dans le dossier courant si tronqué)\n```diff\n",
+        );
+        out.push_str(patch.trim_end());
+        out.push_str("\n```\n");
+    }
+    out
+}
+
+/// Ajoute une section variable en pied de `task` sans jamais dépasser `MAX_TASK_BYTES`
+/// ni altérer le préfixe invariant en tête (Prompt Caching Spec 316).
+fn append_bounded_task_section(task: &mut String, section: &str) {
+    if section.trim().is_empty() {
+        return;
+    }
+    if task.len() + section.len() <= MAX_TASK_BYTES {
+        task.push_str(section);
+        return;
+    }
+    let suffix = "\n...[diff tronqué pour respecter la borne du prompt]";
+    let budget = MAX_TASK_BYTES.saturating_sub(task.len() + suffix.len());
+    if budget < 64 {
+        return;
+    }
+    let mut end = budget;
+    while end > 0 && !section.is_char_boundary(end) {
+        end -= 1;
+    }
+    task.push_str(&section[..end]);
+    task.push_str(suffix);
+}
+
+/// Collecte à 0 jeton (hors mutex `DaemonState`) la liste des commits, `git diff --stat`
+/// et `git diff --unified=3` depuis le worktree attesté du producteur (local ou worker distant)
+/// via `run_deterministic_gate_for_task_pub`, puis enrichit le pied du prompt vérificateur.
+fn enrich_verifier_delegation_with_git_diff(
+    state: &Arc<Mutex<DaemonState>>,
+    step: &NativeGraphStepRecord,
+    producer_task_id: Option<&str>,
+    head_commit: Option<&str>,
+    gate_summary: Option<String>,
+    delegation: &mut AutoDelegateV2,
+) {
+    let Some(head) = head_commit.filter(|s| is_valid_git_sha40(s)) else {
+        return;
+    };
+    let (base_commit, commits) = {
+        let st = state.lock().recover_poison();
+        let task = producer_task_id.and_then(|tid| st.delegation_store.get(tid).ok().flatten());
+        let base = task
+            .as_ref()
+            .and_then(|t| t.workspace.as_ref())
+            .map(|ws| ws.base_commit.as_str())
+            .filter(|s| is_valid_git_sha40(s))
+            .map(str::to_owned)
+            .or_else(|| step_origin_base_commit(&step.delegation));
+        let commits = task
+            .as_ref()
+            .and_then(|t| t.workspace.as_ref())
+            .map(|ws| ws.commits.clone())
+            .unwrap_or_default();
+        (base, commits)
+    };
+
+    let mut diff_stat: Option<String> = None;
+    let mut diff_patch: Option<String> = None;
+    if let (Some(ptid), Some(base)) = (producer_task_id, base_commit.as_deref())
+        && base != head
+    {
+        let range = format!("{base}..{head}");
+        let stat_argv = vec![
+            "git".to_string(),
+            "diff".to_string(),
+            "--stat".to_string(),
+            "--no-color".to_string(),
+            range.clone(),
+        ];
+        let stat_out = super::native_delegation::run_deterministic_gate_for_task_pub(
+            state,
+            ptid,
+            head,
+            &stat_argv,
+            15,
+        );
+        if stat_out.passed && !stat_out.output_excerpt.trim().is_empty() {
+            diff_stat = Some(stat_out.output_excerpt);
+        }
+        let patch_argv = vec![
+            "git".to_string(),
+            "diff".to_string(),
+            "--no-color".to_string(),
+            "--unified=3".to_string(),
+            range,
+        ];
+        let patch_out = super::native_delegation::run_deterministic_gate_for_task_pub(
+            state,
+            ptid,
+            head,
+            &patch_argv,
+            15,
+        );
+        if patch_out.passed && !patch_out.output_excerpt.trim().is_empty() {
+            diff_patch = Some(patch_out.output_excerpt);
+        }
+    }
+
+    if commits.is_empty()
+        && gate_summary.is_none()
+        && diff_stat.is_none()
+        && diff_patch.is_none()
+    {
+        return;
+    }
+    let section = format_verifier_git_diff_section(
+        base_commit.as_deref(),
+        head,
+        &commits,
+        gate_summary.as_deref(),
+        diff_stat.as_deref(),
+        diff_patch.as_deref(),
+    );
+    append_bounded_task_section(&mut delegation.task, &section);
 }
 
 /// Prompt de reprise corrective : pour une session neuve (`for_fallback_new_task`),
@@ -7225,7 +7395,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 idx,
                 tier,
                 iteration,
-                delegation,
+                mut delegation,
                 producer_source,
                 auto_orthogonal,
             } => {
@@ -7242,6 +7412,39 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             state: Arc::clone(&state_bg),
                             key: launch_key.clone(),
                         };
+                        let step_snap = &graph_snapshot.steps[idx];
+                        let prod_tid = step_snap
+                            .convergence_state
+                            .as_ref()
+                            .and_then(|cs| cs.producer_task_id.as_deref());
+                        let head_sha = step_snap
+                            .convergence_state
+                            .as_ref()
+                            .and_then(|cs| cs.last_producer_commit.as_deref());
+                        let gate_summary = step_snap
+                            .convergence_state
+                            .as_ref()
+                            .and_then(|cs| cs.iterations.last())
+                            .and_then(|it| {
+                                let passed = it.gate_passed?;
+                                let code = it.gate_exit_code.unwrap_or(0);
+                                let cmd = step_snap
+                                    .convergence
+                                    .as_ref()
+                                    .and_then(|c| c.gate.as_ref())
+                                    .map(|g| g.argv.join(" "))
+                                    .unwrap_or_default();
+                                let tag = if passed { "PASS" } else { "FAIL" };
+                                Some(format!("{tag} (exit={code}) — `{cmd}`"))
+                            });
+                        enrich_verifier_delegation_with_git_diff(
+                            &state_bg,
+                            step_snap,
+                            prod_tid,
+                            head_sha,
+                            gate_summary,
+                            &mut delegation,
+                        );
                         let exec_tag = format!("{step_id}-verify-t{tier}-i{iteration}");
                         let (response, used_orth_fallback) =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
@@ -7977,7 +8180,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 graph: graph_snapshot,
                 idx,
                 candidate_id,
-                delegation,
+                mut delegation,
                 producer_source,
                 auto_orthogonal,
             } => {
@@ -7994,6 +8197,36 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             state: Arc::clone(&state_bg),
                             key: launch_key.clone(),
                         };
+                        let step_snap = &graph_snapshot.steps[idx];
+                        let cand_snap = step_snap
+                            .convergence_state
+                            .as_ref()
+                            .and_then(|cs| {
+                                cs.escalation_candidates
+                                    .iter()
+                                    .find(|c| c.candidate_id == candidate_id)
+                            });
+                        let prod_tid = cand_snap.and_then(|c| c.producer_task_id.as_deref());
+                        let head_sha = cand_snap.and_then(|c| c.producer_commit.as_deref());
+                        let gate_summary = cand_snap.and_then(|c| {
+                            let passed = c.gate_passed?;
+                            let cmd = step_snap
+                                .convergence
+                                .as_ref()
+                                .and_then(|cv| cv.gate.as_ref())
+                                .map(|g| g.argv.join(" "))
+                                .unwrap_or_default();
+                            let tag = if passed { "PASS" } else { "FAIL" };
+                            Some(format!("{tag} — `{cmd}`"))
+                        });
+                        enrich_verifier_delegation_with_git_diff(
+                            &state_bg,
+                            step_snap,
+                            prod_tid,
+                            head_sha,
+                            gate_summary,
+                            &mut delegation,
+                        );
                         let exec_tag = format!("{step_id}-esc-c{candidate_id}-ver");
                         let response =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
@@ -11232,6 +11465,94 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("base_from_step_commit_missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifier_git_diff_section_formats_commits_gate_stat_patch_and_respects_max_task_bytes() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let commits = vec![crate::delegation::WorkspaceCommit {
+            sha: head.clone(),
+            subject: "feat(noyau): budget trimestriel".into(),
+        }];
+        let section = format_verifier_git_diff_section(
+            Some(&base),
+            &head,
+            &commits,
+            Some("PASS (exit=0) — `cargo test --locked`"),
+            Some(" crates/parix-noyau/src/lib.rs | 12 ++++++++----\n 1 file changed, 8 insertions(+), 4 deletions(-)"),
+            Some("diff --git a/crates/parix-noyau/src/lib.rs b/crates/parix-noyau/src/lib.rs\n+pub fn budget() -> u64 { 42 }"),
+        );
+        assert!(section.contains("aaaaaaaaaaaa..bbbbbbbbbbbb"), "{section}");
+        assert!(section.contains("feat(noyau): budget trimestriel"), "{section}");
+        assert!(section.contains("PASS (exit=0)"), "{section}");
+        assert!(section.contains("crates/parix-noyau/src/lib.rs"), "{section}");
+        assert!(section.contains("+pub fn budget() -> u64 { 42 }"), "{section}");
+
+        // Vérifier que l'ajout en pied ne dépasse jamais MAX_TASK_BYTES et préserve le préfixe invariant.
+        let prefix = "## Contrat de verdict fermé\nConsigne stable.";
+        let mut prompt = prefix.to_string();
+        append_bounded_task_section(&mut prompt, &section);
+        assert!(prompt.starts_with(prefix));
+        assert!(prompt.contains("+pub fn budget() -> u64 { 42 }"));
+        assert!(prompt.len() <= MAX_TASK_BYTES);
+
+        let huge = format!("\n{}", "x".repeat(MAX_TASK_BYTES + 4096));
+        let mut big_prompt = prefix.to_string();
+        append_bounded_task_section(&mut big_prompt, &huge);
+        assert!(big_prompt.starts_with(prefix));
+        assert!(big_prompt.len() <= MAX_TASK_BYTES);
+        assert!(big_prompt.contains("[diff tronqué"));
+
+        // Vérifier le cas réel d'un dépôt Git local via execute_gate_in_dir (0 jeton).
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-verifier-diff-git-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {:?}", out);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "base"]);
+        let sha_base = run(&["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "change"]);
+        let sha_head = run(&["rev-parse", "HEAD"]);
+
+        let range = format!("{sha_base}..{sha_head}");
+        let stat = crate::deterministic_gate::execute_gate_in_dir(
+            &dir,
+            &sha_head,
+            &["git".into(), "diff".into(), "--stat".into(), "--no-color".into(), range.clone()],
+            15,
+        );
+        assert!(stat.passed, "{stat:?}");
+        assert!(stat.output_excerpt.contains("lib.rs"), "{stat:?}");
+
+        let patch = crate::deterministic_gate::execute_gate_in_dir(
+            &dir,
+            &sha_head,
+            &["git".into(), "diff".into(), "--no-color".into(), "--unified=3".into(), range],
+            15,
+        );
+        assert!(patch.passed, "{patch:?}");
+        assert!(patch.output_excerpt.contains("-pub fn v() -> i32 { 1 }"), "{patch:?}");
+        assert!(patch.output_excerpt.contains("+pub fn v() -> i32 { 2 }"), "{patch:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
