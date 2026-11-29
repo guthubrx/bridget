@@ -175,19 +175,69 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn wait_bounded(mut child: Child, timeout_secs: u64) -> Result<std::process::Output, String> {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+const WAIT_BOUNDED_MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_stream_bounded<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
     loop {
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            return child.wait_with_output().map_err(|e| e.to_string());
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn wait_bounded(mut child: Child, timeout_secs: u64) -> Result<std::process::Output, String> {
+    // Drainer stdout et stderr en parallèle pendant l'attente pour éviter tout interblocage
+    // sur le tampon de tube OS (64 Kio) quand la sortie dépasse 64 Kio (catalogue observé
+    // ou réponse `initialize` de Claude).
+    let stdout_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || read_stream_bounded(out, WAIT_BOUNDED_MAX_STREAM_BYTES))
+    });
+    let stderr_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || read_stream_bounded(err, WAIT_BOUNDED_MAX_STREAM_BYTES))
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
             return Err("delai depasse".into());
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn is_legacy_alias_connection(connection_id: &str) -> bool {
@@ -1523,5 +1573,30 @@ mod tests {
             .map(|v| v.as_array().unwrap().len())
             .sum();
         assert!(total <= crate::decision_service::MAX_ROUTING_CANDIDATES);
+    }
+
+    #[test]
+    fn wait_bounded_drains_large_stdout_without_pipe_deadlock() {
+        // Génère 256 Kio sur stdout (> 4x le tampon de tube OS de 64 Kio) : sans drainage
+        // concurrent, le sous-processus se bloquerait sur write() jusqu'au timeout.
+        let child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'x'",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let started = Instant::now();
+        let out = wait_bounded(child, 5).expect("wait_bounded doit réussir sans interblocage");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 256 * 1024);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "drainage trop lent : {:?}",
+            started.elapsed()
+        );
     }
 }
