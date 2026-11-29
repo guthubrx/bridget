@@ -1,88 +1,55 @@
 import { vendorLogoSvg } from "/assets/logos.js";
 
-function esc(v) {
-  return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function fmtSecs(secs) {
   const s = Math.max(0, Math.round(Number(secs) || 0));
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60), r = s % 60;
   return m < 60 ? `${m}m ${r}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
 }
-function fmtDuration(startTs, endTs, nowTs) {
-  if (!startTs) return "—";
-  return fmtSecs((endTs || nowTs || Math.floor(Date.now() / 1000)) - startTs);
-}
+const fmtDuration = (s, e, n) => (s ? fmtSecs((e || n || Math.floor(Date.now() / 1000)) - s) : "—");
 function fmtTime(ts) {
   if (!ts) return "—";
-  try { return new Date(ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
-  catch { return String(ts); }
+  try { return new Date(ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit" }); } catch { return String(ts); }
 }
-function fmtTokens(n) {
-  const v = Number(n) || 0;
-  if (!v) return "—";
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)} M`;
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)} k`;
-  return String(v);
-}
-function fmtCost(usd) {
-  if (usd == null || Number.isNaN(Number(usd))) return "";
-  const v = Number(usd);
-  return v < 0.01 ? `~$${v.toFixed(4)}` : `~$${v.toFixed(2)}`;
-}
+const fmtTokens = (n) => { const v = Number(n) || 0; return !v ? "—" : (v >= 1e6 ? `${(v / 1e6).toFixed(2)} M` : (v >= 1e3 ? `${(v / 1e3).toFixed(1)} k` : String(v))); };
+const fmtCost = (usd) => (usd == null || Number.isNaN(Number(usd)) ? "" : (Number(usd) < 0.01 ? `~$${Number(usd).toFixed(4)}` : `~$${Number(usd).toFixed(2)}`));
 
-function stateBadge(state) {
-  const map = {
-    running: ["En cours", "act-st-run"], launching: ["Lancement", "act-st-run"],
-    working: ["En cours", "act-st-run"], starting: ["Démarrage", "act-st-run"],
-    mission_pending: ["Envoi mission", "act-st-run"], queued: ["Admise", "act-st-wait"],
-    admitted: ["Admise", "act-st-wait"], waiting_dependencies: ["En attente", "act-st-wait"],
-    waiting_for_children: ["Attente enfants", "act-st-run"], cancelling: ["Annulation…", "act-st-warn"],
-    completed: ["Terminé", "act-st-ok"], result_available: ["Terminée", "act-st-ok"],
-    partial_failure: ["Partiel", "act-st-warn"], failed: ["Échec", "act-st-err"],
-    cancelled: ["Annulé", "act-st-muted"],
-    skipped_condition_not_met: ["Branche écartée", "act-st-skip"],
-    skipped_dependency_failed: ["Sautée (dép.)", "act-st-skip"],
-  };
-  const [label, cls] = map[state] || [state || "Inconnu", "act-st-muted"];
-  return `<span class="act-badge ${cls}">${esc(label)}</span>`;
-}
+const STATE_MAP = {
+  running: ["En cours", "act-st-run"], launching: ["Lancement", "act-st-run"], working: ["En cours", "act-st-run"], starting: ["Démarrage", "act-st-run"],
+  mission_pending: ["Envoi mission", "act-st-run"], queued: ["Admise", "act-st-wait"], admitted: ["Admise", "act-st-wait"], waiting_dependencies: ["En attente", "act-st-wait"],
+  waiting_for_children: ["Attente enfants", "act-st-run"], cancelling: ["Annulation…", "act-st-warn"], completed: ["Terminé", "act-st-ok"], result_available: ["Terminée", "act-st-ok"],
+  partial_failure: ["Partiel", "act-st-warn"], failed: ["Échec", "act-st-err"], cancelled: ["Annulé", "act-st-muted"],
+  skipped_condition_not_met: ["Branche écartée", "act-st-skip"], skipped_dependency_failed: ["Sautée (dép.)", "act-st-skip"],
+};
+const stateBadge = (st) => { const [l, c] = STATE_MAP[st] || [st || "Inconnu", "act-st-muted"]; return `<span class="act-badge ${c}">${esc(l)}</span>`; };
+const CIRCLED = ["①","②","③","④","⑤","⑥","⑦","⑧","⑨","⑩","⑪","⑫","⑬","⑭","⑮","⑯","⑰","⑱","⑲","⑳"];
+const stepNumTag = (n) => CIRCLED[n - 1] || `#${n}`;
+const engColorCls = (e) => ({ claude: "eng-claude", codex: "eng-codex", antigravity: "eng-agy", cursor: "eng-cursor", gemini: "eng-gemini" }[String(e || "").toLowerCase()] || "eng-other");
 
 function segProgressBar(p) {
-  const tot = Math.max(1, Number(p && p.total) || 1);
-  const segs = [
-    ["seg-ok", Number(p.completed) || 0],
-    ["seg-run", Number(p.running) || 0],
-    ["seg-err", Number(p.failed) || 0],
-    ["seg-skip", (Number(p.skipped) || 0) + (Number(p.cancelled) || 0)],
-  ].filter(([, n]) => n > 0).map(([cls, n]) => `<span class="${cls}" style="width:${(n * 100) / tot}%"></span>`).join("");
-  return `<div class="seg-bar">${segs}</div>`;
+  const states = (p && Array.isArray(p.step_states) && p.step_states.length) ? p.step_states : null;
+  const toCls = (st) => st === "completed" ? "ok" : (st === "running" || st === "launching" ? "run" : (st === "failed" || st === "cancelled" ? "err" : (String(st || "").startsWith("skipped") ? "skip" : "wait")));
+  let list = [];
+  if (states) list = states.slice(0, 16).map(toCls);
+  else {
+    const pushN = (c, n) => { for (let i = 0; i < Math.min(16 - list.length, Number(n) || 0); i += 1) list.push(c); };
+    pushN("ok", p && p.completed); pushN("run", p && p.running); pushN("err", p && p.failed);
+    pushN("skip", (Number(p && p.skipped) || 0) + (Number(p && p.cancelled) || 0));
+    pushN("wait", Math.max(0, (Number(p && p.total) || 1) - list.length));
+  }
+  return `<div class="step-segs" title="${esc(`1 tiret = 1 étape (${(p && p.label) || list.length})`)}">${list.map((c) => `<span class="step-seg ${c}"></span>`).join("")}</div>`;
 }
-
-function whenLabel(when, outcomes) {
-  if (when === "any_failed") return "Plan B · si échec";
-  if (when === "always") return "toujours";
-  if (when === "on_outcome") return `sur ${(outcomes || []).join("|") || "issue"}`;
-  return "";
-}
-function phaseLabelFr(phase) {
-  const m = { waiting: "Attente", producing: "Production", pending_gate: "Prêt gate", running_gate: "Gate", pending_verify: "Prêt vérif.", launching_verify: "Lancement vérif.", verifying: "Vérification", pending_produce: "Révision", launching_produce: "Lancement révision", escalating_candidates: "Escalade Best-of-N", done: "Clôturée" };
-  return m[phase] || phase || "—";
-}
-function outcomeLabelFr(o) {
-  const m = { approved: "Approuvée (approve)", escalated: "Escaladée", stagnated: "Stagnation détectée", max_iterations_reached: "Plafond atteint", gate_unavailable: "Gate indisponible", verdict_unparseable: "Verdict illisible", budget_exhausted: "Budget épuisé", failed: "Échec d'exécution", cancelled: "Annulée" };
-  return m[o] || o || "En cours";
-}
+const whenLabel = (w, o) => w === "any_failed" ? "Plan B · si échec" : (w === "always" ? "toujours" : (w === "on_outcome" ? `sur ${(o || []).join("|") || "issue"}` : ""));
+const phaseLabelFr = (p) => ({ waiting: "Attente", producing: "Production", pending_gate: "Prêt gate", running_gate: "Gate", pending_verify: "Prêt vérif.", launching_verify: "Lancement vérif.", verifying: "Vérification", pending_produce: "Révision", launching_produce: "Lancement révision", escalating_candidates: "Escalade Best-of-N", done: "Clôturée" }[p] || p || "—");
+const outcomeLabelFr = (o) => ({ approved: "Approuvée (approve)", escalated: "Escaladée", stagnated: "Stagnation détectée", max_iterations_reached: "Plafond atteint", gate_unavailable: "Gate indisponible", verdict_unparseable: "Verdict illisible", budget_exhausted: "Budget épuisé", failed: "Échec d'exécution", cancelled: "Annulée" }[o] || o || "En cours");
+const relRange = (s, e, g, n) => (!s ? "" : (!g ? `${fmtTime(s)} → ${fmtTime(e || n || s)}` : `${fmtSecs(Math.max(0, s - g))} → ${fmtSecs(Math.max(0, (e || n || s) - g))}`));
 
 function reconstructReplayState(graph, replay) {
   if (!replay || !replay.enabled) return null;
-  const tl = graph.timeline || [];
-  const idx = Math.max(0, Math.min(tl.length - 1, replay.index || 0));
+  const tl = graph.timeline || [], idx = Math.max(0, Math.min(tl.length - 1, replay.index || 0));
   const stepStates = {}, stepIters = {}, stepMapDone = {}, stepLastGate = {};
-  for (const s of (graph.steps || [])) {
-    stepStates[s.step_id] = "waiting_dependencies";
-    stepIters[s.step_id] = 0; stepMapDone[s.step_id] = 0; stepLastGate[s.step_id] = "";
-  }
+  for (const s of (graph.steps || [])) { stepStates[s.step_id] = "waiting_dependencies"; stepIters[s.step_id] = 0; stepMapDone[s.step_id] = 0; stepLastGate[s.step_id] = ""; }
   for (let i = 0; i <= idx && i < tl.length; i += 1) {
     const ev = tl[i];
     if (!ev.step_id) continue;
@@ -97,18 +64,102 @@ function reconstructReplayState(graph, replay) {
   }
   return { stepStates, stepIters, stepMapDone, stepLastGate, currentEvent: tl[idx] || null, index: idx, total: tl.length };
 }
-
 function orderedSteps(graph) {
-  const steps = graph.steps || [];
-  const byId = new Map(steps.map((s) => [s.step_id, s]));
+  const steps = graph.steps || [], byId = new Map(steps.map((s) => [s.step_id, s]));
   const ids = (graph.topological_order && graph.topological_order.length ? graph.topological_order : steps.map((s) => s.step_id)).filter((id) => byId.has(id));
   for (const s of steps) { if (!ids.includes(s.step_id)) ids.push(s.step_id); }
   return ids.map((id) => byId.get(id));
 }
 
-function renderFlowchartSvg(graph, steps, selectedStepId, replaySnap, nowTs) {
-  if (!steps.length) return `<div class="empty-card">Ce graphe ne contient aucune étape.</div>`;
+function buildStepSegments(step, st, nowTs, gStart) {
+  const cs = step.convergence;
+  const isRun = st === "running" || st === "launching";
+  const isFail = st === "failed" || st === "cancelled";
+  const isSkip = st.startsWith("skipped") || st === "waiting_dependencies";
+  const durS = step.started_at ? Math.max(1, (step.finished_at || (isRun ? nowTs : step.started_at)) - step.started_at) : 0;
+  const eng = step.engine || "auto", mach = step.machine_id || "auto";
+  const iters = cs && Array.isArray(cs.iterations) ? cs.iterations : [];
+
+  if (iters.length) {
+    const segs = [], maxIt = cs.total_max_iterations || cs.max_iterations || iters.length;
+    const rawW = iters.map((it) => Math.max(15, ((it.finished_at || (isRun ? nowTs : it.started_at) || 0) - (it.started_at || 0)) || 60));
+    const totW = rawW.reduce((a, b) => a + b, 0) || 1;
+    iters.forEach((it, idx) => {
+      const isLast = idx === iters.length - 1;
+      const share = (rawW[idx] / totW) * 100;
+      const hasGate = it.gate_passed != null;
+      const hasVer = Boolean(it.verifier_engine || ["approve", "revise", "escalate", "unparseable"].includes(it.verdict) || (isLast && isRun && cs.phase === "verifying"));
+      const gatePct = hasGate ? Math.max(3, Math.min(6, share * 0.1)) : 0;
+      const verPct = hasVer ? (share - gatePct) * 0.42 : 0;
+      const codePct = Math.max(6, share - gatePct - verPct);
+      const itDur = it.started_at ? fmtDuration(it.started_at, it.finished_at || (isLast && isRun ? nowTs : step.finished_at), nowTs) : "—";
+      const rng = relRange(it.started_at, it.finished_at || (isLast && isRun ? nowTs : step.finished_at), gStart, nowTs);
+      const pEng = it.producer_engine || eng, vEng = it.verifier_engine || "vérif.";
+      const codeCls = (isLast && isRun && !hasGate && !hasVer) ? "p3-code-run" : ((isLast && isFail && !hasGate && !hasVer) ? "p3-fail-red" : "p3-code-ok");
+      const codeTone = codeCls === "p3-fail-red" ? "err" : (codeCls === "p3-code-run" ? "run" : "ok");
+      const sha = it.producer_commit ? `Commit ${it.producer_commit.slice(0, 7)}` : "";
+      segs.push({
+        cls: codeCls, pct: codePct, tone: codeTone,
+        title: `Écriture · Itération ${it.iteration}/${maxIt}${it.tier > 0 ? ` (P${it.tier})` : ""}`,
+        badge: codeTone === "err" ? "✕ Échec" : (codeTone === "run" ? "● En cours" : (sha ? `✓ ${sha}` : "✓ Terminé")),
+        meta: `${itDur}${rng ? ` · ${rng}` : ""} · ${pEng} @ ${mach}`,
+        desc: it.tier > 0 ? `Reprise sur palier supérieur (${pEng}).` : (idx > 0 ? "Correction appliquée sur le worktree suite à la révision précédente." : "Production initiale de l'étape sur son worktree isolé."),
+      });
+      if (hasGate) {
+        const gOk = it.gate_passed === true;
+        const gResolved = !gOk && (!isLast || !isFail);
+        const gCls = gOk ? "p3-gate-ok" : (gResolved ? "p3-gate-warn" : "p3-gate-err");
+        const gMs = it.gate_duration_ms != null ? (it.gate_duration_ms < 1000 ? `${it.gate_duration_ms} ms` : fmtSecs(it.gate_duration_ms / 1000)) : "rapide";
+        segs.push({
+          cls: gCls, pct: gatePct, tone: gOk ? "ok" : (gResolved ? "warn" : "err"),
+          title: "Test automatique (Gate)",
+          badge: gOk ? `✓ Exit ${it.gate_exit_code ?? 0}` : (gResolved ? `↺ Exit ${it.gate_exit_code ?? "?"}` : `✕ Exit ${it.gate_exit_code ?? "?"}`),
+          meta: `${gMs} · 0 jeton LLM · ${mach}`,
+          desc: it.gate_output_excerpt ? String(it.gate_output_excerpt).slice(0, 140) : (gOk ? "Porte déterministe passée sans erreur." : (gResolved ? "Porte échouée puis corrigée à l'itération suivante." : "Porte déterministe en échec.")),
+        });
+      }
+      if (hasVer) {
+        const v = it.verdict || "";
+        const vOk = v === "approve";
+        const vRun = !v && isLast && isRun;
+        const vResolved = (v === "revise" || v === "unparseable") && (!isLast || !isFail);
+        const vCls = vOk ? "p3-ver-ok" : (vRun ? "p3-ver-run" : (vResolved ? "p3-rev-amber" : "p3-ver-err"));
+        const vTone = vOk ? "ok" : (vRun ? "run" : (vResolved ? "warn" : "err"));
+        const bpCount = (it.blocking_points || []).length;
+        const vBadge = vOk ? "✓ Approuvé" : (vRun ? "● Relecture" : (vResolved ? (bpCount ? `↺ ${bpCount} point(s)` : "↺ Révision") : `✕ ${v || "Refusé"}`));
+        const vDesc = it.reason || (bpCount ? it.blocking_points[0] : (vOk ? "Contre-revue orthogonale validée, aucun point bloquant." : "Vérification en cours."));
+        segs.push({
+          cls: vCls, pct: verPct, tone: vTone,
+          title: vResolved ? `Relecture · Révision demandée` : `Vérification · Itération ${it.iteration}/${maxIt}`,
+          badge: vBadge,
+          meta: `${itDur} · ${vEng}${it.verifier_orthogonal ? " (orthogonal)" : ""} @ ${mach}`,
+          desc: String(vDesc).slice(0, 155),
+        });
+      }
+    });
+    const revCount = iters.filter((it) => it.verdict === "revise" || it.gate_passed === false).length;
+    const summary = revCount ? `Code · ${revCount} révision(s) · Vérif` : (iters.some((it) => it.gate_passed != null) ? "Code · Test ✓ · Vérif" : "Code · Vérif");
+    return { segs, summary, rightTag: `It. ${cs.current_iteration || iters.length}/${maxIt}` };
+  }
+
+  const cls = st === "completed" ? "p3-code-ok" : (isRun ? "p3-code-run" : (isFail ? "p3-fail-red" : "p3-skip"));
+  const tone = st === "completed" ? "ok" : (isRun ? "run" : (isFail ? "err" : "muted"));
+  const rng = relRange(step.started_at, step.finished_at, gStart, nowTs);
+  const durTxt = durS ? fmtSecs(durS) : (isSkip ? "sautée" : "en attente");
+  const title = isFail ? "Admission / Exécution · Échec" : (isSkip ? "Étape non exécutée" : (isRun ? "Écriture · En cours" : "Écriture · Producteur"));
+  const badge = st === "completed" ? "✓ Terminé" : (isRun ? "● En cours" : (isFail ? "✕ Échec" : (st.startsWith("skipped") ? "Sautée" : "En attente")));
+  const desc = step.error ? String(step.error).slice(0, 160) : (step.factual_summary ? String(step.factual_summary).slice(0, 160) : (isSkip ? "Condition d'entrée non remplie ou dépendance amont en échec." : "Étape unitaire sans boucle de convergence."));
+  return {
+    segs: [{ cls, pct: 100, tone, title, badge, meta: `${durTxt}${rng ? ` · ${rng}` : ""} · ${eng} @ ${mach}`, desc }],
+    summary: isFail ? `Échec · ${durTxt}` : (isSkip ? (st.startsWith("skipped") ? "Branche sautée" : "En attente") : `Code seul · ${durTxt}`),
+    rightTag: step.map && step.map.items ? `Map ${step.map.items.filter((i) => i.state === "completed").length}/${step.map.items.length}` : "",
+  };
+}
+
+function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs) {
+  if (!steps.length) return { html: `<div class="empty-card">Ce graphe ne contient aucune étape.</div>`, ptrPct: 50 };
   const idxMap = new Map(steps.map((s, i) => [s.step_id, i + 1]));
+  const effState = (s) => (replaySnap ? (replaySnap.stepStates[s.step_id] || "waiting_dependencies") : s.state);
   const rank = new Map();
   for (const s of steps) {
     const deps = (s.depends_on || []).filter((d) => rank.has(d));
@@ -120,33 +171,52 @@ function renderFlowchartSvg(graph, steps, selectedStepId, replaySnap, nowTs) {
     if (!cols.has(r)) cols.set(r, []);
     cols.get(r).push(s);
   }
-  const nodeW = 236, nodeH = 92, gapX = 82, gapY = 22, padX = 22, padY = 20;
-  const maxCol = Math.max(1, ...[...cols.values()].map((c) => c.length));
+  const gStart = graph.created_at || Math.min(...steps.map((s) => s.started_at || nowTs));
+  const durMap = new Map(steps.map((s) => {
+    const st = effState(s), run = st === "running" || st === "launching";
+    const d = s.started_at ? Math.max(1, (s.finished_at || (run ? nowTs : s.started_at)) - s.started_at) : 5;
+    return [s.step_id, d];
+  }));
+  const maxDur = Math.max(10, ...durMap.values());
+  const allEqual = new Set([...durMap.values()]).size <= 1;
+  const widthMap = new Map(steps.map((s) => {
+    if (allEqual) return [s.step_id, 240];
+    const ratio = Math.log(1 + durMap.get(s.step_id)) / Math.log(1 + maxDur);
+    return [s.step_id, Math.round(182 + 116 * ratio)];
+  }));
+
+  const nodeH = 122, gapX = 52, gapY = 24, padX = 8, padY = 18;
   const maxR = Math.max(0, ...cols.keys());
-  const W = Math.max(540, padX * 2 + (maxR + 1) * nodeW + maxR * gapX);
-  const H = Math.max(150, padY * 2 + maxCol * nodeH + (maxCol - 1) * gapY);
+  const colMaxW = [];
+  for (let r = 0; r <= maxR; r += 1) {
+    colMaxW[r] = Math.max(182, ...(cols.get(r) || []).map((s) => widthMap.get(s.step_id) || 210));
+  }
+  const colX = [];
+  let curX = padX;
+  for (let r = 0; r <= maxR; r += 1) { colX[r] = curX; curX += colMaxW[r] + gapX; }
+  const W = Math.max(640, curX - gapX + padX);
+  const maxColCount = Math.max(1, ...[...cols.values()].map((c) => c.length));
+  const H = Math.max(174, padY * 2 + maxColCount * nodeH + (maxColCount - 1) * gapY);
+
   const pos = new Map();
   for (const [r, arr] of cols.entries()) {
     const colH = arr.length * nodeH + (arr.length - 1) * gapY;
     const y0 = Math.max(padY, Math.round((H - colH) / 2));
-    arr.forEach((s, i) => pos.set(s.step_id, { x: padX + r * (nodeW + gapX), y: y0 + i * (nodeH + gapY) }));
+    arr.forEach((s, i) => pos.set(s.step_id, { x: colX[r], y: y0 + i * (nodeH + gapY), w: widthMap.get(s.step_id) || 220 }));
   }
 
-  const effState = (s) => (replaySnap ? (replaySnap.stepStates[s.step_id] || "waiting_dependencies") : s.state);
   const edges = [];
   for (const s of steps) {
-    const dst = pos.get(s.step_id);
-    const st = effState(s);
+    const dst = pos.get(s.step_id), st = effState(s);
     const isSkip = st === "skipped_condition_not_met" || st === "skipped_dependency_failed";
     const edgeCls = isSkip ? "dag-edge skipped" : (st === "running" || st === "launching" ? "dag-edge active" : (st === "completed" ? "dag-edge taken" : (st === "failed" ? "dag-edge err" : "dag-edge")));
     const wLbl = whenLabel(s.when, s.when_outcomes);
     for (const dId of (s.depends_on || [])) {
       const src = pos.get(dId);
       if (!src) continue;
-      const x1 = src.x + nodeW, y1 = src.y + nodeH / 2, x2 = dst.x, y2 = dst.y + nodeH / 2;
-      const dx = Math.max(34, (x2 - x1) * 0.52);
+      const x1 = src.x + src.w, y1 = src.y + nodeH / 2, x2 = dst.x, y2 = dst.y + nodeH / 2;
+      const dx = Math.max(30, (x2 - x1) * 0.48);
       edges.push(`<path class="${edgeCls}" data-edge-from="${esc(dId)}" data-edge-to="${esc(s.step_id)}" d="M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}" />`);
-      edges.push(`<circle class="dag-ep st-${esc(st)}" data-edge-from="${esc(dId)}" data-edge-to="${esc(s.step_id)}" cx="${x2}" cy="${y2}" r="3.5" />`);
       if (wLbl) {
         const mx = Math.round((x1 + x2) / 2), my = Math.round((y1 + y2) / 2) - 8;
         edges.push(`<text class="dag-edge-lbl${isSkip ? " skipped" : ""}" x="${mx}" y="${my}" text-anchor="middle">${esc(wLbl)}</text>`);
@@ -155,144 +225,95 @@ function renderFlowchartSvg(graph, steps, selectedStepId, replaySnap, nowTs) {
   }
 
   const nodes = steps.map((s) => {
-    const p = pos.get(s.step_id);
-    const st = effState(s);
-    const num = idxMap.get(s.step_id);
-    const cs = s.convergence, ms = s.map, usage = s.usage || {};
-    const meta = `${s.engine || "auto"} · ${s.machine_id || "auto"}${s.model_tier ? ` · ${s.model_tier}` : ""}`;
-    let line3 = "";
-    if (cs) {
-      const curIt = replaySnap ? (replaySnap.stepIters[s.step_id] || 0) : (cs.current_iteration || 0);
-      const maxIt = cs.total_max_iterations || cs.max_iterations || 1;
-      const lastIt = (cs.iterations || []).slice(-1)[0];
-      const gateTxt = replaySnap ? (replaySnap.stepLastGate[s.step_id] || "") : (lastIt && lastIt.gate_passed === true ? " · gate ✓" : (lastIt && lastIt.gate_passed === false ? " · gate ✕" : ""));
-      line3 = `↻ ${curIt}/${maxIt}${gateTxt}${!replaySnap && s.started_at ? ` · ⏱ ${fmtDuration(s.started_at, s.finished_at, nowTs)}` : ""}`;
-    } else if (ms && ms.items && ms.items.length) {
-      const done = replaySnap ? (replaySnap.stepMapDone[s.step_id] || 0) : ms.items.filter((i) => i.state === "completed").length;
-      line3 = `Map ${done}/${ms.items.length}`;
-    } else {
-      const dur = s.started_at ? `⏱ ${fmtDuration(s.started_at, s.finished_at, nowTs)}` : "—";
-      const tok = usage.total_tokens ? ` · ${fmtTokens(usage.total_tokens)}${usage.estimated_cost_usd != null ? ` · ${fmtCost(usage.estimated_cost_usd)}` : ""}` : "";
-      line3 = `${dur}${tok}`;
-    }
-    const sel = s.step_id === selectedStepId;
-    return `<g class="dag-node st-${esc(st)}${sel ? " selected" : ""}" data-sync-step="${esc(s.step_id)}" data-flow-node="${esc(s.step_id)}" tabindex="0" role="button" aria-label="Étape ${num} ${esc(s.step_id)}">
-      <rect class="dag-card" x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="10" />
-      <rect class="dag-stripe st-${esc(st)}" x="${p.x}" y="${p.y + 10}" width="4" height="${nodeH - 20}" rx="2" />
-      <circle class="dag-num-bg" cx="${p.x + 21}" cy="${p.y + 23}" r="10" />
-      <text class="dag-num-txt" x="${p.x + 21}" y="${p.y + 27}" text-anchor="middle">${num}</text>
-      <text class="dag-title" x="${p.x + 37}" y="${p.y + 27}">${esc(s.step_id.slice(0, 22))}</text>
-      <text class="dag-meta" x="${p.x + 15}" y="${p.y + 49}">${esc(meta.slice(0, 30))}</text>
-      <text class="dag-sub" x="${p.x + 15}" y="${p.y + 72}">${esc(line3.slice(0, 32))}</text>
-    </g>`;
-  });
-
-  return `<svg class="dag-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${edges.join("")}${nodes.join("")}</svg>`;
-}
-
-function renderGantt(graph, steps, selectedStepId, replaySnap, nowTs) {
-  if (!steps.length) return "";
-  const gStart = graph.created_at || Math.min(...steps.map((s) => s.started_at || s.finished_at || nowTs));
-  const gEnd = graph.finished_at || Math.max(gStart + 10, ...steps.map((s) => s.finished_at || (s.started_at ? nowTs : gStart)));
-  const span = Math.max(10, gEnd - gStart);
-  const effState = (s) => (replaySnap ? (replaySnap.stepStates[s.step_id] || "waiting_dependencies") : s.state);
-  const endMarks = [...new Set(steps.filter((s) => s.finished_at && s.started_at && s.finished_at > gStart).map((s) => ((s.finished_at - gStart) * 100) / span).filter((p) => p > 4 && p < 98))];
-
-  const lanes = steps.map((s, idx) => {
-    const st = effState(s);
-    const hasRun = Boolean(s.started_at);
-    const stStart = s.started_at || s.finished_at || gStart;
-    const stEnd = s.finished_at || (hasRun ? (graph.finished_at || nowTs) : stStart);
-    const dur = hasRun ? Math.max(0, stEnd - stStart) : 0;
-    const left = Math.max(0, Math.min(97, ((stStart - gStart) * 100) / span));
-    const rawW = (dur * 100) / span;
-    const width = hasRun ? Math.max(1.8, Math.min(100 - left, rawW)) : 2;
-    const inside = width >= 13;
-    const lbl = hasRun ? fmtSecs(dur) : (st.startsWith("skipped") ? "sautée" : (st === "failed" ? "refus" : "en attente"));
-    const outStyle = (left + width > 80) ? `right:${(100 - left + 1.4).toFixed(1)}%` : `left:${(left + width + 1.4).toFixed(1)}%`;
-    const barCls = st.startsWith("skipped") ? "skipped" : (st === "launching" ? "running" : st);
+    const p = pos.get(s.step_id), st = effState(s), num = idxMap.get(s.step_id);
     const usage = s.usage || {};
+    const isRun = st === "running" || st === "launching", isFail = st === "failed" || st === "cancelled", isOk = st === "completed", isSkip = st.startsWith("skipped");
+    const stCls = isOk ? "ok" : (isFail ? "err" : (isRun ? "run" : (isSkip ? "skip" : "wait")));
+    const durTxt = s.started_at ? fmtDuration(s.started_at, s.finished_at, nowTs) : (isSkip ? "sautée" : "—");
+    const pillIcon = isOk ? "✓ " : (isFail ? "✕ " : (isRun ? "● " : ""));
+    const pillCls = isOk ? "act-st-ok" : (isFail ? "act-st-err" : (isRun ? "act-st-run" : (isSkip ? "act-st-skip" : "act-st-wait")));
+    const costTxt = usage.estimated_cost_usd != null ? fmtCost(usage.estimated_cost_usd) : (isFail ? "Refusé" : (isSkip ? "Sautée" : ""));
+    const { segs, summary, rightTag } = buildStepSegments(s, st, nowTs, gStart);
+    const ovAlign = p.x < 130 ? "ov-left" : (p.x + p.w > W - 150 ? "ov-right" : "");
+    const segHtml = segs.map((sg) => {
+      const ovTone = sg.tone === "ok" ? "act-st-ok" : (sg.tone === "warn" ? "act-st-warn" : (sg.tone === "err" ? "act-st-err" : (sg.tone === "run" ? "act-st-run" : "act-st-muted")));
+      return `<div class="p3-seg ${sg.cls}" style="width:${sg.pct.toFixed(1)}%" tabindex="0">
+        <div class="seg-overlay ${ovAlign}">
+          <div class="seg-ov-head"><span class="seg-ov-title">${esc(sg.title)}</span><span class="act-badge ${ovTone}">${esc(sg.badge)}</span></div>
+          <div class="seg-ov-meta">${esc(sg.meta)}</div>
+          <div class="seg-ov-desc">${esc(sg.desc)}</div>
+        </div>
+      </div>`;
+    }).join("");
     const sel = s.step_id === selectedStepId;
-    return `<div class="g-lane${sel ? " selected" : ""}" data-sync-step="${esc(s.step_id)}" data-gantt-lane="${esc(s.step_id)}" tabindex="0" role="button">
-      <div class="g-name">
-        <span class="num-badge">${idx + 1}</span>
-        <div class="g-name-txt"><strong>${esc(s.step_id)}</strong><small>${esc(s.engine || "auto")} · ${esc(s.machine_id || "auto")}</small></div>
+    return `<div class="wf-node st-${stCls}${sel ? " active-selected" : ""}" style="left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${nodeH}px" data-sync-step="${esc(s.step_id)}" data-flow-node="${esc(s.step_id)}" tabindex="0" role="button" aria-label="Étape ${num} ${esc(s.step_id)}">
+      <div class="wf-row-top"><strong class="wf-title" title="${esc(s.step_id)}">${stepNumTag(num)} ${esc(s.step_id)}</strong><span class="act-badge ${pillCls}">${esc(pillIcon + durTxt)}</span></div>
+      <div class="wf-row-mid"><span class="eng-tag"><span class="eng-dot ${engColorCls(s.engine)}"></span>${esc(s.engine || "auto")}${s.machine_id ? ` · ${esc(s.machine_id)}` : ""}</span><span class="mono wf-cost${isFail ? " is-err" : ""}">${esc(costTxt)}</span></div>
+      <div class="wf-row-bar">
+        <div class="wf-bar-meta mono"><span>${esc(summary)}</span>${rightTag ? `<span>${esc(rightTag)}</span>` : ""}</div>
+        <div class="p3-bar">${segHtml}</div>
       </div>
-      <div class="g-track">
-        ${endMarks.map((m) => `<span class="g-marker" style="left:${m.toFixed(1)}%"></span>`).join("")}
-        <div class="g-bar ${esc(barCls)}" style="left:${left.toFixed(1)}%;width:${width.toFixed(1)}%">${inside ? esc(lbl) : ""}</div>
-        ${!inside ? `<span class="g-out-lbl" style="${outStyle}">${esc(lbl)}</span>` : ""}
-      </div>
-      <div class="g-cost">${fmtTokens(usage.total_tokens)}<small>${usage.estimated_cost_usd != null ? fmtCost(usage.estimated_cost_usd) : "—"}</small></div>
     </div>`;
   }).join("");
 
-  return `<div class="b3-gantt-zone">
-    <div class="b3-zone-head">
-      <span class="insp-sub">Gantt synchronisé · pointillés bleus = jalons de déclenchement aval</span>
-      <span class="mono row-sub" id="ganttActiveLbl">Sélection : ${esc(selectedStepId || "—")}</span>
-    </div>
-    <div class="gantt-axis">
-      <span>Étape / Moteur</span>
-      <div class="axis-ticks"><span>0s</span><span>${fmtSecs(span * 0.25)}</span><span>${fmtSecs(span * 0.5)}</span><span>${fmtSecs(span * 0.75)}</span><span>${fmtSecs(span)}</span></div>
-      <span style="text-align:right">Tokens · Coût</span>
-    </div>
-    ${lanes}
-  </div>`;
+  const selPos = pos.get(selectedStepId) || pos.get(steps[0].step_id);
+  const ptrPct = selPos ? Math.max(5, Math.min(95, ((selPos.x + selPos.w / 2) / W) * 100)) : 50;
+  const html = `<div class="s2a-stage-scroll"><div class="s2a-stage" style="width:${W}px;height:${H}px">
+    <svg class="s2a-edges" viewBox="0 0 ${W} ${H}">${edges.join("")}</svg>
+    ${nodes}
+  </div></div>`;
+  return { html, ptrPct };
+}
+
+function renderLegendBar() {
+  return `<div class="s2a-legend"><div class="s2a-legend-items"><span><strong class="lg-ok">●</strong> Réussi</span><span><strong class="lg-run">●</strong> En cours</span><span><strong class="lg-err">●</strong> Échec</span><span><strong class="lg-skip">●</strong> Sauté</span><span class="lg-sep">|</span><span><span class="swatch swatch-solid"></span>Écriture</span><span><span class="swatch swatch-tick"></span>Test (Gate)</span><span><span class="swatch swatch-hatch"></span>Vérification</span><span><span class="swatch swatch-amber"></span>Révision corrigée</span></div><span class="mono lg-hint">Survolez une zone pour le détail</span></div>`;
 }
 
 function renderReplayBar(graph, replay, replaySnap) {
   const tl = graph.timeline || [];
   if (!tl.length) return "";
-  const enabled = Boolean(replay && replay.enabled);
-  const idx = replaySnap ? replaySnap.index : Math.max(0, tl.length - 1);
-  const ev = tl[idx] || tl[tl.length - 1];
-  return `<div class="replay-bar">
-    <div class="replay-controls">
-      <button class="btn subtle${!enabled ? " active-pill" : ""}" type="button" id="actLiveBtn">En direct</button>
-      <button class="btn subtle${enabled ? " active-pill" : ""}" type="button" id="actReplayBtn">Replay</button>
-      ${enabled ? `
-        <button class="btn subtle" type="button" id="actPrevBtn" ${idx <= 0 ? "disabled" : ""}>◀</button>
-        <button class="btn subtle" type="button" id="actPlayBtn">${replay.playing ? "⏸ Pause" : "▶ Lire"}</button>
-        <button class="btn subtle" type="button" id="actNextBtn" ${idx >= tl.length - 1 ? "disabled" : ""}>▶</button>
-        <input id="actReplaySlider" class="replay-slider" type="range" min="0" max="${Math.max(0, tl.length - 1)}" value="${idx}" />
-        <span class="mono row-sub">${idx + 1}/${tl.length}</span>
-      ` : `<span class="row-sub">${tl.length} jalons enregistrés</span>`}
-    </div>
-    ${enabled && ev ? `<div class="replay-caption"><span class="act-badge act-st-muted">Chronologie reconstituée</span><span class="mono">${esc(fmtTime(ev.ts))}</span><span>${esc(ev.label)}</span>${ev.estimated ? `<span class="act-badge act-st-warn">estimé</span>` : ""}</div>` : ""}
-  </div>`;
+  const enabled = Boolean(replay && replay.enabled), idx = replaySnap ? replaySnap.index : Math.max(0, tl.length - 1), ev = tl[idx] || tl[tl.length - 1];
+  const ctrls = enabled
+    ? `<button class="btn subtle" type="button" id="actPrevBtn" ${idx <= 0 ? "disabled" : ""}>◀</button><button class="btn subtle" type="button" id="actPlayBtn">${replay.playing ? "⏸ Pause" : "▶ Lire"}</button><button class="btn subtle" type="button" id="actNextBtn" ${idx >= tl.length - 1 ? "disabled" : ""}>▶</button><input id="actReplaySlider" class="replay-slider" type="range" min="0" max="${Math.max(0, tl.length - 1)}" value="${idx}" /><span class="mono row-sub">${idx + 1}/${tl.length}</span>`
+    : `<span class="row-sub">${tl.length} jalons enregistrés</span>`;
+  return `<div class="replay-bar"><div class="replay-controls"><button class="btn subtle${!enabled ? " active-pill" : ""}" type="button" id="actLiveBtn">En direct</button><button class="btn subtle${enabled ? " active-pill" : ""}" type="button" id="actReplayBtn">Replay</button>${ctrls}</div>${enabled && ev ? `<div class="replay-caption"><span class="act-badge act-st-muted">Chronologie reconstituée</span><span class="mono">${esc(fmtTime(ev.ts))}</span><span>${esc(ev.label)}</span>${ev.estimated ? `<span class="act-badge act-st-warn">estimé</span>` : ""}</div>` : ""}</div>`;
 }
 
-function renderStepInspector(graph, step, stepNum, nowTs) {
-  if (!step) return `<div class="empty-card">Cliquez sur un nœud du graphe ou une piste du Gantt.</div>`;
+function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
+  if (!step) return "";
   const ec = step.exit_conditions || {}, convCfg = ec.convergence, cs = step.convergence, ms = step.map, usage = step.usage || {};
   const logo = vendorLogoSvg(step.engine, 16);
   const stepEnd = step.finished_at || (["completed", "failed", "cancelled"].includes(step.state) ? graph.finished_at : null);
+  const isErr = step.state === "failed" || step.state === "cancelled";
+  const gStart = graph.created_at || step.started_at;
+  const durTxt = fmtDuration(step.started_at, stepEnd, nowTs);
+  const rng = relRange(step.started_at, stepEnd, gStart, nowTs);
 
-  let exitHtml = `<div class="insp-box"><div class="insp-sub">Conditions d'entrée &amp; sortie</div>
-    <div class="insp-kv"><span>Dépend de</span><code>${esc((step.depends_on || []).join(", ") || "Racine")}</code></div>
-    <div class="insp-kv"><span>Déclenchement</span><code>${esc(ec.when || "all_succeeded")}${ec.when_outcomes && ec.when_outcomes.length ? ` (${esc(ec.when_outcomes.join(", "))})` : ""}</code></div>
-    <div class="insp-kv"><span>Sur échec graphe</span><code>${esc(ec.on_failure || "stop_dependents")}</code></div>`;
-  if (convCfg) {
-    exitHtml += `<div class="insp-kv"><span>Sortie attendue</span><span><code>approve</code> · max <strong>${esc(convCfg.total_max_iterations)}</strong> it.</span></div>
-      <div class="insp-kv"><span>Issue réelle</span><strong>${esc(outcomeLabelFr(convCfg.actual_outcome))}</strong></div>`;
-    if (convCfg.gate_argv && convCfg.gate_argv.length) exitHtml += `<div class="insp-kv"><span>Gate</span><code class="wrap-code">${esc(convCfg.gate_argv.join(" "))}</code></div>`;
-  }
-  exitHtml += `</div>`;
+  const errHtml = step.error ? `<div class="err-alert">
+    <div class="err-alert-head">▲ Cause de l'échec (${esc(durTxt)}${rng ? ` · ${esc(rng)}` : ""})</div>
+    <div class="err-alert-code">${esc(step.error)}</div>
+  </div>` : "";
+
+  const metaCard = `<div class="s2a-meta-card">
+    <div class="insp-kv"><span class="row-sub">Dépend de</span><strong>${esc((step.depends_on || []).join(", ") || "Racine")}</strong></div>
+    <div class="insp-kv"><span class="row-sub">Condition / Politique</span><code>${esc(ec.when || "all_succeeded")} · ${esc(ec.on_failure || "stop_dependents")}</code></div>
+    <div class="insp-kv"><span class="row-sub">Temps / Tokens / Coût</span><strong class="mono">${esc(durTxt)}${usage.total_tokens ? ` · ${esc(fmtTokens(usage.total_tokens))}` : ""}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}</strong></div>
+    ${convCfg ? `<div class="insp-kv"><span class="row-sub">Convergence</span><span>${esc(outcomeLabelFr(convCfg.actual_outcome))} · max ${esc(convCfg.total_max_iterations)} it.</span></div>` : ""}
+    ${convCfg && convCfg.gate_argv && convCfg.gate_argv.length ? `<div class="insp-kv"><span class="row-sub">Gate</span><code class="wrap-code">${esc(convCfg.gate_argv.join(" "))}</code></div>` : ""}
+  </div>`;
 
   let iterHtml = "";
-  if (cs) {
-    const rows = (cs.iterations || []).map((it) => {
-      const gateStr = it.gate_passed === true ? `gate ✓ (exit ${it.gate_exit_code ?? 0})` : (it.gate_passed === false ? `gate ✕ (exit ${it.gate_exit_code ?? "?"})` : "sans gate");
-      const itEnd = it.finished_at || stepEnd;
+  if (cs && cs.iterations && cs.iterations.length) {
+    const rows = cs.iterations.map((it) => {
+      const gateStr = it.gate_passed === true ? `gate ✓ (${it.gate_exit_code ?? 0})` : (it.gate_passed === false ? `gate ✕ (${it.gate_exit_code ?? "?"})` : "sans gate");
       const verdictLbl = it.verdict || (stepEnd ? (cs.outcome || step.state) : "en cours");
       return `<div class="iter-row">
-        <div class="iter-head"><strong>It. ${esc(it.iteration)}</strong>${it.tier > 0 ? `<span class="act-badge act-st-warn">P${esc(it.tier)}</span>` : ""}<span>${esc(gateStr)}</span><strong>${esc(verdictLbl)}</strong></div>
-        <div class="row-sub">${esc(it.producer_engine || "—")}${it.verifier_engine ? ` → vérif. ${esc(it.verifier_engine)}` : ""} · ${esc(fmtDuration(it.started_at, itEnd, nowTs))}</div>
+        <div class="iter-head"><strong>It. ${esc(it.iteration)}</strong>${it.tier > 0 ? `<span class="act-badge act-st-warn">P${esc(it.tier)}</span>` : ""}<span class="mono">${esc(gateStr)}</span><strong>${esc(verdictLbl)}</strong></div>
+        <div class="row-sub">${esc(it.producer_engine || "—")}${it.verifier_engine ? ` → vérif. ${esc(it.verifier_engine)}` : ""} · ${esc(fmtDuration(it.started_at, it.finished_at || stepEnd, nowTs))}</div>
         ${it.reason ? `<div class="row-sub wrap-text">${esc(it.reason)}</div>` : ""}
       </div>`;
     }).join("");
-    iterHtml = `<div class="insp-box"><div class="insp-sub">Boucle · ${esc(phaseLabelFr(cs.phase))} (${esc(cs.current_iteration)}/${esc(cs.total_max_iterations || cs.max_iterations)})</div>${rows || `<div class="row-sub">Aucune itération enregistrée.</div>`}</div>`;
+    iterHtml = `<div class="insp-box"><div class="insp-sub">Itérations · ${esc(phaseLabelFr(cs.phase))} (${esc(cs.current_iteration)}/${esc(cs.total_max_iterations || cs.max_iterations)})</div>${rows}</div>`;
   }
 
   let mapHtml = "";
@@ -305,48 +326,38 @@ function renderStepInspector(graph, step, stepNum, nowTs) {
   const bbEntries = Object.entries(graph.blackboard || {});
   const bbHtml = bbEntries.length ? `<details class="insp-details" data-det-key="bb-${esc(graph.graph_id)}"><summary>Tableau noir (${bbEntries.length})</summary>${bbEntries.map(([k, e]) => `<div class="bb-row"><div class="iter-head"><code>${esc(k)}</code><span class="row-sub">${esc(e.updated_by_step || "—")} · ${esc(fmtTime(e.updated_at))}</span></div><pre class="log-pre">${esc(JSON.stringify(e.value, null, 2).slice(0, 600))}</pre></div>`).join("")}</details>` : "";
 
-  return `<div class="insp-head">
-      <div class="insp-title"><span class="num-badge selected">${stepNum}</span>${logo}<strong class="wrap-text">${esc(step.step_id)}</strong></div>
-      ${stateBadge(step.state)}
+  const leftCol = errHtml || iterHtml || mapHtml || (step.factual_summary ? `<div class="insp-box"><div class="insp-sub">Résumé factuel</div><div class="wrap-text">${esc(step.factual_summary)}</div></div>` : "");
+  const extraBelow = (errHtml && (iterHtml || mapHtml)) ? `${iterHtml}${mapHtml}` : "";
+
+  return `<section class="s2a-popover${isErr ? " is-err" : ""}">
+    <div class="s2a-pointer" style="left:${ptrPct.toFixed(1)}%"></div>
+    <div class="s2a-pop-head">
+      <div class="s2a-pop-title">
+        ${stateBadge(step.state)}
+        ${logo}
+        <strong class="wrap-text">${stepNumTag(stepNum)} ${esc(step.step_id)}</strong>
+        <span class="mono row-sub">${esc(step.engine || "auto")} · ${esc(step.model || "auto")} · ${esc(step.machine_id || "auto")}</span>
+      </div>
     </div>
-    <div class="insp-grid">
-      <div><span class="row-sub">Moteur / modèle</span><div class="wrap-text">${esc(step.engine || "auto")} · <code class="wrap-code">${esc(step.model || "auto")}</code></div></div>
-      <div><span class="row-sub">Machine / palier</span><div>${esc(step.machine_id || "auto")} · ${esc(step.model_tier || "standard")}</div></div>
-      <div><span class="row-sub">Temps passé</span><div><strong>${esc(fmtDuration(step.started_at, stepEnd, nowTs))}</strong></div></div>
-      <div><span class="row-sub">Tokens / coût</span><div><strong>${usage.total_tokens ? `${esc(fmtTokens(usage.total_tokens))}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}` : "—"}</strong></div></div>
+    <div class="s2a-pop-grid${leftCol ? "" : " single"}">${leftCol}${metaCard}</div>
+    ${extraBelow}
+    <div class="s2a-pop-details">
+      <details class="insp-details" data-det-key="prompt-${esc(step.step_id)}"><summary>Consigne de l'étape</summary><pre class="log-pre">${esc(step.task_prompt_excerpt || "—")}</pre></details>
+      ${step.result_excerpt ? `<details class="insp-details" data-det-key="res-${esc(step.step_id)}"><summary>Résultat de l'étape</summary><pre class="log-pre">${esc(step.result_excerpt)}</pre></details>` : ""}
+      ${bbHtml}
     </div>
-    ${exitHtml}${iterHtml}${mapHtml}
-    ${step.error ? `<div class="insp-err"><strong>Erreur :</strong> ${esc(step.error)}</div>` : ""}
-    <details class="insp-details" data-det-key="prompt-${esc(step.step_id)}"><summary>Voir consigne de l'étape</summary><pre class="log-pre">${esc(step.task_prompt_excerpt || "—")}</pre></details>
-    ${step.result_excerpt ? `<details class="insp-details" data-det-key="res-${esc(step.step_id)}"><summary>Voir extrait du résultat</summary><pre class="log-pre">${esc(step.result_excerpt)}</pre></details>` : ""}
-    ${bbHtml}`;
+  </section>`;
 }
 
 function renderTaskDetail(task, nowTs, railOpen) {
   const logo = vendorLogoSvg(task.engine, 18), usage = task.usage || {};
   const phases = (task.phases || []).map((ph) => `<div class="phase-step ph-${esc(ph.status)}"><strong>${esc(ph.label)}</strong><span>${ph.ts ? esc(fmtTime(ph.ts)) : "—"}</span></div>`).join(`<span class="phase-arrow">→</span>`);
+  const tokStr = usage.total_tokens ? `${esc(fmtTokens(usage.total_tokens))}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}` : "—";
   return `<div class="b3-unified" style="padding:16px">
-    <div class="act-detail-head">
-      <div style="display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap">
-        <button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button>
-        <div>
-          <div class="act-detail-title">${logo} <span>${esc(task.title)}</span></div>
-          <div class="row-sub mono">${esc(task.task_id)}${task.project ? ` · ${esc(task.project)}` : ""}</div>
-        </div>
-      </div>
-      <div class="act-detail-actions">
-        ${stateBadge(task.state)}
-        ${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}
-      </div>
-    </div>
+    <div class="act-detail-head"><div style="display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button><div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span></div><div class="row-sub mono">${esc(task.task_id)}${task.project ? ` · ${esc(task.project)}` : ""}</div></div></div><div class="act-detail-actions">${stateBadge(task.state)}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
     <div class="phase-strip">${phases}</div>
     <div class="row-sub" style="margin-top:6px">Tâche LLM unitaire : phases factuelles et durée écoulée (<strong>${esc(fmtDuration(task.started_at || task.created_at, task.completed_at, nowTs))}</strong>).</div>
-    <div class="insp-grid" style="margin-top:14px">
-      <div><span class="row-sub">Moteur / modèle</span><div>${esc(task.engine || "—")} · <code>${esc(task.model || "—")}</code></div></div>
-      <div><span class="row-sub">Machine / posture</span><div>${esc(task.machine_id || "local")} · ${esc(task.posture || "—")}</div></div>
-      <div><span class="row-sub">Rondes</span><div>Ronde ${esc(task.rounds || 1)}${task.holds_slot && !task.is_active ? " · gardée" : ""}</div></div>
-      <div><span class="row-sub">Tokens / coût</span><div>${usage.total_tokens ? `${esc(fmtTokens(usage.total_tokens))}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}` : "—"}</div></div>
-    </div>
+    <div class="insp-grid" style="margin-top:14px"><div><span class="row-sub">Moteur / modèle</span><div>${esc(task.engine || "—")} · <code>${esc(task.model || "—")}</code></div></div><div><span class="row-sub">Machine / posture</span><div>${esc(task.machine_id || "local")} · ${esc(task.posture || "—")}</div></div><div><span class="row-sub">Rondes</span><div>Ronde ${esc(task.rounds || 1)}${task.holds_slot && !task.is_active ? " · gardée" : ""}</div></div><div><span class="row-sub">Tokens / coût</span><div>${tokStr}</div></div></div>
     ${task.graph_link ? `<div class="insp-box">Sous-tâche rattachée au graphe <code>${esc(task.graph_link.graph_id)}</code> (étape <code>${esc(task.graph_link.step_id)}</code>).</div>` : ""}
     ${task.error ? `<div class="insp-err"><strong>Erreur :</strong> ${esc(task.error)}</div>` : ""}
     <details class="insp-details" data-det-key="tprompt-${esc(task.task_id)}"><summary>Voir consigne envoyée</summary><pre class="log-pre">${esc(task.prompt_excerpt || "—")}</pre></details>
@@ -363,18 +374,13 @@ function applySyncFocus(root, steps, focusId, selectedStepId) {
   for (const el of root.querySelectorAll("[data-flow-node]")) {
     const sid = el.getAttribute("data-flow-node");
     el.classList.toggle("is-hover", Boolean(focusId && sid === focusId));
-    el.classList.toggle("is-dim", Boolean(active && !rel.has(sid)));
-  }
-  for (const el of root.querySelectorAll("[data-gantt-lane]")) {
-    const sid = el.getAttribute("data-gantt-lane");
-    el.classList.toggle("hovered", Boolean(focusId && sid === focusId));
-    el.classList.toggle("dimmed", Boolean(active && !rel.has(sid)));
+    el.classList.toggle("is-dim", Boolean(focusId && !rel.has(sid)));
   }
   for (const el of root.querySelectorAll("[data-edge-from]")) {
     const f = el.getAttribute("data-edge-from"), t = el.getAttribute("data-edge-to");
     const isRel = Boolean(active && (f === active || t === active));
     el.classList.toggle("is-rel", isRel);
-    el.classList.toggle("is-dim", Boolean(active && !isRel));
+    el.classList.toggle("is-dim", Boolean(focusId && !isRel));
   }
 }
 
@@ -393,24 +399,29 @@ export function renderActivityView(ctx) {
   const filters = [["all", "Tout"], ["multi", "Multi-nœuds"], ["active", "En cours"], ["graph", "Graphes"], ["task", "Unitaires"], ["failed", "Échecs"]];
   const engines = ["all", "claude", "codex", "gemini", "antigravity", "cursor"];
   const railHtml = railOpen ? `<aside class="b3-rail">
+    <div class="act-rail-head">
+      <strong>Workflows (${items.length}${summary.total_matched > items.length ? `/${summary.total_matched}` : ""})</strong>
+      <kbd class="kbd">⌘K</kbd>
+    </div>
     <div class="act-search-wrap">
       <input id="actSearchInput" class="act-search" type="search" value="${esc(ctx.query || "")}" placeholder="ID, titre, projet, étape…" autocomplete="off" />
     </div>
     <div class="act-pills">${filters.map(([k, lbl]) => `<button class="btn subtle${ctx.filter === k ? " active-pill" : ""}" type="button" data-act-filter="${k}">${lbl}</button>`).join("")}</div>
     <div class="act-rail-meta">
       <select id="actEngineSelect" class="act-select" aria-label="Filtrer par moteur">${engines.map((e) => `<option value="${e}"${ctx.engineFilter === e ? " selected" : ""}>${e === "all" ? "Tous les moteurs" : e}</option>`).join("")}</select>
-      <span class="row-sub mono">${items.length}${summary.total_matched > items.length ? `/${summary.total_matched}` : ""}</span>
     </div>
     <div class="act-list">${items.map((it) => {
       const sel = ctx.selected && ctx.selected.kind === it.kind && ctx.selected.id === it.id;
-      const logos = (it.engines || []).slice(0, 3).map((e) => vendorLogoSvg(e, 14)).join("");
       const durTxt = it.duration_secs != null ? fmtSecs(it.duration_secs) : fmtDuration(it.created_at, it.finished_at, nowTs);
       const tokTxt = it.tokens_total > 0 ? `${fmtTokens(it.tokens_total)}${it.estimated_cost_usd != null ? ` · ${fmtCost(it.estimated_cost_usd)}` : ""}` : "";
       const progHtml = it.progress && it.progress.mode === "ratio"
-        ? `${segProgressBar(it.progress)}<div class="act-metrics-line"><span>${esc(it.progress.label)}</span><span>⏱ ${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span></div>`
-        : `<div class="act-metrics-line"><span>${esc((it.progress && it.progress.phase_label) || it.state)}</span><span>⏱ ${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span></div>`;
+        ? `${segProgressBar(it.progress)}<div class="act-metrics-line mono"><span>${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span></div>`
+        : `<div class="act-metrics-line mono"><span>${esc((it.progress && it.progress.phase_label) || it.state)} · ${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span></div>`;
+      const metaTag = it.kind === "graph"
+        ? `${(it.progress && it.progress.total) || 1} étapes${it.project ? ` · ${it.project}` : ""}`
+        : `Unitaire${it.project ? ` · ${it.project}` : ""}`;
       return `<button class="act-item${sel ? " selected" : ""}" type="button" data-act-kind="${esc(it.kind)}" data-act-id="${esc(it.id)}">
-        <div class="act-item-top"><span class="act-item-tags"><span class="act-kind-tag ${it.kind === "graph" ? "kind-graph" : "kind-task"}">${it.kind === "graph" ? `${esc((it.progress && it.progress.total) || 1)}n` : "Tâche"}</span>${it.project ? `<span class="row-sub mono">${esc(it.project)}</span>` : ""}${logos}</span>${stateBadge(it.state)}</div>
+        <div class="act-item-top"><span class="row-sub mono">${esc(metaTag)}</span>${stateBadge(it.state)}</div>
         <div class="act-item-title">${esc(it.title)}</div>
         ${progHtml}
       </button>`;
@@ -425,7 +436,6 @@ export function renderActivityView(ctx) {
   }
 
   let centerHtml = `<div class="empty-card">${!railOpen ? `<button class="btn subtle" type="button" id="actToggleRailBtn">⇥ Liste & recherche</button> ` : ""}Sélectionnez un graphe ou une tâche.</div>`;
-  let inspectorHtml = "";
   let graphSteps = [], activeStepId = null;
   const det = ctx.detail;
   if (det && det.kind === "graph" && det.graph) {
@@ -437,32 +447,31 @@ export function renderActivityView(ctx) {
     activeStepId = step ? step.step_id : null;
     const activeStepsCount = graphSteps.filter((s) => ["running", "launching", "waiting_dependencies"].includes(s.state)).length;
     const usage = g.usage || {};
-    const bParts = [];
-    if (g.budget && g.budget.max_total_rounds) bParts.push(`${g.budget_usage ? g.budget_usage.total_rounds_used : 0}/${g.budget.max_total_rounds} r.`);
-    if (g.budget && g.budget.max_frontier_rounds) bParts.push(`${g.budget_usage ? g.budget_usage.frontier_rounds_used : 0}/${g.budget.max_frontier_rounds} fr.`);
+    const { html: graphHtml, ptrPct } = renderS2AGraph(g, graphSteps, activeStepId, replaySnap, nowTs);
+    const detailCard = renderAnchoredDetail(g, step, stepIdx + 1, nowTs, ptrPct);
 
     centerHtml = `<section class="b3-unified">
       <div class="b3-uhead">
-        <div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button>
+        <div class="b3-uhead-left">
+          <button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button>
+          ${stateBadge(g.state)}
+          <div>
             <strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong>
+            <div class="row-sub mono">${esc(g.graph_id)}${g.project ? ` · ${esc(g.project)}` : ""}</div>
           </div>
-          <div class="row-sub mono" style="margin-top:4px">${esc(g.graph_id)}${g.project ? ` · ${esc(g.project)}` : ""} · ⏱ ${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${bParts.length ? ` · Budget ${esc(bParts.join(" / "))}` : ""}${usage.total_tokens ? ` · ${esc(fmtTokens(usage.total_tokens))} tok${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}` : ""}</div>
         </div>
         <div class="act-detail-actions">
-          ${stateBadge(g.state)}
+          <span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>
           ${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}
         </div>
       </div>
-      <div class="b3-flow-zone">
+      <div class="s2a-canvas">
         ${renderReplayBar(g, ctx.replay, replaySnap)}
-        <div class="b3-zone-head"><span class="insp-sub">Flowchart interactif · cliquez ou survolez un nœud</span></div>
-        ${renderFlowchartSvg(g, graphSteps, activeStepId, replaySnap, nowTs)}
+        ${graphHtml}
+        ${renderLegendBar()}
+        ${detailCard}
       </div>
-      ${renderGantt(g, graphSteps, activeStepId, replaySnap, nowTs)}
     </section>`;
-    inspectorHtml = `<aside class="act-inspector">${renderStepInspector(g, step, stepIdx + 1, nowTs)}</aside>`;
   } else if (det && det.kind === "task" && det.task) {
     centerHtml = renderTaskDetail(det.task, nowTs, railOpen);
   }
@@ -472,7 +481,7 @@ export function renderActivityView(ctx) {
   const openDetails = new Set([...root.querySelectorAll("details[open][data-det-key]")].map((d) => d.getAttribute("data-det-key")));
   const prevListScroll = root.querySelector(".act-list") ? root.querySelector(".act-list").scrollTop : 0;
 
-  root.innerHTML = `${errBanner}<div class="b3-grid${railOpen ? "" : " no-rail"}${inspectorHtml ? " with-insp" : ""}">${railHtml}${centerHtml}${inspectorHtml}</div>`;
+  root.innerHTML = `${errBanner}<div class="b3-grid${railOpen ? "" : " no-rail"}">${railHtml}${centerHtml}</div>`;
 
   for (const key of openDetails) {
     const el = root.querySelector(`details[data-det-key="${CSS.escape(key)}"]`);

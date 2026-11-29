@@ -17,6 +17,9 @@ export function renderSettingsView(ctx) {
   const {
     data,
     updatesData,
+    themePref,
+    resolvedTheme,
+    onSetTheme,
     onSaveAutomanaged,
     onSyncFleet,
     onRoutingPreview,
@@ -30,9 +33,27 @@ export function renderSettingsView(ctx) {
   if (banner) banner.classList.add("hidden");
 
   document.getElementById("viewTitle").textContent = "Paramètres Bridget";
+  const pref = themePref || "system";
+  const resLbl = pref === "system" ? (resolvedTheme === "dark" ? "Système · Sombre actif" : "Système · Clair actif") : "";
+  const appearanceHtml = `<section class="settings-card">
+    <div class="machine-head">
+      <div class="machine-title"><h2>Apparence de la console</h2><span class="machine-meta" id="themeResolved">${esc(resLbl)}</span></div>
+      <div class="theme-group" role="radiogroup" aria-label="Apparence" style="min-width:250px">
+        <button class="theme-opt" type="button" role="radio" data-theme-value="system" aria-checked="${pref === "system"}"><span>◐</span><span>Système</span></button>
+        <button class="theme-opt" type="button" role="radio" data-theme-value="light" aria-checked="${pref === "light"}"><span>☀</span><span>Clair</span></button>
+        <button class="theme-opt" type="button" role="radio" data-theme-value="dark" aria-checked="${pref === "dark"}"><span>☾</span><span>Sombre</span></button>
+      </div>
+    </div>
+  </section>`;
+  const bindTheme = () => {
+    for (const b of root.querySelectorAll(".theme-opt")) {
+      b.onclick = () => onSetTheme && onSetTheme(b.getAttribute("data-theme-value"));
+    }
+  };
   if (!data) {
     document.getElementById("viewSummary").textContent = "Chargement des réglages Bridget…";
-    root.innerHTML = `<div class="empty-box">Lecture de la configuration locale et du registre…</div>`;
+    root.innerHTML = `${appearanceHtml}<div class="empty-box">Lecture de la configuration locale et du registre…</div>`;
+    bindTheme();
     return;
   }
 
@@ -252,7 +273,8 @@ export function renderSettingsView(ctx) {
     </section>`;
   }
 
-  root.innerHTML = fleetUpdatesHtml + autoHtml + routingHtml + macHelpHtml;
+  root.innerHTML = appearanceHtml + fleetUpdatesHtml + autoHtml + routingHtml + macHelpHtml;
+  bindTheme();
 
   const fleetDefaultCb = document.getElementById("optFleetAutoDefault");
   if (fleetDefaultCb) {

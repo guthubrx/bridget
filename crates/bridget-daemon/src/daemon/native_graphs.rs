@@ -3255,6 +3255,7 @@ fn graph_summary_item(graph: &NativeGraphRecord) -> Value {
             "waiting": waiting,
             "failed": failed,
             "cancelled": cancelled,
+            "step_states": graph.steps.iter().map(|s| s.state.as_str()).collect::<Vec<_>>(),
             "label": format!("{done}/{total} étapes"),
             "budget_rounds_used": graph.budget_usage.total_rounds_used,
             "budget_max_rounds": graph.budget.as_ref().and_then(|b| b.max_total_rounds),
