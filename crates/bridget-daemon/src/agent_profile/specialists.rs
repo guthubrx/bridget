@@ -298,6 +298,14 @@ impl AgentProfileStore {
         role: &str,
         project: &str,
     ) -> Result<Vec<(SpecialistRecord, bool)>, SpecialistError> {
+        self.specialist_candidates_optional_project(role, Some(project))
+    }
+
+    pub fn specialist_candidates_optional_project(
+        &self,
+        role: &str,
+        project: Option<&str>,
+    ) -> Result<Vec<(SpecialistRecord, bool)>, SpecialistError> {
         let mut q=self.conn.prepare("SELECT s.record_json,r.scope_json,r.official FROM specialist_roles r JOIN specialists s ON s.agent_id=r.agent_id WHERE r.role_id=?1 ORDER BY s.agent_id")?;
         let rows = q.query_map([role], |r| {
             Ok((
@@ -311,7 +319,11 @@ impl AgentProfileStore {
             let (a, b, official) = row?;
             let record: SpecialistRecord = serde_json::from_str(&a)?;
             let scope: SpecialistScope = serde_json::from_str(&b)?;
-            if scope.permits(project) && record.scope.permits(project) {
+            let permitted = match project {
+                Some(p) => scope.permits(p) && record.scope.permits(p),
+                None => true,
+            };
+            if permitted {
                 out.push((record, official));
             }
         }

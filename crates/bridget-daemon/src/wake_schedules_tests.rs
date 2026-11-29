@@ -17,6 +17,11 @@ fn wake158B_groupe1_domaine_ferme_et_bornes() {
         previous_calendar_date: None,
         occurrence: None,
         cancelled_at: None,
+        probe: None,
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        probe_suppressed_count: 0,
     };
     assert!(validate_schedule(&s).is_ok());
     s.label.push('a');
@@ -131,6 +136,11 @@ fn wake158B_groupe2_calendrier_trou_fold_tz_et_date() {
                 previous_calendar_date: None,
                 occurrence: None,
                 cancelled_at: None,
+                probe: None,
+                last_probe_digest: None,
+                last_probe_exit: None,
+                last_probe_at: None,
+                probe_suppressed_count: 0,
             };
             let first = calculate_cadence(&s, now).unwrap();
             assert_eq!(first.due_at, Some(now));
@@ -206,4 +216,126 @@ fn wake158B_groupe2_calendrier_trou_fold_tz_et_date() {
         fingerprints.push(fp.to_string());
     }
     assert_ne!(fingerprints[0], fingerprints[1]);
+}
+
+#[test]
+fn wake_probe_decision_and_backward_compat_deserialization() {
+    use bridget_transport::protocol::{WakeProbeSpec, WakeProbeTrigger};
+
+    // Nonzero : vert => 0 jeton (muet), rouge / timeout / erreur => réveil.
+    assert!(!probe_should_wake(
+        WakeProbeTrigger::Nonzero,
+        None,
+        Some(0),
+        false,
+        None,
+        "d1"
+    ));
+    assert!(probe_should_wake(
+        WakeProbeTrigger::Nonzero,
+        None,
+        Some(1),
+        false,
+        None,
+        "d2"
+    ));
+    assert!(probe_should_wake(
+        WakeProbeTrigger::Nonzero,
+        None,
+        Some(0),
+        true,
+        None,
+        "d3"
+    ));
+    assert!(probe_should_wake(
+        WakeProbeTrigger::Nonzero,
+        None,
+        None,
+        false,
+        Some("probe_spawn_failed"),
+        "d4"
+    ));
+
+    // Change : 1er passage vert enregistre silencieusement la baseline ; identique => muet ; différent => réveil.
+    assert!(!probe_should_wake(
+        WakeProbeTrigger::Change,
+        None,
+        Some(0),
+        false,
+        None,
+        "base"
+    ));
+    assert!(probe_should_wake(
+        WakeProbeTrigger::Change,
+        None,
+        Some(2),
+        false,
+        None,
+        "err-first"
+    ));
+    assert!(!probe_should_wake(
+        WakeProbeTrigger::Change,
+        Some("base"),
+        Some(0),
+        false,
+        None,
+        "base"
+    ));
+    assert!(probe_should_wake(
+        WakeProbeTrigger::Change,
+        Some("base"),
+        Some(0),
+        false,
+        None,
+        "changed"
+    ));
+
+    // Always : réveille toujours.
+    assert!(probe_should_wake(
+        WakeProbeTrigger::Always,
+        Some("base"),
+        Some(0),
+        false,
+        None,
+        "base"
+    ));
+
+    // Rétrocompatibilité JSON : un ancien WakeSchedule sans champs probe se désérialise sans erreur.
+    let legacy_json = serde_json::json!({
+        "schedule_id": uuid::Uuid::new_v4().to_string(),
+        "owner": "agent-1",
+        "owner_project": null,
+        "owner_native": null,
+        "target": { "kind": "self" },
+        "cadence": { "kind": "interval", "seconds": 300 },
+        "label": "legacy",
+        "anchor_at": 100,
+        "next_at": 400,
+        "timezone": "UTC:0",
+        "next_calendar_date": null,
+        "previous_calendar_date": null,
+        "occurrence": null,
+        "cancelled_at": null
+    });
+    let decoded: WakeSchedule = serde_json::from_value(legacy_json).unwrap();
+    assert!(decoded.probe.is_none());
+    assert_eq!(decoded.probe_suppressed_count, 0);
+
+    let mut with_shell = decoded.clone();
+    with_shell.probe = Some(WakeProbeSpec {
+        argv: vec!["bash".into(), "-c".into(), "true".into()],
+        cwd: None,
+        timeout_secs: 10,
+        trigger_on: WakeProbeTrigger::Nonzero,
+    });
+    assert!(validate_schedule(&with_shell).is_err());
+
+    let mut valid_probe = decoded;
+    valid_probe.probe = Some(WakeProbeSpec {
+        argv: vec!["/usr/bin/true".into()],
+        cwd: None,
+        timeout_secs: 10,
+        trigger_on: WakeProbeTrigger::Nonzero,
+    });
+    assert!(validate_schedule(&valid_probe).is_ok());
 }

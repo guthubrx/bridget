@@ -2032,9 +2032,15 @@ fn handle_wake_request(
                 target,
                 cadence,
                 label,
+                probe,
             } => {
                 let label = label.unwrap_or_default();
                 if label.len() > 2048 {
+                    return Err("invalid_request");
+                }
+                if let Some(spec) = probe.as_ref()
+                    && crate::deterministic_gate::validate_wake_probe(spec).is_err()
+                {
                     return Err("invalid_request");
                 }
                 let mut schedule = WakeSchedule {
@@ -2052,6 +2058,11 @@ fn handle_wake_request(
                     previous_calendar_date: None,
                     occurrence: None,
                     cancelled_at: None,
+                    probe,
+                    last_probe_digest: None,
+                    last_probe_exit: None,
+                    last_probe_at: None,
+                    probe_suppressed_count: 0,
                 };
                 // La première échéance d'un intervalle est now+seconds, jamais now.
                 if let bridget_transport::protocol::WakeCadence::Interval { seconds } =
@@ -2745,6 +2756,37 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
             Ok(t) => t,
             Err(_) => continue,
         };
+        // Exécuter l'éventuelle sonde déterministe 0 jeton HORS verrou DaemonState.
+        let probe_eval = if frozen.is_none()
+            && schedule.cancelled_at.is_none()
+            && !owner_closed
+            && cancellation_phase.is_none()
+            && calendar.due_at.is_some()
+            && let Some(probe_spec) = schedule.probe.as_ref()
+        {
+            let paused = {
+                let st = state.lock().recover_poison();
+                crate::referent_control::read(st.store.connection())
+                    .map(|c| c.paused)
+                    .unwrap_or(true)
+            };
+            if paused {
+                None
+            } else {
+                let exec = crate::deterministic_gate::execute_wake_probe(probe_spec);
+                let should_wake = crate::wake_schedules::probe_should_wake(
+                    probe_spec.trigger_on,
+                    schedule.last_probe_digest.as_deref(),
+                    exec.exit_code,
+                    exec.timed_out,
+                    exec.spawn_error.as_deref(),
+                    &exec.digest,
+                );
+                Some((exec, should_wake))
+            }
+        } else {
+            None
+        };
         {
             let st = state.lock().recover_poison();
             if owner_closed {
@@ -2783,11 +2825,59 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                     continue;
                 }
                 if let Some(due) = calendar.due_at {
+                    if let Some((ref exec, false)) = probe_eval {
+                        let _ = st.store.record_wake_probe_suppressed(
+                            &schedule.schedule_id,
+                            schedule.next_at,
+                            &calendar.fingerprint,
+                            &current_tz,
+                            calendar.next_at,
+                            calendar.calendar_date.as_deref(),
+                            calendar.next_calendar_date.as_deref(),
+                            &exec.digest,
+                            exec.exit_code,
+                            now,
+                        );
+                        continue;
+                    }
                     let target_guard = wake_target_guard(&st, &schedule.owner, &schedule.target);
                     let dormant = target_guard == Err("agent_dormant");
                     if target_guard.is_err() && !dormant {
                         continue;
                     }
+                    let body = if let Some((ref exec, true)) = probe_eval {
+                        let mut detail = format!(
+                            "Réveil programmé par {} (sonde déterministe déclenchée)\n{}",
+                            schedule.owner, schedule.label
+                        );
+                        let code_str = if exec.timed_out {
+                            "timeout".to_string()
+                        } else if let Some(ref err) = exec.spawn_error {
+                            err.clone()
+                        } else {
+                            exec.exit_code
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "none".into())
+                        };
+                        detail.push_str(&format!(
+                            "\n[sonde] exit={code_str} · durée={}ms",
+                            exec.duration_ms
+                        ));
+                        if !exec.output_excerpt.is_empty() {
+                            let mut end = exec.output_excerpt.len().min(1500);
+                            while end > 0 && !exec.output_excerpt.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            detail.push_str("\nSortie :\n");
+                            detail.push_str(&exec.output_excerpt[..end]);
+                        }
+                        detail
+                    } else {
+                        format!(
+                            "Réveil programmé par {}\n{}",
+                            schedule.owner, schedule.label
+                        )
+                    };
                     let mut wake = FrozenWake {
                         version: 1,
                         source: WakeSource::Scheduled,
@@ -2800,10 +2890,7 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                         grace_until: due.saturating_add(600),
                         id: format!("wake:{}:{due}", schedule.schedule_id),
                         label: schedule.label.clone(),
-                        body: format!(
-                            "Réveil programmé par {}\n{}",
-                            schedule.owner, schedule.label
-                        ),
+                        body,
                         canonical_bytes: Vec::new(),
                         thread_operation_id: matches!(
                             schedule.target,
@@ -2829,6 +2916,14 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                         ),
                         Ok(true)
                     ) {
+                        if let Some((ref exec, true)) = probe_eval {
+                            let _ = st.store.update_wake_probe_observation(
+                                &schedule.schedule_id,
+                                &exec.digest,
+                                exec.exit_code,
+                                now,
+                            );
+                        }
                         if dormant {
                             // Pas de rattrapage au réveil : cette occurrence est close,
                             // sans émission. La cadence suivante reste programmée.

@@ -14,7 +14,7 @@
 
 use bridget_transport::protocol::{
     GraphDeterministicGate, MAX_GATE_ARG_BYTES, MAX_GATE_ARGV, MAX_GATE_OUTPUT_BYTES,
-    MAX_GATE_TIMEOUT_SECS, MIN_GATE_TIMEOUT_SECS,
+    MAX_GATE_TIMEOUT_SECS, MAX_WAKE_PROBE_TIMEOUT_SECS, MIN_GATE_TIMEOUT_SECS, WakeProbeSpec,
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -507,6 +507,206 @@ pub fn execute_gate_in_dir(
     }
 }
 
+/// Résultat borné d'une sonde déterministe `bridget_wake` (0 jeton LLM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeExecOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub output_excerpt: String,
+    pub digest: String,
+    pub spawn_error: Option<String>,
+}
+
+/// Valide la forme d'une sonde `bridget_wake` (aucun shell, bornes argv/timeout/cwd).
+pub fn validate_wake_probe(probe: &WakeProbeSpec) -> Result<(), String> {
+    if !(1..=MAX_WAKE_PROBE_TIMEOUT_SECS).contains(&probe.timeout_secs) {
+        return Err(format!(
+            "probe.timeout_secs doit être compris entre 1 et {MAX_WAKE_PROBE_TIMEOUT_SECS} secondes."
+        ));
+    }
+    let as_gate = GraphDeterministicGate {
+        argv: probe.argv.clone(),
+        timeout_secs: probe.timeout_secs.max(MIN_GATE_TIMEOUT_SECS),
+    };
+    validate_gate_spec(&as_gate).map_err(|err| err.replace("convergence.gate.", "probe."))?;
+    if let Some(cwd) = probe.cwd.as_deref() {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 4096
+            || !Path::new(trimmed).is_absolute()
+            || trimmed.chars().any(bridget_core::is_disallowed_control)
+            || trimmed.contains('\0')
+        {
+            return Err("probe.cwd doit être un chemin absolu valide (<= 4096 octets).".into());
+        }
+    }
+    Ok(())
+}
+
+/// Exécute une sonde déterministe `bridget_wake` sans shell ni précondition Git,
+/// avec environnement nettoyé, groupe de processus isolé et timeout dur (`<= 60s`).
+pub fn execute_wake_probe(probe: &WakeProbeSpec) -> ProbeExecOutput {
+    let make_digest = |exit_code: Option<i32>,
+                       timed_out: bool,
+                       spawn_error: Option<&str>,
+                       excerpt: &str|
+     -> String {
+        let payload = format!(
+            "probe:{}:{}:{}:{}",
+            exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            timed_out,
+            spawn_error.unwrap_or(""),
+            excerpt
+        );
+        format!("{:x}", Sha256::digest(payload.as_bytes()))
+    };
+
+    if let Err(reason) = validate_wake_probe(probe) {
+        let err = format!("probe_spec_invalid:{reason}");
+        let digest = make_digest(None, false, Some(&err), "");
+        return ProbeExecOutput {
+            exit_code: None,
+            timed_out: false,
+            duration_ms: 0,
+            output_excerpt: String::new(),
+            digest,
+            spawn_error: Some(err),
+        };
+    }
+
+    let started = Instant::now();
+    let mut cmd = Command::new(&probe.argv[0]);
+    cmd.args(&probe.argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = probe.cwd.as_deref() {
+        let dir = Path::new(cwd);
+        if !dir.is_dir() {
+            let err = format!("probe_cwd_missing:{cwd}");
+            let digest = make_digest(None, false, Some(&err), "");
+            return ProbeExecOutput {
+                exit_code: None,
+                timed_out: false,
+                duration_ms: 0,
+                output_excerpt: String::new(),
+                digest,
+                spawn_error: Some(err),
+            };
+        }
+        cmd.current_dir(dir);
+    }
+    sanitize_env_for_gate(&mut cmd);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setpgid(0, 0)` est async-signal-safe (POSIX) et isole la sonde dans un groupe dédié.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let err = format!("probe_spawn_failed:{error}");
+            let digest = make_digest(None, false, Some(&err), "");
+            return ProbeExecOutput {
+                exit_code: None,
+                timed_out: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output_excerpt: String::new(),
+                digest,
+                spawn_error: Some(err),
+            };
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let _out_handle = std::thread::spawn(move || {
+        let res = stdout_pipe
+            .map(|p| drain_bounded(p, MAX_GATE_OUTPUT_BYTES))
+            .unwrap_or_else(|| (Vec::new(), false));
+        let _ = out_tx.send(res);
+    });
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    let _err_handle = std::thread::spawn(move || {
+        let res = stderr_pipe
+            .map(|p| drain_bounded(p, MAX_GATE_OUTPUT_BYTES))
+            .unwrap_or_else(|| (Vec::new(), false));
+        let _ = err_tx.send(res);
+    });
+
+    let child_pid = child.id();
+    let kill_group = || {
+        #[cfg(unix)]
+        {
+            let pgid = child_pid as libc::pid_t;
+            // SAFETY: envoi de SIGKILL au groupe isolé créé par pre_exec.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    };
+
+    let deadline = started + Duration::from_secs(probe.timeout_secs);
+    let mut timed_out = false;
+    let mut wait_error: Option<String> = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                kill_group();
+                break Some(st);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    kill_group();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                wait_error = Some(format!("probe_wait_failed:{error}"));
+                kill_group();
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let pipe_grace = Duration::from_secs(2);
+    let (stdout_bytes, out_trunc) = out_rx.recv_timeout(pipe_grace).unwrap_or_default();
+    let (stderr_bytes, err_trunc) = err_rx.recv_timeout(pipe_grace).unwrap_or_default();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let output_excerpt =
+        format_bounded_output(&stdout_bytes, &stderr_bytes, out_trunc || err_trunc);
+    let exit_code = status.and_then(|s| s.code());
+    let digest = make_digest(exit_code, timed_out, wait_error.as_deref(), &output_excerpt);
+    ProbeExecOutput {
+        exit_code,
+        timed_out,
+        duration_ms,
+        output_excerpt,
+        digest,
+        spawn_error: wait_error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,5 +894,47 @@ mod tests {
         let c = gate_failure_fingerprint(Some(2), false, "fail test_x in 2.91s (450ms)");
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn wake_probe_executes_without_shell_and_computes_stable_digest() {
+        use bridget_transport::protocol::{WakeProbeSpec, WakeProbeTrigger};
+
+        let shell_probe = WakeProbeSpec {
+            argv: vec!["sh".into(), "-c".into(), "echo ok".into()],
+            cwd: None,
+            timeout_secs: 5,
+            trigger_on: WakeProbeTrigger::Nonzero,
+        };
+        assert!(validate_wake_probe(&shell_probe).is_err());
+
+        let ok_probe = WakeProbeSpec {
+            argv: vec!["python3".into(), "-c".into(), "print('ok-probe')".into()],
+            cwd: None,
+            timeout_secs: 10,
+            trigger_on: WakeProbeTrigger::Change,
+        };
+        let first = execute_wake_probe(&ok_probe);
+        let second = execute_wake_probe(&ok_probe);
+        assert_eq!(first.exit_code, Some(0));
+        assert!(!first.timed_out);
+        assert!(first.spawn_error.is_none());
+        assert!(first.output_excerpt.contains("ok-probe"));
+        assert_eq!(first.digest, second.digest);
+
+        let fail_probe = WakeProbeSpec {
+            argv: vec![
+                "python3".into(),
+                "-c".into(),
+                "import sys; print('boom'); sys.exit(2)".into(),
+            ],
+            cwd: None,
+            timeout_secs: 10,
+            trigger_on: WakeProbeTrigger::Nonzero,
+        };
+        let failed = execute_wake_probe(&fail_probe);
+        assert_eq!(failed.exit_code, Some(2));
+        assert!(failed.output_excerpt.contains("boom"));
+        assert_ne!(failed.digest, first.digest);
     }
 }

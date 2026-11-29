@@ -93,6 +93,7 @@ fn lineage_task(task_id: &str, owner: &str, state: &str) -> crate::delegation::T
         ))),
         mission: format!("mission-{task_id}"),
         mission_deadline_at: None,
+        pre_timeout_warned_at: None,
         created_at: 100,
         state: state.into(),
         result: None,

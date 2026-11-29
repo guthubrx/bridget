@@ -28,6 +28,11 @@ fn wake158B_groupe1_sql_limites_physiques_et_annulees() {
         previous_calendar_date: None,
         occurrence: None,
         cancelled_at: None,
+        probe: None,
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        probe_suppressed_count: 0,
     };
     for owner in 0..8 {
         for _ in 0..16 {
@@ -143,6 +148,11 @@ fn wake158B_groupe3_intervalle_gel_restart_et_frontieres() {
         previous_calendar_date: None,
         occurrence: None,
         cancelled_at: None,
+        probe: None,
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        probe_suppressed_count: 0,
     };
     store.create_wake_schedule(&s).unwrap();
     let calc = calculate_cadence(&s, 601).unwrap();

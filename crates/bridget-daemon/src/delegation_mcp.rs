@@ -9,7 +9,8 @@ use bridget_transport::protocol::{
     DEFAULT_ESCALATION_CANDIDATES, DEFAULT_ESCALATION_EXTRA_ITERATIONS, DEFAULT_GATE_TIMEOUT_SECS,
     DEFAULT_GRAPH_MAP_CONCURRENCY, DelegateGraphRequest, DelegateGraphStep, FallbackTarget,
     GraphBudget, GraphConvergenceEscalation, GraphConvergenceLoop, GraphDeterministicGate,
-    GraphFailurePolicy, GraphMapSpec, GraphModelTier, GraphNotifyPolicy, GraphStepCondition,
+    GraphFailurePolicy, GraphMapSpec, GraphModelTier, GraphNotifyPolicy, GraphSpecialistHandoff,
+    GraphStepCondition,
     MAX_CONVERGENCE_ITERATIONS, MAX_ESCALATION_CANDIDATES, MAX_ESCALATION_CANDIDATES_WITHOUT_GATE,
     MAX_ESCALATION_EXTRA_ITERATIONS, MAX_GATE_TIMEOUT_SECS, MAX_GRAPH_BUDGET_DURATION_SECS,
     MAX_GRAPH_BUDGET_FRONTIER_ROUNDS, MAX_GRAPH_BUDGET_ROUNDS, MAX_GRAPH_MAP_CONCURRENCY,
@@ -236,7 +237,7 @@ const AUTO_DELEGATE_ALLOWED_FIELDS: &[&str] = &[
 ];
 
 const GRAPH_LOCAL_REFUSAL_FOOTER: &str = "Refus local avant connexion : cet appel n'a pas été envoyé au serveur et la request_id n'a pas été consommée par cet appel. Corrigez la charge puis relancez ; les autres travaux autorisés suivent leur propre état.";
-const GRAPH_MINIMAL_EXAMPLE: &str = "Exemple minimal : {\"request_id\":\"g-1\",\"steps\":[{\"step_id\":\"impl\",\"delegation\":{\"task\":\"...\",\"cwd\":\"/chemin\"},\"convergence\":{\"verify\":{\"task\":\"...\",\"cwd\":\"/chemin\",\"posture\":\"discovery\"},\"max_iterations\":3,\"stop_on_stagnation\":true}}]}.";
+const GRAPH_MINIMAL_EXAMPLE: &str = "Exemple minimal : {\"request_id\":\"g-1\",\"steps\":[{\"step_id\":\"impl\",\"delegation\":{\"task\":\"...\",\"cwd\":\"/chemin\"},\"convergence\":{\"verify\":{\"task\":\"...\",\"cwd\":\"/chemin\",\"posture\":\"discovery\",\"workspace\":{\"strategy\":\"commit_view\"}},\"gate\":{\"argv\":[\"cargo\",\"test\"],\"timeout_secs\":120},\"max_iterations\":3,\"stop_on_stagnation\":true}}],\"on_complete_handoff\":{\"role_id\":\"...\"}}.";
 
 fn parse_auto_delegate_object(
     raw: &Value,
@@ -1051,6 +1052,10 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         None | Some(Value::Null) => None,
         Some(raw_budget) => Some(parse_graph_budget(raw_budget)?),
     };
+    let on_complete_handoff = match args.get("on_complete_handoff") {
+        None | Some(Value::Null) => None,
+        Some(raw_handoff) => Some(parse_graph_specialist_handoff(raw_handoff)?),
+    };
     let raw_steps = args
         .get("steps")
         .and_then(Value::as_array)
@@ -1315,7 +1320,120 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         on_failure,
         notify_policy,
         budget,
+        on_complete_handoff,
         steps,
+    })
+}
+
+fn parse_graph_specialist_handoff(raw: &Value) -> Result<GraphSpecialistHandoff, ClientError> {
+    let decoded = raw
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object);
+    let value = decoded.as_ref().unwrap_or(raw);
+    let obj = value.as_object().ok_or_else(|| {
+        ClientError::InvalidParams(format!(
+            "on_complete_handoff doit être un objet {{role_id, project_id?, message?, include_blackboard?, include_commits?, on_states?}}. {GRAPH_LOCAL_REFUSAL_FOOTER}"
+        ))
+    })?;
+    for k in obj.keys() {
+        if !matches!(
+            k.as_str(),
+            "role_id"
+                | "project_id"
+                | "message"
+                | "include_blackboard"
+                | "include_commits"
+                | "on_states"
+        ) {
+            return Err(ClientError::InvalidParams(format!(
+                "on_complete_handoff : champ inconnu '{k}'. Champs acceptés : role_id, project_id, message, include_blackboard, include_commits, on_states. {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            )));
+        }
+    }
+    let role_id = obj
+        .get("role_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .ok_or_else(|| {
+            ClientError::InvalidParams(format!(
+                "on_complete_handoff.role_id requis (1..=128 caractères). {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            ))
+        })?
+        .to_string();
+    let project_id = match obj.get("project_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 256 => {
+            Some(s.trim().to_string())
+        }
+        _ => {
+            return Err(ClientError::InvalidParams(format!(
+                "on_complete_handoff.project_id invalide (1..=256 caractères). {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            )));
+        }
+    };
+    let message = match obj.get("message") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 4096 => Some(s.clone()),
+        _ => {
+            return Err(ClientError::InvalidParams(format!(
+                "on_complete_handoff.message invalide (1..=4096 octets). {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            )));
+        }
+    };
+    let include_blackboard = match obj.get("include_blackboard") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        _ => {
+            return Err(ClientError::InvalidParams(format!(
+                "on_complete_handoff.include_blackboard doit être un booléen. {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            )));
+        }
+    };
+    let include_commits = match obj.get("include_commits") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        _ => {
+            return Err(ClientError::InvalidParams(format!(
+                "on_complete_handoff.include_commits doit être un booléen. {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            )));
+        }
+    };
+    let on_states = match obj.get("on_states") {
+        None => vec!["completed".into()],
+        Some(Value::Array(arr)) if !arr.is_empty() && arr.len() <= 4 => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    ClientError::InvalidParams(format!(
+                        "on_complete_handoff.on_states doit contenir des chaînes parmi completed, partial_failure, failed, cancelled. {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                    ))
+                })?;
+                if !matches!(s, "completed" | "partial_failure" | "failed" | "cancelled") {
+                    return Err(ClientError::InvalidParams(format!(
+                        "on_complete_handoff.on_states : état inconnu '{s}' (acceptés : completed, partial_failure, failed, cancelled). {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                    )));
+                }
+                if !out.iter().any(|existing| existing == s) {
+                    out.push(s.to_string());
+                }
+            }
+            out
+        }
+        _ => {
+            return Err(ClientError::InvalidParams(format!(
+                "on_complete_handoff.on_states doit être un tableau non vide (1..=4 états terminaux). {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            )));
+        }
+    };
+    Ok(GraphSpecialistHandoff {
+        role_id,
+        project_id,
+        message,
+        include_blackboard,
+        include_commits,
+        on_states,
     })
 }
 
@@ -1375,7 +1493,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
                 "path":{"type":"string","minLength":1,"maxLength":4096}},"required":["path"],"additionalProperties":false},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_refresh_models","description":"Demande une nouvelle observation des modèles annoncés par Codex sur les serveurs. Aucun login, modèle, profil, droit ou mission modifié. La réponse requested n’atteste pas une lecture terminée : relire ensuite bridget_capabilities et fleet.connection_catalogues. Une demande par serveur au plus toutes les 30 secondes. Un ancien worker reste non vérifié.","inputSchema":{"type":"object","properties":{"machine_id":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}}),
-        json!({"name":"bridget_capabilities","description":"Catalogue natif : providers contient les verdicts locaux sur la machine d’origine ; ces refus ne décrivent pas les serveurs. fleet.options donne les choix distants déclarés pour auto_delegate (machine_id, engine, model). Ces choix ne prouvent ni éligibilité ni authentification : l’admission vérifie la cible, les droits et le dossier. Fonctionne sans T3.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
+        json!({"name":"bridget_capabilities","description":"Catalogue natif : providers contient les verdicts locaux sur la machine d’origine ; ces refus ne décrivent pas les serveurs. fleet.options donne les choix distants déclarés pour auto_delegate (machine_id, engine, model). Filtres optionnels pour réduire la charge : machine_id, engine, compact=true. Ces choix ne prouvent ni éligibilité ni authentification : l’admission vérifie la cible, les droits et le dossier. Fonctionne sans T3.","inputSchema":{"type":"object","properties":{"machine_id":{"type":"string","minLength":1,"maxLength":256,"description":"Filtre optionnel sur une machine précise (ex. cartae)."},"engine":{"type":"string","minLength":1,"maxLength":128,"description":"Filtre optionnel sur un moteur précis (ex. codex, claude, antigravity)."},"compact":{"type":"boolean","default":false,"description":"Si true, retourne une vue synthétique (quelques Ko au lieu du catalogue détaillé complet)."}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_delegate","description":"Crée un enfant Bridget et remet sa mission en un appel natif. Conserver request_id sur retry identique ; tâche, résultat et annulation appartiennent au parent. keep_alive_secs garde l'enfant après la remise pour une nouvelle ronde. Le brief est déclaré par le parent ; sources_not_verified : aucune source citée n'est vérifiée. Le journal peut être lu plus largement que l'enfant ; aucun secret dans le brief. Corps du dossier ≤ 16 Kio, refusé plutôt que tronqué.","inputSchema":{"type":"object","properties":{"quota_fallback_authorized":{"type":"boolean","description":"true seulement après accord humain explicite pour une bascule de moteur ou de compte en cas de quota dans cette mission. Absent/faux : question humaine. Aucun droit ni budget supplémentaire."},"request_id":{"type":"string","minLength":1,"maxLength":128},"agent_type":{"type":"string"},"model":{"type":"string"},"effort":{"type":["string","null"]},"task":{"type":"string","minLength":1,"maxLength":65536},"machine_id":{"type":"string","minLength":1,"maxLength":256,"description":"Machine de destination de la mission. Vérifier les prérequis propres au projet : données externes, accès SSH et outils ne sont pas garantis par le placement du dépôt. Le champ cwd reste le dossier source sur la machine du parent."},"project_id":{"type":"string","minLength":1,"maxLength":256},"cwd":{"type":"string","minLength":1,"description":"Chemin absolu du dossier source sur la machine du parent appelant. Même avec machine_id distant, ne pas fournir le chemin de destination ; Bridget traduit le chemin via le mapping du projet."},"posture":{"type":"string","enum":["discovery","development"],"description":"Omettre pour hériter des droits attestés du parent. discovery réduit à la lecture seule ; avec Claude/GLM, seuls Read, Glob et Grep sont permis, sans WebSearch, WebFetch ni Bash. Ne convient pas à une recherche web. Changer de machine ne lève pas cette limite. development reste borné par les droits du parent."},"reply_timeout":{"type":"integer","minimum":60,"maximum":86400,"description":"Délai de réponse de la mission en secondes (défaut 3600)."},"workspace":workspace_schema,"child_requests":{"type":"string","enum":["deny","forward"],"description":"Remonter les demandes de l’enfant Codex ; absent : deny, politique inchangée."},"keep_alive_secs":{"type":"integer","minimum":60,"maximum":7200,"description":"Durée de garde après la remise du résultat ; absent : aucune garde. La garde conserve une place de flotte ; un ACK ne la libère pas. reply_timeout ne prolonge pas cette garde. Chaque tâche est bornée à huit rondes, première mission comprise ; consulter round_limit et rounds_remaining."},"resume_on_limit":{"type":"boolean","description":"Attendre puis reprendre après une limite d’usage attestée ; absent ou faux : inactif. Au plus 6 h et 2 rondes, même fournisseur."},"brief":brief_schema,"fallback":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object","properties":{"agent_type":{"type":"string","minLength":1},"model":{"type":"string","minLength":1},"effort":{"type":"string","minLength":1}},"required":["agent_type","model"],"additionalProperties":false}}},"required":["request_id","agent_type","model","task","cwd"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"bridget_auto_delegate","description":"Demande une admission de flotte V2. Les axes machine, moteur, connexion, modèle et effort restent indépendants. Omettre agent_type : utiliser engine pour le moteur et, seulement si nécessaire, connection_id issu du catalogue pour une connexion précise. cwd désigne le dossier source sur la machine du parent ; machine_id désigne la destination. expected_base_commit est obligatoire dans un dépôt Git, en worktree ou pour compilation ; hors Git seulement, general/shared peut l’omettre : dossier local sur la machine source, ou dossier distant déjà présent et mappé ; aucun transfert automatique hors Git. La stratégie commit_view exige explicitement posture=discovery et expected_base_commit ; pour écrire, utiliser shared ou worktree avec posture=development. Il exige un SHA complet (40 caractères hexadécimaux (SHA-1)). Conserver request_id au rejeu strict. Un maître sans auto_delegate_v2 refuse explicitement. Après une réponse perdue, conserver le propriétaire, la request_id et l’enveloppe complète. Un rejeu strict retrouve une tâche admise mais peut admettre la mission si elle n’avait jamais été reçue : seulement si le mandat reste valide. guichet_request_status ne consulte pas ces admissions natives. Le placement du dépôt ne transmet ni données externes ni clés ou alias SSH : vérifier ces prérequis sur la destination. Une admission devenue périmée s’annule avec bridget_cancel, kind=admission, id=request_id.","inputSchema":{"type":"object","properties":{"quota_fallback_authorized":{"type":"boolean","description":"true seulement si l’utilisateur a déjà autorisé explicitement le changement de moteur ou de compte en cas de quota pour cette mission. Omettre sinon : une question humaine sera ouverte après un refus fournisseur constaté. Aucun accord n’est déduit du choix automatique initial ; aucun droit ni budget supplémentaire."},"resume_on_limit":{"type":"boolean","default":true,"description":"Attendre puis reprendre automatiquement après une limite de quota attestée (défaut : true ; au plus 6 h et 2 rondes). Passer false pour désactiver."},"request_id":{"type":"string","minLength":1,"maxLength":128},"machine_id":{"type":"string","minLength":1,"maxLength":256,"description":"Machine de destination de la mission. Vérifier les prérequis propres au projet : données externes, accès SSH et outils ne sont pas garantis par le placement du dépôt. Le champ cwd reste le dossier source sur la machine du parent."},"project_id":{"type":"string","minLength":1,"maxLength":256},"engine":{"type":"string","minLength":1,"maxLength":256},"connection_id":{"type":"string","minLength":1,"maxLength":256},"model":{"type":"string","minLength":1,"maxLength":256},"effort":{"type":"string","minLength":1,"maxLength":256,"description":"Optionnel. Doit figurer dans supported_efforts du modèle choisi dans bridget_capabilities (par exemple omis sur antigravity qui le refuse, supporté sur codex et claude ; défaut du profil appliqué si omis)."},"workload":{"type":"string","enum":["general","compilation"],"default":"general"},"expected_base_commit":{"type":"string","minLength":40,"maxLength":40,"pattern":"^[0-9a-fA-F]{40}$","description":"Obligatoire dans un dépôt Git et pour compilation/worktree. Omission permise seulement hors Git en general/shared. SHA source complet : exactement 40 caractères hexadécimaux (SHA-1), jamais un nom de branche. En shared : HEAD source ; en worktree : commit résolu de workspace.base_ref (HEAD si absent)."},"task":{"type":"string","minLength":1,"maxLength":65536},"cwd":{"type":"string","minLength":1,"description":"Chemin absolu du dossier source sur la machine du parent appelant. Même avec machine_id distant, ne pas fournir le chemin de destination ; Bridget traduit le chemin via le mapping du projet."},"posture":{"type":"string","enum":["discovery","development"],"description":"Omettre pour hériter des droits attestés du parent. discovery réduit à la lecture seule ; avec Claude/GLM, seuls Read, Glob et Grep sont permis, sans WebSearch, WebFetch ni Bash. Ne convient pas à une recherche web. Changer de machine ne lève pas cette limite. development reste borné par les droits du parent."},"reply_timeout":{"type":"integer","minimum":60,"maximum":86400,"default":3600,"description":"Durée maximale de chaque ronde en secondes, à partir de sa remise effective. Une nouvelle ronde admise renouvelle ce budget ; un rejeu strict ne le renouvelle pas. Défaut : 3600 (1 h), y compris development. Pour un travail long, fournir par exemple 14400 (4 h), au plus 86400 et dans la limite du parent. Ce délai est distinct de wait_timeout et keep_alive_secs. Fixer la valeur avant la première admission ; ne pas modifier une enveloppe déjà admise au rejeu."},"workspace":workspace_schema,"child_requests":{"type":"string","enum":["deny","forward"]},"keep_alive_secs":{"type":"integer","minimum":60,"maximum":7200,"description":"Durée de garde après la remise du résultat ; absent : aucune garde. La garde conserve une place de flotte ; un ACK ne la libère pas. reply_timeout ne prolonge pas cette garde. Chaque tâche est bornée à huit rondes, première mission comprise ; consulter round_limit et rounds_remaining."},"brief":brief_schema,"urgent":{"type":"boolean"},"deliverable":{"type":"string","minLength":1,"maxLength":128}},"required":["request_id","task","cwd"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"bridget_task_repair_workspace","description":"Répare explicitement le dossier déplacé de sa même tâche distante, après résultat remis. Conserver request_id sur rejeu identique. Aucun tour métier créé. Les pairs ou adaptations non qualifiés refusent sans forçage.","inputSchema":{"type":"object","properties":{"task_id":{"type":"string","minLength":1},"request_id":{"type":"string","minLength":1,"maxLength":128},"target_cwd":{"type":"string","minLength":1,"maxLength":4096},"expected_head":{"type":"string","pattern":"^[0-9a-fA-F]{40}$","minLength":40,"maxLength":40}},"required":["task_id","request_id","target_cwd","expected_head"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
@@ -1385,7 +1503,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
         json!({"name":"bridget_task_wait","description":"Attend le résultat d'une ou plusieurs de ses tâches natives, sans polling ni modification de la remise. Une expiration n'annule aucun enfant. Le message de résultat peut arriver après ce retour.","inputSchema":{"type":"object","properties":{"task_ids":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1}},"wait_timeout":{"type":"integer","minimum":1,"maximum":WAIT_TIMEOUT_MAX_SECS,"default":WAIT_TIMEOUT_DEFAULT_SECS}},"required":["task_ids"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_task_ack","description":"Déclare avoir lu le résultat ou l'échec de ses tâches natives et annule les avis asynchrones encore en attente (native-result-*, native-failure-*) pour éviter tout doublon en fin de tour. Ne modifie ni nettoyage ni rétention. Tout le groupe est refusé sans ACK partiel si une tâche n’est pas prête ; le refus identifie ses task_id, ronde et état après contrôle de propriété du groupe.","inputSchema":{"type":"object","properties":{"task_ids":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1}}},"required":["task_ids"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_task_cancel","description":"Annule sa mission native et sa descendance ; aucune mission d'un autre parent n'est accessible.","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}}),
-        json!({"name":"bridget_delegate_graph","description":"Enchaîne des missions A->B+C avec dépendances, sans ronde de garde. Déclarez 1 à 16 étapes DAG (step_id, depends_on, when/when_outcomes pour replis, model_tier light|standard|frontier, blackboard_reads/blackboard_writes pour partager des clés JSON compactes, delegation au format bridget_auto_delegate), un budget dur optionnel (max_total_rounds, max_frontier_rounds, max_duration_secs) et convergence (verify, gate 0 jeton, escalation, different_provider).","inputSchema":{"type":"object","properties":{"request_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","minLength":1,"maxLength":256},"on_failure":{"type":"string","enum":["stop_dependents","cancel_graph"],"default":"stop_dependents","description":"stop_dependents (défaut, requis avec branches de repli) saute les étapes dépendantes et laisse finir branches indépendantes ou replis ; cancel_graph annule tout le graphe dès le premier échec."},"notify_policy":{"type":"string","enum":["on_graph_done_or_failure","each_step"],"default":"on_graph_done_or_failure","description":"on_graph_done_or_failure (défaut) réveille le parent une seule fois en fin de graphe ; each_step conserve aussi chaque avis intermédiaire."},"budget":{"type":"object","description":"Budget dur optionnel du graphe : max_total_rounds (1..=128), max_frontier_rounds (0..=64), max_duration_secs (30..=86400).","properties":{"max_total_rounds":{"type":"integer","minimum":1,"maximum":128},"max_frontier_rounds":{"type":"integer","minimum":0,"maximum":64},"max_duration_secs":{"type":"integer","minimum":30,"maximum":86400}},"additionalProperties":false},"steps":{"type":"array","minItems":1,"maxItems":16,"items":graph_step_schema}},"required":["request_id","steps"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
+        json!({"name":"bridget_delegate_graph","description":"Enchaîne des missions A->B+C avec dépendances, sans ronde de garde. Déclarez 1 à 16 étapes DAG (step_id, depends_on, when/when_outcomes pour replis, model_tier light|standard|frontier, blackboard_reads/blackboard_writes pour partager des clés JSON compactes, delegation au format bridget_auto_delegate), un budget dur optionnel (max_total_rounds, max_frontier_rounds, max_duration_secs), convergence (verify, gate 0 jeton, escalation, different_provider) et on_complete_handoff (passation automatique vers un spécialiste par role_id).","inputSchema":{"type":"object","properties":{"request_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","minLength":1,"maxLength":256},"on_failure":{"type":"string","enum":["stop_dependents","cancel_graph"],"default":"stop_dependents","description":"stop_dependents (défaut, requis avec branches de repli) saute les étapes dépendantes et laisse finir branches indépendantes ou replis ; cancel_graph annule tout le graphe dès le premier échec."},"notify_policy":{"type":"string","enum":["on_graph_done_or_failure","each_step"],"default":"on_graph_done_or_failure","description":"on_graph_done_or_failure (défaut) réveille le parent une seule fois en fin de graphe ; each_step conserve aussi chaque avis intermédiaire."},"budget":{"type":"object","description":"Budget dur optionnel du graphe : max_total_rounds (1..=128), max_frontier_rounds (0..=64), max_duration_secs (30..=86400).","properties":{"max_total_rounds":{"type":"integer","minimum":1,"maximum":128},"max_frontier_rounds":{"type":"integer","minimum":0,"maximum":64},"max_duration_secs":{"type":"integer","minimum":30,"maximum":86400}},"additionalProperties":false},"on_complete_handoff":{"type":"object","description":"Passation automatique en fin de graphe vers un spécialiste persistant résolu par role_id.","properties":{"role_id":{"type":"string","minLength":1,"maxLength":128},"project_id":{"type":"string","minLength":1,"maxLength":256},"message":{"type":"string","minLength":1,"maxLength":4096},"include_blackboard":{"type":"boolean","default":true},"include_commits":{"type":"boolean","default":true},"on_states":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","enum":["completed","partial_failure","failed","cancelled"]}}},"required":["role_id"],"additionalProperties":false},"steps":{"type":"array","minItems":1,"maxItems":16,"items":graph_step_schema}},"required":["request_id","steps"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"bridget_graph_status","description":"Lit l'état d'un graphe de missions Bridget. Sans effet ni polling obligatoire.","inputSchema":{"type":"object","properties":{"graph_id":{"type":"string","minLength":1,"maxLength":128}},"required":["graph_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_graph_cancel","description":"Annule un graphe de missions Bridget. Stoppe les étapes actives et annule celles en attente.","inputSchema":{"type":"object","properties":{"graph_id":{"type":"string","minLength":1,"maxLength":128}},"required":["graph_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}}),
     ];
@@ -1510,7 +1628,7 @@ fn execute_with_proof(
             "operation",
             "delegation",
         ],
-        "bridget_capabilities" => &[],
+        "bridget_capabilities" => &["machine_id", "engine", "compact"],
         "bridget_delegate" => &[
             "request_id",
             "machine_id",
@@ -1568,6 +1686,7 @@ fn execute_with_proof(
             "on_failure",
             "notify_policy",
             "budget",
+            "on_complete_handoff",
             "steps",
         ],
         "bridget_graph_status" | "bridget_graph_cancel" => &["graph_id"],
@@ -1625,7 +1744,33 @@ fn execute_with_proof(
             NativeDelegationRequest::ReadCommitFile{
                 task_id:args.get("task_id").map(|_|string("task_id")).transpose()?,path}
         },
-        "bridget_capabilities" => NativeDelegationRequest::Catalogue,
+        "bridget_capabilities" => {
+            if let Some(v) = args.get("machine_id")
+                && !v.is_null()
+                && v.as_str().is_none_or(|s| s.trim().is_empty() || s.len() > 256)
+            {
+                return Err(ClientError::InvalidParams(
+                    "machine_id doit être une chaîne non vide (1..=256).".into(),
+                ));
+            }
+            if let Some(v) = args.get("engine")
+                && !v.is_null()
+                && v.as_str().is_none_or(|s| s.trim().is_empty() || s.len() > 128)
+            {
+                return Err(ClientError::InvalidParams(
+                    "engine doit être une chaîne non vide (1..=128).".into(),
+                ));
+            }
+            if let Some(v) = args.get("compact")
+                && !v.is_null()
+                && !v.is_boolean()
+            {
+                return Err(ClientError::InvalidParams(
+                    "compact doit être un booléen.".into(),
+                ));
+            }
+            NativeDelegationRequest::Catalogue
+        }
         "bridget_refresh_models" => NativeDelegationRequest::ProviderCatalogueV1 {refresh:true,machine_id:args.get("machine_id").map(|_|string("machine_id")).transpose()?},
         "bridget_delegate" => NativeDelegationRequest::Delegate {
             machine_id: args
@@ -2153,10 +2298,167 @@ fn execute_with_proof(
                     "interrupt_cooldown_secs":30,"interrupt_cap_per_10min":3,
                     "queue_tool":true
                 });
+                let machine_filter = args
+                    .get("machine_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let engine_filter = args
+                    .get("engine")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let compact = args
+                    .get("compact")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if machine_filter.is_some() || engine_filter.is_some() || compact {
+                    apply_capabilities_filter(&mut result, machine_filter, engine_filter, compact);
+                }
             }
             Ok(result)
         }
         other => unexpected_response(other),
+    }
+}
+
+/// Filtre et/ou compacte la réponse `bridget_capabilities` pour réduire la charge MCP
+/// (de ~300 Ko à quelques Ko selon `machine_id`, `engine`, `compact`).
+pub(crate) fn apply_capabilities_filter(
+    result: &mut Value,
+    machine_id: Option<&str>,
+    engine: Option<&str>,
+    compact: bool,
+) {
+    let matches_machine = |entry: &Value| -> bool {
+        match machine_id {
+            None => true,
+            Some(target) => entry
+                .get("machine_id")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case(target)),
+        }
+    };
+    let matches_engine = |entry: &Value| -> bool {
+        match engine {
+            None => true,
+            Some(target) => entry
+                .get("engine")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.eq_ignore_ascii_case(target))
+                || entry
+                    .get("agent_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.to_ascii_lowercase().contains(&target.to_ascii_lowercase())),
+        }
+    };
+
+    if let Some(fleet) = result.get_mut("fleet").and_then(Value::as_object_mut) {
+        if let Some(options) = fleet.get_mut("options").and_then(Value::as_array_mut) {
+            options.retain(|opt| matches_machine(opt) && matches_engine(opt));
+            if compact {
+                for opt in options.iter_mut() {
+                    if let Some(obj) = opt.as_object() {
+                        let mut slim = serde_json::Map::new();
+                        for key in [
+                            "machine_id",
+                            "engine",
+                            "model",
+                            "connection_id",
+                            "default_effort",
+                            "supported_efforts",
+                        ] {
+                            if let Some(val) = obj.get(key)
+                                && !val.is_null()
+                                && val.as_array().is_none_or(|a| !a.is_empty())
+                            {
+                                slim.insert(key.to_string(), val.clone());
+                            }
+                        }
+                        *opt = Value::Object(slim);
+                    }
+                }
+            }
+        }
+        if let Some(cats) = fleet
+            .get_mut("connection_catalogues")
+            .and_then(Value::as_array_mut)
+        {
+            cats.retain(|cat| matches_machine(cat) && matches_engine(cat));
+            if compact {
+                for cat in cats.iter_mut() {
+                    if let Some(obj) = cat.as_object() {
+                        let announced = obj
+                            .get("model_checks")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|m| {
+                                        m.get("status").and_then(Value::as_str)
+                                            != Some("not_announced")
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or(0);
+                        let mut slim = serde_json::Map::new();
+                        for key in ["machine_id", "engine", "connection_id", "auth", "age_secs"] {
+                            if let Some(val) = obj.get(key)
+                                && !val.is_null()
+                            {
+                                slim.insert(key.to_string(), val.clone());
+                            }
+                        }
+                        slim.insert("announced_models_count".into(), json!(announced));
+                        *cat = Value::Object(slim);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(providers) = result.get_mut("providers").and_then(Value::as_array_mut) {
+        providers.retain(|p| matches_machine(p) && matches_engine(p));
+        if compact {
+            providers.retain(|p| p.get("can_run").and_then(Value::as_bool) == Some(true));
+            for p in providers.iter_mut() {
+                if let Some(obj) = p.as_object() {
+                    let model_names: Vec<String> = obj
+                        .get("models")
+                        .and_then(Value::as_object)
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
+                    *p = json!({
+                        "agent_type": obj.get("agent_type"),
+                        "machine_id": obj.get("machine_id"),
+                        "can_run": true,
+                        "models": model_names,
+                    });
+                }
+            }
+        }
+    }
+
+    if compact && let Some(root) = result.as_object_mut() {
+        root.remove("catalogue_guidance");
+        root.insert(
+            "filtered".into(),
+            json!({
+                "machine_id": machine_id,
+                "engine": engine,
+                "compact": true,
+            }),
+        );
+    } else if (machine_id.is_some() || engine.is_some())
+        && let Some(root) = result.as_object_mut()
+    {
+        root.insert(
+            "filtered".into(),
+            json!({
+                "machine_id": machine_id,
+                "engine": engine,
+                "compact": false,
+            }),
+        );
     }
 }
 
@@ -3348,5 +3650,92 @@ mod workspace_text321_tests {
                 "max_iterations_reached".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn capabilities_filter_and_compact_slashes_payload_size() {
+        let mut raw = json!({
+            "version": 1,
+            "catalogue_guidance": { "long": "x".repeat(1500) },
+            "fleet": {
+                "options": [
+                    { "machine_id": "cartae", "engine": "codex", "model": "gpt-6.2-sol", "connection_id": "codex-cartae", "default_effort": "high", "supported_efforts": ["high"], "entitlement": "unknown", "provenance": "declared", "observed_at": null },
+                    { "machine_id": "cartae", "engine": "claude", "model": "claude-sonnet-5-5", "connection_id": "claude-cartae", "default_effort": null, "supported_efforts": [] },
+                    { "machine_id": "ksstore", "engine": "codex", "model": "gpt-6-sol", "connection_id": "codex-ks" }
+                ],
+                "connection_catalogues": [
+                    {
+                        "machine_id": "cartae",
+                        "engine": "codex",
+                        "connection_id": "codex-cartae",
+                        "auth": "reported_present",
+                        "age_secs": 12,
+                        "model_check_guidance": { "a": "y".repeat(2000) },
+                        "model_checks": [
+                            { "model": "gpt-6.2-sol", "status": "announced_access_unverified" },
+                            { "model": "old-model", "status": "not_announced" }
+                        ]
+                    },
+                    {
+                        "machine_id": "ksstore",
+                        "engine": "codex",
+                        "connection_id": "codex-ks",
+                        "auth": "reported_present",
+                        "age_secs": 40,
+                        "model_check_guidance": { "a": "z".repeat(2000) },
+                        "model_checks": []
+                    }
+                ]
+            },
+            "providers": [
+                { "agent_type": "codex-pro", "machine_id": "cartae", "can_run": true, "models": { "gpt-6.2-sol": { "efforts": ["high"] } }, "constraints": [] },
+                { "agent_type": "broken-glm", "machine_id": "cartae", "can_run": false, "models": {} }
+            ]
+        });
+        let before = serde_json::to_string(&raw).unwrap().len();
+        apply_capabilities_filter(&mut raw, Some("cartae"), Some("codex"), true);
+        let after = serde_json::to_string(&raw).unwrap().len();
+        assert!(after * 5 < before, "before={before} after={after}");
+        assert_eq!(raw["fleet"]["options"].as_array().unwrap().len(), 1);
+        assert_eq!(raw["fleet"]["options"][0]["model"], "gpt-6.2-sol");
+        assert_eq!(raw["fleet"]["connection_catalogues"].as_array().unwrap().len(), 1);
+        assert_eq!(raw["fleet"]["connection_catalogues"][0]["announced_models_count"], 1);
+        assert!(raw.get("catalogue_guidance").is_none());
+        assert_eq!(raw["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(raw["filtered"]["compact"], true);
+    }
+
+    #[test]
+    fn delegate_graph_parses_and_validates_specialist_handoff() {
+        let parsed = parse_delegate_graph(&json!({
+            "request_id": "g-handoff-1",
+            "on_complete_handoff": {
+                "role_id": "responsable-mise-en-production-opus2d",
+                "message": "Publier le lot validé sur Cartae",
+                "include_blackboard": true,
+                "include_commits": true
+            },
+            "steps": [
+                { "step_id": "build", "delegation": { "task": "build", "cwd": "/tmp" } }
+            ]
+        }))
+        .expect("on_complete_handoff valide");
+        let handoff = parsed.on_complete_handoff.expect("handoff présent");
+        assert_eq!(handoff.role_id, "responsable-mise-en-production-opus2d");
+        assert_eq!(handoff.on_states, vec!["completed".to_string()]);
+        assert!(handoff.include_blackboard);
+        assert!(handoff.include_commits);
+
+        assert!(parse_delegate_graph(&json!({
+            "request_id": "g-handoff-bad",
+            "on_complete_handoff": {
+                "role_id": "role-x",
+                "on_states": ["unknown_state"]
+            },
+            "steps": [
+                { "step_id": "build", "delegation": { "task": "build", "cwd": "/tmp" } }
+            ]
+        }))
+        .is_err());
     }
 }

@@ -1126,6 +1126,7 @@ fn tache_enregistree(
         child_instance: None,
         mission: Uuid::new_v4().to_string(),
         mission_deadline_at: None,
+        pre_timeout_warned_at: None,
         created_at: unix_timestamp(),
         state: "queued".into(),
         result: None,
