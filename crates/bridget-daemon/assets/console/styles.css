@@ -41,7 +41,8 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas
 .sidebar.expanded { align-items: stretch; padding: 14px 12px; gap: 10px; }
 .brand { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 6px; }
 .sidebar.expanded .brand { justify-content: flex-start; padding: 0 4px; }
-.brand-mark { width: 30px; height: 30px; border-radius: 6px; background: linear-gradient(135deg, #0ea5e9, #2563eb); display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 14px; flex-shrink: 0; }
+.brand-mark { width: 34px; height: 34px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border); display: grid; place-items: center; flex-shrink: 0; }
+.brand-logo { width: 22px; height: 22px; display: block; }
 .brand-text { display: flex; align-items: center; gap: 5px; font-weight: 700; font-size: 14px; white-space: nowrap; }
 .brand-sep, .brand-section { color: var(--muted); font-weight: 500; }
 .nav-txt { display: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -104,6 +105,11 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas
 .btn.primary:hover:not(:disabled) { background: var(--accent); color: var(--accent-fg); opacity: 0.9; }
 .btn.subtle { background: transparent; border-color: transparent; color: var(--muted); padding: 4px 8px; }
 .btn.subtle:hover:not(:disabled) { color: var(--text); background: var(--surface-hover); }
+.refresh-btn { background: linear-gradient(135deg, #005bfc, #2c8aff); color: #fff; border-color: #1c72ff; font-weight: 600; box-shadow: 0 2px 10px rgba(0, 91, 252, 0.28); gap: 7px; padding: 6px 13px; }
+.refresh-btn:hover:not(:disabled) { background: linear-gradient(135deg, #146bff, #40a2fc); box-shadow: 0 4px 14px rgba(0, 91, 252, 0.36); }
+.refresh-ico { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; transition: transform 0.28s ease; }
+.refresh-btn:hover:not(:disabled) .refresh-ico { transform: rotate(90deg); }
+.refresh-btn:disabled .refresh-ico { animation: spin 0.75s linear infinite; }
 
 .alert-banner, .feedback { margin-top: 16px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--warn-border); background: var(--warn-bg); color: var(--text); display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
 .feedback.ok { background: var(--ok-bg); border-color: var(--ok-border); }
