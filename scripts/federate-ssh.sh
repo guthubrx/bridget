@@ -735,13 +735,16 @@ federation_deactivate() {
 }
 
 federation_remove() {
+  local local_only=${1:-false}
   federation_set_install_paths
   [[ -d "$install_dir" && ! -L "$install_dir" && -f "$service_path" && ! -L "$service_path" ]] || federation_fail "liaison inconnue : $label"
   federation_validate_install
   receipt_self_hash=$(federation_hash "$receipt_path")
   federation_deactivate
-  federation_connection
-  federation_remote_preflight remove
+  if [[ "$local_only" != true ]]; then
+    federation_connection
+    federation_remote_preflight remove
+  fi
   if [[ "$direction" == to-master && ( -e "$socket" || -L "$socket" ) ]]; then
     federation_recover_socket "$root" "$socket"
   fi
@@ -753,23 +756,30 @@ federation_remove() {
   local mux_sock
   for mux_sock in "$install_dir"/m[0-9]*.sock; do
     [[ -S "$mux_sock" ]] || continue
-    ssh "${ssh_args[@]}" -o "ControlPath=$mux_sock" -O exit "$target" >/dev/null 2>&1 || true
+    if [[ "$local_only" != true ]]; then
+      ssh "${ssh_args[@]}" -o "ControlPath=$mux_sock" -O exit "$target" >/dev/null 2>&1 || true
+    fi
     rm -f -- "$mux_sock"
   done
   rmdir "$logs_dir" || federation_fail "répertoire de logs non vide : $logs_dir"
   rmdir "$install_dir" || federation_fail "installation contient des fichiers étrangers : $install_dir"
-  printf 'Liaison [%s] retirée ; clés SSH et données Bridget conservées.\n' "$label" >&2
+  if [[ "$local_only" == true ]]; then
+    printf 'Liaison [%s] retirée localement (sans contact SSH) ; clés SSH et données Bridget conservées.\n' "$label" >&2
+  else
+    printf 'Liaison [%s] retirée ; clés SSH et données Bridget conservées.\n' "$label" >&2
+  fi
 }
 
 federation_cli_usage() {
   printf '%s\n' \
     'Usage: bridget federate ssh://[utilisateur@]hôte[:port] [-p PORT] [OPTIONS]' \
     '       bridget federate status [--label NOM]' \
-    '       bridget federate remove [ssh://[utilisateur@]hôte[:port]] [--label NOM] [-p PORT]' \
+    '       bridget federate remove [ssh://[utilisateur@]hôte[:port]] [--label NOM] [-p PORT] [--local-only]' \
     '       bridget federate --help' \
     'Options de nouvelle liaison : --label --user --identity --known-hosts --root --socket' \
     '                               --remote-root --remote-socket [--direction from-master|to-master]' \
     'Sans --direction : nouvelle liaison from-master ; liaison existante conservée et direction affichée.' \
+    '--local-only (remove uniquement) : purge le service et les fichiers attestés locaux sans contacter le serveur en SSH.' \
     'Le port vaut 22 par défaut. Un port URL et -p doivent être identiques.' \
     'Les questions interactives exigent stdin ET stdout sur un terminal.'
 }
@@ -829,7 +839,13 @@ PY
 federation_cli_parse_options() {
   cli_label= cli_user= cli_port= cli_identity= cli_known_hosts=
   cli_root= cli_socket= cli_remote_root= cli_remote_socket= cli_direction=
+  cli_local_only=false
   while (( $# )); do
+    if [[ "$1" == --local-only ]]; then
+      cli_local_only=true
+      shift
+      continue
+    fi
     case "$1" in
       -p|--port|--label|--user|--identity|--known-hosts|--root|--socket|--remote-root|--remote-socket|--direction)
         (( $# >= 2 )) || federation_fail "valeur absente pour $1" ;;
@@ -1073,7 +1089,7 @@ federation_cli_remove() {
       federation_fail "remove sans destination accepte seulement --label"
     for (( cli_selected=0; cli_selected<cli_install_count; cli_selected++ )); do
       [[ "${cli_install_labels[$cli_selected]}" == "$cli_label" ]] || continue
-      label=$cli_label; federation_remove; return
+      label=$cli_label; federation_remove "$cli_local_only"; return
     done
     federation_fail "liaison inconnue : $cli_label"
   fi
@@ -1090,13 +1106,13 @@ federation_cli_remove() {
     IFS= read -r answer || federation_fail "confirmation interrompue"
     [[ "$answer" == oui ]] || federation_fail "retrait annulé"
   fi
-  federation_remove
+  federation_remove "$cli_local_only"
 }
 
 federation_cli_resume() {
   [[ -n "$cli_label" && -z "$cli_destination" ]] ||
     federation_fail "resume exige --label NOM, sans nouvelle destination"
-  [[ -z "$cli_user$cli_port$cli_identity$cli_known_hosts$cli_root$cli_socket$cli_remote_root$cli_remote_socket$cli_direction" ]] ||
+  [[ -z "$cli_user$cli_port$cli_identity$cli_known_hosts$cli_root$cli_socket$cli_remote_root$cli_remote_socket$cli_direction" && "$cli_local_only" != true ]] ||
     federation_fail "resume accepte seulement --label ; les paramètres attestés restent conservés"
   label=$cli_label
   federation_resume
@@ -1114,14 +1130,17 @@ federation_cli() {
   if [[ "$operation" != status && -n ${1:-} && ${1:-} != -* ]]; then cli_destination=$1; shift; fi
   if [[ "$operation" == status ]]; then
     federation_cli_parse_options "$@"
-    [[ -z "$cli_user$cli_port$cli_identity$cli_known_hosts$cli_root$cli_socket$cli_remote_root$cli_remote_socket" ]] ||
+    [[ -z "$cli_user$cli_port$cli_identity$cli_known_hosts$cli_root$cli_socket$cli_remote_root$cli_remote_socket" && "$cli_local_only" != true ]] ||
       federation_fail "status accepte seulement --label"
     federation_cli_status_all
     return
   fi
   federation_cli_parse_options "$@"
   case "$operation" in
-    connect) [[ -n "$cli_destination" ]] || federation_fail "destination attendue : ssh://[utilisateur@]hôte"; federation_cli_connect ;;
+    connect)
+      [[ "$cli_local_only" != true ]] || federation_fail "--local-only est réservé à remove"
+      [[ -n "$cli_destination" ]] || federation_fail "destination attendue : ssh://[utilisateur@]hôte"
+      federation_cli_connect ;;
     remove) federation_cli_remove ;;
     resume) federation_cli_resume ;;
   esac
@@ -1154,9 +1173,16 @@ federation_main() {
     run) federation_parse_link_args true "$@"; federation_run strict ;;
     install) federation_install "$@" ;;
     status|remove)
-      [[ ${1:-} == --label && -n ${2:-} && $# == 2 ]] || federation_fail "usage : $action --label NAME"
-      label=$2
-      if [[ "$action" == status ]]; then federation_status; else federation_remove; fi
+      if [[ "$action" == remove && ${1:-} == --label && -n ${2:-} && ${3:-} == --local-only && $# == 3 ]]; then
+        label=$2; federation_remove true
+      elif [[ ${1:-} == --label && -n ${2:-} && $# == 2 ]]; then
+        label=$2
+        if [[ "$action" == status ]]; then federation_status; else federation_remove false; fi
+      elif [[ "$action" == remove ]]; then
+        federation_fail "usage : remove --label NAME [--local-only]"
+      else
+        federation_fail "usage : status --label NAME"
+      fi
       ;;
     service-run|stream-run)
       [[ ${1:-} == --config && -n ${2:-} && $# == 2 ]] || federation_fail "usage interne invalide"
