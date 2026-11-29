@@ -196,21 +196,65 @@ fn is_legacy_alias_connection(connection_id: &str) -> bool {
         || connection_id.ends_with("-models62")
 }
 
+/// Filtre les modèles candidats à l'auto-référencement pour éviter qu'un catalogue
+/// tiers pléthorique (ex. Cursor qui expose 250+ variantes `-fast`/`-thinking` de
+/// modèles déjà disponibles sur leurs moteurs natifs) ne sature `MAX_ROUTING_CANDIDATES`.
+fn is_automanaged_model_eligible(engine: &str, model: &str) -> bool {
+    if engine == "cursor" {
+        return model == "auto"
+            || (model.starts_with("composer-") && !model.ends_with("-fast"));
+    }
+    true
+}
+
+fn engine_sync_priority(engine: &str) -> u8 {
+    match engine {
+        "codex" => 0,
+        "claude" => 1,
+        "antigravity" => 2,
+        "cursor" => 3,
+        _ => 4,
+    }
+}
+
 /// Fusionne de manière strictement additive les nouveaux modèles annoncés dans un objet
-/// JSON `agents.json` (sans jamais retirer ni modifier un modèle déjà déclaré).
+/// JSON `agents.json` (sans jamais retirer ni modifier un modèle déjà déclaré),
+/// en respectant le plafond `MAX_ROUTING_CANDIDATES` avec priorité aux moteurs natifs.
 /// Retourne les modèles ajoutés par `connection_id`.
 pub(crate) fn merge_discovered_models_into_registry_value(
     value: &mut Value,
     discovered_by_connection: &BTreeMap<String, Vec<DiscoveredModel>>,
 ) -> BTreeMap<String, Vec<String>> {
     let mut added_by_conn: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let Some(connections) = value
+    let Some(mut connections) = value
         .pointer("/routing_policy/connections")
         .and_then(Value::as_array)
         .cloned()
     else {
         return added_by_conn;
     };
+    connections.sort_by(|a, b| {
+        let ea = a.get("engine").and_then(Value::as_str).unwrap_or("");
+        let eb = b.get("engine").and_then(Value::as_str).unwrap_or("");
+        let ca = a.get("connection_id").and_then(Value::as_str).unwrap_or("");
+        let cb = b.get("connection_id").and_then(Value::as_str).unwrap_or("");
+        engine_sync_priority(ea)
+            .cmp(&engine_sync_priority(eb))
+            .then_with(|| ca.cmp(cb))
+    });
+
+    let mut current_candidates: usize = value
+        .pointer("/routing_policy/model_catalog")
+        .and_then(Value::as_object)
+        .map(|catalog| {
+            catalog
+                .values()
+                .filter_map(Value::as_array)
+                .map(Vec::len)
+                .sum()
+        })
+        .unwrap_or(0);
+    let max_candidates = crate::decision_service::MAX_ROUTING_CANDIDATES;
 
     let mut any_change = false;
     for conn in &connections {
@@ -251,6 +295,9 @@ pub(crate) fn merge_discovered_models_into_registry_value(
 
         let mut added_here = Vec::new();
         for item in discovered {
+            if !is_automanaged_model_eligible(engine, &item.model) {
+                continue;
+            }
             if !catalogue_token(&item.model) {
                 continue;
             }
@@ -263,6 +310,19 @@ pub(crate) fn merge_discovered_models_into_registry_value(
                 .filter(|d| item.supported_efforts.iter().any(|e| e == d))
                 .map(str::to_string)
                 .or_else(|| item.supported_efforts.first().cloned());
+
+            // Vérifier le budget avant d'ajouter une nouvelle entrée dans `model_catalog`.
+            let needs_catalog_slot = value
+                .pointer(&format!("/routing_policy/model_catalog/{cid}"))
+                .and_then(Value::as_array)
+                .is_some_and(|catalog| {
+                    !catalog
+                        .iter()
+                        .any(|m| m.get("model").and_then(Value::as_str) == Some(item.model.as_str()))
+                });
+            if needs_catalog_slot && current_candidates >= max_candidates {
+                continue;
+            }
 
             // 1. Ajouter dans `agents.<agent_type>.capabilities.models` si absent.
             let mut touched = false;
@@ -279,28 +339,25 @@ pub(crate) fn merge_discovered_models_into_registry_value(
             }
 
             // 2. Ajouter dans `routing_policy.model_catalog.<cid>` si absent.
-            if let Some(catalog) = value
-                .pointer_mut(&format!("/routing_policy/model_catalog/{cid}"))
-                .and_then(Value::as_array_mut)
+            if needs_catalog_slot
+                && let Some(catalog) = value
+                    .pointer_mut(&format!("/routing_policy/model_catalog/{cid}"))
+                    .and_then(Value::as_array_mut)
             {
-                let already = catalog
-                    .iter()
-                    .any(|m| m.get("model").and_then(Value::as_str) == Some(item.model.as_str()));
-                if !already {
-                    let provenance = if engine == "codex" {
-                        "codex_model_list"
-                    } else {
-                        "declared"
-                    };
-                    catalog.push(json!({
-                        "model": item.model,
-                        "supported_efforts": item.supported_efforts,
-                        "default_effort": valid_default,
-                        "provenance": provenance,
-                        "observed_at": now_secs()
-                    }));
-                    touched = true;
-                }
+                let provenance = if engine == "codex" {
+                    "codex_model_list"
+                } else {
+                    "declared"
+                };
+                catalog.push(json!({
+                    "model": item.model,
+                    "supported_efforts": item.supported_efforts,
+                    "default_effort": valid_default,
+                    "provenance": provenance,
+                    "observed_at": now_secs()
+                }));
+                current_candidates += 1;
+                touched = true;
             }
 
             if touched {
@@ -421,16 +478,18 @@ fn collect_discovered_models(
                 if def.antigravity_home.is_some() {
                     continue;
                 }
+                let cmd = resolve_local_probe_command(&def.command);
                 let models = probed_agy_cmds
-                    .entry(def.command.clone())
-                    .or_insert_with(|| probe_local_agy_models(&def.command));
+                    .entry(cmd.clone())
+                    .or_insert_with(|| probe_local_agy_models(&cmd));
                 if !models.is_empty() {
                     by_conn.insert(conn.connection_id.clone(), models.clone());
                 }
             } else if conn.engine == "cursor" {
+                let cmd = resolve_local_probe_command(&def.command);
                 let models = probed_cursor_cmds
-                    .entry(def.command.clone())
-                    .or_insert_with(|| probe_local_cursor_models(&def.command));
+                    .entry(cmd.clone())
+                    .or_insert_with(|| probe_local_cursor_models(&cmd));
                 if !models.is_empty() {
                     by_conn.insert(conn.connection_id.clone(), models.clone());
                 }
@@ -445,10 +504,16 @@ fn collect_discovered_models(
                 {
                     continue;
                 }
-                let key = (def.command.clone(), def.claude_config_dir.clone());
-                let models = probed_claude_cmds.entry(key).or_insert_with(|| {
-                    probe_local_claude_models(&def.command, def.claude_config_dir.as_deref())
-                });
+                let cmd = resolve_local_probe_command(&def.command);
+                let cfg_dir = def
+                    .claude_config_dir
+                    .as_deref()
+                    .filter(|p| Path::new(p).exists())
+                    .map(str::to_string);
+                let key = (cmd.clone(), cfg_dir.clone());
+                let models = probed_claude_cmds
+                    .entry(key)
+                    .or_insert_with(|| probe_local_claude_models(&cmd, cfg_dir.as_deref()));
                 if !models.is_empty() {
                     by_conn.insert(conn.connection_id.clone(), models.clone());
                 }
@@ -457,6 +522,25 @@ fn collect_discovered_models(
     }
 
     by_conn
+}
+
+/// Résout un binaire local équivalent si la définition d'une connexion distante
+/// porte un chemin d'un autre OS (ex. `/Users/moi/.local/bin/claude` vu depuis Linux `cartae`).
+fn resolve_local_probe_command(declared: &str) -> String {
+    let p = Path::new(declared);
+    if p.exists() {
+        return declared.to_string();
+    }
+    let Some(base) = p.file_name().and_then(|n| n.to_str()) else {
+        return declared.to_string();
+    };
+    if let Ok(home) = std::env::var("HOME") {
+        let local_bin = PathBuf::from(home).join(".local").join("bin").join(base);
+        if local_bin.exists() {
+            return local_bin.to_string_lossy().into_owned();
+        }
+    }
+    base.to_string()
 }
 
 /// Analyse la sortie NDJSON de `claude --input-format stream-json --output-format stream-json --verbose --print`
@@ -978,6 +1062,11 @@ pub(crate) fn execute_sync(
             .map(|p| sync_one_registry(p, &discovered, dry_run))
             .collect();
         state.last_model_sync_at = Some(now);
+        if let Some(failed) = state.model_results.iter().find(|r| {
+            !matches!(r.status.as_str(), "updated" | "up_to_date" | "dry_run")
+        }) {
+            state.last_error = Some(format!("{}: {}", failed.registry_path, failed.status));
+        }
     }
     if !dry_run {
         save_state(&state)?;
@@ -1343,5 +1432,96 @@ mod tests {
             vec!["low", "medium", "high", "xhigh", "max"]
         );
         assert_eq!(fable.default_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn cursor_third_party_flood_does_not_block_codex_autodiscovery_or_hit_candidate_limit() {
+        let mut reg = json!({
+            "agents": {
+                "codex": {
+                    "command": "/usr/local/bin/codex",
+                    "args": ["app-server"],
+                    "protocol": "codex_app_server",
+                    "capabilities": {
+                        "execution_paths": ["codex_app_server"],
+                        "models": { "gpt-6.1-sol": {"efforts": ["high"]} }
+                    }
+                },
+                "cursor": {
+                    "command": "/usr/local/bin/cursor-agent",
+                    "args": [],
+                    "protocol": "acp",
+                    "capabilities": {
+                        "execution_paths": ["acp"],
+                        "models": { "auto": {"efforts": []} }
+                    }
+                }
+            },
+            "routing_policy": {
+                "version": 2,
+                "revision": 1,
+                "enabled": true,
+                "connections": [
+                    {"connection_id": "cursor-mac", "machine_id": "mac", "engine": "cursor", "agent_type": "cursor", "enabled": true},
+                    {"connection_id": "codex-ksstore", "machine_id": "ksstore", "engine": "codex", "agent_type": "codex", "enabled": true}
+                ],
+                "model_catalog": {
+                    "cursor-mac": [
+                        {"model": "auto", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": null}
+                    ],
+                    "codex-ksstore": [
+                        {"model": "gpt-6.1-sol", "supported_efforts": ["high"], "default_effort": "high", "provenance": "codex_model_list", "observed_at": 100}
+                    ]
+                }
+            }
+        });
+
+        let mut cursor_models = vec![
+            DiscoveredModel { model: "auto".into(), supported_efforts: vec![], default_effort: None },
+            DiscoveredModel { model: "composer-2.5".into(), supported_efforts: vec![], default_effort: None },
+            DiscoveredModel { model: "composer-2.5-fast".into(), supported_efforts: vec![], default_effort: None },
+        ];
+        for i in 0..300 {
+            cursor_models.push(DiscoveredModel {
+                model: format!("gpt-5.6-variant-{i}-fast"),
+                supported_efforts: vec![],
+                default_effort: None,
+            });
+        }
+        let mut discovered = BTreeMap::new();
+        discovered.insert("cursor-mac".to_string(), cursor_models);
+        discovered.insert(
+            "codex-ksstore".to_string(),
+            vec![
+                DiscoveredModel {
+                    model: "gpt-6.2-astra".into(),
+                    supported_efforts: vec!["high".into()],
+                    default_effort: Some("high".into()),
+                },
+                DiscoveredModel {
+                    model: "gpt-6.2-sol".into(),
+                    supported_efforts: vec!["high".into()],
+                    default_effort: Some("high".into()),
+                },
+            ],
+        );
+
+        let added = merge_discovered_models_into_registry_value(&mut reg, &discovered);
+        assert_eq!(
+            added.get("codex-ksstore"),
+            Some(&vec!["gpt-6.2-astra".to_string(), "gpt-6.2-sol".to_string()])
+        );
+        // Cursor n'ajoute que `composer-2.5` (jamais `-fast` ni les 300 variantes tierces).
+        assert_eq!(
+            added.get("cursor-mac"),
+            Some(&vec!["composer-2.5".to_string()])
+        );
+        let total: usize = reg["routing_policy"]["model_catalog"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_array().unwrap().len())
+            .sum();
+        assert!(total <= crate::decision_service::MAX_ROUTING_CANDIDATES);
     }
 }
