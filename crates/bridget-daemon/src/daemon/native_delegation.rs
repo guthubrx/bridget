@@ -14127,8 +14127,11 @@ pub(super) fn authorize_retained_result(
         .get(&authority.task_id)?
         .ok_or_else(invalid)?;
     let child_instance = task.child_instance.as_ref().ok_or_else(invalid)?;
+    let body_authorized = task.result.as_deref().is_some_and(|raw| {
+        message.body == raw || parent_result_notice_matches(st, &task, raw, &message.body)
+    });
     if task.state != "result_available"
-        || task.result.as_deref() != Some(message.body.as_str())
+        || !body_authorized
         || message.body.trim().is_empty()
         || message.body.len() > 262144
         || message.id != task.result_message_id()
@@ -18631,6 +18634,29 @@ fn truncate_utf8_clean(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
+fn format_compact_notice_body(
+    header: &str,
+    saved_path: Option<&str>,
+    footer: &str,
+    raw_body: &str,
+) -> String {
+    let excerpt = truncate_utf8_clean(raw_body.trim(), PARENT_NOTICE_EXCERPT_BYTES);
+    let mut out = String::with_capacity(1800);
+    out.push_str(header);
+    out.push('\n');
+    if let Some(path) = saved_path {
+        out.push_str(&format!("rapport_complet: {path}\n"));
+    }
+    out.push_str(&format!(
+        "Extrait ({}/{} octets) :\n{}\n[... rapport complet conservé ; {}]",
+        excerpt.len(),
+        raw_body.len(),
+        excerpt,
+        footer
+    ));
+    out
+}
+
 /// Persiste un rapport volumineux dans `<state_dir>/task-results/<filename>` (mode 0600)
 /// et retourne un avis parent compact (`<= ~2 Ko`) avec en-tête, chemin complet et extrait.
 /// Les corps courts (`<= 2048` octets) sont retournés intacts.
@@ -18664,27 +18690,10 @@ pub(super) fn persist_and_compact_parent_notice(
             None
         }
     };
-    let excerpt = truncate_utf8_clean(raw_body.trim(), PARENT_NOTICE_EXCERPT_BYTES);
-    let mut out = String::with_capacity(1800);
-    out.push_str(header);
-    out.push('\n');
-    if let Some(path) = saved_path {
-        out.push_str(&format!("rapport_complet: {path}\n"));
-    }
-    out.push_str(&format!(
-        "Extrait ({}/{} octets) :\n{}\n[... rapport complet conservé ; {}]",
-        excerpt.len(),
-        raw_body.len(),
-        excerpt,
-        footer
-    ));
-    out
+    format_compact_notice_body(header, saved_path.as_deref(), footer, raw_body)
 }
 
-fn format_parent_result_notice(st: &DaemonState, task: &Task, raw_body: &str) -> String {
-    if raw_body.len() <= PARENT_NOTICE_COMPACT_THRESHOLD_BYTES {
-        return raw_body.to_string();
-    }
+fn parent_result_notice_parts(st: &DaemonState, task: &Task, raw_body: &str) -> (String, String, String) {
     let commit = task
         .workspace
         .as_ref()
@@ -18711,7 +18720,45 @@ fn format_parent_result_notice(st: &DaemonState, task: &Task, raw_body: &str) ->
         .collect();
     let filename = format!("{safe_id}-r{}.md", task.round_no());
     let footer = format!("lire rapport_complet ou bridget_task_status(task_id=\"{}\")", task.task_id);
+    (filename, header, footer)
+}
+
+fn format_parent_result_notice(st: &DaemonState, task: &Task, raw_body: &str) -> String {
+    if raw_body.len() <= PARENT_NOTICE_COMPACT_THRESHOLD_BYTES {
+        return raw_body.to_string();
+    }
+    let (filename, header, footer) = parent_result_notice_parts(st, task, raw_body);
     persist_and_compact_parent_notice(&st.db_path, &filename, &header, &footer, raw_body)
+}
+
+/// Vérifie de façon pure et déterministe (sans écriture disque) qu'un corps compacté
+/// provient exactement du résultat retenu `raw_body` de cette tâche.
+fn parent_result_notice_matches(
+    st: &DaemonState,
+    task: &Task,
+    raw_body: &str,
+    candidate: &str,
+) -> bool {
+    if raw_body.len() <= PARENT_NOTICE_COMPACT_THRESHOLD_BYTES {
+        return false;
+    }
+    let (filename, header, footer) = parent_result_notice_parts(st, task, raw_body);
+    let report_path = st
+        .db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join("task-results")
+        .join(&filename);
+    let expected_with_path = format_compact_notice_body(
+        &header,
+        Some(&report_path.to_string_lossy()),
+        &footer,
+        raw_body,
+    );
+    if candidate == expected_with_path {
+        return true;
+    }
+    candidate == format_compact_notice_body(&header, None, &footer, raw_body)
 }
 
 /// Envoie au plus une pré-alerte douce (`SteerCurrent`) à l'enfant avant expiration
