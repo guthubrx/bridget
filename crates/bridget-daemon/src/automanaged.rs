@@ -432,12 +432,126 @@ pub(crate) fn merge_discovered_models_into_registry_value(
     added_by_conn
 }
 
+/// Extrait les modèles live (`connection_catalogues` en état `reported_models`)
+/// et les options déjà promues par le maître (`options`) depuis la sortie JSON de
+/// `delegate --catalogue --observed --json`.
+fn parse_observed_catalogue_response(
+    parsed: &Value,
+) -> (
+    BTreeMap<String, Vec<DiscoveredModel>>,
+    BTreeMap<String, Vec<DiscoveredModel>>,
+) {
+    let mut reported: BTreeMap<String, Vec<DiscoveredModel>> = BTreeMap::new();
+    let cats = parsed
+        .get("connection_catalogues")
+        .or_else(|| parsed.pointer("/fleet/connection_catalogues"))
+        .and_then(Value::as_array);
+    if let Some(cats) = cats {
+        for entry in cats {
+            if entry.get("status").and_then(Value::as_str) != Some("reported_models") {
+                continue;
+            }
+            let Some(cid) = entry.get("connection_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(models) = entry.get("models").and_then(Value::as_array) else {
+                continue;
+            };
+            let mut list = Vec::new();
+            for m in models {
+                let Some(name) = m.get("model").and_then(Value::as_str) else {
+                    continue;
+                };
+                let efforts: Vec<String> = m
+                    .get("supported_efforts")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let default_effort = m
+                    .get("default_effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                list.push(DiscoveredModel {
+                    model: name.to_string(),
+                    supported_efforts: efforts,
+                    default_effort,
+                });
+            }
+            if !list.is_empty() {
+                reported.insert(cid.to_string(), list);
+            }
+        }
+    }
+
+    let mut master_options: BTreeMap<String, Vec<DiscoveredModel>> = BTreeMap::new();
+    let opts = parsed
+        .get("options")
+        .or_else(|| parsed.pointer("/fleet/options"))
+        .and_then(Value::as_array);
+    if let Some(opts) = opts {
+        for o in opts {
+            let Some(cid) = o.get("connection_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(name) = o.get("model").and_then(Value::as_str) else {
+                continue;
+            };
+            let efforts: Vec<String> = o
+                .get("supported_efforts")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_effort = o
+                .get("default_effort")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let entry = master_options.entry(cid.to_string()).or_default();
+            if !entry.iter().any(|existing| existing.model == name) {
+                entry.push(DiscoveredModel {
+                    model: name.to_string(),
+                    supported_efforts: efforts,
+                    default_effort,
+                });
+            }
+        }
+    }
+
+    (reported, master_options)
+}
+
+fn merge_discovered_additively(
+    target: &mut BTreeMap<String, Vec<DiscoveredModel>>,
+    extras: BTreeMap<String, Vec<DiscoveredModel>>,
+) {
+    for (cid, models) in extras {
+        let entry = target.entry(cid).or_default();
+        for item in models {
+            if !entry.iter().any(|existing| existing.model == item.model) {
+                entry.push(item);
+            }
+        }
+    }
+}
+
 /// Collecte les modèles actuellement annoncés par le daemon (`delegate --catalogue --observed --json`)
-/// et par les CLI Antigravity locaux en repli si le daemon n'a pas encore publié la connexion.
+/// et par les CLI locaux en repli si le daemon n'a pas encore publié la connexion,
+/// puis fusionne additivement les options promues par le maître afin que les workers
+/// reconvergent automatiquement après une mise à jour du registre maître (`definition_changed`).
 fn collect_discovered_models(
     local_registries: &[PathBuf],
 ) -> BTreeMap<String, Vec<DiscoveredModel>> {
     let mut by_conn: BTreeMap<String, Vec<DiscoveredModel>> = BTreeMap::new();
+    let mut master_options: BTreeMap<String, Vec<DiscoveredModel>> = BTreeMap::new();
 
     // 1. Source principale : catalogues live déjà observés par les workers (Codex + Antigravity).
     if let Ok(exe) = std::env::current_exe()
@@ -451,51 +565,9 @@ fn collect_discovered_models(
         && out.status.success()
         && let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout)
     {
-        let cats = parsed
-            .get("connection_catalogues")
-            .or_else(|| parsed.pointer("/fleet/connection_catalogues"))
-            .and_then(Value::as_array);
-        if let Some(cats) = cats {
-            for entry in cats {
-                if entry.get("status").and_then(Value::as_str) != Some("reported_models") {
-                    continue;
-                }
-                let Some(cid) = entry.get("connection_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(models) = entry.get("models").and_then(Value::as_array) else {
-                    continue;
-                };
-                let mut list = Vec::new();
-                for m in models {
-                    let Some(name) = m.get("model").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let efforts: Vec<String> = m
-                        .get("supported_efforts")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let default_effort = m
-                        .get("default_effort")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    list.push(DiscoveredModel {
-                        model: name.to_string(),
-                        supported_efforts: efforts,
-                        default_effort,
-                    });
-                }
-                if !list.is_empty() {
-                    by_conn.insert(cid.to_string(), list);
-                }
-            }
-        }
+        let (reported, opts) = parse_observed_catalogue_response(&parsed);
+        by_conn = reported;
+        master_options = opts;
     }
 
     // 2. Complément direct local pour Antigravity (`agy models`), Cursor (`cursor-agent --list-models`)
@@ -570,6 +642,11 @@ fn collect_discovered_models(
             }
         }
     }
+
+    // 3. Convergence maître -> worker : si le maître a déjà promu des modèles dans `options`
+    // (provoquant temporairement `definition_changed` sur un worker avant son propre passage),
+    // les ajouter additivement pour que le registre worker retrouve le même `definition_digest`.
+    merge_discovered_additively(&mut by_conn, master_options);
 
     by_conn
 }
@@ -1116,6 +1193,20 @@ pub(crate) fn execute_sync(
             !matches!(r.status.as_str(), "updated" | "up_to_date" | "dry_run")
         }) {
             state.last_error = Some(format!("{}: {}", failed.registry_path, failed.status));
+        } else if !dry_run
+            && state
+                .model_results
+                .iter()
+                .any(|r| r.status == "updated" && r.total_added > 0)
+            && let Ok(exe) = std::env::current_exe()
+            && let Ok(child) = Command::new(exe)
+                .args(["delegate", "--catalogue", "--refresh-models", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            let _ = wait_bounded(child, MODEL_PROBE_TIMEOUT_SECS);
         }
     }
     if !dry_run {
@@ -1598,5 +1689,53 @@ mod tests {
             "drainage trop lent : {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn observed_catalogue_options_heal_worker_definition_changed_without_blocking_local_probes() {
+        let payload = json!({
+            "connection_catalogues": [
+                {
+                    "connection_id": "codex-cartae-normal",
+                    "status": "reported_models",
+                    "models": [
+                        {"model": "gpt-6.2-astra", "supported_efforts": ["high", "ultra"], "default_effort": "low"}
+                    ]
+                },
+                {
+                    "connection_id": "codex-ksstore",
+                    "status": "definition_changed",
+                    "models": []
+                }
+            ],
+            "options": [
+                {
+                    "connection_id": "codex-ksstore",
+                    "model": "gpt-6.2-astra",
+                    "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    "default_effort": "low"
+                },
+                {
+                    "connection_id": "codex-ksstore",
+                    "model": "gpt-6.2-sol",
+                    "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    "default_effort": "low"
+                }
+            ]
+        });
+        let (mut reported, master_options) = parse_observed_catalogue_response(&payload);
+        // Avant l'étape 3, `codex-ksstore` (definition_changed) est absent de `reported`
+        // pour ne pas bloquer d'éventuelles sondes locales.
+        assert!(reported.contains_key("codex-cartae-normal"));
+        assert!(!reported.contains_key("codex-ksstore"));
+
+        // Après fusion additive des options promues par le maître, `codex-ksstore`
+        // récupère les modèles exacts pour reconverger son `definition_digest`.
+        merge_discovered_additively(&mut reported, master_options);
+        let ks: Vec<&str> = reported["codex-ksstore"]
+            .iter()
+            .map(|m| m.model.as_str())
+            .collect();
+        assert_eq!(ks, vec!["gpt-6.2-astra", "gpt-6.2-sol"]);
     }
 }
