@@ -299,8 +299,18 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
   </div>`;
   let iterHtml = "";
   if (cs && cs.iterations && cs.iterations.length) {
+    const hasGate = Boolean(convCfg && convCfg.gate_argv && convCfg.gate_argv.length);
     const rows = cs.iterations.map((it) => {
-      const gateStr = it.gate_passed === true ? `gate ✓ (${it.gate_exit_code ?? 0})` : (it.gate_passed === false ? `gate ✕ (${it.gate_exit_code ?? "?"})` : "sans gate");
+      const isCurrent = it.iteration === cs.current_iteration && !it.finished_at && !stepEnd;
+      const gateStr = it.gate_passed === true
+        ? `gate ✓ (${it.gate_exit_code ?? 0})`
+        : it.gate_passed === false
+          ? `gate ✕ (${it.gate_exit_code ?? "?"})`
+          : hasGate
+            ? (isCurrent && cs.phase === "gating"
+                ? "gate en cours"
+                : (!it.finished_at && !stepEnd ? "gate en attente" : "gate non exécuté"))
+            : "sans gate";
       const verdictLbl = it.verdict || (stepEnd ? (cs.outcome || step.state) : "en cours");
       return `<div class="iter-row"><div class="iter-head"><strong>It. ${esc(it.iteration)}</strong>${it.tier > 0 ? `<span class="act-badge act-st-warn">P${esc(it.tier)}</span>` : ""}<span class="mono">${esc(gateStr)}</span><strong>${esc(verdictLbl)}</strong></div><div class="row-sub">${esc(it.producer_engine || "—")}${it.verifier_engine ? ` → vérif. ${esc(it.verifier_engine)}` : ""} · ${esc(fmtDuration(it.started_at, it.finished_at || stepEnd, nowTs))}</div>${it.reason ? `<div class="row-sub wrap-text">${esc(it.reason)}</div>` : ""}</div>`;
     }).join("");

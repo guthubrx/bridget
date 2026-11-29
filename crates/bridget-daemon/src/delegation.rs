@@ -3699,6 +3699,10 @@ pub struct NativeGraphBlackboardEntry {
 pub struct NativeGraphStepRecord {
     pub step_id: String,
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_from_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_base_commit: Option<String>,
     #[serde(default)]
     pub when: bridget_transport::protocol::GraphStepCondition,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
