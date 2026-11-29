@@ -17664,6 +17664,16 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 {
                     task.result_sent = true;
                     task.error = None;
+                    if task.guarded
+                        && !task.guard_released
+                        && let NativeDelegationRequest::Delegate {
+                            keep_alive_secs: Some(secs),
+                            ..
+                        } = &task.request
+                    {
+                        task.idle_deadline_at =
+                            Some(unix_timestamp().saturating_add(*secs as i64));
+                    }
                     let _ = st.delegation_store.save(&task);
                 } else if task.acknowledged_at.is_none() {
                     let Some(child_instance) = task.child_instance.as_deref() else {
