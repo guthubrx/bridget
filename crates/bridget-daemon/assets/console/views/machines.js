@@ -23,14 +23,20 @@ export function renderMachinesView(ctx) {
   const online = machines.filter((m) => m.reachable).length;
   const outdatedAll = [];
   const installedAll = [];
+  const byClient = new Map();
   let upToDateCount = 0;
   for (const m of machines) {
     if (!m.reachable) continue;
     for (const c of (m.clients || [])) {
       if (!c.installed) continue;
-      installedAll.push({ machine: m, client: c });
+      const entry = { machine: m, client: c };
+      installedAll.push(entry);
+      if (!byClient.has(c.id)) byClient.set(c.id, { id: c.id, label: c.label, items: [], outdated: 0 });
+      const grp = byClient.get(c.id);
+      grp.items.push(entry);
       if (c.update_status === "update_available") {
-        outdatedAll.push({ machine: m, client: c });
+        outdatedAll.push(entry);
+        grp.outdated += 1;
       } else if (c.update_status === "up_to_date") {
         upToDateCount += 1;
       }
@@ -42,8 +48,11 @@ export function renderMachinesView(ctx) {
   document.getElementById("viewSummary").textContent =
     `${online}/${machines.length} machines joignables · Bridget local v${data.local_bridget_version || "?"}${updatesPart}`;
 
+  const clientPills = [...byClient.values()].map((g) =>
+    `<button class="btn ${g.outdated > 0 ? "primary" : "subtle"}" type="button" data-batch-client="${esc(g.id)}" style="display:inline-flex;align-items:center;gap:6px">${vendorLogoSvg(g.id, 14)}<span>${esc(g.label)} (${g.items.length}${g.outdated > 0 ? ` · ${g.outdated} MàJ` : ""})</span></button>`
+  ).join("");
   const batchBar = installedAll.length > 0
-    ? `<div class="batch-bar">
+    ? `<div class="batch-bar" style="flex-wrap:wrap;gap:10px">
         <div class="batch-bar-meta">${outdatedAll.length > 0
           ? `<strong>${outdatedAll.length} mise(s) à jour publiée(s)</strong> prête(s) sur les machines joignables.`
           : (upToDateCount > 0
@@ -55,6 +64,7 @@ export function renderMachinesView(ctx) {
             : ""}
           <button class="btn subtle" type="button" id="batchUpdateAllInstalledBtn">Tout vérifier / mettre à jour (${installedAll.length})</button>
         </div>
+        ${clientPills ? `<div style="flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:8px;border-top:1px solid var(--border)"><span class="row-sub" style="margin-right:4px">Par client (tous serveurs) :</span>${clientPills}</div>` : ""}
       </div>`
     : "";
 
@@ -167,6 +177,14 @@ export function renderMachinesView(ctx) {
   const batchAllBtn = document.getElementById("batchUpdateAllInstalledBtn");
   if (batchAllBtn && onBatchUpdate) {
     batchAllBtn.onclick = () => onBatchUpdate(installedAll, `Vérifier / mettre à jour ${installedAll.length} client(s) CLI installés`);
+  }
+  for (const b of root.querySelectorAll("[data-batch-client]")) {
+    b.onclick = () => {
+      const grp = byClient.get(b.getAttribute("data-batch-client"));
+      if (grp && grp.items.length && onBatchUpdate) {
+        onBatchUpdate(grp.items, `Mettre à jour ${grp.label} sur tous les serveurs (${grp.items.length})`);
+      }
+    };
   }
   for (const b of root.querySelectorAll("[data-batch-machine]")) {
     b.onclick = () => {
