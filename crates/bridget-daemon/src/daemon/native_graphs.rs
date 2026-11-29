@@ -147,6 +147,70 @@ fn validate_graph_budget(budget: &GraphBudget) -> Result<(), (String, String)> {
     Ok(())
 }
 
+fn validate_step_delegation_static(
+    step_id: &str,
+    label: &str,
+    delegation: &AutoDelegateV2,
+    allow_inherited_commit: bool,
+) -> Result<(), (String, String)> {
+    if delegation.agent_type.is_some() {
+        return Err((
+            "graph_invalid".into(),
+            format!(
+                "étape '{step_id}' : {label}.agent_type n'est pas supporté en délégation automatique ; utilisez {label}.engine."
+            ),
+        ));
+    }
+    let cwd_path = std::path::Path::new(delegation.cwd.trim());
+    if !cwd_path.is_absolute()
+        || cwd_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err((
+            "graph_invalid".into(),
+            format!(
+                "étape '{step_id}' : {label}.cwd doit être un chemin absolu sans '..'."
+            ),
+        ));
+    }
+    if let Some(sha) = delegation.expected_base_commit.as_deref()
+        && !is_valid_git_sha40(sha)
+    {
+        return Err((
+            "graph_invalid".into(),
+            format!(
+                "étape '{step_id}' : {label}.expected_base_commit exige un SHA complet de 40 caractères hexadécimaux."
+            ),
+        ));
+    }
+    if matches!(delegation.workspace, Some(WorkspaceRequest::CommitView {}))
+        && delegation.posture != Some(SpawnPosture::Discovery)
+    {
+        return Err((
+            "graph_invalid".into(),
+            format!(
+                "étape '{step_id}' : {label}.workspace='commit_view' exige {label}.posture='discovery'."
+            ),
+        ));
+    }
+    if !allow_inherited_commit
+        && matches!(
+            delegation.workspace,
+            Some(WorkspaceRequest::Worktree { .. } | WorkspaceRequest::CommitView {})
+        )
+        && delegation.expected_base_commit.is_none()
+    {
+        return Err((
+            "graph_invalid".into(),
+            format!(
+                "étape '{step_id}' : {label}.expected_base_commit (SHA Git de 40 hex) est obligatoire avec workspace='worktree' ou 'commit_view' (évite un échec tardif après les étapes amont)."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Valide la structure DAG (1..=16 étapes, `step_id` uniques, dépendances existantes,
 /// absence de cycles via tri topologique de Kahn, portes déterministes, escalade, branches de repli)
 /// et renvoie l'ordre topologique déterministe.
@@ -213,6 +277,7 @@ pub(crate) fn validate_and_order_graph(
                 format!("étape '{}' : cwd est obligatoire.", step.step_id),
             ));
         }
+        validate_step_delegation_static(&step.step_id, "delegation", &step.delegation, false)?;
         if step.blackboard_reads.len() > MAX_BLACKBOARD_READS_PER_STEP {
             return Err((
                 "graph_invalid".into(),
@@ -401,17 +466,12 @@ pub(crate) fn validate_and_order_graph(
                     ),
                 ));
             }
-            if let Some(sha) = conv.verify.expected_base_commit.as_deref()
-                && (sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
-                return Err((
-                    "graph_invalid".into(),
-                    format!(
-                        "étape '{}' : convergence.verify.expected_base_commit exige un SHA complet de 40 caractères hexadécimaux.",
-                        step.step_id
-                    ),
-                ));
-            }
+            validate_step_delegation_static(
+                &step.step_id,
+                "convergence.verify",
+                &conv.verify,
+                true,
+            )?;
             if let Some(gate) = &conv.gate {
                 crate::deterministic_gate::validate_gate_spec(gate).map_err(|msg| {
                     (
@@ -1968,8 +2028,8 @@ pub(super) fn handle_submit(
     };
 
     let now = unix_timestamp();
-    let (mut graph, root_indices) = {
-        let st = state.lock().recover_poison();
+    let (mut graph, root_indices, root_launch_keys) = {
+        let mut st = state.lock().recover_poison();
         if let Err(code) = super::native_delegation::recheck_attested_thread_pub(&st, conn, thread)
         {
             return graph_failure(&code, "Attestation du fil parent indisponible.");
@@ -2136,104 +2196,177 @@ pub(super) fn handle_submit(
             created_at: now,
             updated_at: now,
         };
+        let mut root_launch_keys = Vec::new();
+        for &idx in &root_indices {
+            if graph.steps[idx].map.is_none() {
+                let key = format!("{}:{}:start:1", graph.graph_id, graph.steps[idx].step_id);
+                st.graph_launching_steps.insert(key.clone());
+                root_launch_keys.push(key);
+            }
+        }
         if let Err(error) = st.delegation_store.save_graph(&graph) {
+            for key in &root_launch_keys {
+                st.graph_launching_steps.remove(key);
+            }
             return graph_failure("graph_store_unavailable", &error);
         }
-        (graph, root_indices)
+        (graph, root_indices, root_launch_keys)
     };
+    let _root_guards: Vec<LaunchKeyGuard> = root_launch_keys
+        .into_iter()
+        .map(|key| LaunchKeyGuard {
+            state: Arc::clone(state),
+            key,
+        })
+        .collect();
 
     // Admettre immédiatement les étapes racines (sans dépendance) sur la connexion vivante.
+    // Chaque résultat est appliqué sur le graphe relu sous verrou afin de ne jamais écraser
+    // une annulation ou une transition concurrente de `tick`.
+    let graph_id = graph.graph_id.clone();
     let suppress_step_notices = graph.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
     for idx in root_indices {
         if let Some(map_spec) = graph.steps[idx].map.clone() {
-            if let Some(tier) = graph.steps[idx].model_tier {
-                let st = state.lock().recover_poison();
-                super::native_delegation::resolve_model_tier_pub(
-                    &st,
-                    &mut graph.steps[idx].delegation,
-                    tier,
-                );
-            }
-            let (base_task, bb_reads) =
-                build_enriched_step_task(&graph.steps[idx], &graph.steps, &graph.blackboard);
-            graph.steps[idx].delegation.task = base_task;
-            graph.steps[idx].blackboard_reads_injected = bb_reads;
-            graph.steps[idx].map_state = Some(init_map_state(&map_spec));
-            graph.steps[idx].state = "running".into();
-            graph.steps[idx].started_at = Some(unix_timestamp());
-            continue;
-        }
-        let mut step_delegation = graph.steps[idx].delegation.clone();
-        if let Some(tier) = graph.steps[idx].model_tier {
             let st = state.lock().recover_poison();
-            super::native_delegation::resolve_model_tier_pub(&st, &mut step_delegation, tier);
-        }
-        let is_frontier = step_is_frontier_launch(graph.steps[idx].model_tier, 0, &step_delegation);
-        let now_check = unix_timestamp();
-        if let Err(reason) = check_graph_budget(&graph, is_frontier, now_check) {
-            fail_step_budget_exhausted(&mut graph, idx, reason, now_check);
+            if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                && current.state == "running"
+                && current.steps[idx].state == "launching"
+            {
+                if let Some(tier) = current.steps[idx].model_tier {
+                    super::native_delegation::resolve_model_tier_pub(
+                        &st,
+                        &mut current.steps[idx].delegation,
+                        tier,
+                    );
+                }
+                let (base_task, bb_reads) =
+                    build_enriched_step_task(&current.steps[idx], &current.steps, &current.blackboard);
+                let now_map = unix_timestamp();
+                current.steps[idx].delegation.task = base_task;
+                current.steps[idx].blackboard_reads_injected = bb_reads;
+                current.steps[idx].map_state = Some(init_map_state(&map_spec));
+                current.steps[idx].state = "running".into();
+                current.steps[idx].started_at = Some(now_map);
+                current.updated_at = now_map;
+                persist_graph_with_pending_metrics(&st, &mut current, now_map);
+                graph = current;
+            }
             continue;
         }
-        consume_graph_budget(&mut graph, is_frontier);
-        let (task_text, bb_reads) =
-            build_enriched_step_task(&graph.steps[idx], &graph.steps, &graph.blackboard);
-        step_delegation.task = task_text;
-        graph.steps[idx].blackboard_reads_injected = bb_reads;
-        graph.steps[idx].delegation.engine = step_delegation.engine.clone();
-        graph.steps[idx].delegation.model = step_delegation.model.clone();
-        graph.steps[idx].delegation.effort = step_delegation.effort.clone();
-        let step_id = graph.steps[idx].step_id.clone();
-        let response = super::native_delegation::handle_with_fact_pub(
+        let (step_id, step_delegation, budget_err) = {
+            let st = state.lock().recover_poison();
+            let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id) else {
+                break;
+            };
+            if current.state != "running" || current.steps[idx].state != "launching" {
+                graph = current;
+                continue;
+            }
+            let mut del = current.steps[idx].delegation.clone();
+            if let Some(tier) = current.steps[idx].model_tier {
+                super::native_delegation::resolve_model_tier_pub(&st, &mut del, tier);
+            }
+            let is_frontier = step_is_frontier_launch(current.steps[idx].model_tier, 0, &del);
+            let now_check = unix_timestamp();
+            if let Err(reason) = check_graph_budget(&current, is_frontier, now_check) {
+                fail_step_budget_exhausted(&mut current, idx, reason, now_check);
+                let _ = propagate_graph_state(&mut current, now_check);
+                current.updated_at = now_check;
+                persist_graph_with_pending_metrics(&st, &mut current, now_check);
+                graph = current;
+                (String::new(), del, Some(reason))
+            } else {
+                consume_graph_budget(&mut current, is_frontier);
+                let (task_text, bb_reads) =
+                    build_enriched_step_task(&current.steps[idx], &current.steps, &current.blackboard);
+                del.task = task_text;
+                current.steps[idx].blackboard_reads_injected = bb_reads;
+                current.steps[idx].delegation.engine = del.engine.clone();
+                current.steps[idx].delegation.model = del.model.clone();
+                current.steps[idx].delegation.effort = del.effort.clone();
+                current.updated_at = now_check;
+                persist_graph_with_pending_metrics(&st, &mut current, now_check);
+                let sid = current.steps[idx].step_id.clone();
+                graph = current;
+                (sid, del, None)
+            }
+        };
+        if budget_err.is_some() {
+            continue;
+        }
+        let (response, _) = admit_graph_delegation_with_retry(
             conn,
-            NativeDelegationRequest::AutoDelegateV2(step_delegation),
+            step_delegation,
             fact.clone(),
             thread,
             permission_proof,
             state,
             peer,
+            None,
+            false,
         );
-        apply_admission_response(
-            &mut graph,
-            idx,
-            &step_id,
-            response,
-            suppress_step_notices,
-            state,
-        );
+        let (to_cancel, orphan_tid) = {
+            let st = state.lock().recover_poison();
+            if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                && current.state == "running"
+                && current.steps[idx].state == "launching"
+            {
+                let now = unix_timestamp();
+                apply_admission_response_locked(
+                    &mut current,
+                    idx,
+                    &step_id,
+                    response,
+                    suppress_step_notices,
+                    &st,
+                    now,
+                );
+                let to_cancel = propagate_graph_state(&mut current, now);
+                current.updated_at = now;
+                persist_graph_with_pending_metrics(&st, &mut current, now);
+                graph = current;
+                (to_cancel, None)
+            } else {
+                let orphan = match response {
+                    DaemonToWrapper::NativeDelegationResult { result }
+                        if result["status"] != "refused" =>
+                    {
+                        result["task_id"].as_str().map(str::to_owned)
+                    }
+                    _ => None,
+                };
+                (Vec::new(), orphan)
+            }
+        };
+        if let Some(tid) = orphan_tid {
+            let _ = cancel_task_for_graph(&graph, &tid, state);
+        }
+        for task_id in to_cancel {
+            let _ = cancel_task_for_graph(&graph, &task_id, state);
+        }
     }
 
-    let now = unix_timestamp();
-    let to_cancel = propagate_graph_state(&mut graph, now);
-    graph.updated_at = now;
-    {
+    let final_graph = {
         let st = state.lock().recover_poison();
-        persist_graph_with_pending_metrics(&st, &mut graph, now);
-    }
-    for task_id in to_cancel {
-        let _ = cancel_task_for_graph(&graph, &task_id, state);
-    }
-
-    graph_view(&graph)
+        st.delegation_store
+            .get_graph(&graph_id)
+            .ok()
+            .flatten()
+            .unwrap_or(graph)
+    };
+    graph_view(&final_graph)
 }
 
-fn apply_admission_response(
-    graph: &mut NativeGraphRecord,
-    idx: usize,
-    step_id: &str,
-    response: DaemonToWrapper,
-    suppress_step_notices: bool,
-    state: &Arc<Mutex<DaemonState>>,
-) {
-    let st = state.lock().recover_poison();
-    apply_admission_response_locked(
-        graph,
-        idx,
-        step_id,
-        response,
-        suppress_step_notices,
-        &st,
-        unix_timestamp(),
-    );
+struct LaunchKeyGuard {
+    state: Arc<Mutex<DaemonState>>,
+    key: String,
+}
+
+impl Drop for LaunchKeyGuard {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().recover_poison();
+        st.graph_launching_steps.remove(&self.key);
+    }
 }
 
 fn apply_admission_response_locked(
@@ -4925,22 +5058,31 @@ pub(crate) fn apply_gate_result(
         return;
     };
     cs.gate_runs = cs.gate_runs.saturating_add(1);
+    let mut dirty_worktree_reason: Option<String> = None;
     if let Some(err) = outcome.unavailable_reason {
-        if let Some(iter_rec) = cs.iterations.last_mut() {
-            iter_rec.gate_passed = Some(false);
-            iter_rec.gate_duration_ms = Some(outcome.duration_ms);
-            iter_rec.verdict = Some("gate_unavailable".into());
-            iter_rec.reason = Some(err.clone());
-            iter_rec.finished_at = Some(now);
+        if err.starts_with("gate_worktree_dirty") {
+            dirty_worktree_reason = Some(err);
+        } else {
+            if let Some(iter_rec) = cs.iterations.last_mut() {
+                iter_rec.gate_passed = Some(false);
+                iter_rec.gate_duration_ms = Some(outcome.duration_ms);
+                iter_rec.verdict = Some("gate_unavailable".into());
+                iter_rec.reason = Some(err.clone());
+                iter_rec.finished_at = Some(now);
+            }
+            cs.phase = "done".into();
+            cs.outcome = Some("gate_unavailable".into());
+            step.state = "failed".into();
+            step.finished_at = Some(now);
+            step.error = Some(format!("convergence_gate_unavailable: {err}"));
+            return;
         }
-        cs.phase = "done".into();
-        cs.outcome = Some("gate_unavailable".into());
-        step.state = "failed".into();
-        step.finished_at = Some(now);
-        step.error = Some(format!("convergence_gate_unavailable: {err}"));
-        return;
     }
-    if outcome.passed && !outcome.timed_out && outcome.exit_code == Some(0) {
+    if dirty_worktree_reason.is_none()
+        && outcome.passed
+        && !outcome.timed_out
+        && outcome.exit_code == Some(0)
+    {
         if let Some(iter_rec) = cs.iterations.last_mut() {
             iter_rec.gate_passed = Some(true);
             iter_rec.gate_exit_code = Some(0);
@@ -4955,23 +5097,31 @@ pub(crate) fn apply_gate_result(
     }
     cs.gate_failures = cs.gate_failures.saturating_add(1);
     cs.gate_saved_verifier_calls = cs.gate_saved_verifier_calls.saturating_add(1);
-    let fp = crate::deterministic_gate::gate_failure_fingerprint(
-        outcome.exit_code,
-        outcome.timed_out,
-        &outcome.output_excerpt,
-    );
-    let reason = if outcome.timed_out {
-        format!(
-            "porte déterministe expirée après {} ms",
-            outcome.duration_ms
+    let (fp, reason, excerpt) = if let Some(dirty_err) = dirty_worktree_reason {
+        (
+            "gate_worktree_dirty".to_string(),
+            format!("worktree non commité avant la porte ({dirty_err})"),
+            "Le worktree contient des modifications non commitées : exécutez `git status`, `git add` puis `git commit` dans votre worktree avant de rendre la main pour relancer la porte déterministe.".to_string(),
         )
     } else {
-        format!(
-            "porte déterministe en échec (code {:?}, {} ms)",
-            outcome.exit_code, outcome.duration_ms
-        )
+        let fp = crate::deterministic_gate::gate_failure_fingerprint(
+            outcome.exit_code,
+            outcome.timed_out,
+            &outcome.output_excerpt,
+        );
+        let reason = if outcome.timed_out {
+            format!(
+                "porte déterministe expirée après {} ms",
+                outcome.duration_ms
+            )
+        } else {
+            format!(
+                "porte déterministe en échec (code {:?}, {} ms)",
+                outcome.exit_code, outcome.duration_ms
+            )
+        };
+        (fp, reason, outcome.output_excerpt.clone())
     };
-    let excerpt = outcome.output_excerpt.clone();
     if let Some(iter_rec) = cs.iterations.last_mut() {
         iter_rec.gate_passed = Some(false);
         iter_rec.gate_exit_code = outcome.exit_code;
@@ -5177,6 +5327,144 @@ fn prepare_exec_conn(
     ))
 }
 
+fn refusal_code(response: &DaemonToWrapper) -> Option<&str> {
+    match response {
+        DaemonToWrapper::NativeDelegationResult { result } if result["status"] == "refused" => {
+            result["code"].as_str().or_else(|| result["error"].as_str())
+        }
+        _ => None,
+    }
+}
+
+fn is_orthogonal_fallback_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "provider_quota_exhausted" | "routing_candidate_unavailable" | "model_unavailable"
+    )
+}
+
+fn fallback_request_id(request_id: &str) -> String {
+    const SUFFIX: &str = "-orth-fb";
+    if request_id.len() + SUFFIX.len() <= 128 {
+        return format!("{request_id}{SUFFIX}");
+    }
+    let keep = 128usize.saturating_sub(SUFFIX.len());
+    let boundary = request_id.floor_char_boundary(keep);
+    format!("{}{SUFFIX}", &request_id[..boundary])
+}
+
+/// Admet une délégation de graphe avec :
+/// 1) Rejeu strict borné sur refus transitoire `admission_pending` (jusqu'à 8 essais,
+///    ~15 s max, hors mutex) pour rejoindre une admission déjà en cours sans créer de doublon ;
+/// 2) Un repli gracieux unique si `auto_orthogonal_fallback` est vrai et que le moteur
+///    orthogonal auto-sélectionné est bloqué par quota ou indisponibilité candidat.
+#[allow(clippy::too_many_arguments)]
+fn admit_graph_delegation_with_retry(
+    conn: &str,
+    delegation: AutoDelegateV2,
+    fact: Option<bridget_transport::protocol::ProviderPermissions>,
+    thread: Option<&str>,
+    permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
+    state: &Arc<Mutex<DaemonState>>,
+    peer: Option<&std::os::unix::net::UnixStream>,
+    producer_source: Option<&super::native_delegation::GraphProducerCommitSource>,
+    auto_orthogonal_fallback: bool,
+) -> (DaemonToWrapper, bool) {
+    const PENDING_DELAYS_MS: &[u64] = &[400, 800, 1200, 1600, 2000, 2500, 3000, 3500];
+    let run_with_pending = |del: AutoDelegateV2| -> DaemonToWrapper {
+        let mut resp = super::native_delegation::handle_with_fact_and_producer_commit_pub(
+            conn,
+            NativeDelegationRequest::AutoDelegateV2(del.clone()),
+            fact.clone(),
+            thread,
+            permission_proof,
+            state,
+            peer,
+            producer_source,
+        );
+        for &delay_ms in PENDING_DELAYS_MS {
+            if refusal_code(&resp) != Some("admission_pending") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            resp = super::native_delegation::handle_with_fact_and_producer_commit_pub(
+                conn,
+                NativeDelegationRequest::AutoDelegateV2(del.clone()),
+                fact.clone(),
+                thread,
+                permission_proof,
+                state,
+                peer,
+                producer_source,
+            );
+        }
+        resp
+    };
+
+    let response = run_with_pending(delegation.clone());
+    if auto_orthogonal_fallback
+        && delegation.engine.is_some()
+        && refusal_code(&response).is_some_and(is_orthogonal_fallback_refusal)
+    {
+        let mut relaxed = delegation;
+        relaxed.request_id = fallback_request_id(&relaxed.request_id);
+        relaxed.engine = None;
+        relaxed.model = None;
+        relaxed.effort = None;
+        let fallback_resp = run_with_pending(relaxed);
+        return (fallback_resp, true);
+    }
+    (response, false)
+}
+
+/// Rejeu borné sur `Continue` quand l'admission précédente est encore en transition
+/// (`admission_pending`), pour éviter de jeter un worker chaud inutilement.
+fn continue_graph_task_with_retry(
+    conn: &str,
+    task_id: String,
+    request_id: String,
+    task: String,
+    fact: Option<bridget_transport::protocol::ProviderPermissions>,
+    state: &Arc<Mutex<DaemonState>>,
+) -> DaemonToWrapper {
+    const DELAYS_MS: &[u64] = &[400, 800, 1200];
+    let mut resp = super::native_delegation::handle_with_fact_pub(
+        conn,
+        NativeDelegationRequest::Continue {
+            task_id: task_id.clone(),
+            request_id: request_id.clone(),
+            task: task.clone(),
+            brief: None,
+        },
+        fact.clone(),
+        None,
+        None,
+        state,
+        None,
+    );
+    for &delay_ms in DELAYS_MS {
+        if refusal_code(&resp) != Some("admission_pending") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        resp = super::native_delegation::handle_with_fact_pub(
+            conn,
+            NativeDelegationRequest::Continue {
+                task_id: task_id.clone(),
+                request_id: request_id.clone(),
+                task: task.clone(),
+                brief: None,
+            },
+            fact.clone(),
+            None,
+            None,
+            state,
+            None,
+        );
+    }
+    resp
+}
+
 fn cancel_task_for_graph(
     graph: &NativeGraphRecord,
     task_id: &str,
@@ -5228,6 +5516,7 @@ enum GraphLaunchJob {
         iteration: u8,
         delegation: AutoDelegateV2,
         producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
+        auto_orthogonal: bool,
     },
     ConvergenceNextProduce {
         graph: NativeGraphRecord,
@@ -5271,6 +5560,7 @@ enum GraphLaunchJob {
         candidate_id: u8,
         delegation: AutoDelegateV2,
         producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
+        auto_orthogonal: bool,
     },
 }
 
@@ -5492,6 +5782,13 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         if reuse_workers {
                             ensure_convergence_producer_keep_alive(&mut fallback_del);
                         }
+                        // Garantir des worktrees sans collision de branche entre items Map.
+                        if total_items > 1
+                            && let Some(WorkspaceRequest::Worktree { branch, .. }) =
+                                &mut fallback_del.workspace
+                        {
+                            *branch = None;
+                        }
                         pin_worktree_base_ref(&mut fallback_del);
                         if let Some(ms) = graph.steps[idx].map_state.as_mut() {
                             if let Some(slot) =
@@ -5599,9 +5896,22 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             cs.current_iteration,
                             "verify",
                         );
+                        apply_commit_to_delegation(
+                            &mut verify_del,
+                            cs.last_producer_commit.as_deref(),
+                        );
+                        let producer_source = resolve_graph_producer_commit_source(
+                            &st.delegation_store,
+                            &graph.owner,
+                            &graph.steps[idx].delegation,
+                            cs.producer_task_id.as_deref(),
+                            cs.last_producer_commit.as_deref(),
+                            &mut verify_del,
+                        );
                         // Vérificateur orthogonal (`different_provider: true`) : préférer un moteur
-                        // sain différent de la famille du producteur, avec repli gracieux.
+                        // sain (quotas réels + machine cible) différent du producteur, avec repli gracieux.
                         let mut orthogonal_flag: Option<bool> = None;
+                        let mut auto_orthogonal = false;
                         if conv.different_provider {
                             let prod_engine_raw = cs
                                 .producer_task_id
@@ -5623,31 +5933,21 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             } else if !verify_fam.is_empty() && verify_fam != prod_fam {
                                 orthogonal_flag = Some(true);
                             } else if let Some(orth) =
-                                super::native_delegation::pick_orthogonal_engine_pub(
+                                super::native_delegation::pick_orthogonal_engine_for_machine_pub(
                                     &st,
                                     prod_engine_raw.as_deref(),
+                                    verify_del.machine_id.as_deref(),
                                 )
                             {
                                 verify_del.engine = Some(orth);
                                 verify_del.model = None;
                                 verify_del.effort = None;
                                 orthogonal_flag = Some(true);
+                                auto_orthogonal = true;
                             } else {
                                 orthogonal_flag = Some(false);
                             }
                         }
-                        apply_commit_to_delegation(
-                            &mut verify_del,
-                            cs.last_producer_commit.as_deref(),
-                        );
-                        let producer_source = resolve_graph_producer_commit_source(
-                            &st.delegation_store,
-                            &graph.owner,
-                            &graph.steps[idx].delegation,
-                            cs.producer_task_id.as_deref(),
-                            cs.last_producer_commit.as_deref(),
-                            &mut verify_del,
-                        );
                         verify_del.task = build_verifier_task(
                             &graph.steps[idx],
                             &conv.verify,
@@ -5672,6 +5972,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             iteration: cs.current_iteration,
                             delegation: verify_del,
                             producer_source,
+                            auto_orthogonal,
                         });
                     } else if matches!(cs.phase.as_str(), "pending_produce" | "launching_produce") {
                         let launch_key = format!(
@@ -5754,6 +6055,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             "produce-new",
                         );
                         ensure_convergence_producer_keep_alive(&mut fallback_del);
+                        if let Some(WorkspaceRequest::Worktree { branch, .. }) =
+                            &mut fallback_del.workspace
+                        {
+                            *branch = None;
+                        }
                         apply_commit_to_delegation(
                             &mut fallback_del,
                             cs.last_producer_commit.as_deref(),
@@ -5936,9 +6242,10 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     if cid > 0 {
                                         let excluded: Vec<&str> =
                                             used_families.iter().map(String::as_str).collect();
-                                        if let Some(diverse) = super::native_delegation::pick_diverse_healthy_engine_pub(
+                                        if let Some(diverse) = super::native_delegation::pick_diverse_healthy_engine_for_machine_pub(
                                             &st,
                                             &excluded,
+                                            cand_del.machine_id.as_deref(),
                                         ) {
                                             cand_del.engine = Some(diverse.clone());
                                             cand_del.model = None;
@@ -6134,6 +6441,19 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         cs.current_iteration,
                                         &format!("cand{cid}-ver"),
                                     );
+                                    apply_commit_to_delegation(
+                                        &mut verify_del,
+                                        cand.producer_commit.as_deref(),
+                                    );
+                                    let producer_source = resolve_graph_producer_commit_source(
+                                        &st.delegation_store,
+                                        &graph.owner,
+                                        &graph.steps[idx].delegation,
+                                        cand.producer_task_id.as_deref(),
+                                        cand.producer_commit.as_deref(),
+                                        &mut verify_del,
+                                    );
+                                    let mut auto_orthogonal = false;
                                     if conv.different_provider {
                                         let prod_engine_raw = cand
                                             .producer_task_id
@@ -6155,28 +6475,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         if !prod_fam.is_empty()
                                             && (verify_fam.is_empty() || verify_fam == prod_fam)
                                             && let Some(orth) =
-                                                super::native_delegation::pick_orthogonal_engine_pub(
+                                                super::native_delegation::pick_orthogonal_engine_for_machine_pub(
                                                     &st,
                                                     prod_engine_raw.as_deref(),
+                                                    verify_del.machine_id.as_deref(),
                                                 )
                                         {
                                             verify_del.engine = Some(orth);
                                             verify_del.model = None;
                                             verify_del.effort = None;
+                                            auto_orthogonal = true;
                                         }
                                     }
-                                    apply_commit_to_delegation(
-                                        &mut verify_del,
-                                        cand.producer_commit.as_deref(),
-                                    );
-                                    let producer_source = resolve_graph_producer_commit_source(
-                                        &st.delegation_store,
-                                        &graph.owner,
-                                        &graph.steps[idx].delegation,
-                                        cand.producer_task_id.as_deref(),
-                                        cand.producer_commit.as_deref(),
-                                        &mut verify_del,
-                                    );
                                     verify_del.task = build_candidate_verifier_task(
                                         &graph.steps[idx],
                                         &conv.verify,
@@ -6197,6 +6507,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         candidate_id: cid,
                                         delegation: verify_del,
                                         producer_source,
+                                        auto_orthogonal,
                                     });
                                 }
                                 _ => {}
@@ -6268,17 +6579,6 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
         let _ = cancel_task_for_graph(&graph, &task_id, state);
     }
 
-    struct LaunchKeyGuard {
-        state: Arc<Mutex<DaemonState>>,
-        key: String,
-    }
-    impl Drop for LaunchKeyGuard {
-        fn drop(&mut self) {
-            let mut st = self.state.lock().recover_poison();
-            st.graph_launching_steps.remove(&self.key);
-        }
-    }
-
     for job in launches {
         let state_bg = Arc::clone(state);
         match job {
@@ -6301,17 +6601,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         };
                         let response = match prepare_exec_conn(&graph_snapshot, &step_id, &state_bg)
                         {
-                            Ok((exec_conn, _guard)) => {
-                                super::native_delegation::handle_with_fact_pub(
-                                    &exec_conn,
-                                    NativeDelegationRequest::AutoDelegateV2(delegation),
-                                    graph_snapshot.attested_permissions.clone(),
-                                    None,
-                                    None,
-                                    &state_bg,
-                                    None,
-                                )
-                            }
+                            Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
+                                &exec_conn,
+                                delegation,
+                                graph_snapshot.attested_permissions.clone(),
+                                None,
+                                None,
+                                &state_bg,
+                                None,
+                                None,
+                                false,
+                            )
+                            .0,
                             Err(code) => DaemonToWrapper::NativeDelegationResult {
                                 result: graph_failure(
                                     &code,
@@ -6403,6 +6704,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 iteration,
                 delegation,
                 producer_source,
+                auto_orthogonal,
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
@@ -6418,26 +6720,28 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             key: launch_key.clone(),
                         };
                         let exec_tag = format!("{step_id}-verify-t{tier}-i{iteration}");
-                        let response =
+                        let (response, used_orth_fallback) =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                                Ok((exec_conn, _guard)) => {
-                                    super::native_delegation::handle_with_fact_and_producer_commit_pub(
-                                        &exec_conn,
-                                        NativeDelegationRequest::AutoDelegateV2(delegation),
-                                        graph_snapshot.attested_permissions.clone(),
-                                        None,
-                                        None,
-                                        &state_bg,
-                                        None,
-                                        producer_source.as_ref(),
-                                    )
-                                }
-                                Err(code) => DaemonToWrapper::NativeDelegationResult {
-                                    result: graph_failure(
-                                        &code,
-                                        "Contexte parent révoqué ou indisponible.",
-                                    ),
-                                },
+                                Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
+                                    &exec_conn,
+                                    delegation,
+                                    graph_snapshot.attested_permissions.clone(),
+                                    None,
+                                    None,
+                                    &state_bg,
+                                    None,
+                                    producer_source.as_ref(),
+                                    auto_orthogonal,
+                                ),
+                                Err(code) => (
+                                    DaemonToWrapper::NativeDelegationResult {
+                                        result: graph_failure(
+                                            &code,
+                                            "Contexte parent révoqué ou indisponible.",
+                                        ),
+                                    },
+                                    false,
+                                ),
                             };
 
                         let mut st = state_bg.lock().recover_poison();
@@ -6465,6 +6769,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         cs.verifier_task_id = Some(task_id.clone());
                                         if let Some(iter_rec) = cs.iterations.last_mut() {
                                             iter_rec.verifier_task_id = Some(task_id.clone());
+                                            if used_orth_fallback {
+                                                iter_rec.verifier_orthogonal = Some(false);
+                                            }
                                         }
                                     }
                                     let _ = st.delegation_store.bind_graph_step_task(
@@ -6559,19 +6866,13 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                             Ok((exec_conn, _guard)) => {
                                 if let Some(ptid) = continue_task_id.as_deref() {
-                                    let cont_resp = super::native_delegation::handle_with_fact_pub(
+                                    let cont_resp = continue_graph_task_with_retry(
                                         &exec_conn,
-                                        NativeDelegationRequest::Continue {
-                                            task_id: ptid.to_string(),
-                                            request_id: continue_request_id,
-                                            task: continue_task,
-                                            brief: None,
-                                        },
+                                        ptid.to_string(),
+                                        continue_request_id,
+                                        continue_task,
                                         graph_snapshot.attested_permissions.clone(),
-                                        None,
-                                        None,
                                         &state_bg,
-                                        None,
                                     );
                                     if let DaemonToWrapper::NativeDelegationResult { result } =
                                         cont_resp
@@ -6585,19 +6886,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     }
                                 }
                                 if continued.is_none() {
-                                    fallback_response =
-                                        Some(super::native_delegation::handle_with_fact_and_producer_commit_pub(
-                                            &exec_conn,
-                                            NativeDelegationRequest::AutoDelegateV2(
-                                                fallback_delegation,
-                                            ),
-                                            graph_snapshot.attested_permissions.clone(),
-                                            None,
-                                            None,
-                                            &state_bg,
-                                            None,
-                                            producer_source.as_ref(),
-                                        ));
+                                    let (resp, _) = admit_graph_delegation_with_retry(
+                                        &exec_conn,
+                                        fallback_delegation,
+                                        graph_snapshot.attested_permissions.clone(),
+                                        None,
+                                        None,
+                                        &state_bg,
+                                        None,
+                                        producer_source.as_ref(),
+                                        false,
+                                    );
+                                    fallback_response = Some(resp);
                                 }
                             }
                             Err(code) => {
@@ -6808,19 +7108,13 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                             Ok((exec_conn, _guard)) => {
                                 if let Some(tid) = continue_task_id.as_deref() {
-                                    let cont_resp = super::native_delegation::handle_with_fact_pub(
+                                    let cont_resp = continue_graph_task_with_retry(
                                         &exec_conn,
-                                        NativeDelegationRequest::Continue {
-                                            task_id: tid.to_string(),
-                                            request_id: continue_request_id,
-                                            task: continue_task,
-                                            brief: None,
-                                        },
+                                        tid.to_string(),
+                                        continue_request_id,
+                                        continue_task,
                                         graph_snapshot.attested_permissions.clone(),
-                                        None,
-                                        None,
                                         &state_bg,
-                                        None,
                                     );
                                     if let DaemonToWrapper::NativeDelegationResult { result } =
                                         cont_resp
@@ -6832,18 +7126,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     }
                                 }
                                 if continued.is_none() {
-                                    fallback_response =
-                                        Some(super::native_delegation::handle_with_fact_pub(
-                                            &exec_conn,
-                                            NativeDelegationRequest::AutoDelegateV2(
-                                                fallback_delegation,
-                                            ),
-                                            graph_snapshot.attested_permissions.clone(),
-                                            None,
-                                            None,
-                                            &state_bg,
-                                            None,
-                                        ));
+                                    let (resp, _) = admit_graph_delegation_with_retry(
+                                        &exec_conn,
+                                        fallback_delegation,
+                                        graph_snapshot.attested_permissions.clone(),
+                                        None,
+                                        None,
+                                        &state_bg,
+                                        None,
+                                        None,
+                                        false,
+                                    );
+                                    fallback_response = Some(resp);
                                 }
                             }
                             Err(code) => {
@@ -6993,18 +7287,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         let exec_tag = format!("{step_id}-esc-c{candidate_id}-prod");
                         let response =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                                Ok((exec_conn, _guard)) => {
-                                    super::native_delegation::handle_with_fact_and_producer_commit_pub(
-                                        &exec_conn,
-                                        NativeDelegationRequest::AutoDelegateV2(delegation),
-                                        graph_snapshot.attested_permissions.clone(),
-                                        None,
-                                        None,
-                                        &state_bg,
-                                        None,
-                                        producer_source.as_ref(),
-                                    )
-                                }
+                                Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
+                                    &exec_conn,
+                                    delegation,
+                                    graph_snapshot.attested_permissions.clone(),
+                                    None,
+                                    None,
+                                    &state_bg,
+                                    None,
+                                    producer_source.as_ref(),
+                                    false,
+                                )
+                                .0,
                                 Err(code) => DaemonToWrapper::NativeDelegationResult {
                                     result: graph_failure(
                                         &code,
@@ -7162,6 +7456,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 candidate_id,
                 delegation,
                 producer_source,
+                auto_orthogonal,
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
@@ -7179,18 +7474,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         let exec_tag = format!("{step_id}-esc-c{candidate_id}-ver");
                         let response =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                                Ok((exec_conn, _guard)) => {
-                                    super::native_delegation::handle_with_fact_and_producer_commit_pub(
-                                        &exec_conn,
-                                        NativeDelegationRequest::AutoDelegateV2(delegation),
-                                        graph_snapshot.attested_permissions.clone(),
-                                        None,
-                                        None,
-                                        &state_bg,
-                                        None,
-                                        producer_source.as_ref(),
-                                    )
-                                }
+                                Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
+                                    &exec_conn,
+                                    delegation,
+                                    graph_snapshot.attested_permissions.clone(),
+                                    None,
+                                    None,
+                                    &state_bg,
+                                    None,
+                                    producer_source.as_ref(),
+                                    auto_orthogonal,
+                                )
+                                .0,
                                 Err(code) => DaemonToWrapper::NativeDelegationResult {
                                     result: graph_failure(
                                         &code,
@@ -7242,6 +7537,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         .or_else(|| result["error"].as_str())
                                         .unwrap_or("candidate_verify_refused");
                                     let msg = result["message"].as_str().unwrap_or(code);
+                                    let hint = if code == "expected_base_commit_mismatch"
+                                        || code == "base_commit_not_found"
+                                        || code == "workspace_base_unavailable"
+                                    {
+                                        " Conseil : laissez verify.machine_id vide ou alignez-le sur la machine du producteur (avec strategy='commit_view') ; si une autre machine est exigée, poussez d'abord le commit du producteur dans le dépôt source."
+                                    } else {
+                                        ""
+                                    };
                                     if let Some(cs) = current.steps[pos].convergence_state.as_mut()
                                         && let Some(cand) = cs
                                             .escalation_candidates
@@ -7250,7 +7553,10 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     {
                                         cand.phase = "failed".into();
                                         cand.reason = Some(
-                                            format!("{code}: {msg}").chars().take(400).collect(),
+                                            format!("{code}: {msg}{hint}")
+                                                .chars()
+                                                .take(512)
+                                                .collect(),
                                         );
                                     }
                                     finalize_candidates_if_all_failed(&mut current.steps[pos], now);
@@ -9724,5 +10030,231 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec381_static_prevalidation_dirty_gate_and_fallback_guards() {
+        let valid_sha = "5bcdeb22cc196f0cef0f078653505b32c18fbf6f";
+        let mk_req = |rid: &str, step| DelegateGraphRequest {
+            request_id: rid.into(),
+            title: None,
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            steps: vec![step],
+        };
+
+        // 1) Pré-validation statique à t=0 : agent_type interdit dans un graphe
+        let mut s_agent = sample_step("s1", &[], "impl");
+        s_agent.delegation.agent_type = Some("codex".into());
+        let err = validate_and_order_graph(&mk_req("req-381-agent", s_agent)).unwrap_err();
+        assert_eq!(err.0, "graph_invalid");
+        assert!(err.1.contains("agent_type"));
+
+        // 2) Pré-validation statique : cwd relatif ou avec `..` refusé à t=0
+        let mut s_cwd = sample_step("s1", &[], "impl");
+        s_cwd.delegation.cwd = "relative/path".into();
+        assert_eq!(
+            validate_and_order_graph(&mk_req("req-381-cwd", s_cwd))
+                .unwrap_err()
+                .0,
+            "graph_invalid"
+        );
+
+        // 3) Pré-validation statique : Worktree sans expected_base_commit sur step.delegation refusé
+        let mut s_wt = sample_step("s1", &[], "impl");
+        s_wt.delegation.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(valid_sha.into()),
+            branch: None,
+        });
+        s_wt.delegation.expected_base_commit = None;
+        let err_wt = validate_and_order_graph(&mk_req("req-381-wt", s_wt)).unwrap_err();
+        assert_eq!(err_wt.0, "graph_invalid");
+        assert!(err_wt.1.contains("expected_base_commit"));
+
+        // 4) Pré-validation statique : CommitView hors posture discovery refusé ;
+        //    CommitView en posture discovery SANS expected_base_commit sur convergence.verify ACCEPTÉ
+        let mut s_bad_ver = sample_step("s1", &[], "impl");
+        s_bad_ver.delegation.expected_base_commit = Some(valid_sha.into());
+        s_bad_ver.delegation.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(valid_sha.into()),
+            branch: None,
+        });
+        let mut ver_bad = sample_auto("verify");
+        ver_bad.posture = Some(SpawnPosture::Development);
+        ver_bad.workspace = Some(WorkspaceRequest::CommitView {});
+        s_bad_ver.convergence = Some(GraphConvergenceLoop {
+            verify: ver_bad,
+            max_iterations: 2,
+            different_provider: true,
+            stop_on_stagnation: true,
+            gate: None,
+            escalation: None,
+        });
+        assert_eq!(
+            validate_and_order_graph(&mk_req("req-381-ver-bad", s_bad_ver))
+                .unwrap_err()
+                .0,
+            "graph_invalid"
+        );
+
+        let mut s_ok_ver = sample_step("s1", &[], "impl");
+        s_ok_ver.delegation.expected_base_commit = Some(valid_sha.into());
+        s_ok_ver.delegation.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(valid_sha.into()),
+            branch: None,
+        });
+        let mut ver_ok = sample_auto("verify");
+        ver_ok.posture = Some(SpawnPosture::Discovery);
+        ver_ok.workspace = Some(WorkspaceRequest::CommitView {});
+        ver_ok.expected_base_commit = None;
+        s_ok_ver.convergence = Some(GraphConvergenceLoop {
+            verify: ver_ok,
+            max_iterations: 2,
+            different_provider: true,
+            stop_on_stagnation: true,
+            gate: None,
+            escalation: None,
+        });
+        assert!(validate_and_order_graph(&mk_req("req-381-ver-ok", s_ok_ver)).is_ok());
+
+        // 5) Porte déterministe : gate_worktree_dirty déclenche une révision producteur bornée,
+        //    puis stagne proprement si répété ; une vraie indisponibilité reste fail-closed.
+        let mut step = NativeGraphStepRecord {
+            step_id: "s1".into(),
+            depends_on: vec![],
+            pass_dependency_results: true,
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: vec![],
+            model_tier: None,
+            blackboard_reads: vec![],
+            blackboard_writes: vec![],
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: sample_auto("impl"),
+            convergence: Some(GraphConvergenceLoop {
+                verify: sample_auto("verify"),
+                max_iterations: 3,
+                different_provider: true,
+                stop_on_stagnation: true,
+                gate: Some(bridget_transport::protocol::GraphDeterministicGate {
+                    argv: vec!["true".into()],
+                    timeout_secs: 60,
+                }),
+                escalation: None,
+            }),
+            convergence_state: Some(NativeGraphConvergenceState {
+                current_iteration: 1,
+                max_iterations: 3,
+                total_max_iterations: 3,
+                stop_on_stagnation: true,
+                phase: "launching_gate".into(),
+                escalation_tier: 0,
+                tier_escalated: false,
+                escalated_from_reason: None,
+                producer_task_id: Some("task-prod-1".into()),
+                prior_producer_task_ids: vec![],
+                producer_expected_round: 1,
+                verifier_task_id: None,
+                last_producer_commit: Some(valid_sha.into()),
+                last_blocking_fingerprint: None,
+                seen_commits: vec![valid_sha.into()],
+                seen_blocking_fingerprints: vec![],
+                gate_runs: 0,
+                gate_failures: 0,
+                gate_saved_verifier_calls: 0,
+                stagnation_saved_iterations: 0,
+                metrics_recorded: false,
+                outcome: None,
+                iterations: vec![mk_test_iter(
+                    1,
+                    0,
+                    "task-prod-1",
+                    1,
+                    Some(valid_sha.into()),
+                    None,
+                )],
+                escalation_candidates: vec![],
+                winning_candidate_id: None,
+                candidates_cancelled: 0,
+            }),
+            map: None,
+            map_state: None,
+            state: "running".into(),
+            task_id: Some("task-prod-1".into()),
+            error: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(100),
+            finished_at: None,
+        };
+        apply_gate_result(
+            &mut step,
+            crate::deterministic_gate::GateExecOutput {
+                passed: false,
+                exit_code: None,
+                timed_out: false,
+                duration_ms: 42,
+                output_excerpt: String::new(),
+                unavailable_reason: Some(
+                    "gate_worktree_dirty: des modifications non commitées subsistent".into(),
+                ),
+            },
+            110,
+        );
+        assert_eq!(step.state, "running");
+        let cs = step.convergence_state.as_ref().unwrap();
+        assert_eq!(cs.phase, "pending_produce");
+        assert_eq!(cs.current_iteration, 2);
+        assert_eq!(cs.gate_failures, 1);
+        assert!(
+            cs.iterations[0]
+                .blocking_points
+                .iter()
+                .any(|p| p.contains("git commit"))
+        );
+
+        // Si le producteur rend une 2e fois un worktree sale -> stagnation bornée
+        step.convergence_state
+            .as_mut()
+            .unwrap()
+            .iterations
+            .push(mk_test_iter(
+                2,
+                0,
+                "task-prod-1",
+                2,
+                Some(valid_sha.into()),
+                None,
+            ));
+        apply_gate_result(
+            &mut step,
+            crate::deterministic_gate::GateExecOutput {
+                passed: false,
+                exit_code: None,
+                timed_out: false,
+                duration_ms: 45,
+                output_excerpt: String::new(),
+                unavailable_reason: Some("gate_worktree_dirty: encore sale".into()),
+            },
+            130,
+        );
+        assert_eq!(step.state, "failed");
+        assert_eq!(
+            step.convergence_state.as_ref().unwrap().outcome.as_deref(),
+            Some("stagnated")
+        );
+
+        // 6) Fallback orthogonal : clés de requête bornées <= 128 octets et filtre des codes de refus
+        let long_req = "a".repeat(128);
+        let fb_id = fallback_request_id(&long_req);
+        assert!(fb_id.len() <= 128);
+        assert_ne!(fb_id, long_req);
+        assert!(is_orthogonal_fallback_refusal("provider_quota_exhausted"));
+        assert!(is_orthogonal_fallback_refusal("routing_candidate_unavailable"));
+        assert!(is_orthogonal_fallback_refusal("model_unavailable"));
+        assert!(!is_orthogonal_fallback_refusal("workspace_base_unavailable"));
+        assert!(!is_orthogonal_fallback_refusal("admission_pending"));
     }
 }
