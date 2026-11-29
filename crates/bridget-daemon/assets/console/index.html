@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Bridget · Console</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <script>
 (function(){
   var d=document.documentElement,p=d.getAttribute("data-theme-pref")||"system";
@@ -21,7 +22,7 @@
 <div class="shell" id="appShell">
   <aside class="sidebar" id="mainSidebar" aria-label="Navigation principale">
     <div class="brand" title="Bridget Console">
-      <span class="brand-mark" aria-hidden="true">B</span>
+      <span class="brand-mark" aria-hidden="true"><img class="brand-logo" src="/assets/bridget-logo.svg" alt="" /></span>
       <div class="brand-text nav-txt">
         <span class="brand-name">Bridget</span><span class="brand-sep" aria-hidden="true">/</span><span class="brand-section">Console</span>
       </div>
@@ -61,7 +62,7 @@
       </div>
       <div class="topbar-actions">
         <button class="btn" type="button" id="primaryActionBtn">+ Nouveau compte</button>
-        <button class="btn primary" type="button" id="refreshBtn">Actualiser</button>
+        <button class="btn refresh-btn" type="button" id="refreshBtn" title="Actualiser"><svg class="refresh-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>Actualiser</span></button>
       </div>
     </header>
 

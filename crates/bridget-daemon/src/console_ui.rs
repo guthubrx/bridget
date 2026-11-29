@@ -35,6 +35,7 @@ const STYLES_CSS: &str = include_str!("../assets/console/styles.css");
 const APP_JS: &str = include_str!("../assets/console/app.js");
 const API_JS: &str = include_str!("../assets/console/api.js");
 const LOGOS_JS: &str = include_str!("../assets/console/logos.js");
+const BRIDGET_LOGO_SVG: &str = include_str!("../../../assets/branding/bridget-logo.svg");
 const VIEW_ACCOUNTS_JS: &str = include_str!("../assets/console/views/accounts.js");
 const VIEW_ACTIVITY_JS: &str = include_str!("../assets/console/views/activity.js");
 const VIEW_MACHINES_JS: &str = include_str!("../assets/console/views/machines.js");
@@ -636,6 +637,19 @@ async fn route_activity_js(State(state): State<ConsoleState>, headers: HeaderMap
     .await
 }
 
+async fn route_bridget_logo_svg(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+    if !check_host(&headers, &state.expected_host) {
+        return (StatusCode::FORBIDDEN, security_headers(), "forbidden").into_response();
+    }
+    let tight = BRIDGET_LOGO_SVG.replace("viewBox=\"0 0 1254 1254\"", "viewBox=\"240 140 780 880\"");
+    let mut h = security_headers();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    (StatusCode::OK, h, tight).into_response()
+}
+
 async fn route_api_status(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
         return error_response(status, code, msg, &format!("Refusé : {msg}"));
@@ -976,6 +990,9 @@ async fn route_api_accounts_apply(
 pub(crate) fn build_console_router(state: ConsoleState) -> Router {
     Router::new()
         .route("/", get(route_index))
+        .route("/favicon.svg", get(route_bridget_logo_svg))
+        .route("/favicon.ico", get(route_bridget_logo_svg))
+        .route("/assets/bridget-logo.svg", get(route_bridget_logo_svg))
         .route("/assets/styles.css", get(route_styles))
         .route("/assets/app.js", get(route_app_js))
         .route("/assets/api.js", get(route_api_js))
