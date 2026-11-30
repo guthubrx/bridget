@@ -808,11 +808,15 @@ fn caller_scope_refusal_message(result: &Value) -> String {
     }
     if matches!(
         result["detail"]["cause"].as_str(),
-        Some("origin_worker_unavailable" | "origin_proof_unavailable")
+        Some(
+            "origin_worker_unavailable"
+                | "origin_proof_unavailable"
+                | "origin_binding_unavailable"
+        )
     ) {
         return json!({"status":"refused","code":code,"stage":"caller_scope","verification":verification,
             "cause":result["detail"]["cause"],"scope":"this_attestation",
-            "message":"Le lien de preuve de l'hôte d'origine est indisponible pour ce contrôle ; aucun changement de droits n'est établi.",
+            "message":"Le lien de preuve ou le rattachement de la session d'origine est temporairement indisponible pour ce contrôle (par exemple pendant une reconnexion ou un redémarrage) ; aucun changement de droits n'est établi.",
             "recovery":"Faire vérifier le worker source et sa connexion. Conserver request_id, task_id connu et enveloppe : une admission antérieure peut exister. Après le retour natif du lien, vérifier la même admission ; ne créer ni clé ni mission de remplacement. bridget_session est une lecture et ne répare pas une connexion.",
             "human_action":"Si le lien ne revient pas dans le périmètre autorisé, demander au responsable le contrôle du worker source. Les autres travaux autorisés suivent leur propre état."}).to_string();
     }
