@@ -88,9 +88,77 @@ pub fn validate_gate_spec(gate: &GraphDeterministicGate) -> Result<(), String> {
     Ok(())
 }
 
+const TRUNCATION_MARKER: &str = "[sortie tronquée]";
+/// Marge fixe en octets normalisés lorsqu'une sortie de porte a été tronquée à
+/// `MAX_GATE_OUTPUT_BYTES` (8 Kio) : absorbe la dérive du point de coupure causée
+/// par la longueur variable des durées en début de sortie (ex. `0.245ms` vs `0.243625ms`).
+const TRUNCATED_FINGERPRINT_BYTE_BUDGET: usize = 6144;
+
+fn is_numeric_duration_value(core: &str) -> bool {
+    !core.is_empty()
+        && core.chars().any(|c| c.is_ascii_digit())
+        && core.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+fn is_duration_label(core: &str) -> bool {
+    matches!(
+        core,
+        "duration_ms"
+            | "duration_s"
+            | "duration"
+            | "elapsed_ms"
+            | "elapsed_s"
+            | "elapsed"
+            | "time_ms"
+            | "latency_ms"
+            | "took"
+    )
+}
+
+fn normalize_gate_line(line: &str) -> String {
+    let mut out = Vec::new();
+    let mut prev_core = String::new();
+    for tok in line.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        let core =
+            lower.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
+        let has_dur_suffix = (core.ends_with("ms")
+            && core.len() > 2
+            && is_numeric_duration_value(&core[..core.len() - 2]))
+            || (core.ends_with("us")
+                && core.len() > 2
+                && is_numeric_duration_value(&core[..core.len() - 2]))
+            || (core.ends_with("µs")
+                && core.len() > "µs".len()
+                && is_numeric_duration_value(&core[..core.len() - "µs".len()]))
+            || (core.ends_with("ns")
+                && core.len() > 2
+                && is_numeric_duration_value(&core[..core.len() - 2]))
+            || (core.ends_with('s')
+                && core.len() > 1
+                && is_numeric_duration_value(&core[..core.len() - 1]));
+        let is_labeled_duration =
+            is_duration_label(&prev_core) && is_numeric_duration_value(core);
+        let next_prev = core.to_string();
+        if has_dur_suffix || is_labeled_duration {
+            out.push("<dur>".to_string());
+        } else if let Some((k, v)) = core.split_once('=')
+            && is_duration_label(k)
+            && is_numeric_duration_value(v)
+        {
+            out.push(format!("{k}=<dur>"));
+        } else {
+            out.push(lower);
+        }
+        prev_core = next_prev;
+    }
+    out.join(" ")
+}
+
 /// Empreinte normalisée pour la détection de stagnation/oscillation sur échec de porte.
 /// Préfixée par `gate:{exit_code}:` pour distinguer les échecs déterministes des verdicts LLM,
-/// en neutralisant les durées/nombres volatils (ex. `0.14s`, `128ms`, horodatages).
+/// en neutralisant les durées volatiles (`0.14s`, `128ms`, `42µs`, `duration_ms 3252.42`),
+/// l'ordre parallèle des lignes (sortie complète) et la dérive de frontière sur `[sortie tronquée]`.
 pub fn gate_failure_fingerprint(exit_code: Option<i32>, timed_out: bool, output: &str) -> String {
     let code_tag = if timed_out {
         "timeout".to_string()
@@ -99,30 +167,54 @@ pub fn gate_failure_fingerprint(exit_code: Option<i32>, timed_out: bool, output:
             .map(|c| c.to_string())
             .unwrap_or_else(|| "none".to_string())
     };
-    let normalized = output
-        .split_whitespace()
-        .map(|tok| {
-            let lower = tok.to_ascii_lowercase();
-            let core =
-                lower.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
-            let is_duration = (core.ends_with("ms")
-                && core.len() > 2
-                && core[..core.len() - 2]
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '.'))
-                || (core.ends_with('s')
-                    && core.len() > 1
-                    && core[..core.len() - 1]
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || c == '.'));
-            if is_duration {
-                "<dur>".to_string()
-            } else {
-                lower
+    let trimmed = output.trim_end();
+    let (body, was_truncated) = match trimmed.strip_suffix(TRUNCATION_MARKER) {
+        Some(prefix) => {
+            let prefix = prefix.trim_end();
+            // Retirer la dernière ligne potentiellement coupée au milieu d'un mot
+            // lors de la troncature brute à MAX_GATE_OUTPUT_BYTES.
+            let complete = match prefix.rsplit_once('\n') {
+                Some((head, _)) => head,
+                None => prefix,
+            };
+            (complete, true)
+        }
+        None => (trimmed, false),
+    };
+    let mut lines: Vec<String> = body
+        .lines()
+        .map(normalize_gate_line)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let normalized = if was_truncated {
+        let mut kept = String::new();
+        for line in lines {
+            if kept.is_empty() && line.len() > TRUNCATED_FINGERPRINT_BYTE_BUDGET {
+                let mut end = TRUNCATED_FINGERPRINT_BYTE_BUDGET;
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                kept.push_str(&line[..end]);
+                break;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+            let extra = if kept.is_empty() {
+                line.len()
+            } else {
+                line.len() + 1
+            };
+            if !kept.is_empty() && kept.len() + extra > TRUNCATED_FINGERPRINT_BYTE_BUDGET {
+                break;
+            }
+            if !kept.is_empty() {
+                kept.push('\n');
+            }
+            kept.push_str(&line);
+        }
+        kept
+    } else {
+        lines.sort_unstable();
+        lines.join("\n")
+    };
     let payload = format!("gate:{code_tag}:{normalized}");
     format!("{:x}", Sha256::digest(payload.as_bytes()))
 }
@@ -894,6 +986,46 @@ mod tests {
         let c = gate_failure_fingerprint(Some(2), false, "fail test_x in 2.91s (450ms)");
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn spec398_gate_fingerprint_normalizes_node_test_duration_ms_and_truncation_drift() {
+        let filler_a = "✔ test_ok (0.245ms)\n".repeat(120);
+        let filler_b = "✔ test_ok (123.456789ms)\n".repeat(120);
+        let tail_common = "ℹ tests 41\nℹ pass 34\nℹ fail 7\n";
+        let err_block = "Error: Noyau Rust indisponible MODULE_NOT_FOUND\n".repeat(80);
+        let run1 = format!(
+            "{filler_a}{tail_common}ℹ duration_ms 3252.421209\n{err_block}    at (file:///repo/.worktre\n[sortie tronquée]"
+        );
+        let run2 = format!(
+            "{filler_b}{tail_common}ℹ duration_ms 3311.023375\n{err_block}    at (file:///repo/.worktrees/bc\n[sortie tronquée]"
+        );
+        let progress = format!(
+            "{filler_b}ℹ tests 41\nℹ pass 35\nℹ fail 6\nℹ duration_ms 3311.023375\n{err_block}    at (file:///repo/.worktrees/bc\n[sortie tronquée]"
+        );
+        assert_eq!(
+            gate_failure_fingerprint(Some(1), false, &run1),
+            gate_failure_fingerprint(Some(1), false, &run2)
+        );
+        assert_ne!(
+            gate_failure_fingerprint(Some(1), false, &run1),
+            gate_failure_fingerprint(Some(1), false, &progress)
+        );
+    }
+
+    #[test]
+    fn spec398_gate_fingerprint_normalizes_parallel_order_and_sub_ms_units() {
+        let a = gate_failure_fingerprint(
+            Some(1),
+            false,
+            "test alpha ... ok (42µs)\ntest beta ... FAILED (800ns) elapsed=0.12\n",
+        );
+        let b = gate_failure_fingerprint(
+            Some(1),
+            false,
+            "test beta ... FAILED (950ns) elapsed=1.45\ntest alpha ... ok (110µs)\n",
+        );
+        assert_eq!(a, b);
     }
 
     #[test]
