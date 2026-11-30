@@ -2329,3 +2329,140 @@ sleep 5
     assert_eq!(transport.session_id, "agy-333");
     transport.shutdown();
 }
+
+#[test]
+fn spec401_acp_discovery_allows_read_only_bridget_mcp_tools_and_keeps_mutating_tools_denied() {
+    let make_req = |title: &str, kind: Option<&str>| {
+        let mut tool_call = json!({
+            "toolCallId": "tc-401",
+            "title": title,
+        });
+        if let Some(kind) = kind {
+            tool_call["kind"] = json!(kind);
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": "perm-401",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "agy-401",
+                "toolCall": tool_call,
+                "options": [
+                    {"optionId": "allow-1", "kind": "allow_once"},
+                    {"optionId": "reject-1", "kind": "reject_once"}
+                ]
+            }
+        })
+    };
+
+    for allowed_title in [
+        "Run mcp_bridget_bridget_read_commit_file",
+        "mcp_bridget_bridget_read_commit_file",
+        "mcp__bridget__bridget_read_commit_file",
+        "Run mcp__bridget__bridget_read_commit_file",
+        "bridget_read_commit_file",
+        "MCP: bridget_read_commit_file",
+        "bridget-bridget_read_commit_file: bridget_read_commit_file",
+        "Run mcp_bridget_bridget_read_artifact",
+        "Run mcp_bridget_bridget_status",
+        "Run mcp_bridget_bridget_task_status",
+    ] {
+        let req = make_req(allowed_title, Some("execute"));
+        let (reply, payload) = permission_response(&req, "deny", false).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["optionId"], "allow-1",
+            "l'outil lecture seule `{allowed_title}` doit être autorisé en discovery"
+        );
+        assert!(
+            !permission_was_denied(&payload),
+            "un outil autorisé ne doit pas être compté comme refusé (`{allowed_title}`)"
+        );
+    }
+
+    for denied_title in [
+        "Run shell",
+        "File /var/tmp/hors-workspace.md",
+        "Run echo mcp_bridget_bridget_read_commit_file",
+        "Run bridget_read_commit_file",
+        "Run mcp_bridget_bridget_send",
+        "Run mcp_bridget_bridget_auto_delegate",
+        "Run mcp_bridget_bridget_delegate_graph",
+        "Run mcp_bridget_bridget_task_cancel",
+        "Run mcp_bridget_bridget_specialists",
+        "Run mcp_other_bridget_read_commit_file",
+    ] {
+        let req = make_req(denied_title, Some("execute"));
+        let (reply, payload) = permission_response(&req, "deny", false).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["optionId"], "reject-1",
+            "`{denied_title}` doit rester refusé en discovery"
+        );
+        assert!(
+            permission_was_denied(&payload),
+            "`{denied_title}` doit être compté comme refusé"
+        );
+    }
+
+    // Même un nom d'outil autorisé reste refusé si l'adaptateur déclare un kind destructif.
+    for mutating_kind in ["edit", "delete", "write"] {
+        let req = make_req(
+            "Run mcp_bridget_bridget_read_commit_file",
+            Some(mutating_kind),
+        );
+        let (reply, payload) = permission_response(&req, "deny", false).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["optionId"], "reject-1",
+            "kind={mutating_kind} doit rester refusé"
+        );
+        assert!(permission_was_denied(&payload));
+    }
+}
+
+#[test]
+fn spec401_acp_discovery_turn_allows_bridget_read_commit_file_without_false_denial() {
+    let script = r#"
+read initialize
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read session
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-401"}}'
+read prompt
+echo '{"jsonrpc":"2.0","id":"perm-401","method":"session/request_permission","params":{"sessionId":"agy-401","toolCall":{"toolCallId":"tc-401","kind":"execute","title":"Run mcp_bridget_bridget_read_commit_file"},"options":[{"optionId":"allow-1","kind":"allow_once"},{"optionId":"reject-1","kind":"reject_once"}]}}'
+read perm_reply
+echo "$perm_reply" | grep -q '"optionId":"allow-1"' || exit 41
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-401","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fichier omis relu et vérifié"}}}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+while read remaining; do :; done
+"#;
+    let mut transport = AcpTransport::spawn(AcpOptions {
+        command: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        queue_capacity: 2,
+        permissions: "deny".into(),
+        notify_timeout_secs: 5,
+        provider_observation: None,
+    })
+    .unwrap();
+    transport.deliver(&message("msg-401-read-commit")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut finished = None;
+    while Instant::now() < deadline && finished.is_none() {
+        for event in transport.drain_events() {
+            if let AcpEvent::TurnFinished {
+                message, response, ..
+            } = event
+            {
+                finished = Some((message.id, response));
+                break;
+            }
+            assert!(
+                !matches!(event, AcpEvent::DeliveryRejected { .. }),
+                "bridget_read_commit_file en discovery ne doit pas provoquer acp_permission_denied: {event:?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    transport.shutdown();
+    let (message_id, response) = finished.expect("TurnFinished attendu");
+    assert_eq!(message_id, "msg-401-read-commit");
+    assert_eq!(response, "Fichier omis relu et vérifié");
+}

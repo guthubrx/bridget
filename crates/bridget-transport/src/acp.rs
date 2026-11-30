@@ -1489,11 +1489,7 @@ fn spawn_reader(
                         permission_response(&value, &permissions, cancelled)
                     {
                         let message_id = active_message_id(&queue);
-                        if !cancelled
-                            && (permissions != "allow"
-                                || payload.pointer("/decision/outcome").and_then(Value::as_str)
-                                    == Some("cancelled"))
-                        {
+                        if !cancelled && permission_was_denied(&payload) {
                             record_denied_permission(&denied_permissions, &payload);
                         }
                         // Mesure Cursor MCP : le vrai nom arrive ici
@@ -2181,6 +2177,97 @@ fn write_json(writer: &Writer, value: Value) -> Result<(), TransportError> {
         .map_err(|err| TransportError::Io(err.to_string()))
 }
 
+// Outils MCP Bridget strictement en lecture seule autorisés même en posture
+// `discovery` (`permissions != "allow"`), alignés sur les exemptions déjà
+// accordées aux adaptateurs Codex et Claude (notamment `bridget_read_commit_file`
+// pour lire les fichiers omis d'une vue `commit_view`). Le serveur MCP Bridget
+// conserve son contrôle de portée `CallerScope` en défense en profondeur.
+const ACP_DISCOVERY_ALLOWED_BRIDGET_MCP_TOOLS: &[&str] = &[
+    "bridget_read_commit_file",
+    "bridget_read_artifact",
+    "bridget_status",
+    "bridget_who",
+    "bridget_journal",
+    "bridget_capabilities",
+    "bridget_usage",
+    "bridget_graph_status",
+    "bridget_task_status",
+];
+
+fn canonical_discovery_bridget_mcp_tool(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    ACP_DISCOVERY_ALLOWED_BRIDGET_MCP_TOOLS
+        .iter()
+        .copied()
+        .find(|tool| {
+            trimmed == *tool
+                || trimmed.strip_prefix("mcp_bridget_") == Some(*tool)
+                || trimmed.strip_prefix("mcp__bridget__") == Some(*tool)
+                || trimmed.strip_prefix("Run mcp_bridget_") == Some(*tool)
+                || trimmed.strip_prefix("Run mcp__bridget__") == Some(*tool)
+                || trimmed.strip_prefix("MCP: ").is_some_and(|rest| {
+                    rest == *tool
+                        || rest.strip_prefix("mcp_bridget_") == Some(*tool)
+                        || rest.strip_prefix("mcp__bridget__") == Some(*tool)
+                })
+                || trimmed
+                    .strip_prefix("bridget-")
+                    .and_then(|rest| rest.strip_prefix(*tool))
+                    .and_then(|rest| rest.strip_prefix(": "))
+                    == Some(*tool)
+        })
+}
+
+fn is_discovery_allowed_bridget_mcp_tool(value: &Value) -> bool {
+    let kind = value.pointer("/params/toolCall/kind").and_then(Value::as_str);
+    if matches!(kind, Some("edit" | "delete" | "write")) {
+        return false;
+    }
+    let title = value
+        .pointer("/params/toolCall/title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let name = value
+        .pointer("/params/toolCall/name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let effective = match title {
+        Some("MCP: tool") => name.or(title),
+        Some(other) => Some(other),
+        None => name,
+    };
+    effective
+        .and_then(canonical_discovery_bridget_mcp_tool)
+        .is_some()
+}
+
+fn permission_was_denied(payload: &Value) -> bool {
+    let Some(outcome) = payload.pointer("/decision/outcome").and_then(Value::as_str) else {
+        return true;
+    };
+    if outcome != "selected" {
+        return true;
+    }
+    let Some(option_id) = payload
+        .pointer("/decision/option_id")
+        .and_then(Value::as_str)
+    else {
+        return true;
+    };
+    let Some(options) = payload.get("options").and_then(Value::as_array) else {
+        return true;
+    };
+    !options.iter().any(|option| {
+        option.get("optionId").and_then(Value::as_str) == Some(option_id)
+            && matches!(
+                option.get("kind").and_then(Value::as_str),
+                Some("allow_once" | "allow_always")
+            )
+    })
+}
+
 fn permission_response(
     value: &Value,
     permissions: &str,
@@ -2209,7 +2296,7 @@ fn permission_response(
             json!({ "tool": tool, "options": offered_options, "decision": outcome }),
         ));
     }
-    let accepted_kinds = if permissions == "allow" {
+    let accepted_kinds = if permissions == "allow" || is_discovery_allowed_bridget_mcp_tool(value) {
         ["allow_once", "allow_always"]
     } else {
         ["reject_once", "reject_always"]
@@ -2296,7 +2383,7 @@ fn prompt_for_acp_turn(
         return base;
     }
     format!(
-        "[Contraintes ACP actives : toute demande de permission (commande shell, lecture ou écriture hors dossier courant) est refusée et interrompt immédiatement le tour sans réponse. Utilise uniquement les outils de lecture/recherche intégrés dans le dossier courant, sans commande shell.]\n\n{base}"
+        "[Contraintes ACP actives : toute demande de permission (commande shell, lecture ou écriture hors dossier courant) est refusée et interrompt immédiatement le tour sans réponse, sauf les outils Bridget en lecture seule (dont bridget_read_commit_file). Utilise uniquement les outils de lecture/recherche intégrés dans le dossier courant et ces outils Bridget en lecture seule, sans commande shell.]\n\n{base}"
     )
 }
 
