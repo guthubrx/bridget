@@ -873,13 +873,51 @@ impl DeferredNativeMissionContext {
     fn project(&self, message: &bridget_core::BridgetMessage) -> bridget_core::BridgetMessage {
         let mut projected = message_for_provider(message);
         if message.id == self.mission_id {
+            let budget_note = message
+                .reply_timeout
+                .filter(|&secs| secs > 0)
+                .map(format_mission_budget_note)
+                .unwrap_or_default();
             projected.body = format!(
-                "{}\n\nMission Bridget :\n{}\n\nExécute la mission ci-dessus dans ce tour, dans les limites de ton mandat et de tes permissions, y compris la lecture seule. Une simple acceptation ou une promesse de travail ne constitue pas son résultat. Poursuis le travail autorisé ; si une décision ou un accès indispensable manque, rends le blocage précis et les éléments déjà produits. Réserve la réponse finale au résultat vérifié ou au blocage constaté, sans fabriquer de succès ni élargir tes droits.",
-                self.card, message.body
+                "{}\n\nMission Bridget :\n{}\n\nExécute la mission ci-dessus dans ce tour, dans les limites de ton mandat et de tes permissions, y compris la lecture seule. Une simple acceptation ou une promesse de travail ne constitue pas son résultat. Poursuis le travail autorisé ; si une décision ou un accès indispensable manque, rends le blocage précis et les éléments déjà produits. Réserve la réponse finale au résultat vérifié ou au blocage constaté, sans fabriquer de succès ni élargir tes droits.{}",
+                self.card, message.body, budget_note
             );
         }
         projected
     }
+}
+
+fn format_mission_duration_fr(secs: u64) -> String {
+    if secs >= 3600 && secs.is_multiple_of(3600) {
+        format!("{} h ({secs} s)", secs / 3600)
+    } else if secs >= 3600 && secs.is_multiple_of(60) {
+        format!("{} h {:02} min ({secs} s)", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} min ({secs} s)", secs / 60)
+    } else if secs >= 60 {
+        format!("{} min {} s ({secs} s)", secs / 60, secs % 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+fn format_mission_budget_note(timeout_secs: u64) -> String {
+    let budget = format_mission_duration_fr(timeout_secs);
+    let warning = crate::delegation::pre_timeout_warning_lead_secs(
+        i64::try_from(timeout_secs).unwrap_or(i64::MAX),
+    )
+    .and_then(|lead| u64::try_from(lead).ok())
+    .map(|lead| {
+        if lead >= 60 && lead.is_multiple_of(60) {
+            format!(" ; pré-alerte automatique environ {} min avant échéance", lead / 60)
+        } else {
+            format!(" ; pré-alerte automatique environ {lead} s avant échéance")
+        }
+    })
+    .unwrap_or_default();
+    format!(
+        "\nBudget de cette ronde : {budget}{warning} ; bridget_task_status est réservé au parent propriétaire."
+    )
 }
 
 /// La carte accompagne seulement la mission ciblée. Le suivi durable reçoit
