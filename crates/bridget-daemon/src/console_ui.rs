@@ -44,6 +44,25 @@ const VIEW_USAGE_JS: &str = include_str!("../assets/console/views/usage.js");
 
 const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
 const PREVIEW_TTL: Duration = Duration::from_secs(300);
+pub(crate) const DEFAULT_PERSISTENT_PORT: u16 = 4747;
+const PERSISTENT_COOKIE_MAX_AGE_SECS: u64 = 30 * 24 * 3600;
+const PAIRING_TOKEN_TTL_SECS: i64 = 300;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistentConsoleSession {
+    version: u8,
+    port: u16,
+    session_id: String,
+    client_token: String,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PairingTokenRecord {
+    token: String,
+    port: u16,
+    expires_at: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RegistryAuthority {
@@ -71,6 +90,8 @@ pub(crate) struct ConsoleState {
     session_id: String,
     client_token: String,
     expires_at: Instant,
+    persistent: bool,
+    pairing_token_path: Option<PathBuf>,
     registry_override: Option<PathBuf>,
     attested_default_registry: Option<PathBuf>,
     prefs_path: PathBuf,
@@ -185,6 +206,127 @@ fn state_dir() -> Result<PathBuf, String> {
 
 pub(crate) fn ui_prefs_path() -> Result<PathBuf, String> {
     Ok(state_dir()?.join("ui-prefs.json"))
+}
+
+fn console_session_path() -> Result<PathBuf, String> {
+    Ok(state_dir()?.join("console-session.json"))
+}
+
+fn console_pairing_token_path() -> Result<PathBuf, String> {
+    Ok(state_dir()?.join("console-pairing-token.json"))
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "dossier parent privé manquant".to_string())?;
+    crate::environment::ensure_private_directory(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut payload =
+        serde_json::to_vec_pretty(value).map_err(|e| format!("sérialisation impossible : {e}"))?;
+    payload.push(b'\n');
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("création temporaire impossible : {e}"))?;
+    file.write_all(&payload)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("écriture privée impossible : {e}")
+        })?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("remplacement atomique impossible : {e}")
+    })?;
+    Ok(())
+}
+
+fn load_or_create_persistent_session(
+    path: &Path,
+    port: u16,
+    rotate: bool,
+) -> Result<PersistentConsoleSession, String> {
+    if !rotate
+        && let Ok(raw) = fs::read_to_string(path)
+        && let Ok(saved) = serde_json::from_str::<PersistentConsoleSession>(&raw)
+        && saved.version == 1
+        && saved.port == port
+        && !saved.session_id.is_empty()
+        && !saved.client_token.is_empty()
+    {
+        return Ok(saved);
+    }
+    let fresh = PersistentConsoleSession {
+        version: 1,
+        port,
+        session_id: uuid::Uuid::new_v4().simple().to_string(),
+        client_token: uuid::Uuid::new_v4().simple().to_string(),
+        created_at: unix_now_secs(),
+    };
+    write_private_json(path, &fresh)?;
+    Ok(fresh)
+}
+
+fn mint_pairing_token(path: &Path, port: u16) -> Result<String, String> {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let rec = PairingTokenRecord {
+        token: token.clone(),
+        port,
+        expires_at: unix_now_secs() + PAIRING_TOKEN_TTL_SECS,
+    };
+    write_private_json(path, &rec)?;
+    Ok(token)
+}
+
+fn consume_pairing_token_file(path: &Path, expected_port: u16, provided: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(rec) = serde_json::from_str::<PairingTokenRecord>(&raw) else {
+        let _ = fs::remove_file(path);
+        return false;
+    };
+    let now = unix_now_secs();
+    if now >= rec.expires_at {
+        let _ = fs::remove_file(path);
+        return false;
+    }
+    if rec.port == expected_port && rec.token == provided {
+        let _ = fs::remove_file(path);
+        true
+    } else {
+        false
+    }
+}
+
+fn session_cookie_header(state: &ConsoleState) -> Option<HeaderValue> {
+    let raw = if state.persistent {
+        format!(
+            "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+            state.cookie_name, state.session_id, PERSISTENT_COOKIE_MAX_AGE_SECS
+        )
+    } else {
+        format!(
+            "{}={}; HttpOnly; SameSite=Strict; Path=/",
+            state.cookie_name, state.session_id
+        )
+    };
+    HeaderValue::from_str(&raw).ok()
 }
 
 pub(crate) fn load_theme_pref_from(path: &Path) -> String {
@@ -435,11 +577,11 @@ pub(crate) fn check_private_auth(
             ));
         }
     }
-    if Instant::now() >= state.expires_at {
+    if !state.persistent && Instant::now() >= state.expires_at {
         return Err((
             StatusCode::UNAUTHORIZED,
             "session_expired",
-            "Session locale expirée : relancez bridget accounts ui.",
+            "Session locale expirée : relancez bridget ui.",
         ));
     }
     let cookie_ok =
@@ -504,11 +646,19 @@ async fn route_index(
             if guard.as_deref() == Some(provided) {
                 *guard = None;
                 true
+            } else if let Some(pairing_path) = state.pairing_token_path.as_deref() {
+                let expected_port = state
+                    .expected_host
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(0);
+                consume_pairing_token_file(pairing_path, expected_port, provided)
             } else {
                 false
             }
         };
-        if !matched || Instant::now() >= state.expires_at {
+        if !matched || (!state.persistent && Instant::now() >= state.expires_at) {
             return (
                 StatusCode::UNAUTHORIZED,
                 security_headers(),
@@ -517,10 +667,7 @@ async fn route_index(
                 .into_response();
         }
         let mut resp_headers = security_headers();
-        if let Ok(cookie) = HeaderValue::from_str(&format!(
-            "{}={}; HttpOnly; SameSite=Strict; Path=/",
-            state.cookie_name, state.session_id
-        )) {
+        if let Some(cookie) = session_cookie_header(&state) {
             resp_headers.insert(header::SET_COOKIE, cookie);
         }
         let view_q = query
@@ -537,6 +684,65 @@ async fn route_index(
     let theme = load_theme_pref_from(&state.prefs_path);
     let page = INDEX_HTML.replace("__BRIDGET_THEME__", &theme);
     (StatusCode::OK, security_headers(), Html(page)).into_response()
+}
+
+/// Réhydrate silencieusement le jeton `x-bridget-token` pour un nouvel onglet ouvert
+/// depuis un favori sur un navigateur déjà appairé par cookie `HttpOnly; SameSite=Strict`.
+/// Refuse strictement tout hôte ou site étranger (`Host`, `Sec-Fetch-Site`, absence de CORS).
+async fn route_api_session(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+    if !check_host(&headers, &state.expected_host) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "invalid_host",
+            "En-tête Host non autorisé pour cette console locale.",
+            "error",
+        );
+    }
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        && site != "same-origin"
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "invalid_origin",
+            "Requête cross-site refusée pour la session locale.",
+            "error",
+        );
+    }
+    if !state.persistent && Instant::now() >= state.expires_at {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "session_expired",
+            "Session locale expirée : relancez bridget ui.",
+            "error",
+        );
+    }
+    let cookie_ok =
+        extract_cookie(&headers, &state.cookie_name).is_some_and(|val| val == state.session_id);
+    if !cookie_ok {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "session_required",
+            "Navigateur non appairé : exécutez `bridget ui` une fois dans un terminal pour autoriser ce navigateur.",
+            "error",
+        );
+    }
+    let mut resp_headers = security_headers();
+    if state.persistent
+        && let Some(cookie) = session_cookie_header(&state)
+    {
+        resp_headers.insert(header::SET_COOKIE, cookie);
+    }
+    (
+        StatusCode::OK,
+        resp_headers,
+        Json(json!({
+            "client_token": state.client_token,
+            "persistent": state.persistent,
+        })),
+    )
+        .into_response()
 }
 
 async fn serve_asset(
@@ -1067,6 +1273,7 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             "/api/settings",
             get(crate::console_admin::route_api_settings_get),
         )
+        .route("/api/session", get(route_api_session))
         .route(
             "/api/settings/automanaged",
             post(crate::console_admin::route_api_settings_automanaged),
@@ -1135,6 +1342,8 @@ pub(crate) fn new_console_state(
         session_id: uuid::Uuid::new_v4().simple().to_string(),
         client_token: uuid::Uuid::new_v4().simple().to_string(),
         expires_at: Instant::now() + ttl,
+        persistent: false,
+        pairing_token_path: None,
         registry_override,
         attested_default_registry,
         prefs_path,
@@ -1148,7 +1357,9 @@ pub(crate) fn new_console_state(
 
 pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
     let mut no_open = false;
-    let mut port: u16 = 0;
+    let mut port: Option<u16> = None;
+    let mut persistent = false;
+    let mut rotate_session = false;
     let mut registry: Option<PathBuf> = None;
     let mut initial_view: Option<String> = None;
     let mut i = 0;
@@ -1156,7 +1367,7 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "bridget ui [activity|usage|accounts|machines|settings] [--port N] [--no-open] [--registry CHEMIN]\n  Ouvre la console web locale unifiée Bridget (Activité & Graphes, Quotas, Comptes, Machines & CLI, Paramètres et Mises à jour)."
+                    "bridget ui [activity|usage|accounts|machines|settings] [--port N] [--persistent] [--rotate-session] [--no-open] [--registry CHEMIN]\n  Ouvre la console web locale unifiée Bridget (Activité & Graphes, Quotas, Comptes, Machines & CLI, Paramètres et Mises à jour).\n  Avec --persistent : écoute sur un port fixe (défaut {DEFAULT_PERSISTENT_PORT}) avec session persistée (0600) et favori permanent sans ressaisie de jeton.\n  Si un service persistant tourne déjà localement, `bridget ui` émet un jeton d'appairage jetable (5 min) et ouvre directement la console active."
                 );
                 return Ok(());
             }
@@ -1164,12 +1375,21 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
                 no_open = true;
                 i += 1;
             }
+            "--persistent" => {
+                persistent = true;
+                i += 1;
+            }
+            "--rotate-session" => {
+                rotate_session = true;
+                i += 1;
+            }
             "--port" => {
-                port = args
+                let parsed: u16 = args
                     .get(i + 1)
                     .ok_or("--port exige un numero")?
                     .parse()
                     .map_err(|_| "--port invalide")?;
+                port = Some(parsed);
                 i += 2;
             }
             "--registry" => {
@@ -1191,20 +1411,89 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let session_path = console_session_path()?;
+    let pairing_path = console_pairing_token_path()?;
+
+    // Rotation manuelle hors démarrage de service : révoque tous les navigateurs appairés.
+    if rotate_session && !persistent {
+        let target_port = port
+            .or_else(|| {
+                fs::read_to_string(&session_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<PersistentConsoleSession>(&raw).ok())
+                    .map(|s| s.port)
+            })
+            .unwrap_or(DEFAULT_PERSISTENT_PORT);
+        let _ = load_or_create_persistent_session(&session_path, target_port, true)?;
+        let _ = fs::remove_file(&pairing_path);
+        println!(
+            "Session persistante console renouvelée pour 127.0.0.1:{target_port}. Redémarrez le service console (com.bridget.console) puis lancez `bridget ui` pour ré-appairer votre navigateur."
+        );
+        return Ok(());
+    }
+
+    // Si on appelle `bridget ui` simplement et qu'un service persistant local écoute déjà,
+    // réutiliser ce service en émettant un jeton d'appairage jetable (5 min, 0600).
+    if !persistent
+        && port.is_none()
+        && registry.is_none()
+        && let Ok(raw) = fs::read_to_string(&session_path)
+        && let Ok(saved) = serde_json::from_str::<PersistentConsoleSession>(&raw)
+        && saved.version == 1
+        && saved.port > 0
+        && std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], saved.port)),
+            Duration::from_millis(250),
+        )
+        .is_ok()
+    {
+        let token = mint_pairing_token(&pairing_path, saved.port)?;
+        let view_suffix = initial_view
+            .as_deref()
+            .map(|v| format!("&view={v}"))
+            .unwrap_or_default();
+        let pair_url = format!(
+            "http://127.0.0.1:{}/?token={token}{view_suffix}",
+            saved.port
+        );
+        let bookmark_url = format!("http://127.0.0.1:{}/", saved.port);
+        println!("Console Bridget persistante active.");
+        println!("Lien d'appairage unique (valable 5 min) : {pair_url}");
+        println!("Favori permanent (après premier appairage) : {bookmark_url}");
+        if !no_open {
+            open_browser(&pair_url);
+        }
+        return Ok(());
+    }
+
+    let bind_port = if persistent {
+        port.unwrap_or(DEFAULT_PERSISTENT_PORT)
+    } else {
+        port.unwrap_or(0)
+    };
     let prefs_path = ui_prefs_path()?;
     let attested_default = crate::registry::config_path().ok();
     let launch_token = uuid::Uuid::new_v4().simple().to_string();
+    let persistent_session = if persistent {
+        Some(load_or_create_persistent_session(
+            &session_path,
+            bind_port,
+            rotate_session,
+        )?)
+    } else {
+        None
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("runtime tokio indisponible : {e}"))?;
 
     rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
             .await
             .map_err(|e| format!("ecoute locale impossible : {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let state = new_console_state(
+        let mut state = new_console_state(
             addr.port(),
             launch_token.clone(),
             registry,
@@ -1212,6 +1501,12 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
             prefs_path,
             SESSION_TTL,
         );
+        if let Some(saved) = persistent_session {
+            state.session_id = saved.session_id;
+            state.client_token = saved.client_token;
+            state.persistent = true;
+            state.pairing_token_path = Some(pairing_path);
+        }
         let view_suffix = initial_view
             .as_deref()
             .map(|v| format!("&view={v}"))
@@ -1220,8 +1515,16 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
             "http://127.0.0.1:{}/?token={launch_token}{view_suffix}",
             addr.port()
         );
-        println!("Console Bridget prete sur : {url}");
-        println!("Ctrl+C pour fermer cette console locale.");
+        if persistent {
+            println!(
+                "Console Bridget persistante prete sur : http://127.0.0.1:{}/",
+                addr.port()
+            );
+            println!("Appairage initial : {url}");
+        } else {
+            println!("Console Bridget prete sur : {url}");
+            println!("Ctrl+C pour fermer cette console locale.");
+        }
         if !no_open {
             let open_url = url.clone();
             tokio::spawn(async move {

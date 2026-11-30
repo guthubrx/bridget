@@ -1022,3 +1022,106 @@ async fn spec319_activity_console_routes_auth_cancel_and_xss_guards() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn persistent_session_rehydrates_bookmark_safely_and_rejects_unpaired_or_cross_site() {
+    let dir = std::env::temp_dir().join(format!(
+        "bridget-console-persist-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let session_path = dir.join("console-session.json");
+    let pairing_path = dir.join("console-pairing-token.json");
+    let prefs_path = dir.join("ui-prefs.json");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // 1) Création puis rechargement identique (survit au redémarrage), puis rotation.
+    let s1 = load_or_create_persistent_session(&session_path, port, false).unwrap();
+    let s2 = load_or_create_persistent_session(&session_path, port, false).unwrap();
+    assert_eq!(s1.session_id, s2.session_id);
+    assert_eq!(s1.client_token, s2.client_token);
+
+    let mut state = new_console_state(
+        port,
+        "initial-unused".into(),
+        None,
+        None,
+        prefs_path,
+        SESSION_TTL,
+    );
+    state.session_id = s1.session_id.clone();
+    state.client_token = s1.client_token.clone();
+    state.persistent = true;
+    state.pairing_token_path = Some(pairing_path.clone());
+
+    let app = build_console_router(state);
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 2) Navigateur non appairé sur /api/session -> 401 session_required.
+    let unpaired = raw_http(port, "GET", "/api/session", &[], None).await;
+    assert_eq!(unpaired.status, 401, "{}", unpaired.body);
+    assert!(unpaired.body.contains("session_required"));
+
+    // 3) Appairage via fichier jeton jetable (comme `bridget ui` sur service actif).
+    let pair_tok = mint_pairing_token(&pairing_path, port).unwrap();
+    let pair_resp = raw_http(port, "GET", &format!("/?token={pair_tok}"), &[], None).await;
+    assert_eq!(pair_resp.status, 303);
+    let set_cookie = pair_resp.headers.get("set-cookie").expect("cookie posé");
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Max-Age=2592000"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // Rejeu du même jeton jetable -> 401.
+    let replay = raw_http(port, "GET", &format!("/?token={pair_tok}"), &[], None).await;
+    assert_eq!(replay.status, 401);
+
+    // 4) Requête cross-site (Sec-Fetch-Site: cross-site) -> 403 invalid_origin même avec cookie.
+    let cross_site = raw_http(
+        port,
+        "GET",
+        "/api/session",
+        &[
+            ("Cookie", cookie_pair.as_str()),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(cross_site.status, 403);
+    assert!(cross_site.body.contains("invalid_origin"));
+
+    // 5) Favori same-origin sur navigateur appairé -> 200 avec client_token, no-store, sans CORS.
+    let bookmark = raw_http(
+        port,
+        "GET",
+        "/api/session",
+        &[
+            ("Cookie", cookie_pair.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bookmark.status, 200, "{}", bookmark.body);
+    assert!(bookmark.headers.get("access-control-allow-origin").is_none());
+    assert_eq!(
+        bookmark.headers.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    let body: Value = serde_json::from_str(&bookmark.body).unwrap();
+    assert_eq!(body["client_token"], s1.client_token);
+    assert_eq!(body["persistent"], true);
+
+    // 6) Rotation révoque la session précédente.
+    let s3 = load_or_create_persistent_session(&session_path, port, true).unwrap();
+    assert_ne!(s3.session_id, s1.session_id);
+    assert_ne!(s3.client_token, s1.client_token);
+
+    let _ = fs::remove_dir_all(&dir);
+}
