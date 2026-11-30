@@ -8350,12 +8350,18 @@ fn origin_attestation_refusal(code: &str) -> Value {
     }
     if matches!(
         code,
-        "origin_worker_unavailable" | "origin_proof_unavailable"
+        "origin_worker_unavailable" | "origin_proof_unavailable" | "origin_binding_unavailable"
     ) {
-        let message = if code == "origin_worker_unavailable" {
-            "Le worker de l'hôte d'origine n'est pas disponible pour ce contrôle. Ce constat ne prouve pas un changement de droits."
-        } else {
-            "Le contrôle n'a pas reçu de réponse d'origine encore valide dans son délai, ou sa connexion a changé. Ce constat ne prouve pas un changement de droits."
+        let message = match code {
+            "origin_worker_unavailable" => {
+                "Le worker de l'hôte d'origine n'est pas disponible pour ce contrôle (par exemple pendant une reconnexion ou un redémarrage). Ce constat ne prouve pas un changement de droits."
+            }
+            "origin_binding_unavailable" => {
+                "Le rattachement de la session d'origine sur le daemon n'est pas disponible ou a changé pendant ce contrôle. Ce constat ne prouve pas un changement de droits."
+            }
+            _ => {
+                "Le contrôle n'a pas reçu de réponse d'origine encore valide dans son délai, ou sa connexion a changé. Ce constat ne prouve pas un changement de droits."
+            }
         };
         result["message"] = json!(message);
         result["detail"]["message"] = json!(message);
@@ -9736,9 +9742,16 @@ fn handle_with_fact_inner_core(
                 || human_authority_guard(&st, thread, &agent_communication_project(&st, &owner))
                     .is_err()
             {
-                return DaemonToWrapper::NativeDelegationResult {
-                    result: failure("permission_attestation_unavailable"),
+                let result = match super::origin_proof::foreign_host(&st, &owner) {
+                    Ok(Some(ref host)) if !super::origin_proof::worker_is_current(&st, host) => {
+                        origin_attestation_refusal("origin_worker_unavailable")
+                    }
+                    Err(code) if code == "origin_binding_unavailable" => {
+                        origin_attestation_refusal("origin_binding_unavailable")
+                    }
+                    _ => failure("permission_attestation_unavailable"),
                 };
+                return DaemonToWrapper::NativeDelegationResult { result };
             }
         }
         // begin_round et le CAS Respond notifient après leur commit. Le compteur

@@ -478,15 +478,15 @@ pub(super) fn reattest(
             .get(&primary)
             .and_then(|t| t.clone())
             .ok_or("permission_attestation_unavailable")?;
+        let host = foreign_host(&st, &owner)?;
+        if let Some(ref host_id) = host
+            && !worker_is_current(&st, host_id)
+        {
+            return Err("origin_worker_unavailable".into());
+        }
         human_authority_guard(&st, &thread, &agent_communication_project(&st, &owner))
             .map_err(|_| "permission_attestation_unavailable")?;
-        (
-            owner,
-            instance,
-            primary,
-            thread,
-            foreign_host(&st, &live_connection_identity(&st, connection).unwrap().0)?,
-        )
+        (owner, instance, primary, thread, host)
     };
     let attested = match &binding.4 {
         None => {
@@ -510,6 +510,11 @@ pub(super) fn reattest(
         }
     };
     let st = state.lock().recover_poison();
+    if let Some(ref host_id) = binding.4
+        && !worker_is_current(&st, host_id)
+    {
+        return Err("origin_worker_unavailable".into());
+    }
     if attested.thread_id != binding.3
         || live_connection_identity(&st, connection) != Some((binding.0.clone(), binding.1.clone()))
         || st
