@@ -292,6 +292,7 @@ def deploy_one_host(
     backup_db: bool,
     rollback_policy: str,
     dry_run: bool,
+    keep_db_backups: int | None = 3,
 ) -> dict[str, Any]:
     home_dir = info["home"]
     os_name = info["os"]
@@ -320,7 +321,7 @@ def deploy_one_host(
         plan["status"] = "dry_run"
         return plan
 
-    # 1. Sauvegarde SQLite optionnelle sur le maître avant activation.
+    # 1. Sauvegarde SQLite optionnelle sur le maître avant activation (+ rotation conservatrice).
     if is_master and backup_db:
         bak = f"{home_dir}/{CACHE_DIR_REL}/bridget.db.before-{build_name}.bak"
         bak_res = runner.run(
@@ -330,6 +331,32 @@ def deploy_one_host(
         if bak_res.returncode != 0:
             raise RuntimeError(f"sauvegarde bridget.db échouée: {bak_res.stderr.strip()}")
         plan["db_backup"] = bak
+        if keep_db_backups is not None and keep_db_backups > 0:
+            rot_script = f"""
+python3 - <<'PY'
+import json
+from pathlib import Path
+cache_dir = Path({(home_dir + '/' + CACHE_DIR_REL)!r})
+keep = {int(keep_db_backups)}
+cands = sorted(
+    (p for p in cache_dir.glob("bridget.db.before-*.bak") if p.is_file() and not p.is_symlink()),
+    key=lambda p: (p.stat().st_mtime, p.name),
+    reverse=True,
+)
+removed, freed = [], 0
+for p in cands[keep:]:
+    freed += p.stat().st_size
+    p.unlink(missing_ok=True)
+    removed.append(p.name)
+print(json.dumps({{"removed": removed, "kept": [p.name for p in cands[:keep]], "freed_bytes": freed}}))
+PY
+"""
+            rot_res = runner.run(rot_script, timeout=30)
+            if rot_res.returncode == 0 and rot_res.stdout.strip():
+                try:
+                    plan["db_backup_rotation"] = json.loads(rot_res.stdout.strip())
+                except Exception:
+                    pass
 
     # 2. Copie du binaire et vérification SHA-256.
     runner.copy_binary(src_binary, remote_bin)
@@ -607,6 +634,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ssh-map", action="append", default=[], help="Override SSH machine_id=alias")
     parser.add_argument("--rollback-policy", choices=("auto", "null"), default="auto")
     parser.add_argument("--backup-db", action="store_true", help="Sauvegarder bridget.db sur le maître avant redémarrage")
+    parser.add_argument("--keep-db-backups", type=int, default=3, help="Nombre maximal de sauvegardes bridget.db.before-*.bak conservées sur le maître (défaut: 3)")
+    parser.add_argument("--post-delivery", action="store_true", help="Exécuter le hook post-livraison (propreté Git, synchro maître, ménage disques, notifications)")
+    parser.add_argument("--clean-target", action="store_true", help="Avec --post-delivery, purger target/ local si aucun cargo/rustc actif")
+    parser.add_argument("--notify-waiting", action="append", default=[], help="UUID d'agent en attente à réveiller après activation (--intent queue)")
+    parser.add_argument("--notify-info", action="append", default=[], help="UUID d'agent à informer sans réveil après activation (--intent information)")
+    parser.add_argument("--notify-message", default=None, help="Message envoyé aux destinataires --notify-waiting / --notify-info")
+    parser.add_argument("--notify-reason", default=None, help="Motif cross-project transmis à bridget send")
     parser.add_argument("--canary-only", action="store_true", help="S'arrêter après validation du lot canari")
     parser.add_argument("--dry-run", action="store_true", help="Planifier et sonder sans modifier aucun hôte")
     parser.add_argument("--json", action="store_true", help="Afficher le bilan complet au format JSON")
@@ -667,6 +701,7 @@ def main(argv: list[str] | None = None) -> int:
                     backup_db=args.backup_db,
                     rollback_policy=args.rollback_policy,
                     dry_run=args.dry_run,
+                    keep_db_backups=args.keep_db_backups,
                 )
                 result["phase"] = phase
                 report["activated"].append(result)
@@ -681,6 +716,30 @@ def main(argv: list[str] | None = None) -> int:
     report["canary_ok"] = canary_ok
     if canary_ok and not args.canary_only:
         run_phase(rest_ids, "fleet")
+
+    run_hook = args.post_delivery or bool(args.notify_waiting) or bool(args.notify_info)
+    if canary_ok and not report["failed"] and not args.dry_run and not args.canary_only and run_hook:
+        import importlib.util as _ilu
+
+        hook_path = Path(__file__).resolve().parent / "post-delivery.py"
+        spec = _ilu.spec_from_file_location("bridget_post_delivery", hook_path)
+        assert spec and spec.loader
+        post_mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(post_mod)
+        temp_bins = [p for p in (args.linux_bin, args.macos_bin) if p is not None]
+        report["post_delivery"] = post_mod.run_post_delivery(
+            repo_root=Path(__file__).resolve().parent.parent,
+            build_name=args.build_name,
+            master_ssh=ssh_map.get(args.master, args.master),
+            keep_db_backups=args.keep_db_backups,
+            clean_target=args.clean_target,
+            temp_bin_paths=temp_bins,
+            waiting_agents=args.notify_waiting,
+            info_agents=args.notify_info,
+            notify_message=args.notify_message,
+            notify_reason=args.notify_reason,
+            dry_run=False,
+        )
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))

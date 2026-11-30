@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Hook post-livraison Bridget : notifications, propreté Git et nettoyage disque conservateur.
+
+Exécutable directement ou invoqué en fin de `scripts/deploy-fleet.py` après activation
+vérifiée sur la flotte.
+
+Garanties strictes :
+- Ne supprime jamais de fichiers non suivis, modifiés, ni de branches/worktrees non intégrés.
+- N'interrompt aucun processus actif (`cargo`, `rustc`, binaires ouverts).
+- Réveille explicitement les demandeurs en attente (`--notify-waiting` -> `--intent queue`)
+  et conserve l'envoi passif (`--notify-info` -> `--intent information`) pour les avis simples.
+- Effectue la rotation conservatrice des sauvegardes `bridget.db.before-*.bak` sur le maître
+  en conservant toujours les N plus récentes (`--keep-db-backups`, défaut 3).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+
+DEFAULT_KEEP_DB_BACKUPS = 3
+DEFAULT_MASTER = "cartae"
+DEFAULT_MASTER_REPO = "/home/moi/10.Scripts/64.bridget"
+
+
+def format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} o"
+    value = float(num_bytes)
+    for unit in ("Kio", "Mio", "Gio", "Tio"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "Tio":
+            return f"{value:.2f} {unit}"
+    return f"{num_bytes} o"
+
+
+def dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    if path.is_file() or path.is_symlink():
+        try:
+            return path.lstat().st_size
+        except OSError:
+            return 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            fp = Path(root) / name
+            try:
+                total += fp.lstat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def run_cmd(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def parse_worktree_list(porcelain: str) -> list[dict[str, str]]:
+    entries: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in porcelain.splitlines():
+        if not line.strip():
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        if line.startswith("worktree "):
+            current["path"] = line[len("worktree ") :].strip()
+        elif line.startswith("HEAD "):
+            current["head"] = line[len("HEAD ") :].strip()
+        elif line.startswith("branch "):
+            current["branch"] = line[len("branch ") :].strip()
+        elif line == "bare":
+            current["bare"] = "true"
+        elif line == "detached":
+            current["detached"] = "true"
+    if current:
+        entries.append(current)
+    return entries
+
+
+def check_and_clean_local_git(
+    repo_root: Path,
+    *,
+    main_branch: str = "main",
+    prune_remotes: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Vérifie l'alignement Git et nettoie uniquement branches/worktrees déjà intégrés."""
+    report: dict[str, Any] = {
+        "repo": str(repo_root),
+        "branch": None,
+        "head": None,
+        "aligned_remotes": {},
+        "untracked_or_dirty_preserved": [],
+        "removed_branches": [],
+        "preserved_branches": [],
+        "removed_worktrees": [],
+        "preserved_worktrees": [],
+        "pruned_remotes": [],
+    }
+
+    head_res = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_root)
+    if head_res.returncode == 0:
+        report["head"] = head_res.stdout.strip()
+    br_res = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root)
+    if br_res.returncode == 0:
+        report["branch"] = br_res.stdout.strip()
+
+    status_res = run_cmd(["git", "status", "--porcelain"], cwd=repo_root)
+    if status_res.returncode == 0:
+        dirty_lines = [line for line in status_res.stdout.splitlines() if line.strip()]
+        report["untracked_or_dirty_preserved"] = dirty_lines
+
+    remotes_res = run_cmd(["git", "remote"], cwd=repo_root)
+    remotes = [r.strip() for r in remotes_res.stdout.splitlines() if r.strip()] if remotes_res.returncode == 0 else []
+    for remote in remotes:
+        if prune_remotes and not dry_run:
+            prune_res = run_cmd(["git", "fetch", "--prune", remote], cwd=repo_root, timeout=60)
+            if prune_res.returncode == 0:
+                report["pruned_remotes"].append(remote)
+        ref_res = run_cmd(["git", "rev-parse", f"{remote}/{main_branch}"], cwd=repo_root)
+        if ref_res.returncode == 0:
+            remote_sha = ref_res.stdout.strip()
+            report["aligned_remotes"][f"{remote}/{main_branch}"] = (remote_sha == report["head"])
+
+    # Worktrees auxiliaires : ne retirer que si propre, inactif et HEAD ancêtre de main.
+    wt_res = run_cmd(["git", "worktree", "list", "--porcelain"], cwd=repo_root)
+    repo_resolved = repo_root.resolve()
+    checked_out_branches: set[str] = {main_branch}
+    if wt_res.returncode == 0:
+        for entry in parse_worktree_list(wt_res.stdout):
+            wt_path = Path(entry.get("path", ""))
+            wt_branch = entry.get("branch", "")
+            if wt_branch.startswith("refs/heads/"):
+                short_branch = wt_branch[len("refs/heads/") :]
+            else:
+                short_branch = ""
+            if not wt_path.exists():
+                continue
+            if wt_path.resolve() == repo_resolved:
+                if short_branch:
+                    checked_out_branches.add(short_branch)
+                continue
+            wt_status = run_cmd(["git", "status", "--porcelain"], cwd=wt_path)
+            if wt_status.returncode != 0 or wt_status.stdout.strip():
+                report["preserved_worktrees"].append(
+                    {"path": str(wt_path), "reason": "modifications_ou_non_suivis"}
+                )
+                if short_branch:
+                    checked_out_branches.add(short_branch)
+                continue
+            wt_head = entry.get("head", "")
+            anc = run_cmd(
+                ["git", "merge-base", "--is-ancestor", wt_head, main_branch],
+                cwd=repo_root,
+            )
+            if not wt_head or anc.returncode != 0:
+                report["preserved_worktrees"].append(
+                    {"path": str(wt_path), "reason": "non_integre_dans_main"}
+                )
+                if short_branch:
+                    checked_out_branches.add(short_branch)
+                continue
+            # Vérifier l'absence de processus ouvert dans le worktree.
+            lsof_res = run_cmd(["lsof", "+D", str(wt_path)], timeout=10)
+            if lsof_res.returncode == 0 and lsof_res.stdout.strip():
+                report["preserved_worktrees"].append(
+                    {"path": str(wt_path), "reason": "processus_actif"}
+                )
+                if short_branch:
+                    checked_out_branches.add(short_branch)
+                continue
+            if dry_run:
+                report["removed_worktrees"].append(f"[dry-run] {wt_path}")
+            else:
+                rm_res = run_cmd(["git", "worktree", "remove", str(wt_path)], cwd=repo_root)
+                if rm_res.returncode == 0:
+                    report["removed_worktrees"].append(str(wt_path))
+                else:
+                    report["preserved_worktrees"].append(
+                        {"path": str(wt_path), "reason": f"echec_retrait:{rm_res.stderr.strip()}"}
+                    )
+                    if short_branch:
+                        checked_out_branches.add(short_branch)
+
+    # Branches locales : ne retirer que celles strictement fusionnées dans main et non actives.
+    merged_res = run_cmd(
+        ["git", "for-each-ref", "--format=%(refname:short)", f"--merged={main_branch}", "refs/heads"],
+        cwd=repo_root,
+    )
+    merged_branches = (
+        [b.strip() for b in merged_res.stdout.splitlines() if b.strip()]
+        if merged_res.returncode == 0
+        else []
+    )
+    all_res = run_cmd(
+        ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        cwd=repo_root,
+    )
+    all_branches = (
+        [b.strip() for b in all_res.stdout.splitlines() if b.strip()]
+        if all_res.returncode == 0
+        else []
+    )
+    for branch in all_branches:
+        if branch == main_branch:
+            continue
+        if branch in checked_out_branches:
+            report["preserved_branches"].append({"branch": branch, "reason": "worktree_actif"})
+            continue
+        if branch in merged_branches:
+            if dry_run:
+                report["removed_branches"].append(f"[dry-run] {branch}")
+            else:
+                del_res = run_cmd(["git", "branch", "-d", branch], cwd=repo_root)
+                if del_res.returncode == 0:
+                    report["removed_branches"].append(branch)
+                else:
+                    report["preserved_branches"].append(
+                        {"branch": branch, "reason": del_res.stderr.strip()}
+                    )
+        else:
+            report["preserved_branches"].append({"branch": branch, "reason": "non_fusionnee"})
+
+    return report
+
+
+def sync_master_repo(
+    master_ssh: str,
+    master_repo: str,
+    *,
+    main_branch: str = "main",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Synchronise en fast-forward le checkout principal sur le maître si propre."""
+    if dry_run:
+        return {"host": master_ssh, "repo": master_repo, "status": "dry_run"}
+    script = f"""
+set -e
+cd {shlex.quote(master_repo)}
+dirty=$(git status --porcelain)
+if [ -n "$dirty" ]; then
+  echo "DIRTY"
+  exit 0
+fi
+git fetch --prune origin
+git checkout {shlex.quote(main_branch)} >/dev/null 2>&1
+git pull --ff-only origin {shlex.quote(main_branch)}
+echo "HEAD:$(git rev-parse HEAD)"
+"""
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", master_ssh, "bash", "-s"],
+        input=script,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    if res.returncode != 0:
+        return {
+            "host": master_ssh,
+            "repo": master_repo,
+            "status": "error",
+            "error": (res.stderr or res.stdout).strip(),
+        }
+    lines = res.stdout.splitlines()
+    if "DIRTY" in lines:
+        return {"host": master_ssh, "repo": master_repo, "status": "preserved_dirty"}
+    head = next((l.split(":", 1)[1] for l in lines if l.startswith("HEAD:")), None)
+    return {"host": master_ssh, "repo": master_repo, "status": "synced", "head": head}
+
+
+def rotate_db_backups_in_dir(
+    cache_dir: Path,
+    keep: int = DEFAULT_KEEP_DB_BACKUPS,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Conserve les `keep` sauvegardes `bridget.db.before-*.bak` les plus récentes."""
+    keep = max(1, keep)
+    candidates = sorted(
+        (p for p in cache_dir.glob("bridget.db.before-*.bak") if p.is_file() and not p.is_symlink()),
+        key=lambda p: (p.stat().st_mtime, p.name),
+        reverse=True,
+    )
+    kept = candidates[:keep]
+    to_remove = candidates[keep:]
+    freed = 0
+    removed_names: list[str] = []
+    for path in to_remove:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        if not dry_run:
+            path.unlink(missing_ok=True)
+        freed += size
+        removed_names.append(path.name)
+    return {
+        "kept": [p.name for p in kept],
+        "removed": removed_names,
+        "freed_bytes": freed,
+        "freed_human": format_bytes(freed),
+    }
+
+
+def rotate_master_db_backups(
+    master_ssh: str,
+    *,
+    keep: int = DEFAULT_KEEP_DB_BACKUPS,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    keep = max(1, keep)
+    py_script = f"""
+import json, os
+from pathlib import Path
+cache_dir = Path.home() / ".cache" / "bridget-core"
+keep = {keep}
+dry_run = {bool(dry_run)!r}
+candidates = sorted(
+    (p for p in cache_dir.glob("bridget.db.before-*.bak") if p.is_file() and not p.is_symlink()),
+    key=lambda p: (p.stat().st_mtime, p.name),
+    reverse=True,
+)
+kept = candidates[:keep]
+to_remove = candidates[keep:]
+freed = 0
+removed = []
+for p in to_remove:
+    sz = p.stat().st_size
+    if not dry_run:
+        p.unlink(missing_ok=True)
+    freed += sz
+    removed.append(p.name)
+print(json.dumps({{"kept": [p.name for p in kept], "removed": removed, "freed_bytes": freed}}))
+"""
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", master_ssh, "python3", "-"],
+        input=py_script,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        return {"host": master_ssh, "status": "error", "error": (res.stderr or res.stdout).strip(), "freed_bytes": 0}
+    data = json.loads(res.stdout.strip())
+    data["host"] = master_ssh
+    data["status"] = "dry_run" if dry_run else "rotated"
+    data["freed_human"] = format_bytes(int(data.get("freed_bytes", 0)))
+    return data
+
+
+def clean_local_reproducible_caches(
+    repo_root: Path,
+    *,
+    clean_target: bool = False,
+    temp_bin_paths: list[Path] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Supprime uniquement les binaires temporaires /tmp/bridget-* et caches recréables inactifs."""
+    freed = 0
+    removed: list[str] = []
+    preserved: list[dict[str, str]] = []
+
+    # 1. Binaires temporaires de staging sous /tmp/bridget-{macos,linux}-*.
+    tmp_dir = Path("/tmp")
+    staging_candidates: set[Path] = set()
+    for pattern in ("bridget-macos-*", "bridget-linux-*"):
+        for match in tmp_dir.glob(pattern):
+            if match.is_file() and not match.is_symlink():
+                staging_candidates.add(match)
+    for explicit in temp_bin_paths or []:
+        try:
+            resolved = explicit.resolve()
+        except OSError:
+            continue
+        if (
+            resolved.parent in {Path("/tmp"), Path("/private/tmp")}
+            and resolved.name.startswith("bridget-")
+            and resolved.is_file()
+            and not resolved.is_symlink()
+        ):
+            staging_candidates.add(resolved)
+
+    for path in sorted(staging_candidates):
+        sz = dir_size_bytes(path)
+        if not dry_run:
+            path.unlink(missing_ok=True)
+        freed += sz
+        removed.append(str(path))
+
+    # 2. Caches __pycache__ du dépôt (toujours recréables).
+    for pycache in sorted((repo_root / "scripts").rglob("__pycache__")):
+        if pycache.is_dir() and not pycache.is_symlink():
+            sz = dir_size_bytes(pycache)
+            if not dry_run:
+                shutil.rmtree(pycache, ignore_errors=True)
+            freed += sz
+            removed.append(str(pycache))
+
+    # 3. target/ local uniquement si demandé et aucun cargo/rustc actif.
+    target_dir = repo_root / "target"
+    if clean_target and target_dir.is_dir() and not target_dir.is_symlink():
+        busy = run_cmd(["pgrep", "-f", "cargo|rustc"])
+        if busy.returncode == 0 and busy.stdout.strip():
+            preserved.append({"path": str(target_dir), "reason": "compilation_cargo_active"})
+        else:
+            sz = dir_size_bytes(target_dir)
+            if not dry_run:
+                shutil.rmtree(target_dir)
+            freed += sz
+            removed.append(str(target_dir))
+    elif target_dir.is_dir():
+        preserved.append(
+            {
+                "path": str(target_dir),
+                "reason": f"cache_cargo_conserve ({format_bytes(dir_size_bytes(target_dir))}, passer --clean-target pour purger)",
+            }
+        )
+
+    return {
+        "removed": removed,
+        "preserved": preserved,
+        "freed_bytes": freed,
+        "freed_human": format_bytes(freed),
+    }
+
+
+def build_notify_command(
+    agent_id: str,
+    message: str,
+    *,
+    wake: bool,
+    cross_project_reason: str | None = None,
+    bridget_bin: str = "bridget",
+) -> list[str]:
+    intent = "queue" if wake else "information"
+    argv = [bridget_bin, "send", "--to", agent_id, "--intent", intent]
+    if cross_project_reason:
+        argv.extend(["--cross-project-reason", cross_project_reason])
+    argv.extend(["--", message])
+    return argv
+
+
+def send_notifications(
+    *,
+    waiting_agents: list[str],
+    info_agents: list[str],
+    message: str | None,
+    reason: str | None,
+    no_notify_needed: bool = False,
+    bridget_bin: str = "bridget",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    targets: list[tuple[str, bool]] = [(aid, True) for aid in waiting_agents] + [
+        (aid, False) for aid in info_agents
+    ]
+    if not targets:
+        return {
+            "sent": [],
+            "reminder": None
+            if no_notify_needed
+            else "Aucun destinataire notifié : vérifiez si un agent attendait cette livraison (--notify-waiting <UUID> pour réveil ou --notify-info <UUID> pour avis passif).",
+        }
+    if not message or not message.strip():
+        raise ValueError("--notify-message est requis lorsque --notify-waiting ou --notify-info est fourni.")
+
+    for agent_id, wake in targets:
+        argv = build_notify_command(
+            agent_id,
+            message.strip(),
+            wake=wake,
+            cross_project_reason=reason,
+            bridget_bin=bridget_bin,
+        )
+        if dry_run:
+            results.append({"to": agent_id, "intent": "queue" if wake else "information", "status": "dry_run", "argv": argv})
+            continue
+        res = run_cmd(argv, timeout=30)
+        results.append(
+            {
+                "to": agent_id,
+                "intent": "queue" if wake else "information",
+                "status": "sent" if res.returncode == 0 else "error",
+                "output": (res.stdout or res.stderr).strip(),
+            }
+        )
+    return {"sent": results, "reminder": None}
+
+
+def run_post_delivery(
+    *,
+    repo_root: Path,
+    build_name: str | None = None,
+    master_ssh: str | None = DEFAULT_MASTER,
+    master_repo: str | None = DEFAULT_MASTER_REPO,
+    keep_db_backups: int = DEFAULT_KEEP_DB_BACKUPS,
+    clean_target: bool = False,
+    temp_bin_paths: list[Path] | None = None,
+    waiting_agents: list[str] | None = None,
+    info_agents: list[str] | None = None,
+    notify_message: str | None = None,
+    notify_reason: str | None = None,
+    no_notify_needed: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    git_report = check_and_clean_local_git(repo_root, dry_run=dry_run)
+    master_git = (
+        sync_master_repo(master_ssh, master_repo, dry_run=dry_run)
+        if master_ssh and master_repo
+        else None
+    )
+    local_cleanup = clean_local_reproducible_caches(
+        repo_root,
+        clean_target=clean_target,
+        temp_bin_paths=temp_bin_paths,
+        dry_run=dry_run,
+    )
+    master_backups = (
+        rotate_master_db_backups(master_ssh, keep=keep_db_backups, dry_run=dry_run)
+        if master_ssh
+        else None
+    )
+    notifications = send_notifications(
+        waiting_agents=waiting_agents or [],
+        info_agents=info_agents or [],
+        message=notify_message,
+        reason=notify_reason,
+        no_notify_needed=no_notify_needed,
+        dry_run=dry_run,
+    )
+    total_freed = int(local_cleanup.get("freed_bytes", 0)) + int(
+        (master_backups or {}).get("freed_bytes", 0)
+    )
+    return {
+        "build_name": build_name,
+        "dry_run": dry_run,
+        "git_local": git_report,
+        "git_master": master_git,
+        "cleanup_local": local_cleanup,
+        "cleanup_master_db_backups": master_backups,
+        "total_freed_bytes": total_freed,
+        "total_freed_human": format_bytes(total_freed),
+        "notifications": notifications,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--build-name", default=None)
+    parser.add_argument("--master", default=DEFAULT_MASTER)
+    parser.add_argument("--master-repo", default=DEFAULT_MASTER_REPO)
+    parser.add_argument("--skip-master", action="store_true")
+    parser.add_argument("--keep-db-backups", type=int, default=DEFAULT_KEEP_DB_BACKUPS)
+    parser.add_argument("--clean-target", action="store_true", help="Purger target/ local si aucun cargo/rustc ne tourne")
+    parser.add_argument("--notify-waiting", action="append", default=[], help="UUID d'un agent en attente (envoi --intent queue avec réveil)")
+    parser.add_argument("--notify-info", action="append", default=[], help="UUID d'un agent à informer sans réveil (--intent information)")
+    parser.add_argument("--notify-message", default=None)
+    parser.add_argument("--notify-reason", default=None)
+    parser.add_argument("--no-notify-needed", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    report = run_post_delivery(
+        repo_root=args.repo,
+        build_name=args.build_name,
+        master_ssh=None if args.skip_master else args.master,
+        master_repo=None if args.skip_master else args.master_repo,
+        keep_db_backups=args.keep_db_backups,
+        clean_target=args.clean_target,
+        waiting_agents=args.notify_waiting,
+        info_agents=args.notify_info,
+        notify_message=args.notify_message,
+        notify_reason=args.notify_reason,
+        no_notify_needed=args.no_notify_needed,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"[post-delivery] head={report['git_local'].get('head')} freed={report['total_freed_human']}")
+        if report["notifications"].get("reminder"):
+            print(f"  [RAPPEL] {report['notifications']['reminder']}")
+        for item in report["notifications"].get("sent", []):
+            print(f"  NOTIF -> {item['to']} ({item['intent']}): {item['status']}")
+    notif_errors = [n for n in report["notifications"].get("sent", []) if n.get("status") == "error"]
+    return 1 if notif_errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
