@@ -504,6 +504,37 @@ fn spec246_mobile177_foreign_project_requires_worker_proof_and_matching_primary_
             project,
             "known scope must not become unknown on worker loss"
         );
+    }
+    {
+        let dummy_proof = bridget_transport::protocol::NativePermissionProof {
+            endpoint: "http://127.0.0.1:1/bridget-session".into(),
+            authorization: bridget_transport::protocol::IdentityCredential::new(
+                "bearer-399".into(),
+            ),
+        };
+        assert_eq!(
+            origin_proof::reattest("primary177", &dummy_proof, &shared),
+            Err("origin_worker_unavailable".into()),
+            "un worker d'origine déconnecté/en redémarrage doit remonter origin_worker_unavailable et non un refus opaque"
+        );
+        let response = native_delegation::handle_attested(
+            "primary177",
+            NativeDelegationRequest::Cancel {
+                task_id: "4a4e04dc-1765-47c1-bed1-d5a4688da6e5".into(),
+            },
+            &dummy_proof,
+            &shared,
+            None,
+        );
+        let DaemonToWrapper::NativeDelegationResult { result } = response else {
+            panic!("refus attendu");
+        };
+        assert_eq!(result["code"], "permission_attestation_unavailable");
+        assert_eq!(result["detail"]["cause"], "origin_worker_unavailable");
+        assert_eq!(result["detail"]["verification"], "origin_session_reattest");
+    }
+    {
+        let mut st = shared.lock().unwrap();
         st.remote_workers.clear();
     }
     let retained = announce_communication_project(

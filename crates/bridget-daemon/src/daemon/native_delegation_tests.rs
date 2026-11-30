@@ -2204,7 +2204,11 @@ fn spec224_project_preparation_link_refusal_names_only_the_failed_check() {
 
 #[test]
 fn spec221_origin_busy_refusal_keeps_scope_and_never_projects_private_cause() {
-    for code in ["origin_worker_unavailable", "origin_proof_unavailable"] {
+    for code in [
+        "origin_worker_unavailable",
+        "origin_proof_unavailable",
+        "origin_binding_unavailable",
+    ] {
         let view = origin_attestation_refusal(code);
         assert_eq!(view["code"], "permission_attestation_unavailable");
         assert_eq!(view["detail"]["cause"], code);
