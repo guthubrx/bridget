@@ -418,11 +418,17 @@ def clean_local_reproducible_caches(
             freed += sz
             removed.append(str(pycache))
 
-    # 3. target/ local uniquement si demandé et aucun cargo/rustc actif.
+    # 3. target/ local uniquement si demandé et aucun processus ouvert dessus.
     target_dir = repo_root / "target"
     if clean_target and target_dir.is_dir() and not target_dir.is_symlink():
-        busy = run_cmd(["pgrep", "-f", "cargo|rustc"])
-        if busy.returncode == 0 and busy.stdout.strip():
+        busy_lsof = run_cmd(["lsof", "+D", str(target_dir)], timeout=15)
+        busy_cargo = run_cmd(["pgrep", "-x", "cargo"])
+        busy_rustc = run_cmd(["pgrep", "-x", "rustc"])
+        if (
+            (busy_lsof.returncode == 0 and busy_lsof.stdout.strip())
+            or (busy_cargo.returncode == 0 and busy_cargo.stdout.strip())
+            or (busy_rustc.returncode == 0 and busy_rustc.stdout.strip())
+        ):
             preserved.append({"path": str(target_dir), "reason": "compilation_cargo_active"})
         else:
             sz = dir_size_bytes(target_dir)
