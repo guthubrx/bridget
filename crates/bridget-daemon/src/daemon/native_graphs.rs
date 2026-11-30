@@ -1069,6 +1069,78 @@ fn apply_commit_to_delegation(delegation: &mut AutoDelegateV2, commit: Option<&s
     }
 }
 
+/// Prépare la délégation d'un vérificateur de convergence à partir du commit
+/// produit (ou de la base Git du producteur) :
+/// 1. Si `verify_del.expected_base_commit` a été omis, hérite automatiquement du
+///    commit produit (ou à défaut de la base Git du producteur) pour éviter un
+///    échec tardif `expected_base_commit_required`.
+/// 2. Si `verify_del.workspace` a été omis (`None`) sur une étape Git (commit
+///    produit ou base Git déclarée) :
+///    - en posture `discovery` (ou omise, normalisée en `discovery`), bascule sur
+///      une vue `commit_view` isolée en lecture seule afin d'éviter toute contention
+///      sur le workspace `shared` (`routing_candidate_unavailable`) ;
+///    - en posture `development`, bascule sur un `worktree` isolé épinglé sur ce commit.
+///    Un `workspace` explicitement fourni par l'appelant (`shared`, `worktree`,
+///    `commit_view`) reste toujours respecté tel quel.
+fn prepare_convergence_verify_delegation(
+    step_delegation: &AutoDelegateV2,
+    origin_base_commit: Option<&str>,
+    producer_commit: Option<&str>,
+    verify_del: &mut AutoDelegateV2,
+) {
+    let produced_sha = producer_commit.filter(|sha| is_valid_git_sha40(sha));
+    let inherited_base = origin_base_commit
+        .filter(|sha| is_valid_git_sha40(sha))
+        .map(str::to_owned)
+        .or_else(|| step_origin_base_commit(step_delegation));
+    let target_sha = produced_sha
+        .map(str::to_owned)
+        .or_else(|| {
+            verify_del
+                .expected_base_commit
+                .as_deref()
+                .filter(|sha| is_valid_git_sha40(sha))
+                .map(str::to_owned)
+        })
+        .or(inherited_base);
+
+    if let Some(sha) = target_sha.as_deref() {
+        if verify_del.expected_base_commit.is_none() {
+            verify_del.expected_base_commit = Some(sha.to_string());
+        }
+        if verify_del.workspace.is_none() {
+            match verify_del.posture {
+                Some(SpawnPosture::Development) => {
+                    verify_del.workspace = Some(WorkspaceRequest::Worktree {
+                        base_ref: Some(sha.to_string()),
+                        branch: None,
+                    });
+                }
+                Some(SpawnPosture::Discovery) | None => {
+                    verify_del.posture = Some(SpawnPosture::Discovery);
+                    verify_del.workspace = Some(WorkspaceRequest::CommitView {});
+                }
+            }
+        }
+    }
+
+    apply_commit_to_delegation(verify_del, produced_sha);
+}
+
+fn cancelled_task_error(
+    store: &crate::delegation::DelegationStore,
+    task_id: &str,
+    default_code: &str,
+) -> String {
+    if store.has_human_cancel_receipt(task_id) {
+        format!(
+            "{default_code}_by_human_lineage: tâche annulée via `bridget lineage cancel` (bouton Stop / Esc du fil parent dans T3 Code ou annulation humaine explicite ; aucun appel `bridget_graph_cancel`). Les commits déjà produits sur le worktree restent conservés."
+        )
+    } else {
+        default_code.to_string()
+    }
+}
+
 fn step_origin_base_commit(delegation: &AutoDelegateV2) -> Option<String> {
     delegation
         .expected_base_commit
@@ -4942,7 +5014,11 @@ fn sync_map_step_from_tasks(
                     idx,
                     item_index,
                     true,
-                    Some("task_cancelled".into()),
+                    Some(cancelled_task_error(
+                        &st.delegation_store,
+                        &task_id,
+                        "task_cancelled",
+                    )),
                     now,
                 );
                 changed = true;
@@ -5361,7 +5437,11 @@ fn sync_steps_from_tasks(
             "cancelled" => {
                 graph.steps[idx].state = "cancelled".into();
                 graph.steps[idx].finished_at = Some(now);
-                graph.steps[idx].error = Some("task_cancelled".into());
+                graph.steps[idx].error = Some(cancelled_task_error(
+                    &st.delegation_store,
+                    &task_id,
+                    "task_cancelled",
+                ));
                 changed = true;
             }
             _ => {}
@@ -5429,7 +5509,7 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     step.finished_at = Some(now);
                     step.error = task.error.clone().or_else(|| {
                         Some(if task.state == "cancelled" {
-                            "task_cancelled".into()
+                            cancelled_task_error(&st.delegation_store, task_id, "task_cancelled")
                         } else {
                             "producer_task_failed".into()
                         })
@@ -5468,7 +5548,11 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     step.finished_at = Some(now);
                     step.error = task.error.clone().or_else(|| {
                         Some(if task.state == "cancelled" {
-                            "verifier_task_cancelled".into()
+                            cancelled_task_error(
+                                &st.delegation_store,
+                                task_id,
+                                "verifier_task_cancelled",
+                            )
                         } else {
                             "verifier_task_failed".into()
                         })
@@ -6536,9 +6620,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             cs.current_iteration,
                             "verify",
                         );
-                        apply_commit_to_delegation(
-                            &mut verify_del,
+                        prepare_convergence_verify_delegation(
+                            &graph.steps[idx].delegation,
+                            graph.steps[idx].origin_base_commit.as_deref(),
                             cs.last_producer_commit.as_deref(),
+                            &mut verify_del,
                         );
                         let producer_source = resolve_graph_producer_commit_source_with_origin(
                             &st.delegation_store,
@@ -7099,9 +7185,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         cs.current_iteration,
                                         &format!("cand{cid}-ver"),
                                     );
-                                    apply_commit_to_delegation(
-                                        &mut verify_del,
+                                    prepare_convergence_verify_delegation(
+                                        &graph.steps[idx].delegation,
+                                        graph.steps[idx].origin_base_commit.as_deref(),
                                         cand.producer_commit.as_deref(),
+                                        &mut verify_del,
                                     );
                                     let producer_source = resolve_graph_producer_commit_source_with_origin(
                                         &st.delegation_store,
@@ -11730,5 +11818,146 @@ mod tests {
             "{:?}",
             step.error
         );
+    }
+
+    #[test]
+    fn spec402_convergence_verify_auto_isolates_commit_view_and_inherits_expected_base_commit() {
+        let sha_base = "bfa457db44ee4653b64a71b68059f73a6720dd55";
+        let sha_prod = "e9ab0d15af6812cba39ccd9fb8aede98f489bf0a";
+
+        let mut step_del = sample_auto("impl");
+        step_del.expected_base_commit = Some(sha_base.into());
+        step_del.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(sha_base.into()),
+            branch: None,
+        });
+
+        // 1) Anomalie #1 (graph-f1e660ce) : verify.posture=discovery, verify.workspace=None,
+        //    verify.expected_base_commit=sha_base -> doit basculer sur CommitView + sha_prod
+        //    pour éviter `routing_candidate_unavailable` sur `shared`.
+        let mut verify_discovery = sample_auto("review");
+        verify_discovery.posture = Some(SpawnPosture::Discovery);
+        verify_discovery.workspace = None;
+        verify_discovery.expected_base_commit = Some(sha_base.into());
+        prepare_convergence_verify_delegation(
+            &step_del,
+            None,
+            Some(sha_prod),
+            &mut verify_discovery,
+        );
+        assert_eq!(
+            verify_discovery.workspace,
+            Some(WorkspaceRequest::CommitView {})
+        );
+        assert_eq!(verify_discovery.posture, Some(SpawnPosture::Discovery));
+        assert_eq!(
+            verify_discovery.expected_base_commit.as_deref(),
+            Some(sha_prod)
+        );
+
+        // 2) Anomalie #2 (graph-7465f27a) : verify.expected_base_commit=None et verify.workspace=None
+        //    -> hérite automatiquement du commit produit (et à défaut de la base du producteur).
+        let mut verify_omitted_ebc = sample_auto("review");
+        verify_omitted_ebc.posture = Some(SpawnPosture::Discovery);
+        verify_omitted_ebc.workspace = None;
+        verify_omitted_ebc.expected_base_commit = None;
+        prepare_convergence_verify_delegation(
+            &step_del,
+            None,
+            Some(sha_prod),
+            &mut verify_omitted_ebc,
+        );
+        assert_eq!(
+            verify_omitted_ebc.workspace,
+            Some(WorkspaceRequest::CommitView {})
+        );
+        assert_eq!(
+            verify_omitted_ebc.expected_base_commit.as_deref(),
+            Some(sha_prod)
+        );
+
+        // Sans nouveau commit producteur, hérite tout de même de `step_del.expected_base_commit`.
+        let mut verify_no_new_commit = sample_auto("review");
+        verify_no_new_commit.posture = None;
+        verify_no_new_commit.workspace = None;
+        verify_no_new_commit.expected_base_commit = None;
+        prepare_convergence_verify_delegation(&step_del, None, None, &mut verify_no_new_commit);
+        assert_eq!(verify_no_new_commit.posture, Some(SpawnPosture::Discovery));
+        assert_eq!(
+            verify_no_new_commit.workspace,
+            Some(WorkspaceRequest::CommitView {})
+        );
+        assert_eq!(
+            verify_no_new_commit.expected_base_commit.as_deref(),
+            Some(sha_base)
+        );
+
+        // 3) Vérificateur en posture `development` sans workspace -> worktree isolé épinglé sur sha_prod.
+        let mut verify_dev = sample_auto("review-dev");
+        verify_dev.posture = Some(SpawnPosture::Development);
+        verify_dev.workspace = None;
+        verify_dev.expected_base_commit = None;
+        prepare_convergence_verify_delegation(&step_del, None, Some(sha_prod), &mut verify_dev);
+        assert_eq!(
+            verify_dev.workspace,
+            Some(WorkspaceRequest::Worktree {
+                base_ref: Some(sha_prod.into()),
+                branch: None,
+            })
+        );
+        assert_eq!(verify_dev.expected_base_commit.as_deref(), Some(sha_prod));
+
+        // 4) Un workspace `shared` EXPLICITEMENT demandé par l'appelant reste respecté,
+        //    tout en héritant `expected_base_commit`.
+        let mut verify_explicit_shared = sample_auto("review-shared");
+        verify_explicit_shared.posture = Some(SpawnPosture::Discovery);
+        verify_explicit_shared.workspace = Some(WorkspaceRequest::Shared {});
+        verify_explicit_shared.expected_base_commit = None;
+        prepare_convergence_verify_delegation(
+            &step_del,
+            None,
+            Some(sha_prod),
+            &mut verify_explicit_shared,
+        );
+        assert_eq!(
+            verify_explicit_shared.workspace,
+            Some(WorkspaceRequest::Shared {})
+        );
+        assert_eq!(
+            verify_explicit_shared.expected_base_commit.as_deref(),
+            Some(sha_prod)
+        );
+
+        // 5) Étape hors Git (aucun commit ni base) : aucun workspace ni SHA inventé.
+        let non_git_step = sample_auto("doc");
+        let mut verify_non_git = sample_auto("review-doc");
+        verify_non_git.posture = Some(SpawnPosture::Discovery);
+        verify_non_git.workspace = None;
+        verify_non_git.expected_base_commit = None;
+        prepare_convergence_verify_delegation(&non_git_step, None, None, &mut verify_non_git);
+        assert_eq!(verify_non_git.workspace, None);
+        assert_eq!(verify_non_git.expected_base_commit, None);
+    }
+
+    #[test]
+    fn spec402_cancelled_task_error_distinguishes_human_lineage_cancel() {
+        let dir = std::env::temp_dir().join(format!("bridget-spec402-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("bridget.db");
+        let store = crate::delegation::DelegationStore::open(&db_path).unwrap();
+        assert_eq!(
+            cancelled_task_error(&store, "task-ordinary", "task_cancelled"),
+            "task_cancelled"
+        );
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO native_delegation_cancel_receipts(root,request_id,task_id,receipt) VALUES('parent-1','req-stop-1','task-human','{\"status\":\"cancelling\"}')",
+            [],
+        )
+        .unwrap();
+        let err = cancelled_task_error(&store, "task-human", "task_cancelled");
+        assert!(err.starts_with("task_cancelled_by_human_lineage:"), "{err}");
+        assert!(err.contains("bridget lineage cancel"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
