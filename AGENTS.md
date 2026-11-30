@@ -110,6 +110,15 @@ Le contrôle de fin de livraison complète ce script : il ne transforme pas une
 suppression de données ou de travaux en cours en entretien autorisé. Consigne
 permanente confirmée par l’utilisateur le 24 octobre 2026.
 
+Hook post-livraison automatisé : utiliser `scripts/deploy-fleet.py --post-delivery`
+(ou `scripts/post-delivery.py`) à chaque livraison pour enchaîner en une étape
+vérification/synchro Git (`main` + maître), retrait des seuls worktrees et branches
+intégrés, rotation conservatrice des sauvegardes `bridget.db.before-*.bak` (3 plus
+récentes conservées), ménage des caches recréables inactifs et notification des
+demandeurs (`--notify-waiting <UUID>` avec `--intent queue` pour tout agent qui
+attend le retour afin de le réveiller ; `--notify-info <UUID>` avec `--intent information`
+pour un avis passif sans attente).
+
 ## Autorité produit et adaptateurs
 
 Bridget définit ses parcours, ses contrats et son expérience utilisateur.
