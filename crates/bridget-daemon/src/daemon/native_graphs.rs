@@ -4992,7 +4992,10 @@ fn sync_map_step_from_tasks(
             continue;
         };
         match task.state.as_str() {
-            "result_available" if task.round >= expected_round => {
+            "result_available"
+                if task.round >= expected_round
+                    && super::native_delegation::workspace_report_ready(&task) =>
+            {
                 let keep_warm = task.idle_deadline_at.is_some_and(|dl| dl > now);
                 apply_map_item_completed(
                     graph,
@@ -5286,7 +5289,9 @@ fn sync_escalation_candidates_from_tasks(
                     continue;
                 };
                 match task.state.as_str() {
-                    "result_available" => {
+                    "result_available"
+                        if super::native_delegation::workspace_report_ready(&task) =>
+                    {
                         let fs = super::native_delegation::factual_summary(
                             &task,
                             task.result.as_ref().map(String::len),
@@ -5409,7 +5414,7 @@ fn sync_steps_from_tasks(
             continue;
         };
         match task.state.as_str() {
-            "result_available" => {
+            "result_available" if super::native_delegation::workspace_report_ready(&task) => {
                 graph.steps[idx].state = "completed".into();
                 graph.steps[idx].finished_at = Some(now);
                 graph.steps[idx].error = None;
@@ -5469,7 +5474,10 @@ pub(crate) fn sync_convergence_step_from_tasks(
                 return false;
             };
             match task.state.as_str() {
-                "result_available" if task.round >= cs.producer_expected_round => {
+                "result_available"
+                    if task.round >= cs.producer_expected_round
+                        && super::native_delegation::workspace_report_ready(&task) =>
+                {
                     let fs = super::native_delegation::factual_summary(
                         &task,
                         task.result.as_ref().map(String::len),
@@ -5706,6 +5714,7 @@ pub(crate) fn apply_producer_iteration_result(
         return;
     }
 
+    let current_commit = producer_commit.clone();
     if let Some(commit) = producer_commit {
         if !cs.seen_commits.iter().any(|c| c == &commit) {
             cs.seen_commits.push(commit.clone());
@@ -5714,7 +5723,13 @@ pub(crate) fn apply_producer_iteration_result(
     }
 
     if has_gate {
-        if cs.last_producer_commit.is_none() {
+        if current_commit.is_none() {
+            let report_unavailable = step
+                .factual_summary
+                .as_ref()
+                .and_then(|fs| fs.pointer("/git/report_status"))
+                .and_then(Value::as_str)
+                == Some("unavailable");
             if let Some(iter_rec) = cs.iterations.last_mut() {
                 iter_rec.finished_at = Some(now);
             }
@@ -5722,10 +5737,15 @@ pub(crate) fn apply_producer_iteration_result(
             cs.outcome = Some("gate_unavailable".into());
             step.state = "failed".into();
             step.finished_at = Some(now);
-            step.error = Some(
+            step.error = Some(if report_unavailable {
+                format!(
+                    "convergence_gate_unavailable: rapport Git indisponible à l'itération {} (head_commit absent) ; refus d'exécuter la porte déterministe sur un ancien commit.",
+                    cs.current_iteration
+                )
+            } else {
                 "convergence_gate_unavailable: le producteur n'a pas fourni de commit Git attesté pour exécuter la porte déterministe."
-                    .into(),
-            );
+                    .into()
+            });
             return;
         }
         cs.phase = "pending_gate".into();
@@ -7283,7 +7303,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     && st
                         .presences
                         .get(&graph.owner_instance)
-                        .is_some_and(|p| p.state == "connected");
+                        .is_some_and(|p| matches!(p.state.as_str(), "connected" | "busy"));
                 if parent_live {
                     let prefix = if graph.state == "completed" {
                         "native-graph-result"
@@ -11959,5 +11979,122 @@ mod tests {
         assert!(err.starts_with("task_cancelled_by_human_lineage:"), "{err}");
         assert!(err.contains("bridget lineage cancel"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec403_round2_missing_git_report_never_reuses_round1_commit_for_gate() {
+        let sha_r1 = "05aa2b8979a3f03c25a4d4dae34620fef83afe0d";
+        let mut step = NativeGraphStepRecord {
+            step_id: "lot_1a2_hygiene_ram".into(),
+            depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: None,
+            pass_dependency_results: true,
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: vec![],
+            model_tier: None,
+            blackboard_reads: vec![],
+            blackboard_writes: vec![],
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: sample_auto("impl"),
+            map: None,
+            map_state: None,
+            convergence: Some(GraphConvergenceLoop {
+                verify: sample_auto("verify"),
+                max_iterations: 3,
+                different_provider: true,
+                stop_on_stagnation: true,
+                gate: Some(bridget_transport::protocol::GraphDeterministicGate {
+                    argv: vec!["node".into(), "--test".into()],
+                    timeout_secs: 120,
+                }),
+                escalation: None,
+            }),
+            convergence_state: Some(NativeGraphConvergenceState {
+                current_iteration: 1,
+                max_iterations: 3,
+                total_max_iterations: 3,
+                stop_on_stagnation: true,
+                phase: "producing".into(),
+                escalation_tier: 0,
+                tier_escalated: false,
+                escalated_from_reason: None,
+                producer_task_id: Some("cb192ea4".into()),
+                prior_producer_task_ids: vec![],
+                producer_expected_round: 1,
+                verifier_task_id: None,
+                last_producer_commit: None,
+                last_blocking_fingerprint: None,
+                seen_commits: vec![],
+                seen_blocking_fingerprints: vec![],
+                gate_runs: 0,
+                gate_failures: 0,
+                gate_saved_verifier_calls: 0,
+                stagnation_saved_iterations: 0,
+                metrics_recorded: false,
+                outcome: None,
+                iterations: vec![mk_test_iter(1, 0, "cb192ea4", 1, None, None)],
+                escalation_candidates: vec![],
+                winning_candidate_id: None,
+                candidates_cancelled: 0,
+            }),
+            state: "running".into(),
+            task_id: Some("cb192ea4".into()),
+            started_at: Some(100),
+            finished_at: None,
+            error: None,
+            result_excerpt: None,
+            factual_summary: None,
+        };
+
+        // Itération 1 : commit attesté -> passe en pending_gate avec sha_r1.
+        apply_producer_iteration_result(
+            &mut step,
+            1,
+            Some(sha_r1.into()),
+            Some("r1 ok".into()),
+            json!({"git": {"report_status": "observed", "head_commit": sha_r1}}),
+            120,
+        );
+        assert_eq!(step.convergence_state.as_ref().unwrap().phase, "pending_gate");
+        assert_eq!(
+            step.convergence_state
+                .as_ref()
+                .unwrap()
+                .last_producer_commit
+                .as_deref(),
+            Some(sha_r1)
+        );
+
+        // Itération 2 : le rapport Git est indisponible (head_commit absent).
+        // Le contrôleur ne doit JAMAIS relancer la porte avec l'ancien SHA sha_r1.
+        {
+            let cs = step.convergence_state.as_mut().unwrap();
+            cs.current_iteration = 2;
+            cs.producer_expected_round = 2;
+            cs.phase = "producing".into();
+            cs.iterations.push(mk_test_iter(2, 0, "cb192ea4", 2, None, None));
+        }
+        apply_producer_iteration_result(
+            &mut step,
+            2,
+            None,
+            Some("r2 ok".into()),
+            json!({"git": {"report_status": "unavailable", "head_commit": null}}),
+            200,
+        );
+        let cs = step.convergence_state.as_ref().unwrap();
+        assert_eq!(step.state, "failed");
+        assert_eq!(cs.phase, "done");
+        assert_eq!(cs.outcome.as_deref(), Some("gate_unavailable"));
+        assert!(
+            step.error
+                .as_deref()
+                .is_some_and(|e| e.contains("rapport Git indisponible") && e.contains("itération 2")),
+            "erreur explicite attendue sans rejeu de l'ancien SHA : {:?}",
+            step.error
+        );
     }
 }
