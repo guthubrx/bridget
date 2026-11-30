@@ -15945,7 +15945,7 @@ pub(super) fn prepare_restart(st: &mut DaemonState) -> Result<HashSet<String>, S
     Ok(children)
 }
 
-fn workspace_report_ready(task: &Task) -> bool {
+pub(super) fn workspace_report_ready(task: &Task) -> bool {
     task.workspace.is_none()
         || task.workspace_report_mission.as_deref() == Some(task.mission.as_str())
 }
@@ -16117,23 +16117,35 @@ fn append_workspace_result(task: &mut Task) {
     task.result = Some(format!("{}\n\n{line}", &body[..boundary]));
 }
 
+/// Délai de grâce pendant lequel un `WorkerUnavailable` transitoire (reconnexion
+/// canal ou redémarrage court du worker lors d'un déploiement) diffère le rapport
+/// worktree au tick suivant au lieu de figer `head_commit = None` définitivement.
+const WORKSPACE_REPORT_TRANSIENT_GRACE_SECS: i64 = 20;
+const WORKSPACE_REPORT_RPC_TIMEOUT_SECS: u64 = 10;
+
 /// Git sans verrou. CAS court par tâche/mission/ronde et premier rapport gagnant.
 /// O(B+log n), B sortie Git bornée ; la garde se libère aussi sur panique.
 fn complete_workspace_report(state: &Arc<Mutex<DaemonState>>, job: WorkspaceReportJob) {
+    let mut transient_worker_unavailable = false;
     let report: Result<WorkspaceRecord, String> = if job.unstarted {
         // Pas d'exécution ni d'inspection Git inventée : la conservation garde
         // les faits de fichiers inconnus et interdit leur retrait automatique.
         Err("spawn_refused_before_worker_start".into())
     } else if let Some((worker, command)) = &job.remote {
-        use bridget_transport::protocol::WorkerResponseOperation;
+        use bridget_transport::protocol::{WorkerRefusal, WorkerResponseOperation};
         remote_worker_roundtrip(
             state,
             worker,
             command,
             bridget_transport::protocol::WorkerRequestOperation::Reconcile {},
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(WORKSPACE_REPORT_RPC_TIMEOUT_SECS),
         )
-        .map_err(|error| format!("{error:?}"))
+        .map_err(|error| {
+            if matches!(error, WorkerRefusal::WorkerUnavailable) {
+                transient_worker_unavailable = true;
+            }
+            format!("{error:?}")
+        })
         .and_then(|response| match response {
             WorkerResponseOperation::Observation { observation } => observation
                 .workspace
@@ -16197,6 +16209,16 @@ fn complete_workspace_report(state: &Arc<Mutex<DaemonState>>, job: WorkspaceRepo
                 warn!("rapport worktree différé : descendants indisponibles : {error}");
                 return;
             }
+        }
+    }
+    if transient_worker_unavailable && !job.stopped {
+        let anchor_ts = task.completed_at.unwrap_or(task.updated_at);
+        if unix_timestamp().saturating_sub(anchor_ts) < WORKSPACE_REPORT_TRANSIENT_GRACE_SECS {
+            warn!(
+                "rapport worktree différé (worker transitoirement indisponible) : tâche={}, mission={}, ronde={}",
+                job.task_id, job.mission, job.round
+            );
+            return;
         }
     }
     let mut workspace = match report {
