@@ -467,25 +467,31 @@ pub(super) fn reattest(
     let binding = {
         let st = state.lock().recover_poison();
         let (owner, instance) = live_connection_identity(&st, connection)
-            .ok_or("permission_attestation_unavailable")?;
+            .ok_or("origin_binding_unavailable")?;
         let route = st
             .router
             .get_agent(&owner)
-            .ok_or("permission_attestation_unavailable")?;
+            .ok_or("origin_binding_unavailable")?;
         let primary = route.connection_id.clone();
         let thread = st
             .t3_thread_bindings
             .get(&primary)
             .and_then(|t| t.clone())
-            .ok_or("permission_attestation_unavailable")?;
+            .ok_or("origin_binding_unavailable")?;
         let host = foreign_host(&st, &owner)?;
         if let Some(ref host_id) = host
             && !worker_is_current(&st, host_id)
         {
             return Err("origin_worker_unavailable".into());
         }
-        human_authority_guard(&st, &thread, &agent_communication_project(&st, &owner))
-            .map_err(|_| "permission_attestation_unavailable")?;
+        human_authority_guard(&st, &thread, &agent_communication_project(&st, &owner)).map_err(
+            |err| match err {
+                bridget_transport::protocol::HumanThreadViewError::BindingUnavailable => {
+                    "origin_binding_unavailable"
+                }
+                _ => "permission_attestation_unavailable",
+            },
+        )?;
         (owner, instance, primary, thread, host)
     };
     let attested = match &binding.4 {
@@ -515,21 +521,29 @@ pub(super) fn reattest(
     {
         return Err("origin_worker_unavailable".into());
     }
-    if attested.thread_id != binding.3
-        || live_connection_identity(&st, connection) != Some((binding.0.clone(), binding.1.clone()))
+    if attested.thread_id != binding.3 {
+        return Err("permission_attestation_unavailable".into());
+    }
+    if live_connection_identity(&st, connection) != Some((binding.0.clone(), binding.1.clone()))
         || st
             .router
             .get_agent(&binding.0)
             .is_none_or(|r| r.connection_id != binding.2)
         || foreign_host(&st, &binding.0)? != binding.4
-        || human_authority_guard(
-            &st,
-            &binding.3,
-            &agent_communication_project(&st, &binding.0),
-        )
-        .is_err()
     {
-        return Err("permission_attestation_unavailable".into());
+        return Err("origin_binding_unavailable".into());
+    }
+    if let Err(err) = human_authority_guard(
+        &st,
+        &binding.3,
+        &agent_communication_project(&st, &binding.0),
+    ) {
+        return Err(match err {
+            bridget_transport::protocol::HumanThreadViewError::BindingUnavailable => {
+                "origin_binding_unavailable".into()
+            }
+            _ => "permission_attestation_unavailable".into(),
+        });
     }
     Ok(attested)
 }

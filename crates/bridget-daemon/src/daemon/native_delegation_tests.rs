@@ -2317,6 +2317,7 @@ fn spec186_statut_refuse_avant_lecture_si_rattachement_absent() {
     };
     assert_eq!(result["code"], "permission_attestation_unavailable");
     assert_eq!(result["detail"]["verification"], "origin_session_reattest");
+    assert_eq!(result["detail"]["cause"], "origin_binding_unavailable");
     assert!(!result.to_string().contains("foreign-task"));
     assert!(!result.to_string().contains("secret-"));
     assert!(
