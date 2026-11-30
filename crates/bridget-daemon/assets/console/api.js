@@ -1,43 +1,39 @@
 const TOKEN_KEY = "bridget_console_token";
+let pendingSession = null;
 
 export function getToken() {
-  try {
-    return sessionStorage.getItem(TOKEN_KEY) || "";
-  } catch {
-    return "";
-  }
+  try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; }
 }
-
-export async function apiRequest(path, options = {}) {
-  const token = getToken();
-  if (!token) {
-    const err = new Error("Session locale absente ou expirée : rouvrez la console depuis bridget accounts ui.");
-    err.status = 401;
-    throw err;
-  }
-  const headers = {
-    "x-bridget-token": token,
-    ...(options.body ? { "content-type": "application/json" } : {}),
-    ...(options.headers || {}),
-  };
-  const resp = await fetch(path, {
-    ...options,
-    credentials: "same-origin",
-    headers,
-  });
-  let payload = null;
-  try {
-    payload = await resp.json();
-  } catch {
-    payload = null;
-  }
+function setToken(t) {
+  try { t ? sessionStorage.setItem(TOKEN_KEY, t) : sessionStorage.removeItem(TOKEN_KEY); } catch {}
+}
+async function rehydrateSessionToken() {
+  if (pendingSession) return pendingSession;
+  pendingSession = (async () => {
+    const r = await fetch("/api/session", { method: "GET", credentials: "same-origin", cache: "no-store" });
+    const p = await r.json().catch(() => null);
+    if (!r.ok || !p || !p.client_token) {
+      const err = new Error((p && (p.message || p.error)) || "Navigateur non appairé : exécutez `bridget ui` une fois pour autoriser ce navigateur.");
+      err.status = r.status || 401;
+      err.payload = p;
+      throw err;
+    }
+    setToken(p.client_token);
+    return p.client_token;
+  })();
+  try { return await pendingSession; } finally { pendingSession = null; }
+}
+export async function apiRequest(path, options = {}, retried = false) {
+  const token = getToken() || (await rehydrateSessionToken());
+  const headers = { "x-bridget-token": token, ...(options.body ? { "content-type": "application/json" } : {}), ...(options.headers || {}) };
+  const resp = await fetch(path, { ...options, credentials: "same-origin", headers });
+  const payload = await resp.json().catch(() => null);
   if (!resp.ok) {
-    const msg =
-      (payload && (payload.message || payload.error || payload.next_action)) ||
-      (resp.status === 401
-        ? "Session expirée ou non autorisée : relancez bridget accounts ui."
-        : `Requête refusée (${resp.status}).`);
-    const err = new Error(msg);
+    if (resp.status === 401 && !retried && payload && payload.error === "token_required") {
+      setToken("");
+      return apiRequest(path, options, true);
+    }
+    const err = new Error((payload && (payload.message || payload.error || payload.next_action)) || (resp.status === 401 ? "Session expirée ou non autorisée : relancez bridget ui." : `Requête refusée (${resp.status}).`));
     err.status = resp.status;
     err.payload = payload;
     throw err;

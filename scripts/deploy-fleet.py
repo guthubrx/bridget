@@ -467,6 +467,9 @@ PY
 if [ -f "$HOME/Library/LaunchAgents/com.bridget.updates.plist" ]; then
   launchctl bootstrap "gui/${{UID_NUM}}" "$HOME/Library/LaunchAgents/com.bridget.updates.plist" 2>/dev/null || true
 fi
+if [ -f "$HOME/Library/LaunchAgents/com.bridget.console.plist" ]; then
+  launchctl kickstart -k "gui/${{UID_NUM}}/com.bridget.console" 2>/dev/null || launchctl bootstrap "gui/${{UID_NUM}}" "$HOME/Library/LaunchAgents/com.bridget.console.plist" 2>/dev/null || true
+fi
 sleep 2
 {verifies}
 perms=$(stat -f '%Lp' "$HOME/.cache/bridget-core/update-host-state.json")
