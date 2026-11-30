@@ -107,6 +107,57 @@ fn native148_mission_context_is_retained_until_success_and_preserves_envelope() 
     );
 }
 
+#[test]
+fn native397_deferred_mission_context_announces_round_budget_and_parent_only_status() {
+    use super::DeferredNativeMissionContext;
+
+    let mut mission = bridget_core::BridgetMessage::new("parent", "child", "mission bornee");
+    mission.reply_timeout = Some(3600);
+    let context = DeferredNativeMissionContext {
+        mission_id: mission.id.clone(),
+        card: "carte durable".into(),
+    };
+    let projected = context.project(&mission);
+    assert!(
+        projected.body.contains(
+            "\nBudget de cette ronde : 1 h (3600 s) ; pré-alerte automatique environ 5 min avant échéance ; bridget_task_status est réservé au parent propriétaire."
+        ),
+        "{}",
+        projected.body
+    );
+
+    let mut long_mission = bridget_core::BridgetMessage::new("parent", "child", "mission longue");
+    long_mission.reply_timeout = Some(14400);
+    let long_context = DeferredNativeMissionContext {
+        mission_id: long_mission.id.clone(),
+        card: "carte durable".into(),
+    };
+    let long_projected = long_context.project(&long_mission);
+    assert!(
+        long_projected
+            .body
+            .contains("Budget de cette ronde : 4 h (14400 s) ; pré-alerte automatique environ 5 min avant échéance"),
+        "{}",
+        long_projected.body
+    );
+
+    let mut short_mission = bridget_core::BridgetMessage::new("parent", "child", "mission courte");
+    short_mission.reply_timeout = Some(180);
+    let short_context = DeferredNativeMissionContext {
+        mission_id: short_mission.id.clone(),
+        card: "carte durable".into(),
+    };
+    let short_projected = short_context.project(&short_mission);
+    assert!(
+        short_projected.body.contains(
+            "\nBudget de cette ronde : 3 min (180 s) ; bridget_task_status est réservé au parent propriétaire."
+        ),
+        "{}",
+        short_projected.body
+    );
+    assert!(!short_projected.body.contains("pré-alerte automatique"));
+}
+
 const BEFORE: &str = include_str!("../tests/fixtures/prompts/v1-before.txt");
 const AFTER: &str = include_str!("../tests/fixtures/prompts/v1-after.txt");
 
