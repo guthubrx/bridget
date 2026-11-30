@@ -1764,9 +1764,11 @@ fn build_producer_revision_task(
             revision.push_str(&format!("- {point}\n"));
         }
     }
-    revision.push_str(
-        "Corrige précisément ces points bloquants, vérifie par des tests ciblés et produis un nouveau commit avant de rendre ton bilan.\n",
-    );
+    revision.push_str(if from_gate {
+        "Si l’échec vient du code, corrige précisément la cause, vérifie par des tests ciblés et produis un nouveau commit. Si l’échec vient d’un prérequis d’environnement ou d’un binaire absent hors de ton mandat (sans défaut de code), ne fabrique ni contournement ni commit factice et ne relâche aucun test : rends le blocage précis avec les preuves déjà établies afin que la convergence s’arrête proprement.\n"
+    } else {
+        "Corrige précisément ces points bloquants, vérifie par des tests ciblés et produis un nouveau commit avant de rendre ton bilan.\n"
+    });
 
     let out = if for_fallback_new_task {
         format!("## Consigne de cette étape\n{original_task}\n\n{revision}")
@@ -11554,5 +11556,179 @@ mod tests {
         assert!(patch.output_excerpt.contains("-pub fn v() -> i32 { 1 }"), "{patch:?}");
         assert!(patch.output_excerpt.contains("+pub fn v() -> i32 { 2 }"), "{patch:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec398_gate_revision_prompt_distinguishes_missing_prerequisite_from_code_defect() {
+        let gate_rev = build_producer_revision_task(
+            "fix_jalon1_raccord",
+            0,
+            2,
+            3,
+            "porte déterministe en échec (code Some(1), 3344 ms)",
+            &["Error: MODULE_NOT_FOUND".into()],
+            "Consigne",
+            false,
+            true,
+        );
+        assert!(gate_rev.contains("prérequis d’environnement"), "{gate_rev}");
+        assert!(gate_rev.contains("commit factice"), "{gate_rev}");
+
+        let verify_rev = build_producer_revision_task(
+            "fix_jalon1_raccord",
+            0,
+            2,
+            3,
+            "revise",
+            &["fixer assertion".into()],
+            "Consigne",
+            false,
+            false,
+        );
+        assert!(verify_rev.contains("produis un nouveau commit"), "{verify_rev}");
+    }
+
+    #[test]
+    fn spec398_repeated_node_test_gate_failure_stops_on_stagnation_at_iteration_2() {
+        let sha = "03ae7d706eabc8d71b289a731a70e884ec00c782";
+        let mut step = NativeGraphStepRecord {
+            step_id: "fix_jalon1_raccord".into(),
+            depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: None,
+            pass_dependency_results: true,
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: vec![],
+            model_tier: None,
+            blackboard_reads: vec![],
+            blackboard_writes: vec![],
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: sample_auto("impl"),
+            convergence: Some(GraphConvergenceLoop {
+                verify: sample_auto("verify"),
+                max_iterations: 3,
+                different_provider: true,
+                stop_on_stagnation: true,
+                gate: Some(bridget_transport::protocol::GraphDeterministicGate {
+                    argv: vec!["node".into(), "--test".into()],
+                    timeout_secs: 180,
+                }),
+                escalation: None,
+            }),
+            convergence_state: Some(NativeGraphConvergenceState {
+                current_iteration: 1,
+                max_iterations: 3,
+                total_max_iterations: 3,
+                stop_on_stagnation: true,
+                phase: "producing".into(),
+                escalation_tier: 0,
+                tier_escalated: false,
+                escalated_from_reason: None,
+                producer_task_id: Some("prod-1".into()),
+                prior_producer_task_ids: vec![],
+                producer_expected_round: 1,
+                verifier_task_id: None,
+                last_producer_commit: None,
+                last_blocking_fingerprint: None,
+                seen_commits: vec![],
+                seen_blocking_fingerprints: vec![],
+                gate_runs: 0,
+                gate_failures: 0,
+                gate_saved_verifier_calls: 0,
+                stagnation_saved_iterations: 0,
+                metrics_recorded: false,
+                outcome: None,
+                iterations: vec![mk_test_iter(1, 0, "prod-1", 1, None, None)],
+                escalation_candidates: vec![],
+                winning_candidate_id: None,
+                candidates_cancelled: 0,
+            }),
+            map: None,
+            map_state: None,
+            state: "running".into(),
+            task_id: Some("prod-1".into()),
+            error: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(100),
+            finished_at: None,
+        };
+
+        let run1_out = format!(
+            "{}ℹ tests 41\nℹ pass 34\nℹ fail 7\nℹ duration_ms 3252.421209\n{}    at (file:///repo/.worktre\n[sortie tronquée]",
+            "✔ ok (0.245ms)\n".repeat(100),
+            "Error: Noyau Rust indisponible MODULE_NOT_FOUND\n".repeat(80),
+        );
+        let run2_out = format!(
+            "{}ℹ tests 41\nℹ pass 34\nℹ fail 7\nℹ duration_ms 3311.023375\n{}    at (file:///repo/.worktrees/bc\n[sortie tronquée]",
+            "✔ ok (12.345678ms)\n".repeat(100),
+            "Error: Noyau Rust indisponible MODULE_NOT_FOUND\n".repeat(80),
+        );
+
+        // Itération 1 : producteur commite `sha`, la porte échoue sur prérequis absent.
+        apply_producer_iteration_result(
+            &mut step,
+            1,
+            Some(sha.into()),
+            Some("commit fait".into()),
+            json!({"commit": sha}),
+            150,
+        );
+        apply_gate_result(
+            &mut step,
+            crate::deterministic_gate::GateExecOutput {
+                passed: false,
+                exit_code: Some(1),
+                timed_out: false,
+                duration_ms: 3344,
+                output_excerpt: run1_out,
+                unavailable_reason: None,
+            },
+            160,
+        );
+        assert_eq!(step.state, "running");
+        assert_eq!(step.convergence_state.as_ref().unwrap().current_iteration, 2);
+
+        // Itération 2 : le producteur constate le blocage et garde `sha`.
+        step.convergence_state
+            .as_mut()
+            .unwrap()
+            .iterations
+            .push(mk_test_iter(2, 0, "prod-1", 2, None, None));
+        apply_producer_iteration_result(
+            &mut step,
+            2,
+            Some(sha.into()),
+            Some("blocage prérequis noyau Rust 101".into()),
+            json!({"commit": sha}),
+            200,
+        );
+        assert_eq!(step.convergence_state.as_ref().unwrap().phase, "pending_gate");
+        apply_gate_result(
+            &mut step,
+            crate::deterministic_gate::GateExecOutput {
+                passed: false,
+                exit_code: Some(1),
+                timed_out: false,
+                duration_ms: 3380,
+                output_excerpt: run2_out,
+                unavailable_reason: None,
+            },
+            210,
+        );
+        let cs = step.convergence_state.as_ref().unwrap();
+        assert_eq!(step.state, "failed");
+        assert_eq!(cs.phase, "done");
+        assert_eq!(cs.outcome.as_deref(), Some("stagnated"));
+        assert_eq!(cs.current_iteration, 2, "aucune itération 3 gaspillée");
+        assert!(
+            step.error
+                .as_deref()
+                .is_some_and(|e| e.contains("convergence_stagnated")),
+            "{:?}",
+            step.error
+        );
     }
 }
