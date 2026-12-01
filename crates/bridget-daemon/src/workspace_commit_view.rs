@@ -527,7 +527,7 @@ fn notice(manifest: &Manifest, links: &BTreeMap<String, String>) -> Result<Vec<u
             "exact_case_target_in_commit":all.contains(&resolved),
             "exact_case_target_selected_at_export":initial.contains(&resolved)}));
     }
-    let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+    let bytes = serde_json::to_vec(&serde_json::json!({
         "version":1,"commit":manifest.base,"cwd":manifest.cwd,"partial_at_export":!omitted.is_empty(),
         "git_repository":false,"manifest":manifest,"omitted_at_export":omitted,"links":link_notes,
         "link_scope":"Les cibles sont décrites selon les chemins exacts du commit. Une cible non déclarée peut être absente ; la sécurité des alias du système de fichiers est contrôlée séparément.",

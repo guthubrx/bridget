@@ -5842,3 +5842,22 @@ fn incident303_codex_terminal_keeps_structured_usage_limit() {
     frame["params"]["turn"]["error"]["message"] = json!("usage_limit_exceeded");
     assert_eq!(codex_turn_stop_reason(&frame, "failed"), "failed");
 }
+
+#[test]
+fn spec404_codex_token_usage_totals_extracts_uncached_cached_and_output() {
+    let notif = json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": "thr-404",
+            "turnId": "turn-1",
+            "tokenUsage": {
+                "last": { "inputTokens": 12000, "cachedInputTokens": 10000, "outputTokens": 500, "reasoningOutputTokens": 100, "totalTokens": 12500 },
+                "total": { "inputTokens": 45000, "cachedInputTokens": 40000, "cacheWriteInputTokens": 250, "outputTokens": 1800, "reasoningOutputTokens": 400, "totalTokens": 46800 }
+            }
+        }
+    });
+    assert_eq!(
+        codex_token_usage_totals(&notif),
+        Some((5000, 1800, 250, 40000))
+    );
+}

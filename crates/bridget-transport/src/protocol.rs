@@ -6814,12 +6814,20 @@ pub enum UsageSource {
     /// Compteurs lus dans le flux Claude `stream-json` (message.usage / result).
     #[serde(rename = "claude-stream-json")]
     ClaudeStreamJson,
+    /// Compteurs lus dans le flux Codex `app-server` (`thread/tokenUsage/updated`).
+    #[serde(rename = "codex-app-server")]
+    CodexAppServer,
+    /// Compteurs lus dans les réponses ACP (`result.usage`).
+    #[serde(rename = "acp")]
+    Acp,
 }
 
 impl std::fmt::Display for UsageSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UsageSource::ClaudeStreamJson => f.write_str("claude-stream-json"),
+            UsageSource::CodexAppServer => f.write_str("codex-app-server"),
+            UsageSource::Acp => f.write_str("acp"),
         }
     }
 }

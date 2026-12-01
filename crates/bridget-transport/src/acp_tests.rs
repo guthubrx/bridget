@@ -2466,3 +2466,44 @@ while read remaining; do :; done
     assert_eq!(message_id, "msg-401-read-commit");
     assert_eq!(response, "Fichier omis relu et vérifié");
 }
+
+#[test]
+fn spec404_acp_usage_event_parses_camel_and_snake_case_and_emits_on_prompt_result() {
+    let camel = json!({
+        "stopReason": "end_turn",
+        "usage": {
+            "inputTokens": 30000,
+            "outputTokens": 900,
+            "cachedReadTokens": 24000,
+            "cachedWriteTokens": 500
+        }
+    });
+    assert!(matches!(
+        acp_usage_event(&camel),
+        Some(AcpEvent::UsageObserved {
+            input_tokens: 6000,
+            output_tokens: 900,
+            cache_creation_input_tokens: 500,
+            cache_read_input_tokens: 24000,
+        })
+    ));
+
+    let snake = json!({
+        "stopReason": "end_turn",
+        "usage": {
+            "input_tokens": 10000,
+            "output_tokens": 350,
+            "cache_read_input_tokens": 7000,
+            "cache_creation_input_tokens": 100
+        }
+    });
+    assert!(matches!(
+        acp_usage_event(&snake),
+        Some(AcpEvent::UsageObserved {
+            input_tokens: 3000,
+            output_tokens: 350,
+            cache_creation_input_tokens: 100,
+            cache_read_input_tokens: 7000,
+        })
+    ));
+}

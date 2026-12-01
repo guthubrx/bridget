@@ -3769,6 +3769,10 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
         let mut sandbox_lines_by_item: HashMap<String, String> = HashMap::new();
         let mut completed_file_items = (String::new(), HashSet::<String>::new());
         let mut refusals_recorded: HashSet<(String, String)> = HashSet::new();
+        // Suivi cumulatif `thread/tokenUsage/updated` par fil : on publie le delta
+        // exact du tour à `turn/completed` pour éviter tout double comptage.
+        let mut latest_usage_total: Option<(u64, u64, u64, u64)> = None;
+        let mut emitted_usage_total: (u64, u64, u64, u64) = (0, 0, 0, 0);
         let mut termination = "flux Codex fermé".to_string();
         for line in lines {
             let line = match line {
@@ -4511,7 +4515,31 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                         },
                     );
                 }
+                Some("thread/tokenUsage/updated") => {
+                    if let Some(totals) = codex_token_usage_totals(&value) {
+                        latest_usage_total = Some(totals);
+                    }
+                }
                 Some("turn/completed") => {
+                    if let Some(totals) = latest_usage_total {
+                        let delta_in = totals.0.saturating_sub(emitted_usage_total.0);
+                        let delta_out = totals.1.saturating_sub(emitted_usage_total.1);
+                        let delta_cc = totals.2.saturating_sub(emitted_usage_total.2);
+                        let delta_cr = totals.3.saturating_sub(emitted_usage_total.3);
+                        if delta_in > 0 || delta_out > 0 || delta_cc > 0 || delta_cr > 0 {
+                            emitted_usage_total = totals;
+                            push_source(
+                                &observations,
+                                raw.clone(),
+                                ManagedEventKind::UsageObserved {
+                                    input_tokens: delta_in,
+                                    output_tokens: delta_out,
+                                    cache_creation_input_tokens: delta_cc,
+                                    cache_read_input_tokens: delta_cr,
+                                },
+                            );
+                        }
+                    }
                     let turn_id = value.pointer("/params/turn/id").and_then(Value::as_str);
                     let status = value.pointer("/params/turn/status").and_then(Value::as_str);
                     if let (Some(turn_id), Some(status)) = (turn_id, status) {
@@ -4778,6 +4806,32 @@ fn project_request_id(request_id: &Value) -> String {
         }
     }
 }
+fn codex_token_usage_totals(value: &Value) -> Option<(u64, u64, u64, u64)> {
+    let total = value
+        .pointer("/params/tokenUsage/total")
+        .or_else(|| value.pointer("/params/token_usage/total"))?;
+    let raw_input = total
+        .get("inputTokens")
+        .or_else(|| total.get("input_tokens"))
+        .and_then(Value::as_u64)?;
+    let cached_read = total
+        .get("cachedInputTokens")
+        .or_else(|| total.get("cached_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_create = total
+        .get("cacheWriteInputTokens")
+        .or_else(|| total.get("cache_write_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = total
+        .get("outputTokens")
+        .or_else(|| total.get("output_tokens"))
+        .and_then(Value::as_u64)?;
+    let uncached_input = raw_input.saturating_sub(cached_read);
+    Some((uncached_input, output, cache_create, cached_read))
+}
+
 // Project only an attested protocol code; keep unknown interactive stop reasons unchanged.
 fn codex_turn_stop_reason<'a>(value: &Value, status: &'a str) -> &'a str {
     if status != "failed" {
