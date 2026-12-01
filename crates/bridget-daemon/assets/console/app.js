@@ -1,16 +1,19 @@
-import { apiRequest } from "/assets/api.js";
-import { renderAccountsView } from "/assets/views/accounts.js";
-import { renderActivityView } from "/assets/views/activity.js";
-import { renderMachinesView } from "/assets/views/machines.js";
-import { renderSettingsView } from "/assets/views/settings.js";
-import { renderUsageView } from "/assets/views/usage.js";
+import { apiRequest } from "./api.js";
+import { renderAccountsView } from "./views/accounts.js";
+import { renderActivityView } from "./views/activity.js";
+import { renderMachinesView } from "./views/machines.js";
+import { renderSettingsView } from "./views/settings.js";
+import { renderUsageView } from "./views/usage.js";
 
 const mediaDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+const initialUrlParams = new URLSearchParams(window.location.search);
+const initialEmbedMode = (initialUrlParams.get("embed") === "drawer" || document.documentElement.getAttribute("data-embed") === "drawer") ? "drawer" : "full";
 let state = {
   data: null,
   activityData: null,
   activityDetail: null,
   activitySelected: null, // { kind, id }
+  activityPinnedDeepLink: false,
   activityStepId: null,
   activityMulti: false,
   activityKind: "all", // all | graph | task
@@ -18,11 +21,12 @@ let state = {
   activityEngine: "all",
   activitySort: "recent", // recent | oldest | active | duration | cost
   activityQuery: "",
-  activityRailOpen: true,
+  activityRailOpen: initialEmbedMode !== "drawer",
   activityWatermark: null,
   activityReplay: { enabled: false, index: 0, playing: false },
   activityLoading: false,
   activityError: null,
+  embedMode: initialEmbedMode,
   machinesData: null,
   settingsData: null,
   updatesData: null,
@@ -1138,6 +1142,8 @@ function render() {
       multi: state.activityMulti, kindFilter: state.activityKind, stateFilter: state.activityState,
       engineFilter: state.activityEngine, sort: state.activitySort, query: state.activityQuery,
       railOpen: state.activityRailOpen, replay: state.activityReplay, loading: state.activityLoading, error: state.activityError,
+      embedMode: state.embedMode,
+      onRefresh: () => loadActivity(false),
       onToggleMulti: () => { state.activityMulti = !state.activityMulti; if (state.activityMulti && state.activityKind === "task") state.activityKind = "all"; loadActivity(false); },
       onKindFilter: (k) => { state.activityKind = (state.activityKind === k ? "all" : (k || "all")); if (state.activityKind === "task") state.activityMulti = false; loadActivity(false); },
       onStateFilter: (s) => { state.activityState = (state.activityState === s ? "all" : (s || "all")); loadActivity(false); },
@@ -1153,8 +1159,10 @@ function render() {
       onSelectItem: (kind, id) => {
         stopActivityReplay();
         state.activitySelected = { kind, id };
+        state.activityPinnedDeepLink = true;
         state.activityStepId = null;
         state.activityReplay = { enabled: false, index: 0, playing: false };
+        if (state.embedMode === "drawer") state.activityRailOpen = false;
         loadActivityDetail(kind, id);
       },
       onSelectStep: (stepId) => { state.activityStepId = stepId; render(); },
@@ -1397,7 +1405,7 @@ async function loadActivity(silent = false) {
     const tsOf = (x) => Number(x.updated_at || x.created_at || 0);
     items.sort((a, b) => tsOf(b) - tsOf(a));
     const selStillPresent = state.activitySelected && items.some((x) => x.kind === state.activitySelected.kind && x.id === state.activitySelected.id);
-    if ((!state.activitySelected || !selStillPresent) && items.length > 0) {
+    if ((!state.activitySelected || (!selStillPresent && !state.activityPinnedDeepLink)) && items.length > 0) {
       state.activitySelected = { kind: items[0].kind, id: items[0].id };
       state.activityStepId = null;
     }
@@ -1420,15 +1428,39 @@ async function loadActivity(silent = false) {
   }
 }
 
+function syncActivityDeepLinkUrl(kind, id) {
+  if (!kind || !id || state.embedMode === "drawer") return;
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set("view", "activity");
+    if (kind === "graph") {
+      url.searchParams.set("graph", id);
+      url.searchParams.delete("task");
+    } else if (kind === "task") {
+      url.searchParams.set("task", id);
+      url.searchParams.delete("graph");
+    }
+    history.replaceState(null, "", url.pathname + url.search);
+  } catch {}
+}
+
 async function loadActivityDetail(kind, id, silent = false) {
   if (!kind || !id) return;
   try {
     const res = await apiRequest(`/api/activity/detail?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`);
-    if (!state.activitySelected || state.activitySelected.kind !== kind || state.activitySelected.id !== id) {
+    const resolvedKind = (res && res.kind) || (kind === "auto" ? "graph" : kind);
+    const resolvedId = (res && (res.resolved_id || (res.graph && res.graph.graph_id) || (res.task && res.task.task_id))) || id;
+    if (!state.activitySelected) return;
+    const sameReq = (state.activitySelected.id === id || state.activitySelected.id === resolvedId)
+      && (state.activitySelected.kind === kind || state.activitySelected.kind === resolvedKind || state.activitySelected.kind === "auto");
+    if (!sameReq) {
       return;
     }
+    state.activitySelected = { kind: resolvedKind, id: resolvedId };
     state.activityDetail = res;
-    if (kind === "graph" && res && res.graph && !state.activityStepId) {
+    state.activityError = null;
+    syncActivityDeepLinkUrl(resolvedKind, resolvedId);
+    if (resolvedKind === "graph" && res && res.graph && !state.activityStepId) {
       const steps = res.graph.steps || [];
       const active = steps.find((s) => s.state === "running" || s.state === "launching")
         || steps.find((s) => s.state === "failed")
@@ -1437,7 +1469,9 @@ async function loadActivityDetail(kind, id, silent = false) {
     }
     if (state.activeView === "activity" && !(silent && state.activityReplay.enabled)) render();
   } catch (e) {
+    state.activityError = e.message;
     if (!silent) showFeedback("err", "✕", `Détail : ${e.message}`);
+    if (state.activeView === "activity") render();
   }
 }
 
@@ -1505,14 +1539,76 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && state.activeView === "activity") loadActivity(true);
 });
 
-applyTheme(state.themePref);
-const initialParamView = new URLSearchParams(window.location.search).get("view");
+window.addEventListener("message", (event) => {
+  if (event.origin !== window.location.origin) return;
+  const msg = event.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "bridget:theme" && (msg.theme === "light" || msg.theme === "dark" || msg.theme === "system")) {
+    applyTheme(msg.theme);
+    return;
+  }
+  if (msg.type === "bridget:select" && typeof msg.id === "string" && msg.id.trim()) {
+    const kind = (msg.kind === "graph" || msg.kind === "task" || msg.kind === "auto") ? msg.kind : "auto";
+    const id = msg.id.trim();
+    stopActivityReplay();
+    state.activitySelected = { kind, id };
+    state.activityPinnedDeepLink = true;
+    state.activityDetail = null;
+    state.activityStepId = null;
+    state.activityError = null;
+    state.activityReplay = { enabled: false, index: 0, playing: false };
+    if (state.embedMode === "drawer") state.activityRailOpen = false;
+    if (state.activeView !== "activity") {
+      selectView("activity");
+    } else {
+      render();
+    }
+    loadActivityDetail(kind, id, false);
+    return;
+  }
+  if (msg.type === "bridget:list") {
+    if (typeof msg.query === "string") state.activityQuery = msg.query;
+    state.activityPinnedDeepLink = false;
+    state.activityRailOpen = true;
+    if (state.activeView !== "activity") selectView("activity");
+    else { render(); loadActivity(false); }
+  }
+});
+
+const initialParamTheme = initialUrlParams.get("theme");
+if (initialParamTheme === "light" || initialParamTheme === "dark" || initialParamTheme === "system") {
+  applyTheme(initialParamTheme);
+} else {
+  applyTheme(state.themePref);
+}
+if (state.embedMode === "drawer") {
+  document.documentElement.setAttribute("data-embed", "drawer");
+}
+const initialParamGraph = (initialUrlParams.get("graph") || "").trim();
+const initialParamTask = (initialUrlParams.get("task") || "").trim();
+const initialParamQuery = (initialUrlParams.get("q") || "").trim();
+if (initialParamQuery) state.activityQuery = initialParamQuery;
+
+const initialParamView = initialUrlParams.get("view");
 const allowedInitViews = new Set(["activity", "usage", "all", "actions", "machines", "settings"]);
-if (initialParamView && allowedInitViews.has(initialParamView)) {
+if (initialParamGraph || initialParamTask) {
+  const kind = initialParamGraph ? "graph" : "task";
+  const id = initialParamGraph || initialParamTask;
+  state.activitySelected = { kind, id };
+  state.activityPinnedDeepLink = true;
+  if (state.embedMode === "drawer") state.activityRailOpen = false;
+  selectView("activity");
+  loadActivityDetail(kind, id, false);
+} else if (state.embedMode === "drawer") {
+  state.activityRailOpen = true;
+  selectView("activity");
+} else if (initialParamView && allowedInitViews.has(initialParamView)) {
   selectView(initialParamView);
 } else {
   updateTopbarAction();
 }
-loadStatus();
-loadUsage(false, true);
-apiRequest("/api/activity/watermark").then((wm) => { if (wm && wm.watermark) { state.activityWatermark = wm.watermark.token; updateActivityBadge(wm.watermark); } }).catch(() => {});
+if (state.embedMode !== "drawer") {
+  loadStatus();
+  loadUsage(false, true);
+  apiRequest("/api/activity/watermark").then((wm) => { if (wm && wm.watermark) { state.activityWatermark = wm.watermark.token; updateActivityBadge(wm.watermark); } }).catch(() => {});
+}

@@ -1,4 +1,4 @@
-import { vendorLogoSvg } from "/assets/logos.js";
+import { vendorLogoSvg } from "../logos.js";
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (ch) => ({

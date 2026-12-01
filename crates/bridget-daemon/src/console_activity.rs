@@ -182,7 +182,7 @@ fn map_daemon_refusal(val: &Value) -> Response {
         "invalid_activity_kind" | "invalid_request" => StatusCode::BAD_REQUEST,
         "human_principal_required" => StatusCode::FORBIDDEN,
         "graph_not_found" | "task_not_found" | "not_found" => StatusCode::NOT_FOUND,
-        "graph_not_active" | "task_in_graph" => StatusCode::CONFLICT,
+        "graph_not_active" | "task_in_graph" | "ambiguous_prefix" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_GATEWAY,
     };
     error_response(status, code, msg, msg)
@@ -203,6 +203,14 @@ pub(crate) struct ActivityListQuery {
 pub(crate) struct ActivityDetailQuery {
     pub kind: Option<String>,
     pub id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ActivityCardQuery {
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
+    pub id: Option<String>,
+    pub kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -292,13 +300,19 @@ pub(crate) async fn route_api_activity_detail(
     if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
         return error_response(status, code, msg, &format!("Refusé : {msg}"));
     }
-    let kind = query.kind.unwrap_or_default();
-    let id = query.id.unwrap_or_default();
-    if !matches!(kind.as_str(), "graph" | "task") || !valid_activity_id(&id) {
+    let kind = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+    let id = query.id.unwrap_or_default().trim().to_string();
+    if !matches!(kind.as_str(), "graph" | "task" | "auto") || !valid_activity_id(&id) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request",
-            "Paramètres kind (graph|task) et id valides requis.",
+            "Paramètres kind (graph|task|auto) et id valides requis.",
             "Paramètres invalides.",
         );
     }
@@ -421,6 +435,206 @@ pub(crate) async fn route_api_activity_cancel(
             "activity_join_error",
             &err.to_string(),
             "Annulation interrompue.",
+        ),
+    }
+}
+
+fn short_activity_id(kind: &str, full_id: &str) -> String {
+    if kind == "graph" {
+        if let Some(hex) = full_id.strip_prefix("graph-") {
+            return format!("graph-{}", hex.chars().take(8).collect::<String>());
+        }
+        return full_id.chars().take(14).collect();
+    }
+    full_id.chars().take(8).collect()
+}
+
+fn build_activity_card(detail: &Value, origin: &str) -> Option<Value> {
+    let kind = detail.get("kind").and_then(Value::as_str)?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    match kind {
+        "graph" => {
+            let g = detail.get("graph")?;
+            let id = g.get("graph_id").and_then(Value::as_str)?;
+            let steps = g
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let step_states: Vec<Value> = steps
+                .iter()
+                .map(|s| {
+                    json!({
+                        "step_id": s.get("step_id").and_then(Value::as_str).unwrap_or(""),
+                        "state": s.get("state").and_then(Value::as_str).unwrap_or("unknown"),
+                        "engine": s.get("engine").and_then(Value::as_str),
+                        "machine_id": s.get("machine_id").and_then(Value::as_str),
+                    })
+                })
+                .collect();
+            let focus_step = steps
+                .iter()
+                .find(|s| matches!(s.get("state").and_then(Value::as_str), Some("running" | "launching")))
+                .or_else(|| steps.iter().find(|s| s.get("state").and_then(Value::as_str) == Some("failed")))
+                .or_else(|| steps.last());
+            let active_step = focus_step.map(|s| {
+                let conv = s.get("convergence");
+                let iters = conv
+                    .and_then(|c| c.get("iterations"))
+                    .and_then(Value::as_array);
+                let last_iter = iters.and_then(|arr| arr.last());
+                json!({
+                    "step_id": s.get("step_id").and_then(Value::as_str).unwrap_or(""),
+                    "state": s.get("state").and_then(Value::as_str).unwrap_or(""),
+                    "engine": s.get("engine").and_then(Value::as_str),
+                    "model": s.get("model").and_then(Value::as_str),
+                    "machine_id": s.get("machine_id").and_then(Value::as_str),
+                    "iteration": conv.and_then(|c| c.get("current_iteration")).and_then(Value::as_u64),
+                    "max_iterations": conv.and_then(|c| c.get("total_max_iterations").or_else(|| c.get("max_iterations"))).and_then(Value::as_u64),
+                    "phase": conv.and_then(|c| c.get("phase")).and_then(Value::as_str),
+                    "last_gate_passed": last_iter.and_then(|i| i.get("gate_passed")).and_then(Value::as_bool),
+                    "last_verdict": last_iter.and_then(|i| i.get("verdict")).and_then(Value::as_str),
+                    "error": s.get("error").and_then(Value::as_str).map(|e| e.chars().take(180).collect::<String>()),
+                })
+            });
+            let created_at = g.get("created_at").and_then(Value::as_i64);
+            let finished_at = g.get("finished_at").and_then(Value::as_i64);
+            let is_active = g.get("is_active").and_then(Value::as_bool).unwrap_or(false);
+            let duration_secs = created_at.map(|s| {
+                let end = finished_at.unwrap_or_else(|| if is_active { now_secs } else { s });
+                (end - s).max(0)
+            });
+            let counts = g.get("counts").cloned().unwrap_or_else(|| json!({}));
+            let usage = g.get("usage");
+            Some(json!({
+                "status": "ok",
+                "kind": "graph",
+                "id": id,
+                "short_id": short_activity_id("graph", id),
+                "title": g.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(id),
+                "state": g.get("state").and_then(Value::as_str).unwrap_or("unknown"),
+                "is_active": is_active,
+                "project": g.get("project").and_then(Value::as_str),
+                "counts": counts,
+                "steps_total": steps.len(),
+                "step_states": step_states,
+                "active_step": active_step,
+                "duration_secs": duration_secs,
+                "tokens_total": usage.and_then(|u| u.get("total_tokens")).and_then(Value::as_u64).unwrap_or(0),
+                "estimated_cost_usd": usage.and_then(|u| u.get("estimated_cost_usd")).and_then(Value::as_f64),
+                "console_url": format!("{origin}/?view=activity&graph={id}"),
+                "drawer_url": format!("{origin}/?view=activity&graph={id}&embed=drawer"),
+            }))
+        }
+        "task" => {
+            let t = detail.get("task")?;
+            let id = t.get("task_id").and_then(Value::as_str)?;
+            let created_at = t
+                .get("started_at")
+                .and_then(Value::as_i64)
+                .or_else(|| t.get("created_at").and_then(Value::as_i64));
+            let completed_at = t.get("completed_at").and_then(Value::as_i64);
+            let is_active = t.get("is_active").and_then(Value::as_bool).unwrap_or(false);
+            let duration_secs = created_at.map(|s| {
+                let end = completed_at.unwrap_or_else(|| if is_active { now_secs } else { s });
+                (end - s).max(0)
+            });
+            let usage = t.get("usage");
+            let graph_id = t.pointer("/graph_link/graph_id").and_then(Value::as_str);
+            let console_url = match graph_id {
+                Some(gid) => format!("{origin}/?view=activity&graph={gid}"),
+                None => format!("{origin}/?view=activity&task={id}"),
+            };
+            let drawer_url = match graph_id {
+                Some(gid) => format!("{origin}/?view=activity&graph={gid}&embed=drawer"),
+                None => format!("{origin}/?view=activity&task={id}&embed=drawer"),
+            };
+            Some(json!({
+                "status": "ok",
+                "kind": "task",
+                "id": id,
+                "short_id": short_activity_id("task", id),
+                "title": t.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(id),
+                "state": t.get("state").and_then(Value::as_str).unwrap_or("unknown"),
+                "phase_label": t.get("phase_label").and_then(Value::as_str),
+                "is_active": is_active,
+                "project": t.get("project").and_then(Value::as_str),
+                "engine": t.get("engine").and_then(Value::as_str),
+                "model": t.get("model").and_then(Value::as_str),
+                "machine_id": t.get("machine_id").and_then(Value::as_str),
+                "posture": t.get("posture").and_then(Value::as_str),
+                "rounds": t.get("rounds").and_then(Value::as_u64),
+                "graph_link": t.get("graph_link").cloned().unwrap_or(Value::Null),
+                "error": t.get("error").and_then(Value::as_str).map(|e| e.chars().take(180).collect::<String>()),
+                "duration_secs": duration_secs,
+                "tokens_total": usage.and_then(|u| u.get("total_tokens")).and_then(Value::as_u64).unwrap_or(0),
+                "estimated_cost_usd": usage.and_then(|u| u.get("estimated_cost_usd")).and_then(Value::as_f64),
+                "console_url": console_url,
+                "drawer_url": drawer_url,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Carte d'aperçu compacte (< 2 Kio) pour infobulle/pastille temps réel (`GET /api/activity/card?ref=...`).
+pub(crate) async fn route_api_activity_card(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Query(query): Query<ActivityCardQuery>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let raw_ref = query
+        .reference
+        .or(query.id)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let kind = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+    if !matches!(kind.as_str(), "graph" | "task" | "auto") || !valid_activity_id(&raw_ref) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Paramètre ref valide requis (ID ou préfixe).",
+            "Référence invalide.",
+        );
+    }
+    let backend = resolve_backend(&state);
+    let origin = state.expected_origin_ref().to_string();
+    let req = NativeDelegationRequest::ActivityDetail { kind, id: raw_ref };
+    match tokio::task::spawn_blocking(move || backend.call_native(req)).await {
+        Ok(Ok(val)) => {
+            if val.get("status").and_then(Value::as_str) == Some("ok") {
+                match build_activity_card(&val, &origin) {
+                    Some(card) => json_with_headers(StatusCode::OK, card),
+                    None => error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "invalid_activity_payload",
+                        "Réponse d'activité incomplète.",
+                        "Carte indisponible.",
+                    ),
+                }
+            } else {
+                map_daemon_refusal(&val)
+            }
+        }
+        Ok(Err(err)) => error_response(err.status, err.code, &err.message, &err.message),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "activity_join_error",
+            &err.to_string(),
+            "Lecture de la carte interrompue.",
         ),
     }
 }
