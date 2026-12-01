@@ -429,3 +429,18 @@ details.tech-log summary { cursor: pointer; padding: 7px 11px; font-size: 12px; 
   .row { grid-template-columns: 1fr 1fr; } .row-actions { grid-column: span 2; justify-content: flex-start; }
   .u-row, .b3-grid, .s2a-pop-grid { grid-template-columns: 1fr; }
 }
+
+/* Mode embarqué tiroir (?embed=drawer) pour volet latéral T3 Code */
+html[data-embed="drawer"] .sidebar,
+html[data-embed="drawer"] .topbar { display: none !important; }
+html[data-embed="drawer"] .shell,
+html[data-embed="drawer"] .shell.rail-expanded { grid-template-columns: 1fr; min-height: 100vh; }
+html[data-embed="drawer"] .main { padding: 8px 10px 14px; max-width: none; }
+html[data-embed="drawer"] .content { margin-top: 0; }
+html[data-embed="drawer"] .b3-grid { grid-template-columns: 1fr; gap: 10px; }
+html[data-embed="drawer"] .b3-rail { max-height: 44vh; }
+html[data-embed="drawer"] .b3-uhead { padding: 10px 12px; gap: 8px; }
+html[data-embed="drawer"] .s2a-canvas { padding: 10px 12px 14px; }
+html[data-embed="drawer"] .s2a-pop-grid { grid-template-columns: 1fr; }
+html[data-embed="drawer"] .s2a-popover { padding: 12px; }
+html[data-embed="drawer"] .act-detail-title { font-size: 14px; }

@@ -2233,6 +2233,15 @@ pub(crate) fn ready_waiting_steps(graph: &NativeGraphRecord) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn graph_console_url(graph_id: &str) -> String {
+    let port = std::env::var("BRIDGET_CONSOLE_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(4747);
+    format!("http://127.0.0.1:{port}/?view=activity&graph={graph_id}")
+}
+
 pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
     let total = graph.steps.len();
     let completed = graph
@@ -2332,6 +2341,7 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
         "version": 1,
         "status": "ok",
         "graph_id": graph.graph_id,
+        "console_url": graph_console_url(&graph.graph_id),
         "request_id": graph.request_id,
         "title": graph.title,
         "bridget_build_id": if graph.bridget_build_id.is_empty() { Value::Null } else { json!(graph.bridget_build_id) },
@@ -4522,7 +4532,75 @@ fn build_reconstructed_timeline(graph: &NativeGraphRecord) -> Vec<Value> {
         .collect()
 }
 
+enum ResolvedActivityTarget {
+    Graph(NativeGraphRecord),
+    Task(crate::delegation::Task),
+}
+
+fn ambiguous_prefix_failure(kind: &str, prefix: &str, candidates: Vec<String>) -> Value {
+    json!({
+        "version": 1,
+        "status": "refused",
+        "code": "ambiguous_prefix",
+        "message": format!("Préfixe '{prefix}' ambigu ({} correspondances {kind}). Précisez davantage de caractères.", candidates.len()),
+        "candidates": candidates,
+    })
+}
+
+fn resolve_graph_by_id_or_prefix(
+    store: &crate::delegation::DelegationStore,
+    raw_id: &str,
+) -> Result<Option<NativeGraphRecord>, Value> {
+    let trimmed = raw_id.trim();
+    if let Ok(Some(graph)) = store.get_graph(trimmed) {
+        return Ok(Some(graph));
+    }
+    let hex_part = trimmed.strip_prefix("graph-").unwrap_or(trimmed);
+    if hex_part.len() < 6 {
+        return Ok(None);
+    }
+    let prefix = if trimmed.starts_with("graph-") {
+        trimmed.to_string()
+    } else if hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+        format!("graph-{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let matches = store.find_graphs_by_prefix(&prefix, 6).unwrap_or_default();
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        _ => {
+            let candidates = matches.into_iter().map(|g| g.graph_id).collect();
+            Err(ambiguous_prefix_failure("graphe", trimmed, candidates))
+        }
+    }
+}
+
+fn resolve_task_by_id_or_prefix(
+    store: &crate::delegation::DelegationStore,
+    raw_id: &str,
+) -> Result<Option<crate::delegation::Task>, Value> {
+    let trimmed = raw_id.trim();
+    if let Ok(Some(task)) = store.get(trimmed) {
+        return Ok(Some(task));
+    }
+    if trimmed.len() < 6 {
+        return Ok(None);
+    }
+    let matches = store.find_tasks_by_prefix(trimmed, 6).unwrap_or_default();
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        _ => {
+            let candidates = matches.into_iter().map(|t| t.task_id).collect();
+            Err(ambiguous_prefix_failure("tâche", trimmed, candidates))
+        }
+    }
+}
+
 /// Lecture détaillée (humain local uniquement) d'un graphe ou d'une tâche (`bridget ui`, Spec 319).
+/// Accepte un identifiant complet ou un préfixe court (>= 6 caractères hex) ainsi que `kind = "auto"`.
 pub(super) fn handle_activity_detail(
     conn: &str,
     kind: &str,
@@ -4533,11 +4611,46 @@ pub(super) fn handle_activity_detail(
     if let Err(refusal) = require_local_control_principal(&st, conn) {
         return refusal;
     }
-    match kind {
-        "graph" => {
-            let Ok(Some(graph)) = st.delegation_store.get_graph(id) else {
-                return graph_failure("graph_not_found", "Graphe introuvable.");
-            };
+    let resolved = match kind {
+        "graph" => match resolve_graph_by_id_or_prefix(&st.delegation_store, id) {
+            Ok(Some(g)) => ResolvedActivityTarget::Graph(g),
+            Ok(None) => return graph_failure("graph_not_found", "Graphe introuvable."),
+            Err(refusal) => return refusal,
+        },
+        "task" => match resolve_task_by_id_or_prefix(&st.delegation_store, id) {
+            Ok(Some(t)) => ResolvedActivityTarget::Task(t),
+            Ok(None) => return graph_failure("task_not_found", "Tâche introuvable."),
+            Err(refusal) => return refusal,
+        },
+        "auto" => {
+            let trimmed = id.trim();
+            if trimmed.starts_with("graph-") {
+                match resolve_graph_by_id_or_prefix(&st.delegation_store, trimmed) {
+                    Ok(Some(g)) => ResolvedActivityTarget::Graph(g),
+                    Ok(None) => return graph_failure("graph_not_found", "Graphe introuvable."),
+                    Err(refusal) => return refusal,
+                }
+            } else {
+                match resolve_task_by_id_or_prefix(&st.delegation_store, trimmed) {
+                    Ok(Some(t)) => ResolvedActivityTarget::Task(t),
+                    Err(refusal) => return refusal,
+                    Ok(None) => match resolve_graph_by_id_or_prefix(&st.delegation_store, trimmed) {
+                        Ok(Some(g)) => ResolvedActivityTarget::Graph(g),
+                        Ok(None) => return graph_failure("not_found", "Graphe ou tâche introuvable."),
+                        Err(refusal) => return refusal,
+                    },
+                }
+            }
+        }
+        _ => {
+            return graph_failure(
+                "invalid_activity_kind",
+                "Le type d'activité doit être 'graph', 'task' ou 'auto'.",
+            );
+        }
+    };
+    match resolved {
+        ResolvedActivityTarget::Graph(graph) => {
             let base = graph_view(&graph);
             let mut all_agents: Vec<(String, Option<String>)> = Vec::new();
             let mut step_agents_list: Vec<Vec<(String, Option<String>)>> =
@@ -4708,16 +4821,14 @@ pub(super) fn handle_activity_detail(
                 "version": 1,
                 "status": "ok",
                 "kind": "graph",
+                "resolved_id": graph.graph_id,
                 "graph": detail,
             })
         }
-        "task" => {
-            let Ok(Some(task)) = st.delegation_store.get(id) else {
-                return graph_failure("task_not_found", "Tâche introuvable.");
-            };
+        ResolvedActivityTarget::Task(task) => {
             let graph_link = st
                 .delegation_store
-                .task_graph_link(id)
+                .task_graph_link(&task.task_id)
                 .ok()
                 .flatten()
                 .map(|(graph_id, step_id)| json!({ "graph_id": graph_id, "step_id": step_id }));
@@ -4770,6 +4881,7 @@ pub(super) fn handle_activity_detail(
                 "version": 1,
                 "status": "ok",
                 "kind": "task",
+                "resolved_id": task.task_id,
                 "task": {
                     "task_id": task.task_id,
                     "title": first_line_title(&prompt, &task.task_id),
@@ -4801,10 +4913,6 @@ pub(super) fn handle_activity_detail(
                 }
             })
         }
-        _ => graph_failure(
-            "invalid_activity_kind",
-            "Le type d'activité doit être 'graph' ou 'task'.",
-        ),
     }
 }
 
@@ -12096,5 +12204,69 @@ mod tests {
             "erreur explicite attendue sans rejeu de l'ancien SHA : {:?}",
             step.error
         );
+    }
+
+    #[test]
+    fn spec405_prefix_resolution_and_console_url() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-prefix-405-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::delegation::DelegationStore::open(&dir.join("test.db")).unwrap();
+        let mk_graph = |gid: &str, title: &str| NativeGraphRecord {
+            graph_id: gid.to_string(),
+            owner: "owner-1".to_string(),
+            owner_instance: "inst-1".to_string(),
+            request_id: format!("req-{gid}"),
+            title: Some(title.to_string()),
+            bridget_build_id: "test".to_string(),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            state: "running".to_string(),
+            steps: Vec::new(),
+            topological_order: Vec::new(),
+            blackboard: Default::default(),
+            budget: None,
+            budget_usage: Default::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
+            attested_permissions: None,
+            parent_thread: None,
+            communication_project: None,
+            canonical: Vec::new(),
+            created_at: 100,
+            updated_at: 200,
+            notice_sent: false,
+        };
+        let g1 = mk_graph("graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa", "Perf Lot 9");
+        let g2 = mk_graph("graph-aabbccdd111111111111111111111111", "Ambig 1");
+        let g3 = mk_graph("graph-aabbccdd222222222222222222222222", "Ambig 2");
+        store.save_graph(&g1).unwrap();
+        store.save_graph(&g2).unwrap();
+        store.save_graph(&g3).unwrap();
+
+        // console_url présent dans graph_view
+        let view = graph_view(&g1);
+        assert_eq!(
+            view["console_url"].as_str(),
+            Some("http://127.0.0.1:4747/?view=activity&graph=graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        // Résolution unique par préfixe court (avec ou sans "graph-")
+        let found1 = resolve_graph_by_id_or_prefix(&store, "graph-389dcd07").unwrap();
+        assert_eq!(found1.unwrap().graph_id, g1.graph_id);
+        let found2 = resolve_graph_by_id_or_prefix(&store, "389dcd07").unwrap();
+        assert_eq!(found2.unwrap().graph_id, g1.graph_id);
+
+        // Préfixe trop court -> None
+        assert!(resolve_graph_by_id_or_prefix(&store, "graph-389").unwrap().is_none());
+
+        // Préfixe ambigu -> erreur structurée ambiguous_prefix avec candidats
+        let err = resolve_graph_by_id_or_prefix(&store, "graph-aabbccdd").unwrap_err();
+        assert_eq!(err["code"], "ambiguous_prefix");
+        assert_eq!(err["candidates"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -770,8 +770,8 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 3800,
-        "budget UI dépassé : {ui_lines} lignes (max 3800 pour 5 onglets incluant Activité & Graphes SVG)"
+        ui_lines <= 4000,
+        "budget UI dépassé : {ui_lines} lignes (max 4000 pour 5 onglets incluant Activité & Graphes SVG et mode tiroir embarqué)"
     );
 }
 
@@ -1122,6 +1122,165 @@ async fn persistent_session_rehydrates_bookmark_safely_and_rejects_unpaired_or_c
     let s3 = load_or_create_persistent_session(&session_path, port, true).unwrap();
     assert_ne!(s3.session_id, s1.session_id);
     assert_ne!(s3.client_token, s1.client_token);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn spec405_activity_card_deeplink_and_drawer_mode() {
+    let dir = std::env::temp_dir().join(format!(
+        "bridget-console-card-drawer-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let launch_token = "tok-drawer-405".to_string();
+
+    struct CardBackend;
+    impl crate::console_activity::ActivityBackend for CardBackend {
+        fn call_native(
+            &self,
+            request: bridget_transport::protocol::NativeDelegationRequest,
+        ) -> Result<Value, crate::console_activity::BackendError> {
+            use bridget_transport::protocol::NativeDelegationRequest as R;
+            match request {
+                R::ActivityDetail { kind, id }
+                    if matches!(kind.as_str(), "auto" | "graph")
+                        && id.starts_with("graph-389dcd07") =>
+                {
+                    Ok(json!({
+                        "version": 1,
+                        "status": "ok",
+                        "kind": "graph",
+                        "resolved_id": "graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa",
+                        "graph": {
+                            "graph_id": "graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa",
+                            "title": "Perf Lot 9",
+                            "state": "running",
+                            "is_active": true,
+                            "project": "73.parix",
+                            "created_at": 1796100000,
+                            "counts": { "total": 2, "completed": 1, "running": 1 },
+                            "usage": { "total_tokens": 12000, "estimated_cost_usd": 0.04 },
+                            "steps": [
+                                { "step_id": "step_a", "state": "completed", "engine": "codex", "machine_id": "cartae" },
+                                {
+                                    "step_id": "step_b",
+                                    "state": "running",
+                                    "engine": "codex",
+                                    "model": "gpt-6.2-sol",
+                                    "machine_id": "cartae",
+                                    "convergence": {
+                                        "current_iteration": 2,
+                                        "total_max_iterations": 3,
+                                        "phase": "verifying",
+                                        "iterations": [{ "iteration": 1, "gate_passed": true, "verdict": "revise" }]
+                                    }
+                                }
+                            ]
+                        }
+                    }))
+                }
+                R::ActivityDetail { id, .. } if id == "graph-ambig000" => Ok(json!({
+                    "version": 1,
+                    "status": "refused",
+                    "code": "ambiguous_prefix",
+                    "message": "Préfixe ambigu",
+                    "candidates": ["graph-ambig0001", "graph-ambig0002"]
+                })),
+                _ => Ok(json!({ "status": "refused", "code": "graph_not_found", "message": "Introuvable" })),
+            }
+        }
+        fn cancel_standalone_task(
+            &self,
+            _task_id: &str,
+            _request_id: &str,
+        ) -> Result<Value, crate::console_activity::BackendError> {
+            Ok(json!({"status": "ok"}))
+        }
+    }
+
+    let state = new_console_state(
+        port,
+        launch_token.clone(),
+        None,
+        None,
+        dir.join("ui-prefs.json"),
+        Duration::from_secs(300),
+    )
+    .with_activity_backend(Arc::new(CardBackend));
+    let router = build_console_router(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // 1) Bootstrap avec deep-link + embed=drawer + theme=dark -> 303 préserve tous les paramètres.
+    let boot = raw_http(
+        port,
+        "GET",
+        &format!("/?token={launch_token}&graph=graph-389dcd07&embed=drawer&theme=dark"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(boot.status, 303, "{}", boot.body);
+    let loc = boot.headers.get("location").expect("Location header");
+    assert!(loc.contains("view=activity"), "loc={loc}");
+    assert!(loc.contains("graph=graph-389dcd07"), "loc={loc}");
+    assert!(loc.contains("embed=drawer"), "loc={loc}");
+    assert!(loc.contains("theme=dark"), "loc={loc}");
+    let cookie = boot
+        .headers
+        .get("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 2) HTML embarqué : data-embed="drawer", data-theme-pref="dark" et chemins relatifs.
+    let page = raw_http(
+        port,
+        "GET",
+        "/?view=activity&graph=graph-389dcd07&embed=drawer&theme=dark",
+        &[("Cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains(r#"data-embed="drawer""#));
+    assert!(page.body.contains(r#"data-theme-pref="dark""#));
+    assert!(page.body.contains("./assets/app.js"));
+
+    // 3) GET /api/activity/card?ref=graph-389dcd07 -> carte compacte avec console_url & active_step.
+    let auth_get = [
+        ("Cookie", cookie.as_str()),
+        ("X-Bridget-Token", state.client_token_ref()),
+    ];
+    let card_res = raw_http(port, "GET", "/api/activity/card?ref=graph-389dcd07", &auth_get, None).await;
+    assert_eq!(card_res.status, 200, "{}", card_res.body);
+    let card: Value = serde_json::from_str(&card_res.body).unwrap();
+    assert_eq!(card["kind"], "graph");
+    assert_eq!(card["id"], "graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(card["short_id"], "graph-389dcd07");
+    assert_eq!(card["title"], "Perf Lot 9");
+    assert_eq!(card["active_step"]["step_id"], "step_b");
+    assert_eq!(card["active_step"]["iteration"], 2);
+    assert_eq!(card["active_step"]["last_gate_passed"], true);
+    assert_eq!(
+        card["console_url"],
+        format!("http://127.0.0.1:{port}/?view=activity&graph=graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(
+        card["drawer_url"],
+        format!("http://127.0.0.1:{port}/?view=activity&graph=graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa&embed=drawer")
+    );
+
+    // 4) Préfixe ambigu -> 409 Conflict.
+    let ambig = raw_http(port, "GET", "/api/activity/card?ref=graph-ambig000", &auth_get, None).await;
+    assert_eq!(ambig.status, 409, "{}", ambig.body);
+    assert!(ambig.body.contains("ambiguous_prefix"));
 
     let _ = fs::remove_dir_all(&dir);
 }

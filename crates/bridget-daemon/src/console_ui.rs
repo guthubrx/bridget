@@ -122,6 +122,9 @@ impl ConsoleState {
     pub(crate) fn attested_default_registry_ref(&self) -> Option<PathBuf> {
         self.attested_default_registry.clone()
     }
+    pub(crate) fn expected_origin_ref(&self) -> &str {
+        &self.expected_origin
+    }
     pub(crate) fn session_id_ref(&self) -> &str {
         &self.session_id
     }
@@ -156,6 +159,66 @@ impl ConsoleState {
 struct BootstrapQuery {
     token: Option<String>,
     view: Option<String>,
+    graph: Option<String>,
+    task: Option<String>,
+    embed: Option<String>,
+    theme: Option<String>,
+    q: Option<String>,
+}
+
+fn sanitize_query_token(raw: Option<&str>, max_len: usize) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn build_bootstrap_query_string(query: &BootstrapQuery) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let effective_view = query
+        .view
+        .as_deref()
+        .and_then(|v| normalize_console_view(v).ok())
+        .or_else(|| {
+            if query.graph.is_some() || query.task.is_some() {
+                Some("activity".to_string())
+            } else {
+                None
+            }
+        });
+    if let Some(v) = effective_view {
+        parts.push(format!("view={v}"));
+    }
+    if let Some(g) = sanitize_query_token(query.graph.as_deref(), 128) {
+        parts.push(format!("graph={g}"));
+    }
+    if let Some(t) = sanitize_query_token(query.task.as_deref(), 128) {
+        parts.push(format!("task={t}"));
+    }
+    if matches!(query.embed.as_deref(), Some("drawer")) {
+        parts.push("embed=drawer".to_string());
+    }
+    if let Some(th) = query.theme.as_deref()
+        && matches!(th, "light" | "dark" | "system")
+    {
+        parts.push(format!("theme={th}"));
+    }
+    if let Some(q) = sanitize_query_token(query.q.as_deref(), 128) {
+        parts.push(format!("q={q}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -670,19 +733,26 @@ async fn route_index(
         if let Some(cookie) = session_cookie_header(&state) {
             resp_headers.insert(header::SET_COOKIE, cookie);
         }
-        let view_q = query
-            .view
-            .as_deref()
-            .and_then(|v| normalize_console_view(v).ok())
-            .map(|v| format!("?view={v}"))
-            .unwrap_or_default();
-        if let Ok(loc) = HeaderValue::from_str(&format!("/{view_q}#bt={}", state.client_token)) {
+        let redirect_q = build_bootstrap_query_string(&query);
+        if let Ok(loc) = HeaderValue::from_str(&format!("/{redirect_q}#bt={}", state.client_token))
+        {
             resp_headers.insert(header::LOCATION, loc);
         }
         return (StatusCode::SEE_OTHER, resp_headers, "").into_response();
     }
-    let theme = load_theme_pref_from(&state.prefs_path);
-    let page = INDEX_HTML.replace("__BRIDGET_THEME__", &theme);
+    let theme = match query.theme.as_deref() {
+        Some("light") => "light".to_string(),
+        Some("dark") => "dark".to_string(),
+        _ => load_theme_pref_from(&state.prefs_path),
+    };
+    let embed = if query.embed.as_deref() == Some("drawer") {
+        "drawer"
+    } else {
+        "full"
+    };
+    let page = INDEX_HTML
+        .replace("__BRIDGET_THEME__", &theme)
+        .replace("__BRIDGET_EMBED__", embed);
     (StatusCode::OK, security_headers(), Html(page)).into_response()
 }
 
@@ -1222,6 +1292,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             get(crate::console_activity::route_api_activity_detail),
         )
         .route(
+            "/api/activity/card",
+            get(crate::console_activity::route_api_activity_card),
+        )
+        .route(
             "/api/activity/cancel",
             post(crate::console_activity::route_api_activity_cancel),
         )
@@ -1362,12 +1436,14 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
     let mut rotate_session = false;
     let mut registry: Option<PathBuf> = None;
     let mut initial_view: Option<String> = None;
+    let mut initial_graph: Option<String> = None;
+    let mut initial_task: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "bridget ui [activity|usage|accounts|machines|settings] [--port N] [--persistent] [--rotate-session] [--no-open] [--registry CHEMIN]\n  Ouvre la console web locale unifiée Bridget (Activité & Graphes, Quotas, Comptes, Machines & CLI, Paramètres et Mises à jour).\n  Avec --persistent : écoute sur un port fixe (défaut {DEFAULT_PERSISTENT_PORT}) avec session persistée (0600) et favori permanent sans ressaisie de jeton.\n  Si un service persistant tourne déjà localement, `bridget ui` émet un jeton d'appairage jetable (5 min) et ouvre directement la console active."
+                    "bridget ui [activity|usage|accounts|machines|settings] [--graph ID] [--task ID] [--port N] [--persistent] [--rotate-session] [--no-open] [--registry CHEMIN]\n  Ouvre la console web locale unifiée Bridget (Activité & Graphes, Quotas, Comptes, Machines & CLI, Paramètres et Mises à jour).\n  Avec --persistent : écoute sur un port fixe (défaut {DEFAULT_PERSISTENT_PORT}) avec session persistée (0600) et favori permanent sans ressaisie de jeton.\n  Si un service persistant tourne déjà localement, `bridget ui` émet un jeton d'appairage jetable (5 min) et ouvre directement la console active."
                 );
                 return Ok(());
             }
@@ -1403,6 +1479,22 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
                 initial_view = Some(normalize_console_view(raw)?);
                 i += 2;
             }
+            "--graph" => {
+                let raw = args.get(i + 1).ok_or("--graph exige un identifiant")?;
+                let clean = sanitize_query_token(Some(raw), 128)
+                    .ok_or("--graph : identifiant invalide")?;
+                initial_graph = Some(clean);
+                initial_view = Some("activity".to_string());
+                i += 2;
+            }
+            "--task" => {
+                let raw = args.get(i + 1).ok_or("--task exige un identifiant")?;
+                let clean = sanitize_query_token(Some(raw), 128)
+                    .ok_or("--task : identifiant invalide")?;
+                initial_task = Some(clean);
+                initial_view = Some("activity".to_string());
+                i += 2;
+            }
             other if !other.starts_with('-') && initial_view.is_none() => {
                 initial_view = Some(normalize_console_view(other)?);
                 i += 1;
@@ -1410,6 +1502,20 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
             other => return Err(format!("option inconnue : {other}")),
         }
     }
+
+    let extra_query_suffix = {
+        let mut s = String::new();
+        if let Some(v) = initial_view.as_deref() {
+            s.push_str(&format!("&view={v}"));
+        }
+        if let Some(g) = initial_graph.as_deref() {
+            s.push_str(&format!("&graph={g}"));
+        }
+        if let Some(t) = initial_task.as_deref() {
+            s.push_str(&format!("&task={t}"));
+        }
+        s
+    };
 
     let session_path = console_session_path()?;
     let pairing_path = console_pairing_token_path()?;
@@ -1448,12 +1554,8 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
         .is_ok()
     {
         let token = mint_pairing_token(&pairing_path, saved.port)?;
-        let view_suffix = initial_view
-            .as_deref()
-            .map(|v| format!("&view={v}"))
-            .unwrap_or_default();
         let pair_url = format!(
-            "http://127.0.0.1:{}/?token={token}{view_suffix}",
+            "http://127.0.0.1:{}/?token={token}{extra_query_suffix}",
             saved.port
         );
         let bookmark_url = format!("http://127.0.0.1:{}/", saved.port);
@@ -1507,12 +1609,8 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
             state.persistent = true;
             state.pairing_token_path = Some(pairing_path);
         }
-        let view_suffix = initial_view
-            .as_deref()
-            .map(|v| format!("&view={v}"))
-            .unwrap_or_default();
         let url = format!(
-            "http://127.0.0.1:{}/?token={launch_token}{view_suffix}",
+            "http://127.0.0.1:{}/?token={launch_token}{extra_query_suffix}",
             addr.port()
         );
         if persistent {

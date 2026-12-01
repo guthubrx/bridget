@@ -1,4 +1,4 @@
-import { vendorLogoSvg } from "/assets/logos.js";
+import { vendorLogoSvg } from "../logos.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function formatResetShort(resetsAt, now, withPrefix) {

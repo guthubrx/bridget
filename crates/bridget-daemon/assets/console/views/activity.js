@@ -1,4 +1,4 @@
-import { vendorLogoSvg } from "/assets/logos.js";
+import { vendorLogoSvg } from "../logos.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function fmtSecs(secs) {
@@ -332,7 +332,7 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
   </section>`;
 }
 
-function renderTaskDetail(task, nowTs, railOpen) {
+function renderTaskDetail(task, nowTs, railOpen, embedMode) {
   const logo = vendorLogoSvg(task.engine, 18), usage = task.usage || {};
   const phases = (task.phases || []);
   const phaseHtml = phases.map((ph) => {
@@ -344,8 +344,14 @@ function renderTaskDetail(task, nowTs, railOpen) {
   const phaseSteps = phases.map((ph) => `<div class="phase-step ph-${esc(ph.status)}"><strong>${esc(ph.label)}</strong><span class="mono">${ph.ts ? esc(fmtTime(ph.ts)) : "—"}</span></div>`).join(`<span class="phase-arrow">→</span>`);
   const tokStr = usage.total_tokens ? `${esc(fmtTokens(usage.total_tokens))}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}` : "—";
   const durTxt = fmtDuration(task.started_at || task.created_at, task.completed_at, nowTs);
+  const fullUrl = task.graph_link && task.graph_link.graph_id
+    ? `http://127.0.0.1:4747/?view=activity&graph=${encodeURIComponent(task.graph_link.graph_id)}`
+    : `http://127.0.0.1:4747/?view=activity&task=${encodeURIComponent(task.task_id)}`;
+  const drawerBtns = embedMode === "drawer"
+    ? `<button class="btn subtle" type="button" id="actRefreshInlineBtn" title="Actualiser">↻</button><a class="btn subtle" href="${esc(fullUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir dans la console Bridget plein écran">↗ Console</a>`
+    : "";
   return `<div class="b3-unified">
-    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span></div><div class="row-sub mono">${esc(task.task_id)}${task.project ? ` · ${esc(shortProj(task.project))}` : ""}</div></div></div><div class="act-detail-actions"><span class="mono row-sub">${esc(durTxt)}</span>${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
+    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span></div><div class="row-sub mono">${esc(task.task_id)}${task.project ? ` · ${esc(shortProj(task.project))}` : ""}</div></div></div><div class="act-detail-actions"><span class="mono row-sub">${esc(durTxt)}</span>${drawerBtns}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
     <div class="task-body">
       <div class="task-info-note"><span><strong>Tâche unitaire</strong> (1 seul agent, sans graphe multi-étapes ni sous-étapes).</span><button class="btn subtle" type="button" id="actQuickMultiBtn">Filtrer sur les graphes multi-nœuds →</button></div>
       <div class="phase-strip">${phaseSteps}</div>
@@ -355,7 +361,7 @@ function renderTaskDetail(task, nowTs, railOpen) {
         <div class="insp-kv"><span class="row-sub">Machine / posture / ronde</span><span>${esc(task.machine_id || "local")} · ${esc(task.posture || "—")} · Ronde ${esc(task.rounds || 1)}${task.holds_slot && !task.is_active ? " (gardée)" : ""}</span></div>
         <div class="insp-kv"><span class="row-sub">Durée / Tokens / Coût</span><strong class="mono">${esc(durTxt)} · ${tokStr}</strong></div>
       </div>
-      ${task.graph_link ? `<div class="insp-box" style="margin-top:10px">Sous-tâche rattachée au graphe <code>${esc(task.graph_link.graph_id)}</code> (étape <code>${esc(task.graph_link.step_id)}</code>).</div>` : ""}
+      ${task.graph_link ? `<div class="insp-box" style="margin-top:10px;flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap"><span>Sous-tâche rattachée au graphe <code>${esc(task.graph_link.graph_id)}</code> (étape <code>${esc(task.graph_link.step_id)}</code>).</span><button class="btn subtle" type="button" data-open-parent-graph="${esc(task.graph_link.graph_id)}">Ouvrir le graphe parent →</button></div>` : ""}
       ${task.error ? `<div class="err-alert" style="margin-top:10px"><div class="err-alert-head">▲ Erreur</div><div class="err-alert-code">${esc(task.error)}</div></div>` : ""}
       <div class="s2a-pop-details" style="margin-top:10px">
         <details class="insp-details" data-det-key="tprompt-${esc(task.task_id)}"><summary>Consigne envoyée</summary><pre class="log-pre">${esc(task.prompt_excerpt || "—")}</pre></details>
@@ -465,7 +471,7 @@ export function renderActivityView(ctx) {
     return;
   }
 
-  let centerHtml = `<div class="empty-card">${!railOpen ? `<button class="btn subtle" type="button" id="actToggleRailBtn">⇥ Liste & recherche</button> ` : ""}Sélectionnez un graphe ou une tâche.</div>`;
+  let centerHtml = `<div class="empty-card">${!railOpen ? `<button class="btn subtle" type="button" id="actToggleRailBtn">⇥ Liste & recherche</button> ` : ""}${ctx.selected && !ctx.error ? `Chargement de <code>${esc(ctx.selected.id)}</code>…` : "Sélectionnez un graphe ou une tâche."}</div>`;
   let graphSteps = [], activeStepId = null;
   const det = ctx.detail;
   if (det && det.kind === "graph" && det.graph) {
@@ -479,13 +485,17 @@ export function renderActivityView(ctx) {
     const usage = g.usage || {};
     const { html: graphHtml, ptrPct } = renderS2AGraph(g, graphSteps, activeStepId, replaySnap, nowTs);
     const detailCard = renderAnchoredDetail(g, step, stepIdx + 1, nowTs, ptrPct);
+    const fullUrl = g.console_url || `http://127.0.0.1:4747/?view=activity&graph=${encodeURIComponent(g.graph_id)}`;
+    const drawerBtns = ctx.embedMode === "drawer"
+      ? `<button class="btn subtle" type="button" id="actRefreshInlineBtn" title="Actualiser">↻</button><a class="btn subtle" href="${esc(fullUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir dans la console Bridget plein écran">↗ Console</a>`
+      : "";
 
     centerHtml = `<section class="b3-unified">
-      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste & recherche"}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong><div class="row-sub mono">${esc(g.graph_id)}${g.project ? ` · ${esc(shortProj(g.project))}` : ""}</div></div></div><div class="act-detail-actions"><span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
+      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : (ctx.embedMode === "drawer" ? "⇥ Liste" : "⇥ Liste & recherche")}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong><div class="row-sub mono">${esc(g.graph_id)}${g.project ? ` · ${esc(shortProj(g.project))}` : ""}</div></div></div><div class="act-detail-actions"><span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${drawerBtns}${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
       <div class="s2a-canvas">${renderReplayBar(g, ctx.replay, replaySnap)}${graphHtml}${detailCard}</div>
     </section>`;
   } else if (det && det.kind === "task" && det.task) {
-    centerHtml = renderTaskDetail(det.task, nowTs, railOpen);
+    centerHtml = renderTaskDetail(det.task, nowTs, railOpen, ctx.embedMode);
   }
 
   const prevSearchFocused = document.activeElement && document.activeElement.id === "actSearchInput";
@@ -530,6 +540,8 @@ function showFloatTip(segEl) {
 function bindCommon(ctx, root, graphSteps, activeStepId) {
   const sEl = document.getElementById("actSearchInput"); if (sEl) sEl.oninput = (e) => ctx.onQuery(e.target.value);
   const tRail = document.getElementById("actToggleRailBtn"); if (tRail) tRail.onclick = () => ctx.onToggleRail();
+  const rInline = document.getElementById("actRefreshInlineBtn"); if (rInline && ctx.onRefresh) rInline.onclick = () => ctx.onRefresh();
+  for (const b of root.querySelectorAll("[data-open-parent-graph]")) b.onclick = () => ctx.onSelectItem("graph", b.getAttribute("data-open-parent-graph"));
   const fMulti = document.getElementById("fMulti"); if (fMulti) fMulti.onclick = () => ctx.onToggleMulti();
   const qMulti = document.getElementById("actQuickMultiBtn"); if (qMulti) qMulti.onclick = () => { if (!ctx.multi) ctx.onToggleMulti(); };
   for (const b of root.querySelectorAll("[data-f-state]")) b.onclick = () => ctx.onStateFilter(b.getAttribute("data-f-state"));

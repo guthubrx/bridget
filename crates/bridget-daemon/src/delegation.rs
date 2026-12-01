@@ -2834,6 +2834,33 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             .transpose()
     }
 
+    /// Recherche par préfixe d'identifiant de tâche (bornée, sans wildcard LIKE).
+    pub fn find_tasks_by_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<Task>, String> {
+        if prefix.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT payload FROM native_delegations
+                 WHERE substr(task_id, 1, length(?1)) = ?1
+                 ORDER BY json_extract(payload, '$.created_at') DESC, task_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![prefix, limit as i64], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| e.to_string())?;
+            if let Ok(task) = serde_json::from_str::<Task>(&raw) {
+                out.push(task);
+            }
+        }
+        Ok(out)
+    }
+
     /// Pistes de lecture seulement, bornées à129 métadonnées de la même
     /// identité native. Ne charge ni résultat, ni brief, ni historique de tours.
     pub(crate) fn workspace_task_hints(
@@ -3221,6 +3248,37 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             .map_err(|e| e.to_string())?
             .map(|raw| serde_json::from_str(&raw).map_err(|e| e.to_string()))
             .transpose()
+    }
+
+    /// Recherche par préfixe d'identifiant de graphe (bornée, sans wildcard LIKE).
+    pub fn find_graphs_by_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<NativeGraphRecord>, String> {
+        if prefix.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT payload FROM native_delegation_graphs
+                 WHERE substr(graph_id, 1, length(?1)) = ?1
+                 ORDER BY updated_at DESC, graph_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![prefix, limit as i64], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| e.to_string())?;
+            if let Ok(record) = serde_json::from_str::<NativeGraphRecord>(&raw) {
+                out.push(record);
+            }
+        }
+        Ok(out)
     }
 
     pub fn graph_by_owner_request(
