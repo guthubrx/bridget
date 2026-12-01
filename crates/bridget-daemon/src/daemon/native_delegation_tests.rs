@@ -1385,6 +1385,94 @@ fn spec221_catalogue_no_match_is_local_without_admission_or_probe() {
 }
 
 #[test]
+fn spec405_catalogue_effort_blocking_axis_is_named_without_leaking_values() {
+    let (state, config, rx, _reader, mut request, root) = routing168_fixture(1);
+    let path = root.join("routing405.json");
+    let value = json!({
+        "agents":{"native-test":{"command":"/bin/sh","args":["app-server"],"protocol":"codex_app_server",
+            "forbidden_env":[],"capabilities":{"execution_paths":["codex_app_server"],"models":{
+                "m-no-effort":{"efforts":[]},
+                "m-low-med":{"efforts":["low","medium"]}
+            }}}},
+        "routing_policy":{"version":2,"revision":1,"enabled":true,
+            "connections":[{"connection_id":"main","machine_id":"local","engine":"codex",
+                "agent_type":"native-test","enabled":true}],
+            "model_catalog":{"main":[
+                {"model":"m-no-effort","supported_efforts":[],"provenance":"operator_observation"},
+                {"model":"m-low-med","supported_efforts":["low","medium"],"default_effort":"medium","provenance":"operator_observation"}
+            ]},
+            "machine_policies":{"local":{"enabled":true,"compilation_capacity":3,
+                "decision_timeout_ms":10000,"service_timeout_ms":2000}}}
+    });
+    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    state.lock().unwrap().registry = AgentRegistry::load_from_path(path).unwrap();
+
+    // 1. Modèle actif sans supported_efforts + effort=high -> blocking_axis=effort, effort_not_exposed.
+    request.request_id = "effort-not-exposed-405".into();
+    request.model = Some("m-no-effort".into());
+    request.effort = Some("high".into());
+    let DaemonToWrapper::NativeDelegationResult { result } = handle(
+        "conn-1",
+        NativeDelegationRequest::AutoDelegateV2(request.clone()),
+        &state,
+    ) else {
+        panic!("refus natif attendu")
+    };
+    assert_eq!(result["code"], "routing_candidate_unavailable");
+    assert_eq!(result["detail"]["stage"], "catalogue_selection");
+    assert_eq!(result["detail"]["cause"], "no_active_declared_combination");
+    assert_eq!(result["detail"]["blocking_axis"], "effort");
+    assert_eq!(result["detail"]["axis_reason"], "effort_not_exposed");
+    assert_eq!(result["detail"]["scope"], "this_admission");
+    assert_eq!(result["detail"]["admission"]["state"], "not_recorded");
+    assert!(result["message"].as_str().unwrap().contains("effort"));
+    assert!(rx.try_recv().is_err(), "aucune sonde ne doit partir");
+
+    // 2. Modèle actif avec ["low","medium"] + effort=high -> blocking_axis=effort, effort_value_not_declared.
+    request.request_id = "effort-unsupported-405".into();
+    request.model = Some("m-low-med".into());
+    request.effort = Some("high".into());
+    let DaemonToWrapper::NativeDelegationResult { result } = handle(
+        "conn-1",
+        NativeDelegationRequest::AutoDelegateV2(request.clone()),
+        &state,
+    ) else {
+        panic!("refus natif attendu")
+    };
+    assert_eq!(result["code"], "routing_candidate_unavailable");
+    assert_eq!(result["detail"]["cause"], "no_active_declared_combination");
+    assert_eq!(result["detail"]["blocking_axis"], "effort");
+    assert_eq!(result["detail"]["axis_reason"], "effort_value_not_declared");
+    assert_eq!(result["detail"]["admission"]["state"], "not_recorded");
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("supported_efforts")
+    );
+
+    // 3. Modèle absent + effort=high -> reste catalogue_no_match générique sans fuiter le modèle.
+    request.request_id = "model-missing-with-effort-405".into();
+    request.model = Some("PRIVATE_MISSING_MODEL".into());
+    request.effort = Some("high".into());
+    let DaemonToWrapper::NativeDelegationResult { result } = handle(
+        "conn-1",
+        NativeDelegationRequest::AutoDelegateV2(request),
+        &state,
+    ) else {
+        panic!("refus natif attendu")
+    };
+    assert_eq!(result["code"], "routing_candidate_unavailable");
+    assert_eq!(result["detail"]["cause"], "no_active_declared_combination");
+    assert!(result["detail"]["blocking_axis"].is_null());
+    assert!(!result.to_string().contains("PRIVATE_MISSING_MODEL"));
+
+    drop(state);
+    cleanup(&config);
+}
+
+#[test]
 fn spec200_auto_type_natif_nommee_sans_recu_et_canon_existant_preserve() {
     let (state, config, rx, _reader, mut request, _root) = routing168_fixture(1);
     request.request_id = "field200".into();
