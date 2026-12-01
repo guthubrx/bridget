@@ -165,7 +165,9 @@ function buildStepSegments(step, st, nowTs, gStart) {
   };
 }
 
-function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs) {
+let dagZoomMode = "fit";
+
+function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs, compact) {
   if (!steps.length) return { html: `<div class="empty-card">Ce graphe ne contient aucune étape.</div>`, ptrPct: 50 };
   const idxMap = new Map(steps.map((s, i) => [s.step_id, i + 1]));
   const effState = (s) => (replaySnap ? (replaySnap.stepStates[s.step_id] || "waiting_dependencies") : s.state);
@@ -188,24 +190,25 @@ function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs) {
   }));
   const maxDur = Math.max(10, ...durMap.values());
   const allEqual = new Set([...durMap.values()]).size <= 1;
+  const minW = compact ? 168 : 182;
   const widthMap = new Map(steps.map((s) => {
-    if (allEqual) return [s.step_id, 240];
+    if (allEqual) return [s.step_id, compact ? 212 : 240];
     const ratio = Math.log(1 + durMap.get(s.step_id)) / Math.log(1 + maxDur);
-    return [s.step_id, Math.round(182 + 116 * ratio)];
+    return [s.step_id, Math.round(minW + (compact ? 84 : 116) * ratio)];
   }));
 
-  const nodeH = 122, gapX = 52, gapY = 24, padX = 8, padY = 18;
+  const nodeH = 122, gapX = compact ? 32 : 52, gapY = compact ? 18 : 24, padX = compact ? 6 : 8, padY = compact ? 12 : 18;
   const maxR = Math.max(0, ...cols.keys());
   const colMaxW = [];
   for (let r = 0; r <= maxR; r += 1) {
-    colMaxW[r] = Math.max(182, ...(cols.get(r) || []).map((s) => widthMap.get(s.step_id) || 210));
+    colMaxW[r] = Math.max(minW, ...(cols.get(r) || []).map((s) => widthMap.get(s.step_id) || 210));
   }
   const colX = [];
   let curX = padX;
   for (let r = 0; r <= maxR; r += 1) { colX[r] = curX; curX += colMaxW[r] + gapX; }
-  const W = Math.max(640, curX - gapX + padX);
+  const W = Math.max(minW + padX * 2, curX - gapX + padX);
   const maxColCount = Math.max(1, ...[...cols.values()].map((c) => c.length));
-  const H = Math.max(174, padY * 2 + maxColCount * nodeH + (maxColCount - 1) * gapY);
+  const H = Math.max(nodeH + padY * 2, padY * 2 + maxColCount * nodeH + (maxColCount - 1) * gapY);
 
   const pos = new Map();
   for (const [r, arr] of cols.entries()) {
@@ -259,12 +262,32 @@ function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs) {
   }).join("");
 
   const selPos = pos.get(selectedStepId) || pos.get(steps[0].step_id);
-  const ptrPct = selPos ? Math.max(5, Math.min(95, ((selPos.x + selPos.w / 2) / W) * 100)) : 50;
-  const html = `<div class="s2a-stage-scroll"><div class="s2a-stage" style="width:${W}px;height:${H}px">
+  const selCx = selPos ? Math.round(selPos.x + selPos.w / 2) : Math.round(W / 2);
+  const ptrPct = selPos ? Math.max(5, Math.min(95, (selCx / W) * 100)) : 50;
+  const html = `<div class="s2a-stage-scroll"><div class="s2a-stage-frame" data-nat-w="${W}" data-nat-h="${H}" data-sel-cx="${selCx}" style="width:${W}px;height:${H}px"><div class="s2a-stage" style="width:${W}px;height:${H}px">
     <svg class="s2a-edges" viewBox="0 0 ${W} ${H}">${edges.join("")}</svg>
     ${nodes}
-  </div></div>`;
+  </div></div></div>`;
   return { html, ptrPct };
+}
+
+function fitStageToViewport(root) {
+  const sc = root && root.querySelector(".s2a-stage-scroll"), fr = root && root.querySelector(".s2a-stage-frame"), st = root && root.querySelector(".s2a-stage");
+  if (!sc || !fr || !st) return;
+  const natW = Number(fr.dataset.natW || 0), natH = Number(fr.dataset.natH || 0), avail = Math.max(180, sc.clientWidth - 4);
+  if (!natW || !natH) return;
+  const fitScale = natW > avail ? Math.max(0.55, avail / natW) : 1;
+  const scale = dagZoomMode === "fit" ? fitScale : 1, scaledW = Math.ceil(natW * scale), scaledH = Math.ceil(natH * scale);
+  fr.style.width = `${scaledW}px`; fr.style.height = `${scaledH}px`;
+  st.style.transform = scale < 0.995 ? `scale(${scale.toFixed(4)})` : "";
+  sc.classList.toggle("no-hscroll", scaledW <= sc.clientWidth);
+  const zBtn = document.getElementById("actZoomBtn");
+  if (zBtn) { zBtn.classList.toggle("hidden", fitScale >= 0.99); zBtn.textContent = dagZoomMode === "fit" ? `${Math.round(scale * 100)}% · 100%` : "100% · Ajuster"; }
+  const ptr = root.querySelector(".s2a-pointer");
+  if (ptr) {
+    const px = Math.max(0, (sc.clientWidth - scaledW) / 2) + Number(fr.dataset.selCx || natW / 2) * scale - sc.scrollLeft;
+    ptr.style.left = `${Math.max(5, Math.min(95, (px / Math.max(1, sc.clientWidth)) * 100)).toFixed(1)}%`;
+  }
 }
 
 function renderLegendPopover() {
@@ -279,7 +302,7 @@ function renderReplayBar(graph, replay, replaySnap) {
       ? `<button class="btn subtle" type="button" id="actPrevBtn" ${idx <= 0 ? "disabled" : ""}>◀</button><button class="btn subtle" type="button" id="actPlayBtn">${replay.playing ? "⏸ Pause" : "▶ Lire"}</button><button class="btn subtle" type="button" id="actNextBtn" ${idx >= tl.length - 1 ? "disabled" : ""}>▶</button><input id="actReplaySlider" class="replay-slider" type="range" min="0" max="${Math.max(0, tl.length - 1)}" value="${idx}" /><span class="mono row-sub">${idx + 1}/${tl.length}</span>`
       : `<span class="row-sub">${tl.length} jalons</span>`)
     : `<span class="row-sub">Chronologie en direct</span>`;
-  return `<div class="replay-bar"><div class="replay-controls">${tl.length ? `<button class="btn subtle${!enabled ? " active-pill" : ""}" type="button" id="actLiveBtn">En direct</button><button class="btn subtle${enabled ? " active-pill" : ""}" type="button" id="actReplayBtn">Replay</button>` : ""}${ctrls}<span style="flex:1"></span>${renderLegendPopover()}</div>${enabled && ev ? `<div class="replay-caption"><span class="act-badge act-st-muted">Chronologie</span><span class="mono">${esc(fmtTime(ev.ts))}</span><span>${esc(ev.label)}</span>${ev.estimated ? `<span class="act-badge act-st-warn">estimé</span>` : ""}</div>` : ""}</div>`;
+  return `<div class="replay-bar"><div class="replay-controls">${tl.length ? `<button class="btn subtle${!enabled ? " active-pill" : ""}" type="button" id="actLiveBtn">En direct</button><button class="btn subtle${enabled ? " active-pill" : ""}" type="button" id="actReplayBtn">Replay</button>` : ""}${ctrls}<span style="flex:1"></span><button class="btn subtle hidden" type="button" id="actZoomBtn" title="Basculer entre ajustement automatique et taille réelle"></button>${renderLegendPopover()}</div>${enabled && ev ? `<div class="replay-caption"><span class="act-badge act-st-muted">Chronologie</span><span class="mono">${esc(fmtTime(ev.ts))}</span><span>${esc(ev.label)}</span>${ev.estimated ? `<span class="act-badge act-st-warn">estimé</span>` : ""}</div>` : ""}</div>`;
 }
 
 function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
@@ -483,7 +506,8 @@ export function renderActivityView(ctx) {
     activeStepId = step ? step.step_id : null;
     const activeStepsCount = graphSteps.filter((s) => ["running", "launching", "waiting_dependencies"].includes(s.state)).length;
     const usage = g.usage || {};
-    const { html: graphHtml, ptrPct } = renderS2AGraph(g, graphSteps, activeStepId, replaySnap, nowTs);
+    const compact = ctx.embedMode === "drawer" || window.innerWidth < 760;
+    const { html: graphHtml, ptrPct } = renderS2AGraph(g, graphSteps, activeStepId, replaySnap, nowTs, compact);
     const detailCard = renderAnchoredDetail(g, step, stepIdx + 1, nowTs, ptrPct);
     const fullUrl = g.console_url || `http://127.0.0.1:4747/?view=activity&graph=${encodeURIComponent(g.graph_id)}`;
     const drawerBtns = ctx.embedMode === "drawer"
@@ -516,6 +540,11 @@ export function renderActivityView(ctx) {
     if (sEl) { sEl.focus(); if (prevSelStart != null) sEl.setSelectionRange(prevSelStart, prevSelStart); }
   }
   if (graphSteps.length && activeStepId) applySyncFocus(root, graphSteps, null, activeStepId);
+  fitStageToViewport(root);
+  if (!window.__bridgetDagResize) {
+    window.__bridgetDagResize = () => fitStageToViewport(document.getElementById("accountsRoot"));
+    window.addEventListener("resize", window.__bridgetDagResize);
+  }
   bindCommon(ctx, root, graphSteps, activeStepId);
 }
 
@@ -573,7 +602,10 @@ function bindCommon(ctx, root, graphSteps, activeStepId) {
     seg.onfocus = () => showFloatTip(seg);
     seg.onblur = hideFloatTip;
   }
-  const sc = root.querySelector(".s2a-stage-scroll"); if (sc) sc.onscroll = hideFloatTip;
+  const sc = root.querySelector(".s2a-stage-scroll");
+  if (sc) sc.onscroll = () => { hideFloatTip(); fitStageToViewport(root); };
+  const zBtn = document.getElementById("actZoomBtn");
+  if (zBtn) zBtn.onclick = () => { dagZoomMode = dagZoomMode === "fit" ? "full" : "fit"; fitStageToViewport(root); };
   const liveBtn = document.getElementById("actLiveBtn"); if (liveBtn) liveBtn.onclick = () => ctx.onToggleReplay(false);
   const repBtn = document.getElementById("actReplayBtn"); if (repBtn) repBtn.onclick = () => ctx.onToggleReplay(true);
   const prevBtn = document.getElementById("actPrevBtn"); if (prevBtn) prevBtn.onclick = () => ctx.onReplaySeek((ctx.replay.index || 0) - 1);
