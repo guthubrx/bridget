@@ -3091,7 +3091,10 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
             "Lire les quotas restants par abonnement (0 jeton LLM consommé).".to_owned()
         }
         "bridget_capabilities" => {
-            "Catalogue natif (filtres : machine_id, engine, compact).".to_owned()
+            "Catalogue natif (compact par défaut ; machine_id, engine).".to_owned()
+        }
+        "bridget_journal" => {
+            "Extrait du journal (tail, from_seq, query).".to_owned()
         }
         "bridget_task_wait" => {
             "Attendre la fin d'une ou plusieurs tâches natives (task_ids), sans polling ni annulation sur timeout."
@@ -3598,6 +3601,7 @@ pub(crate) fn tools() -> Vec<Value> {
                     "from_seq":{"type":"integer","minimum":1},
                     "to":{"type":"string","minLength":1},
                     "reply":{"type":"boolean","default":false},
+                    "query":{"type":"string","minLength":1,"maxLength":256},
                     "cross_project_reason":{"type":"string","minLength":1,"maxLength":512}
                 }, "required":["agent"], "additionalProperties":false
             }

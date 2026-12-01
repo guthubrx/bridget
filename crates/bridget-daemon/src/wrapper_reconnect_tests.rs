@@ -3840,3 +3840,104 @@ fn edit159_promote_transport_file_ordinaire_pleine_indeterminee() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn spec404_usage_forwarded_for_codex_and_acp_and_codex_non_bridget_mcps_parsed() {
+    let parsed = parse_codex_non_bridget_mcp_servers(
+        r#"
+model = "gpt-6.2-sol"
+
+[mcp_servers.bridget]
+command = "bridget"
+
+[mcp_servers.bridget.env]
+HOME = "/Users/moi"
+
+[mcp_servers.thunderbird_bridge_local]
+command = "node"
+
+[mcp_servers.thunderbird_bridge_local.env]
+TB_PORT = "1234"
+
+[mcp_servers."computer-use"]
+command = "node"
+
+[mcp_servers.heygen]
+url = "https://mcp.heygen.com/mcp/v1/"
+"#,
+    );
+    assert_eq!(
+        parsed,
+        vec![
+            "computer-use".to_string(),
+            "heygen".to_string(),
+            "thunderbird_bridge_local".to_string(),
+        ]
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "bridget-spec404-usage-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let (writer_stream, reader_stream) = UnixStream::pair().unwrap();
+    let writer = Arc::new(Mutex::new(Some(BufWriter::new(writer_stream))));
+    let mut tracker = IdempotentDeliveryTracker::open_at(&root, "inst-404").unwrap();
+    let events = vec![
+        ManagedEvent::source_line(
+            bridget_transport::ManagedEventSource::CodexAppServer,
+            b"{}".to_vec(),
+            ManagedEventKind::UsageObserved {
+                input_tokens: 4_000,
+                output_tokens: 600,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 38_000,
+            },
+        ),
+        ManagedEvent::source_line(
+            bridget_transport::ManagedEventSource::Acp,
+            b"{}".to_vec(),
+            ManagedEventKind::UsageObserved {
+                input_tokens: 2_500,
+                output_tokens: 450,
+                cache_creation_input_tokens: 100,
+                cache_read_input_tokens: 15_000,
+            },
+        ),
+    ];
+    assert!(!forward_managed_events(
+        &writer,
+        "agent-404",
+        events,
+        &mut tracker,
+        &mut HashMap::new(),
+    ));
+    let mut reader = BufReader::new(reader_stream);
+    let mut l1 = String::new();
+    let mut l2 = String::new();
+    reader.read_line(&mut l1).unwrap();
+    reader.read_line(&mut l2).unwrap();
+    assert!(matches!(
+        decode::<WrapperToDaemon>(l1.trim_end()).unwrap(),
+        WrapperToDaemon::Usage {
+            input_tokens: 4_000,
+            output_tokens: 600,
+            cache_read_input_tokens: 38_000,
+            source: bridget_transport::protocol::UsageSource::CodexAppServer,
+            ..
+        }
+    ));
+    assert!(matches!(
+        decode::<WrapperToDaemon>(l2.trim_end()).unwrap(),
+        WrapperToDaemon::Usage {
+            input_tokens: 2_500,
+            output_tokens: 450,
+            cache_creation_input_tokens: 100,
+            cache_read_input_tokens: 15_000,
+            source: bridget_transport::protocol::UsageSource::Acp,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}

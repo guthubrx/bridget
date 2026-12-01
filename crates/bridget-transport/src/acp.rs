@@ -86,6 +86,12 @@ pub enum AcpEvent {
     Error {
         detail: String,
     },
+    UsageObserved {
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_creation_input_tokens: u64,
+        cache_read_input_tokens: u64,
+    },
     /// L'écriture append-only est devenue non fiable : le wrapper doit arrêter
     /// le transport afin de ne jamais continuer avec un journal incomplet.
     JournalFailed {
@@ -930,6 +936,17 @@ fn managed_kind(event: AcpEvent) -> ManagedEventKind {
         }
         AcpEvent::Update { detail } => ManagedEventKind::Update { detail },
         AcpEvent::Error { detail } => ManagedEventKind::Error { detail },
+        AcpEvent::UsageObserved {
+            input_tokens,
+            output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
+        } => ManagedEventKind::UsageObserved {
+            input_tokens,
+            output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
+        },
         AcpEvent::JournalFailed { detail } => ManagedEventKind::JournalFailed { detail },
     }
 }
@@ -974,6 +991,18 @@ fn acp_event_bytes(event: &AcpEvent) -> Vec<u8> {
         }),
         AcpEvent::Update { detail } => json!({ "kind": "update", "detail": detail }),
         AcpEvent::Error { detail } => json!({ "kind": "error", "detail": detail }),
+        AcpEvent::UsageObserved {
+            input_tokens,
+            output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
+        } => json!({
+            "kind": "usage_observed",
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_creation_input_tokens": cache_creation_input_tokens,
+            "cache_read_input_tokens": cache_read_input_tokens,
+        }),
         AcpEvent::JournalFailed { detail } => {
             json!({ "kind": "journal_failed", "detail": detail })
         }
@@ -1290,6 +1319,41 @@ fn finish_turn(
     }
 }
 
+fn acp_usage_event(result: &Value) -> Option<AcpEvent> {
+    let usage = result
+        .get("usage")
+        .or_else(|| result.pointer("/_meta/usage"))
+        .or_else(|| result.get("usageMetadata"))?;
+    let raw_input = usage
+        .get("inputTokens")
+        .or_else(|| usage.get("input_tokens"))
+        .or_else(|| usage.get("promptTokenCount"))
+        .and_then(Value::as_u64)?;
+    let output_tokens = usage
+        .get("outputTokens")
+        .or_else(|| usage.get("output_tokens"))
+        .or_else(|| usage.get("candidatesTokenCount"))
+        .and_then(Value::as_u64)?;
+    let cache_read_input_tokens = usage
+        .get("cachedReadTokens")
+        .or_else(|| usage.get("cache_read_input_tokens"))
+        .or_else(|| usage.get("cachedContentTokenCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation_input_tokens = usage
+        .get("cachedWriteTokens")
+        .or_else(|| usage.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let input_tokens = raw_input.saturating_sub(cache_read_input_tokens);
+    Some(AcpEvent::UsageObserved {
+        input_tokens,
+        output_tokens,
+        cache_creation_input_tokens,
+        cache_read_input_tokens,
+    })
+}
+
 fn record_denied_permission(denied: &Arc<Mutex<Vec<String>>>, payload: &Value) {
     let raw_tool = payload
         .get("tool")
@@ -1369,6 +1433,14 @@ fn spawn_reader(
                 .as_ref()
                 .and_then(|(id, _)| waiters.lock().recover_poison().remove(id));
             if let (Some((id, result)), Some(waiter)) = (rpc_result.as_ref(), waiter) {
+                if let Ok(result_value) = result
+                    && let Some(usage_event) = acp_usage_event(result_value)
+                {
+                    events
+                        .lock()
+                        .recover_poison()
+                        .push_source(usage_event, raw_line.clone());
+                }
                 complete_request(&completions, id);
                 let _ = waiter.send(result.clone());
                 continue;

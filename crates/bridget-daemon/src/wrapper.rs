@@ -7088,8 +7088,14 @@ fn apply_managed_mcp(
             ]);
             // Les droits d'un enfant149 sont déjà figés. Le montage MCP
             // ne lui ajoute aucune règle d'approbation absente du parent.
+            // Un enfant délégué reçoit son brief explicite : désactiver le
+            // chargement automatique des centaines de skills/commandes utilisateur
+            // réduit la taxe fixe de démarrage sans empêcher la lecture explicite
+            // d'une skill citée par chemin.
             if std::env::var_os(crate::native_permissions::CHILD_POLICY_ENV).is_none() {
                 append_claude_allowed_tools(args);
+            } else if !args.iter().any(|a| a == "--disable-slash-commands") {
+                args.push("--disable-slash-commands".to_string());
             }
             Ok(Some(config))
         }
@@ -7130,6 +7136,17 @@ fn apply_managed_mcp(
                 prefix.extend(overrides);
                 prefix.extend_from_slice(&args[at + 1..]);
                 *args = prefix;
+            }
+            // Pour un enfant délégué Codex, neutraliser les autres serveurs MCP
+            // déclarés dans config.toml (Thunderbird, HeyGen, Blender, etc.)
+            // afin de reproduire l'isolation `--strict-mcp-config` de Claude.
+            if std::env::var_os(crate::native_permissions::CHILD_POLICY_ENV).is_some() {
+                for server_name in codex_non_bridget_mcp_servers() {
+                    args.extend([
+                        "-c".to_string(),
+                        format!("mcp_servers.{server_name}.enabled=false"),
+                    ]);
+                }
             }
             args.extend(["-c".to_string(), override_]);
             Ok(None)
@@ -7390,6 +7407,47 @@ fn claude_mcp_config_in(
     }))?;
     bridget_transport::fsutil::write_private_file_atomic(&path, &bytes)?;
     Ok(EphemeralMcpConfig { path })
+}
+
+/// Extrait les noms de serveurs MCP non-Bridget déclarés dans `$CODEX_HOME/config.toml`
+/// (ou `~/.codex/config.toml`) pour permettre à un enfant délégué Codex de les désactiver.
+fn codex_non_bridget_mcp_servers() -> Vec<String> {
+    let config_path = std::env::var_os("CODEX_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".codex")))
+        .map(|dir| dir.join("config.toml"));
+    let Some(path) = config_path else {
+        return Vec::new();
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_codex_non_bridget_mcp_servers(&content)
+}
+
+fn parse_codex_non_bridget_mcp_servers(toml_content: &str) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for line in toml_content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("[mcp_servers.")
+            .and_then(|s| s.strip_suffix(']'))
+        else {
+            continue;
+        };
+        let raw_name = rest.split('.').next().unwrap_or("").trim();
+        let unquoted = raw_name.trim_matches('"').trim_matches('\'');
+        if unquoted.is_empty() || unquoted == "bridget" {
+            continue;
+        }
+        if unquoted
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            names.insert(unquoted.to_string());
+        }
+    }
+    names.into_iter().collect()
 }
 
 fn codex_mcp_override(server: &serde_json::Value) -> Result<String, Box<dyn std::error::Error>> {
@@ -8893,30 +8951,35 @@ fn forward_managed_events_with_redaction(
                 output_tokens,
                 cache_creation_input_tokens,
                 cache_read_input_tokens,
-            } => match source {
-                bridget_transport::ManagedEventSource::ClaudeStreamJson => {
-                    let (execution_id, execution_generation, provider_kind) =
-                        usage_execution_context(bindings);
-                    send_wrapper_message(
-                        writer,
-                        WrapperToDaemon::Usage {
-                            agent: my_name.to_string(),
-                            input_tokens,
-                            output_tokens,
-                            execution_id,
-                            execution_generation,
-                            cache_creation_input_tokens,
-                            cache_read_input_tokens,
-                            provider_kind,
-                            source: bridget_transport::protocol::UsageSource::ClaudeStreamJson,
-                        },
-                    )
-                }
-                bridget_transport::ManagedEventSource::Acp
-                | bridget_transport::ManagedEventSource::CodexAppServer => {
-                    warn!("fait d'usage ignoré : source ACP/Codex non autorisée pour L4")
-                }
-            },
+            } => {
+                let usage_source = match source {
+                    bridget_transport::ManagedEventSource::ClaudeStreamJson => {
+                        bridget_transport::protocol::UsageSource::ClaudeStreamJson
+                    }
+                    bridget_transport::ManagedEventSource::CodexAppServer => {
+                        bridget_transport::protocol::UsageSource::CodexAppServer
+                    }
+                    bridget_transport::ManagedEventSource::Acp => {
+                        bridget_transport::protocol::UsageSource::Acp
+                    }
+                };
+                let (execution_id, execution_generation, provider_kind) =
+                    usage_execution_context(bindings);
+                send_wrapper_message(
+                    writer,
+                    WrapperToDaemon::Usage {
+                        agent: my_name.to_string(),
+                        input_tokens,
+                        output_tokens,
+                        execution_id,
+                        execution_generation,
+                        cache_creation_input_tokens,
+                        cache_read_input_tokens,
+                        provider_kind,
+                        source: usage_source,
+                    },
+                );
+            }
             ManagedEventKind::Waiting { state } => match state {
                 bridget_transport::ManagedWaitState::Approval { request_id } => {
                     publish_approval_wait(writer, bindings, &request_id);

@@ -291,6 +291,8 @@ pub(crate) struct JournalRequest {
     pub to: Option<String>,
     #[serde(default)]
     pub reply: bool,
+    #[serde(default)]
+    pub query: Option<String>,
     #[serde(
         default,
         deserialize_with = "crate::communication::client::deserialize_project_reason"
@@ -308,9 +310,13 @@ impl JournalRequest {
             || (self.reply && self.to.is_none())
             || self.to.as_ref().is_some_and(|to| to.trim().is_empty())
             || (self.cross_project_reason.is_some() && self.to.is_none())
+            || self
+                .query
+                .as_ref()
+                .is_some_and(|q| q.trim().is_empty() || q.len() > 256)
         {
             return Err(ClientError::InvalidParams(
-                "tail/from_seq exclusifs ; reply et cross_project_reason exigent to non vide"
+                "tail/from_seq exclusifs ; reply et cross_project_reason exigent to non vide ; query doit contenir 1..=256 octets"
                     .into(),
             ));
         }
@@ -318,7 +324,11 @@ impl JournalRequest {
             .from_seq
             .map(AttachWindow::Seq)
             .unwrap_or_else(|| AttachWindow::Tail(self.tail.unwrap_or(50)));
-        read_journal_excerpt(socket, &self.agent, window)
+        let mut excerpt = read_journal_excerpt(socket, &self.agent, window)?;
+        if let Some(needle) = self.query.as_deref().map(str::trim) {
+            excerpt.filter_by_query(needle);
+        }
+        Ok(excerpt)
     }
 }
 
@@ -358,6 +368,23 @@ impl JournalExcerpt {
         self.complete = false;
         if self.notices.len() < 16 {
             self.notices.push(reason.chars().take(160).collect());
+        }
+    }
+
+    pub(crate) fn filter_by_query(&mut self, needle: &str) {
+        let lower = needle.to_lowercase();
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            serde_json::to_string(entry)
+                .map(|s| s.to_lowercase().contains(&lower))
+                .unwrap_or(false)
+        });
+        let matched = self.entries.len();
+        if matched < before && self.notices.len() < 16 {
+            self.notices.push(format!(
+                "query_filter: {matched}/{before} entrées correspondent à « {} »",
+                needle.chars().take(64).collect::<String>()
+            ));
         }
     }
 
