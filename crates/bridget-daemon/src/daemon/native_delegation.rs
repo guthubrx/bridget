@@ -129,6 +129,24 @@ fn routing_admission_plan(
         })
         .collect::<Vec<_>>();
     if candidates.is_empty() {
+        if filters.effort.is_some() {
+            let mut without_effort = filters.clone();
+            without_effort.effort = None;
+            if let Ok(base_candidates) =
+                registry.select_routing_candidates(coordinator_machine_id, &without_effort)
+                && !base_candidates.is_empty()
+            {
+                let any_exposes_effort = base_candidates
+                    .iter()
+                    .any(|selection| !selection.candidate.supported_efforts.is_empty());
+                return Err(if any_exposes_effort {
+                    "routing_candidate_unavailable:catalogue_effort_unsupported"
+                } else {
+                    "routing_candidate_unavailable:catalogue_effort_not_exposed"
+                }
+                .into());
+            }
+        }
         return Err("routing_candidate_unavailable:catalogue_no_match".into());
     }
     if candidates.len() > crate::decision_service::MAX_ROUTING_CANDIDATES {
@@ -5933,6 +5951,28 @@ fn failure(code: &str) -> Value {
             "detail":{"message":message,"recovery":recovery,"human_action":human,"capacity":capacity}});
     }
 
+    if code == "routing_candidate_unavailable:catalogue_effort_not_exposed" {
+        let message = "Retirez le paramètre effort ou choisissez une option qui l’expose dans fleet.options : au moins une option active correspond aux autres contraintes, mais aucune n’expose d’axe effort dans le catalogue. Les autres travaux autorisés suivent leur propre état.";
+        return json!({"status":"refused","code":"routing_candidate_unavailable","message":message,
+            "detail":{"message":message,"stage":"catalogue_selection",
+                "cause":"no_active_declared_combination","blocking_axis":"effort",
+                "axis_reason":"effort_not_exposed","scope":"this_admission",
+                "verification":"Ce fait local décrit le catalogue, la politique de la machine coordinatrice et les contraintes à cet instant, avant toute sonde de cette tentative : des options actives correspondent aux autres filtres (machine_id, engine, connection_id, model, service_tier), mais aucune ne déclare de valeur sur l’axe effort. Il ne prouve ni refus du modèle par le fournisseur, ni problème d’abonnement, de compte ou d’installation, ni état actuel.",
+                "recovery":"Consultez bridget_capabilities puis fleet.options : l’axe effort seul a exclu les options actives car supported_efforts n’y est pas exposé. Si l’effort n’est pas imposé par l’utilisateur, relancez sous une nouvelle request_id en omettant effort (ou retenez un modèle qui expose l’effort voulu si l’utilisateur l’autorise). Ne changez aucun axe imposé pour contourner le refus. Consultez detail.admission et suivez toute tâche connue ; un rejeu strict de la même enveloppe exige not_recorded et la fin confirmée de tout appel concurrent.",
+                "human_action":"Si un niveau d’effort précis est requis pour ce modèle, demandez au responsable Bridget de vérifier sa déclaration supported_efforts dans le catalogue, ou demandez à l’utilisateur s’il préfère omettre effort ou utiliser un modèle qui l’expose. Conservez request_id et tous les paramètres tant que le sort de la demande n’est pas établi."}});
+    }
+
+    if code == "routing_candidate_unavailable:catalogue_effort_unsupported" {
+        let message = "Vérifiez supported_efforts dans fleet.options : au moins une option active correspond aux autres contraintes et expose l’axe effort, mais pas la valeur demandée. Les autres travaux autorisés suivent leur propre état.";
+        return json!({"status":"refused","code":"routing_candidate_unavailable","message":message,
+            "detail":{"message":message,"stage":"catalogue_selection",
+                "cause":"no_active_declared_combination","blocking_axis":"effort",
+                "axis_reason":"effort_value_not_declared","scope":"this_admission",
+                "verification":"Ce fait local décrit le catalogue, la politique de la machine coordinatrice et les contraintes à cet instant, avant toute sonde de cette tentative : des options actives correspondent aux autres filtres et déclarent des niveaux sur l’axe effort, mais pas la valeur demandée. Il ne prouve ni refus du modèle par le fournisseur, ni problème d’abonnement, de compte ou d’installation, ni état actuel.",
+                "recovery":"Lisez bridget_capabilities puis fleet.options pour voir les valeurs supported_efforts exposées sur les options correspondantes : l’axe effort seul a exclu les candidats actifs. Si l’effort n’est pas figé par l’utilisateur, relancez sous une nouvelle request_id avec une valeur déclarée (ou sans effort). Ne changez aucun axe imposé pour contourner le refus. Consultez detail.admission et suivez toute tâche connue ; un rejeu strict exige not_recorded et la fin confirmée de tout appel concurrent.",
+                "human_action":"Si la valeur d’effort demandée doit être ajoutée pour ce modèle, demandez au responsable Bridget de vérifier sa déclaration supported_efforts dans le catalogue, ou demandez à l’utilisateur quelle valeur déclarée retenir. Conservez request_id et tous les paramètres tant que le sort de la demande n’est pas établi."}});
+    }
+
     if code == "routing_candidate_unavailable:catalogue_no_match" {
         let message = "Consultez fleet.options avec les mêmes contraintes : aucune combinaison active déclarée ne correspondait après les filtres de cette admission. Les autres travaux autorisés suivent leur propre état.";
         return json!({"status":"refused","code":"routing_candidate_unavailable","message":message,
@@ -6423,7 +6463,8 @@ fn failure(code: &str) -> Value {
         return json!({"status":"refused","code":canonical_code});
     }
     if code == "admission_pending" {
-        let message = "Une admission avec cette request_id est déjà en cours de finalisation dans Bridget.";
+        let message =
+            "Une admission avec cette request_id est déjà en cours de finalisation dans Bridget.";
         let recovery = "Ne créez pas de nouvelle request_id pour la même demande (risque de doublon). Rejouez strictement cette même demande (même request_id et mêmes paramètres) après un court instant pour récupérer la tâche admise ou le refus définitif. Les autres travaux autorisés suivent leur propre état.";
         return json!({
             "status": "refused",
@@ -17232,10 +17273,16 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     }
                 }
             } else if task.state == "working" {
-                if let Err(error) =
-                    maybe_send_pre_timeout_warning(&mut st, &mut task, unix_timestamp(), &mut controls)
-                {
-                    warn!("pré-alerte d'échéance native ignorée pour {}: {error}", task.task_id);
+                if let Err(error) = maybe_send_pre_timeout_warning(
+                    &mut st,
+                    &mut task,
+                    unix_timestamp(),
+                    &mut controls,
+                ) {
+                    warn!(
+                        "pré-alerte d'échéance native ignorée pour {}: {error}",
+                        task.task_id
+                    );
                 }
             }
             if quota_enabled(&task)
@@ -17721,8 +17768,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             ..
                         } = &task.request
                     {
-                        task.idle_deadline_at =
-                            Some(unix_timestamp().saturating_add(*secs as i64));
+                        task.idle_deadline_at = Some(unix_timestamp().saturating_add(*secs as i64));
                     }
                     let _ = st.delegation_store.save(&task);
                 } else if task.acknowledged_at.is_none() {
@@ -17737,11 +17783,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         &task,
                         task.result.as_deref().unwrap_or(""),
                     );
-                    let mut response = bridget_core::BridgetMessage::new(
-                        &task.child,
-                        &task.owner,
-                        parent_body,
-                    );
+                    let mut response =
+                        bridget_core::BridgetMessage::new(&task.child, &task.owner, parent_body);
                     response.id = task.result_message_id();
                     response.in_reply_to = Some(task.mission.clone());
                     // Même un replay vérifie la tâche durable et son destinataire
@@ -18728,7 +18771,11 @@ pub(super) fn persist_and_compact_parent_notice(
     format_compact_notice_body(header, saved_path.as_deref(), footer, raw_body)
 }
 
-fn parent_result_notice_parts(st: &DaemonState, task: &Task, raw_body: &str) -> (String, String, String) {
+fn parent_result_notice_parts(
+    st: &DaemonState,
+    task: &Task,
+    raw_body: &str,
+) -> (String, String, String) {
     let commit = task
         .workspace
         .as_ref()
@@ -18751,10 +18798,19 @@ fn parent_result_notice_parts(st: &DaemonState, task: &Task, raw_body: &str) -> 
     let safe_id: String = task
         .task_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let filename = format!("{safe_id}-r{}.md", task.round_no());
-    let footer = format!("lire rapport_complet ou bridget_task_status(task_id=\"{}\")", task.task_id);
+    let footer = format!(
+        "lire rapport_complet ou bridget_task_status(task_id=\"{}\")",
+        task.task_id
+    );
     (filename, header, footer)
 }
 
@@ -19333,7 +19389,9 @@ fn healthy_families_for_routing(
                 30,
             );
             let account = st.registry.routing_account_scope244(&cand.connection_id);
-            let rq = st.provider_limits.account_quota244(rq, account.as_deref(), now);
+            let rq = st
+                .provider_limits
+                .account_quota244(rq, account.as_deref(), now);
             let cached = cache_path.as_deref().and_then(|path| {
                 crate::usage_quotas::routing_quota_from_cache_at(
                     path,
