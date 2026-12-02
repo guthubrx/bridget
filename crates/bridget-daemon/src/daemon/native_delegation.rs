@@ -147,6 +147,30 @@ fn routing_admission_plan(
                 .into());
             }
         }
+        if filters.service_tier.is_none() {
+            for (axis, code) in [
+                ("machine_id", "routing_candidate_unavailable:catalogue_axis_machine_id"),
+                ("engine", "routing_candidate_unavailable:catalogue_axis_engine"),
+                ("connection_id", "routing_candidate_unavailable:catalogue_axis_connection_id"),
+                ("model", "routing_candidate_unavailable:catalogue_axis_model"),
+            ] {
+                let mut relaxed = filters.clone();
+                let was_set = match axis {
+                    "machine_id" => relaxed.machine_id.take().is_some(),
+                    "engine" => relaxed.engine.take().is_some(),
+                    "connection_id" => relaxed.connection_id.take().is_some(),
+                    "model" => relaxed.model.take().is_some(),
+                    _ => false,
+                };
+                if was_set
+                    && registry
+                        .select_routing_candidates(coordinator_machine_id, &relaxed)
+                        .is_ok_and(|c| !c.is_empty())
+                {
+                    return Err(code.into());
+                }
+            }
+        }
         return Err("routing_candidate_unavailable:catalogue_no_match".into());
     }
     if candidates.len() > crate::decision_service::MAX_ROUTING_CANDIDATES {
@@ -5971,6 +5995,31 @@ fn failure(code: &str) -> Value {
                 "verification":"Ce fait local décrit le catalogue, la politique de la machine coordinatrice et les contraintes à cet instant, avant toute sonde de cette tentative : des options actives correspondent aux autres filtres et déclarent des niveaux sur l’axe effort, mais pas la valeur demandée. Il ne prouve ni refus du modèle par le fournisseur, ni problème d’abonnement, de compte ou d’installation, ni état actuel.",
                 "recovery":"Lisez bridget_capabilities puis fleet.options pour voir les valeurs supported_efforts exposées sur les options correspondantes : l’axe effort seul a exclu les candidats actifs. Si l’effort n’est pas figé par l’utilisateur, relancez sous une nouvelle request_id avec une valeur déclarée (ou sans effort). Ne changez aucun axe imposé pour contourner le refus. Consultez detail.admission et suivez toute tâche connue ; un rejeu strict exige not_recorded et la fin confirmée de tout appel concurrent.",
                 "human_action":"Si la valeur d’effort demandée doit être ajoutée pour ce modèle, demandez au responsable Bridget de vérifier sa déclaration supported_efforts dans le catalogue, ou demandez à l’utilisateur quelle valeur déclarée retenir. Conservez request_id et tous les paramètres tant que le sort de la demande n’est pas établi."}});
+    }
+
+    if let Some(axis) = match code {
+        "routing_candidate_unavailable:catalogue_axis_machine_id" => Some("machine_id"),
+        "routing_candidate_unavailable:catalogue_axis_engine" => Some("engine"),
+        "routing_candidate_unavailable:catalogue_axis_connection_id" => Some("connection_id"),
+        "routing_candidate_unavailable:catalogue_axis_model" => Some("model"),
+        _ => None,
+    } {
+        let message = format!(
+            "Consultez fleet.options : au moins une option active correspond aux autres contraintes, mais l’axe {axis} demandé exclut tous les candidats déclarés. Les autres travaux autorisés suivent leur propre état."
+        );
+        let verification = format!(
+            "Ce fait local décrit le catalogue, la politique de la machine coordinatrice et les contraintes à cet instant, avant toute sonde de cette tentative : des options actives correspondent aux autres filtres, mais aucune ne correspond à la valeur demandée sur l’axe {axis}. Il ne prouve ni refus du modèle par le fournisseur, ni problème d’abonnement, de compte ou d’installation, ni état actuel."
+        );
+        let recovery = format!(
+            "Lisez bridget_capabilities puis fleet.options : l’axe {axis} seul a exclu les options actives. Vérifiez aussi les contraintes de la politique coordinatrice. Ne changez aucun axe imposé pour contourner le refus. Consultez detail.admission et suivez toute tâche connue ; une demande en attente ou d’issue inconnue ne permet aucun remplacement. Un rejeu strict exige not_recorded et la fin confirmée de tout appel concurrent."
+        );
+        return json!({"status":"refused","code":"routing_candidate_unavailable","message":message,
+            "detail":{"message":message,"stage":"catalogue_selection",
+                "cause":"no_active_declared_combination","blocking_axis":axis,
+                "axis_reason":"axis_value_not_declared","scope":"this_admission",
+                "verification":verification,
+                "recovery":recovery,
+                "human_action":"Si la combinaison autorisée manque, demandez au responsable Bridget de vérifier sa déclaration, son activation et sa qualification sur la machine prévue. Si une contrainte doit changer, demandez à l’utilisateur laquelle ; ne changez pas de compte, de modèle, de droits ou de machine automatiquement. Conservez request_id et tous les paramètres tant que le sort de la demande n’est pas établi."}});
     }
 
     if code == "routing_candidate_unavailable:catalogue_no_match" {

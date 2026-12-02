@@ -1762,7 +1762,9 @@ impl WorkerStore {
             .map(|slot| command_key(&slot.slot.identity.command))
             .collect();
         let mut remaining_command_ids = HashSet::new();
+        let mut remaining_command_hashes = HashSet::new();
         let mut remaining_child_ids = HashSet::new();
+        let mut remaining_journal_keys = HashSet::new();
         for command in commands {
             if matches!(
                 command.phase,
@@ -1794,6 +1796,11 @@ impl WorkerStore {
                 }
                 mutated = true;
             } else {
+                remaining_command_hashes.insert(digest_bytes(command.identity.command_id.as_bytes()));
+                remaining_journal_keys.insert(format!(
+                    "{}-g{}",
+                    command.identity.instance_id, command.identity.generation
+                ));
                 remaining_command_ids.insert(command.identity.command_id);
                 if let Some(child_id) = command.child_id {
                     remaining_child_ids.insert(child_id);
@@ -1804,6 +1811,12 @@ impl WorkerStore {
             mutated = true;
         }
         if self.prune_expired_workspaces(now, &remaining_command_ids, &retained_views)? > 0 {
+            mutated = true;
+        }
+        if self.prune_expired_markers(now, &remaining_command_hashes)? > 0 {
+            mutated = true;
+        }
+        if self.prune_expired_journals(now, &remaining_journal_keys)? > 0 {
             mutated = true;
         }
         if mutated {
@@ -1898,13 +1911,38 @@ impl WorkerStore {
             if now.saturating_sub(mtime) < WORKER_RECEIPT_RETENTION_SECS {
                 continue;
             }
-            let Some(receipt): Option<WorkspacePreparationReceipt> =
+            let Some(mut receipt): Option<WorkspacePreparationReceipt> =
                 read_optional(&path, MAX_METADATA_BYTES)?
             else {
                 continue;
             };
-            if receipt.commit_view.is_some()
-                || remaining_command_ids.contains(&receipt.command.command_id)
+            if let Some((view_closed, view_key, view_reserved)) = receipt
+                .commit_view
+                .as_ref()
+                .map(|v| (v.closed, v.key.clone(), v.reserved_bytes))
+            {
+                // Pour les vues publiées déjà fermées et expirées (> 7 j), compacter atomiquement
+                // le gros `<key>.intent.json` vers `ClosedViewIntent` (~400 octets) en préservant
+                // l'idempotence `compact_closed` et les preuves de conservation C19.
+                if view_closed
+                    && receipt.record.is_some()
+                    && !remaining_command_ids.contains(&receipt.command.command_id)
+                    && !retained_views.contains(&receipt.command.task_id)
+                    && let Ok(view_dir) = self.view_root().canonicalize()
+                    && let Ok(proofs) = crate::workspace_git::ViewProofs::open(&view_dir)
+                    && let Ok(Some(reserved)) = proofs.compact_closed_by_key(&view_key)
+                {
+                    if view_reserved != reserved {
+                        if let Some(view_mut) = receipt.commit_view.as_mut() {
+                            view_mut.reserved_bytes = reserved;
+                        }
+                        let _ = self.persist(&path, &receipt);
+                    }
+                    removed += 1;
+                }
+                continue;
+            }
+            if remaining_command_ids.contains(&receipt.command.command_id)
                 || retained_views.contains(&receipt.command.task_id)
                 || fs::symlink_metadata(proof::bind_path(&self.root, &receipt.command)).is_ok()
             {
@@ -1912,6 +1950,125 @@ impl WorkerStore {
             }
             fs::remove_file(&path)?;
             removed += 1;
+        }
+        if removed > 0 {
+            File::open(&dir)?.sync_all()?;
+            if self.view_root().is_dir() {
+                let _ = File::open(self.view_root()).and_then(|f| f.sync_all());
+            }
+        }
+        Ok(removed)
+    }
+
+    fn prune_expired_markers(
+        &self,
+        now: i64,
+        remaining_command_hashes: &HashSet<String>,
+    ) -> Result<usize, WorkerStoreError> {
+        let dir = self.root.join("markers");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let mut retained_ws_hashes = HashSet::new();
+        if let Ok(ws_entries) = fs::read_dir(self.root.join("workspaces")) {
+            for entry in ws_entries.flatten() {
+                if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
+                    retained_ws_hashes.insert(stem.to_owned());
+                }
+            }
+        }
+        let mut removed = 0usize;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if ext != "drained" && ext != "json" {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !valid_digest(stem)
+                || remaining_command_hashes.contains(stem)
+                || retained_ws_hashes.contains(stem)
+            {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(mtime) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+            else {
+                continue;
+            };
+            if now.saturating_sub(mtime) >= WORKER_RECEIPT_RETENTION_SECS {
+                fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            File::open(&dir)?.sync_all()?;
+        }
+        Ok(removed)
+    }
+
+    fn prune_expired_journals(
+        &self,
+        now: i64,
+        remaining_journal_keys: &HashSet<String>,
+    ) -> Result<usize, WorkerStoreError> {
+        let Some(parent) = self.root.parent() else {
+            return Ok(0);
+        };
+        let dir = parent.join("journals");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let mut removed = 0usize;
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if remaining_journal_keys.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let Some(mtime) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+            else {
+                continue;
+            };
+            if now.saturating_sub(mtime) >= WORKER_RECEIPT_RETENTION_SECS {
+                fs::remove_dir_all(&path)?;
+                removed += 1;
+            }
         }
         if removed > 0 {
             File::open(&dir)?.sync_all()?;

@@ -374,40 +374,76 @@ pub(crate) fn merge_discovered_models_into_registry_value(
                 continue;
             }
 
-            // 1. Ajouter dans `agents.<agent_type>.capabilities.models` si absent.
+            // 1. Ajouter dans `agents.<agent_type>.capabilities.models` si absent,
+            // ou compléter `efforts` si l'entrée existante est vide alors que le CLI expose des efforts.
             let mut touched = false;
             if let Some(cap_models) = value
                 .pointer_mut(&format!("/agents/{agent_type}/capabilities/models"))
                 .and_then(Value::as_object_mut)
-                && !cap_models.contains_key(&item.model)
             {
-                cap_models.insert(
-                    item.model.clone(),
-                    json!({ "efforts": item.supported_efforts }),
-                );
-                touched = true;
+                if !cap_models.contains_key(&item.model) {
+                    cap_models.insert(
+                        item.model.clone(),
+                        json!({ "efforts": item.supported_efforts }),
+                    );
+                    touched = true;
+                } else if !item.supported_efforts.is_empty()
+                    && cap_models
+                        .get(&item.model)
+                        .and_then(|v| v.get("efforts"))
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+                {
+                    cap_models.insert(
+                        item.model.clone(),
+                        json!({ "efforts": item.supported_efforts }),
+                    );
+                    touched = true;
+                }
             }
 
-            // 2. Ajouter dans `routing_policy.model_catalog.<cid>` si absent.
-            if needs_catalog_slot
-                && let Some(catalog) = value
-                    .pointer_mut(&format!("/routing_policy/model_catalog/{cid}"))
-                    .and_then(Value::as_array_mut)
+            // 2. Ajouter dans `routing_policy.model_catalog.<cid>` si absent,
+            // ou compléter `supported_efforts` / `default_effort` si vide sur une entrée existante.
+            if let Some(catalog) = value
+                .pointer_mut(&format!("/routing_policy/model_catalog/{cid}"))
+                .and_then(Value::as_array_mut)
             {
-                let provenance = if engine == "codex" {
-                    "codex_model_list"
-                } else {
-                    "declared"
-                };
-                catalog.push(json!({
-                    "model": item.model,
-                    "supported_efforts": item.supported_efforts,
-                    "default_effort": valid_default,
-                    "provenance": provenance,
-                    "observed_at": now_secs()
-                }));
-                current_candidates += 1;
-                touched = true;
+                if needs_catalog_slot {
+                    let provenance = if engine == "codex" {
+                        "codex_model_list"
+                    } else {
+                        "declared"
+                    };
+                    catalog.push(json!({
+                        "model": item.model,
+                        "supported_efforts": item.supported_efforts,
+                        "default_effort": valid_default,
+                        "provenance": provenance,
+                        "observed_at": now_secs()
+                    }));
+                    current_candidates += 1;
+                    touched = true;
+                } else if !item.supported_efforts.is_empty()
+                    && let Some(existing) = catalog.iter_mut().find(|m| {
+                        m.get("model").and_then(Value::as_str) == Some(item.model.as_str())
+                    })
+                    && existing
+                        .get("supported_efforts")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+                {
+                    if let Some(obj) = existing.as_object_mut() {
+                        obj.insert(
+                            "supported_efforts".to_string(),
+                            json!(item.supported_efforts),
+                        );
+                        if obj.get("default_effort").is_none_or(Value::is_null) {
+                            obj.insert("default_effort".to_string(), json!(valid_default));
+                        }
+                        obj.insert("observed_at".to_string(), json!(now_secs()));
+                        touched = true;
+                    }
+                }
             }
 
             if touched {
@@ -1737,5 +1773,67 @@ mod tests {
             .map(|m| m.model.as_str())
             .collect();
         assert_eq!(ks, vec!["gpt-6.2-astra", "gpt-6.2-sol"]);
+    }
+
+    #[test]
+    fn spec405_backfills_empty_supported_efforts_on_existing_claude_models() {
+        let mut reg = json!({
+            "agents": {
+                "claude-mac": {
+                    "capabilities": {
+                        "models": {
+                            "claude-sonnet-5-5": {"efforts": []},
+                            "claude-fable-5-2": {"efforts": ["low", "medium", "high"]}
+                        }
+                    }
+                }
+            },
+            "routing_policy": {
+                "revision": 10,
+                "connections": [
+                    {"connection_id": "claude-mac", "engine": "claude", "agent_type": "claude-mac", "enabled": true}
+                ],
+                "model_catalog": {
+                    "claude-mac": [
+                        {"model": "claude-sonnet-5-5", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": null},
+                        {"model": "claude-fable-5-2", "supported_efforts": ["low", "medium", "high"], "default_effort": "medium", "provenance": "declared", "observed_at": 100}
+                    ]
+                }
+            }
+        });
+        let mut by_conn = BTreeMap::new();
+        by_conn.insert(
+            "claude-mac".to_string(),
+            vec![
+                DiscoveredModel {
+                    model: "claude-sonnet-5-5".into(),
+                    supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                    default_effort: Some("medium".into()),
+                },
+                DiscoveredModel {
+                    model: "claude-fable-5-2".into(),
+                    supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+                    default_effort: Some("medium".into()),
+                },
+            ],
+        );
+        let added = merge_discovered_models_into_registry_value(&mut reg, &by_conn);
+        assert_eq!(added["claude-mac"], vec!["claude-sonnet-5-5"]);
+        assert_eq!(
+            reg.pointer("/agents/claude-mac/capabilities/models/claude-sonnet-5-5/efforts")
+                .unwrap(),
+            &json!(["low", "medium", "high"])
+        );
+        let sonnet = reg
+            .pointer("/routing_policy/model_catalog/claude-mac/0")
+            .unwrap();
+        assert_eq!(sonnet["supported_efforts"], json!(["low", "medium", "high"]));
+        assert_eq!(sonnet["default_effort"], json!("medium"));
+        // Entrée déjà renseignée : ne pas écraser ni réviser inutilement.
+        let fable = reg
+            .pointer("/routing_policy/model_catalog/claude-mac/1")
+            .unwrap();
+        assert_eq!(fable["supported_efforts"], json!(["low", "medium", "high"]));
+        assert_eq!(reg["routing_policy"]["revision"], json!(11));
     }
 }

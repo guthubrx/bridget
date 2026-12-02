@@ -1452,13 +1452,13 @@ fn spec405_catalogue_effort_blocking_axis_is_named_without_leaking_values() {
             .contains("supported_efforts")
     );
 
-    // 3. Modèle absent + effort=high -> reste catalogue_no_match générique sans fuiter le modèle.
+    // 3. Modèle absent + effort=high -> deux axes bloquent, reste catalogue_no_match générique sans fuite.
     request.request_id = "model-missing-with-effort-405".into();
     request.model = Some("PRIVATE_MISSING_MODEL".into());
     request.effort = Some("high".into());
     let DaemonToWrapper::NativeDelegationResult { result } = handle(
         "conn-1",
-        NativeDelegationRequest::AutoDelegateV2(request),
+        NativeDelegationRequest::AutoDelegateV2(request.clone()),
         &state,
     ) else {
         panic!("refus natif attendu")
@@ -1467,6 +1467,38 @@ fn spec405_catalogue_effort_blocking_axis_is_named_without_leaking_values() {
     assert_eq!(result["detail"]["cause"], "no_active_declared_combination");
     assert!(result["detail"]["blocking_axis"].is_null());
     assert!(!result.to_string().contains("PRIVATE_MISSING_MODEL"));
+
+    // 4. Modèle seul inconnu (effort valide) -> blocking_axis=model sans fuiter le nom.
+    request.request_id = "model-only-missing-405".into();
+    request.model = Some("PRIVATE_MISSING_MODEL".into());
+    request.effort = None;
+    let DaemonToWrapper::NativeDelegationResult { result } = handle(
+        "conn-1",
+        NativeDelegationRequest::AutoDelegateV2(request.clone()),
+        &state,
+    ) else {
+        panic!("refus natif attendu")
+    };
+    assert_eq!(result["code"], "routing_candidate_unavailable");
+    assert_eq!(result["detail"]["blocking_axis"], "model");
+    assert_eq!(result["detail"]["axis_reason"], "axis_value_not_declared");
+    assert!(!result.to_string().contains("PRIVATE_MISSING_MODEL"));
+
+    // 5. Machine seule inconnue -> blocking_axis=machine_id sans fuiter le nom.
+    request.request_id = "machine-only-missing-405".into();
+    request.model = Some("m-low-med".into());
+    request.machine_id = Some("PRIVATE_UNKNOWN_HOST".into());
+    let DaemonToWrapper::NativeDelegationResult { result } = handle(
+        "conn-1",
+        NativeDelegationRequest::AutoDelegateV2(request),
+        &state,
+    ) else {
+        panic!("refus natif attendu")
+    };
+    assert_eq!(result["code"], "routing_candidate_unavailable");
+    assert_eq!(result["detail"]["blocking_axis"], "machine_id");
+    assert_eq!(result["detail"]["axis_reason"], "axis_value_not_declared");
+    assert!(!result.to_string().contains("PRIVATE_UNKNOWN_HOST"));
 
     drop(state);
     cleanup(&config);

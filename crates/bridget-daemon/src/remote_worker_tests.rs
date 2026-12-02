@@ -12727,17 +12727,31 @@ fn spec405_collect_prunes_expired_managed_stderr_and_orphan_workspaces() {
     };
     write_json(&ws_path, &receipt).unwrap();
 
+    let orphan_journal = store.root.parent().unwrap().join("journals/orphan-inst-g1");
+    fs::create_dir_all(&orphan_journal).unwrap();
+    fs::write(orphan_journal.join("events.jsonl"), b"{}\n").unwrap();
+    let orphan_marker_dir = store.root.join("markers");
+    fs::create_dir_all(&orphan_marker_dir).unwrap();
+    fs::set_permissions(&orphan_marker_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let orphan_marker = orphan_marker_dir.join(format!("{}.drained", digest_bytes(b"orphan-m")));
+    fs::write(&orphan_marker, b"{}").unwrap();
+    fs::set_permissions(&orphan_marker, fs::Permissions::from_mode(0o600)).unwrap();
+
     // Avant expiration (now = worker_now()) : rien n'est purgé.
     store.collect(worker_now()).unwrap();
     assert!(store.root.join("managed-stderr/orphan-child-405").exists());
     assert!(ws_path.exists());
+    assert!(orphan_journal.exists());
+    assert!(orphan_marker.exists());
 
-    // Après WORKER_RECEIPT_RETENTION_SECS : les deux orphelins expirés sont purgés.
+    // Après WORKER_RECEIPT_RETENTION_SECS : tous les orphelins expirés sont purgés.
     store
         .collect(worker_now() + WORKER_RECEIPT_RETENTION_SECS + 10)
         .unwrap();
     assert!(!store.root.join("managed-stderr/orphan-child-405").exists());
     assert!(!ws_path.exists());
+    assert!(!orphan_journal.exists());
+    assert!(!orphan_marker.exists());
     assert!(store.inventory().is_ok());
 }
 

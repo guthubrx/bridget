@@ -2094,7 +2094,6 @@ impl ViewProofs {
     /// L'appelant natif a déjà figé le reçu sous son verrou. Le créneau de
     /// processus et l'audit empêchent la réduction d'une exportation en cours.
     /// O(n*d*log(n*d)) comme l'audit ; aucune écriture dans la vue.
-    #[cfg(test)]
     pub(crate) fn compact_closed(&self, intent: &ViewIntent) -> Result<u64, String> {
         let key = intent.binding.key()?;
         let _lease = self.lease(&key)?;
@@ -2133,6 +2132,25 @@ impl ViewProofs {
             self.directory.0.sync_all().map_err(compact::io_failure)?;
         }
         intent.closed_reserved_bytes()
+    }
+    /// Compacte atomiquement un `<key>.intent.json` encore plein vers `ClosedViewIntent`
+    /// pour une vue déjà fermée, sans rien réécrire si la preuve est déjà compacte.
+    /// Retourne `Ok(Some(reserved_bytes))` si compactée, `Ok(None)` si déjà compacte ou absente.
+    pub(crate) fn compact_closed_by_key(&self, key: &str) -> Result<Option<u64>, String> {
+        let name = format!("{key}.intent.json");
+        let Some(raw) = self.read(&name, MAX_INTENT)? else {
+            return Ok(None);
+        };
+        if raw.len() <= 16 * 1024 && serde_json::from_slice::<ClosedViewIntent>(&raw).is_ok() {
+            return Ok(None);
+        }
+        let intent: ViewIntent =
+            serde_json::from_slice(&raw).map_err(|_| refusal("proof_invalid"))?;
+        intent.validate()?;
+        if intent.binding.key()? != key {
+            return Err(refusal("proof_binding_mismatch"));
+        }
+        self.compact_closed(&intent).map(Some)
     }
     /// Aucun helper d'écriture ni rejeu d'export sur une référence close.
     fn require_live_intent(&self, intent: &ViewIntent) -> Result<(), String> {
