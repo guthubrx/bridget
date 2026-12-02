@@ -29569,3 +29569,202 @@ fn spec376_model_not_accepted_start_failure_gives_model_action() {
         "model_not_accepted"
     );
 }
+
+#[test]
+fn spec407_expired_unstarted_remote_starting_fences_and_fails_cleanly() {
+    use bridget_transport::protocol::*;
+    let (state, config, mut task, mut reader) = monitor_fixture205();
+    {
+        let mut st = state.lock().unwrap();
+        task.remote_prepared = true;
+        task.error = None;
+        task.start_recovery = None;
+        if let Some(route) = st.router.get_agent(&task.child) {
+            let conn = route.connection_id.clone();
+            let _ = st.router.unregister_by_conn(&conn);
+        }
+        st.delegation_store.save(&task).unwrap();
+        st.remote_workers
+            .get_mut("cartae")
+            .unwrap()
+            .capabilities
+            .push(WorkerCapability::StartRecoveryV1);
+        // Simule une commande dont l'échéance de 5 min est dépassée après redémarrage maître.
+        let cmd_id = remote_command_identity(&st, &task).unwrap().command_id;
+        let updated_rows = st
+            .store
+            .connection()
+            .execute(
+                "UPDATE spawn_commands SET deadline_at = ?1 WHERE command_id = ?2",
+                rusqlite::params![unix_timestamp() - 10, cmd_id],
+            )
+            .unwrap();
+        assert_eq!(updated_rows, 1);
+    }
+
+    tick(&state);
+    // 1. Le moniteur sonde d'abord Reconcile.
+    let DaemonToWrapper::WorkerRequest { request: first } =
+        super::super::presence_tests::read_control(&mut reader)
+    else {
+        panic!("Reconcile attendu");
+    };
+    assert!(matches!(first.request, WorkerRequestOperation::Reconcile {}));
+
+    // Le worker répond UnknownExecution (il n'a jamais reçu Start).
+    assert!(
+        handle_worker_message(
+            &state,
+            "worker205",
+            WrapperToDaemon::WorkerResponse {
+                response: WorkerResponse {
+                    version: REMOTE_WORKER_VERSION,
+                    correlation_id: first.correlation_id,
+                    connection_epoch: first.connection_epoch,
+                    worker: first.worker,
+                    command: first.command,
+                    response: WorkerResponseOperation::Rejected {
+                        reason: WorkerRefusal::UnknownExecution,
+                    },
+                },
+            },
+        )
+        .is_none()
+    );
+
+    // 2. Le moniteur enchaîne automatiquement avec FenceUnstarted.
+    let DaemonToWrapper::WorkerRequest { request: second } =
+        super::super::presence_tests::read_control(&mut reader)
+    else {
+        panic!("FenceUnstarted attendu après UnknownExecution sur échéance dépassée");
+    };
+    assert!(matches!(
+        second.request,
+        WorkerRequestOperation::FenceUnstarted { .. }
+    ));
+
+    // Le worker confirme formellement StartFenced.
+    assert!(
+        handle_worker_message(
+            &state,
+            "worker205",
+            WrapperToDaemon::WorkerResponse {
+                response: WorkerResponse {
+                    version: REMOTE_WORKER_VERSION,
+                    correlation_id: second.correlation_id,
+                    connection_epoch: second.connection_epoch,
+                    worker: second.worker,
+                    command: second.command,
+                    response: WorkerResponseOperation::StartFenced {},
+                },
+            },
+        )
+        .is_none()
+    );
+
+    // 3. Attendre la persistance par le thread start-monitor (quelques ms).
+    let mut updated = None;
+    for _ in 0..40 {
+        let cur = state
+            .lock()
+            .unwrap()
+            .delegation_store
+            .get(&task.task_id)
+            .unwrap()
+            .unwrap();
+        if cur.state == "failed" {
+            updated = Some(cur);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let updated = updated.expect("la tâche starting expirée et verrouillée doit passer en failed");
+    assert_eq!(
+        updated.error.as_deref(),
+        Some("remote_start_failed:remote_start_timeout")
+    );
+    let msg = remote_start_error_message("remote_start_failed:remote_start_timeout")
+        .expect("guidage lisible requis pour remote_start_timeout");
+    assert!(msg.contains("StartFenced"), "{msg}");
+    assert!(msg.contains("cette tâche"), "{msg}");
+
+    drop(state);
+    cleanup(&config);
+}
+
+#[test]
+fn spec407_spec198_and_unexpired_starting_are_never_prematurely_fenced() {
+    use bridget_transport::protocol::*;
+    let (state, config, mut task, mut reader) = monitor_fixture205();
+    {
+        let mut st = state.lock().unwrap();
+        task.remote_prepared = true;
+        // Cas 1 : tâche spec198 avec refus récupérable déjà posé, même après deadline_at.
+        task.error = Some("remote_start_failed:remote_start:ResourceLimit".into());
+        st.delegation_store.save(&task).unwrap();
+        st.remote_workers
+            .get_mut("cartae")
+            .unwrap()
+            .capabilities
+            .push(WorkerCapability::StartRecoveryV1);
+        let cmd_id = remote_command_identity(&st, &task).unwrap().command_id;
+        let updated_rows = st
+            .store
+            .connection()
+            .execute(
+                "UPDATE spawn_commands SET deadline_at = ?1 WHERE command_id = ?2",
+                rusqlite::params![unix_timestamp() - 600, cmd_id],
+            )
+            .unwrap();
+        assert_eq!(updated_rows, 1);
+    }
+
+    tick(&state);
+    let DaemonToWrapper::WorkerRequest { request: first } =
+        super::super::presence_tests::read_control(&mut reader)
+    else {
+        panic!("Reconcile attendu");
+    };
+    handle_worker_message(
+        &state,
+        "worker205",
+        WrapperToDaemon::WorkerResponse {
+            response: WorkerResponse {
+                version: REMOTE_WORKER_VERSION,
+                correlation_id: first.correlation_id,
+                connection_epoch: first.connection_epoch,
+                worker: first.worker,
+                command: first.command,
+                response: WorkerResponseOperation::Rejected {
+                    reason: WorkerRefusal::UnknownExecution,
+                },
+            },
+        },
+    );
+    // Aucun FenceUnstarted ne doit être envoyé pour une tâche spec198.
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(120)))
+        .unwrap();
+    let mut line = String::new();
+    let read_res = std::io::BufRead::read_line(&mut reader, &mut line);
+    assert!(
+        read_res.is_err(),
+        "aucun FenceUnstarted ne doit toucher une tâche spec198 ; reçu {line}"
+    );
+    let current = state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .get(&task.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.state, "starting");
+    assert_eq!(
+        current.error.as_deref(),
+        Some("remote_start_failed:remote_start:ResourceLimit")
+    );
+
+    drop(state);
+    cleanup(&config);
+}

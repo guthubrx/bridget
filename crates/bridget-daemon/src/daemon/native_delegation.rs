@@ -7027,6 +7027,11 @@ fn remote_start_error_message(error: &str) -> Option<&'static str> {
                 "Faites lire le diagnostic de démarrage du worker corrélé à cette tâche, commande, instance et génération. La négociation du client a échoué avant la disponibilité native ; le détail exact, notamment une éventuelle échéance thread/start, reste à vérifier dans ce diagnostic. Ce constat ne prouve ni quota ni manque de capacité. Conservez tâche, clé et fichiers ; aucun remplacement avant confirmation de l’arrêt. Les autres travaux autorisés suivent leur propre état.",
             );
         }
+        if code == "remote_start_timeout" {
+            return Some(
+                "Relancez la délégation sous une nouvelle clé de requête (ou laissez le graphe parent reprendre). Le démarrage distant a dépassé son échéance de 5 minutes sans confirmation (par exemple lors d’un redémarrage du maître pendant l’envoi initial), et le worker a confirmé par verrou StartFenced qu’aucun processus n’avait démarré. Cette tâche est close proprement sans processus orphelin ; ce refus concerne cette tâche uniquement et les autres travaux autorisés suivent leur propre état.",
+            );
+        }
     }
     if remote_spawn_quota_limit(error).is_some() {
         return Some(
@@ -17092,6 +17097,139 @@ fn start_probe(
     })
 }
 
+/// Si `Reconcile` confirme que le worker ne connaît aucune commande pour une tâche
+/// `starting` distante dont l'échéance de démarrage (`deadline_at`) est dépassée
+/// (par exemple après un redémarrage du maître en plein envoi de `Start`), pose un
+/// verrou formel `FenceUnstarted` côté worker puis clôture proprement la tâche en
+/// `failed` (`remote_start_failed:remote_start_timeout`).
+/// Préserve intégralement les tâches avant échéance et les tâches `spec198` en
+/// attente de reprise (`task.error.is_some()` ou `task.start_recovery.is_some()`).
+fn fence_expired_unstarted_remote_start(
+    state: &Arc<Mutex<DaemonState>>,
+    worker: &bridget_transport::protocol::WorkerIdentity,
+    command: &bridget_transport::protocol::WorkerCommandIdentity,
+) {
+    use bridget_transport::protocol::*;
+    let candidate = {
+        let st = state.lock().recover_poison();
+        let Ok(Some(task)) = st.delegation_store.get(&command.task_id) else {
+            return;
+        };
+        if task.state != "starting"
+            || task.error.is_some()
+            || task.start_recovery.is_some()
+            || task.mission_issued_at.is_some()
+            || !task.remote_prepared
+        {
+            return;
+        }
+        if st.router.get_agent(&task.child).is_some() {
+            return;
+        }
+        if remote_command_identity(&st, &task).ok().as_ref() != Some(command) {
+            return;
+        }
+        let Some(placement) = task.remote_placement.clone() else {
+            return;
+        };
+        if !st.remote_workers.get(&worker.machine_id).is_some_and(|peer| {
+            peer.identity == *worker
+                && peer.contact == WorkerContactState::Connected
+                && peer.capabilities.contains(&WorkerCapability::StartRecoveryV1)
+        }) {
+            return;
+        }
+        let Ok(commands) = st.idempotency.spawn_commands(&st.fleet.supervisor_scope()) else {
+            return;
+        };
+        let Some(known) = commands.iter().find(|c| {
+            c.command_id == command.command_id
+                && c.instance_id.as_deref() == Some(command.instance_id.as_str())
+                && c.generation == command.generation
+                && c.remote_placement.as_ref() == Some(&placement)
+        }) else {
+            return;
+        };
+        if unix_timestamp() < known.deadline_at {
+            return;
+        }
+        Some((placement, known.deadline_at))
+    };
+    let Some((placement, deadline_at)) = candidate else {
+        return;
+    };
+    let response = remote_worker_roundtrip(
+        state,
+        worker,
+        command,
+        WorkerRequestOperation::FenceUnstarted {
+            placement,
+            deadline_at,
+        },
+        Instant::now() + Duration::from_secs(15),
+    );
+    if !matches!(response, Ok(WorkerResponseOperation::StartFenced {})) {
+        return;
+    }
+    // Preuve formelle `StartFenced` reçue : relire la tâche sous verrou avant clôture.
+    let mut st = state.lock().recover_poison();
+    let Ok(Some(mut current)) = st.delegation_store.get(&command.task_id) else {
+        return;
+    };
+    if current.state != "starting"
+        || current.error.is_some()
+        || current.start_recovery.is_some()
+        || current.mission_issued_at.is_some()
+        || !current.remote_prepared
+        || st.router.get_agent(&current.child).is_some()
+        || remote_command_identity(&st, &current).ok().as_ref() != Some(command)
+    {
+        return;
+    }
+    let lease = st
+        .managed_spawns
+        .get(&command.command_id)
+        .map(|record| record.lease.clone())
+        .or_else(|| {
+            st.fleet
+                .recovery_candidates()
+                .into_iter()
+                .find(|c| {
+                    c.lease.command_id == command.command_id
+                        && c.lease.instance_id == command.instance_id
+                        && c.lease.generation == command.generation
+                })
+                .map(|c| c.lease)
+        });
+    if let Some(lease) = lease {
+        if let Err(error) = st.fleet.invalidate_for_stop(&lease) {
+            warn!(
+                "remote_start_timeout: invalidation lease refusée pour {}: {error}",
+                command.task_id
+            );
+            return;
+        }
+        st.managed_spawns.remove(&command.command_id);
+        st.managed_by_instance.remove(&command.instance_id);
+        st.managed_terminal_instances
+            .insert(command.instance_id.clone());
+    }
+    current.state = "failed".into();
+    current.error = Some("remote_start_failed:remote_start_timeout".into());
+    current.cleanup_done = false;
+    if let Err(error) = st.delegation_store.save(&current) {
+        error!(
+            "remote_start_timeout: clôture tâche non persistée pour {}: {error}",
+            command.task_id
+        );
+        return;
+    }
+    warn!(
+        "remote_start_timeout_fenced: task={} command={} machine={}",
+        command.task_id, command.command_id, worker.machine_id
+    );
+}
+
 /// Réserve au plus un créneau de résultat distant par cadence (programme 260, lot 9).
 /// Le corps reprend le bloc d'origine de `tick`, sans autre changement.
 fn remote_pending(
@@ -17209,7 +17347,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             .name("start-monitor".into())
             .spawn(move || {
                 let now = Instant::now();
-                let _ = remote_worker_roundtrip_with_send_deadline(
+                let outcome = remote_worker_roundtrip_with_send_deadline(
                     &state,
                     &worker,
                     &command,
@@ -17217,6 +17355,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     now + START_MONITOR_BUDGET,
                     now + CANCEL_NOTIFICATION_BUDGET,
                 );
+                if matches!(
+                    outcome,
+                    Err(bridget_transport::protocol::WorkerRefusal::UnknownExecution)
+                ) {
+                    fence_expired_unstarted_remote_start(&state, &worker, &command);
+                }
                 let _ = done.try_send(());
             });
     }
