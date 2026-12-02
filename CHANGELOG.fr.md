@@ -1,5 +1,12 @@
 # Journal des changements
 
+## 0.8.54 - 2026-12-02
+
+- **Quotas & Console Web (`bridget ui usage`)** : jauges de rythme chronologiques (début/fin, curseur `Maintenant`, zones retard bleu et avance ambre, colonnes `5h`/`7j` alignées, en-tête pondéré par tarif), paliers fournisseurs 2026 en 1 clic (Codex, Claude, Antigravity, Cursor), tableau des paliers de modèles directement dans l'écran Quotas, persistance de l'onglet et des filtres au rechargement, et déverrouillage interactif du trousseau macOS distant (avec mode worker explicite optionnel et raccourci de statut Cursor).
+- **Arbitrage « Zéro gâchis » et routage** : score calé sur l'écart réel au calendrier qui privilégie les comptes en retard, les fenêtres `5h` qui expirent, les resets en banque et le poids économique réel du forfait (forfaits manuels injectés avant le scoring) tout en freinant les comptes déjà en avance ; routage par pool indépendant (`Gemini` / `Claude/GPT`) sur Antigravity ; équilibrage inter-fournisseurs en auto-délégation ouverte ; mise à jour des paliers de modèles 2026 ; et sondes Antigravity `/usage` isolées par profil et dédupliquées par e-mail.
+- **Fiabilité des graphes de tâches** : adoption/reprise idempotente des étapes `launching` orphelines après redémarrage, annulation propre des tâches orphelines, contrôle borné des permissions de profils isolés et double niveau de reprises automatiques sur indisponibilité passagère du worker (`WorkerUnavailable`, `StaleConnection`, `ProbeExpired`) pour les portes déterministes de convergence et d'escalade.
+- **Compilations et déploiement macOS** : signature stable automatique avec l'identifiant fixe `com.bridget.cli` (`scripts/macos_codesign.py`, intégré dans `scripts/build.py` et `scripts/deploy-fleet.py`) pour préserver les autorisations Réseau local macOS d'un build à l'autre.
+
 ## 0.8.53 - 2026-11-18
 
 - Android : retrouver les favoris et conversations récentes depuis Mes échanges ;

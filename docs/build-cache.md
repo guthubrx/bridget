@@ -123,6 +123,20 @@ Maintenance runs with builds, not on a timer. No background model or scheduler
 is required. Installed executables and rollback copies are outside this cache
 budget and must be accounted for separately at delivery.
 
+## Stable macOS code signing
+
+On macOS, `scripts/build.py` (release builds) and `scripts/deploy-fleet.py`
+(before SHA-256 verification and rollout) invoke `scripts/macos_codesign.py` to
+sign the `bridget` binary with the fixed identifier `com.bridget.cli` instead of
+a per-build ad-hoc hash. This keeps macOS Local Network and privacy permissions
+tied to a single stable identity across updates.
+
+Identity resolution order:
+1. `BRIDGET_CODESIGN_IDENTITY` environment variable (fails loudly if absent from the keychain).
+2. Existing certificate fingerprint on `~/.local/bin/bridget` (`certificate leaf = H"..."`) to preserve permission continuity.
+3. Local code-signing certificate `bridget-cert`, then `roadied-cert`, from `security find-identity -v -p codesigning`.
+4. Ad-hoc fallback (`-`) with `--identifier com.bridget.cli` and an explicit warning when no local certificate is available.
+
 ## Checks before delivery
 
 Run `make lint` before delivery: it runs the Rust static analysis with

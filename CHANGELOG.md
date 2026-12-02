@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.54 - 2026-12-02
+
+- **Quotas & Web Console (`bridget ui usage`)**: chronological pacing gauges (start/end dates, `Maintenant` cursor, blue lag / amber ahead zones, aligned `5h`/`7d` columns, price-weighted vendor headers), 1-click 2026 provider plan presets (Codex, Claude, Antigravity, Cursor), collapsible model quality tiers panel inside the Quotas view, reload-persistent active tab/filter state, and interactive remote macOS keychain unlock (with opt-in worker mode and Cursor status fast-path).
+- **Zero-waste arbitrage & routing**: pacing-aware scoring that prioritizes lagging accounts, expiring `5h` windows, banked resets and real monthly plan weights (applying manual plan overrides before scoring) while damping already-ahead accounts; independent `Gemini` / `Claude/GPT` pool routing on Antigravity; cross-provider tie-breaking in open auto-delegation; updated 2026 default model tier heuristics; and isolated per-profile Antigravity `/usage` probes deduplicated by email.
+- **Task graph reliability**: restart-safe idempotent adoption/recovery of orphaned `launching` steps, clean orphan cancellation, bounded directory-permission checks on isolated provider profiles, and two-layer transient worker reconnect retries (`WorkerUnavailable`, `StaleConnection`, `ProbeExpired`) on deterministic convergence and escalation gates.
+- **macOS builds & fleet rollout**: automatic stable code signing with fixed identifier `com.bridget.cli` (`scripts/macos_codesign.py`, wired into `scripts/build.py` and `scripts/deploy-fleet.py`) so macOS Local Network permissions persist across rebuilds.
+
 ## 0.8.53 - 2026-11-18
 
 - Android : retrouver les favoris et conversations récentes depuis Mes échanges ;

@@ -32,9 +32,9 @@ web console and Android clients.
 
 - **Communicate:** address an agent, request a reply and inspect the recorded outcome.
 - **Share context:** use shared threads, a handoff brief or a bounded journal excerpt.
-- **Delegate & chain task graphs (DAG) with adaptive convergence:** give a child a mission (`bridget_auto_delegate` / `bridget_delegate`), or submit a dependency graph (`bridget_delegate_graph`) with deterministic zero-token `gate` checks, orthogonal cross-provider verification, bounded escalation, `map` fan-out, conditional `Plan B` branches (`when: "any_failed"` / `"on_outcome"`), shared blackboard and a single consolidated wakeup for the parent.
-- **Built-in quota resilience:** `resume_on_limit` is enabled by default on automatic delegations and graph steps (auto-pauses on exhausted quota windows and resumes after reset), with optional cross-account/engine fallback (`quota_fallback_authorized` / `fallback`).
-- **Local Web Console & zero-token quotas (`bridget ui` / `bridget usage`):** inspect live DAGs, convergence iterations and Replay timelines in a collapsible-rail console; monitor real remaining quotas, banked resets, expiration dates and remembered inactive accounts (with automatic reset tracking) for Codex, Claude and Antigravity without spending LLM tokens; manage OAuth accounts, grouped multi-server sign-in, isolated profiles, SSH machines, fleet-wide CLI updates and per-host Bridget updates in Light or Dark mode.
+- **Delegate & chain task graphs (DAG) with adaptive convergence:** give a child a mission (`bridget_auto_delegate` / `bridget_delegate`), or submit a dependency graph (`bridget_delegate_graph`) with deterministic zero-token `gate` checks (including automatic retries on transient worker reconnects), orthogonal cross-provider verification, bounded escalation, `map` fan-out, conditional `Plan B` branches (`when: "any_failed"` / `"on_outcome"`), shared blackboard, restart-safe idempotent adoption/recovery of launching steps and a single consolidated wakeup for the parent.
+- **Built-in quota resilience & zero-waste arbitrage:** `resume_on_limit` is enabled by default on automatic delegations and graph steps (auto-pauses on exhausted quota windows and resumes after reset), with optional cross-account/engine fallback (`quota_fallback_authorized` / `fallback`), pacing-aware multi-account "Zero-waste" arbitrage (`Auto` / `Relay` / `Manual`) across independent pools (`Gemini` and `Claude/GPT` on Antigravity) and cross-provider balancing in open auto-delegation, plus model quality tiers (`Tier 1/2/3`) with 30-day empirical guardrails.
+- **Local Web Console & zero-token quotas (`bridget ui` / `bridget usage`):** inspect live DAGs, convergence iterations and Replay timelines in a collapsible-rail console (with reload-persistent active tab and filters); monitor real remaining quotas with chronological pacing gauges (start/end dates, `Maintenant` cursor, blue lag / amber ahead zones), 1-click 2026 provider plan presets, banked resets, expiration dates and remembered inactive accounts for Codex, Claude and Antigravity without spending LLM tokens; manage OAuth accounts, grouped multi-server sign-in, isolated profiles, interactive remote macOS keychain unlock, SSH machines, fleet-wide CLI updates and per-host Bridget updates in Light or Dark mode.
 - **Work remotely:** connect machines over SSH and run supported tasks in separate Git worktrees with automatic bundle preparation.
 - **Answer human questions:** keep the model’s choices and descriptions, add your own text, and confirm a response from Android or a terminal. Drafts stay on their device.
 - **Keep control:** inspect queues, cancel owned tasks or graphs and use human controls to halt new delegations.
@@ -108,7 +108,10 @@ python3 scripts/build.py cargo build --locked --release -p bridget-daemon
 ```
 
 Use the toolchain declared in `rust-toolchain.toml`. This builds a candidate;
-it does not replace or restart your daemon.
+it does not replace or restart your daemon. On macOS, `scripts/build.py` and
+`scripts/deploy-fleet.py` automatically sign release binaries with the fixed
+identifier `com.bridget.cli` (`scripts/macos_codesign.py`) so macOS permissions
+remain stable across rebuilds.
 
 Once Bridget is installed and its daemon is reachable, start an agent through
 the wrapper from your project directory:

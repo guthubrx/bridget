@@ -131,6 +131,20 @@ isolation est nécessaire, utiliser un répertoire temporaire enregistré. Un ca
 créé par un build échoué est enregistré à son retour. Les exécutables installés
 et les copies de retour restent hors budget et sont à traiter à la livraison.
 
+## Signature macOS stable
+
+Sur macOS, `scripts/build.py` (compilations release) et `scripts/deploy-fleet.py`
+(avant calcul SHA-256 et déploiement) appellent automatiquement `scripts/macos_codesign.py`
+pour signer le binaire `bridget` avec l'identifiant fixe `com.bridget.cli` au lieu
+d'un hash ad-hoc renouvelé à chaque build. Les autorisations macOS (dont Réseau local)
+restent ainsi attachées à une seule identité d'une mise à jour à l'autre.
+
+Ordre de résolution de l'identité :
+1. Variable d'environnement `BRIDGET_CODESIGN_IDENTITY` (refus explicite si absente du trousseau).
+2. Empreinte du certificat déjà installé sur `~/.local/bin/bridget` (`certificate leaf = H"..."`) pour préserver la continuité des permissions.
+3. Certificat local `bridget-cert`, sinon `roadied-cert`, dans `security find-identity -v -p codesigning`.
+4. Repli ad-hoc (`-`) avec `--identifier com.bridget.cli` et avertissement explicite en l'absence de certificat local.
+
 ## Contrôles avant livraison
 
 Avant de livrer, lancer `make lint` : il exécute l'analyse statique de Rust avec
