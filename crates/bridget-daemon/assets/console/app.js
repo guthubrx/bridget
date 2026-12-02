@@ -177,9 +177,18 @@ function loginWidgetsHtml(conn) {
       <button class="btn primary" type="button" id="copyDeviceCodeBtn">Copier le code</button>
     </div>
     <div id="loginUrlRow" class="login-actions hidden"><button class="btn primary" type="button" id="openAuthUrlBtn">Ouvrir la page de connexion</button></div>
-    <div id="loginKeychainBox" class="code-row hidden">
-      <input id="loginKeychainInput" type="password" placeholder="Mot de passe de la session macOS sur ${esc(conn.machine_id)} (non enregistré)" autocomplete="off" />
-      <button class="btn primary" type="button" id="sendKeychainBtn">Déverrouiller</button>
+    <div id="loginKeychainBox" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+      <div class="code-row">
+        <input id="loginKeychainInput" type="password" placeholder="Mot de passe de la session macOS sur ${esc(conn.machine_id)} (non enregistré)" autocomplete="off" />
+        <button class="btn primary" type="button" id="sendKeychainBtn">Déverrouiller</button>
+      </div>
+      <label class="row-sub" style="display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text)">
+        <input id="loginKeychainPersist" type="checkbox" />
+        <span>Garder le trousseau déverrouillé en veille sur ${esc(conn.machine_id)} (mode serveur worker)</span>
+      </label>
+      <div id="loginKeychainWarn" class="arb-note hidden" style="border-color:var(--warn-border);color:var(--warn)">
+        <span><strong>Attention (sécurité macOS) :</strong> exécute <code>security set-keychain-settings</code> sans délai d'auto-verrouillage sur ${esc(conn.machine_id)} pour que Cursor, Claude et Antigravity restent utilisables en SSH même en veille. À n'activer que sur un Mac en lieu sûr dédié aux workers (réversible dans Trousseau d'accès).</span>
+      </div>
     </div>
     <div id="loginCodeBox" class="code-row hidden">
       <input id="loginCodeInput" type="text" placeholder="Collez le code OAuth si la détection automatique ne l'a pas envoyé" autocomplete="off" />
@@ -276,13 +285,19 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
 
       const kcBtn = document.getElementById("sendKeychainBtn");
       const kcInput = document.getElementById("loginKeychainInput");
+      const kcPersist = document.getElementById("loginKeychainPersist");
+      const kcWarn = document.getElementById("loginKeychainWarn");
+      if (kcPersist && kcWarn) {
+        kcPersist.onchange = () => kcWarn.classList.toggle("hidden", !kcPersist.checked);
+      }
       const sendKeychain = async () => {
         if (!loginCtx.sessionId || !kcInput || !kcInput.value) return;
         const text = kcInput.value;
+        const persist = Boolean(kcPersist && kcPersist.checked);
         kcInput.value = "";
         try {
-          await apiRequest("/api/login/input", { method: "POST", body: JSON.stringify({ session_id: loginCtx.sessionId, text }) });
-          setLoginBanner("", `Déverrouillage du trousseau sur ${conn.machine_id}…`, "Vérification en cours ; la connexion au fournisseur va s'enchaîner automatiquement.");
+          await apiRequest("/api/login/input", { method: "POST", body: JSON.stringify({ session_id: loginCtx.sessionId, text, persist_keychain: persist }) });
+          setLoginBanner("", `Déverrouillage du trousseau sur ${conn.machine_id}…`, persist ? "Déverrouillage + maintien ouvert en veille en cours…" : "Vérification en cours ; la connexion au fournisseur va s'enchaîner automatiquement.");
         } catch (e) { setLoginBanner("err", "Déverrouillage impossible", e.message); }
       };
       if (kcBtn) kcBtn.onclick = sendKeychain;
