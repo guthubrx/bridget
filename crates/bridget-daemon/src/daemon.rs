@@ -17633,6 +17633,63 @@ fn handle_wrapper_message_with_peer(
             })
         }
 
+        WrapperToDaemon::RegistryReload => {
+            let (authorized, source) = {
+                let st = state.lock().recover_poison();
+                let auth = st.peer_uids.get(conn_id).copied()
+                    == Some(bridget_transport::fsutil::effective_uid());
+                (auth, st.registry.source().to_path_buf())
+            };
+            if !authorized {
+                return Some(DaemonToWrapper::RegistryReloadResult {
+                    result: serde_json::json!({
+                        "status": "error",
+                        "reloaded": false,
+                        "code": "registry_reload_unauthorized",
+                        "error": "Rechargement à chaud refusé : réservé au propriétaire Unix local du daemon.",
+                    }),
+                });
+            }
+            match crate::registry::AgentRegistry::reload_from_path_fresh(source.clone()) {
+                Ok((new_reg, sha256)) => {
+                    let machines: Vec<String> = new_reg.machines().keys().cloned().collect();
+                    let connections = new_reg
+                        .routing_policy()
+                        .map(|p| p.connections.len())
+                        .unwrap_or(0);
+                    let agent_types = new_reg.known_types().len();
+                    let previous_machines: Vec<String> = {
+                        let mut st = state.lock().recover_poison();
+                        let prev = st.registry.machines().keys().cloned().collect();
+                        st.registry = new_reg;
+                        prev
+                    };
+                    Some(DaemonToWrapper::RegistryReloadResult {
+                        result: serde_json::json!({
+                            "status": "ok",
+                            "reloaded": true,
+                            "source": source.display().to_string(),
+                            "sha256": sha256,
+                            "machines": machines,
+                            "previous_machines": previous_machines,
+                            "connections_count": connections,
+                            "agent_types_count": agent_types,
+                        }),
+                    })
+                }
+                Err(err) => Some(DaemonToWrapper::RegistryReloadResult {
+                    result: serde_json::json!({
+                        "status": "error",
+                        "reloaded": false,
+                        "code": "registry_reload_invalid",
+                        "source": source.display().to_string(),
+                        "error": err,
+                        "previous_registry_preserved": true,
+                    }),
+                }),
+            }
+        }
+
         WrapperToDaemon::ListAgents => {
             let mut st = state.lock().recover_poison();
             let agents = st.agent_infos();
@@ -19862,4 +19919,118 @@ fn spec094_control_status_negocie_lookup_sans_autoriser_une_mutation() {
     ));
     drop(shared);
     let _ = std::fs::remove_file(config.db_path);
+}
+
+#[cfg(test)]
+#[test]
+fn spec322_registry_hot_reload_swaps_valid_and_preserves_on_invalid() {
+    let dir = std::env::temp_dir().join(format!("bridget-hot322-{}", uuid::Uuid::new_v4()));
+    crate::environment::ensure_private_directory(&dir).unwrap();
+    let reg_path = dir.join("agents.json");
+    let v1 = serde_json::json!({
+        "agents": {},
+        "machines": {
+            "cartae": {
+                "enabled": true,
+                "worker_id": "worker-cartae",
+                "provisioning_revision": 1,
+                "credential_fingerprint": "a".repeat(64),
+                "allowed_agent_types": ["codex"],
+                "mappings": {}
+            }
+        }
+    });
+    bridget_transport::fsutil::write_private_file_atomic(
+        &reg_path,
+        serde_json::to_string_pretty(&v1).unwrap().as_bytes(),
+    )
+    .unwrap();
+
+    let (mut state, config) = presence_tests::state_with_registered_agent("spec322-hot-reload");
+    state.registry = crate::registry::AgentRegistry::load_from_path_quiet(reg_path.clone()).unwrap();
+    let conn_id = "hot-reload-local";
+    state
+        .peer_uids
+        .insert(conn_id.to_string(), bridget_transport::fsutil::effective_uid());
+    let shared = Arc::new(Mutex::new(state));
+
+    // 1. Refuse si peer_uid différent.
+    let foreign = handle_wrapper_message("foreign-peer", WrapperToDaemon::RegistryReload, &shared);
+    match foreign {
+        Some(DaemonToWrapper::RegistryReloadResult { result }) => {
+            assert_eq!(result["reloaded"], false);
+            assert_eq!(result["code"], "registry_reload_unauthorized");
+        }
+        other => panic!("attendu RegistryReloadResult refusé, reçu {other:?}"),
+    }
+
+    // 2. Ajoute une machine sur disque et recharge à chaud.
+    let v2 = serde_json::json!({
+        "agents": {},
+        "machines": {
+            "cartae": {
+                "enabled": true,
+                "worker_id": "worker-cartae",
+                "provisioning_revision": 1,
+                "credential_fingerprint": "a".repeat(64),
+                "allowed_agent_types": ["codex"],
+                "mappings": {}
+            },
+            "vps-tiers": {
+                "enabled": true,
+                "worker_id": "worker-vps-tiers",
+                "provisioning_revision": 1,
+                "credential_fingerprint": "b".repeat(64),
+                "allowed_agent_types": ["codex"],
+                "mappings": {}
+            }
+        }
+    });
+    bridget_transport::fsutil::write_private_file_atomic(
+        &reg_path,
+        serde_json::to_string_pretty(&v2).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let ok_reply = handle_wrapper_message(conn_id, WrapperToDaemon::RegistryReload, &shared);
+    match ok_reply {
+        Some(DaemonToWrapper::RegistryReloadResult { result }) => {
+            assert_eq!(result["reloaded"], true);
+            let machines = result["machines"].as_array().unwrap();
+            assert!(machines.iter().any(|m| m.as_str() == Some("vps-tiers")));
+        }
+        other => panic!("attendu RegistryReloadResult ok, reçu {other:?}"),
+    }
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .registry
+            .machines()
+            .contains_key("vps-tiers")
+    );
+
+    // 3. Écrit un JSON invalide et vérifie que l'ancien registre reste intact en mémoire.
+    bridget_transport::fsutil::write_private_file_atomic(&reg_path, b"{not valid json").unwrap();
+    let err_reply = handle_wrapper_message(conn_id, WrapperToDaemon::RegistryReload, &shared);
+    match err_reply {
+        Some(DaemonToWrapper::RegistryReloadResult { result }) => {
+            assert_eq!(result["reloaded"], false);
+            assert_eq!(result["code"], "registry_reload_invalid");
+            assert_eq!(result["previous_registry_preserved"], true);
+        }
+        other => panic!("attendu RegistryReloadResult erreur, reçu {other:?}"),
+    }
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .registry
+            .machines()
+            .contains_key("vps-tiers"),
+        "l'ancien registre en mémoire doit rester intact après un échec de rechargement"
+    );
+
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+    let _ = std::fs::remove_dir_all(dir);
 }

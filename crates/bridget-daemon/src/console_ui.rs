@@ -1405,6 +1405,26 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             post(crate::console_admin::route_api_machines_remove_apply),
         )
         .route(
+            "/api/machines/preflight",
+            post(crate::console_admin::route_api_machines_preflight),
+        )
+        .route(
+            "/api/machines/add/preview",
+            post(crate::console_admin::route_api_machines_add_preview),
+        )
+        .route(
+            "/api/machines/add/apply",
+            post(crate::console_admin::route_api_machines_add_apply),
+        )
+        .route(
+            "/api/machines/vault",
+            post(crate::console_admin::route_api_machines_vault),
+        )
+        .route(
+            "/api/registry/reload",
+            post(crate::console_admin::route_api_registry_reload),
+        )
+        .route(
             "/api/clients/deploy",
             post(crate::console_admin::route_api_clients_deploy),
         )

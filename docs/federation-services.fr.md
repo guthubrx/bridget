@@ -1,4 +1,4 @@
-# Fédération SSH permanente — services 095
+# Fédération SSH permanente : services 095
 
 [English](federation-services.md) · [Français](federation-services.fr.md)
 
@@ -125,7 +125,7 @@ avec tunnel sortant réel n'est revendiqué, faute d'authentification SSH déjà
 autorisée pour cette recette. Aucun service vide n'est installé sur Cartae :
 Cartae est le client du tunnel, le Mac en supervise la connexion.
 
-## Mise à jour du client Cartae — procédure 161
+## Mise à jour du client Cartae : procédure 161
 
 Cette mise à jour conserve le maître Mac et le tunnel déjà actif. Elle prépare
 uniquement un client Linux ; elle ne rend pas `spawn` distant. Ne relancer ni application hôte,
@@ -213,3 +213,10 @@ runtime ; seule une relance humaine via le nouveau binaire peut la faire bascule
 
 - `bridget federation links [--json]` : retourne en lecture seule la liste des liens de fédération installés, sans exécuter de script externe.
 - Les archives de release peuvent être signées avec `scripts/sign-release.sh` (OpenSSH `ssh-keygen -Y sign`, espace de noms `bridget-release`). Lorsque `BRIDGET_RELEASE_ALLOWED_SIGNERS` est défini, `scripts/install.sh` vérifie la signature détachée `.sig` avant extraction.
+
+## Enrôlement unifié, coffre éphémère et rechargement à chaud (Spec 322)
+
+- `bridget registry reload [--json]` : recharge `agents.json` à chaud dans `bridget-core` (réservé au même UID local). Si le fichier est invalide, le registre en mémoire précédent reste intact.
+- `bridget fleet preflight --host <ssh> [--json]` : sonde SSH en lecture seule (OS, arch, CLIs, profils existants, `sudo -n`, `gocryptfs`/`hdiutil`, `/dev/shm`) et propose le mode adapté.
+- `bridget fleet add-machine <id> --host <ssh> --mode dedicated|shared_user|ephemeral_third_party [--apply --expect-sha <sha>] [--json]` : valide puis ajoute le serveur atomiquement dans `agents.json` sous verrou avec sauvegarde, sans casser la compatibilité de `MachineProvision`, puis déclenche un rechargement à chaud.
+- `bridget vault <status|unlock|lock|sync-skills> --machine <id> [--json]` : gère le coffre éphémère des serveurs tiers (skills filtrés en RAM dans `/dev/shm` sur Linux, conversations et profils isolés dans `gocryptfs` sous Linux ou `hdiutil` APFS AES-256 sous macOS, clé stockée uniquement sur le maître dans `vault-keys/<machine>.key` en `0600`).

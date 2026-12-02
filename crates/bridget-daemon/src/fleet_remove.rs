@@ -376,10 +376,16 @@ pub(crate) fn run_cli(args: &[String]) -> Result<Value, String> {
             }),
         )
     };
+    let hot_reload = if in_registry {
+        crate::registry::AgentRegistry::try_hot_reload_summary(&config.socket_path)
+    } else {
+        json!({"status": "skipped", "reloaded": false, "detail": "aucune modification de agents.json"})
+    };
     Ok(json!({
         "applied": true,
         "registry": summary,
         "registry_backup": backup,
+        "hot_reload": hot_reload,
         "heavy_work": heavy_work_step(&namespace_root, &machine, true),
         "federation": federation_step(&machine, true, local_only)
     }))

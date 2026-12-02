@@ -165,7 +165,11 @@ function buildStepSegments(step, st, nowTs, gStart) {
   };
 }
 
-let dagZoomMode = "fit";
+let dagZoomMode = (() => { try { return localStorage.getItem("bridget_dag_zoom_mode") === "full" ? "full" : "fit"; } catch { return "fit"; } })();
+export function resetActivityDagZoom() {
+  dagZoomMode = "fit";
+  try { localStorage.removeItem("bridget_dag_zoom_mode"); } catch {}
+}
 
 function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs, compact) {
   if (!steps.length) return { html: `<div class="empty-card">Ce graphe ne contient aucune étape.</div>`, ptrPct: 50 };
@@ -605,7 +609,7 @@ function bindCommon(ctx, root, graphSteps, activeStepId) {
   const sc = root.querySelector(".s2a-stage-scroll");
   if (sc) sc.onscroll = () => { hideFloatTip(); fitStageToViewport(root); };
   const zBtn = document.getElementById("actZoomBtn");
-  if (zBtn) zBtn.onclick = () => { dagZoomMode = dagZoomMode === "fit" ? "full" : "fit"; fitStageToViewport(root); };
+  if (zBtn) zBtn.onclick = () => { dagZoomMode = dagZoomMode === "fit" ? "full" : "fit"; try { localStorage.setItem("bridget_dag_zoom_mode", dagZoomMode); } catch {} fitStageToViewport(root); };
   const liveBtn = document.getElementById("actLiveBtn"); if (liveBtn) liveBtn.onclick = () => ctx.onToggleReplay(false);
   const repBtn = document.getElementById("actReplayBtn"); if (repBtn) repBtn.onclick = () => ctx.onToggleReplay(true);
   const prevBtn = document.getElementById("actPrevBtn"); if (prevBtn) prevBtn.onclick = () => ctx.onReplaySeek((ctx.replay.index || 0) - 1);

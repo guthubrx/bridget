@@ -7,7 +7,7 @@ function esc(value) {
 }
 
 export function renderMachinesView(ctx) {
-  const { data, onAddSsh, onEditSsh, onRepair, onDeployClient, onBatchUpdate, onRemoveMachine } = ctx;
+  const { data, onAddSsh, onAddServer, onEditSsh, onRepair, onDeployClient, onBatchUpdate, onRemoveMachine, onReloadRegistry, onVaultAction } = ctx;
   const root = document.getElementById("accountsRoot");
   const banner = document.getElementById("alertBanner");
   if (banner) banner.classList.add("hidden");
@@ -51,22 +51,26 @@ export function renderMachinesView(ctx) {
   const clientPills = [...byClient.values()].map((g) =>
     `<button class="btn ${g.outdated > 0 ? "primary" : "subtle"}" type="button" data-batch-client="${esc(g.id)}" style="display:inline-flex;align-items:center;gap:6px">${vendorLogoSvg(g.id, 14)}<span>${esc(g.label)} (${g.items.length}${g.outdated > 0 ? ` · ${g.outdated} MàJ` : ""})</span></button>`
   ).join("");
-  const batchBar = installedAll.length > 0
-    ? `<div class="batch-bar" style="flex-wrap:wrap;gap:10px">
-        <div class="batch-bar-meta">${outdatedAll.length > 0
-          ? `<strong>${outdatedAll.length} mise(s) à jour publiée(s)</strong> prête(s) sur les machines joignables.`
-          : (upToDateCount > 0
-              ? "Tous les CLI avec version amont vérifiable (Codex, Claude, Gemini) sont à jour. Antigravity et Cursor ne publient pas de numéro amont vérifiable."
-              : "Impossible de vérifier les dernières versions amont pour le moment (hors ligne ou registre npm indisponible).")}</div>
+  const reloadBtnHtml = `<button class="btn subtle" type="button" id="reloadRegistryBtn" title="Recharger agents.json à chaud dans bridget-core sans couper les workers actifs">↻ Recharger registre à chaud</button>`;
+  const batchBar = `<div class="batch-bar" style="flex-wrap:wrap;gap:10px">
+        <div class="batch-bar-meta">${installedAll.length > 0
+          ? (outdatedAll.length > 0
+            ? `<strong>${outdatedAll.length} mise(s) à jour publiée(s)</strong> prête(s) sur les machines joignables.`
+            : (upToDateCount > 0
+                ? "Tous les CLI avec version amont vérifiable (Codex, Claude, Gemini) sont à jour. Antigravity et Cursor ne publient pas de numéro amont vérifiable."
+                : "Impossible de vérifier les dernières versions amont pour le moment (hors ligne ou registre npm indisponible)."))
+          : "Pilotez la fédération, les coffres serveur tiers et le rechargement à chaud du registre."}</div>
         <div class="batch-bar-actions">
+          ${reloadBtnHtml}
           ${outdatedAll.length > 0
             ? `<button class="btn primary" type="button" id="batchUpdateOutdatedBtn">Tout mettre à jour (${outdatedAll.length})</button>`
             : ""}
-          <button class="btn subtle" type="button" id="batchUpdateAllInstalledBtn">Tout vérifier / mettre à jour (${installedAll.length})</button>
+          ${installedAll.length > 0
+            ? `<button class="btn subtle" type="button" id="batchUpdateAllInstalledBtn">Tout vérifier / mettre à jour (${installedAll.length})</button>`
+            : ""}
         </div>
         ${clientPills ? `<div style="flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:8px;border-top:1px solid var(--border)"><span class="row-sub" style="margin-right:4px">Par client (tous serveurs) :</span>${clientPills}</div>` : ""}
-      </div>`
-    : "";
+      </div>`;
 
   const blocks = machines.map((m) => {
     const dot = m.reachable ? (m.worker_state === "running" || m.is_local ? "ok" : "warn") : "err";
@@ -150,6 +154,21 @@ export function renderMachinesView(ctx) {
       </div>`;
     }).join("");
 
+    const modeBadge = m.deployment_mode_label
+      ? `<span class="badge${m.vault_configured ? " guarded" : ""}">${esc(m.deployment_mode_label)}</span>`
+      : "";
+    const vaultBar = m.vault_configured
+      ? `<div class="vault-bar">
+          <div><strong>Coffre serveur tiers</strong> · <span class="mono">${esc((m.vault_paths && m.vault_paths.skills_ram) || "/dev/shm")}</span></div>
+          <div class="vault-bar-actions">
+            <button class="btn subtle" type="button" data-vault-m="${esc(m.machine_id)}" data-vault-action="status">État</button>
+            <button class="btn primary" type="button" data-vault-m="${esc(m.machine_id)}" data-vault-action="unlock">Déverrouiller</button>
+            <button class="btn subtle" type="button" data-vault-m="${esc(m.machine_id)}" data-vault-action="sync_skills">Sync skills RAM</button>
+            <button class="btn danger" type="button" data-vault-m="${esc(m.machine_id)}" data-vault-action="lock">Verrouiller</button>
+          </div>
+        </div>`
+      : "";
+
     return `<section class="machine-block">
       <div class="machine-head">
         <div class="machine-title">
@@ -157,8 +176,9 @@ export function renderMachinesView(ctx) {
           <h2>${esc(m.machine_id)}</h2>
           <span class="machine-meta">${esc(metaParts.join(" · "))}</span>
         </div>
-        <div class="badges">${machineUpdateBtn}${workerBadge}${sshBtn}${removeBtn}</div>
+        <div class="badges">${machineUpdateBtn}${modeBadge}${workerBadge}${sshBtn}${removeBtn}</div>
       </div>
+      ${vaultBar}
       ${macNote}
       ${repairs ? `<div class="repair-bar">${repairs}</div>` : ""}
       <div class="table-card">${cliRows}</div>
@@ -227,6 +247,15 @@ export function renderMachinesView(ctx) {
       if (m && onRemoveMachine) onRemoveMachine(m);
     };
   }
+  const reloadBtn = document.getElementById("reloadRegistryBtn");
+  if (reloadBtn && onReloadRegistry) reloadBtn.onclick = () => onReloadRegistry();
+  for (const b of root.querySelectorAll("[data-vault-m]")) {
+    b.onclick = () => {
+      const m = byId.get(b.getAttribute("data-vault-m"));
+      const action = b.getAttribute("data-vault-action");
+      if (m && action && onVaultAction) onVaultAction(m, action);
+    };
+  }
   const addBtn = document.getElementById("primaryActionBtn");
-  if (addBtn) addBtn.onclick = () => onAddSsh();
+  if (addBtn) addBtn.onclick = () => (onAddServer ? onAddServer() : onAddSsh());
 }
