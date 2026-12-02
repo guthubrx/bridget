@@ -648,6 +648,15 @@ def main(argv: list[str] | None = None) -> int:
 
     ssh_map = parse_ssh_map(args.ssh_map)
     local_machine = args.local_machine or detect_local_machine_id()
+    if args.macos_bin and sys.platform == "darwin" and not args.dry_run:
+        sign_script = Path(__file__).resolve().parent / "macos_codesign.py"
+        if sign_script.is_file():
+            sign_res = subprocess.run(
+                [sys.executable, str(sign_script), str(args.macos_bin)],
+                check=False,
+            )
+            if sign_res.returncode != 0:
+                raise RuntimeError("Échec de la signature macOS stable avant déploiement.")
     linux_sha = sha256_file(args.linux_bin) if args.linux_bin else None
     macos_sha = sha256_file(args.macos_bin) if args.macos_bin else None
 

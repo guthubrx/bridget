@@ -1839,6 +1839,14 @@ def main():
                 if abi_res.returncode != 0:
                     raise RuntimeError(f"contrôle ABI Linux refusé : {abi_res.stderr.strip() or abi_res.stdout.strip()}")
             elif target.startswith("macos-"):
+                sign_script = src_dir / "scripts/macos_codesign.py"
+                if sign_script.is_file():
+                    sign_res = subprocess.run(
+                        [sys.executable, str(sign_script), str(binary_path)],
+                        capture_output=True, text=True, check=False, env=env,
+                    )
+                    if sign_res.returncode != 0:
+                        raise RuntimeError(f"signature macOS refusée : {sign_res.stderr.strip() or sign_res.stdout.strip()}")
                 cs_res = subprocess.run(
                     ["codesign", "--verify", "--strict", str(binary_path)],
                     capture_output=True, text=True, check=False, env=env,
@@ -2208,6 +2216,20 @@ def run_local_cargo(repo, cargo_args, discrete=False, lease_id=None):
         if renew_thread is not None:
             renew_thread.join(timeout=2)
         _release_lease_safely(lease_id)
+
+    if result.returncode == 0 and sys.platform == "darwin" and is_release_build_command(cargo_args):
+        target_dir_raw = explicit_target_dir(cargo_args) or os.environ.get("CARGO_TARGET_DIR")
+        target_dir = Path(target_dir_raw).expanduser() if target_dir_raw else (repo / "target")
+        built_bin = target_dir / "release" / "bridget"
+        sign_script = Path(__file__).resolve().parent / "macos_codesign.py"
+        if built_bin.is_file() and sign_script.is_file():
+            sign_res = subprocess.run(
+                [sys.executable, str(sign_script), str(built_bin)],
+                check=False,
+            )
+            if sign_res.returncode != 0:
+                log("Échec de la signature macOS stable sur le binaire release.")
+                return sign_res.returncode
 
     maint_errors.extend(maintain_build_caches(repo, cargo_args))
     if maint_errors:
