@@ -50,13 +50,32 @@ class RoutesCiblees(unittest.TestCase):
 
     def test_target_survives_unrelated_transport_before_or_after(self):
         for names in [['offline', 'target-link'], ['target-link', 'offline']]:
-            for code in ['project_preparation_process_failed', 'project_preparation_ssh_inspect_timeout']:
+            for code in [
+                'project_preparation_process_failed',
+                'project_preparation_ssh_inspect_timeout',
+                'project_preparation_registry_missing',
+                'project_preparation_remote_failed',
+            ]:
                 with self.subTest(names=names, code=code):
                     answer, error, calls, published = self.run_prepare(names, {'offline': prep.Refused(code)})
                     self.assertIsNone(error)
                     self.assertEqual(answer['project_id'], 'project')
                     self.assertEqual([link for link, operation in calls if operation == 'prepare'], ['target-link'])
                     self.assertEqual(published, 1)
+
+    def test_no_attested_target_preserves_registry_missing(self):
+        missing = prep.Refused('project_preparation_registry_missing')
+        answer, error, calls, published = self.run_prepare(
+            ['no-registry', 'foreign'],
+            {
+                'no-registry': missing,
+                'foreign': prep.Refused('project_preparation_machine_mismatch'),
+            },
+        )
+        self.assertIsNone(answer)
+        self.assertIs(error, missing)
+        self.assertFalse(any(operation == 'prepare' for _, operation in calls))
+        self.assertEqual(published, 0)
 
     def test_no_attested_target_preserves_original_failure(self):
         original = prep.Refused('project_preparation_process_failed', dict(operation='inspect', exit_code=255, stderr_signature='unobserved'))

@@ -135,6 +135,31 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "La préparation a répondu sans transmettre de correspondance utilisable au maître. Ce refus concerne cette admission ; l'identité et le projet ne sont pas déclarés inconnus. Le responsable Bridget doit vérifier les images chargées et le retour du contexte natif de préparation. Conserver la clé et l'enveloppe ; lire l'admission durable avant une reprise, sans mission de remplacement. Les autres travaux autorisés suivent leur propre état. Si la maintenance nécessaire n'est pas autorisée, demander seulement l'accord pour charger cette correction.",
             None,
         ),
+        "project_preparation_registry_missing" => (
+            "Faire vérifier le fichier registre du worker cible et les liaisons SSH de fédération actives sur la machine source.",
+            "L'inspection de préparation n'a trouvé aucun registre local lisible pour cette machine cible (ni via le processus worker actif, ni dans ~/.config/bridget/agents.json, ni dans le dossier distant de la liaison). Le responsable Bridget doit vérifier le chemin --registry-file du worker cible ainsi que les liaisons de fédération déclarées sur la machine source, sans modifier un autre projet. Conserver la clé et l'enveloppe ; lire detail.admission avant toute reprise. Ce refus concerne cette admission ; les autres travaux autorisés suivent leur propre état.",
+            None,
+        ),
+        "project_preparation_registry_ambiguous" => (
+            "Faire vérifier qu'un seul processus worker et un seul registre répondent pour cette machine cible.",
+            "Plusieurs processus worker locaux correspondent à la même identité cible avec des fichiers registres différents. Le responsable Bridget doit arrêter le doublon et aligner l'unique registre autorisé sur la cible. Conserver la clé et lire detail.admission avant toute reprise.",
+            None,
+        ),
+        "project_preparation_link_unavailable" => (
+            "Faire vérifier qu'une unique liaison SSH de fédération active atteint bien la machine cible.",
+            "Aucune liaison SSH de fédération n'a attesté cette machine cible, ou plusieurs liaisons distinctes ont revendiqué la même identité. Le responsable Bridget doit vérifier les liaisons dans ~/.local/share/bridget-federation sur la machine source (état, cible, absence de doublon). Conserver la clé et lire detail.admission avant toute reprise.",
+            None,
+        ),
+        "project_preparation_ssh_inspect_timeout" | "project_preparation_ssh_prepare_timeout" => (
+            "Faire vérifier la réactivité SSH et Git de la machine cible avant de relancer sous une nouvelle clé.",
+            "La préparation du projet par SSH a dépassé son délai maximal lors de l'inspection ou du transfert vers la cible. Ce refus ne prouve pas une panne globale. Le responsable Bridget doit contrôler la liaison SSH et la charge disque/Git de la cible, puis relire detail.admission avant toute reprise.",
+            None,
+        ),
+        "project_preparation_remote_failed" => (
+            "Faire lire la sortie d'erreur du worker source à l'heure de ce refus pour qualifier l'échec distant.",
+            "Le script distant de préparation a renvoyé un échec sans code plus spécifique. Le responsable Bridget doit vérifier le journal du worker source et l'état du dossier cible, sans supprimer un dépôt existant. Conserver la clé et lire detail.admission avant toute reprise.",
+            None,
+        ),
         "expected_base_commit_required" => (
             "Fournissez expected_base_commit : le SHA Git source complet manque.",
             "Dans cwd sur la machine du parent, lire le commit résolu : HEAD en shared, workspace.base_ref (HEAD si absent) en worktree. Donner le SHA complet de 40 caractères sans changer la version demandée. Le champ est requis dans un dépôt Git et pour compilation/worktree ; hors Git en general/shared seulement il peut être omis. Consulter detail.admission avant correction de l’enveloppe : une demande en cours ou d’issue inconnue ne doit pas être dupliquée ; un refus durable ne se rouvre pas au rejeu.",
@@ -425,6 +450,12 @@ mod tests {
             "project_preparation_commit_missing",
             "project_preparation_mapping_changed",
             "project_preparation_checkout_incomplete",
+            "project_preparation_registry_missing",
+            "project_preparation_registry_ambiguous",
+            "project_preparation_link_unavailable",
+            "project_preparation_ssh_inspect_timeout",
+            "project_preparation_ssh_prepare_timeout",
+            "project_preparation_remote_failed",
         ] {
             let v = refusal(code).unwrap_or_else(|| panic!("guidage manquant pour {code}"));
             assert_eq!(v["code"], code);
