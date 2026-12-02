@@ -12684,3 +12684,92 @@ fn held_bootstrap_allows_parallel_prepare_up_to_cap_and_rejects_same_command_or_
         Ok(())
     );
 }
+
+#[test]
+fn spec405_collect_prunes_expired_managed_stderr_and_orphan_workspaces() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    create_private_dir(&state).unwrap();
+    let store = WorkerStore::open(&state.canonicalize().unwrap().join("store"), worker()).unwrap();
+
+    // Créer un diagnostic managed-stderr orphelin + un reçu workspace ordinaire orphelin.
+    let orphan_stderr = store.root.join("managed-stderr/orphan-child-405/run");
+    fs::create_dir_all(&orphan_stderr).unwrap();
+    fs::set_permissions(
+        store.root.join("managed-stderr"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(
+        store.root.join("managed-stderr/orphan-child-405"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(&orphan_stderr, fs::Permissions::from_mode(0o700)).unwrap();
+    let log = orphan_stderr.join("stderr.log");
+    fs::write(&log, b"old diagnostic").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut orphan_cmd = command();
+    orphan_cmd.command_id = uuid::Uuid::new_v4().to_string();
+    orphan_cmd.task_id = orphan_cmd.command_id.clone();
+    orphan_cmd.instance_id.clear();
+    orphan_cmd.generation = 0;
+    let ws_path = store.workspace_path(&orphan_cmd);
+    let receipt = WorkspacePreparationReceipt {
+        version: STORE_VERSION,
+        worker: worker(),
+        command: orphan_cmd,
+        prepare_digest: digest_bytes(b"prep-405"),
+        fenced_previous: None,
+        record: None,
+        commit_view: None,
+    };
+    write_json(&ws_path, &receipt).unwrap();
+
+    // Avant expiration (now = worker_now()) : rien n'est purgé.
+    store.collect(worker_now()).unwrap();
+    assert!(store.root.join("managed-stderr/orphan-child-405").exists());
+    assert!(ws_path.exists());
+
+    // Après WORKER_RECEIPT_RETENTION_SECS : les deux orphelins expirés sont purgés.
+    store
+        .collect(worker_now() + WORKER_RECEIPT_RETENTION_SECS + 10)
+        .unwrap();
+    assert!(!store.root.join("managed-stderr/orphan-child-405").exists());
+    assert!(!ws_path.exists());
+    assert!(store.inventory().is_ok());
+}
+
+#[test]
+fn spec405_open_never_quarantines_healthy_store_on_quota_overflow() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state");
+    create_private_dir(&state).unwrap();
+    let store_root = state.canonicalize().unwrap().join("store");
+    let store = WorkerStore::open(&store_root, worker()).unwrap();
+    let enrolled = store.enrollment.clone();
+    drop(store);
+
+    // Simule un dépassement de quota (fichier épars > MAX_WORKER_STORE_BYTES) dans un magasin sain.
+    let bloat = store_root.join("quota-bloat.bin");
+    let f = File::create(&bloat).unwrap();
+    fs::set_permissions(&bloat, fs::Permissions::from_mode(0o600)).unwrap();
+    f.set_len(MAX_WORKER_STORE_BYTES as u64 + 1024).unwrap();
+    drop(f);
+
+    let err = WorkerStore::open(&store_root, worker()).err().unwrap();
+    assert!(matches!(err, WorkerStoreError::Quota));
+    let record: Enrollment = read_optional(&enrolled, MAX_METADATA_BYTES)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !record.quarantined,
+        "un dépassement de quota ne doit jamais placer le magasin en quarantaine"
+    );
+
+    // Une fois la capacité libérée, open() réussit immédiatement sans reprise manuelle.
+    fs::remove_file(&bloat).unwrap();
+    let reopened = WorkerStore::open(&store_root, worker()).unwrap();
+    assert!(reopened.inventory().is_ok());
+}

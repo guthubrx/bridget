@@ -993,9 +993,23 @@ impl WorkerStore {
         store.health()?;
         // Lit et valide les reçus au redémarrage. Aucun état ne vaut autorisation
         // de reconstruire le pipe RELEASE ou de recréer un bootstrap.
-        if store.inventory().is_err() {
-            store.quarantine()?;
-            return Err(WorkerStoreError::Quarantined);
+        match store.inventory() {
+            Ok(_) => {}
+            Err(WorkerStoreError::Quota) => {
+                // Un dépassement de capacité n'est pas une corruption : purger d'abord
+                // les diagnostics stderr expirés non référencés, sans jamais placer
+                // un magasin sain en quarantaine permanente.
+                let referenced_children = store
+                    .command_receipts()
+                    .map(|cmds| cmds.into_iter().filter_map(|c| c.child_id).collect())
+                    .unwrap_or_default();
+                let _ = store.prune_expired_managed_stderr(worker_now(), &referenced_children);
+                store.inventory()?;
+            }
+            Err(_) => {
+                store.quarantine()?;
+                return Err(WorkerStoreError::Quarantined);
+            }
         }
         Ok(store)
     }
@@ -1747,6 +1761,8 @@ impl WorkerStore {
             .iter()
             .map(|slot| command_key(&slot.slot.identity.command))
             .collect();
+        let mut remaining_command_ids = HashSet::new();
+        let mut remaining_child_ids = HashSet::new();
         for command in commands {
             if matches!(
                 command.phase,
@@ -1770,11 +1786,135 @@ impl WorkerStore {
                 }
                 fs::remove_file(self.command_path(&command.identity))?;
                 File::open(self.root.join("commands"))?.sync_all()?;
+                if let Some(child_id) = command.child_id.as_deref() {
+                    let stderr_dir = self.root.join("managed-stderr").join(child_id);
+                    if fs::symlink_metadata(&stderr_dir).is_ok_and(|meta| meta.is_dir()) {
+                        let _ = fs::remove_dir_all(&stderr_dir);
+                    }
+                }
                 mutated = true;
+            } else {
+                remaining_command_ids.insert(command.identity.command_id);
+                if let Some(child_id) = command.child_id {
+                    remaining_child_ids.insert(child_id);
+                }
             }
+        }
+        if self.prune_expired_managed_stderr(now, &remaining_child_ids)? > 0 {
+            mutated = true;
+        }
+        if self.prune_expired_workspaces(now, &remaining_command_ids, &retained_views)? > 0 {
+            mutated = true;
         }
         if mutated {
             self.bump_mutation();
+        }
+        Ok(removed)
+    }
+
+    fn prune_expired_managed_stderr(
+        &self,
+        now: i64,
+        referenced_children: &HashSet<String>,
+    ) -> Result<usize, WorkerStoreError> {
+        let dir = self.root.join("managed-stderr");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let mut removed = 0usize;
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if referenced_children.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let Some(mtime) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+            else {
+                continue;
+            };
+            if now.saturating_sub(mtime) >= WORKER_RECEIPT_RETENTION_SECS {
+                fs::remove_dir_all(&path)?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            File::open(&dir)?.sync_all()?;
+        }
+        Ok(removed)
+    }
+
+    fn prune_expired_workspaces(
+        &self,
+        now: i64,
+        remaining_command_ids: &HashSet<String>,
+        retained_views: &HashSet<String>,
+    ) -> Result<usize, WorkerStoreError> {
+        let dir = self.root.join("workspaces");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let mut removed = 0usize;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(mtime) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+            else {
+                continue;
+            };
+            if now.saturating_sub(mtime) < WORKER_RECEIPT_RETENTION_SECS {
+                continue;
+            }
+            let Some(receipt): Option<WorkspacePreparationReceipt> =
+                read_optional(&path, MAX_METADATA_BYTES)?
+            else {
+                continue;
+            };
+            if receipt.commit_view.is_some()
+                || remaining_command_ids.contains(&receipt.command.command_id)
+                || retained_views.contains(&receipt.command.task_id)
+                || fs::symlink_metadata(proof::bind_path(&self.root, &receipt.command)).is_ok()
+            {
+                continue;
+            }
+            fs::remove_file(&path)?;
+            removed += 1;
+        }
+        if removed > 0 {
+            File::open(&dir)?.sync_all()?;
         }
         Ok(removed)
     }
@@ -4315,7 +4455,7 @@ fn private_tree_bytes_bounded(
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         *count = count.saturating_add(1);
-        if *count > MAX_WORKER_STORE_ENTRIES * 4 + 8 {
+        if *count > MAX_WORKER_STORE_ENTRIES * 16 + 64 {
             return Err(WorkerStoreError::Quota);
         }
         let metadata = fs::symlink_metadata(entry.path())?;

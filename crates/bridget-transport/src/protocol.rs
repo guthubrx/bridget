@@ -2956,7 +2956,7 @@ pub const MAX_WORKER_RESULT_BODY_BYTES: usize = 262_144;
 // 16 Mio plafonnaient un worker vide à sept résultats réservés. Le budget
 // partagé reste borné et compte aussi l'historique, les vues et les orphelins.
 pub const MAX_WORKER_STORE_BYTES: usize = 2 * 1024 * 1024 * 1024;
-pub const MAX_WORKER_STORE_ENTRIES: usize = 4096;
+pub const MAX_WORKER_STORE_ENTRIES: usize = 16_384;
 pub const WORKER_PREPARE_TTL_SECS: i64 = 30;
 pub const WORKER_RELEASE_TTL_SECS: i64 = 5;
 /// Fenêtre négociée172 : revalidation native et réservation après Ready.
