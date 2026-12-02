@@ -6365,6 +6365,7 @@ enum GraphLaunchJob {
         idx: usize,
         tier: u8,
         iteration: u8,
+        launch_key: String,
         delegation: AutoDelegateV2,
         producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
         auto_orthogonal: bool,
@@ -6481,6 +6482,34 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             continue;
                         }
                         let mut delegation = graph.steps[idx].delegation.clone();
+                        // Reprise après redémarrage entre persistance `native_delegations` et mise à jour graphe :
+                        // adopter la tâche déjà créée pour `(owner, request_id)` sans ré-admission ni double budget.
+                        if let Ok(Some(tid)) = st
+                            .delegation_store
+                            .find_task_id_by_owner_and_request_id(&graph.owner, &delegation.request_id)
+                        {
+                            st.graph_launching_steps.remove(&launch_key);
+                            let suppress = graph.notify_policy
+                                == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                            graph.steps[idx].state = "running".into();
+                            graph.steps[idx].task_id = Some(tid.clone());
+                            graph.steps[idx].started_at.get_or_insert(now);
+                            if let Some(cs_mut) = graph.steps[idx].convergence_state.as_mut() {
+                                cs_mut.phase = "producing".into();
+                                cs_mut.producer_task_id = Some(tid.clone());
+                                if let Some(iter_rec) = cs_mut.iterations.last_mut() {
+                                    iter_rec.producer_task_id = Some(tid.clone());
+                                }
+                            }
+                            let _ = st.delegation_store.bind_graph_step_task(
+                                &tid,
+                                &graph.graph_id,
+                                &step_id,
+                                suppress,
+                            );
+                            dirty = true;
+                            continue;
+                        }
                         let mut producer_source = None;
                         if let Some(parent_id) = graph.steps[idx].base_from_step.clone() {
                             match resolve_step_base_from_parent(
@@ -6779,6 +6808,41 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             continue;
                         }
                         let mut verify_del = conv.verify.clone();
+                        verify_del.request_id = convergence_step_request_id(
+                            &graph.request_id,
+                            &step_id,
+                            cs.escalation_tier,
+                            cs.current_iteration,
+                            &verify_phase_tag,
+                        );
+                        // Reprise idempotente après redémarrage du coordinateur entre INSERT dans
+                        // `native_delegations` et UPDATE de `native_delegation_graphs` : adopter la
+                        // tâche vérificateur déjà persistée sans ré-admission (`envelope_mismatch`).
+                        if let Ok(Some(tid)) = st
+                            .delegation_store
+                            .find_task_id_by_owner_and_request_id(&graph.owner, &verify_del.request_id)
+                        {
+                            st.graph_launching_steps.remove(&launch_key);
+                            let suppress = graph.notify_policy
+                                == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                            graph.steps[idx].task_id = Some(tid.clone());
+                            if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut() {
+                                state_mut.phase = "verifying".into();
+                                state_mut.verifier_task_id = Some(tid.clone());
+                                state_mut.verifier_retry_after = None;
+                                if let Some(iter_rec) = state_mut.iterations.last_mut() {
+                                    iter_rec.verifier_task_id = Some(tid.clone());
+                                }
+                            }
+                            let _ = st.delegation_store.bind_graph_step_task(
+                                &tid,
+                                &graph.graph_id,
+                                &step_id,
+                                suppress,
+                            );
+                            dirty = true;
+                            continue;
+                        }
                         let verify_is_frontier = step_is_frontier_launch(None, 0, &verify_del);
                         if let Err(reason) = check_graph_budget(&graph, verify_is_frontier, now) {
                             st.graph_launching_steps.remove(&launch_key);
@@ -6787,13 +6851,6 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             continue;
                         }
                         consume_graph_budget(&mut graph, verify_is_frontier);
-                        verify_del.request_id = convergence_step_request_id(
-                            &graph.request_id,
-                            &step_id,
-                            cs.escalation_tier,
-                            cs.current_iteration,
-                            &verify_phase_tag,
-                        );
                         prepare_convergence_verify_delegation(
                             &graph.steps[idx].delegation,
                             graph.steps[idx].origin_base_commit.as_deref(),
@@ -6887,6 +6944,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             idx,
                             tier: cs.escalation_tier,
                             iteration: cs.current_iteration,
+                            launch_key,
                             delegation: verify_del,
                             producer_source,
                             auto_orthogonal,
@@ -6897,6 +6955,38 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             graph.graph_id, step_id, cs.escalation_tier, cs.current_iteration
                         );
                         if !st.graph_launching_steps.insert(launch_key.clone()) {
+                            continue;
+                        }
+                        let fallback_req_id = convergence_step_request_id(
+                            &graph.request_id,
+                            &step_id,
+                            cs.escalation_tier,
+                            cs.current_iteration,
+                            "produce-new",
+                        );
+                        if let Ok(Some(tid)) = st
+                            .delegation_store
+                            .find_task_id_by_owner_and_request_id(&graph.owner, &fallback_req_id)
+                        {
+                            st.graph_launching_steps.remove(&launch_key);
+                            let suppress = graph.notify_policy
+                                == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                            graph.steps[idx].task_id = Some(tid.clone());
+                            if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut() {
+                                state_mut.phase = "producing".into();
+                                state_mut.producer_task_id = Some(tid.clone());
+                                state_mut.producer_expected_round = 1;
+                                if let Some(iter_rec) = state_mut.iterations.last_mut() {
+                                    iter_rec.producer_task_id = Some(tid.clone());
+                                }
+                            }
+                            let _ = st.delegation_store.bind_graph_step_task(
+                                &tid,
+                                &graph.graph_id,
+                                &step_id,
+                                suppress,
+                            );
+                            dirty = true;
                             continue;
                         }
                         let produce_is_frontier = step_is_frontier_launch(
@@ -7352,14 +7442,39 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         dirty = true;
                                         continue;
                                     }
-                                    consume_graph_budget(&mut graph, verify_is_frontier);
-                                    verify_del.request_id = convergence_step_request_id(
+                                    let cand_verify_req_id = convergence_step_request_id(
                                         &graph.request_id,
                                         &step_id,
                                         1,
                                         cs.current_iteration,
                                         &format!("cand{cid}-ver"),
                                     );
+                                    if let Ok(Some(tid)) = st
+                                        .delegation_store
+                                        .find_task_id_by_owner_and_request_id(&graph.owner, &cand_verify_req_id)
+                                    {
+                                        st.graph_launching_steps.remove(&launch_key);
+                                        let suppress = graph.notify_policy
+                                            == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                                        if let Some(cs_mut) =
+                                            graph.steps[idx].convergence_state.as_mut()
+                                            && let Some(c_mut) =
+                                                cs_mut.escalation_candidates.get_mut(c_idx)
+                                        {
+                                            c_mut.phase = "verifying".into();
+                                            c_mut.verifier_task_id = Some(tid.clone());
+                                        }
+                                        let _ = st.delegation_store.bind_graph_step_task(
+                                            &tid,
+                                            &graph.graph_id,
+                                            &step_id,
+                                            suppress,
+                                        );
+                                        dirty = true;
+                                        continue;
+                                    }
+                                    consume_graph_budget(&mut graph, verify_is_frontier);
+                                    verify_del.request_id = cand_verify_req_id;
                                     prepare_convergence_verify_delegation(
                                         &graph.steps[idx].delegation,
                                         graph.steps[idx].origin_base_commit.as_deref(),
@@ -7660,19 +7775,19 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 idx,
                 tier,
                 iteration,
+                launch_key,
                 mut delegation,
                 producer_source,
                 auto_orthogonal,
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
+                let verify_req_id = delegation.request_id.clone();
                 let suppress =
                     graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
                 let _ = thread::Builder::new()
                     .name(format!("bridget-graph-verify-{}", &step_id))
                     .spawn(move || {
-                        let launch_key =
-                            format!("{graph_id}:{step_id}:verify:t{tier}:i{iteration}");
                         let _key_guard = LaunchKeyGuard {
                             state: Arc::clone(&state_bg),
                             key: launch_key.clone(),
@@ -7774,27 +7889,54 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         .as_str()
                                         .or_else(|| result["error"].as_str())
                                         .unwrap_or("verifier_admission_refused");
-                                    let msg = result["message"].as_str().unwrap_or(code);
-                                    let hint = if code == "expected_base_commit_mismatch"
-                                        || code == "base_commit_not_found"
-                                        || code == "workspace_base_unavailable"
+                                    // Filet de sécurité : si une course ou un redémarrage a déjà créé la
+                                    // tâche pour `(owner, verify_req_id)`, l'adopter au lieu de tuer le graphe.
+                                    if code == "envelope_mismatch"
+                                        && let Ok(Some(task_id)) = st
+                                            .delegation_store
+                                            .find_task_id_by_owner_and_request_id(
+                                                &current.owner,
+                                                &verify_req_id,
+                                            )
                                     {
-                                        " Conseil : laissez verify.machine_id vide ou alignez-le sur la machine du producteur (avec strategy='commit_view') ; si une autre machine est exigée, poussez d'abord le commit du producteur dans le dépôt source."
+                                        current.steps[pos].task_id = Some(task_id.clone());
+                                        if let Some(cs) =
+                                            current.steps[pos].convergence_state.as_mut()
+                                        {
+                                            cs.phase = "verifying".into();
+                                            cs.verifier_task_id = Some(task_id.clone());
+                                            cs.verifier_retry_after = None;
+                                            if let Some(iter_rec) = cs.iterations.last_mut() {
+                                                iter_rec.verifier_task_id = Some(task_id.clone());
+                                            }
+                                        }
+                                        let _ = st.delegation_store.bind_graph_step_task(
+                                            &task_id, &graph_id, &step_id, suppress,
+                                        );
                                     } else {
-                                        ""
-                                    };
-                                    current.steps[pos].state = "failed".into();
-                                    current.steps[pos].error = Some(
-                                        format!("convergence_verify_failed:{code}: {msg}{hint}")
-                                            .chars()
-                                            .take(640)
-                                            .collect(),
-                                    );
-                                    current.steps[pos].finished_at = Some(now);
-                                    if let Some(cs) = current.steps[pos].convergence_state.as_mut()
-                                    {
-                                        cs.phase = "done".into();
-                                        cs.outcome = Some("failed".into());
+                                        let msg = result["message"].as_str().unwrap_or(code);
+                                        let hint = if code == "expected_base_commit_mismatch"
+                                            || code == "base_commit_not_found"
+                                            || code == "workspace_base_unavailable"
+                                        {
+                                            " Conseil : laissez verify.machine_id vide ou alignez-le sur la machine du producteur (avec strategy='commit_view') ; si une autre machine est exigée, poussez d'abord le commit du producteur dans le dépôt source."
+                                        } else {
+                                            ""
+                                        };
+                                        current.steps[pos].state = "failed".into();
+                                        current.steps[pos].error = Some(
+                                            format!("convergence_verify_failed:{code}: {msg}{hint}")
+                                                .chars()
+                                                .take(640)
+                                                .collect(),
+                                        );
+                                        current.steps[pos].finished_at = Some(now);
+                                        if let Some(cs) =
+                                            current.steps[pos].convergence_state.as_mut()
+                                        {
+                                            cs.phase = "done".into();
+                                            cs.outcome = Some("failed".into());
+                                        }
                                     }
                                 }
                                 other => {
@@ -12354,5 +12496,83 @@ mod tests {
         )));
         assert!(!is_transient_verifier_start_failure(None));
         assert_eq!(MAX_VERIFIER_START_RETRIES, 2);
+    }
+
+    #[test]
+    fn spec405_find_by_owner_and_request_id_isolates_owner_and_adopts_i2_verify() {
+        let dir = std::env::temp_dir().join(format!("bridget-405-adopt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = DelegationStore::open(&dir.join("bridget.db")).unwrap();
+
+        let i1 = convergence_step_request_id("graph-val", "lot1", 0, 1, "verify");
+        let i2 = convergence_step_request_id("graph-val", "lot1", 0, 2, "verify");
+        assert_ne!(i1, i2);
+
+        let owner_a = "0caf843a-96fa-49b3-9bac-d4af07097d19";
+        let owner_b = "11111111-2222-3333-4444-555555555555";
+        let task_id = "8043387f-58b9-4292-88d5-fed3f9693fb8";
+        let dummy_payload = serde_json::json!({
+            "task_id": task_id,
+            "root_owner_agent_id": owner_a,
+            "parent_task_id": null,
+            "updated_at": 1_800_000_000,
+            "started_at": null,
+            "completed_at": null,
+            "owner": owner_a,
+            "owner_instance": "inst-a",
+            "origin_owner_instance": "inst-a",
+            "parent_execution_id": null,
+            "request": {
+                "operation": "delegate",
+                "machine_id": "cartae",
+                "request_id": i2,
+                "agent_type": "claude",
+                "model": "claude-opus-5-5",
+                "task": "verify"
+            },
+            "state": "queued",
+            "definition": {
+                "command": "claude",
+                "args": [],
+                "protocol": "claude_stream_json",
+                "digest": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "mission": "m-405-adopt",
+            "child": "child-405-adopt",
+            "created_at": 1_800_000_000
+        });
+        // Vérifier directement l'index `native_delegations_owner_request` via SQL.
+        let conn = rusqlite::Connection::open(dir.join("bridget.db")).unwrap();
+        conn.execute(
+            "INSERT INTO native_delegations (task_id, owner_instance, request_id, canonical, payload, bridget_build_id) VALUES (?1, ?2, ?3, X'00', ?4, '')",
+            rusqlite::params![task_id, "inst-a", i2, dummy_payload.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Mauvais owner -> None (aucune fuite cross-owner).
+        assert!(
+            store
+                .find_task_id_by_owner_and_request_id(owner_b, &i2)
+                .unwrap()
+                .is_none()
+        );
+        // Mauvaise itération -> None.
+        assert!(
+            store
+                .find_task_id_by_owner_and_request_id(owner_a, &i1)
+                .unwrap()
+                .is_none()
+        );
+        // Bon (owner, i2) -> retrouve exactement la tâche persistée avant redémarrage !
+        assert_eq!(
+            store
+                .find_task_id_by_owner_and_request_id(owner_a, &i2)
+                .unwrap()
+                .as_deref(),
+            Some(task_id)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

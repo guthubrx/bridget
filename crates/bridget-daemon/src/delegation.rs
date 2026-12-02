@@ -2834,6 +2834,24 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             .transpose()
     }
 
+    /// Recherche exacte du `task_id` par `(owner, request_id)` via l'index unique
+    /// `native_delegations_owner_request` (O(log N), sans désérialisation du payload),
+    /// utilisée pour adopter une tâche déjà persistée avant un redémarrage du coordinateur.
+    pub fn find_task_id_by_owner_and_request_id(
+        &self,
+        owner: &str,
+        request_id: &str,
+    ) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT task_id FROM native_delegations WHERE json_extract(payload,'$.owner')=?1 AND request_id=?2",
+                [owner, request_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())
+    }
+
     /// Recherche par préfixe d'identifiant de tâche (bornée, sans wildcard LIKE).
     pub fn find_tasks_by_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<Task>, String> {
         if prefix.is_empty() || limit == 0 {
