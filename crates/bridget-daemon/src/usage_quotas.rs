@@ -279,12 +279,21 @@ pub(crate) fn yield_inputs_for_connections(
 
     for (cid, machine_id, profile_dir) in candidate_connections {
         let target_profile = normalized_profile_key(profile_dir.as_deref());
-        let matched = cache.entries.values().find(|entry| {
-            entry.engine.to_ascii_lowercase() == target_engine
-                && (entry.connection_id.as_deref() == Some(cid.as_str())
-                    || (entry.machine_id == *machine_id
-                        && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile))
-        });
+        // Priorité absolue à la correspondance exacte `connection_id` avant le repli `(machine_id, profile_dir)`.
+        let matched = cache
+            .entries
+            .values()
+            .find(|entry| {
+                entry.engine.to_ascii_lowercase() == target_engine
+                    && entry.connection_id.as_deref() == Some(cid.as_str())
+            })
+            .or_else(|| {
+                cache.entries.values().find(|entry| {
+                    entry.engine.to_ascii_lowercase() == target_engine
+                        && entry.machine_id == *machine_id
+                        && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile
+                })
+            });
 
         let account_key = matched
             .and_then(|e| {
@@ -293,7 +302,7 @@ pub(crate) fn yield_inputs_for_connections(
                     .or(e.account_id.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                    .map(|s| s.to_ascii_lowercase())
             })
             .unwrap_or_else(|| cid.clone());
 
@@ -331,6 +340,7 @@ pub(crate) fn yield_inputs_for_connections(
                 logged_in: matched.and_then(|e| e.logged_in).unwrap_or(true),
                 enabled: true,
                 plan_type: matched.and_then(|e| e.plan_type.clone()),
+                monthly_price: None,
                 credits_unlimited: matched.is_some_and(|e| e.credits_unlimited),
                 manual_resets_available: matched.and_then(|e| e.manual_resets_available).unwrap_or(0),
                 manual_reset_expirations: matched

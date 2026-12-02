@@ -2657,8 +2657,12 @@ fn observe_routing_candidates_for_project(
 
 /// Contexte léger d'arbitrage multi-comptes (Lot 2) et paliers qualité (Lot 3).
 struct RoutingYieldContext {
-    /// Rang intra-fournisseur par `(engine, connection_id)` (0 = meilleur compte).
-    intra_ranks: HashMap<(String, String), usize>,
+    /// Rang intra-fournisseur par `(engine, pool, connection_id)` (0 = meilleur compte sur ce pool).
+    intra_ranks: HashMap<(String, String, String), usize>,
+    /// Score « Zéro gâchis » (`0..=1000`) par `(engine, pool, connection_id)` pour l'arbitrage inter-fournisseurs.
+    yield_scores: HashMap<(String, String, String), u16>,
+    /// Active le bonus inter-fournisseurs uniquement lorsque le moteur n'est pas imposé.
+    cross_provider_enabled: bool,
     /// Rang de palier protégé par `(engine, model)` en auto-délégation ouverte (0 = autorisé au palier requis, 1 = garde-fou empirique suspendu, 2 = sous-palier interdit au vidage).
     tier_ranks: HashMap<(String, String), u8>,
     /// Derniers choix calculés par `(engine, pool)` pour persistance throttlée de l'hystérésis.
@@ -2693,14 +2697,19 @@ fn build_routing_yield_context(
     };
 
     let mut intra_ranks = HashMap::new();
+    let mut yield_scores = HashMap::new();
     let mut top_choices = Vec::new();
     let mut tier_ranks = HashMap::new();
+    let cross_provider_enabled = request.engine.is_none();
 
-    // Lot 2 : Arbitrage intra-fournisseur dès qu'au moins 2 connexions coexistent pour un moteur.
+    // Lot 2 : Arbitrage « Zéro gâchis » par `(engine, pool)` (ex. `gemini` et `3p` séparés sur Antigravity)
+    // + scores inter-fournisseurs quand le moteur est libre.
     if let Some(cache_path) = usage_cache_path.as_deref() {
         let mut by_engine: HashMap<String, Vec<(String, String, Option<String>)>> = HashMap::new();
+        let mut pools_by_engine: HashMap<String, Vec<&'static str>> = HashMap::new();
         for c in &plan.candidates {
-            let entry = by_engine.entry(c.engine.to_ascii_lowercase()).or_default();
+            let eng = c.engine.to_ascii_lowercase();
+            let entry = by_engine.entry(eng.clone()).or_default();
             if !entry.iter().any(|(cid, _, _)| cid == &c.connection_id) {
                 entry.push((
                     c.connection_id.clone(),
@@ -2708,31 +2717,37 @@ fn build_routing_yield_context(
                     profile_dirs.get(&c.connection_id).cloned().flatten(),
                 ));
             }
+            let pool = crate::account_yield::pool_for_model(&eng, Some(c.model.as_str()));
+            let pentry = pools_by_engine.entry(eng).or_default();
+            if !pentry.contains(&pool) {
+                pentry.push(pool);
+            }
         }
+        let distinct_engines = by_engine.len();
         for (eng, conns) in by_engine {
-            if conns.len() < 2 {
+            if conns.len() < 2 && (!cross_provider_enabled || distinct_engines < 2) {
                 continue;
             }
-            let sample_model = request.model.as_deref().or_else(|| {
-                plan.candidates
-                    .iter()
-                    .find(|c| c.engine.eq_ignore_ascii_case(&eng))
-                    .map(|c| c.model.as_str())
-            });
-            let pool = crate::account_yield::pool_for_model(&eng, sample_model).to_string();
-            let (ranks, choice) = crate::account_yield::routing_priority_for_connections(
+            let pools = pools_by_engine
+                .get(&eng)
+                .map(Vec::as_slice)
+                .unwrap_or(&["default"]);
+            let res = crate::account_yield::routing_yield_for_connections(
                 cache_path,
                 &arb_path,
                 &eng,
-                sample_model,
+                pools,
                 &conns,
                 now,
             );
-            for (cid, rank) in ranks {
-                intra_ranks.insert((eng.clone(), cid), rank);
+            for ((pool, cid), rank) in res.intra_ranks {
+                intra_ranks.insert((eng.clone(), pool, cid), rank);
             }
-            if let Some(ch) = choice {
-                top_choices.push((eng, pool, ch));
+            for ((pool, cid), yscore) in res.yield_scores {
+                yield_scores.insert((eng.clone(), pool, cid), yscore);
+            }
+            for (pool, ch) in res.top_choices {
+                top_choices.push((eng.clone(), pool, ch));
             }
         }
     }
@@ -2773,11 +2788,13 @@ fn build_routing_yield_context(
         }
     }
 
-    if intra_ranks.is_empty() && tier_ranks.is_empty() {
+    if intra_ranks.is_empty() && yield_scores.is_empty() && tier_ranks.is_empty() {
         return None;
     }
     Some(RoutingYieldContext {
         intra_ranks,
+        yield_scores,
+        cross_provider_enabled,
         tier_ranks,
         arbitrage_path: Some(arb_path),
         top_choices,
@@ -3074,16 +3091,31 @@ fn score_routing_candidates_with_yield(
                     .copied()
             })
             .unwrap_or(0);
-        // 2. Lot 2 : rang d'arbitrage intra-fournisseur « Zéro gâchis » (0 = compte optimal, pénalité 2000/rang).
-        // Quand un seul compte existe par moteur, intra_rank = 0 et le tri reste identique à `score`.
+        // 2. Lot 2 : rang d'arbitrage intra-fournisseur « Zéro gâchis » par `(engine, pool)`
+        //    (0 = compte optimal sur ce pool, pénalité 2000/rang) + bonus inter-fournisseurs borné
+        //    (`0..3000`, soit 0..30 pts machine) lorsque le moteur est libre.
+        let eng_lower = cand.engine.to_ascii_lowercase();
+        let pool_key = crate::account_yield::pool_for_model(&eng_lower, Some(cand.model.as_str())).to_string();
         let intra_rank = yield_ctx
             .and_then(|ctx| {
                 ctx.intra_ranks
-                    .get(&(cand.engine.to_ascii_lowercase(), cand.connection_id.clone()))
+                    .get(&(eng_lower.clone(), pool_key.clone(), cand.connection_id.clone()))
                     .copied()
             })
             .unwrap_or(0);
-        let effective_score = score.saturating_mul(100).saturating_sub((intra_rank as i32).saturating_mul(2000));
+        let cross_provider_bonus = yield_ctx
+            .filter(|ctx| ctx.cross_provider_enabled)
+            .and_then(|ctx| {
+                ctx.yield_scores
+                    .get(&(eng_lower, pool_key, cand.connection_id.clone()))
+                    .copied()
+            })
+            .map(|ys| i32::from(ys).saturating_mul(3))
+            .unwrap_or(0);
+        let effective_score = score
+            .saturating_mul(100)
+            .saturating_add(cross_provider_bonus)
+            .saturating_sub((intra_rank as i32).saturating_mul(2000));
         (
             tier_rank,
             std::cmp::Reverse(effective_score),
@@ -3102,10 +3134,11 @@ fn score_routing_candidates_with_yield(
         && let Some((winner, _, _)) = ordered.first()
     {
         let win_eng = winner.engine.to_ascii_lowercase();
+        let win_pool = crate::account_yield::pool_for_model(&win_eng, Some(winner.model.as_str()));
         if let Some((eng, pool, choice)) = ctx
             .top_choices
             .iter()
-            .find(|(e, _, ch)| *e == win_eng && ch.connection_id == winner.connection_id)
+            .find(|(e, p, ch)| *e == win_eng && p == win_pool && ch.connection_id == winner.connection_id)
         {
             crate::account_yield::record_routing_choice_throttled(
                 arb_path,

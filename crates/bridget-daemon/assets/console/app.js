@@ -1141,6 +1141,7 @@ function selectView(view) {
   if (view === "machines" && !state.machinesData) loadMachines();
   if (view === "settings" && !state.settingsData) loadSettings();
   if (view === "usage" && !state.usageData) loadUsage(false);
+  if (view === "usage" && !state.arbitrageData) loadArbitrage(true);
 }
 
 async function handleManageUsageAccount(sub) {
@@ -1271,6 +1272,7 @@ function render() {
   if (state.activeView === "usage") {
     renderUsageView({
       data: state.usageData,
+      arbitrageData: state.arbitrageData,
       filter: state.usageFilter,
       refreshing: state.usageRefreshing,
       refreshingId: state.usageRefreshingId,
@@ -1280,6 +1282,7 @@ function render() {
       onManageCell: handleManageMachineCell,
       onOpenAccounts: () => selectView("all"),
       onEditProfile: handleEditSubscriptionProfile,
+      onModelTierChange: handleModelTierChange,
       onTriggerReset: handleTriggerBankedReset,
     });
     return;
@@ -1483,19 +1486,73 @@ async function handleModelTierChange(model, tier) {
   }
 }
 
+const DEFAULT_PLAN_PRESETS = {
+  codex: [
+    { label: "Free", monthly_price: 0, currency: "$", note: "Accès de base" },
+    { label: "Go", monthly_price: 8, currency: "$", note: "Entrée de gamme" },
+    { label: "Plus", monthly_price: 20, currency: "$", note: "Fenêtres 5h + 7j" },
+    { label: "Team", monthly_price: 30, currency: "$", note: "Équipe / siège" },
+    { label: "Pro 100", monthly_price: 100, currency: "$", note: "Pro intermédiaire" },
+    { label: "Pro 200", monthly_price: 200, currency: "$", note: "Pro intensif" },
+    { label: "Pro 500", monthly_price: 500, currency: "$", note: "Capacité maximale" },
+  ],
+  claude: [
+    { label: "Pro", monthly_price: 20, currency: "$", note: "Référence 1x" },
+    { label: "Team", monthly_price: 30, currency: "$", note: "Équipe / siège" },
+    { label: "Max 5x", monthly_price: 100, currency: "$", note: "5x Pro (5h + 7j)" },
+    { label: "Ultra", monthly_price: 200, currency: "$", note: "ex-Max 20x · 10x hebdo" },
+  ],
+  antigravity: [
+    { label: "Gratuit", monthly_price: 0, currency: "$", note: "Quotas de base" },
+    { label: "AI Plus", monthly_price: 8, currency: "$", note: "Google AI Plus" },
+    { label: "AI Pro", monthly_price: 20, currency: "$", note: "Google AI Pro" },
+    { label: "AI Ultra 100", monthly_price: 100, currency: "$", note: "5x AI Pro" },
+    { label: "AI Ultra 200", monthly_price: 200, currency: "$", note: "20x AI Pro" },
+  ],
+  cursor: [
+    { label: "Free", monthly_price: 0, currency: "$", note: "Accès limité" },
+    { label: "Plus", monthly_price: 8, currency: "$", note: "Modèles natifs" },
+    { label: "Pro (legacy)", monthly_price: 20, currency: "$", note: "Ancien forfait Pro" },
+    { label: "Premium", monthly_price: 30, currency: "$", note: "Claude + GPT inclus" },
+    { label: "Pro+", monthly_price: 60, currency: "$", note: "Pool étendu" },
+    { label: "Super", monthly_price: 100, currency: "$", note: "4x usage intensif" },
+    { label: "Ultra", monthly_price: 200, currency: "$", note: "20x agents lourds" },
+  ],
+};
+
 function handleEditSubscriptionProfile(engine, accountKey, current) {
   const cur = current || {};
-  const body = `<p>Renseignez le niveau et le tarif mensuel de cet abonnement pour repérer d'un coup d'œil la capacité réelle de chaque compte (ex. <code>Max 20x · 200 $</code> vs <code>Plus · 20 $</code>).</p>
+  const engKey = String(engine || "").toLowerCase();
+  const presets = (state.arbitrageData && state.arbitrageData.plan_presets && state.arbitrageData.plan_presets[engKey])
+    || DEFAULT_PLAN_PRESETS[engKey]
+    || [];
+  const curLbl = String(cur.plan_label || "").trim().toLowerCase();
+  const curPrice = typeof cur.monthly_price === "number" ? cur.monthly_price : null;
+  const presetsHtml = presets.length
+    ? `<div class="field">
+        <span>Paliers ${esc(engine)} (sélection en 1 clic)</span>
+        <div class="plan-presets" id="profPresetList">
+          ${presets.map((p, idx) => {
+            const isAct = curLbl && curLbl === String(p.label).toLowerCase() && (curPrice === null || curPrice === p.monthly_price);
+            return `<button type="button" class="plan-preset-chip${isAct ? " active" : ""}" data-plan-preset="${idx}" title="${esc(p.note || "")}">
+              <strong>${esc(p.label)}</strong><span class="plan-preset-price">${esc(String(p.monthly_price))} ${esc(p.currency || "$")}/mois</span>
+            </button>`;
+          }).join("")}
+        </div>
+      </div>`
+    : "";
+  const body = `<p>Choisissez un palier fournisseur ou ajustez le tarif mensuel. L'arbitre « Zéro gâchis » pondère la priorité selon la capacité réelle de chaque forfait.</p>
     <div style="display:flex;flex-direction:column;gap:9px;margin-top:8px">
       <div class="row-sub">Compte : <strong>${esc(cur.account_label || accountKey)}</strong> (${esc(engine)})</div>
-      <label class="field"><span>Nom du forfait</span><input id="profPlan" type="text" value="${esc(cur.plan_label || "")}" placeholder="Max 20x, Pro, AI Ultra, Plus…" /></label>
+      ${presetsHtml}
+      <label class="field"><span>Nom du forfait</span><input id="profPlan" type="text" value="${esc(cur.plan_label || "")}" placeholder="Ultra, Pro 200, AI Pro, Plus…" /></label>
       <div class="field-inline">
-        <label class="field"><span>Tarif mensuel</span><input id="profPrice" type="number" min="0" step="1" value="${esc(cur.monthly_price || "")}" placeholder="200" /></label>
+        <label class="field"><span>Tarif mensuel</span><input id="profPrice" type="number" min="0" step="1" value="${esc(cur.monthly_price ?? "")}" placeholder="200" /></label>
         <label class="field"><span>Devise</span><select id="profCur"><option value="€" ${cur.currency === "€" ? "selected" : ""}>€</option><option value="$" ${cur.currency !== "€" ? "selected" : ""}>$</option></select></label>
       </div>
       <label class="field"><span>Page officielle d'usage / reset (optionnel)</span><input id="profUrl" type="url" value="${esc(cur.reset_url || "")}" placeholder="https://claude.ai/settings/usage" /></label>
     </div>`;
-  openModal("Forfait & tarif de l'abonnement", body, [
+  openModal("Palier & tarif de l'abonnement", body, [
     { label: "Annuler", onClick: closeModal },
     {
       label: "Enregistrer",
@@ -1503,7 +1560,7 @@ function handleEditSubscriptionProfile(engine, accountKey, current) {
       onClick: async () => {
         const plan_label = (document.getElementById("profPlan").value || "").trim() || null;
         const rawPrice = (document.getElementById("profPrice").value || "").trim();
-        const monthly_price = rawPrice ? Number(rawPrice) : null;
+        const monthly_price = rawPrice !== "" ? Number(rawPrice) : null;
         const currency = document.getElementById("profCur").value || "$";
         const reset_url = (document.getElementById("profUrl").value || "").trim() || null;
         try {
@@ -1512,15 +1569,33 @@ function handleEditSubscriptionProfile(engine, accountKey, current) {
             body: JSON.stringify({ engine, account_key: accountKey, plan_label, monthly_price, currency, reset_url }),
           });
           closeModal();
-          showFeedback("ok", "✓", `Forfait enregistré pour ${cur.account_label || accountKey}.`);
+          showFeedback("ok", "✓", `Palier enregistré pour ${cur.account_label || accountKey}.`);
           await loadArbitrage(true);
           if (state.usageData) loadUsage(false, true);
         } catch (e) {
-          showFeedback("err", "✕", `Forfait : ${e.message}`);
+          showFeedback("err", "✕", `Palier : ${e.message}`);
         }
       },
     },
   ]);
+  const presetRoot = document.getElementById("profPresetList");
+  if (presetRoot) {
+    for (const btn of presetRoot.querySelectorAll("[data-plan-preset]")) {
+      btn.onclick = () => {
+        const p = presets[Number(btn.getAttribute("data-plan-preset"))];
+        if (!p) return;
+        const planEl = document.getElementById("profPlan");
+        const priceEl = document.getElementById("profPrice");
+        const curEl = document.getElementById("profCur");
+        if (planEl) planEl.value = p.label;
+        if (priceEl) priceEl.value = String(p.monthly_price);
+        if (curEl && p.currency) curEl.value = p.currency;
+        for (const other of presetRoot.querySelectorAll("[data-plan-preset]")) {
+          other.classList.toggle("active", other === btn);
+        }
+      };
+    }
+  }
 }
 
 let resetPopupRef = null;
