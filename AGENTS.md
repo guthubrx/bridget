@@ -21,6 +21,14 @@ périmètre demandé ni déclaration de fin sans activation.
 
 ## Incidents : corriger et livrer le guidage
 
+Procédure obligatoire à chaque signalement ou incident Bridget reçu (d'un autre
+agent ou de l'utilisateur) : charger et appliquer systématiquement la skill
+`bridget-incidents` (`/Users/moi/.agents/skills/bridget-incidents/SKILL.md`), qui
+couvre les 5 temps (triage et déblocage conservatoire, autopsie multi-hôtes,
+contrôles « coup d'après », correctif + déploiement flotte + vérifications
+réelles, retour ciblé au demandeur). Consigne permanente de François du
+2 décembre 2026.
+
 Pour chaque incident remonté, vérifier la cause réelle. Tout défaut confirmé de
 Bridget, y compris un message ou un conseil insuffisant, doit être corrigé puis
 livré dans le binaire actif, avec les contrôles ciblés utiles et les sources
