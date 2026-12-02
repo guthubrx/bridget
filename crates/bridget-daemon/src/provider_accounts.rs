@@ -564,6 +564,22 @@ pub(crate) fn run(args: &[String]) {
         crate::accounts_connect::run(args);
         return;
     }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("switch" | "prepare-slot" | "arbitrage-get" | "arbitrage-set" | "tier-set" | "model-stats")
+    ) {
+        match execute_fleet_subcommand(args) {
+            Ok(view) => println!("{view}"),
+            Err(error) => {
+                println!(
+                    "{}",
+                    json!({"status":"refused","code":"account_fleet_operation_failed","detail":error})
+                );
+                crate::cli_table::exit(1);
+            }
+        }
+        return;
+    }
     match execute(args) {
         Ok(view) => println!("{view}"),
         Err(code) => {
@@ -806,6 +822,614 @@ pub(crate) fn apply_toggle_from_ui(
         "routing_policy.revision"
     ]);
     Ok(view)
+}
+
+fn is_glm_connection(conn_id: &str, agent_type: &str) -> bool {
+    conn_id.to_ascii_lowercase().contains("glm") || agent_type.to_ascii_lowercase().contains("glm")
+}
+
+fn acquire_registry_lock(parent: &Path) -> std::result::Result<File, String> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent.join(".project-prepare.lock"))
+        .map_err(|_| "account_registry_lock_unavailable".to_string())?;
+    let m = lock
+        .metadata()
+        .map_err(|_| "account_registry_lock_unavailable".to_string())?;
+    if !m.is_file()
+        || m.uid() != bridget_transport::fsutil::effective_uid()
+        || m.mode() & 0o077 != 0
+    {
+        return Err("account_registry_lock_unavailable".to_string());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // SAFETY: descripteur ouvert et valide pendant l'appel flock.
+    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK)
+            || std::time::Instant::now() >= deadline
+        {
+            return Err("account_registry_busy".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(lock)
+}
+
+fn save_rolling_backup(parent: &Path, original: &str) -> std::result::Result<PathBuf, String> {
+    let backups = parent.join("account-registry-backups");
+    private_dir(&backups).map_err(str::to_string)?;
+    let sha = digest(original.as_bytes());
+    let backup = backups.join(format!("{sha}.json"));
+    if !backup.exists() {
+        let mut entries: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(&backups)
+            .map_err(|_| "account_backup_unavailable".to_string())?
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "json") {
+                    let mt = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    Some((mt, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if entries.len() >= MAX_BACKUPS {
+            entries.sort_by_key(|(mt, _)| *mt);
+            for (_, old) in entries.into_iter().take(4) {
+                let _ = fs::remove_file(old);
+            }
+        }
+        write_new(&backup, original.as_bytes()).map_err(str::to_string)?;
+    }
+    Ok(backup)
+}
+
+/// Bascule atomiquement `routing_policy.connections[].enabled` pour un fournisseur
+/// sur tout ou partie des machines déclarées dans le registre (Spec 321 Lot 1).
+/// - `enable_all = true` : active toutes les connexions du fournisseur sur les machines ciblées (modes `auto` / `relay`).
+/// - `enable_all = false` : active uniquement les connexions de `target_connection_ids` et désactive les autres du même fournisseur sur chaque machine qui possède la cible (jamais 0 connexion active sur une machine sans cible).
+pub(crate) fn switch_fleet_connections_in_registry(
+    registry_path: &Path,
+    engine: &str,
+    machines: &[String],
+    target_connection_ids: &[String],
+    enable_all: bool,
+) -> std::result::Result<Value, String> {
+    if !registry_path.is_absolute()
+        || registry_path
+            .components()
+            .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        return Err("account_registry_unsafe".to_string());
+    }
+    let parent = registry_path
+        .parent()
+        .ok_or_else(|| "account_registry_unsafe".to_string())?;
+    let _lock = acquire_registry_lock(parent)?;
+    let original = crate::registry::read_private_registry(registry_path)
+        .map_err(|_| "account_registry_unsafe".to_string())?;
+    let _ = AgentRegistry::from_json(&original, registry_path)
+        .map_err(|_| "account_registry_invalid".to_string())?;
+    let mut next: Value =
+        serde_json::from_str(&original).map_err(|_| "account_registry_invalid".to_string())?;
+    let eng_norm = engine.trim().to_ascii_lowercase();
+    let machine_filter: std::collections::BTreeSet<String> =
+        machines.iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+    let target_set: std::collections::BTreeSet<String> = target_connection_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let rows = next["routing_policy"]["connections"]
+        .as_array_mut()
+        .ok_or_else(|| "account_routing_unavailable".to_string())?;
+
+    // Recenser par machine quelles connexions de ce moteur sont présentes et si une cible y figure.
+    let mut machine_has_target: std::collections::BTreeMap<String, bool> =
+        std::collections::BTreeMap::new();
+    for row in rows.iter() {
+        let r_eng = row
+            .get("engine")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let r_cid = row
+            .get("connection_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let r_agent = row.get("agent_type").and_then(Value::as_str).unwrap_or("");
+        let r_mach = row.get("machine_id").and_then(Value::as_str).unwrap_or("");
+        if r_eng != eng_norm || (eng_norm == "claude" && is_glm_connection(r_cid, r_agent)) {
+            continue;
+        }
+        if !machine_filter.is_empty() && !machine_filter.contains(r_mach) {
+            continue;
+        }
+        let entry = machine_has_target.entry(r_mach.to_string()).or_insert(false);
+        if target_set.contains(r_cid) {
+            *entry = true;
+        }
+    }
+
+    let mut changed = 0usize;
+    let mut enabled_ids = Vec::new();
+    let mut disabled_ids = Vec::new();
+    let mut skipped_machines = Vec::new();
+
+    for (m, has_t) in &machine_has_target {
+        if !enable_all && !has_t {
+            skipped_machines.push(m.clone());
+        }
+    }
+
+    for row in rows.iter_mut() {
+        let r_eng = row
+            .get("engine")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let r_cid = row
+            .get("connection_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let r_agent = row
+            .get("agent_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let r_mach = row
+            .get("machine_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if r_eng != eng_norm || (eng_norm == "claude" && is_glm_connection(&r_cid, &r_agent)) {
+            continue;
+        }
+        if !machine_filter.is_empty() && !machine_filter.contains(&r_mach) {
+            continue;
+        }
+        if !enable_all && !machine_has_target.get(&r_mach).copied().unwrap_or(false) {
+            continue;
+        }
+        let desired = if enable_all {
+            true
+        } else {
+            target_set.contains(&r_cid)
+        };
+        let was = row.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        if was != desired {
+            row["enabled"] = json!(desired);
+            changed += 1;
+        }
+        if desired {
+            enabled_ids.push(r_cid);
+        } else {
+            disabled_ids.push(r_cid);
+        }
+    }
+
+    if changed > 0 {
+        advance(&mut next).map_err(str::to_string)?;
+        validate_next(&next, registry_path).map_err(str::to_string)?;
+        let _backup = save_rolling_backup(parent, &original)?;
+        let bytes =
+            serde_json::to_vec_pretty(&next).map_err(|_| "account_registry_invalid".to_string())?;
+        let temporary = parent.join(format!(".accounts-switch-{}.tmp", uuid::Uuid::new_v4()));
+        write_new(&temporary, &bytes).map_err(str::to_string)?;
+        fs::rename(&temporary, registry_path)
+            .map_err(|_| "account_registry_publish_failed".to_string())?;
+        File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| "account_registry_publish_unconfirmed".to_string())?;
+    }
+
+    let reread = crate::registry::read_private_registry(registry_path)
+        .map_err(|_| "account_registry_publish_unconfirmed".to_string())?;
+    let _ = AgentRegistry::from_json(&reread, registry_path)
+        .map_err(|_| "account_registry_publish_unconfirmed".to_string())?;
+
+    Ok(json!({
+        "status": "ok",
+        "engine": eng_norm,
+        "changed": changed,
+        "enabled": enabled_ids,
+        "disabled": disabled_ids,
+        "skipped_machines": skipped_machines,
+        "registry_sha256": digest(reread.as_bytes()),
+    }))
+}
+
+/// Prépare un slot de compte isolé (`account-<slot>`) sur un registre (local ou maître)
+/// en clonant `source_connection_id` et en configurant le répertoire isolé de la machine cible.
+/// Ajoute aussi le nouvel `agent_type` à `machines.<machine_id>.allowed_agent_types` si présent.
+pub(crate) fn prepare_fleet_slot_in_registry(
+    registry_path: &Path,
+    slot_id: &str,
+    source_connection_id: &str,
+    machine_id: &str,
+    profile_dir_override: Option<&Path>,
+    create_local_dir: bool,
+) -> std::result::Result<Value, String> {
+    if !label(slot_id) {
+        return Err("account_id_invalid".to_string());
+    }
+    if !registry_path.is_absolute()
+        || registry_path
+            .components()
+            .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        return Err("account_registry_unsafe".to_string());
+    }
+    let parent = registry_path
+        .parent()
+        .ok_or_else(|| "account_registry_unsafe".to_string())?;
+    let _lock = acquire_registry_lock(parent)?;
+    let original = crate::registry::read_private_registry(registry_path)
+        .map_err(|_| "account_registry_unsafe".to_string())?;
+    let registry = AgentRegistry::from_json(&original, registry_path)
+        .map_err(|_| "account_registry_invalid".to_string())?;
+    let policy = registry
+        .routing_policy()
+        .ok_or_else(|| "account_routing_unavailable".to_string())?;
+    let mut next: Value =
+        serde_json::from_str(&original).map_err(|_| "account_registry_invalid".to_string())?;
+
+    let connection_id = format!("account-{slot_id}");
+    if policy
+        .connections
+        .iter()
+        .any(|c| c.connection_id == connection_id)
+    {
+        return Ok(json!({
+            "status": "already_exists",
+            "connection_id": connection_id,
+            "machine_id": machine_id,
+        }));
+    }
+
+    let source = policy
+        .connections
+        .iter()
+        .find(|c| c.connection_id == source_connection_id)
+        .ok_or_else(|| "account_source_unknown".to_string())?;
+    let mut definition = registry
+        .get(&source.agent_type)
+        .map_err(|_| "account_source_unknown".to_string())?
+        .clone();
+
+    let variable = match (source.engine.as_str(), definition.protocol.as_str()) {
+        ("codex", "codex_app_server") => "CODEX_HOME",
+        ("claude", "claude_stream_json") => "CLAUDE_CONFIG_DIR",
+        ("antigravity", "acp") => "GEMINI_DIR",
+        _ => return Err("account_adapter_unavailable".to_string()),
+    };
+
+    let profile = match profile_dir_override {
+        Some(p) => p.to_path_buf(),
+        None => parent
+            .join("provider-accounts")
+            .join(slot_id)
+            .join(&source.engine),
+    };
+
+    if create_local_dir {
+        if let Some(p_parent) = profile.parent() {
+            if let Some(gp) = p_parent.parent() {
+                private_dir(gp).map_err(str::to_string)?;
+            }
+            private_dir(p_parent).map_err(str::to_string)?;
+        }
+        private_dir(&profile).map_err(str::to_string)?;
+        if source.engine == "claude" {
+            private_dir(&profile.join("anthropic")).map_err(str::to_string)?;
+        }
+    }
+
+    const AUTH_CLEAR: &[&str] = &[
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AGY_ADC_AUTH",
+    ];
+    definition
+        .pass_env
+        .retain(|v| v != variable && !AUTH_CLEAR.contains(&v.as_str()));
+    definition.capabilities.account_profiles = true;
+    match source.engine.as_str() {
+        "codex" => definition.codex_home = Some(profile.to_string_lossy().into_owned()),
+        "antigravity" => definition.antigravity_home = Some(profile.to_string_lossy().into_owned()),
+        _ => definition.claude_config_dir = Some(profile.to_string_lossy().into_owned()),
+    }
+
+    let mut connection = source.clone();
+    connection.connection_id = connection_id.clone();
+    connection.agent_type = connection_id.clone();
+    connection.machine_id = machine_id.to_string();
+    connection.display_name = Some(slot_id.to_string());
+    connection.enabled = true;
+
+    let models = policy
+        .model_catalog
+        .get(&source.connection_id)
+        .cloned()
+        .unwrap_or_default();
+
+    next["agents"]
+        .as_object_mut()
+        .ok_or_else(|| "account_registry_invalid".to_string())?
+        .insert(
+            connection_id.clone(),
+            serde_json::to_value(&definition).map_err(|_| "account_registry_invalid".to_string())?,
+        );
+    next["routing_policy"]["connections"]
+        .as_array_mut()
+        .ok_or_else(|| "account_registry_invalid".to_string())?
+        .push(
+            serde_json::to_value(&connection)
+                .map_err(|_| "account_registry_invalid".to_string())?,
+        );
+    next["routing_policy"]["model_catalog"]
+        .as_object_mut()
+        .ok_or_else(|| "account_registry_invalid".to_string())?
+        .insert(
+            connection_id.clone(),
+            serde_json::to_value(&models).map_err(|_| "account_registry_invalid".to_string())?,
+        );
+
+    // Autoriser le nouvel agent_type sur la machine provisionnée côté maître.
+    if let Some(allowed) = next
+        .pointer_mut(&format!("/machines/{machine_id}/allowed_agent_types"))
+        .and_then(Value::as_array_mut)
+        && !allowed.iter().any(|v| v.as_str() == Some(&connection_id))
+    {
+        allowed.push(json!(connection_id));
+    }
+
+    advance(&mut next).map_err(str::to_string)?;
+    validate_next(&next, registry_path).map_err(str::to_string)?;
+    let _backup = save_rolling_backup(parent, &original)?;
+    let bytes =
+        serde_json::to_vec_pretty(&next).map_err(|_| "account_registry_invalid".to_string())?;
+    let temporary = parent.join(format!(".accounts-slot-{}.tmp", uuid::Uuid::new_v4()));
+    write_new(&temporary, &bytes).map_err(str::to_string)?;
+    fs::rename(&temporary, registry_path)
+        .map_err(|_| "account_registry_publish_failed".to_string())?;
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| "account_registry_publish_unconfirmed".to_string())?;
+
+    Ok(json!({
+        "status": "prepared",
+        "connection_id": connection_id,
+        "agent_type": connection_id,
+        "machine_id": machine_id,
+        "engine": source.engine,
+        "profile_dir": profile,
+        "enabled": true,
+    }))
+}
+
+fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let mut registry_path = crate::registry::config_path()
+        .map_err(|_| "account_registry_unsafe".to_string())?;
+    let mut arb_path: Option<PathBuf> = None;
+    let mut engine = String::new();
+    let mut machines: Vec<String> = Vec::new();
+    let mut targets: Vec<String> = Vec::new();
+    let mut enable_all = false;
+    let mut slot = String::new();
+    let mut from = String::new();
+    let mut machine = String::new();
+    let mut profile_dir: Option<PathBuf> = None;
+    let mut create_dir = false;
+    let mut mode = String::new();
+    let mut pinned: Option<String> = None;
+    let mut relay: Vec<String> = Vec::new();
+    let mut model = String::new();
+    let mut tier = String::new();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--enable-all" => {
+                enable_all = true;
+                i += 1;
+            }
+            "--create-dir" => {
+                create_dir = true;
+                i += 1;
+            }
+            k @ ("--registry" | "--path" | "--engine" | "--machines" | "--targets" | "--slot"
+            | "--from" | "--machine" | "--profile-dir" | "--mode" | "--pinned" | "--relay"
+            | "--model" | "--tier") => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("argument manquant pour {k}"))?
+                    .clone();
+                match k {
+                    "--registry" => registry_path = PathBuf::from(val),
+                    "--path" => arb_path = Some(PathBuf::from(val)),
+                    "--engine" => engine = val,
+                    "--machines" => {
+                        machines = val
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    }
+                    "--targets" => {
+                        targets = val
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    }
+                    "--slot" => slot = val,
+                    "--from" => from = val,
+                    "--machine" => machine = val,
+                    "--profile-dir" => profile_dir = Some(PathBuf::from(val)),
+                    "--mode" => mode = val,
+                    "--pinned" => {
+                        pinned = if val.trim().is_empty() {
+                            None
+                        } else {
+                            Some(val)
+                        }
+                    }
+                    "--relay" => {
+                        relay = val
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    }
+                    "--model" => model = val,
+                    "--tier" => tier = val,
+                    _ => {}
+                }
+                i += 2;
+            }
+            other => return Err(format!("option inconnue : {other}")),
+        }
+    }
+
+    let resolved_arb = arb_path
+        .unwrap_or_else(|| crate::account_yield::arbitrage_path_for_registry(&registry_path));
+
+    match sub {
+        "switch" => {
+            if engine.is_empty() {
+                return Err("--engine requis".to_string());
+            }
+            switch_fleet_connections_in_registry(
+                &registry_path,
+                &engine,
+                &machines,
+                &targets,
+                enable_all,
+            )
+        }
+        "prepare-slot" => {
+            if slot.is_empty() || from.is_empty() || machine.is_empty() {
+                return Err("--slot, --from et --machine requis".to_string());
+            }
+            prepare_fleet_slot_in_registry(
+                &registry_path,
+                &slot,
+                &from,
+                &machine,
+                profile_dir.as_deref(),
+                create_dir,
+            )
+        }
+        "arbitrage-get" => {
+            let file = crate::account_yield::load_arbitrage_file(&resolved_arb);
+            serde_json::to_value(file).map_err(|e| e.to_string())
+        }
+        "arbitrage-set" => {
+            if engine.is_empty() {
+                return Err("--engine requis".to_string());
+            }
+            let parsed_mode = crate::account_yield::ArbitrageMode::parse(&mode)
+                .ok_or_else(|| format!("mode invalide : {mode}"))?;
+            let mut file = crate::account_yield::load_arbitrage_file(&resolved_arb);
+            let key = if machine.is_empty() {
+                engine.to_ascii_lowercase()
+            } else {
+                format!("{}@{}", engine.to_ascii_lowercase(), machine)
+            };
+            let entry = file.policies.entry(key.clone()).or_default();
+            entry.mode = parsed_mode;
+            entry.pinned_account = pinned;
+            if !relay.is_empty() {
+                entry.relay_order = relay;
+            }
+            file.updated_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            crate::account_yield::save_arbitrage_file(&resolved_arb, &file)?;
+            Ok(json!({
+                "status": "ok",
+                "key": key,
+                "mode": parsed_mode.as_str(),
+                "path": resolved_arb,
+            }))
+        }
+        "tier-set" => {
+            if model.is_empty() {
+                return Err("--model requis".to_string());
+            }
+            let parsed_tier = crate::account_yield::ModelTier::parse(&tier)
+                .ok_or_else(|| format!("palier invalide : {tier}"))?;
+            let mut file = crate::account_yield::load_arbitrage_file(&resolved_arb);
+            file.model_tiers.insert(model.clone(), parsed_tier);
+            file.updated_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            crate::account_yield::save_arbitrage_file(&resolved_arb, &file)?;
+            Ok(json!({
+                "status": "ok",
+                "model": model,
+                "tier": parsed_tier.as_u8(),
+            }))
+        }
+        "model-stats" => {
+            let file = crate::account_yield::load_arbitrage_file(&resolved_arb);
+            let mut declared: Vec<(String, String)> = Vec::new();
+            if let Ok(raw) = crate::registry::read_private_registry(&registry_path)
+                && let Ok(reg) = AgentRegistry::from_json(&raw, &registry_path)
+                && let Some(policy) = reg.routing_policy()
+            {
+                for conn in &policy.connections {
+                    if !conn.enabled {
+                        continue;
+                    }
+                    if let Some(models) = policy.model_catalog.get(&conn.connection_id) {
+                        for m in models {
+                            let pair = (conn.engine.to_ascii_lowercase(), m.model.clone());
+                            if !declared.contains(&pair) {
+                                declared.push(pair);
+                            }
+                        }
+                    }
+                }
+            }
+            let db_path = registry_path
+                .parent()
+                .map(|p| p.join("bridget.db"))
+                .unwrap_or_else(|| PathBuf::from("/home/moi/.cache/bridget-core/bridget.db"));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let stats = crate::account_yield::collect_model_empirical_stats(
+                &db_path,
+                &file,
+                &declared,
+                now,
+            );
+            serde_json::to_value(stats).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("sous-commande inconnue : {sub}")),
+    }
 }
 
 #[cfg(test)]

@@ -95,6 +95,7 @@ pub(crate) mod wake_schedules;
 pub(crate) mod origin_proof;
 
 mod accounts_connect;
+pub(crate) mod account_yield;
 mod client_compatibility;
 mod console_activity;
 mod console_admin;

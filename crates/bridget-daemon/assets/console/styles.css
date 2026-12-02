@@ -446,3 +446,40 @@ html[data-embed="drawer"] .s2a-canvas { padding: 10px 12px 14px; }
 html[data-embed="drawer"] .s2a-pop-grid { grid-template-columns: 1fr; }
 html[data-embed="drawer"] .s2a-popover { padding: 12px; }
 html[data-embed="drawer"] .act-detail-title { font-size: 14px; }
+
+/* Pilotage multi-comptes, switch instantané et paliers qualité (Spec 321) */
+.arb-section { margin: 14px 0 18px; display: flex; flex-direction: column; gap: 10px; }
+.arb-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.arb-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.arb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 10px; }
+.arb-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.arb-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.arb-title { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13.5px; }
+.arb-seg { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; }
+.arb-seg button { border: 0; background: transparent; color: var(--muted); font-size: 11.5px; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
+.arb-seg button:hover { color: var(--text); }
+.arb-seg button.active { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+.arb-acct-list { display: flex; flex-direction: column; gap: 5px; }
+.arb-acct { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); cursor: pointer; }
+.arb-acct.selected { border-color: var(--text); background: var(--surface-hover); }
+.arb-acct-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.arb-acct-name { font-weight: 500; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arb-acct-meta { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.arb-pill { font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); white-space: nowrap; }
+.arb-pill.ok { color: var(--ok); border-color: var(--ok-border); background: var(--ok-bg); }
+.arb-pill.warn { color: var(--warn); border-color: var(--warn-border); background: var(--warn-bg); }
+.arb-pill.err { color: var(--err); border-color: var(--err-border); background: var(--err-bg); }
+.arb-scope { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid var(--border); }
+.arb-machines { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.arb-machines label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; color: var(--text); }
+.arb-rec { font-size: 12px; color: var(--muted); padding: 6px 9px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); line-height: 1.4; }
+.arb-rec strong { color: var(--text); font-weight: 600; }
+.arb-tiers { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+.arb-tiers summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--text); display: flex; align-items: center; justify-content: space-between; }
+.arb-tier-table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 12.5px; }
+.arb-tier-table th { text-align: left; font-size: 11px; font-weight: 600; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.arb-tier-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.arb-tier-table tr:last-child td { border-bottom: 0; }
+.arb-tier-select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 3px 6px; font-size: 12px; }
+.u-arb-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 7px 12px; border-top: 1px solid var(--border); background: var(--bg); font-size: 12px; color: var(--muted); }
+.u-arb-bar strong { color: var(--text); font-weight: 600; }

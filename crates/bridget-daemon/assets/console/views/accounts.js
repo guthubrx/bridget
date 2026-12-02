@@ -94,8 +94,153 @@ function machineDot(rows, reachable) {
   return rows.length > 0 ? "ok" : "off";
 }
 
+// État local léger du panneau de pilotage multi-comptes (Spec 321).
+const arbUiState = {}; // engine -> { mode, selectedAccount, machines: Set<string> }
+
+function formatResetCompact(resetsAt, now) {
+  if (!resetsAt || resetsAt <= now) return "";
+  const h = Math.floor((resetsAt - now) / 3600);
+  if (h >= 48) return `reset ${Math.floor(h / 24)}j ${h % 24}h`;
+  if (h >= 1) return `reset ${h}h`;
+  return `reset ${Math.max(1, Math.floor((resetsAt - now) / 60))}m`;
+}
+
+function renderArbitragePanel(arbitrageData, conns) {
+  if (!arbitrageData) return "";
+  const recs = arbitrageData.recommendations || [];
+  const policies = arbitrageData.policies || {};
+  const allMachines = (arbitrageData.machines || []).slice();
+  const now = arbitrageData.generated_at || Math.floor(Date.now() / 1000);
+  const engines = ["antigravity", "claude", "codex", "cursor"].filter((eng) =>
+    recs.some((r) => r.engine === eng) || conns.some((c) => c.engine === eng)
+  );
+  if (!engines.length) return "";
+
+  const cards = engines.map((eng) => {
+    const engRecs = recs.filter((r) => r.engine === eng);
+    const primaryRec = engRecs[0] || { mode: "auto", ranking: [], reason: "" };
+    const pol = policies[eng] || { mode: primaryRec.mode || "auto", pinned_account: null };
+    const engMachines = [...new Set(conns.filter((c) => c.engine === eng && c.auth_state !== "machine_unreachable").map((c) => c.machine_id))];
+    const availMachines = engMachines.length ? engMachines : allMachines;
+
+    if (!arbUiState[eng]) {
+      arbUiState[eng] = {
+        mode: pol.mode || "auto",
+        selectedAccount: pol.pinned_account || (primaryRec.ranking[0] && primaryRec.ranking[0].account_key) || "",
+        machines: new Set(availMachines),
+      };
+    }
+    const st = arbUiState[eng];
+    const ranking = primaryRec.ranking || [];
+    const accountsHtml = ranking.length
+      ? ranking.map((a) => {
+          const isSel = st.selectedAccount === a.account_key;
+          const remTxt = typeof a.remaining_7d_percent === "number" ? `${a.remaining_7d_percent} %` : "—";
+          const rstTxt = formatResetCompact(a.next_reset_7d_at, now);
+          const remCls = !a.eligible ? "err" : (a.remaining_7d_percent !== null && a.remaining_7d_percent <= 20 ? "warn" : "ok");
+          const banked = a.banked_reset_ready
+            ? `<span class="arb-pill warn">Reset prêt (${a.manual_resets_available})</span>`
+            : (a.manual_resets_available > 0 ? `<span class="arb-pill">${a.manual_resets_available} reset en banque</span>` : "");
+          const radio = st.mode === "manual"
+            ? `<input type="radio" name="arb-acct-${esc(eng)}" value="${esc(a.account_key)}" ${isSel ? "checked" : ""} />`
+            : `<span class="dot ${a.eligible ? "ok" : "off"}"></span>`;
+          return `<label class="arb-acct${st.mode === "manual" && isSel ? " selected" : ""}" data-arb-pick="${esc(eng)}" data-arb-key="${esc(a.account_key)}">
+            <div class="arb-acct-main">
+              ${radio}
+              <span class="arb-acct-name" title="${esc(a.account_label)}">${esc(a.account_label)}</span>
+            </div>
+            <div class="arb-acct-meta">
+              <span class="arb-pill ${remCls}">${esc(remTxt)}</span>
+              ${rstTxt ? `<span>${esc(rstTxt)}</span>` : ""}
+              ${banked}
+            </div>
+          </label>`;
+        }).join("")
+      : `<div class="row-sub">Un seul compte ou aucun quota relevé pour l'instant.</div>`;
+
+    const machineChecks = availMachines.map((m) =>
+      `<label><input type="checkbox" data-arb-mach="${esc(eng)}" value="${esc(m)}" ${st.machines.has(m) ? "checked" : ""} />${esc(m)}</label>`
+    ).join("");
+
+    const recLines = engRecs.map((r) => {
+      const poolLbl = r.pool !== "default" ? `${esc(r.pool_label)} : ` : "";
+      const win = r.recommended_label ? `<strong>${esc(r.recommended_label)}</strong>` : "aucun";
+      return `<div>${poolLbl}${win} · ${esc(r.reason)}</div>`;
+    }).join("");
+
+    const canPrepare = eng === "antigravity" || eng === "claude" || eng === "codex";
+    const addBtn = canPrepare
+      ? `<button class="btn subtle" type="button" data-arb-add="${esc(eng)}">+ Ajouter un compte</button>`
+      : "";
+    const applyLabel = st.mode === "manual" ? "Basculer maintenant" : "Appliquer le mode";
+
+    return `<div class="arb-card" data-arb-card="${esc(eng)}">
+      <div class="arb-card-top">
+        <div class="arb-title">${vendorLogoSvg(eng, 16)}<span>${esc(ENGINE_LABELS[eng] || eng)}</span></div>
+        <div class="arb-seg" role="group" aria-label="Mode ${esc(eng)}">
+          <button type="button" class="${st.mode === "auto" ? "active" : ""}" data-arb-mode="${esc(eng)}" data-mode-val="auto">Auto · Zéro gâchis</button>
+          <button type="button" class="${st.mode === "relay" ? "active" : ""}" data-arb-mode="${esc(eng)}" data-mode-val="relay">Relais</button>
+          <button type="button" class="${st.mode === "manual" ? "active" : ""}" data-arb-mode="${esc(eng)}" data-mode-val="manual">Manuel</button>
+        </div>
+      </div>
+      <div class="arb-acct-list">${accountsHtml}</div>
+      ${recLines ? `<div class="arb-rec">${recLines}</div>` : ""}
+      <div class="arb-scope">
+        <div class="arb-machines"><span>Serveurs :</span>${machineChecks}</div>
+        <div style="display:flex;gap:6px;align-items:center">
+          ${addBtn}
+          <button class="btn primary" type="button" data-arb-apply="${esc(eng)}">${applyLabel}</button>
+        </div>
+      </div>
+    </div>`;
+  }).join("");
+
+  const tiers = arbitrageData.model_tiers || [];
+  const tierRows = tiers.map((t) => {
+    const fp = typeof t.first_pass_rate_pct === "number" ? `${t.first_pass_rate_pct} %` : "—";
+    const it = typeof t.avg_iterations_tenths === "number" ? `${(t.avg_iterations_tenths / 10).toFixed(1)}` : "—";
+    const guardBadge = t.drain_blocked
+      ? `<span class="arb-pill warn" title="${esc(t.suggestion || "")}">Vidage suspendu</span>`
+      : `<span class="arb-pill ok">OK</span>`;
+    const tierVal = t.tier === "tier1" ? 1 : (t.tier === "tier3" ? 3 : 2);
+    return `<tr>
+      <td class="mono">${esc(t.model)}</td>
+      <td>${esc(ENGINE_LABELS[t.engine] || t.engine)}</td>
+      <td>
+        <select class="arb-tier-select" data-tier-model="${esc(t.model)}">
+          <option value="1" ${tierVal === 1 ? "selected" : ""}>Palier 1 · Élite</option>
+          <option value="2" ${tierVal === 2 ? "selected" : ""}>Palier 2 · Courant</option>
+          <option value="3" ${tierVal === 3 ? "selected" : ""}>Palier 3 · Éco</option>
+        </select>
+      </td>
+      <td>${esc(fp)} <span class="row-sub">(${t.samples})</span></td>
+      <td>${esc(it)}</td>
+      <td>${guardBadge}</td>
+    </tr>`;
+  }).join("");
+
+  const tiersBlock = tiers.length
+    ? `<details class="arb-tiers">
+        <summary><span>Paliers de modèles & garde-fou qualité (30 derniers jours)</span><span class="row-sub">${tiers.length} modèles · protège le Palier 1 du vidage de quota</span></summary>
+        <table class="arb-tier-table">
+          <thead><tr><th>Modèle</th><th>Fournisseur</th><th>Palier</th><th>1er coup (n)</th><th>It./tâche</th><th>Garde-fou</th></tr></thead>
+          <tbody>${tierRows}</tbody>
+        </table>
+      </details>`
+    : "";
+
+  return `<section class="arb-section">
+    <div class="arb-head">
+      <h2>Pilotage multi-comptes & Switch instantané</h2>
+      <span class="machine-meta">bascule sans OAuth sur tout ou partie des serveurs · arbitrage automatique sur resets et banked resets</span>
+    </div>
+    <div class="arb-grid">${cards}</div>
+    ${tiersBlock}
+  </section>`;
+}
+
 export function renderAccountsView(ctx) {
-  const { data, activeView, onSelectView, onLogin, onBatchLogin, onTogglePreview, onShowCli } = ctx;
+  const { data, arbitrageData, activeView, onSelectView, onLogin, onBatchLogin, onTogglePreview, onShowCli, onAccountsSwitch, onPrepareFleet, onModelTierChange } = ctx;
   const conns = data.connections || [];
   const known = data.known_machines || data.machines || [];
   const byMachine = new Map();
@@ -242,11 +387,75 @@ export function renderAccountsView(ctx) {
   const selectableByKey = new Map(conns.filter(isSelectable).map((c) => [selKey(c), c]));
   for (const k of [...selectedKeys]) if (!selectableByKey.has(k)) selectedKeys.delete(k);
 
+  const arbHtml = activeView === "all" ? renderArbitragePanel(arbitrageData, conns) : "";
   const summaryHtml = activeView === "all" ? renderIdentitySummary(conns, data.local_machine) : "";
   const selBarHtml = selectableByKey.size > 1 ? renderSelectionBar(conns) : "";
-  root.innerHTML = summaryHtml + selBarHtml + (blocks.length
+  root.innerHTML = arbHtml + summaryHtml + selBarHtml + (blocks.length
     ? blocks.join("")
     : `<div class="empty-box">Aucune action requise pour le moment.</div>`);
+
+  // Interactions du panneau multi-comptes & paliers (Spec 321).
+  for (const b of root.querySelectorAll("[data-arb-mode]")) {
+    b.onclick = () => {
+      const eng = b.getAttribute("data-arb-mode");
+      const val = b.getAttribute("data-mode-val");
+      if (arbUiState[eng]) {
+        arbUiState[eng].mode = val;
+        renderAccountsView(ctx);
+      }
+    };
+  }
+  for (const row of root.querySelectorAll("[data-arb-pick]")) {
+    row.onclick = () => {
+      const eng = row.getAttribute("data-arb-pick");
+      const key = row.getAttribute("data-arb-key");
+      if (arbUiState[eng] && arbUiState[eng].mode === "manual") {
+        arbUiState[eng].selectedAccount = key;
+        renderAccountsView(ctx);
+      }
+    };
+  }
+  for (const cb of root.querySelectorAll("[data-arb-mach]")) {
+    cb.onchange = () => {
+      const eng = cb.getAttribute("data-arb-mach");
+      if (!arbUiState[eng]) return;
+      if (cb.checked) arbUiState[eng].machines.add(cb.value);
+      else arbUiState[eng].machines.delete(cb.value);
+    };
+  }
+  for (const b of root.querySelectorAll("[data-arb-apply]")) {
+    b.onclick = () => {
+      const eng = b.getAttribute("data-arb-apply");
+      const st = arbUiState[eng];
+      if (!st || !onAccountsSwitch) return;
+      const recs = (arbitrageData && arbitrageData.recommendations || []).filter((r) => r.engine === eng);
+      const ranking = (recs[0] && recs[0].ranking) || [];
+      const chosen = ranking.find((r) => r.account_key === st.selectedAccount);
+      const targetCids = chosen ? (chosen.connection_ids || []) : [];
+      const relayOrder = ranking.map((r) => r.account_key);
+      onAccountsSwitch({
+        engine: eng,
+        mode: st.mode,
+        machines: [...st.machines],
+        pinned_account: st.mode === "manual" ? (st.selectedAccount || null) : null,
+        target_connection_ids: st.mode === "manual" ? targetCids : [],
+        relay_order: st.mode === "relay" ? relayOrder : [],
+      });
+    };
+  }
+  for (const b of root.querySelectorAll("[data-arb-add]")) {
+    b.onclick = () => {
+      const eng = b.getAttribute("data-arb-add");
+      if (onPrepareFleet) onPrepareFleet(eng);
+    };
+  }
+  for (const sel of root.querySelectorAll("[data-tier-model]")) {
+    sel.onchange = () => {
+      const model = sel.getAttribute("data-tier-model");
+      const tier = Number(sel.value);
+      if (onModelTierChange && model && tier) onModelTierChange(model, tier);
+    };
+  }
 
   const refreshSelection = () => {
     const n = selectedKeys.size;

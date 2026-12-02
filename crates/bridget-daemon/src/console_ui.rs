@@ -1324,6 +1324,22 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route("/api/accounts/preview", post(route_api_accounts_preview))
         .route("/api/accounts/apply", post(route_api_accounts_apply))
         .route(
+            "/api/accounts/arbitrage",
+            get(crate::console_admin::route_api_accounts_arbitrage_get),
+        )
+        .route(
+            "/api/accounts/switch",
+            post(crate::console_admin::route_api_accounts_switch),
+        )
+        .route(
+            "/api/accounts/prepare-fleet",
+            post(crate::console_admin::route_api_accounts_prepare_fleet),
+        )
+        .route(
+            "/api/accounts/tier",
+            post(crate::console_admin::route_api_accounts_tier_set),
+        )
+        .route(
             "/api/prepare",
             post(crate::console_login::route_api_prepare),
         )
