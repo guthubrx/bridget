@@ -1340,6 +1340,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             post(crate::console_admin::route_api_accounts_tier_set),
         )
         .route(
+            "/api/accounts/profile",
+            post(crate::console_admin::route_api_accounts_profile_set),
+        )
+        .route(
             "/api/prepare",
             post(crate::console_login::route_api_prepare),
         )

@@ -6,11 +6,16 @@ function formatResetShort(resetsAt, now, withPrefix) {
   const diff = resetsAt - (now || Math.floor(Date.now() / 1000));
   if (diff <= 0) return "réinitialisé";
   const hours = Math.floor(diff / 3600), mins = Math.floor((diff % 3600) / 60);
-  const dur = hours >= 24 ? `${Math.floor(hours / 24)}j ${hours % 24}h (${formatShortDate(resetsAt)})` : (hours > 0 ? `${hours}h ${String(mins).padStart(2, "0")}m` : `${mins} min`);
-  return withPrefix ? `reset ${dur}` : dur;
+  const dt = formatDateTime(resetsAt);
+  const dur = hours >= 24 ? `${Math.floor(hours / 24)}j ${hours % 24}h` : (hours > 0 ? `${hours}h ${String(mins).padStart(2, "0")}m` : `${mins} min`);
+  const full = dt ? `${dt} (${dur})` : dur;
+  return withPrefix ? `reset ${full}` : full;
+}
+function formatDateTime(epochSecs) {
+  try { return new Date(epochSecs * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); } catch { return ""; }
 }
 function formatShortDate(epochSecs) {
-  try { return new Date(epochSecs * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short" }); } catch { return ""; }
+  try { return new Date(epochSecs * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short", year: "numeric" }); } catch { return ""; }
 }
 const toneForRem = (rem, status) => (status === "rejected" || rem <= 10 ? "err" : (rem <= 30 ? "warn" : "ok"));
 
@@ -30,14 +35,41 @@ function renderChips(sub) {
   return `<div class="u-chips">${hosts.map((m) => `<span class="u-chip">${esc(m)}</span>`).join("")}</div>`;
 }
 
-function renderResets(sub, now) {
+function findYieldAccount(data, sub) {
+  const recs = (data && data.arbitrage) || [];
+  const key = sub.account_email || sub.account_id || sub.id;
+  for (const r of recs) {
+    if (r.engine !== sub.engine) continue;
+    const hit = (r.ranking || []).find((a) => a.account_key === key || a.account_label === sub.account_label);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function renderPlanBadge(data, sub) {
+  const ya = findYieldAccount(data, sub);
+  const lbl = (ya && ya.plan_label) || sub.plan_type || "";
+  const price = ya && ya.monthly_price ? `${ya.monthly_price} ${ya.currency || "$"}/mois` : "";
+  const txt = lbl && price ? `${lbl} · ${price}` : (lbl || price || "Forfait ?");
+  const acctKey = sub.account_email || sub.account_id || sub.id;
+  return `<button type="button" class="arb-plan-btn" style="margin-left:6px" data-usage-plan-eng="${esc(sub.engine)}" data-usage-plan-key="${esc(acctKey)}" title="Modifier la nature ou le prix mensuel de cet abonnement">${esc(txt)} ✎</button>`;
+}
+
+function renderResets(sub, now, data) {
   if ((sub.engine !== "codex" && sub.engine !== "claude") || typeof sub.manual_resets_available !== "number") {
     return `<div class="u-resets"><div class="u-muted">—</div></div>`;
   }
   const n = sub.manual_resets_available;
-  const exps = (sub.manual_reset_expirations || []).filter((t) => t > now).slice(0, 2).map(formatShortDate).filter(Boolean);
-  const subTxt = n > 0 && exps.length ? `exp. ${exps.join(", ")}` : "—";
-  return `<div class="u-resets"><div><strong>${n}</strong> reset${n > 1 ? "s" : ""}</div><div class="u-rsub">${esc(subTxt)}</div></div>`;
+  const exps = (sub.manual_reset_expirations || []).filter((t) => t > now).sort((a, b) => a - b);
+  const expLines = n > 0 && exps.length
+    ? exps.slice(0, 3).map((t) => `exp. ${formatShortDate(t)} (${Math.max(1, Math.round((t - now) / 86400))}j)`).join("<br/>")
+    : "—";
+  const ya = findYieldAccount(data, sub);
+  const canTrigger = n > 0 && sub.logged_in !== false && ((ya && ya.reset_url) || sub.engine === "claude" || sub.engine === "codex");
+  const triggerBtn = canTrigger
+    ? `<div style="margin-top:4px"><button type="button" class="u-btn" data-usage-reset="${esc(sub.id)}">Activer</button></div>`
+    : "";
+  return `<div class="u-resets"><div><strong>${n}</strong> reset${n > 1 ? "s" : ""}</div><div class="u-rsub">${expLines}</div>${triggerBtn}</div>`;
 }
 
 function renderActs(sub, refreshing, refreshingId, withRefresh) {
@@ -90,7 +122,7 @@ function renderVendorArbitrageBar(data, engine) {
 }
 
 export function renderUsageView(ctx) {
-  const { data, filter, refreshing, refreshingId, onFilter, onRefresh, onManageAccount, onManageCell, onOpenAccounts } = ctx;
+  const { data, filter, refreshing, refreshingId, onFilter, onRefresh, onManageAccount, onManageCell, onOpenAccounts, onEditProfile, onTriggerReset } = ctx;
   const root = document.getElementById("accountsRoot");
   const banner = document.getElementById("alertBanner");
   if (banner) banner.classList.add("hidden");
@@ -155,8 +187,8 @@ export function renderUsageView(ctx) {
           </div>`;
         }
         return `<div class="u-row">
-          <div class="u-who"><div><span class="u-email">${esc(s.account_label)}</span>${plan}</div>${renderChips(s)}</div>
-          ${gauge}${renderResets(s, now)}${renderActs(s, refreshing, refreshingId, true)}
+          <div class="u-who"><div><span class="u-email">${esc(s.account_label)}</span>${renderPlanBadge(data, s)}</div>${renderChips(s)}</div>
+          ${gauge}${renderResets(s, now, data)}${renderActs(s, refreshing, refreshingId, true)}
         </div>`;
       }).join("");
       sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("codex", 17)}<span>Codex</span></span><span class="u-vmeta">${meta}</span></div>${rows}${renderVendorArbitrageBar(data, "codex")}</section>`);
@@ -181,8 +213,8 @@ export function renderUsageView(ctx) {
             }).join("")}</div>`
           : `<div class="u-muted">${esc(s.source_label)}</div>`;
         return `<div class="u-row">
-          <div class="u-who"><div><span class="u-email">${esc(s.account_label)}</span></div>${renderChips(s)}</div>
-          ${gauges}${renderResets(s, now)}${renderActs(s, refreshing, refreshingId, true)}
+          <div class="u-who"><div><span class="u-email">${esc(s.account_label)}</span>${renderPlanBadge(data, s)}</div>${renderChips(s)}</div>
+          ${gauges}${renderResets(s, now, data)}${renderActs(s, refreshing, refreshingId, true)}
         </div>`;
       }).join("");
       sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("antigravity", 17)}<span>Antigravity</span></span><span class="u-vmeta">${list.length} compte${list.length > 1 ? "s" : ""}</span></div>${rows}${renderVendorArbitrageBar(data, "antigravity")}</section>`);
@@ -212,9 +244,9 @@ export function renderUsageView(ctx) {
         const w5 = (s.windows || []).find((w) => w.label === "5h");
         const w7 = (s.windows || []).find((w) => w.label === "7j");
         return `<div class="u-row">
-          <div class="u-who"><div><span class="u-email">${esc(s.account_label)}</span>${plan}</div>${renderChips(s)}</div>
+          <div class="u-who"><div><span class="u-email">${esc(s.account_label)}</span>${renderPlanBadge(data, s)}</div>${renderChips(s)}</div>
           <div class="u-gauges-2">${renderClaudeWin("5h", w5)}${renderClaudeWin("7j", w7)}</div>
-          ${renderResets(s, now)}${renderActs(s, refreshing, refreshingId, true)}
+          ${renderResets(s, now, data)}${renderActs(s, refreshing, refreshingId, true)}
         </div>`;
       }).join("");
       sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("claude", 17)}<span>Claude</span></span><span class="u-vmeta">${meta}</span></div>${rows}${renderVendorArbitrageBar(data, "claude")}</section>`);
@@ -278,5 +310,33 @@ export function renderUsageView(ctx) {
   }
   for (const ab of root.querySelectorAll("[data-open-accounts]")) {
     ab.onclick = () => { if (onOpenAccounts) onOpenAccounts(); };
+  }
+  for (const pb of root.querySelectorAll("[data-usage-plan-eng]")) {
+    pb.onclick = () => {
+      const eng = pb.getAttribute("data-usage-plan-eng");
+      const key = pb.getAttribute("data-usage-plan-key");
+      const sub = subs.find((s) => s.engine === eng && (s.account_email === key || s.account_id === key || s.id === key));
+      const ya = sub ? findYieldAccount(data, sub) : null;
+      if (onEditProfile) onEditProfile(eng, key, ya || { plan_label: sub && sub.plan_type });
+    };
+  }
+  for (const rb of root.querySelectorAll("[data-usage-reset]")) {
+    rb.onclick = () => {
+      const sub = subById.get(rb.getAttribute("data-usage-reset"));
+      if (!sub || !onTriggerReset) return;
+      const ya = findYieldAccount(data, sub);
+      onTriggerReset({
+        engine: sub.engine,
+        subscriptionId: sub.id,
+        account: ya || {
+          account_key: sub.account_email || sub.id,
+          account_label: sub.account_label,
+          plan_label: sub.plan_type,
+          manual_resets_available: sub.manual_resets_available || 0,
+          manual_reset_expirations: sub.manual_reset_expirations || [],
+          reset_url: sub.engine === "claude" ? "https://claude.ai/settings/usage" : "https://chatgpt.com/codex/settings/usage",
+        },
+      });
+    };
   }
 }

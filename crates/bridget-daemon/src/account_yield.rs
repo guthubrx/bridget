@@ -169,6 +169,18 @@ pub(crate) struct ModelEmpiricalStats {
     pub suggestion: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) struct SubscriptionProfileMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_price: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AccountArbitrageFile {
     #[serde(default = "default_version")]
@@ -183,6 +195,8 @@ pub(crate) struct AccountArbitrageFile {
     pub model_tiers: BTreeMap<String, ModelTier>,
     #[serde(default)]
     pub empirical_guard: EmpiricalGuardConfig,
+    #[serde(default)]
+    pub subscription_profiles: BTreeMap<String, SubscriptionProfileMeta>,
 }
 
 fn default_version() -> u16 {
@@ -198,6 +212,7 @@ impl Default for AccountArbitrageFile {
             last_chosen: BTreeMap::new(),
             model_tiers: BTreeMap::new(),
             empirical_guard: EmpiricalGuardConfig::default(),
+            subscription_profiles: BTreeMap::new(),
         }
     }
 }
@@ -223,6 +238,19 @@ impl AccountArbitrageFile {
         let key = format!("{}:{}", engine.to_ascii_lowercase(), pool);
         self.updated_at = choice.chosen_at;
         self.last_chosen.insert(key, choice);
+    }
+
+    pub(crate) fn profile_for(&self, engine: &str, account_key: &str) -> Option<&SubscriptionProfileMeta> {
+        let scoped = format!("{}:{}", engine.to_ascii_lowercase(), account_key.to_ascii_lowercase());
+        self.subscription_profiles
+            .get(&scoped)
+            .or_else(|| self.subscription_profiles.get(account_key))
+            .or_else(|| {
+                self.subscription_profiles
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&scoped) || k.eq_ignore_ascii_case(account_key))
+                    .map(|(_, v)| v)
+            })
     }
 
     pub(crate) fn effective_tier(&self, model: &str) -> (ModelTier, bool) {
@@ -426,8 +454,19 @@ pub(crate) struct AccountYieldScore {
     pub account_email: Option<String>,
     pub connection_ids: Vec<String>,
     pub machines: Vec<String>,
+    pub logged_in: bool,
+    pub enabled: bool,
     pub eligible: bool,
+    pub is_recommended: bool,
     pub score: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_price: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining_7d_percent: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -437,6 +476,8 @@ pub(crate) struct AccountYieldScore {
     pub manual_resets_available: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_banked_expiration_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_reset_expirations: Vec<i64>,
     pub banked_reset_ready: bool,
     pub hysteresis_applied: bool,
     pub reason: String,
@@ -453,10 +494,111 @@ pub(crate) struct EngineArbitrageRecommendation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended_label: Option<String>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnected_note: Option<String>,
     pub accounts_count: usize,
     pub eligible_count: usize,
     pub banked_reset_ready_accounts: Vec<String>,
     pub ranking: Vec<AccountYieldScore>,
+}
+
+/// Infère le forfait, le prix indicatif et l'URL officielle de gestion des resets d'un abonnement.
+pub(crate) fn infer_subscription_meta(
+    engine: &str,
+    plan_type: Option<&str>,
+    override_meta: Option<&SubscriptionProfileMeta>,
+) -> (Option<String>, Option<u32>, Option<String>, Option<String>) {
+    let eng = engine.to_ascii_lowercase();
+    let raw_plan = plan_type.map(str::trim).filter(|s| !s.is_empty());
+    let lower = raw_plan.unwrap_or("").to_ascii_lowercase();
+
+    let (def_label, def_price, def_cur, def_url): (Option<String>, Option<u32>, Option<String>, Option<String>) =
+        match eng.as_str() {
+            "claude" => {
+                let (lbl, price) = if lower.contains("20x") {
+                    (Some("Max 20x".to_string()), Some(200))
+                } else if lower.contains("5x") {
+                    (Some("Max 5x".to_string()), Some(100))
+                } else if lower.contains("pro") {
+                    (Some("Pro".to_string()), Some(20))
+                } else if lower.contains("team") {
+                    (Some("Team".to_string()), Some(30))
+                } else {
+                    (raw_plan.map(str::to_string), None)
+                };
+                (
+                    lbl,
+                    price,
+                    Some("$".to_string()),
+                    Some("https://claude.ai/settings/usage".to_string()),
+                )
+            }
+            "codex" => {
+                let (lbl, price) = if lower.contains("pro") {
+                    (Some("Pro".to_string()), Some(200))
+                } else if lower.contains("plus") {
+                    (Some("Plus".to_string()), Some(20))
+                } else if lower.contains("team") || lower.contains("business") {
+                    (Some("Team".to_string()), Some(30))
+                } else {
+                    (raw_plan.map(str::to_string), None)
+                };
+                (
+                    lbl,
+                    price,
+                    Some("$".to_string()),
+                    Some("https://chatgpt.com/codex/settings/usage".to_string()),
+                )
+            }
+            "antigravity" => {
+                let (lbl, price) = if lower.contains("ultra") {
+                    (Some("AI Ultra".to_string()), Some(250))
+                } else if lower.contains("pro") {
+                    (Some("AI Pro".to_string()), Some(20))
+                } else {
+                    (raw_plan.map(str::to_string), None)
+                };
+                (
+                    lbl,
+                    price,
+                    Some("$".to_string()),
+                    Some("https://one.google.com/plans".to_string()),
+                )
+            }
+            "cursor" => {
+                let (lbl, price) = if lower.contains("ultra") {
+                    (Some("Ultra".to_string()), Some(200))
+                } else if lower.contains("pro+") || lower.contains("pro plus") {
+                    (Some("Pro+".to_string()), Some(60))
+                } else {
+                    (Some(raw_plan.unwrap_or("Pro").to_string()), Some(20))
+                };
+                (
+                    lbl,
+                    price,
+                    Some("$".to_string()),
+                    Some("https://www.cursor.com/settings".to_string()),
+                )
+            }
+            _ => (raw_plan.map(str::to_string), None, Some("€".to_string()), None),
+        };
+
+    let plan_label = override_meta
+        .and_then(|m| m.plan_label.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or(def_label);
+    let monthly_price = override_meta
+        .and_then(|m| m.monthly_price)
+        .or(def_price);
+    let currency = override_meta
+        .and_then(|m| m.currency.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or(def_cur);
+    let reset_url = override_meta
+        .and_then(|m| m.reset_url.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or(def_url);
+    (plan_label, monthly_price, currency, reset_url)
 }
 
 pub(crate) fn default_arbitrage_path() -> PathBuf {
@@ -853,6 +995,18 @@ pub(crate) fn score_account_snapshots(
             }
         };
 
+        let (plan_label, monthly_price, currency, reset_url) =
+            infer_subscription_meta(engine, ex.input.plan_type.as_deref(), None);
+        let mut future_exps: Vec<i64> = ex
+            .input
+            .manual_reset_expirations
+            .iter()
+            .copied()
+            .filter(|exp| *exp > now)
+            .collect();
+        future_exps.sort_unstable();
+        future_exps.dedup();
+
         raw_rows.push((
             AccountYieldScore {
                 account_key: ex.input.account_key.clone(),
@@ -860,13 +1014,21 @@ pub(crate) fn score_account_snapshots(
                 account_email: ex.input.account_email.clone(),
                 connection_ids: ex.input.connection_ids.clone(),
                 machines: ex.input.machines.clone(),
+                logged_in: ex.input.logged_in,
+                enabled: ex.input.enabled,
                 eligible: ex.eligible,
+                is_recommended: false,
                 score,
+                plan_label,
+                monthly_price,
+                currency,
+                reset_url,
                 remaining_7d_percent: ex.rem_7d,
                 remaining_5h_percent: ex.rem_5h,
                 next_reset_7d_at: ex.reset_7d,
                 manual_resets_available: ex.input.manual_resets_available,
                 next_banked_expiration_at: ex.next_banked_exp,
+                manual_reset_expirations: future_exps,
                 banked_reset_ready: ex.banked_ready,
                 hysteresis_applied,
                 reason,
@@ -884,7 +1046,8 @@ pub(crate) fn score_account_snapshots(
             .then_with(|| a.account_label.cmp(&b.account_label))
     });
 
-    let ranking: Vec<AccountYieldScore> = raw_rows.into_iter().map(|(row, _, _)| row).collect();
+    let mut ranking: Vec<AccountYieldScore> =
+        raw_rows.into_iter().map(|(row, _, _)| row).collect();
     let eligible_count = ranking.iter().filter(|r| r.eligible).count();
     let banked_reset_ready_accounts: Vec<String> = ranking
         .iter()
@@ -892,19 +1055,50 @@ pub(crate) fn score_account_snapshots(
         .map(|r| r.account_label.clone())
         .collect();
 
+    if let Some(winner) = ranking.iter_mut().find(|r| r.eligible) {
+        winner.is_recommended = true;
+    }
+
     let best = ranking.iter().find(|r| r.eligible);
-    let (recommended_account_key, recommended_label, reason) = match best {
+    let (recommended_account_key, recommended_label, reason, winner_reset) = match best {
         Some(winner) => (
             Some(winner.account_key.clone()),
             Some(winner.account_label.clone()),
             winner.reason.clone(),
+            winner.next_reset_7d_at,
         ),
         None => (
             None,
             None,
             "Aucun compte éligible disponible sur ce pool".to_string(),
+            None,
         ),
     };
+
+    // Si un compte connu mais non connecté en profil isolé a du quota qui expire plus tôt que le compte actif,
+    // l'expliquer clairement à l'utilisateur au lieu de le laisser croire à une erreur de l'arbitre.
+    let disconnected_note = ranking
+        .iter()
+        .find(|r| {
+            !r.logged_in
+                && r.remaining_7d_percent.is_some_and(|p| p > 0)
+                && match (r.next_reset_7d_at, winner_reset) {
+                    (Some(dis_at), Some(win_at)) => dis_at < win_at,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+        })
+        .map(|r| {
+            let rem = r.remaining_7d_percent.unwrap_or(0);
+            let dur = r
+                .next_reset_7d_at
+                .map(|at| format_duration_compact(at - now))
+                .unwrap_or_else(|| "bientôt".into());
+            format!(
+                "{} ({rem} %, reset dans {dur}) est hors session active : ajoutez-le en profil isolé pour que le mode Auto puisse le vider avant expiration.",
+                r.account_label
+            )
+        });
 
     EngineArbitrageRecommendation {
         engine: engine.to_ascii_lowercase(),
@@ -914,6 +1108,7 @@ pub(crate) fn score_account_snapshots(
         recommended_account_key,
         recommended_label,
         reason,
+        disconnected_note,
         accounts_count: ranking.len(),
         eligible_count,
         banked_reset_ready_accounts,
@@ -985,7 +1180,17 @@ pub(crate) fn recommendations_from_subscriptions(
         let policy = arbitrage.policy_for(&engine, None);
         for pool in pools {
             let last = arbitrage.last_chosen_for(&engine, pool);
-            let rec = score_account_snapshots(&engine, pool, &inputs, &policy, last, now);
+            let mut rec = score_account_snapshots(&engine, pool, &inputs, &policy, last, now);
+            for row in &mut rec.ranking {
+                if let Some(ov) = arbitrage.profile_for(&engine, &row.account_key) {
+                    let (lbl, price, cur, url) =
+                        infer_subscription_meta(&engine, row.plan_label.as_deref(), Some(ov));
+                    row.plan_label = lbl;
+                    row.monthly_price = price;
+                    row.currency = cur;
+                    row.reset_url = url;
+                }
+            }
             out.push(rec);
         }
     }
@@ -1445,5 +1650,47 @@ mod tests {
         assert_eq!(stats[0].first_pass_rate_pct, Some(100));
         assert_eq!(stats[0].avg_iterations_tenths, Some(10));
         assert!(!stats[0].drain_blocked);
+    }
+
+    #[test]
+    fn spec321_disconnected_note_and_subscription_meta_inference() {
+        let now = 1_800_000_000;
+        let mut active = mk_account("runbox@ex.com", 83, 146, 95, 0, None, Some("AI Ultra"), now);
+        active.windows[1].window = "gemini-weekly".into();
+        let mut offline = mk_account("gmail@ex.com", 12, 27, 100, 0, None, None, now);
+        offline.windows[1].window = "gemini-weekly".into();
+        offline.logged_in = false;
+        offline.enabled = false;
+        let rec = score_account_snapshots(
+            "antigravity",
+            "gemini",
+            &[active, offline],
+            &EngineArbitragePolicy::default(),
+            None,
+            now,
+        );
+        assert_eq!(rec.recommended_account_key.as_deref(), Some("runbox@ex.com"));
+        assert!(rec.ranking[0].is_recommended);
+        assert!(!rec.ranking[1].logged_in);
+        let note = rec.disconnected_note.as_deref().unwrap();
+        assert!(note.contains("gmail@ex.com"));
+        assert!(note.contains("hors session active"));
+
+        let (lbl, price, cur, url) = infer_subscription_meta("claude", Some("Max 20x"), None);
+        assert_eq!(lbl.as_deref(), Some("Max 20x"));
+        assert_eq!(price, Some(200));
+        assert_eq!(cur.as_deref(), Some("$"));
+        assert_eq!(url.as_deref(), Some("https://claude.ai/settings/usage"));
+
+        let custom = SubscriptionProfileMeta {
+            plan_label: Some("AI Ultra Perso".into()),
+            monthly_price: Some(250),
+            currency: Some("€".into()),
+            reset_url: None,
+        };
+        let (lbl2, price2, cur2, _) = infer_subscription_meta("antigravity", None, Some(&custom));
+        assert_eq!(lbl2.as_deref(), Some("AI Ultra Perso"));
+        assert_eq!(price2, Some(250));
+        assert_eq!(cur2.as_deref(), Some("€"));
     }
 }

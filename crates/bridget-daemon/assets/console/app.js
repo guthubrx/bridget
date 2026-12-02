@@ -1217,6 +1217,8 @@ function render() {
       onManageAccount: handleManageUsageAccount,
       onManageCell: handleManageMachineCell,
       onOpenAccounts: () => selectView("all"),
+      onEditProfile: handleEditSubscriptionProfile,
+      onTriggerReset: handleTriggerBankedReset,
     });
     return;
   }
@@ -1262,6 +1264,8 @@ function render() {
     onAccountsSwitch: handleAccountsSwitch,
     onPrepareFleet: handleOpenPrepareFleetModal,
     onModelTierChange: handleModelTierChange,
+    onEditProfile: handleEditSubscriptionProfile,
+    onTriggerReset: handleTriggerBankedReset,
   });
 }
 
@@ -1415,6 +1419,91 @@ async function handleModelTierChange(model, tier) {
   } catch (e) {
     showFeedback("err", "✕", `Palier : ${e.message}`);
   }
+}
+
+function handleEditSubscriptionProfile(engine, accountKey, current) {
+  const cur = current || {};
+  const body = `<p>Renseignez le niveau et le tarif mensuel de cet abonnement pour repérer d'un coup d'œil la capacité réelle de chaque compte (ex. <code>Max 20x · 200 $</code> vs <code>Plus · 20 $</code>).</p>
+    <div style="display:flex;flex-direction:column;gap:9px;margin-top:8px">
+      <div class="row-sub">Compte : <strong>${esc(cur.account_label || accountKey)}</strong> (${esc(engine)})</div>
+      <label class="field"><span>Nom du forfait</span><input id="profPlan" type="text" value="${esc(cur.plan_label || "")}" placeholder="Max 20x, Pro, AI Ultra, Plus…" /></label>
+      <div class="field-inline">
+        <label class="field"><span>Tarif mensuel</span><input id="profPrice" type="number" min="0" step="1" value="${esc(cur.monthly_price || "")}" placeholder="200" /></label>
+        <label class="field"><span>Devise</span><select id="profCur"><option value="€" ${cur.currency === "€" ? "selected" : ""}>€</option><option value="$" ${cur.currency !== "€" ? "selected" : ""}>$</option></select></label>
+      </div>
+      <label class="field"><span>Page officielle d'usage / reset (optionnel)</span><input id="profUrl" type="url" value="${esc(cur.reset_url || "")}" placeholder="https://claude.ai/settings/usage" /></label>
+    </div>`;
+  openModal("Forfait & tarif de l'abonnement", body, [
+    { label: "Annuler", onClick: closeModal },
+    {
+      label: "Enregistrer",
+      primary: true,
+      onClick: async () => {
+        const plan_label = (document.getElementById("profPlan").value || "").trim() || null;
+        const rawPrice = (document.getElementById("profPrice").value || "").trim();
+        const monthly_price = rawPrice ? Number(rawPrice) : null;
+        const currency = document.getElementById("profCur").value || "$";
+        const reset_url = (document.getElementById("profUrl").value || "").trim() || null;
+        try {
+          await apiRequest("/api/accounts/profile", {
+            method: "POST",
+            body: JSON.stringify({ engine, account_key: accountKey, plan_label, monthly_price, currency, reset_url }),
+          });
+          closeModal();
+          showFeedback("ok", "✓", `Forfait enregistré pour ${cur.account_label || accountKey}.`);
+          await loadArbitrage(true);
+          if (state.usageData) loadUsage(false, true);
+        } catch (e) {
+          showFeedback("err", "✕", `Forfait : ${e.message}`);
+        }
+      },
+    },
+  ]);
+}
+
+let resetPopupRef = null;
+function openResetPopupWindow(url) {
+  const w = 840, h = 780;
+  const left = Math.max(0, Math.round((window.screenX || 0) + (window.outerWidth - w) / 2));
+  const top = Math.max(0, Math.round((window.screenY || 0) + (window.outerHeight - h) / 2));
+  resetPopupRef = window.open(url, "bridget_reset_popup", `width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`);
+  if (resetPopupRef && resetPopupRef.focus) resetPopupRef.focus();
+}
+
+function handleTriggerBankedReset({ engine, subscriptionId, account }) {
+  const url = account.reset_url || (engine === "claude" ? "https://claude.ai/settings/usage" : "https://chatgpt.com/codex/settings/usage");
+  const now = Math.floor(Date.now() / 1000);
+  const exps = (account.manual_reset_expirations || []).filter((t) => t > now).sort((a, b) => a - b);
+  const expText = exps.length
+    ? exps.map((t) => new Date(t * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short", year: "numeric" })).join(", ")
+    : "non précisée";
+  const plan = [account.plan_label, account.monthly_price ? `${account.monthly_price} ${account.currency || "$"}/mois` : ""].filter(Boolean).join(" · ");
+  openResetPopupWindow(url);
+  const body = `<p>La page officielle du fournisseur vient de s'ouvrir dans une fenêtre dédiée. Vérifiez que vous êtes connecté sur le bon compte avant d'activer le reset.</p>
+    <dl class="kv">
+      <dt>Compte cible</dt><dd><strong>${esc(account.account_label || account.account_key)}</strong></dd>
+      <dt>Forfait</dt><dd>${esc(plan || engine)}</dd>
+      <dt>Resets en banque</dt><dd>${esc(String(account.manual_resets_available || 0))} (exp. ${esc(expText)})</dd>
+      <dt>Quota 7j actuel</dt><dd>${typeof account.remaining_7d_percent === "number" ? `${account.remaining_7d_percent} %` : "—"}</dd>
+    </dl>
+    <div id="resetConfirmMsg" class="row-sub">Une fois le reset déclenché dans la fenêtre du fournisseur, cliquez sur « Actualiser et vérifier » ci-dessous.</div>`;
+  openModal("Activer un reset en banque", body, [
+    { label: "Rouvrir la fenêtre", onClick: () => openResetPopupWindow(url) },
+    { label: "Fermer", onClick: closeModal },
+    {
+      label: "J'ai activé le reset · Actualiser",
+      primary: true,
+      onClick: async () => {
+        const msgEl = document.getElementById("resetConfirmMsg");
+        if (msgEl) msgEl.textContent = "Actualisation de la sonde à 0 jeton…";
+        try { if (resetPopupRef && !resetPopupRef.closed) resetPopupRef.close(); } catch {}
+        await loadUsage(true, true, subscriptionId || null);
+        await loadArbitrage(true);
+        closeModal();
+        showFeedback("ok", "✓", `Sonde actualisée pour ${account.account_label || account.account_key}.`);
+      },
+    },
+  ]);
 }
 
 function handleOpenPrepareFleetModal(defaultEngine) {

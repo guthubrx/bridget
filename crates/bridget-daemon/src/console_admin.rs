@@ -3051,6 +3051,7 @@ pub(crate) async fn route_api_accounts_arbitrage_get(
             "machines": machines,
             "policies": arb.policies,
             "last_chosen": arb.last_chosen,
+            "subscription_profiles": arb.subscription_profiles,
             "recommendations": recommendations,
             "model_tiers": model_tiers,
             "connections": conn_rows,
@@ -3365,6 +3366,95 @@ pub(crate) async fn route_api_accounts_tier_set(
             "tier_set_interrupted",
             &e.to_string(),
             "Mise à jour du palier interrompue",
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SubscriptionProfileSetRequest {
+    pub engine: String,
+    pub account_key: String,
+    #[serde(default)]
+    pub plan_label: Option<String>,
+    #[serde(default)]
+    pub monthly_price: Option<u32>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub reset_url: Option<String>,
+}
+
+pub(crate) async fn route_api_accounts_profile_set(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<SubscriptionProfileSetRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let eng = req.engine.trim().to_ascii_lowercase();
+        let acct = req.account_key.trim().to_string();
+        if eng.is_empty() || acct.is_empty() {
+            return Err("Fournisseur et compte requis.".into());
+        }
+        let local_machine = crate::accounts_connect::local_machine_name();
+        let mut args = vec![
+            "profile-set".to_string(),
+            "--engine".to_string(),
+            eng.clone(),
+            "--account".to_string(),
+            acct.clone(),
+            "--path".to_string(),
+            MASTER_ARBITRAGE_PATH.to_string(),
+        ];
+        if let Some(p) = req.plan_label.as_deref() {
+            args.push("--plan".into());
+            args.push(p.trim().to_string());
+        }
+        if let Some(pr) = req.monthly_price {
+            args.push("--price".into());
+            args.push(pr.to_string());
+        }
+        if let Some(cur) = req.currency.as_deref() {
+            args.push("--currency".into());
+            args.push(cur.trim().to_string());
+        }
+        if let Some(url) = req.reset_url.as_deref() {
+            args.push("--reset-url".into());
+            args.push(url.trim().to_string());
+        }
+        let master_res = run_bridget_accounts_on_host(FEDERATION_MASTER, &local_machine, &args)?;
+        // Miroir local immédiat.
+        let local_arb = crate::account_yield::default_arbitrage_path();
+        let mut local_file = crate::account_yield::load_arbitrage_file(&local_arb);
+        let key = format!("{eng}:{}", acct.to_ascii_lowercase());
+        local_file.subscription_profiles.insert(
+            key,
+            crate::account_yield::SubscriptionProfileMeta {
+                plan_label: req.plan_label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                monthly_price: req.monthly_price.filter(|p| *p > 0),
+                currency: req.currency.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                reset_url: req.reset_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            },
+        );
+        let _ = crate::account_yield::save_arbitrage_file(&local_arb, &local_file);
+        Ok(master_res)
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "profile_set_failed",
+            &e,
+            &format!("Refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "profile_set_interrupted",
+            &e.to_string(),
+            "Enregistrement du forfait interrompu",
         ),
     }
 }

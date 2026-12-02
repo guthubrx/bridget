@@ -566,7 +566,7 @@ pub(crate) fn run(args: &[String]) {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("switch" | "prepare-slot" | "arbitrage-get" | "arbitrage-set" | "tier-set" | "model-stats")
+        Some("switch" | "prepare-slot" | "arbitrage-get" | "arbitrage-set" | "tier-set" | "model-stats" | "profile-set")
     ) {
         match execute_fleet_subcommand(args) {
             Ok(view) => println!("{view}"),
@@ -1242,6 +1242,11 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
     let mut relay: Vec<String> = Vec::new();
     let mut model = String::new();
     let mut tier = String::new();
+    let mut account_key = String::new();
+    let mut plan_label = String::new();
+    let mut monthly_price: Option<u32> = None;
+    let mut currency = String::new();
+    let mut reset_url = String::new();
 
     let mut i = 1;
     while i < args.len() {
@@ -1257,7 +1262,8 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
             }
             k @ ("--registry" | "--path" | "--engine" | "--machines" | "--targets" | "--slot"
             | "--from" | "--machine" | "--profile-dir" | "--mode" | "--pinned" | "--relay"
-            | "--model" | "--tier") => {
+            | "--model" | "--tier" | "--account" | "--plan" | "--price" | "--currency"
+            | "--reset-url") => {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| format!("argument manquant pour {k}"))?
@@ -1301,6 +1307,13 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                     }
                     "--model" => model = val,
                     "--tier" => tier = val,
+                    "--account" => account_key = val,
+                    "--plan" => plan_label = val,
+                    "--price" => {
+                        monthly_price = val.trim().parse::<u32>().ok().filter(|p| *p > 0);
+                    }
+                    "--currency" => currency = val,
+                    "--reset-url" => reset_url = val,
                     _ => {}
                 }
                 i += 2;
@@ -1427,6 +1440,34 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                 now,
             );
             serde_json::to_value(stats).map_err(|e| e.to_string())
+        }
+        "profile-set" => {
+            if engine.is_empty() || account_key.trim().is_empty() {
+                return Err("--engine et --account requis".to_string());
+            }
+            let key = format!(
+                "{}:{}",
+                engine.trim().to_ascii_lowercase(),
+                account_key.trim().to_ascii_lowercase()
+            );
+            let mut file = crate::account_yield::load_arbitrage_file(&resolved_arb);
+            let meta = crate::account_yield::SubscriptionProfileMeta {
+                plan_label: (!plan_label.trim().is_empty()).then(|| plan_label.trim().to_string()),
+                monthly_price,
+                currency: (!currency.trim().is_empty()).then(|| currency.trim().to_string()),
+                reset_url: (!reset_url.trim().is_empty()).then(|| reset_url.trim().to_string()),
+            };
+            file.subscription_profiles.insert(key.clone(), meta.clone());
+            file.updated_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            crate::account_yield::save_arbitrage_file(&resolved_arb, &file)?;
+            Ok(json!({
+                "status": "ok",
+                "key": key,
+                "profile": meta,
+            }))
         }
         _ => Err(format!("sous-commande inconnue : {sub}")),
     }
