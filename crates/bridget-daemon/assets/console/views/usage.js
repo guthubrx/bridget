@@ -17,7 +17,98 @@ function formatDateTime(epochSecs) {
 function formatShortDate(epochSecs) {
   try { return new Date(epochSecs * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short", year: "numeric" }); } catch { return ""; }
 }
+function formatDurShort(secs) {
+  const s = Math.max(0, Math.round(secs || 0));
+  const hours = Math.floor(s / 3600), mins = Math.floor((s % 3600) / 60);
+  if (hours >= 24) return `${Math.floor(hours / 24)}j ${hours % 24}h`;
+  if (hours > 0) return `${hours}h ${String(mins).padStart(2, "0")}m`;
+  return `${Math.max(1, mins)} min`;
+}
+function isFiveHourWindow(w) {
+  const key = `${w && w.window || ""} ${w && w.label || ""}`.toLowerCase();
+  return key.includes("5h") || key.includes("five");
+}
+function windowDurationSecs(w, forcedLabel) {
+  const key = `${w && w.window || ""} ${w && w.label || ""} ${forcedLabel || ""}`.toLowerCase();
+  if (key.includes("5h") || key.includes("five")) return 5 * 3600;
+  if (key.includes("7j") || key.includes("7d") || key.includes("week")) return 7 * 86400;
+  return 0;
+}
 const toneForRem = (rem, status) => (status === "rejected" || rem <= 10 ? "err" : (rem <= 30 ? "warn" : "ok"));
+
+// Jauge chronologique Début -> Fin avec repère Maintenant, hachuré bleu (en retard) et dépassement ambre (en avance).
+function renderPacingGauge(label, w, now, idleText) {
+  if (!w) {
+    return `<div class="u-gauge"><div class="u-gtop"><span class="u-muted">${esc(label)}</span><span class="u-muted u-nw">—</span></div><div class="u-track"></div><div class="u-gsub"><span>${esc(idleText || "—")}</span></div></div>`;
+  }
+  const isReset = w.status === "reset_elapsed";
+  const hasPct = typeof w.remaining_percent === "number";
+  const rem = hasPct ? Math.max(0, Math.min(100, w.remaining_percent)) : (isReset ? 100 : null);
+  const tone = isReset ? "ok" : (rem !== null ? toneForRem(rem, w.status) : "ok");
+  const dur = windowDurationSecs(w, label);
+
+  if (w.status === "idle" || isReset || !w.resets_at || !dur || rem === null) {
+    const pctHtml = rem !== null ? `<span class="u-${tone} u-nw">${rem} %</span>` : `<span class="u-ok u-nw">Disponible</span>`;
+    const sub = w.status === "idle" ? "inactif" : (isReset ? "réinitialisé" : (w.resets_at ? formatResetShort(w.resets_at, now, false) : (idleText || (rem === 100 ? "disponible" : ""))));
+    const fillCls = (w.status === "idle" || (rem === 100 && !w.resets_at)) ? "idle" : (rem !== null ? tone : "neutral");
+    return `<div class="u-gauge">
+      <div class="u-gtop"><span class="u-muted">${esc(label)}</span>${pctHtml}</div>
+      <div class="u-track"><div class="u-fill ${fillCls}" style="width:${rem !== null ? rem : 100}%"></div></div>
+      <div class="u-gsub"><span>${esc(sub)}</span></div>
+    </div>`;
+  }
+
+  const endAt = w.resets_at;
+  const startAt = endAt - dur;
+  const elapsedSecs = Math.max(0, Math.min(dur, now - startAt));
+  const leftSecs = Math.max(0, endAt - now);
+  const timeElapsed = Math.max(0, Math.min(100, Math.round((elapsedSecs / dur) * 100)));
+  const used = Math.max(0, Math.min(100, 100 - rem));
+  const base = Math.min(used, timeElapsed);
+  const delta = used - timeElapsed;
+  let deltaHtml = "";
+  if (delta <= -2) {
+    deltaHtml = `<div class="u-plag" style="left:${used}%;width:${timeElapsed - used}%"></div>`;
+  } else if (delta >= 2) {
+    deltaHtml = `<div class="u-pahead" style="left:${timeElapsed}%;width:${used - timeElapsed}%"></div>`;
+  }
+
+  let midTxt = leftSecs <= 0 ? "réinitialisé" : `reste ${formatDurShort(leftSecs)}`;
+  let midCls = "u-muted";
+  if (rem === 0 || w.status === "rejected") {
+    midTxt = "épuisé";
+    midCls = "u-err";
+  } else if (leftSecs > 0 && used >= 3 && timeElapsed >= 5) {
+    if (delta >= 4) {
+      const estLeft = Math.round((rem / used) * elapsedSecs);
+      const early = leftSecs - estLeft;
+      if (early >= 600) {
+        midTxt = `à sec ~${formatDurShort(early)} avant`;
+        midCls = "u-warn";
+      }
+    } else if (delta <= -4) {
+      const projUnused = Math.max(1, Math.min(99, Math.round(100 - (used / timeElapsed) * 100)));
+      midTxt = `~${projUnused} % perdus à ce rythme`;
+      midCls = "u-lag";
+    } else {
+      midCls = "u-ok";
+    }
+  }
+  const tip = `Début ${formatDateTime(startAt)} · Fin ${formatDateTime(endAt)} · Temps écoulé ${timeElapsed} % · Consommé ${used} % · Restant ${rem} %`;
+  return `<div class="u-gauge" title="${esc(tip)}">
+    <div class="u-gtop"><span class="u-muted">${esc(label)}</span><span class="u-${tone} u-nw">${rem} %</span></div>
+    <div class="u-track u-pace">
+      <div class="u-pbase${deltaHtml ? "" : " round"}" style="width:${base}%"></div>
+      ${deltaHtml}
+      <div class="u-pnow" style="left:calc(${timeElapsed}% - 1px)"></div>
+    </div>
+    <div class="u-gsub">
+      <span class="u-nw">${esc(formatDateTime(startAt))}</span>
+      <span class="u-gsub-mid ${midCls}">${esc(midTxt)}</span>
+      <span class="u-gsub-end">${esc(formatDateTime(endAt))}</span>
+    </div>
+  </div>`;
+}
 
 function vendorSubs(subs, engine) {
   const all = subs.filter((s) => s.engine === engine);
@@ -170,25 +261,16 @@ export function renderUsageView(ctx) {
         ? `<span class="u-${tot.remaining_sum === 0 ? "err" : "ok"}">${tot.remaining_sum} %</span> / ${tot.capacity_max} % · ${tot.credentials_count} compte${tot.credentials_count > 1 ? "s" : ""}`
         : `${list.length} compte${list.length > 1 ? "s" : ""}`;
       const rows = list.map((s) => {
-        const plan = s.plan_type ? `<span class="u-plan">${esc(s.plan_type)}</span>` : "";
-        const w = (s.windows || []).find((x) => x.label === "7j") || (s.windows || [])[0];
-        let gauge = `<div class="u-muted">${esc(s.source_label)}</div>`;
-        if (w) {
-          const rem = typeof w.remaining_percent === "number" ? w.remaining_percent : 0;
-          const tone = toneForRem(rem, w.status);
-          const left = (rem === 0 || w.status === "rejected")
-            ? "épuisé"
-            : (typeof w.delta_1h === "number" ? `${w.delta_1h > 0 ? `+${w.delta_1h}` : w.delta_1h} %/1h` : "");
-          const right = formatResetShort(w.resets_at, now, true);
-          gauge = `<div class="u-gauge">
-            <div class="u-gtop"><span class="u-muted">${esc(w.label)}</span><span class="u-${tone} u-nw">${rem} %</span></div>
-            <div class="u-track"><div class="u-fill ${tone}" style="width:${rem}%"></div></div>
-            <div class="u-gsub"><span>${esc(left)}</span><span>${esc(right)}</span></div>
-          </div>`;
-        }
+        const w5 = (s.windows || []).find((x) => isFiveHourWindow(x));
+        const w7 = (s.windows || []).find((x) => !isFiveHourWindow(x));
+        const col5 = w5 ? renderPacingGauge(w5.label || "5h", w5, now, "") : "";
+        const col7 = w7
+          ? renderPacingGauge(w7.label || "7j", w7, now, "")
+          : `<div class="u-muted">${esc(s.source_label)}</div>`;
+        const gauges = `<div class="u-gauges-2"><div class="u-gcol">${col5}</div><div class="u-gcol">${col7}</div></div>`;
         return `<div class="u-row">
           <div class="u-who"><div><span class="u-email">${esc(s.account_label)}</span>${renderPlanBadge(data, s)}</div>${renderChips(s)}</div>
-          ${gauge}${renderResets(s, now, data)}${renderActs(s, refreshing, refreshingId, true)}
+          ${gauges}${renderResets(s, now, data)}${renderActs(s, refreshing, refreshingId, true)}
         </div>`;
       }).join("");
       sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("codex", 17)}<span>Codex</span></span><span class="u-vmeta">${meta}</span></div>${rows}${renderVendorArbitrageBar(data, "codex")}</section>`);
@@ -199,19 +281,15 @@ export function renderUsageView(ctx) {
     const list = vendorSubs(subs, "antigravity");
     if (list.length) {
       const rows = list.map((s) => {
-        const gauges = (s.windows || []).length
-          ? `<div class="u-gauges-2">${s.windows.map((w) => {
-              const isReset = w.status === "reset_elapsed";
-              const rem = typeof w.remaining_percent === "number" ? w.remaining_percent : (isReset ? 100 : 0);
-              const tone = isReset ? "ok" : toneForRem(rem, w.status);
-              const subLbl = w.resets_at ? formatResetShort(w.resets_at, now, false) : (rem === 100 ? "disponible" : "");
-              return `<div class="u-gauge">
-                <div class="u-gtop"><span class="u-muted">${esc(w.label)}</span><span class="u-${tone} u-nw">${rem} %</span></div>
-                <div class="u-track"><div class="u-fill ${tone}" style="width:${rem}%"></div></div>
-                <div class="u-gsub"><span>${esc(subLbl)}</span></div>
-              </div>`;
-            }).join("")}</div>`
-          : `<div class="u-muted">${esc(s.source_label)}</div>`;
+        const wins = s.windows || [];
+        let gauges = `<div class="u-muted">${esc(s.source_label)}</div>`;
+        if (wins.length) {
+          const w5List = wins.filter((w) => isFiveHourWindow(w));
+          const w7List = wins.filter((w) => !isFiveHourWindow(w));
+          const col5 = w5List.map((w) => renderPacingGauge(w.label, w, now, "disponible")).join("");
+          const col7 = w7List.map((w) => renderPacingGauge(w.label, w, now, "disponible")).join("");
+          gauges = `<div class="u-gauges-2"><div class="u-gcol">${col5}</div><div class="u-gcol">${col7}</div></div>`;
+        }
         return `<div class="u-row">
           <div class="u-who"><div><span class="u-email">${esc(s.account_label)}</span>${renderPlanBadge(data, s)}</div>${renderChips(s)}</div>
           ${gauges}${renderResets(s, now, data)}${renderActs(s, refreshing, refreshingId, true)}
@@ -228,24 +306,14 @@ export function renderUsageView(ctx) {
       const meta = tot
         ? `<span class="u-${tot.remaining_sum === 0 ? "err" : "ok"}">${tot.remaining_sum} %</span> / ${tot.capacity_max} % · ${tot.credentials_count} compte${tot.credentials_count > 1 ? "s" : ""}`
         : `${list.length} compte${list.length > 1 ? "s" : ""}`;
-      const renderClaudeWin = (lbl, w) => {
-        if (!w || w.status === "reset_elapsed") {
-          return `<div class="u-gauge"><div class="u-gtop"><span class="u-muted">${lbl}</span><span class="u-muted u-nw">—</span></div><div class="u-track"></div><div class="u-gsub"><span>via StatusLine</span></div></div>`;
-        }
-        const sub = w.status === "idle" ? "inactif" : (formatResetShort(w.resets_at, now, true) || "via StatusLine");
-        if (typeof w.remaining_percent === "number") {
-          const tone = toneForRem(w.remaining_percent, w.status);
-          return `<div class="u-gauge"><div class="u-gtop"><span class="u-muted">${lbl}</span><span class="u-${tone} u-nw">${w.remaining_percent} %</span></div><div class="u-track"><div class="u-fill ${tone}" style="width:${w.remaining_percent}%"></div></div><div class="u-gsub"><span>${esc(sub)}</span></div></div>`;
-        }
-        return `<div class="u-gauge"><div class="u-gtop"><span class="u-muted">${lbl}</span><span class="u-ok u-nw">Disponible</span></div><div class="u-track"><div class="u-fill neutral" style="width:100%"></div></div><div class="u-gsub"><span>${esc(sub)}</span></div></div>`;
-      };
       const rows = list.map((s) => {
-        const plan = s.plan_type ? `<span class="u-plan">${esc(s.plan_type)}</span>` : "";
-        const w5 = (s.windows || []).find((w) => w.label === "5h");
-        const w7 = (s.windows || []).find((w) => w.label === "7j");
+        const w5 = (s.windows || []).find((w) => w.label === "5h" || isFiveHourWindow(w));
+        const w7 = (s.windows || []).find((w) => w.label === "7j" || !isFiveHourWindow(w));
+        const col5 = renderPacingGauge("5h", w5, now, "via StatusLine");
+        const col7 = renderPacingGauge("7j", w7, now, "via StatusLine");
         return `<div class="u-row">
           <div class="u-who"><div><span class="u-email">${esc(s.account_label)}</span>${renderPlanBadge(data, s)}</div>${renderChips(s)}</div>
-          <div class="u-gauges-2">${renderClaudeWin("5h", w5)}${renderClaudeWin("7j", w7)}</div>
+          <div class="u-gauges-2"><div class="u-gcol">${col5}</div><div class="u-gcol">${col7}</div></div>
           ${renderResets(s, now, data)}${renderActs(s, refreshing, refreshingId, true)}
         </div>`;
       }).join("");
@@ -283,7 +351,8 @@ export function renderUsageView(ctx) {
     </section>`);
   }
 
-  root.innerHTML = toolbar + `<div class="u-wrap">${sections.length ? sections.join("") : '<div class="empty-box">Aucun abonnement pour ce filtre.</div>'}</div>`;
+  const paceLegend = `<div class="u-pace-legend"><span class="u-pl-item"><span class="u-pl-now"></span>Maintenant</span><span class="u-pl-item"><span class="u-pl-lag"></span>En retard sur le calendrier</span><span class="u-pl-item"><span class="u-pl-ahead"></span>En avance sur le calendrier</span></div>`;
+  root.innerHTML = toolbar + paceLegend + `<div class="u-wrap">${sections.length ? sections.join("") : '<div class="empty-box">Aucun abonnement pour ce filtre.</div>'}</div>`;
 
   for (const b of root.querySelectorAll("[data-usage-filter]")) {
     b.onclick = () => onFilter(b.getAttribute("data-usage-filter"));
