@@ -1153,7 +1153,9 @@ pub(crate) fn build_login_shell_command(target: &ConnectionTarget, logout_first:
                     "{env_prefix} {cmd} logout >/dev/null 2>&1 || true; {env_prefix} {cmd} login"
                 )
             } else {
-                format!("{env_prefix} {cmd} login")
+                format!(
+                    "_cs=$({env_prefix} {cmd} status 2>&1); printf '%s\\n' \"$_cs\"; if ! printf '%s' \"$_cs\" | grep -qi 'Logged in as '; then {env_prefix} {cmd} login; fi"
+                )
             }
         }
         "gemini" => {
@@ -1181,7 +1183,13 @@ pub(crate) fn build_login_shell_command(target: &ConnectionTarget, logout_first:
         "if [ \"$(uname -s)\" = \"Darwin\" ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; then \
          printf '[Bridget] KEYCHAIN_LOCKED\\n'; \
          if security unlock-keychain \"$HOME/Library/Keychains/login.keychain-db\"; then \
-           printf '[Bridget] KEYCHAIN_UNLOCKED\\n'; \
+           printf '[Bridget] KEYCHAIN_ASK_MODE\\n'; \
+           IFS= read -r _kcm; \
+           if [ \"$_kcm\" = \"PERSIST\" ]; then \
+             security set-keychain-settings \"$HOME/Library/Keychains/login.keychain-db\" && printf '[Bridget] KEYCHAIN_UNLOCKED_PERSIST\\n' || printf '[Bridget] KEYCHAIN_UNLOCKED\\n'; \
+           else \
+             printf '[Bridget] KEYCHAIN_UNLOCKED\\n'; \
+           fi; \
          else \
            printf '[Bridget] KEYCHAIN_FAILED\\n'; exit 1; \
          fi; fi; "

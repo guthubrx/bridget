@@ -31,6 +31,7 @@ pub(crate) struct LoginSession {
     code_auto_sent: bool,
     keychain_locked: bool,
     keychain_failed: bool,
+    persist_keychain: bool,
     gemini_menu_confirmed: bool,
     auth_confirmed: bool,
     logged_in_as: Option<String>,
@@ -68,6 +69,8 @@ pub(crate) struct LoginPollQuery {
 pub(crate) struct InputLoginRequest {
     session_id: String,
     text: String,
+    #[serde(default)]
+    persist_keychain: bool,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +221,23 @@ fn pump_stream<R: std::io::Read>(reader: R, session: Arc<Mutex<LoginSession>>) {
                         if guard.log.len() < MAX_SESSION_LOG_BYTES {
                             guard.log.push_str(
                                 "[Bridget] Trousseau macOS verrouillé sur la machine cible : en attente du mot de passe de session.\n",
+                            );
+                        }
+                    } else if text.contains("[Bridget] KEYCHAIN_ASK_MODE") {
+                        let mode = if guard.persist_keychain {
+                            "PERSIST\n"
+                        } else {
+                            "ONCE\n"
+                        };
+                        if let Some(stdin) = guard.stdin.as_mut() {
+                            let _ = stdin.write_all(mode.as_bytes()).and_then(|_| stdin.flush());
+                        }
+                    } else if text.contains("[Bridget] KEYCHAIN_UNLOCKED_PERSIST") {
+                        guard.keychain_locked = false;
+                        guard.keychain_failed = false;
+                        if guard.log.len() < MAX_SESSION_LOG_BYTES {
+                            guard.log.push_str(
+                                "[Bridget] Trousseau macOS déverrouillé et verrouillage en veille désactivé (mode worker).\n",
                             );
                         }
                     } else if text.contains("[Bridget] KEYCHAIN_UNLOCKED") {
@@ -428,6 +448,7 @@ pub(crate) async fn route_api_login_start(
         code_auto_sent: false,
         keychain_locked: false,
         keychain_failed: false,
+        persist_keychain: false,
         gemini_menu_confirmed: false,
         auth_confirmed: false,
         logged_in_as: None,
@@ -611,6 +632,9 @@ pub(crate) async fn route_api_login_input(
             "Cette session appartient à une autre instance de console.",
             "Refusé : session étrangère",
         );
+    }
+    if guard.keychain_locked {
+        guard.persist_keychain = req.persist_keychain;
     }
     let eol = if guard.keychain_locked {
         "\n"
