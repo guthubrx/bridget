@@ -3052,6 +3052,7 @@ pub(crate) async fn route_api_accounts_arbitrage_get(
             "policies": arb.policies,
             "last_chosen": arb.last_chosen,
             "subscription_profiles": arb.subscription_profiles,
+            "plan_presets": crate::account_yield::provider_plan_presets(),
             "recommendations": recommendations,
             "model_tiers": model_tiers,
             "connections": conn_rows,

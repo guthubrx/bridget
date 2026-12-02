@@ -88,13 +88,16 @@ function renderPacingGauge(label, w, now, idleText) {
       }
     } else if (delta <= -4) {
       const projUnused = Math.max(1, Math.min(99, Math.round(100 - (used / timeElapsed) * 100)));
-      midTxt = `~${projUnused} % perdus à ce rythme`;
+      midTxt = `~${projUnused} % perdus`;
       midCls = "u-lag";
     } else {
       midCls = "u-ok";
     }
   }
-  const tip = `Début ${formatDateTime(startAt)} · Fin ${formatDateTime(endAt)} · Temps écoulé ${timeElapsed} % · Consommé ${used} % · Restant ${rem} %`;
+  const projNote = (leftSecs > 0 && used >= 3 && timeElapsed >= 5 && delta <= -4)
+    ? ` · Projection : ~${Math.max(1, Math.min(99, Math.round(100 - (used / timeElapsed) * 100)))} % perdus à ce rythme`
+    : "";
+  const tip = `Début ${formatDateTime(startAt)} · Fin ${formatDateTime(endAt)} · Temps écoulé ${timeElapsed} % · Consommé ${used} % · Restant ${rem} %${projNote}`;
   return `<div class="u-gauge" title="${esc(tip)}">
     <div class="u-gtop"><span class="u-muted">${esc(label)}</span><span class="u-${tone} u-nw">${rem} %</span></div>
     <div class="u-track u-pace">
@@ -140,10 +143,31 @@ function findYieldAccount(data, sub) {
 function renderPlanBadge(data, sub) {
   const ya = findYieldAccount(data, sub);
   const lbl = (ya && ya.plan_label) || sub.plan_type || "";
-  const price = ya && ya.monthly_price ? `${ya.monthly_price} ${ya.currency || "$"}/mois` : "";
+  const hasPrice = ya && typeof ya.monthly_price === "number";
+  const price = hasPrice ? `${ya.monthly_price} ${ya.currency || "$"}/mois` : "";
   const txt = lbl && price ? `${lbl} · ${price}` : (lbl || price || "Forfait ?");
   const acctKey = sub.account_email || sub.account_id || sub.id;
-  return `<button type="button" class="arb-plan-btn" style="margin-left:6px" data-usage-plan-eng="${esc(sub.engine)}" data-usage-plan-key="${esc(acctKey)}" title="Modifier la nature ou le prix mensuel de cet abonnement">${esc(txt)} ✎</button>`;
+  return `<button type="button" class="arb-plan-btn" style="margin-left:6px" data-usage-plan-eng="${esc(sub.engine)}" data-usage-plan-key="${esc(acctKey)}" title="Choisir le palier ou ajuster le tarif mensuel de cet abonnement">${esc(txt)} ✎</button>`;
+}
+
+function renderVendorCapacityMeta(data, engine, list, tot) {
+  if (!tot) return `${list.length} compte${list.length > 1 ? "s" : ""}`;
+  const active = list.filter((s) => s.logged_in !== false);
+  const entries = active.map((s) => {
+    const ya = findYieldAccount(data, s);
+    const w7 = (s.windows || []).find((x) => !isFiveHourWindow(x));
+    const rem = w7 && typeof w7.remaining_percent === "number" ? w7.remaining_percent : null;
+    const price = ya && typeof ya.monthly_price === "number" ? ya.monthly_price : null;
+    return { label: s.account_label, rem, price, cur: (ya && ya.currency) || "$" };
+  }).filter((e) => e.rem !== null);
+  const distinctPrices = new Set(entries.map((e) => e.price).filter((p) => p !== null && p > 0));
+  if (entries.length >= 2 && distinctPrices.size >= 2) {
+    const totalW = entries.reduce((acc, e) => acc + Math.max(1, e.price || 20), 0);
+    const weightedPct = Math.round(entries.reduce((acc, e) => acc + e.rem * Math.max(1, e.price || 20), 0) / totalW);
+    const tip = entries.map((e) => `${e.label} : ${e.rem} % (${e.price !== null ? `${e.price} ${e.cur}` : "20 $"})`).join(" · ");
+    return `<span class="u-${weightedPct === 0 ? "err" : "ok"}" title="${esc(tip)}">${weightedPct} % pondéré</span> · ${tot.credentials_count} compte${tot.credentials_count > 1 ? "s" : ""}`;
+  }
+  return `<span class="u-${tot.remaining_sum === 0 ? "err" : "ok"}">${tot.remaining_sum} %</span> / ${tot.capacity_max} % · ${tot.credentials_count} compte${tot.credentials_count > 1 ? "s" : ""}`;
 }
 
 function renderResets(sub, now, data) {
@@ -213,7 +237,7 @@ function renderVendorArbitrageBar(data, engine) {
 }
 
 export function renderUsageView(ctx) {
-  const { data, filter, refreshing, refreshingId, onFilter, onRefresh, onManageAccount, onManageCell, onOpenAccounts, onEditProfile, onTriggerReset } = ctx;
+  const { data, arbitrageData, filter, refreshing, refreshingId, onFilter, onRefresh, onManageAccount, onManageCell, onOpenAccounts, onEditProfile, onModelTierChange, onTriggerReset } = ctx;
   const root = document.getElementById("accountsRoot");
   const banner = document.getElementById("alertBanner");
   if (banner) banner.classList.add("hidden");
@@ -257,9 +281,7 @@ export function renderUsageView(ctx) {
     const list = vendorSubs(subs, "codex");
     if (list.length) {
       const tot = (data.provider_totals || []).find((t) => t.engine === "codex");
-      const meta = tot
-        ? `<span class="u-${tot.remaining_sum === 0 ? "err" : "ok"}">${tot.remaining_sum} %</span> / ${tot.capacity_max} % · ${tot.credentials_count} compte${tot.credentials_count > 1 ? "s" : ""}`
-        : `${list.length} compte${list.length > 1 ? "s" : ""}`;
+      const meta = renderVendorCapacityMeta(data, "codex", list, tot);
       const rows = list.map((s) => {
         const w5 = (s.windows || []).find((x) => isFiveHourWindow(x));
         const w7 = (s.windows || []).find((x) => !isFiveHourWindow(x));
@@ -303,9 +325,7 @@ export function renderUsageView(ctx) {
     const list = vendorSubs(subs, "claude");
     if (list.length) {
       const tot = (data.provider_totals || []).find((t) => t.engine === "claude");
-      const meta = tot
-        ? `<span class="u-${tot.remaining_sum === 0 ? "err" : "ok"}">${tot.remaining_sum} %</span> / ${tot.capacity_max} % · ${tot.credentials_count} compte${tot.credentials_count > 1 ? "s" : ""}`
-        : `${list.length} compte${list.length > 1 ? "s" : ""}`;
+      const meta = renderVendorCapacityMeta(data, "claude", list, tot);
       const rows = list.map((s) => {
         const w5 = (s.windows || []).find((w) => w.label === "5h" || isFiveHourWindow(w));
         const w7 = (s.windows || []).find((w) => w.label === "7j" || !isFiveHourWindow(w));
@@ -328,9 +348,9 @@ export function renderUsageView(ctx) {
         const stCls = s.logged_in === true ? "u-ok" : (s.logged_in === false ? "u-warn" : "u-muted");
         const stTxt = s.logged_in === true ? "Connecté" : (s.logged_in === false ? "Non connecté" : s.source_label);
         return `<div class="u-row">
-          <div class="u-who"><div class="v-label-inline">${vendorLogoSvg(s.engine, 15)}<span class="u-email">${esc(s.account_label)}</span></div>${renderChips(s)}</div>
+          <div class="u-who"><div class="v-label-inline">${vendorLogoSvg(s.engine, 15)}<span class="u-email">${esc(s.account_label)}</span>${renderPlanBadge(data, s)}</div>${renderChips(s)}</div>
           <div class="${stCls}">${esc(stTxt)}</div>
-          ${renderResets(s, now)}${renderActs(s, refreshing, refreshingId, false)}
+          ${renderResets(s, now, data)}${renderActs(s, refreshing, refreshingId, false)}
         </div>`;
       }).join("");
       sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">Autres</span></div>${rows}</section>`);
@@ -349,6 +369,45 @@ export function renderUsageView(ctx) {
     sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">Machines</span></div>
       <table class="u-table"><thead><tr><th>Machine</th><th><span class="v-label-inline">${vendorLogoSvg("codex", 14)}<span>Codex</span></span></th><th><span class="v-label-inline">${vendorLogoSvg("claude", 14)}<span>Claude</span></span></th><th><span class="v-label-inline">${vendorLogoSvg("antigravity", 14)}<span>Antigravity</span></span></th><th><span class="v-label-inline">${vendorLogoSvg("cursor", 14)}<span>Cursor</span></span></th></tr></thead><tbody>${tbody}</tbody></table>
     </section>`);
+  }
+
+  const allTiers = (arbitrageData && arbitrageData.model_tiers) || [];
+  const filteredTiers = allTiers.filter((t) => {
+    if (activeFilter === "all") return true;
+    if (activeFilter === "other") return t.engine === "cursor" || t.engine === "glm";
+    return t.engine === activeFilter;
+  });
+  if (filteredTiers.length) {
+    const engineLabels = { antigravity: "Antigravity", claude: "Claude", codex: "Codex", cursor: "Cursor", glm: "GLM" };
+    const tierRows = filteredTiers.map((t) => {
+      const fp = typeof t.first_pass_rate_pct === "number" ? `${t.first_pass_rate_pct} %` : "—";
+      const it = typeof t.avg_iterations_tenths === "number" ? `${(t.avg_iterations_tenths / 10).toFixed(1)}` : "—";
+      const guardBadge = t.drain_blocked
+        ? `<span class="arb-pill warn" title="${esc(t.suggestion || "")}">Vidage suspendu</span>`
+        : `<span class="arb-pill ok">OK</span>`;
+      const tierVal = t.tier === "tier1" ? 1 : (t.tier === "tier3" ? 3 : 2);
+      return `<tr>
+        <td class="mono">${esc(t.model)}</td>
+        <td>${esc(engineLabels[t.engine] || t.engine)}</td>
+        <td>
+          <select class="arb-tier-select" data-usage-tier-model="${esc(t.model)}">
+            <option value="1" ${tierVal === 1 ? "selected" : ""}>Palier 1 · Élite</option>
+            <option value="2" ${tierVal === 2 ? "selected" : ""}>Palier 2 · Courant</option>
+            <option value="3" ${tierVal === 3 ? "selected" : ""}>Palier 3 · Éco</option>
+          </select>
+        </td>
+        <td>${esc(fp)} <span class="row-sub">(${t.samples})</span></td>
+        <td>${esc(it)}</td>
+        <td>${guardBadge}</td>
+      </tr>`;
+    }).join("");
+    sections.push(`<details class="arb-tiers">
+      <summary><span>Paliers de modèles & garde-fou qualité (30 derniers jours)</span><span class="row-sub">${filteredTiers.length} modèles · ajustable en 1 clic</span></summary>
+      <table class="arb-tier-table">
+        <thead><tr><th>Modèle</th><th>Fournisseur</th><th>Palier</th><th>1er coup (n)</th><th>It./tâche</th><th>Garde-fou</th></tr></thead>
+        <tbody>${tierRows}</tbody>
+      </table>
+    </details>`);
   }
 
   const paceLegend = `<div class="u-pace-legend"><span class="u-pl-item"><span class="u-pl-now"></span>Maintenant</span><span class="u-pl-item"><span class="u-pl-lag"></span>En retard sur le calendrier</span><span class="u-pl-item"><span class="u-pl-ahead"></span>En avance sur le calendrier</span></div>`;
@@ -379,6 +438,11 @@ export function renderUsageView(ctx) {
   }
   for (const ab of root.querySelectorAll("[data-open-accounts]")) {
     ab.onclick = () => { if (onOpenAccounts) onOpenAccounts(); };
+  }
+  for (const sel of root.querySelectorAll("[data-usage-tier-model]")) {
+    sel.onchange = () => {
+      if (onModelTierChange) onModelTierChange(sel.getAttribute("data-usage-tier-model"), Number(sel.value));
+    };
   }
   for (const pb of root.querySelectorAll("[data-usage-plan-eng]")) {
     pb.onclick = () => {
