@@ -9276,7 +9276,10 @@ impl WorkerRuntime {
         &mut self,
         command: &WorkerCommandIdentity,
     ) -> Result<WorkerResponseOperation, WorkerRefusal> {
-        let receipt = self.store.command(command).map_err(refuse)?;
+        let receipt = self.store.command(command).map_err(|error| match error {
+            WorkerStoreError::Unknown => WorkerRefusal::UnknownExecution,
+            other => refuse(other),
+        })?;
         if matches!(
             receipt.phase,
             WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
