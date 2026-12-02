@@ -2218,7 +2218,13 @@ def run_local_cargo(repo, cargo_args, discrete=False, lease_id=None):
         _release_lease_safely(lease_id)
 
     if result.returncode == 0 and sys.platform == "darwin" and is_release_build_command(cargo_args):
-        target_dir_raw = explicit_target_dir(cargo_args) or os.environ.get("CARGO_TARGET_DIR")
+        target_dir_raw = None
+        for idx, arg in enumerate(cargo_args):
+            if arg == "--target-dir" and idx + 1 < len(cargo_args):
+                target_dir_raw = cargo_args[idx + 1]
+            elif arg.startswith("--target-dir="):
+                target_dir_raw = arg.split("=", 1)[1]
+        target_dir_raw = target_dir_raw or os.environ.get("CARGO_TARGET_DIR")
         target_dir = Path(target_dir_raw).expanduser() if target_dir_raw else (repo / "target")
         built_bin = target_dir / "release" / "bridget"
         sign_script = Path(__file__).resolve().parent / "macos_codesign.py"
