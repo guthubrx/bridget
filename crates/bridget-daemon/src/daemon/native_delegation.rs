@@ -19923,21 +19923,55 @@ pub(super) fn run_deterministic_gate_for_task_pub(
 
     match target {
         Ok((worker, command, execution)) => {
-            let response = match remote_worker_roundtrip_with_send_deadline(
-                state,
-                &worker,
-                &command,
-                WorkerRequestOperation::RunDeterministicGate {
-                    execution: execution.clone(),
-                    expected_commit: expected_commit.to_string(),
-                    argv: argv.to_vec(),
-                    timeout_secs,
-                },
-                Instant::now() + Duration::from_secs(timeout_secs.saturating_add(15)),
-                Instant::now() + Duration::from_secs(2),
-            ) {
-                Ok(r) => r,
-                Err(reason) => return unavailable(format!("gate_worker_unavailable: {reason:?}")),
+            use bridget_transport::protocol::WorkerRefusal;
+            // Un redémarrage de worker (ex. déploiement flotte) coupe le lien 2 à 8 s.
+            // Retenter sans verrou sur les seuls refus transitoires de disponibilité/connexion
+            // évite de faire échouer le graphe à 0 ms alors que le commit producteur est intact.
+            const GATE_TRANSIENT_BACKOFF_SECS: &[u64] = &[2, 4, 6];
+            let mut last_err = None;
+            let mut response = None;
+            let total_attempts = GATE_TRANSIENT_BACKOFF_SECS.len() + 1;
+            for attempt in 0..total_attempts {
+                match remote_worker_roundtrip_with_send_deadline(
+                    state,
+                    &worker,
+                    &command,
+                    WorkerRequestOperation::RunDeterministicGate {
+                        execution: execution.clone(),
+                        expected_commit: expected_commit.to_string(),
+                        argv: argv.to_vec(),
+                        timeout_secs,
+                    },
+                    Instant::now() + Duration::from_secs(timeout_secs.saturating_add(15)),
+                    Instant::now() + Duration::from_secs(5),
+                ) {
+                    Ok(r) => {
+                        response = Some(r);
+                        break;
+                    }
+                    Err(reason) => {
+                        let is_transient = matches!(
+                            reason,
+                            WorkerRefusal::WorkerUnavailable
+                                | WorkerRefusal::StaleConnection
+                                | WorkerRefusal::ProbeExpired
+                        );
+                        last_err = Some(reason);
+                        if !is_transient || attempt >= GATE_TRANSIENT_BACKOFF_SECS.len() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(
+                            GATE_TRANSIENT_BACKOFF_SECS[attempt],
+                        ));
+                    }
+                }
+            }
+            let Some(response) = response else {
+                let reason = last_err.unwrap_or(WorkerRefusal::WorkerUnavailable);
+                return unavailable(format!(
+                    "gate_worker_unavailable: {reason:?} (après {total_attempts} tentatives sur {} ; le commit producteur reste intact, vérifier la reconnexion du worker)",
+                    worker.machine_id
+                ));
             };
 
             let WorkerResponseOperation::DeterministicGateResult {

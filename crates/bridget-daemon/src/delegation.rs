@@ -3755,6 +3755,12 @@ pub struct NativeGraphConvergenceState {
     /// Horodatage UNIX minimal avant la prochaine tentative du vérificateur (backoff court).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_retry_after: Option<i64>,
+    /// Nombre de relances transitoires de la porte déterministe sur worker momentanément indisponible.
+    #[serde(default)]
+    pub gate_transient_retries: u8,
+    /// Horodatage UNIX minimal avant la prochaine tentative de la porte déterministe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_retry_after: Option<i64>,
 }
 
 /// Consommation budgétaire suivie en temps réel sur un graphe Bridget (Spec 316).

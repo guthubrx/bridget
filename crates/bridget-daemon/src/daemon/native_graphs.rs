@@ -2797,6 +2797,8 @@ pub(super) fn handle_submit(
                             candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
                         });
                 let is_root = s.depends_on.is_empty() && s.when == GraphStepCondition::AllSucceeded;
                 let origin_base_commit = if s.base_from_step.is_none() {
@@ -5917,6 +5919,8 @@ fn try_trigger_escalation(
         cs.verifier_task_id = None;
         cs.verifier_start_retries = 0;
         cs.verifier_retry_after = None;
+        cs.gate_transient_retries = 0;
+        cs.gate_retry_after = None;
         cs.escalation_tier = 1;
         cs.tier_escalated = true;
         cs.escalated_from_reason = Some(trigger.to_string());
@@ -6066,16 +6070,33 @@ pub(crate) fn apply_producer_iteration_result(
         }
         cs.verifier_start_retries = 0;
         cs.verifier_retry_after = None;
+        cs.gate_transient_retries = 0;
+        cs.gate_retry_after = None;
         cs.phase = "pending_gate".into();
     } else {
         cs.verifier_start_retries = 0;
         cs.verifier_retry_after = None;
+        cs.gate_transient_retries = 0;
+        cs.gate_retry_after = None;
         cs.phase = "pending_verify".into();
     }
 }
 
+const MAX_GATE_TRANSIENT_RETRIES: u8 = 2;
+
+/// Indique si une indisponibilité de porte déterministe provient d'une coupure
+/// transitoire du worker (redémarrage/reconnexion) et mérite une relance bornée.
+fn is_transient_gate_unavailable(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.starts_with("gate_worker_unavailable")
+        && (lower.contains("workerunavailable")
+            || lower.contains("staleconnection")
+            || lower.contains("probeexpired"))
+}
+
 /// Applique le résultat d'une porte déterministe (0 jeton LLM) sur une étape de convergence.
-/// - `unavailable_reason.is_some()` : échec fail-closed (`outcome = "gate_unavailable"`).
+/// - `unavailable_reason.is_some()` : relance bornée si indisponibilité transitoire du worker,
+///   sinon échec fail-closed (`outcome = "gate_unavailable"`).
 /// - `passed == true` : porte réussie -> passe à `pending_verify`.
 /// - sinon : court-circuite le vérificateur LLM (`gate_saved_verifier_calls += 1`),
 ///   vérifie stagnation/oscillation + plafond + escalade éventuelle, sinon renvoie au producteur.
@@ -6087,12 +6108,21 @@ pub(crate) fn apply_gate_result(
     let Some(cs) = step.convergence_state.as_mut() else {
         return;
     };
-    cs.gate_runs = cs.gate_runs.saturating_add(1);
     let mut dirty_worktree_reason: Option<String> = None;
     if let Some(err) = outcome.unavailable_reason {
         if err.starts_with("gate_worktree_dirty") {
+            cs.gate_runs = cs.gate_runs.saturating_add(1);
             dirty_worktree_reason = Some(err);
+        } else if is_transient_gate_unavailable(&err)
+            && cs.gate_transient_retries < MAX_GATE_TRANSIENT_RETRIES
+        {
+            cs.gate_transient_retries = cs.gate_transient_retries.saturating_add(1);
+            cs.gate_retry_after =
+                Some(now.saturating_add(15 * i64::from(cs.gate_transient_retries)));
+            cs.phase = "pending_gate".into();
+            return;
         } else {
+            cs.gate_runs = cs.gate_runs.saturating_add(1);
             if let Some(iter_rec) = cs.iterations.last_mut() {
                 iter_rec.gate_passed = Some(false);
                 iter_rec.gate_duration_ms = Some(outcome.duration_ms);
@@ -6107,6 +6137,10 @@ pub(crate) fn apply_gate_result(
             step.error = Some(format!("convergence_gate_unavailable: {err}"));
             return;
         }
+    } else {
+        cs.gate_runs = cs.gate_runs.saturating_add(1);
+        cs.gate_transient_retries = 0;
+        cs.gate_retry_after = None;
     }
     if dirty_worktree_reason.is_none()
         && outcome.passed
@@ -6955,6 +6989,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     if matches!(cs.phase.as_str(), "pending_gate" | "launching_gate")
                         && let Some(gate) = conv.gate.clone()
                     {
+                        if cs.phase == "pending_gate"
+                            && cs.gate_retry_after.is_some_and(|after| now < after)
+                        {
+                            continue;
+                        }
                         let launch_key = format!(
                             "{}:{}:gate:t{}:i{}",
                             graph.graph_id, step_id, cs.escalation_tier, cs.current_iteration
@@ -6985,6 +7024,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         };
                         if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut() {
                             state_mut.phase = "launching_gate".into();
+                            state_mut.gate_retry_after = None;
                         }
                         dirty = true;
                         launches.push(GraphLaunchJob::ConvergenceGate {
@@ -9635,6 +9675,8 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -9984,6 +10026,8 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -10244,6 +10288,8 @@ mod tests {
                         candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
                     }),
                     map: None,
                     map_state: None,
@@ -10909,6 +10955,8 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -11190,6 +11238,8 @@ mod tests {
                         candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
                     }),
                     map: None,
                     map_state: None,
@@ -11733,6 +11783,8 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -11879,6 +11931,8 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -12378,6 +12432,8 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -12667,6 +12723,8 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            gate_transient_retries: 0,
+                            gate_retry_after: None,
             }),
             state: "running".into(),
             task_id: Some("cb192ea4".into()),
@@ -13051,5 +13109,141 @@ mod tests {
         assert_eq!(ready, vec!["veille".to_string(), "dep_orphaned".to_string()]);
         // Idempotent au tick suivant.
         assert!(!recover_orphaned_launching_steps(&mut graph, &active_keys));
+    }
+
+    #[test]
+    fn spec405_gate_transient_worker_unavailable_retries_bounded_then_recovers_or_fails() {
+        assert!(is_transient_gate_unavailable(
+            "gate_worker_unavailable: WorkerUnavailable"
+        ));
+        assert!(is_transient_gate_unavailable(
+            "gate_worker_unavailable: StaleConnection (après 4 tentatives)"
+        ));
+        assert!(is_transient_gate_unavailable(
+            "gate_worker_unavailable: ProbeExpired"
+        ));
+        assert!(!is_transient_gate_unavailable("gate_worktree_dirty: modified"));
+        assert!(!is_transient_gate_unavailable(
+            "gate_worker_unavailable: Unauthorized"
+        ));
+        assert!(!is_transient_gate_unavailable("gate_worker_unexpected_response"));
+
+        let mk_step = || NativeGraphStepRecord {
+            step_id: "lot4_apl_rust".into(),
+            depends_on: vec![],
+            base_from_step: None,
+            origin_base_commit: None,
+            pass_dependency_results: true,
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: Vec::new(),
+            model_tier: None,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: sample_auto("lot4_apl_rust"),
+            convergence: None,
+            convergence_state: Some(NativeGraphConvergenceState {
+                current_iteration: 1,
+                max_iterations: 2,
+                total_max_iterations: 2,
+                stop_on_stagnation: true,
+                phase: "launching_gate".into(),
+                escalation_tier: 0,
+                tier_escalated: false,
+                escalated_from_reason: None,
+                producer_task_id: Some("prod-1".into()),
+                producer_expected_round: 1,
+                prior_producer_task_ids: Vec::new(),
+                verifier_task_id: None,
+                last_producer_commit: Some("3d0d478d".into()),
+                seen_commits: vec!["3d0d478d".into()],
+                seen_blocking_fingerprints: Vec::new(),
+                last_blocking_fingerprint: None,
+                gate_runs: 0,
+                gate_failures: 0,
+                gate_saved_verifier_calls: 0,
+                stagnation_saved_iterations: 0,
+                metrics_recorded: false,
+                outcome: None,
+                iterations: vec![],
+                escalation_candidates: Vec::new(),
+                winning_candidate_id: None,
+                candidates_cancelled: 0,
+                verifier_start_retries: 0,
+                verifier_retry_after: None,
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+            }),
+            map: None,
+            map_state: None,
+            state: "running".into(),
+            task_id: Some("prod-1".into()),
+            error: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(100),
+            finished_at: None,
+        };
+
+        let transient_out = || crate::deterministic_gate::GateExecOutput {
+            passed: false,
+            exit_code: None,
+            timed_out: false,
+            duration_ms: 0,
+            output_excerpt: String::new(),
+            unavailable_reason: Some("gate_worker_unavailable: WorkerUnavailable".into()),
+        };
+
+        // 1) Deux indisponibilités transitoires -> remise en pending_gate avec backoff, étape toujours running.
+        let mut step = mk_step();
+        apply_gate_result(&mut step, transient_out(), 1000);
+        assert_eq!(step.state, "running");
+        let cs = step.convergence_state.as_ref().unwrap();
+        assert_eq!(cs.phase, "pending_gate");
+        assert_eq!(cs.gate_transient_retries, 1);
+        assert_eq!(cs.gate_retry_after, Some(1015));
+        assert_eq!(cs.gate_runs, 0);
+
+        apply_gate_result(&mut step, transient_out(), 1020);
+        assert_eq!(step.state, "running");
+        let cs = step.convergence_state.as_ref().unwrap();
+        assert_eq!(cs.phase, "pending_gate");
+        assert_eq!(cs.gate_transient_retries, 2);
+        assert_eq!(cs.gate_retry_after, Some(1050));
+
+        // 2) Au retour du worker, la porte passe -> pending_verify et compteurs remis à zéro.
+        apply_gate_result(
+            &mut step,
+            crate::deterministic_gate::GateExecOutput {
+                passed: true,
+                exit_code: Some(0),
+                timed_out: false,
+                duration_ms: 420,
+                output_excerpt: "ok".into(),
+                unavailable_reason: None,
+            },
+            1055,
+        );
+        assert_eq!(step.state, "running");
+        let cs = step.convergence_state.as_ref().unwrap();
+        assert_eq!(cs.phase, "pending_verify");
+        assert_eq!(cs.gate_transient_retries, 0);
+        assert_eq!(cs.gate_retry_after, None);
+
+        // 3) Si le worker reste indisponible au-delà du plafond (3e échec), échec fail-closed propre.
+        let mut step_fail = mk_step();
+        apply_gate_result(&mut step_fail, transient_out(), 2000);
+        apply_gate_result(&mut step_fail, transient_out(), 2020);
+        apply_gate_result(&mut step_fail, transient_out(), 2060);
+        assert_eq!(step_fail.state, "failed");
+        assert!(
+            step_fail
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("convergence_gate_unavailable:")
+        );
     }
 }
