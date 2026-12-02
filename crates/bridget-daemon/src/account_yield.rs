@@ -343,81 +343,32 @@ pub(crate) fn collect_model_empirical_stats(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
         let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
-        // 1. Statistiques de tâches natives terminées dans la fenêtre.
+        // Lecture directe de `convergence_metrics_raw` (indexée sur `finished_at`, < 1 ms).
+        // On ignore `cancelled` (annulation humaine, pas un défaut du modèle).
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT lower(COALESCE(engine, '')), COALESCE(model, ''), status
-             FROM native_tasks
-             WHERE updated_at >= ?1
-               AND model IS NOT NULL AND model != ''
-               AND status IN ('completed', 'failed')",
+            "SELECT lower(producer_engine), producer_model, outcome, iterations_used
+             FROM convergence_metrics_raw
+             WHERE finished_at >= ?1
+               AND producer_model != ''
+               AND outcome != 'cancelled'",
         ) && let Ok(rows) = stmt.query_map([cutoff], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         }) {
             for row in rows.flatten() {
-                let (eng, model, status) = row;
+                let (eng, model, outcome, iters_raw) = row;
+                let iters = iters_raw.max(1) as u32;
                 let entry = agg.entry((eng, model)).or_default();
                 entry.0 += 1;
-                entry.3 += 1;
-                if status == "completed" {
+                entry.3 += iters;
+                if matches!(outcome.as_str(), "approved" | "completed") {
                     entry.1 += 1;
-                    entry.2 += 1;
-                }
-            }
-        }
-        // 2. Affiner avec les étapes de convergence des graphes (vraies itérations avant approve).
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT payload FROM native_graphs WHERE updated_at >= ?1",
-        ) && let Ok(rows) = stmt.query_map([cutoff], |r| r.get::<_, String>(0))
-        {
-            for raw in rows.flatten() {
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                    continue;
-                };
-                let Some(steps) = val.get("steps").and_then(|v| v.as_array()) else {
-                    continue;
-                };
-                for step in steps {
-                    let Some(cs) = step.get("convergence_state") else {
-                        continue;
-                    };
-                    let iters = cs
-                        .get("iterations")
-                        .and_then(|v| v.as_array())
-                        .map(Vec::len)
-                        .unwrap_or(0) as u32;
-                    if iters == 0 {
-                        continue;
-                    }
-                    let model = step
-                        .pointer("/delegation/model")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if model.is_empty() {
-                        continue;
-                    }
-                    let eng = step
-                        .pointer("/delegation/engine")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let phase = cs.get("phase").and_then(|v| v.as_str()).unwrap_or("");
-                    if !matches!(phase, "approved" | "exhausted" | "failed") {
-                        continue;
-                    }
-                    let entry = agg.entry((eng, model)).or_default();
-                    entry.0 += 1;
-                    entry.3 += iters;
-                    if phase == "approved" {
-                        entry.1 += 1;
-                        if iters == 1 {
-                            entry.2 += 1;
-                        }
+                    if iters == 1 {
+                        entry.2 += 1;
                     }
                 }
             }
@@ -1448,5 +1399,51 @@ mod tests {
             ModelTier::Tier2,
             degraded.drain_blocked
         ));
+    }
+
+    #[test]
+    fn spec321_collect_model_empirical_stats_reads_convergence_metrics_raw() {
+        let now = 1_800_000_000;
+        let dir = std::env::temp_dir().join(format!("bridget-321-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("bridget.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE convergence_metrics_raw (
+                graph_id TEXT NOT NULL, step_id TEXT NOT NULL,
+                producer_engine TEXT NOT NULL, producer_model TEXT NOT NULL,
+                outcome TEXT NOT NULL, iterations_used INTEGER NOT NULL,
+                finished_at INTEGER NOT NULL, PRIMARY KEY (graph_id, step_id)
+            );",
+        )
+        .unwrap();
+        for i in 0..5 {
+            conn.execute(
+                "INSERT INTO convergence_metrics_raw VALUES (?1, 's1', 'codex', 'gpt-6.2-sol', 'approved', 1, ?2)",
+                rusqlite::params![format!("g{i}"), now - 3600],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO convergence_metrics_raw VALUES ('g-cancel', 's1', 'codex', 'gpt-6.2-sol', 'cancelled', 3, ?1)",
+            rusqlite::params![now - 3600],
+        )
+        .unwrap();
+        drop(conn);
+
+        let arb = AccountArbitrageFile::default();
+        let stats = collect_model_empirical_stats(
+            &db_path,
+            &arb,
+            &[("codex".into(), "gpt-6.2-sol".into())],
+            now,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].samples, 5);
+        assert_eq!(stats[0].completed, 5);
+        assert_eq!(stats[0].first_pass_rate_pct, Some(100));
+        assert_eq!(stats[0].avg_iterations_tenths, Some(10));
+        assert!(!stats[0].drain_blocked);
     }
 }
