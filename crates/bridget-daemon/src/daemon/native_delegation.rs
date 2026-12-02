@@ -17357,11 +17357,16 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 );
                 if matches!(
                     outcome,
-                    Err(bridget_transport::protocol::WorkerRefusal::UnknownExecution)
+                    Err(bridget_transport::protocol::WorkerRefusal::UnknownExecution
+                        | bridget_transport::protocol::WorkerRefusal::StoreUnavailable)
                 ) {
                     fence_expired_unstarted_remote_start(&state, &worker, &command);
                 }
+                drop(command);
+                drop(worker);
+                drop(state);
                 let _ = done.try_send(());
+                drop(done);
             });
     }
     // O(n) tâches triées par SQL, une opération réseau en vol pour tous les ticks.
