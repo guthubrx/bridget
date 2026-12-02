@@ -6426,6 +6426,9 @@ pub enum WrapperToDaemon {
     /// Le pilote a ouvert son journal append-only pour cette connexion. Ce
     /// signal distinct du Register évite de déduire attach du mode ACP.
     SentinelStatusRead,
+    /// Spec 322 : demande au daemon local (même UID) de recharger `agents.json`
+    /// à chaud sans redémarrer `bridget-core` ni interrompre les workers actifs.
+    RegistryReload,
     JournalReady {
         /// Lecture de reçu seulement ; un ancien daemon ignore ce champ.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -7507,6 +7510,10 @@ pub enum DaemonToWrapper {
     /// d'injecter, ni celui de transformer Seen en Acked.
     SentinelStatus {
         report: serde_json::Value,
+    },
+    /// Spec 322 : résultat du rechargement à chaud du registre `agents.json`.
+    RegistryReloadResult {
+        result: serde_json::Value,
     },
     DeliveryReceiptQuery {
         delivery_id: String,

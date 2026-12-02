@@ -1,13 +1,43 @@
 import { apiRequest } from "./api.js";
 import { renderAccountsView } from "./views/accounts.js";
-import { renderActivityView } from "./views/activity.js";
+import { renderActivityView, resetActivityDagZoom } from "./views/activity.js";
 import { renderMachinesView } from "./views/machines.js";
 import { renderSettingsView } from "./views/settings.js";
 import { renderUsageView } from "./views/usage.js";
 
+const UI_PREFS_KEY = "bridget_console_prefs_v1";
 const mediaDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 const initialUrlParams = new URLSearchParams(window.location.search);
 const initialEmbedMode = (initialUrlParams.get("embed") === "drawer" || document.documentElement.getAttribute("data-embed") === "drawer") ? "drawer" : "full";
+function loadBrowserUiPrefs() {
+  try {
+    const raw = localStorage.getItem(UI_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch { return {}; }
+}
+const savedPrefs = loadBrowserUiPrefs();
+function saveBrowserUiPrefs() {
+  if (state.embedMode === "drawer") return;
+  try {
+    localStorage.setItem(UI_PREFS_KEY, JSON.stringify({
+      activeView: state.activeView,
+      usageFilter: state.usageFilter,
+      activityMulti: state.activityMulti,
+      activityKind: state.activityKind,
+      activityState: state.activityState,
+      activityEngine: state.activityEngine,
+      activitySort: state.activitySort,
+      activityQuery: state.activityQuery,
+      activityRailOpen: state.activityRailOpen,
+      railExpanded,
+    }));
+    localStorage.setItem("bridget_usage_filter", state.usageFilter);
+    localStorage.setItem("bridget_active_view", state.activeView);
+    localStorage.setItem("bridget_rail_expanded", railExpanded ? "1" : "0");
+  } catch {}
+}
 let state = {
   data: null,
   activityData: null,
@@ -15,13 +45,13 @@ let state = {
   activitySelected: null, // { kind, id }
   activityPinnedDeepLink: false,
   activityStepId: null,
-  activityMulti: false,
-  activityKind: "all", // all | graph | task
-  activityState: "all", // all | active | failed
-  activityEngine: "all",
-  activitySort: "recent", // recent | oldest | active | duration | cost
-  activityQuery: "",
-  activityRailOpen: initialEmbedMode !== "drawer",
+  activityMulti: Boolean(savedPrefs.activityMulti),
+  activityKind: ["all", "graph", "task"].includes(savedPrefs.activityKind) ? savedPrefs.activityKind : "all",
+  activityState: ["all", "active", "failed"].includes(savedPrefs.activityState) ? savedPrefs.activityState : "all",
+  activityEngine: typeof savedPrefs.activityEngine === "string" && savedPrefs.activityEngine ? savedPrefs.activityEngine : "all",
+  activitySort: ["recent", "oldest", "active", "duration", "cost"].includes(savedPrefs.activitySort) ? savedPrefs.activitySort : "recent",
+  activityQuery: typeof savedPrefs.activityQuery === "string" ? savedPrefs.activityQuery : "",
+  activityRailOpen: typeof savedPrefs.activityRailOpen === "boolean" ? savedPrefs.activityRailOpen : (initialEmbedMode !== "drawer"),
   activityWatermark: null,
   activityReplay: { enabled: false, index: 0, playing: false },
   activityLoading: false,
@@ -32,7 +62,10 @@ let state = {
   updatesData: null,
   usageData: null,
   arbitrageData: null,
-  usageFilter: (() => { try { return localStorage.getItem("bridget_usage_filter") || "all"; } catch { return "all"; } })(),
+  usageFilter: (() => {
+    if (typeof savedPrefs.usageFilter === "string" && savedPrefs.usageFilter) return savedPrefs.usageFilter;
+    try { return localStorage.getItem("bridget_usage_filter") || "all"; } catch { return "all"; }
+  })(),
   usageRefreshing: false,
   usageRefreshingId: null,
   activeView: "all",
@@ -560,6 +593,158 @@ function handleShowCli(conn) {
   openModal("Commande CLI de référence", body, [{ label: "Fermer", primary: true, onClick: closeModal }]);
 }
 
+function handleOpenAddServerModal() {
+  let preflightData = null;
+  let previewData = null;
+  const body = `<p>Ajoute un serveur dans la fédération maître avec détection SSH, choix du niveau d'isolation et rechargement à chaud sans redémarrer Bridget.</p>
+    <div class="field-inline">
+      <div class="field"><label for="addSrvId">Nom du serveur (alias SSH)</label><input id="addSrvId" type="text" placeholder="ex. vps-client, gpu-lab" autocomplete="off" /></div>
+      <div class="field"><label for="addSrvDisp">Libellé affiché (optionnel)</label><input id="addSrvDisp" type="text" placeholder="ex. Serveur client" autocomplete="off" /></div>
+    </div>
+    <details style="margin:6px 0 8px"><summary class="row-sub" style="cursor:pointer">Paramètres SSH (facultatif si l'alias existe déjà dans ~/.ssh/config)</summary>
+      <div class="field-inline" style="margin-top:6px">
+        <div class="field"><label for="addSrvHost">Adresse IP / hôte</label><input id="addSrvHost" type="text" placeholder="ex. 192.168.1.55" autocomplete="off" /></div>
+        <div class="field"><label for="addSrvUser">Utilisateur</label><input id="addSrvUser" type="text" value="moi" autocomplete="off" /></div>
+        <div class="field"><label for="addSrvPort">Port</label><input id="addSrvPort" type="number" value="22" min="1" max="65535" /></div>
+      </div>
+    </details>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+      <button class="btn" type="button" id="addSrvPreflightBtn">1. Lancer le pré-vol SSH</button>
+      <button class="btn subtle" type="button" id="addSrvSshOnlyBtn">SSH seul…</button>
+      <span id="addSrvProbeStatus" class="row-sub"></span>
+    </div>
+    <div id="addSrvPreflightBox" class="preflight-box hidden"></div>
+    <div class="mode-cards" id="addSrvModes">
+      <label class="mode-card"><input type="radio" name="addSrvMode" value="dedicated" /><div><strong>Machine à soi</strong><small>Profils standards dans $HOME (~/.claude, ~/.codex). Adapté à vos propres machines.</small></div></label>
+      <label class="mode-card"><input type="radio" name="addSrvMode" value="shared_user" /><div><strong>Serveur partagé (compte Unix dédié)</strong><small>Profils isolés (~/.claude-bridget, ~/.codex-bridget) sur un compte Unix séparé en droits 0700.</small></div></label>
+      <label class="mode-card"><input type="radio" name="addSrvMode" value="ephemeral_third_party" checked /><div><strong>Serveur tiers chiffré (RAM skills + coffre disque)</strong><small>Skills filtrés en RAM (/dev/shm, 0 ms/requête) et conversations dans un coffre chiffré gocryptfs/hdiutil (clé gardée sur le maître, zéro sudo, zéro impact sur ~/.claude et ~/.codex du propriétaire). Pendant l'exécution, les données actives sont en clair en RAM.</small></div></label>
+    </div>
+    <div id="addSrvPreviewBox" class="preflight-box hidden"></div>
+    <div id="addSrvMsg" class="row-sub"></div>`;
+
+  const selectedMode = () => {
+    const el = document.querySelector('input[name="addSrvMode"]:checked');
+    return el ? el.value : "ephemeral_third_party";
+  };
+  const buildPayload = (withSha) => {
+    const id = document.getElementById("addSrvId").value.trim();
+    const disp = document.getElementById("addSrvDisp").value.trim();
+    const engines = preflightData && preflightData.detected_engines && preflightData.detected_engines.length
+      ? preflightData.detected_engines : ["codex", "claude"];
+    const p = {
+      machine_id: id, ssh_host: id, display_name: disp || undefined, mode: selectedMode(),
+      remote_os: preflightData ? preflightData.os : "Linux",
+      remote_user: preflightData ? preflightData.remote_user : (document.getElementById("addSrvUser").value.trim() || "moi"),
+      remote_home: preflightData ? preflightData.remote_home : undefined,
+      engines,
+    };
+    if (withSha && previewData && previewData.registry_sha256) p.expected_sha256 = previewData.registry_sha256;
+    return p;
+  };
+
+  openModal("Ajouter un serveur (Spec 322)", body, [
+    { label: "Annuler", onClick: closeModal },
+    {
+      label: "2. Aperçu avant ajout",
+      onClick: async () => {
+        const msg = document.getElementById("addSrvMsg");
+        const box = document.getElementById("addSrvPreviewBox");
+        msg.textContent = "Calcul de l'aperçu sur le maître…";
+        try {
+          previewData = await apiRequest("/api/machines/add/preview", { method: "POST", body: JSON.stringify(buildPayload(false)) });
+          const pl = previewData.plan || {};
+          const vp = pl.vault_paths ? `<br><strong>Coffre chiffré :</strong> <code>${esc(pl.vault_paths.cipher)}</code> · <strong>Skills RAM :</strong> <code>${esc(pl.vault_paths.skills_ram)}</code>` : "";
+          box.innerHTML = `<strong>Aperçu validé</strong> · mode <code>${esc(pl.mode)}</code> · agents : <code>${esc((pl.allowed_agent_types || []).join(", "))}</code>${vp}<br><span class="row-sub">Empreinte registre : <code>${esc((previewData.registry_sha256 || "").slice(0, 16))}…</code></span>`;
+          box.classList.remove("hidden");
+          msg.textContent = "Prêt à appliquer (avec rechargement à chaud automatique).";
+        } catch (e) { previewData = null; box.classList.add("hidden"); msg.textContent = e.message; }
+      },
+    },
+    {
+      label: "3. Ajouter et recharger à chaud",
+      primary: true,
+      onClick: async () => {
+        const msg = document.getElementById("addSrvMsg");
+        if (!previewData || !previewData.registry_sha256) {
+          msg.textContent = "Cliquez d'abord sur « 2. Aperçu avant ajout » pour verrouiller l'empreinte du registre.";
+          return;
+        }
+        msg.textContent = "Ajout atomique dans agents.json et rechargement à chaud…";
+        try {
+          const res = await apiRequest("/api/machines/add/apply", { method: "POST", body: JSON.stringify(buildPayload(true)) });
+          const hr = res.hot_reload && res.hot_reload.reloaded ? " · registre rechargé à chaud" : "";
+          closeModal();
+          showFeedback("ok", "✓", `Serveur ${res.registry && res.registry.machine_id || ""} ajouté (${res.registry && res.registry.mode_label || ""})${hr}.`);
+          loadMachines(true);
+          loadStatus();
+        } catch (e) { msg.textContent = e.message; }
+      },
+    },
+  ]);
+
+  document.getElementById("addSrvSshOnlyBtn").onclick = () => { closeModal(); handleOpenSshModal(null); };
+  document.getElementById("addSrvPreflightBtn").onclick = async () => {
+    const id = document.getElementById("addSrvId").value.trim();
+    const st = document.getElementById("addSrvProbeStatus");
+    const box = document.getElementById("addSrvPreflightBox");
+    if (!id) { st.textContent = "Indiquez d'abord le nom du serveur."; return; }
+    st.textContent = "Sonde SSH en cours…";
+    try {
+      const host = document.getElementById("addSrvHost").value.trim();
+      preflightData = await apiRequest("/api/machines/preflight", {
+        method: "POST",
+        body: JSON.stringify({
+          ssh_target: id,
+          hostname: host || undefined,
+          user: document.getElementById("addSrvUser").value.trim() || undefined,
+          port: Number(document.getElementById("addSrvPort").value) || 22,
+          ipv4_only: true,
+        }),
+      });
+      const ep = preflightData.existing_profiles || {};
+      const warns = (preflightData.warnings || []).map((w) => `<div style="color:var(--warn)">▲ ${esc(w)}</div>`).join("");
+      box.innerHTML = `<strong>${esc(preflightData.os)} ${esc(preflightData.arch)}</strong> · utilisateur <code>${esc(preflightData.remote_user)}</code> (<code>${esc(preflightData.remote_home)}</code>)<br>`
+        + `CLIs : <code>${esc((preflightData.detected_engines || []).join(", ") || "aucun")}</code> · outil coffre <code>${esc(preflightData.vault_tool)}</code> : ${preflightData.vault_tool_ready ? "prêt" : "absent"} · /dev/shm libre : ${esc(preflightData.shm_free_mb)} Mio<br>`
+        + `Profils déjà présents : Claude ${ep.claude ? "oui" : "non"}, Codex ${ep.codex ? "oui" : "non"} · Mode recommandé : <strong>${esc(preflightData.recommended_mode_label)}</strong>${warns}`;
+      box.classList.remove("hidden");
+      const recRadio = document.querySelector(`input[name="addSrvMode"][value="${preflightData.recommended_mode}"]`);
+      if (recRadio) recRadio.checked = true;
+      st.textContent = "Pré-vol réussi.";
+    } catch (e) { preflightData = null; box.classList.add("hidden"); st.textContent = e.message; }
+  };
+}
+
+async function handleReloadRegistry() {
+  try {
+    const res = await apiRequest("/api/registry/reload", { method: "POST" });
+    const count = (res.machines || []).length;
+    showFeedback("ok", "✓", `Registre rechargé à chaud (${count} machines actives, aucun redémarrage).`);
+    loadMachines(true);
+    loadStatus();
+  } catch (e) { showFeedback("err", "✕", e.message); }
+}
+
+async function handleVaultAction(machine, action) {
+  const labels = { status: "État du coffre", unlock: "Déverrouillage du coffre", lock: "Verrouillage et purge RAM", sync_skills: "Synchronisation des skills en RAM" };
+  showFeedback("ok", "…", `${labels[action] || action} sur ${machine.machine_id}…`);
+  try {
+    const res = await apiRequest("/api/machines/vault", {
+      method: "POST",
+      body: JSON.stringify({ machine_id: machine.machine_id, action }),
+    });
+    if (action === "status") {
+      const st = res.mounted ? "déverrouillé" : "verrouillé";
+      showFeedback("ok", "●", `Coffre ${machine.machine_id} (${res.backend || "?"}) : ${st} · ${res.skills_count || 0} skills en RAM (${res.skills_kb || 0} Kio) · coffre chiffré ${res.cipher_kb || 0} Kio.`);
+    } else if (action === "sync_skills") {
+      showFeedback("ok", "✓", `Skills synchronisés sur ${machine.machine_id} : ${res.files_synced} fichiers (${res.total_mib} Mio) dans ${res.target_path}.`);
+    } else if (action === "unlock") {
+      showFeedback("ok", "✓", `Coffre ${machine.machine_id} déverrouillé (clé conservée uniquement sur le maître).`);
+    } else {
+      showFeedback("ok", "✓", `Coffre ${machine.machine_id} verrouillé et skills RAM purgés.`);
+    }
+  } catch (e) { showFeedback("err", "✕", e.message); }
+}
+
 function handleOpenSshModal(existing) {
   const alias = existing ? existing.machine_id : "";
   const host = existing && existing.ssh_hostname ? existing.ssh_hostname : "";
@@ -1046,9 +1231,9 @@ function updateTopbarAction() {
   const btn = document.getElementById("primaryActionBtn");
   if (!btn) return;
   if (state.activeView === "machines") {
-    btn.textContent = "+ Ajouter une machine";
+    btn.textContent = "+ Ajouter un serveur";
     btn.classList.remove("hidden");
-    btn.onclick = () => handleOpenSshModal(null);
+    btn.onclick = () => handleOpenAddServerModal();
   } else if (state.activeView === "settings" || state.activeView === "usage" || state.activeView === "activity") {
     btn.classList.add("hidden");
   } else {
@@ -1118,7 +1303,7 @@ function syncUsageAutoRefresh() {
 function selectView(view) {
   state.activeView = view;
   if (state.embedMode !== "drawer") {
-    try { localStorage.setItem("bridget_active_view", view); } catch {}
+    saveBrowserUiPrefs();
     try {
       const u = new URL(window.location.href);
       u.searchParams.set("view", view);
@@ -1208,18 +1393,19 @@ function render() {
       railOpen: state.activityRailOpen, replay: state.activityReplay, loading: state.activityLoading, error: state.activityError,
       embedMode: state.embedMode,
       onRefresh: () => loadActivity(false),
-      onToggleMulti: () => { state.activityMulti = !state.activityMulti; if (state.activityMulti && state.activityKind === "task") state.activityKind = "all"; loadActivity(false); },
-      onKindFilter: (k) => { state.activityKind = (state.activityKind === k ? "all" : (k || "all")); if (state.activityKind === "task") state.activityMulti = false; loadActivity(false); },
-      onStateFilter: (s) => { state.activityState = (state.activityState === s ? "all" : (s || "all")); loadActivity(false); },
-      onEngineFilter: (e) => { state.activityEngine = e || "all"; loadActivity(false); },
-      onSort: (s) => { state.activitySort = s || "recent"; render(); },
-      onClearFilters: () => { state.activityMulti = false; state.activityKind = "all"; state.activityState = "all"; state.activityEngine = "all"; state.activityQuery = ""; loadActivity(false); },
+      onToggleMulti: () => { state.activityMulti = !state.activityMulti; if (state.activityMulti && state.activityKind === "task") state.activityKind = "all"; saveBrowserUiPrefs(); loadActivity(false); },
+      onKindFilter: (k) => { state.activityKind = (state.activityKind === k ? "all" : (k || "all")); if (state.activityKind === "task") state.activityMulti = false; saveBrowserUiPrefs(); loadActivity(false); },
+      onStateFilter: (s) => { state.activityState = (state.activityState === s ? "all" : (s || "all")); saveBrowserUiPrefs(); loadActivity(false); },
+      onEngineFilter: (e) => { state.activityEngine = e || "all"; saveBrowserUiPrefs(); loadActivity(false); },
+      onSort: (s) => { state.activitySort = s || "recent"; saveBrowserUiPrefs(); render(); },
+      onClearFilters: () => { state.activityMulti = false; state.activityKind = "all"; state.activityState = "all"; state.activityEngine = "all"; state.activityQuery = ""; saveBrowserUiPrefs(); loadActivity(false); },
       onQuery: (q) => {
         state.activityQuery = q || "";
+        saveBrowserUiPrefs();
         if (activitySearchTimer) clearTimeout(activitySearchTimer);
         activitySearchTimer = setTimeout(() => { loadActivity(true); }, 220);
       },
-      onToggleRail: () => { state.activityRailOpen = !state.activityRailOpen; render(); },
+      onToggleRail: () => { state.activityRailOpen = !state.activityRailOpen; saveBrowserUiPrefs(); render(); },
       onSelectItem: (kind, id) => {
         stopActivityReplay();
         state.activitySelected = { kind, id };
@@ -1276,7 +1462,7 @@ function render() {
       filter: state.usageFilter,
       refreshing: state.usageRefreshing,
       refreshingId: state.usageRefreshingId,
-      onFilter: (f) => { state.usageFilter = f || "all"; try { localStorage.setItem("bridget_usage_filter", state.usageFilter); } catch {} render(); },
+      onFilter: (f) => { state.usageFilter = f || "all"; saveBrowserUiPrefs(); render(); },
       onRefresh: (force, subId) => loadUsage(Boolean(force), false, subId || null),
       onManageAccount: handleManageUsageAccount,
       onManageCell: handleManageMachineCell,
@@ -1291,11 +1477,14 @@ function render() {
     renderMachinesView({
       data: state.machinesData,
       onAddSsh: () => handleOpenSshModal(null),
+      onAddServer: () => handleOpenAddServerModal(),
       onEditSsh: (m) => handleOpenSshModal(m),
       onRepair: handleRepairMachine,
       onDeployClient: handleDeployClient,
       onBatchUpdate: handleBatchUpdateClients,
       onRemoveMachine: handleRemoveMachine,
+      onReloadRegistry: handleReloadRegistry,
+      onVaultAction: handleVaultAction,
     });
     return;
   }
@@ -1839,6 +2028,29 @@ function refreshCurrentView() {
   return loadStatus();
 }
 
+function resetBrowserUiPrefs() {
+  try {
+    localStorage.removeItem(UI_PREFS_KEY);
+    localStorage.removeItem("bridget_active_view");
+    localStorage.removeItem("bridget_usage_filter");
+    localStorage.removeItem("bridget_rail_expanded");
+    localStorage.removeItem("bridget_dag_zoom_mode");
+  } catch {}
+  state.usageFilter = "all";
+  state.activityMulti = false;
+  state.activityKind = "all";
+  state.activityState = "all";
+  state.activityEngine = "all";
+  state.activitySort = "recent";
+  state.activityQuery = "";
+  state.activityRailOpen = state.embedMode !== "drawer";
+  railExpanded = false;
+  resetActivityDagZoom();
+  applySidebarState();
+  selectView("all");
+  showFeedback("ok", "✓", "Filtres, tris et vues enregistrés dans ce navigateur réinitialisés.");
+}
+
 for (const btn of document.querySelectorAll(".sidebar [data-view]")) {
   btn.onclick = () => selectView(btn.getAttribute("data-view"));
 }
@@ -1846,10 +2058,12 @@ const railBtn = document.getElementById("railCollapseBtn");
 if (railBtn) {
   railBtn.onclick = () => {
     railExpanded = !railExpanded;
-    try { localStorage.setItem("bridget_rail_expanded", railExpanded ? "1" : "0"); } catch {}
+    saveBrowserUiPrefs();
     applySidebarState();
   };
 }
+const resetPrefsBtn = document.getElementById("resetUiPrefsBtn");
+if (resetPrefsBtn) resetPrefsBtn.onclick = resetBrowserUiPrefs;
 applySidebarState();
 if (mediaDark) mediaDark.addEventListener("change", () => { if (state.themePref === "system") applyTheme("system"); });
 document.getElementById("refreshBtn").onclick = refreshCurrentView;
@@ -1917,8 +2131,8 @@ const initialParamQuery = (initialUrlParams.get("q") || "").trim();
 if (initialParamQuery) state.activityQuery = initialParamQuery;
 
 const initialParamView = initialUrlParams.get("view");
-let savedView = null;
-try { savedView = localStorage.getItem("bridget_active_view"); } catch {}
+let savedView = typeof savedPrefs.activeView === "string" ? savedPrefs.activeView : null;
+if (!savedView) { try { savedView = localStorage.getItem("bridget_active_view"); } catch {} }
 const allowedInitViews = new Set(["activity", "usage", "all", "actions", "machines", "settings"]);
 const isValidView = (v) => Boolean(v && (allowedInitViews.has(v) || (v.startsWith("machine:") && v.length > 8)));
 if (initialParamGraph || initialParamTask) {

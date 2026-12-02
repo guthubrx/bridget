@@ -729,6 +729,68 @@ impl AgentRegistry {
     pub(crate) fn load_from_path_quiet(source: PathBuf) -> Result<Self, String> {
         Self::load_from_path_observed(source, false)
     }
+    /// Spec 322 : recharge le registre depuis le disque en contournant le cache
+    /// d'inode/mtime et retourne `(registre_validé, sha256_hex)`.
+    pub(crate) fn reload_from_path_fresh(source: PathBuf) -> Result<(Self, String), String> {
+        if let Ok(mut cache) = registry_cache().write() {
+            cache.remove(&source);
+        }
+        let raw = read_private_registry(&source)?;
+        let sha = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        let built = Self::load_from_path_quiet(source)?;
+        Ok((built, sha))
+    }
+
+    /// Spec 322 : demande au daemon connecté sur `socket` de recharger
+    /// `agents.json` à chaud sans redémarrage.
+    pub(crate) fn reload_daemon_registry(socket: &Path) -> Result<serde_json::Value, String> {
+        let mut connection = crate::communication::client::DaemonConnection::connect(socket)
+            .map_err(|e| format!("daemon_unreachable : {e}"))?;
+        match connection
+            .exchange(&bridget_transport::WrapperToDaemon::DaemonIdentityRequest)
+            .map_err(|e| format!("daemon_identity_failed : {e}"))?
+        {
+            bridget_transport::DaemonToWrapper::DaemonIdentityReport { features, .. }
+                if features.iter().any(|f| f == "registry_hot_reload_v1") => {}
+            _ => {
+                return Err(
+                    "registry_hot_reload_unsupported : le daemon actif ne supporte pas encore le rechargement à chaud ; mettez à jour et redémarrez bridget-core.".into(),
+                );
+            }
+        }
+        match connection
+            .exchange(&bridget_transport::WrapperToDaemon::RegistryReload)
+            .map_err(|e| format!("registry_reload_ipc_failed : {e}"))?
+        {
+            bridget_transport::DaemonToWrapper::RegistryReloadResult { result } => {
+                if result["reloaded"].as_bool() == Some(true) {
+                    Ok(result)
+                } else {
+                    let code = result["code"]
+                        .as_str()
+                        .unwrap_or("registry_reload_refused");
+                    let err = result["error"]
+                        .as_str()
+                        .unwrap_or("rechargement à chaud refusé par le daemon");
+                    Err(format!("{code} : {err}"))
+                }
+            }
+            _ => Err("registry_reload_unexpected_reply : réponse inattendue du daemon".into()),
+        }
+    }
+
+    /// Spec 322 : tente un rechargement à chaud non bloquant après une mutation
+    /// atomique de `agents.json` (retourne un résumé JSON sans faire échouer l'appelant).
+    pub(crate) fn try_hot_reload_summary(socket: &Path) -> serde_json::Value {
+        match Self::reload_daemon_registry(socket) {
+            Ok(val) => val,
+            Err(err) => serde_json::json!({
+                "status": "skipped",
+                "reloaded": false,
+                "detail": err,
+            }),
+        }
+    }
     fn load_from_path_observed(source: PathBuf, emit_warnings: bool) -> Result<Self, String> {
         let mut agents = default_agents()?;
         let mut machines = BTreeMap::new();

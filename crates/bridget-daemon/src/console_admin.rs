@@ -1680,12 +1680,28 @@ pub(crate) async fn route_api_machines_get(
                 })
             })
             .collect();
+        let vault_records = load_fleet_vault_records();
         let mut machines = Vec::new();
         for h in handles {
             if let Ok(mut item) = h.join() {
                 let id = item["machine_id"].as_str().unwrap_or_default().to_owned();
                 item["in_federation"] = json!(federation.contains(&id));
                 item["is_master"] = json!(id == FEDERATION_MASTER);
+                if let Some(vr) = vault_records.get(&id) {
+                    item["deployment_mode"] = json!(vr.mode.as_str());
+                    item["deployment_mode_label"] = json!(vr.mode.label_fr());
+                    item["vault_configured"] =
+                        json!(vr.mode == crate::ephemeral_vault::DeploymentMode::EphemeralThirdParty);
+                    if vr.mode == crate::ephemeral_vault::DeploymentMode::EphemeralThirdParty {
+                        item["vault_paths"] = json!({
+                            "cipher": vr.cipher_path,
+                            "mount": vr.mount_path,
+                            "skills_ram": vr.skills_path,
+                            "claude_config_dir": vr.claude_config_dir,
+                            "codex_home": vr.codex_home,
+                        });
+                    }
+                }
                 machines.push(item);
             }
         }
@@ -3456,6 +3472,367 @@ pub(crate) async fn route_api_accounts_profile_set(
             "profile_set_interrupted",
             &e.to_string(),
             "Enregistrement du forfait interrompu",
+        ),
+    }
+}
+
+// =========================================================================
+// Spec 322 : Enrôlement unifié de serveur, coffre éphémère & reload à chaud
+// =========================================================================
+
+fn run_master_bridget_json(subcmd: &[&str], args: &[String]) -> Result<Value, String> {
+    let output = if local_machine_name() == FEDERATION_MASTER {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        Command::new(exe)
+            .args(subcmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+    } else {
+        let sub = subcmd.join(" ");
+        let quoted = args
+            .iter()
+            .map(|a| crate::accounts_connect::sh_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cmd = format!(
+            "BRIDGET_HOME=\"$HOME/.cache/bridget-core\" \"$HOME/.local/bin/bridget\" {sub} {quoted}"
+        );
+        Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                FEDERATION_MASTER,
+                &cmd,
+            ])
+            .stdin(Stdio::null())
+            .output()
+    }
+    .map_err(|e| format!("master_unreachable : lancement impossible ({e})"))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let value: Value = serde_json::from_str(text.trim()).map_err(|_| {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if !err.is_empty() {
+            format!("master_command_failed : {err}")
+        } else {
+            format!("master_unreachable : le maître {FEDERATION_MASTER} n'a pas rendu de JSON lisible.")
+        }
+    })?;
+    match value["error"].as_str() {
+        Some(error) if value["status"] == "error" => Err(error.to_owned()),
+        _ => Ok(value),
+    }
+}
+
+fn load_fleet_vault_records()
+-> std::collections::BTreeMap<String, crate::ephemeral_vault::VaultRecord> {
+    let mut map = std::collections::BTreeMap::new();
+    if let Ok(ns) = crate::environment::Namespace::from_environment() {
+        map.extend(crate::ephemeral_vault::load_all_vault_records(&ns.root));
+    }
+    if local_machine_name() != FEDERATION_MASTER {
+        let cmd = r#"for f in "$HOME/.cache/bridget-core/vaults"/*.json; do [ -f "$f" ] && cat "$f" && printf '\n---BRIDGET-VAULT-SEP---\n'; done"#;
+        if let Ok(out) = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=4",
+                FEDERATION_MASTER,
+                cmd,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for chunk in text.split("---BRIDGET-VAULT-SEP---") {
+                let trimmed = chunk.trim();
+                if !trimmed.is_empty()
+                    && let Ok(rec) =
+                        serde_json::from_str::<crate::ephemeral_vault::VaultRecord>(trimmed)
+                {
+                    map.insert(rec.machine_id.clone(), rec);
+                }
+            }
+        }
+    }
+    map
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MachinePreflightRequest {
+    pub ssh_target: String,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub ipv4_only: Option<bool>,
+}
+
+pub(crate) async fn route_api_machines_preflight(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MachinePreflightRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let alias = req.ssh_target.trim();
+        if let Some(host) = req.hostname.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let home = std::env::var("HOME").map_err(|_| "variable HOME absente".to_string())?;
+            let ssh_config = PathBuf::from(&home).join(".ssh/config");
+            let user = req
+                .user
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("moi");
+            upsert_ssh_config_file(
+                &ssh_config,
+                alias,
+                host,
+                user,
+                req.port.unwrap_or(22),
+                req.ipv4_only.unwrap_or(true),
+            )?;
+        }
+        crate::fleet_add::preflight_host(alias)
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "preflight_failed",
+            &e,
+            &format!("Pré-vol impossible : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "preflight_interrupted",
+            &e.to_string(),
+            "Pré-vol interrompu",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MachineAddRequest {
+    pub machine_id: String,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub mode: String,
+    #[serde(default)]
+    pub remote_os: Option<String>,
+    #[serde(default)]
+    pub remote_user: Option<String>,
+    #[serde(default)]
+    pub remote_home: Option<String>,
+    #[serde(default)]
+    pub engines: Vec<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+}
+
+async fn machines_add(
+    state: ConsoleState,
+    headers: HeaderMap,
+    req: MachineAddRequest,
+    apply: bool,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let machine = req.machine_id.trim().to_owned();
+    if !valid_machine_id(&machine) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "machine_id_invalid",
+            "Identifiant de machine invalide.",
+            "Refusé : identifiant invalide",
+        );
+    }
+    let mut args = vec![
+        machine.clone(),
+        "--host".into(),
+        req.ssh_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&machine)
+            .to_owned(),
+        "--mode".into(),
+        req.mode.trim().to_owned(),
+        "--json".into(),
+    ];
+    if let Some(os) = req.remote_os.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["--os".into(), os.to_owned()]);
+    }
+    if let Some(u) = req.remote_user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["--remote-user".into(), u.to_owned()]);
+    }
+    if let Some(h) = req.remote_home.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["--remote-home".into(), h.to_owned()]);
+    }
+    if let Some(name) = req.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["--display-name".into(), name.to_owned()]);
+    }
+    if !req.engines.is_empty() {
+        args.extend(["--engines".into(), req.engines.join(",")]);
+    }
+    if apply {
+        let Some(sha) = req
+            .expected_sha256
+            .as_deref()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "expect_sha_required",
+                "Empreinte SHA-256 manquante ; relancez l'aperçu.",
+                "Refusé : relancez l'aperçu",
+            );
+        };
+        args.extend(["--apply".into(), "--expect-sha".into(), sha.to_owned()]);
+    }
+    match tokio::task::spawn_blocking(move || {
+        run_master_bridget_json(&["fleet", "add-machine"], &args)
+    })
+    .await
+    {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(error)) => {
+            let code = error
+                .split(" : ")
+                .next()
+                .unwrap_or("machine_add_refused")
+                .to_owned();
+            let status = if code.ends_with("changed") || code.ends_with("busy") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error_response(status, &code, &error, "Refusé : serveur non ajouté")
+        }
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "machine_add_interrupted",
+            &e.to_string(),
+            "Résultat incertain : relancez l'aperçu",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_machines_add_preview(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MachineAddRequest>,
+) -> Response {
+    machines_add(state, headers, req, false).await
+}
+
+pub(crate) async fn route_api_machines_add_apply(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MachineAddRequest>,
+) -> Response {
+    machines_add(state, headers, req, true).await
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MachineVaultRequest {
+    pub machine_id: String,
+    pub action: String,
+}
+
+pub(crate) async fn route_api_machines_vault(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MachineVaultRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let machine = req.machine_id.trim().to_owned();
+    if !valid_machine_id(&machine) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "machine_id_invalid",
+            "Nom de machine invalide.",
+            "Refusé",
+        );
+    }
+    let action_cli = match req.action.trim() {
+        "status" => "status",
+        "unlock" => "unlock",
+        "lock" => "lock",
+        "sync_skills" | "sync-skills" => "sync-skills",
+        other => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "vault_action_invalid",
+                &format!("Action coffre inconnue : {other}"),
+                "Action inconnue",
+            );
+        }
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        run_master_bridget_json(
+            &["vault", action_cli],
+            &["--machine".into(), machine, "--json".into()],
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "vault_action_failed",
+            &e,
+            &format!("Coffre : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "vault_action_interrupted",
+            &e.to_string(),
+            "Action coffre interrompue",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_registry_reload(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(|| {
+        run_master_bridget_json(&["registry", "reload"], &["--json".into()])
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "registry_reload_failed",
+            &e,
+            &format!("Rechargement refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "registry_reload_interrupted",
+            &e.to_string(),
+            "Rechargement interrompu",
         ),
     }
 }

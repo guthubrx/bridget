@@ -434,10 +434,71 @@ fn run_with_args(args: Vec<String>) {
                     crate::cli_table::exit(1);
                 }
             },
+            // Spec 322 : pré-vol SSH et enrôlement unifié de serveur (3 modes + reload à chaud).
+            Some("preflight") => match crate::fleet_add::run_preflight_cli(&args[3..]) {
+                Ok(value) => println!("{value}"),
+                Err(error) => {
+                    println!("{}", serde_json::json!({"status":"error","error":error}));
+                    crate::cli_table::exit(1);
+                }
+            },
+            Some("add-machine") => match crate::fleet_add::run_add_cli(&args[3..]) {
+                Ok(value) => println!("{value}"),
+                Err(error) => {
+                    println!("{}", serde_json::json!({"status":"error","error":error}));
+                    crate::cli_table::exit(1);
+                }
+            },
             _ => {
                 eprintln!(
-                    "Usage : bridget fleet remove-machine <machine> [--apply --confirm <machine> --expect-sha <sha>]"
+                    "Usage : bridget fleet <preflight|add-machine|remove-machine> ..."
                 );
+                crate::cli_table::exit(2);
+            }
+        },
+        "vault" => match crate::ephemeral_vault::run_cli(&args[2..]) {
+            Ok(value) => println!("{value}"),
+            Err(error) => {
+                println!("{}", serde_json::json!({"status":"error","error":error}));
+                crate::cli_table::exit(1);
+            }
+        },
+        "registry" => match args.get(2).map(String::as_str) {
+            Some("reload") => {
+                let config = crate::daemon::DaemonConfig::default();
+                let as_json = args.iter().any(|a| a == "--json");
+                match crate::registry::AgentRegistry::reload_daemon_registry(&config.socket_path) {
+                    Ok(value) => {
+                        if as_json {
+                            println!("{value}");
+                        } else {
+                            let machines = value["machines"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            println!(
+                                "Registre rechargé à chaud ({}) : machines=[{machines}]",
+                                value["source"].as_str().unwrap_or("agents.json")
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        if as_json {
+                            println!("{}", serde_json::json!({"status":"error","reloaded":false,"error":error}));
+                        } else {
+                            eprintln!("bridget registry reload : {error}");
+                        }
+                        crate::cli_table::exit(1);
+                    }
+                }
+            }
+            _ => {
+                eprintln!("Usage : bridget registry reload [--json]");
                 crate::cli_table::exit(2);
             }
         },

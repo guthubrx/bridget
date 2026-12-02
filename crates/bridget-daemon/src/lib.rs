@@ -99,6 +99,8 @@ pub(crate) mod account_yield;
 mod client_compatibility;
 mod console_activity;
 mod console_admin;
+mod ephemeral_vault;
+mod fleet_add;
 mod fleet_remove;
 mod console_login;
 mod console_ui;

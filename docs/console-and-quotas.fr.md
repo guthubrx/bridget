@@ -21,7 +21,7 @@ La console écoute uniquement sur `127.0.0.1`, utilise un jeton de session éph�
 
 ## Activité & Graphes en direct (`bridget ui activity`)
 
-![Console Web Bridget — Activité en direct, Graphes de tâches et Convergence en thème sombre](assets/console-activity-dark.png)
+![Console Web Bridget : Activité en direct, Graphes de tâches et Convergence en thème sombre](assets/console-activity-dark.png)
 
 - **Graphe DAG logarithmique et frise de convergence** : chaque étape s'affiche sous forme de carte dont la largeur reflète sa durée sur une échelle logarithmique, reliée par ses dépendances et ses branches conditionnelles (`Plan B`, `si échec`).
 - **Couleur = statut, motif = nature** : les segments pleins représentent la production de code, les pilules verticales les tests déterministes **Gate** (0 jeton), les hachures vertes la **Vérification** orthogonale inter-fournisseurs, et les hachures ambrées les **Révisions** corrigées à l'itération suivante. Le survol de chaque segment ouvre une bulle opaque avec durée, commit, verdict et points bloquants.
@@ -32,7 +32,7 @@ La console écoute uniquement sur `127.0.0.1`, utilise un jeton de session éph�
 
 ## Quotas & Abonnements (`bridget ui usage` / `bridget usage`)
 
-![Console Web Bridget — Quotas & Abonnements en thème sombre](assets/console-usage-dark.png)
+![Console Web Bridget : Quotas & Abonnements en thème sombre](assets/console-usage-dark.png)
 
 Les comptes sont regroupés par fournisseur et dédupliqués automatiquement lorsque plusieurs machines partagent le même abonnement :
 
@@ -62,7 +62,7 @@ Dans une session d'agent enregistrée, l'outil MCP `bridget_usage` expose exacte
 
 ## Comptes & Profils isolés (`bridget ui accounts`)
 
-![Console Web Bridget — Comptes multi-machines en thème clair](assets/console-accounts-light.png)
+![Console Web Bridget : Comptes multi-machines en thème clair](assets/console-accounts-light.png)
 
 - **Synthèse des comptes connectés et vue multi-machines** : visualisez un compte par ligne avec l'ensemble des machines où il est actif (`Comptes connectés`), contrôlez les états connecté, à connecter, désactivé ou hors ligne, et isolez les actions urgentes via **Actions requises**.
 - **Connexion OAuth groupée multi-serveurs** : cochez plusieurs lignes ou utilisez les raccourcis par fournisseur (`Codex partout`, `Claude partout`, `Antigravity partout`) pour connecter ou basculer un compte sur plusieurs machines à la suite.
@@ -72,7 +72,7 @@ Dans une session d'agent enregistrée, l'outil MCP `bridget_usage` expose exacte
 
 ## Machines SSH & Déploiement CLI (`bridget ui machines`)
 
-![Console Web Bridget — Machines SSH et clients CLI en thème sombre](assets/console-machines-dark.png)
+![Console Web Bridget : Machines SSH et clients CLI en thème sombre](assets/console-machines-dark.png)
 
 - **Inventaire de flotte** : OS, architecture, version Bridget, état du worker, joignabilité SSH et versions installées des CLI (`claude`, `codex`, `agy`, `agent`) avec vérification des versions amont.
 - **Mises à jour CLI par machine ou sur toute la flotte** : installez ou mettez à jour les CLI officiels par machine, en lot (`Tout mettre à jour`), ou par client sur tous les serveurs joignables (`Par client (tous serveurs)`), avec sélection par cases et suivi en direct.
@@ -96,3 +96,10 @@ L'onglet **Paramètres** regroupe :
 - **Lecture strictement locale des jetons** : les jetons OAuth et clés API sont lus uniquement sur la machine qui les détient ; ils ne sont jamais journalisés, écrits dans le cache ni transmis par SSH.
 - **Isolement loopback** : `bridget ui` écoute exclusivement sur `127.0.0.1` et n'ouvre aucun service HTTP public.
 - **Cache borné** : le cache de 5 minutes conserve uniquement les pourcentages agrégés, les échéances de réinitialisation et les libellés d'affichage.
+
+## Enrôlement de serveurs, coffre éphémère et préférences navigateur (Spec 322)
+
+- **Assistant « + Ajouter un serveur »** (onglet `Machines`) : lance un pré-vol SSH (`POST /api/machines/preflight`), détecte l'OS, les clients CLI, les profils existants (`~/.claude`, `~/.codex`), `gocryptfs`/`hdiutil` et `/dev/shm`, puis permet de choisir entre 3 modes : `Machine à soi` (`dedicated`), `Serveur partagé (compte Unix dédié)` (`shared_user`) et `Serveur tiers chiffré (RAM skills + coffre disque)` (`ephemeral_third_party`).
+- **Rechargement à chaud du registre** : le bouton `Recharger registre à chaud` (`POST /api/registry/reload`, CLI `bridget registry reload`) recharge `agents.json` dans `bridget-core` sans redémarrer le daemon ni interrompre les workers actifs.
+- **Pilotage du coffre serveur tiers** : chaque serveur configuré en mode `ephemeral_third_party` dispose sur sa carte des actions `État`, `Déverrouiller`, `Sync skills RAM` et `Verrouiller` (`POST /api/machines/vault`).
+- **Persistance navigateur et bouton Réinitialiser** : la vue active, les filtres (`usageFilter`, `activityKind`, `activityState`, `activityEngine`, `activityMulti`, `activityQuery`), le tri (`activitySort`), le zoom DAG et l'état du panneau latéral sont conservés dans `localStorage` (`bridget_console_prefs_v1`). Le bouton `Réinitialiser` dans la barre supérieure remet toutes ces préférences à zéro.

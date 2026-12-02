@@ -770,8 +770,8 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 4800,
-        "budget UI dépassé : {ui_lines} lignes (max 4800 pour 5 onglets incluant Activité & Graphes SVG, mode tiroir, pilotage multi-comptes/paliers et activation resets Spec 321)"
+        ui_lines <= 5400,
+        "budget UI dépassé : {ui_lines} lignes (max 5400 pour 5 onglets incluant Activité & Graphes SVG, mode tiroir, pilotage multi-comptes Spec 321, assistant enrôlement serveur/coffre & persistance navigateur Spec 322)"
     );
 }
 
@@ -1281,6 +1281,48 @@ async fn spec405_activity_card_deeplink_and_drawer_mode() {
     let ambig = raw_http(port, "GET", "/api/activity/card?ref=graph-ambig000", &auth_get, None).await;
     assert_eq!(ambig.status, 409, "{}", ambig.body);
     assert!(ambig.body.contains("ambiguous_prefix"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn spec322_console_routes_require_auth_and_ui_exposes_controls() {
+    assert!(INDEX_HTML.contains("id=\"resetUiPrefsBtn\""));
+    assert!(APP_JS.contains("bridget_console_prefs_v1"));
+    assert!(APP_JS.contains("resetBrowserUiPrefs"));
+    assert!(APP_JS.contains("/api/machines/preflight"));
+    assert!(APP_JS.contains("/api/machines/add/preview"));
+    assert!(APP_JS.contains("/api/machines/add/apply"));
+    assert!(APP_JS.contains("/api/machines/vault"));
+    assert!(APP_JS.contains("/api/registry/reload"));
+    assert!(VIEW_MACHINES_JS.contains("reloadRegistryBtn"));
+    assert!(VIEW_MACHINES_JS.contains("data-vault-action"));
+
+    let dir = std::env::temp_dir().join(format!("bridget-c322-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let prefs = dir.join("ui-prefs.json");
+    let state = new_console_state(0, "tok322".into(), None, None, prefs, Duration::from_secs(60));
+    let app = build_console_router(state.clone());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    for (path, body) in [
+        ("/api/machines/preflight", r#"{"ssh_target":"vps"}"#),
+        ("/api/machines/add/preview", r#"{"machine_id":"vps","mode":"dedicated"}"#),
+        ("/api/machines/add/apply", r#"{"machine_id":"vps","mode":"dedicated"}"#),
+        ("/api/machines/vault", r#"{"machine_id":"vps","action":"status"}"#),
+        ("/api/registry/reload", r#"{}"#),
+    ] {
+        let res = raw_http(port, "POST", path, &[("Content-Type", "application/json")], Some(body)).await;
+        assert!(
+            res.status == 401 || res.status == 403,
+            "route {path} doit exiger l'authentification privée (reçu {})",
+            res.status
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
