@@ -3731,6 +3731,12 @@ pub struct NativeGraphConvergenceState {
     pub winning_candidate_id: Option<u8>,
     #[serde(default)]
     pub candidates_cancelled: u32,
+    /// Nombre de relances bornées du vérificateur sur échec transitoire de démarrage (`remote_start_failed` / `worker_unavailable`).
+    #[serde(default)]
+    pub verifier_start_retries: u8,
+    /// Horodatage UNIX minimal avant la prochaine tentative du vérificateur (backoff court).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_retry_after: Option<i64>,
 }
 
 /// Consommation budgétaire suivie en temps réel sur un graphe Bridget (Spec 316).

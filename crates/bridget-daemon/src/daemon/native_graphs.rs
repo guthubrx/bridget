@@ -2795,6 +2795,8 @@ pub(super) fn handle_submit(
                             escalation_candidates: Vec::new(),
                             winning_candidate_id: None,
                             candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
                         });
                 let is_root = s.depends_on.is_empty() && s.when == GraphStepCondition::AllSucceeded;
                 let origin_base_commit = if s.base_from_step.is_none() {
@@ -5563,6 +5565,19 @@ fn sync_steps_from_tasks(
     (changed, to_cancel)
 }
 
+/// Détermine si l'échec d'une tâche vérificatrice correspond à un incident transitoire
+/// de démarrage/worker avant exécution (reprise sûre sans jeter le commit du producteur).
+fn is_transient_verifier_start_failure(err: Option<&str>) -> bool {
+    let Some(code) = err else {
+        return false;
+    };
+    code == "remote_start_failed"
+        || code.starts_with("remote_start_failed:")
+        || code == "worker_unavailable"
+}
+
+const MAX_VERIFIER_START_RETRIES: u8 = 2;
+
 /// Synchronise une étape de convergence bornée (`producing` / `verifying`) depuis
 /// les tâches durables stockées dans `DelegationStore`, sans appel bloquant sous verrou.
 pub(crate) fn sync_convergence_step_from_tasks(
@@ -5650,6 +5665,17 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     apply_verifier_verdict(step, parsed, now);
                     true
                 }
+                "failed"
+                    if is_transient_verifier_start_failure(task.error.as_deref())
+                        && cs.verifier_start_retries < MAX_VERIFIER_START_RETRIES =>
+                {
+                    cs.verifier_start_retries = cs.verifier_start_retries.saturating_add(1);
+                    cs.verifier_retry_after =
+                        Some(now.saturating_add(10 * i64::from(cs.verifier_start_retries)));
+                    cs.verifier_task_id = None;
+                    cs.phase = "pending_verify".into();
+                    true
+                }
                 "failed" | "cancelled" => {
                     if let Some(iter_rec) = cs.iterations.last_mut() {
                         iter_rec.finished_at = Some(now);
@@ -5709,6 +5735,8 @@ fn try_trigger_escalation(
             cs.prior_producer_task_ids.push(old_ptid);
         }
         cs.verifier_task_id = None;
+        cs.verifier_start_retries = 0;
+        cs.verifier_retry_after = None;
         cs.escalation_tier = 1;
         cs.tier_escalated = true;
         cs.escalated_from_reason = Some(trigger.to_string());
@@ -5856,8 +5884,12 @@ pub(crate) fn apply_producer_iteration_result(
             });
             return;
         }
+        cs.verifier_start_retries = 0;
+        cs.verifier_retry_after = None;
         cs.phase = "pending_gate".into();
     } else {
+        cs.verifier_start_retries = 0;
+        cs.verifier_retry_after = None;
         cs.phase = "pending_verify".into();
     }
 }
@@ -6725,9 +6757,23 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             gate,
                         });
                     } else if matches!(cs.phase.as_str(), "pending_verify" | "launching_verify") {
+                        if cs.phase == "pending_verify"
+                            && cs.verifier_retry_after.is_some_and(|after| now < after)
+                        {
+                            continue;
+                        }
+                        let verify_phase_tag = if cs.verifier_start_retries == 0 {
+                            "verify".to_string()
+                        } else {
+                            format!("verify-r{}", cs.verifier_start_retries)
+                        };
                         let launch_key = format!(
-                            "{}:{}:verify:t{}:i{}",
-                            graph.graph_id, step_id, cs.escalation_tier, cs.current_iteration
+                            "{}:{}:{}:t{}:i{}",
+                            graph.graph_id,
+                            step_id,
+                            verify_phase_tag,
+                            cs.escalation_tier,
+                            cs.current_iteration
                         );
                         if !st.graph_launching_steps.insert(launch_key.clone()) {
                             continue;
@@ -6746,7 +6792,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             &step_id,
                             cs.escalation_tier,
                             cs.current_iteration,
-                            "verify",
+                            &verify_phase_tag,
                         );
                         prepare_convergence_verify_delegation(
                             &graph.steps[idx].delegation,
@@ -6826,6 +6872,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         );
                         if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut() {
                             state_mut.phase = "launching_verify".into();
+                            state_mut.verifier_retry_after = None;
                             if let Some(iter_rec) = state_mut.iterations.last_mut() {
                                 iter_rec.verifier_engine = verify_del.engine.clone();
                                 iter_rec.verifier_model = verify_del.model.clone();
@@ -9131,6 +9178,8 @@ mod tests {
                 escalation_candidates: Vec::new(),
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -9478,6 +9527,8 @@ mod tests {
                 escalation_candidates: Vec::new(),
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -9736,6 +9787,8 @@ mod tests {
                         escalation_candidates: Vec::new(),
                         winning_candidate_id: None,
                         candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
                     }),
                     map: None,
                     map_state: None,
@@ -10399,6 +10452,8 @@ mod tests {
                 escalation_candidates: Vec::new(),
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -10678,6 +10733,8 @@ mod tests {
                         escalation_candidates: vec![],
                         winning_candidate_id: None,
                         candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
                     }),
                     map: None,
                     map_state: None,
@@ -11219,6 +11276,8 @@ mod tests {
                 escalation_candidates: vec![],
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -11363,6 +11422,8 @@ mod tests {
                 escalation_candidates: vec![],
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -11860,6 +11921,8 @@ mod tests {
                 escalation_candidates: vec![],
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
             }),
             map: None,
             map_state: None,
@@ -12147,6 +12210,8 @@ mod tests {
                 escalation_candidates: vec![],
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
+                            verifier_start_retries: 0,
+                            verifier_retry_after: None,
             }),
             state: "running".into(),
             task_id: Some("cb192ea4".into()),
@@ -12268,5 +12333,26 @@ mod tests {
         assert_eq!(err["candidates"].as_array().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec405_verifier_transient_start_failure_classification_and_retry_bound() {
+        assert!(is_transient_verifier_start_failure(Some(
+            "remote_start_failed:remote_start:ResourceLimit:cause=preparation_metadata"
+        )));
+        assert!(is_transient_verifier_start_failure(Some(
+            "remote_start_failed"
+        )));
+        assert!(is_transient_verifier_start_failure(Some(
+            "worker_unavailable"
+        )));
+        assert!(!is_transient_verifier_start_failure(Some(
+            "verifier_task_failed"
+        )));
+        assert!(!is_transient_verifier_start_failure(Some(
+            "task_cancelled"
+        )));
+        assert!(!is_transient_verifier_start_failure(None));
+        assert_eq!(MAX_VERIFIER_START_RETRIES, 2);
     }
 }
