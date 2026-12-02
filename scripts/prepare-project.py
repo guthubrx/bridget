@@ -737,9 +737,16 @@ def prepare(request):
             error = payload
             if str(error) == "project_preparation_machine_mismatch":
                 continue
-            if str(error) in ("project_preparation_process_failed", "project_preparation_ssh_inspect_timeout"):
-                # Une autre liaison ne prouve pas l'indisponibilité de la
-                # cible. Seul un inspect attesté autorise sa préparation.
+            if str(error) in (
+                "project_preparation_process_failed",
+                "project_preparation_ssh_inspect_timeout",
+                "project_preparation_registry_missing",
+                "project_preparation_remote_failed",
+            ):
+                # Une autre liaison (hors ligne, autre utilisateur ou sans registre
+                # pour cette cible) ne prouve pas l'indisponibilité de la cible.
+                # Seul un inspect attesté autorise sa préparation ; en l'absence de
+                # cible attestée, ce refus reste restitué tel quel.
                 if first_transport_failure is None:
                     first_transport_failure = error
                 continue
@@ -803,6 +810,7 @@ def remote_registry(request):
     # Le namespace du tunnel et le registre du worker peuvent être distincts.
     # Lire le lancement du worker local, sans identité fournie par un agent.
     found = set()
+    other_worker_seen = False
     proc = Path("/proc")
     if proc.is_dir():
         for process in proc.iterdir():
@@ -816,6 +824,8 @@ def remote_registry(request):
                     continue
                 options = dict(zip(argv[2::2], argv[3::2]))
                 if options.get("--machine-id") != request["machine_id"] or options.get("--worker-id") != request["authority"]["worker_id"]:
+                    if options.get("--machine-id"):
+                        other_worker_seen = True
                     continue
                 candidate = absolute(options["--registry-file"])
                 _, config = registry_read(candidate)
@@ -834,6 +844,8 @@ def remote_registry(request):
         _, config = registry_read(candidate)
         machine(config, request)
         return candidate
+    if not expected.exists() and other_worker_seen:
+        raise Refused("project_preparation_machine_mismatch")
     require(expected.exists(), "project_preparation_registry_missing")
     _, config = registry_read(expected)
     machine(config, request)
