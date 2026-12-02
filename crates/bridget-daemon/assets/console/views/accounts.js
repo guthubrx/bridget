@@ -97,19 +97,46 @@ function machineDot(rows, reachable) {
 // État local léger du panneau de pilotage multi-comptes (Spec 321).
 const arbUiState = {}; // engine -> { mode, selectedAccount, machines: Set<string> }
 
+function formatDateTimeFr(epochSecs) {
+  if (!epochSecs) return "";
+  try {
+    return new Date(epochSecs * 1000).toLocaleString("fr-FR", {
+      day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+    });
+  } catch { return ""; }
+}
+
+function formatDateOnlyFr(epochSecs) {
+  if (!epochSecs) return "";
+  try {
+    return new Date(epochSecs * 1000).toLocaleDateString("fr-FR", {
+      day: "numeric", month: "short", year: "numeric",
+    });
+  } catch { return ""; }
+}
+
 function formatResetCompact(resetsAt, now) {
   if (!resetsAt || resetsAt <= now) return "";
+  const dt = formatDateTimeFr(resetsAt);
   const h = Math.floor((resetsAt - now) / 3600);
-  if (h >= 48) return `reset ${Math.floor(h / 24)}j ${h % 24}h`;
-  if (h >= 1) return `reset ${h}h`;
-  return `reset ${Math.max(1, Math.floor((resetsAt - now) / 60))}m`;
+  const dur = h >= 48 ? `${Math.floor(h / 24)}j ${h % 24}h` : (h >= 1 ? `${h}h` : `${Math.max(1, Math.floor((resetsAt - now) / 60))}m`);
+  return dt ? `reset ${dt} (${dur})` : `reset ${dur}`;
+}
+
+function formatPlanChip(acct) {
+  const lbl = acct.plan_label || "";
+  const price = acct.monthly_price ? `${acct.monthly_price} ${acct.currency || "$"}/mois` : "";
+  if (lbl && price) return `${lbl} · ${price}`;
+  if (lbl) return lbl;
+  if (price) return price;
+  return "Forfait ?";
 }
 
 function renderArbitragePanel(arbitrageData, conns) {
   if (!arbitrageData) return "";
   const recs = arbitrageData.recommendations || [];
   const policies = arbitrageData.policies || {};
-  const allMachines = (arbitrageData.machines || []).slice();
+  const allConns = arbitrageData.connections || [];
   const now = arbitrageData.generated_at || Math.floor(Date.now() / 1000);
   const engines = ["antigravity", "claude", "codex", "cursor"].filter((eng) =>
     recs.some((r) => r.engine === eng) || conns.some((c) => c.engine === eng)
@@ -118,10 +145,11 @@ function renderArbitragePanel(arbitrageData, conns) {
 
   const cards = engines.map((eng) => {
     const engRecs = recs.filter((r) => r.engine === eng);
-    const primaryRec = engRecs[0] || { mode: "auto", ranking: [], reason: "" };
+    const primaryRec = engRecs[0] || { mode: "auto", ranking: [], reason: "", disconnected_note: null };
     const pol = policies[eng] || { mode: primaryRec.mode || "auto", pinned_account: null };
-    const engMachines = [...new Set(conns.filter((c) => c.engine === eng && c.auth_state !== "machine_unreachable").map((c) => c.machine_id))];
-    const availMachines = engMachines.length ? engMachines : allMachines;
+    const fromReg = [...new Set(allConns.filter((c) => c.engine === eng).map((c) => c.machine_id))];
+    const fromStatus = [...new Set(conns.filter((c) => c.engine === eng && c.auth_state !== "machine_unreachable").map((c) => c.machine_id))];
+    const availMachines = (fromReg.length ? fromReg : fromStatus).sort();
 
     if (!arbUiState[eng]) {
       arbUiState[eng] = {
@@ -129,6 +157,11 @@ function renderArbitragePanel(arbitrageData, conns) {
         selectedAccount: pol.pinned_account || (primaryRec.ranking[0] && primaryRec.ranking[0].account_key) || "",
         machines: new Set(availMachines),
       };
+    } else {
+      for (const m of [...arbUiState[eng].machines]) {
+        if (!availMachines.includes(m)) arbUiState[eng].machines.delete(m);
+      }
+      if (!arbUiState[eng].machines.size) availMachines.forEach((m) => arbUiState[eng].machines.add(m));
     }
     const st = arbUiState[eng];
     const ranking = primaryRec.ranking || [];
@@ -138,23 +171,45 @@ function renderArbitragePanel(arbitrageData, conns) {
           const remTxt = typeof a.remaining_7d_percent === "number" ? `${a.remaining_7d_percent} %` : "—";
           const rstTxt = formatResetCompact(a.next_reset_7d_at, now);
           const remCls = !a.eligible ? "err" : (a.remaining_7d_percent !== null && a.remaining_7d_percent <= 20 ? "warn" : "ok");
-          const banked = a.banked_reset_ready
-            ? `<span class="arb-pill warn">Reset prêt (${a.manual_resets_available})</span>`
-            : (a.manual_resets_available > 0 ? `<span class="arb-pill">${a.manual_resets_available} reset en banque</span>` : "");
+          const stateBadge = !a.logged_in
+            ? `<span class="arb-state off" title="Compte mémorisé, non connecté sur une session active">Hors session</span>`
+            : (a.is_recommended
+                ? `<span class="arb-state active" title="Compte actuellement privilégié par le routeur">Actif</span>`
+                : `<span class="arb-state" title="Compte connecté et prêt à prendre le relais">En réserve</span>`);
+          const planBtn = `<button type="button" class="arb-plan-btn" data-arb-plan="${esc(eng)}" data-arb-key="${esc(a.account_key)}" title="Modifier le nom du forfait et son prix mensuel">${esc(formatPlanChip(a))} ✎</button>`;
+          const exps = (a.manual_reset_expirations || []).filter((t) => t > now);
+          const expTxt = exps.length
+            ? `exp. ${exps.slice(0, 2).map((t) => `${formatDateOnlyFr(t)} (${Math.max(1, Math.round((t - now) / 86400))}j)`).join(", ")}`
+            : "";
+          const banked = a.manual_resets_available > 0
+            ? `<span class="arb-pill ${a.banked_reset_ready ? "warn" : ""}">${a.manual_resets_available} reset${a.manual_resets_available > 1 ? "s" : ""} en banque${expTxt ? ` · ${esc(expTxt)}` : ""}</span>`
+            : "";
+          const resetBtn = a.logged_in && a.manual_resets_available > 0 && a.reset_url
+            ? `<button type="button" class="arb-plan-btn" data-arb-reset="${esc(eng)}" data-arb-key="${esc(a.account_key)}">Activer un reset</button>`
+            : "";
+          const hostsTxt = a.machines && a.machines.length ? a.machines.join(", ") : (a.logged_in ? "" : "non connecté sur les serveurs");
           const radio = st.mode === "manual"
-            ? `<input type="radio" name="arb-acct-${esc(eng)}" value="${esc(a.account_key)}" ${isSel ? "checked" : ""} />`
-            : `<span class="dot ${a.eligible ? "ok" : "off"}"></span>`;
-          return `<label class="arb-acct${st.mode === "manual" && isSel ? " selected" : ""}" data-arb-pick="${esc(eng)}" data-arb-key="${esc(a.account_key)}">
-            <div class="arb-acct-main">
-              ${radio}
-              <span class="arb-acct-name" title="${esc(a.account_label)}">${esc(a.account_label)}</span>
+            ? `<input type="radio" name="arb-acct-${esc(eng)}" value="${esc(a.account_key)}" ${isSel ? "checked" : ""} ${!a.logged_in ? "disabled" : ""} />`
+            : `<span class="dot ${!a.logged_in ? "off" : (a.eligible ? "ok" : "err")}"></span>`;
+          const cls = `arb-acct${st.mode === "manual" && isSel ? " selected" : ""}${a.is_recommended ? " is-active" : ""}${!a.logged_in ? " is-off" : ""}`;
+          return `<div class="${cls}" data-arb-pick="${esc(eng)}" data-arb-key="${esc(a.account_key)}" data-arb-logged="${a.logged_in ? "1" : "0"}">
+            <div class="arb-acct-top">
+              <div class="arb-acct-main">
+                ${radio}
+                <span class="arb-acct-name" title="${esc(a.account_label)}">${esc(a.account_label)}</span>
+                ${stateBadge}
+                ${planBtn}
+              </div>
+              <div class="arb-acct-meta">
+                <span class="arb-pill ${remCls}">${esc(remTxt)}</span>
+                ${rstTxt ? `<span>${esc(rstTxt)}</span>` : ""}
+              </div>
             </div>
-            <div class="arb-acct-meta">
-              <span class="arb-pill ${remCls}">${esc(remTxt)}</span>
-              ${rstTxt ? `<span>${esc(rstTxt)}</span>` : ""}
-              ${banked}
+            <div class="arb-acct-sub">
+              <span>${esc(hostsTxt)}</span>
+              <span style="display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap">${banked}${resetBtn}</span>
             </div>
-          </label>`;
+          </div>`;
         }).join("")
       : `<div class="row-sub">Un seul compte ou aucun quota relevé pour l'instant.</div>`;
 
@@ -168,7 +223,12 @@ function renderArbitragePanel(arbitrageData, conns) {
       return `<div>${poolLbl}${win} · ${esc(r.reason)}</div>`;
     }).join("");
 
+    const disNote = engRecs.map((r) => r.disconnected_note).find(Boolean);
     const canPrepare = eng === "antigravity" || eng === "claude" || eng === "codex";
+    const noteHtml = disNote
+      ? `<div class="arb-note"><span>${esc(disNote)}</span>${canPrepare ? `<button type="button" class="btn subtle" data-arb-add="${esc(eng)}">Connecter en profil isolé</button>` : ""}</div>`
+      : "";
+
     const addBtn = canPrepare
       ? `<button class="btn subtle" type="button" data-arb-add="${esc(eng)}">+ Ajouter un compte</button>`
       : "";
@@ -185,6 +245,7 @@ function renderArbitragePanel(arbitrageData, conns) {
       </div>
       <div class="arb-acct-list">${accountsHtml}</div>
       ${recLines ? `<div class="arb-rec">${recLines}</div>` : ""}
+      ${noteHtml}
       <div class="arb-scope">
         <div class="arb-machines"><span>Serveurs :</span>${machineChecks}</div>
         <div style="display:flex;gap:6px;align-items:center">
@@ -240,7 +301,7 @@ function renderArbitragePanel(arbitrageData, conns) {
 }
 
 export function renderAccountsView(ctx) {
-  const { data, arbitrageData, activeView, onSelectView, onLogin, onBatchLogin, onTogglePreview, onShowCli, onAccountsSwitch, onPrepareFleet, onModelTierChange } = ctx;
+  const { data, arbitrageData, activeView, onSelectView, onLogin, onBatchLogin, onTogglePreview, onShowCli, onAccountsSwitch, onPrepareFleet, onModelTierChange, onEditProfile, onTriggerReset } = ctx;
   const conns = data.connections || [];
   const known = data.known_machines || data.machines || [];
   const byMachine = new Map();
@@ -406,13 +467,41 @@ export function renderAccountsView(ctx) {
     };
   }
   for (const row of root.querySelectorAll("[data-arb-pick]")) {
-    row.onclick = () => {
+    row.onclick = (ev) => {
+      if (ev.target && ev.target.closest("button")) return;
       const eng = row.getAttribute("data-arb-pick");
       const key = row.getAttribute("data-arb-key");
-      if (arbUiState[eng] && arbUiState[eng].mode === "manual") {
+      const logged = row.getAttribute("data-arb-logged") === "1";
+      if (arbUiState[eng] && arbUiState[eng].mode === "manual" && logged) {
         arbUiState[eng].selectedAccount = key;
         renderAccountsView(ctx);
       }
+    };
+  }
+  const findAcct = (eng, key) => {
+    const recs = (arbitrageData && arbitrageData.recommendations || []).filter((r) => r.engine === eng);
+    for (const r of recs) {
+      const hit = (r.ranking || []).find((a) => a.account_key === key);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  for (const pb of root.querySelectorAll("[data-arb-plan]")) {
+    pb.onclick = (ev) => {
+      ev.stopPropagation();
+      const eng = pb.getAttribute("data-arb-plan");
+      const key = pb.getAttribute("data-arb-key");
+      const acct = findAcct(eng, key);
+      if (onEditProfile) onEditProfile(eng, key, acct || {});
+    };
+  }
+  for (const rb of root.querySelectorAll("[data-arb-reset]")) {
+    rb.onclick = (ev) => {
+      ev.stopPropagation();
+      const eng = rb.getAttribute("data-arb-reset");
+      const key = rb.getAttribute("data-arb-key");
+      const acct = findAcct(eng, key);
+      if (onTriggerReset && acct) onTriggerReset({ engine: eng, account: acct });
     };
   }
   for (const cb of root.querySelectorAll("[data-arb-mach]")) {
