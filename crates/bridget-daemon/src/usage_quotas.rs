@@ -1456,6 +1456,19 @@ fn parse_antigravity_probe_output(raw: &str, now: i64) -> Result<AgyProbeResult,
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("SUCCESS");
+    if status.eq_ignore_ascii_case("ISOLATED_KEYCHAIN_ONLY") {
+        if email.is_some() {
+            return Ok(AgyProbeResult {
+                account_fingerprint: None,
+                account_email: email,
+                windows: Vec::new(),
+                account_error: None,
+            });
+        }
+        return Err(
+            "profil Antigravity isolé sans fichier jeton local ni email détecté".to_string(),
+        );
+    }
     if !status.eq_ignore_ascii_case("SUCCESS") {
         let msg = antigravity_error_message(&val);
         if is_antigravity_account_refusal(&msg) || is_antigravity_account_refusal(&stderr) {
@@ -1477,16 +1490,36 @@ fn probe_antigravity_usage(
     now: i64,
 ) -> Result<AgyProbeResult, String> {
     let profile = profile_dir.filter(|s| !s.trim().is_empty()).unwrap_or("");
-    let env_prefix = if profile.is_empty() {
-        String::new()
+    let cmd_q = shell_single_quote(command);
+    // `agy -p /usage` ignore `ANTIGRAVITY_HOME` et lit toujours `$HOME/.gemini/antigravity-cli`.
+    // Pour un profil isolé (`provider-accounts/<slot>/antigravity`) :
+    // - Sur Linux, le jeton OAuth est dans `<profile>/antigravity-bridget/antigravity-oauth-token` :
+    //   un `HOME` temporaire avec lien symbolique `.gemini/antigravity-cli` sonde le VRAI quota (0 jeton).
+    // - Sur macOS (trousseau sans fichier jeton), on ne retombe JAMAIS sur le compte par défaut
+    //   (cela attribuerait le quota du compte principal à l'email du compte isolé) ; on renvoie
+    //   `ISOLATED_KEYCHAIN_ONLY` + l'email réel du profil afin que l'agrégation flotte le fusionne
+    //   avec la sonde Linux du même compte Google.
+    let probe_cmd = if profile.is_empty() {
+        format!("{cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?")
     } else {
-        format!("ANTIGRAVITY_HOME={} ", shell_single_quote(profile))
+        let p_q = shell_single_quote(profile);
+        format!(
+            "_td=''; for _cand in {p_q}/antigravity-bridget {p_q}/antigravity-cli {p_q}; do \
+             if [ -r \"$_cand/antigravity-oauth-token\" ]; then _td=\"$_cand\"; break; fi; done; \
+             if [ -n \"$_td\" ]; then \
+               _th=$(mktemp -d 2>/dev/null || echo \"/tmp/bridget-agy-home.$$\"); \
+               mkdir -p \"$_th/.gemini\" && ln -s \"$_td\" \"$_th/.gemini/antigravity-cli\"; \
+               HOME=\"$_th\" {cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?; \
+               rm -rf \"$_th\"; \
+             else \
+               printf '{{\"status\":\"ISOLATED_KEYCHAIN_ONLY\"}}'; _rc=0; \
+             fi"
+        )
     };
     // Un seul script local ou distant : la même lecture de l'email réel partout
-    // (jeton Linux ou journal cli.log sur macOS), jamais le fichier de Gemini CLI.
+    // (jeton Linux ou journaux log/*.log sur macOS), jamais le fichier de Gemini CLI.
     let script = format!(
-        "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; _err=$(mktemp 2>/dev/null || echo \"/tmp/bridget-agy-err.$$\"); {env_prefix}{} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?; {}; printf '\\n__BRIDGET_AGY_ACC_START__\\n%s\\n__BRIDGET_AGY_ACC_END__\\n__BRIDGET_AGY_RC__%s\\n' \"$_age\" \"$_rc\"; tail -c 600 \"$_err\" 2>/dev/null | tr '\\r\\n' '  '; rm -f \"$_err\"",
-        shell_single_quote(command),
+        "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; _err=$(mktemp 2>/dev/null || echo \"/tmp/bridget-agy-err.$$\"); {probe_cmd}; {}; printf '\\n__BRIDGET_AGY_ACC_START__\\n%s\\n__BRIDGET_AGY_ACC_END__\\n__BRIDGET_AGY_RC__%s\\n' \"$_age\" \"$_rc\"; tail -c 600 \"$_err\" 2>/dev/null | tr '\\r\\n' '  '; rm -f \"$_err\"",
         crate::accounts_connect::antigravity_email_shell(profile),
     );
     let mut child = if is_local {
@@ -2565,10 +2598,10 @@ fn deduplicate_shared_accounts(
                 .filter(|s| !s.is_empty())
                 .or_else(|| sub.account_email.clone().filter(|s| !s.is_empty())),
             "antigravity" => sub
-                .account_id
+                .account_email
                 .clone()
                 .filter(|s| !s.is_empty())
-                .or_else(|| sub.account_email.clone().filter(|s| !s.is_empty())),
+                .or_else(|| sub.account_id.clone().filter(|s| !s.is_empty())),
             "claude" => {
                 if sub.logged_in == Some(true) {
                     sub.account_email.clone().filter(|s| !s.is_empty())
@@ -2647,12 +2680,15 @@ fn deduplicate_shared_accounts(
                     existing.source_state = "connected_no_quota".to_string();
                     existing.source_label = "Connecté".to_string();
                 }
-            } else if sub.observed_at.unwrap_or(0) >= existing.observed_at.unwrap_or(0) {
+            } else if (existing.windows.is_empty() && !sub.windows.is_empty())
+                || sub.observed_at.unwrap_or(0) >= existing.observed_at.unwrap_or(0)
+            {
                 existing.observed_at = sub.observed_at.max(existing.observed_at);
                 if !sub.windows.is_empty() {
                     existing.windows = sub.windows;
                     existing.source_state = sub.source_state;
                     existing.source_label = sub.source_label;
+                    existing.detail = sub.detail;
                 }
                 if sub.plan_type.is_some() {
                     existing.plan_type = sub.plan_type;
@@ -3835,6 +3871,7 @@ pub(crate) fn collect_usage_targeted(
                         .entry(group.machine_id.clone())
                         .or_insert(true);
                 }
+                let email = cached.and_then(|e| e.account_email.clone());
                 let (source_state, source_label, detail) = if account_refused {
                     (
                         "unavailable".to_string(),
@@ -3853,6 +3890,12 @@ pub(crate) fn collect_usage_targeted(
                         "Fenêtre réinitialisée".to_string(),
                         probe_err,
                     )
+                } else if cached.is_some_and(|e| e.logged_in == Some(true)) && email.is_some() {
+                    (
+                        "connected_no_quota".to_string(),
+                        "Connecté (trousseau macOS)".to_string(),
+                        None,
+                    )
                 } else {
                     (
                         "unavailable".to_string(),
@@ -3862,7 +3905,6 @@ pub(crate) fn collect_usage_targeted(
                         })),
                     )
                 };
-                let email = cached.and_then(|e| e.account_email.clone());
                 raw_subscriptions.push(SubscriptionQuota {
                     id: group.id,
                     engine: group.engine,
@@ -6173,5 +6215,135 @@ mod tests {
         // 3) Ne doit jamais déclencher d'alerte ni bloquer le routage actif.
         assert!(build_low_quota_alerts(&active_subs).is_empty());
         assert_eq!(vendor_visible_subs(&active_subs, "antigravity").len(), 2);
+    }
+
+    #[test]
+    fn spec405_antigravity_isolated_profile_merges_by_email_without_polluting_default() {
+        let now = 1_796_190_000;
+        let raw = r#"{"status":"ISOLATED_KEYCHAIN_ONLY"}
+__BRIDGET_AGY_ACC_START__
+fullflare@gmail.com
+__BRIDGET_AGY_ACC_END__
+__BRIDGET_AGY_RC__0
+"#;
+        let parsed = parse_antigravity_probe_output(raw, now).unwrap();
+        assert_eq!(parsed.account_email.as_deref(), Some("fullflare@gmail.com"));
+        assert!(parsed.account_fingerprint.is_none());
+        assert!(parsed.windows.is_empty());
+        assert!(parsed.account_error.is_none());
+
+        let subs = vec![
+            SubscriptionQuota {
+                id: "antigravity:monordinateur:profile:/p/gmail".into(),
+                engine: "antigravity".into(),
+                provider_label: "Antigravity".into(),
+                account_label: "fullflare@gmail.com".into(),
+                account_email: Some("fullflare@gmail.com".into()),
+                logged_in: Some(true),
+                machine_id: "monordinateur".into(),
+                machines: vec!["monordinateur".into()],
+                account_id: None,
+                connection_ids: vec!["account-antigravity-gmail-monordinateur".into()],
+                plan_type: None,
+                source_state: "connected_no_quota".into(),
+                source_label: "Connecté (trousseau macOS)".into(),
+                windows: vec![],
+                credits_balance: None,
+                credits_unlimited: false,
+                manual_resets_available: None,
+                manual_reset_expirations: Vec::new(),
+                observed_at: Some(now + 5),
+                detail: None,
+            },
+            SubscriptionQuota {
+                id: "antigravity:cartae:profile:/p/gmail".into(),
+                engine: "antigravity".into(),
+                provider_label: "Antigravity".into(),
+                account_label: "fullflare@gmail.com".into(),
+                account_email: Some("fullflare@gmail.com".into()),
+                logged_in: Some(true),
+                machine_id: "cartae".into(),
+                machines: vec!["cartae".into()],
+                account_id: Some("agy:3p-weekly:1796337759|gemini-weekly:1796793410".into()),
+                connection_ids: vec!["account-antigravity-gmail-cartae".into()],
+                plan_type: None,
+                source_state: "live_probe".into(),
+                source_label: "Sonde agy /usage (0 jeton)".into(),
+                windows: vec![
+                    QuotaWindow {
+                        window: "gemini-weekly".into(),
+                        label: "Gemini · 7j".into(),
+                        pool: Some("Gemini".into()),
+                        used_percent: Some(0),
+                        remaining_percent: Some(100),
+                        resets_at: Some(now + 600_000),
+                        status: "available".into(),
+                        delta_1h: None,
+                    },
+                    QuotaWindow {
+                        window: "3p-weekly".into(),
+                        label: "Claude/GPT · 7j".into(),
+                        pool: Some("Claude/GPT".into()),
+                        used_percent: Some(82),
+                        remaining_percent: Some(18),
+                        resets_at: Some(now + 147_000),
+                        status: "available".into(),
+                        delta_1h: None,
+                    },
+                ],
+                credits_balance: None,
+                credits_unlimited: false,
+                manual_resets_available: None,
+                manual_reset_expirations: Vec::new(),
+                observed_at: Some(now),
+                detail: None,
+            },
+            SubscriptionQuota {
+                id: "antigravity:cartae:default".into(),
+                engine: "antigravity".into(),
+                provider_label: "Antigravity".into(),
+                account_label: "fullflare@runbox.com".into(),
+                account_email: Some("fullflare@runbox.com".into()),
+                logged_in: Some(true),
+                machine_id: "cartae".into(),
+                machines: vec!["cartae".into()],
+                account_id: Some("agy:3p-weekly:1796566194|gemini-weekly:1796709998".into()),
+                connection_ids: vec!["antigravity-cartae".into()],
+                plan_type: None,
+                source_state: "live_probe".into(),
+                source_label: "Sonde agy /usage (0 jeton)".into(),
+                windows: vec![QuotaWindow {
+                    window: "gemini-weekly".into(),
+                    label: "Gemini · 7j".into(),
+                    pool: Some("Gemini".into()),
+                    used_percent: Some(19),
+                    remaining_percent: Some(81),
+                    resets_at: Some(now + 520_000),
+                    status: "available".into(),
+                    delta_1h: None,
+                }],
+                credits_balance: None,
+                credits_unlimited: false,
+                manual_resets_available: None,
+                manual_reset_expirations: Vec::new(),
+                observed_at: Some(now),
+                detail: None,
+            },
+        ];
+
+        let deduped = deduplicate_shared_accounts(subs, "monordinateur");
+        assert_eq!(deduped.len(), 2);
+        let gmail = deduped
+            .iter()
+            .find(|s| s.account_email.as_deref() == Some("fullflare@gmail.com"))
+            .unwrap();
+        assert_eq!(gmail.machines, vec!["monordinateur", "cartae"]);
+        assert_eq!(gmail.source_state, "live_probe");
+        assert_eq!(gmail.windows.len(), 2);
+        let runbox = deduped
+            .iter()
+            .find(|s| s.account_email.as_deref() == Some("fullflare@runbox.com"))
+            .unwrap();
+        assert_eq!(runbox.windows[0].remaining_percent, Some(81));
     }
 }
