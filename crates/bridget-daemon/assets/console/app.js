@@ -32,7 +32,7 @@ let state = {
   updatesData: null,
   usageData: null,
   arbitrageData: null,
-  usageFilter: "all",
+  usageFilter: (() => { try { return localStorage.getItem("bridget_usage_filter") || "all"; } catch { return "all"; } })(),
   usageRefreshing: false,
   usageRefreshingId: null,
   activeView: "all",
@@ -1102,6 +1102,19 @@ function syncUsageAutoRefresh() {
 
 function selectView(view) {
   state.activeView = view;
+  if (state.embedMode !== "drawer") {
+    try { localStorage.setItem("bridget_active_view", view); } catch {}
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.set("view", view);
+      if (view !== "activity") {
+        u.searchParams.delete("graph");
+        u.searchParams.delete("task");
+        u.searchParams.delete("q");
+      }
+      window.history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`);
+    } catch {}
+  }
   for (const b of document.querySelectorAll(".sidebar [data-view]")) {
     b.classList.toggle("active", b.getAttribute("data-view") === view);
   }
@@ -1246,7 +1259,7 @@ function render() {
       filter: state.usageFilter,
       refreshing: state.usageRefreshing,
       refreshingId: state.usageRefreshingId,
-      onFilter: (f) => { state.usageFilter = f || "all"; render(); },
+      onFilter: (f) => { state.usageFilter = f || "all"; try { localStorage.setItem("bridget_usage_filter", state.usageFilter); } catch {} render(); },
       onRefresh: (force, subId) => loadUsage(Boolean(force), false, subId || null),
       onManageAccount: handleManageUsageAccount,
       onManageCell: handleManageMachineCell,
@@ -1814,7 +1827,10 @@ const initialParamQuery = (initialUrlParams.get("q") || "").trim();
 if (initialParamQuery) state.activityQuery = initialParamQuery;
 
 const initialParamView = initialUrlParams.get("view");
+let savedView = null;
+try { savedView = localStorage.getItem("bridget_active_view"); } catch {}
 const allowedInitViews = new Set(["activity", "usage", "all", "actions", "machines", "settings"]);
+const isValidView = (v) => Boolean(v && (allowedInitViews.has(v) || (v.startsWith("machine:") && v.length > 8)));
 if (initialParamGraph || initialParamTask) {
   const kind = initialParamGraph ? "graph" : "task";
   const id = initialParamGraph || initialParamTask;
@@ -1826,8 +1842,10 @@ if (initialParamGraph || initialParamTask) {
 } else if (state.embedMode === "drawer") {
   state.activityRailOpen = true;
   selectView("activity");
-} else if (initialParamView && allowedInitViews.has(initialParamView)) {
+} else if (isValidView(initialParamView)) {
   selectView(initialParamView);
+} else if (isValidView(savedView)) {
+  selectView(savedView);
 } else {
   updateTopbarAction();
 }
