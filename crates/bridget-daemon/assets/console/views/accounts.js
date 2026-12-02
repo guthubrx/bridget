@@ -11,13 +11,14 @@ function statusMeta(conn) {
   if (conn.auth_state === "machine_unreachable") return { cls: "err", icon: "✕", text: "Machine injoignable" };
   if (conn.auth_state === "authenticated" && !conn.enabled && !isDetected) return { cls: "muted", icon: "○", text: "Désactivé" };
   if (conn.auth_state === "authenticated") return { cls: "ok", icon: "●", text: "Connecté" };
+  if (conn.auth_state === "keychain_locked") return { cls: "warn", icon: "▲", text: "Trousseau verrouillé" };
   if (conn.auth_state === "unauthenticated") return { cls: "warn", icon: "▲", text: "À connecter" };
   if (conn.auth_state === "binary_missing") return { cls: "err", icon: "✕", text: "Programme absent" };
   return { cls: "muted", icon: "◌", text: "Non vérifié" };
 }
 
 function needsAttention(conn) {
-  return conn.auth_state === "unauthenticated" || conn.auth_state === "binary_missing" || conn.auth_state === "machine_unreachable";
+  return conn.auth_state === "unauthenticated" || conn.auth_state === "keychain_locked" || conn.auth_state === "binary_missing" || conn.auth_state === "machine_unreachable";
 }
 
 // Sélection multiple conservée entre deux rendus (clé : machine::connexion).
@@ -395,6 +396,8 @@ export function renderAccountsView(ctx) {
           const actions = [];
           if (c.auth_state === "unauthenticated") {
             actions.push(`<button class="btn primary" type="button" data-login="${esc(key)}">Connecter</button>`);
+          } else if (c.auth_state === "keychain_locked") {
+            actions.push(`<button class="btn primary" type="button" data-login="${esc(key)}">Déverrouiller</button>`);
           } else if (c.auth_state === "authenticated") {
             actions.push(`<button class="btn subtle" type="button" data-relogin="${esc(key)}">Changer</button>`);
             if (c.writable && c.managed) {

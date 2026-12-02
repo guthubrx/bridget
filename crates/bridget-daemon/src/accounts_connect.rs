@@ -636,16 +636,31 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                     "if {missing}; then printf '%s\\tbinary_missing\\tcursor-agent absent\\n' {id}; else\n\
                      _cst=$({env_prefix} {PY_BOUNDED_RUN} {cmd} status 2>&1 | tr -d '\\033' | sed 's/\\[[0-9;]*[a-zA-Z]//g')\n\
                      _cue=$(printf '%s\\n' \"$_cst\" | sed -n 's/.*Logged in as \\([^ ]*@[^ ]*\\).*/\\1/p' | head -n 1)\n\
-                     if [ -n \"$_cue\" ]; then\n\
-                       printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"$_cue\" \"$_cue\"\n\
+                     if [ -z \"$_cue\" ] && [ -r \"$HOME/.cursor/cli-config.json\" ]; then\n\
+                       _cue=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(((d.get(\"authInfo\") or {{}}).get(\"email\") or \"\").strip())' \"$HOME/.cursor/cli-config.json\" 2>/dev/null || true)\n\
+                     fi\n\
+                     if printf '%s' \"$_cst\" | grep -qiE 'Logged in as '; then\n\
+                       printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"${{_cue:-connecté}}\" \"$_cue\"\n\
+                     elif printf '%s' \"$_cst\" | grep -qiE 'keychain is locked|User interaction is not allowed|unlock-keychain'; then\n\
+                       if [ -n \"$_cue\" ]; then\n\
+                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé (%s déjà enregistré ; déverrouiller ou retirer le verrouillage en veille)\\t%s\\n' {id} \"$_cue\" \"$_cue\"\n\
+                       else\n\
+                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH (déverrouiller ou retirer le verrouillage en veille)\\n' {id}\n\
+                       fi\n\
                      else\n\
                      out=$({env_prefix} {cmd} --list-models 2>&1 || true)\n\
-                     if printf '%s' \"$out\" | grep -qiE 'Authentication required|not logged in|run .?agent login'; then\n\
+                     if printf '%s' \"$out\" | grep -qiE 'keychain is locked|User interaction is not allowed|unlock-keychain'; then\n\
+                       if [ -n \"$_cue\" ]; then\n\
+                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé (%s déjà enregistré ; déverrouiller ou retirer le verrouillage en veille)\\t%s\\n' {id} \"$_cue\" \"$_cue\"\n\
+                       else\n\
+                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH (déverrouiller ou retirer le verrouillage en veille)\\n' {id}\n\
+                       fi\n\
+                     elif printf '%s' \"$out\" | grep -qiE 'Authentication required|not logged in|run .?agent login'; then\n\
                        printf '%s\\tunauthenticated\\tsession expiree ou non connectee (cursor-agent login)\\n' {id}\n\
                      else\n\
                        cnt=$(printf '%s\\n' \"$out\" | grep -E '^[[:space:]]*(auto|[a-z0-9]+-[a-z0-9._-]+)' | wc -l | tr -d ' ')\n\
                        if [ \"${{cnt:-0}}\" -gt 0 ]; then\n\
-                         printf '%s\\tauthenticated\\t%s modeles visibles\\n' {id} \"$cnt\"\n\
+                         printf '%s\\tauthenticated\\t%s modeles visibles\\t%s\\n' {id} \"$cnt\" \"$_cue\"\n\
                        else\n\
                          printf '%s\\tunauthenticated\\tsession Cursor non authentifiee\\n' {id}\n\
                        fi\n\
@@ -1062,6 +1077,7 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
         let badge = match row.auth_state.as_str() {
             "authenticated" => "OK",
             "unauthenticated" => "A CONNECTER",
+            "keychain_locked" => "TROUSSEAU VERROUILLE",
             "binary_missing" => "ABSENT",
             "machine_unreachable" => "HORS LIGNE",
             _ => "INCONNU",
@@ -1569,12 +1585,15 @@ mod tests {
         let parsed = parse_probe_output(
             "agy\tauthenticated\tfullflare@runbox.com\tfullflare@runbox.com\n\
              cx\tauthenticated\tLogged in using ChatGPT\tmoi@cartae.app\n\
+             cur\tkeychain_locked\tTrousseau macOS verrouillé\tuncompte@runbox.com\n\
              old\tauthenticated\t7 modeles visibles\n\
              bad\tunauthenticated\tnon connecte\tpas un email\n",
         );
         assert_eq!(parsed["agy"].2.as_deref(), Some("fullflare@runbox.com"));
         assert_eq!(parsed["cx"].1, "Logged in using ChatGPT");
         assert_eq!(parsed["cx"].2.as_deref(), Some("moi@cartae.app"));
+        assert_eq!(parsed["cur"].0, "keychain_locked");
+        assert_eq!(parsed["cur"].2.as_deref(), Some("uncompte@runbox.com"));
         assert_eq!(parsed["old"].2, None);
         assert_eq!(parsed["bad"].2, None);
     }
