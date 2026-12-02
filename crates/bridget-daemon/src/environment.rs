@@ -281,7 +281,20 @@ pub fn validate_existing_tree(root: &Path) -> Result<(), String> {
                 ));
             }
             if metadata.is_dir() {
-                directories.push((path, depth + 1));
+                // Les profils isolés des CLI externes (`provider-accounts/<slot>/<provider>/...`)
+                // sont gérés par `agy`/`claude`/`codex`/`cursor`, qui y créent leurs propres
+                // sous-dossiers et caches (ex. mode 0750). Les trois niveaux parents
+                // (`provider-accounts`, `<slot>`, `<provider>`) étant vérifiés 0700 non-symlink,
+                // l'isolation POSIX est garantie sans bloquer le redémarrage du démon.
+                let is_external_cli_profile_root = depth == 2
+                    && path
+                        .strip_prefix(root)
+                        .ok()
+                        .and_then(|rel| rel.components().next())
+                        .is_some_and(|c| c.as_os_str() == "provider-accounts");
+                if !is_external_cli_profile_root {
+                    directories.push((path, depth + 1));
+                }
             } else if !metadata.is_file() && !metadata.file_type().is_socket() {
                 return Err(format!("type d'état interdit : {}", path.display()));
             }
@@ -383,5 +396,29 @@ mod tests {
         ] {
             assert!(reject_removed_runtime_environment([key]).is_err());
         }
+    }
+
+    #[test]
+    fn provider_accounts_external_cli_subtree_is_bounded_by_private_profile_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("bridget-env-pa-{}", uuid::Uuid::new_v4()));
+        let pa = root.join("provider-accounts");
+        let slot = pa.join("antigravity-gmail-cartae");
+        let prof = slot.join("antigravity");
+        let cli_sub = prof.join("antigravity-bridget");
+        std::fs::create_dir_all(&cli_sub).unwrap();
+        for dir in [&root, &pa, &slot, &prof] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // Le CLI externe crée son sous-dossier en 0750 : autorisé car `prof` est 0700.
+        std::fs::set_permissions(&cli_sub, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(super::validate_existing_tree(&root).is_ok());
+
+        // Si le répertoire `<provider>` lui-même perd son 0700, le refus reste strict.
+        std::fs::set_permissions(&prof, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let err = super::validate_existing_tree(&root).unwrap_err();
+        assert!(err.contains("état non privé dans le namespace"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
