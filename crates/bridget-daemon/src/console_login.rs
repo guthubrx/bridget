@@ -29,6 +29,8 @@ pub(crate) struct LoginSession {
     open_in_browser: bool,
     code_sent: bool,
     code_auto_sent: bool,
+    keychain_locked: bool,
+    keychain_failed: bool,
     gemini_menu_confirmed: bool,
     auth_confirmed: bool,
     logged_in_as: Option<String>,
@@ -210,7 +212,37 @@ fn pump_stream<R: std::io::Read>(reader: R, session: Arc<Mutex<LoginSession>>) {
                 let mut child_to_stop = None;
                 {
                     let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.log.len() < MAX_SESSION_LOG_BYTES {
+                    if text.contains("[Bridget] KEYCHAIN_LOCKED") {
+                        guard.keychain_locked = true;
+                        guard.keychain_failed = false;
+                        if guard.log.len() < MAX_SESSION_LOG_BYTES {
+                            guard.log.push_str(
+                                "[Bridget] Trousseau macOS verrouillé sur la machine cible : en attente du mot de passe de session.\n",
+                            );
+                        }
+                    } else if text.contains("[Bridget] KEYCHAIN_UNLOCKED") {
+                        guard.keychain_locked = false;
+                        guard.keychain_failed = false;
+                        if guard.log.len() < MAX_SESSION_LOG_BYTES {
+                            guard
+                                .log
+                                .push_str("[Bridget] Trousseau macOS déverrouillé, poursuite de la connexion...\n");
+                        }
+                    } else if text.contains("[Bridget] KEYCHAIN_FAILED") {
+                        guard.keychain_locked = false;
+                        guard.keychain_failed = true;
+                        if guard.log.len() < MAX_SESSION_LOG_BYTES {
+                            guard.log.push_str(
+                                "[Bridget] Déverrouillage du trousseau macOS refusé ou annulé.\n",
+                            );
+                        }
+                    } else if guard.keychain_locked {
+                        // Ne jamais recopier les lignes brutes du PTY pendant la saisie du
+                        // mot de passe trousseau (aucun risque d'écho dans le journal technique).
+                        if text.contains("security:") && guard.log.len() < MAX_SESSION_LOG_BYTES {
+                            guard.log.push_str(&text);
+                        }
+                    } else if guard.log.len() < MAX_SESSION_LOG_BYTES {
                         guard.log.push_str(&text);
                     }
                     if let Some(acc) = detected_account {
@@ -394,6 +426,8 @@ pub(crate) async fn route_api_login_start(
         open_in_browser: req.open_in_browser,
         code_sent: false,
         code_auto_sent: false,
+        keychain_locked: false,
+        keychain_failed: false,
         gemini_menu_confirmed: false,
         auth_confirmed: false,
         logged_in_as: None,
@@ -542,6 +576,8 @@ pub(crate) async fn route_api_login_poll(
             "engine": guard.engine,
             "code_sent": guard.code_sent,
             "code_auto_sent": guard.code_auto_sent,
+            "keychain_locked": guard.keychain_locked,
+            "keychain_failed": guard.keychain_failed,
             "logged_in_as": guard.logged_in_as,
             "auto_enabled": guard.auto_enabled,
             "chunk": chunk,
@@ -576,7 +612,13 @@ pub(crate) async fn route_api_login_input(
             "Refusé : session étrangère",
         );
     }
-    let eol = if guard.engine == "gemini" { "\r" } else { "\n" };
+    let eol = if guard.keychain_locked {
+        "\n"
+    } else if guard.engine == "gemini" {
+        "\r"
+    } else {
+        "\n"
+    };
     let Some(stdin) = guard.stdin.as_mut() else {
         return error_response(
             StatusCode::CONFLICT,
@@ -594,10 +636,12 @@ pub(crate) async fn route_api_login_input(
             StatusCode::INTERNAL_SERVER_ERROR,
             "stdin_write_failed",
             &e.to_string(),
-            "Refusé : impossible d'envoyer le code",
+            "Refusé : impossible d'envoyer la saisie",
         );
     }
-    guard.code_sent = true;
+    if !guard.keychain_locked {
+        guard.code_sent = true;
+    }
     json_with_headers(StatusCode::OK, json!({ "status": "sent" }))
 }
 

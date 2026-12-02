@@ -1155,7 +1155,24 @@ pub(crate) fn build_login_shell_command(target: &ConnectionTarget, logout_first:
             sh_quote(&target.engine)
         ),
     };
-    format!("{path_setup}; {body}")
+    // Sur un Mac distant (SSH hors session graphique Aqua), le trousseau `login.keychain-db`
+    // est souvent verrouillé même quand l'écran du Mac est allumé. Pour les moteurs qui y
+    // écrivent leurs jetons (Cursor, Claude, Antigravity), on vérifie son état avant le login
+    // et on lance la commande officielle `security unlock-keychain` en mode interactif.
+    let keychain_guard = if !target.is_local
+        && matches!(target.engine.as_str(), "cursor" | "claude" | "antigravity")
+    {
+        "if [ \"$(uname -s)\" = \"Darwin\" ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; then \
+         printf '[Bridget] KEYCHAIN_LOCKED\\n'; \
+         if security unlock-keychain \"$HOME/Library/Keychains/login.keychain-db\"; then \
+           printf '[Bridget] KEYCHAIN_UNLOCKED\\n'; \
+         else \
+           printf '[Bridget] KEYCHAIN_FAILED\\n'; exit 1; \
+         fi; fi; "
+    } else {
+        ""
+    };
+    format!("{path_setup}; {keychain_guard}{body}")
 }
 
 fn bridget_bin_quoted(is_local: bool) -> String {
@@ -1654,6 +1671,13 @@ mod tests {
         assert!(agy_cmd.contains("-u GEMINI_API_KEY"));
         assert!(agy_cmd.contains("--gemini-dir '/tmp/acc/antigravity'"));
         assert!(agy_cmd.contains("--app-data-dir antigravity-bridget --login"));
+        assert!(agy_cmd.contains("security unlock-keychain"));
+        assert!(agy_cmd.contains("[Bridget] KEYCHAIN_LOCKED"));
+
+        let cursor_cmd =
+            build_login_shell_command(&target("cursor", "/Users/moi/.local/bin/cursor-agent", None), false);
+        assert!(cursor_cmd.contains("security unlock-keychain"));
+        assert!(cursor_cmd.contains("cursor-agent' login"));
 
         let claude_cmd = build_login_shell_command(
             &target(

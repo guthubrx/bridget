@@ -177,6 +177,10 @@ function loginWidgetsHtml(conn) {
       <button class="btn primary" type="button" id="copyDeviceCodeBtn">Copier le code</button>
     </div>
     <div id="loginUrlRow" class="login-actions hidden"><button class="btn primary" type="button" id="openAuthUrlBtn">Ouvrir la page de connexion</button></div>
+    <div id="loginKeychainBox" class="code-row hidden">
+      <input id="loginKeychainInput" type="password" placeholder="Mot de passe de la session macOS sur ${esc(conn.machine_id)} (non enregistré)" autocomplete="off" />
+      <button class="btn primary" type="button" id="sendKeychainBtn">Déverrouiller</button>
+    </div>
     <div id="loginCodeBox" class="code-row hidden">
       <input id="loginCodeInput" type="text" placeholder="Collez le code OAuth si la détection automatique ne l'a pas envoyé" autocomplete="off" />
       <button class="btn primary" type="button" id="sendCodeBtn">Envoyer</button>
@@ -270,6 +274,21 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
       if (sendBtn) sendBtn.onclick = sendCode;
       if (inputEl) inputEl.onkeydown = (ev) => { if (ev.key === "Enter") sendCode(); };
 
+      const kcBtn = document.getElementById("sendKeychainBtn");
+      const kcInput = document.getElementById("loginKeychainInput");
+      const sendKeychain = async () => {
+        if (!loginCtx.sessionId || !kcInput || !kcInput.value) return;
+        const text = kcInput.value;
+        kcInput.value = "";
+        try {
+          await apiRequest("/api/login/input", { method: "POST", body: JSON.stringify({ session_id: loginCtx.sessionId, text }) });
+          setLoginBanner("", `Déverrouillage du trousseau sur ${conn.machine_id}…`, "Vérification en cours ; la connexion au fournisseur va s'enchaîner automatiquement.");
+        } catch (e) { setLoginBanner("err", "Déverrouillage impossible", e.message); }
+      };
+      if (kcBtn) kcBtn.onclick = sendKeychain;
+      if (kcInput) kcInput.onkeydown = (ev) => { if (ev.key === "Enter") sendKeychain(); };
+      let kcPromptShown = false;
+
       const poll = async () => {
         if (!loginCtx.sessionId || settled) return;
         try {
@@ -279,6 +298,19 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
           if (res.chunk) {
             const pre = document.getElementById("loginLog");
             if (pre) { pre.textContent += res.chunk; pre.scrollTop = pre.scrollHeight; }
+          }
+          const kcBox = document.getElementById("loginKeychainBox");
+          if (res.keychain_locked && !kcPromptShown) {
+            kcPromptShown = true;
+            if (kcBox) kcBox.classList.remove("hidden");
+            setLoginBanner("warn", `Trousseau macOS verrouillé sur ${conn.machine_id}`, "En SSH, macOS verrouille son trousseau même si l'écran est allumé. Saisissez le mot de passe de votre session Mac ci-dessous (non enregistré, non journalisé) pour déverrouiller et poursuivre.");
+            if (kcInput) try { kcInput.focus(); } catch {}
+          } else if (!res.keychain_locked && kcPromptShown) {
+            kcPromptShown = false;
+            if (kcBox) kcBox.classList.add("hidden");
+            if (res.running && !loginCtx.authUrl) {
+              setLoginBanner("", `Trousseau déverrouillé sur ${conn.machine_id}`, "Lancement de la connexion fournisseur…");
+            }
           }
           if (res.auth_url && res.auth_url !== loginCtx.authUrl) {
             loginCtx.authUrl = res.auth_url;
@@ -319,7 +351,7 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
             loginCtx.running = false;
             stopLoginPolling();
             if (!keepPopup) closeLoginPopup();
-            for (const id of ["loginUrlRow", "loginCodeBox", "loginDeviceBox"]) {
+            for (const id of ["loginUrlRow", "loginKeychainBox", "loginCodeBox", "loginDeviceBox"]) {
               const el = document.getElementById(id);
               if (el) el.classList.add("hidden");
             }
@@ -328,7 +360,7 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
               const det = document.getElementById("loginLogDetails");
               if (det) det.open = true;
             }
-            finish({ ok, exitCode: res.exit_code, who: res.logged_in_as || null, autoEnabled: Boolean(res.auto_enabled), state: ok ? "OK" : `code ${res.exit_code}` });
+            finish({ ok, exitCode: res.exit_code, keychainFailed: Boolean(res.keychain_failed), who: res.logged_in_as || null, autoEnabled: Boolean(res.auto_enabled), state: ok ? "OK" : (res.keychain_failed ? "Trousseau verrouillé" : `code ${res.exit_code}`) });
           }
         } catch {}
       };
@@ -357,6 +389,8 @@ async function handleLogin(conn, logoutFirst, enableOnSuccess) {
     const who = res.who ? `Compte connecté : ${res.who}.` : "Session enregistrée et prête à l'emploi.";
     const extra = res.autoEnabled ? " Le nouveau compte dédié a été activé." : "";
     setLoginBanner("ok", "✓ Connexion réussie", who + extra);
+  } else if (res.keychainFailed) {
+    setLoginBanner("err", `✕ Trousseau macOS non déverrouillé (${conn.machine_id})`, "Mot de passe refusé ou annulé. Relancez la connexion et saisissez le mot de passe de votre session macOS sur cette machine.");
   } else if (res.exitCode !== undefined) {
     setLoginBanner("err", `✕ Connexion interrompue (code ${res.exitCode})`, "Ouvrez le journal technique ci-dessous pour voir le détail.");
   }
