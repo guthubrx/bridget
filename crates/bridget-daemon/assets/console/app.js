@@ -31,6 +31,7 @@ let state = {
   settingsData: null,
   updatesData: null,
   usageData: null,
+  arbitrageData: null,
   usageFilter: "all",
   usageRefreshing: false,
   usageRefreshingId: null,
@@ -1215,6 +1216,7 @@ function render() {
       onRefresh: (force, subId) => loadUsage(Boolean(force), false, subId || null),
       onManageAccount: handleManageUsageAccount,
       onManageCell: handleManageMachineCell,
+      onOpenAccounts: () => selectView("all"),
     });
     return;
   }
@@ -1250,12 +1252,16 @@ function render() {
   if (!state.data) return;
   renderAccountsView({
     data: state.data,
+    arbitrageData: state.arbitrageData,
     activeView: state.activeView,
     onSelectView: selectView,
     onLogin: handleLogin,
     onBatchLogin: handleBatchLogin,
     onTogglePreview: handleTogglePreview,
     onShowCli: handleShowCli,
+    onAccountsSwitch: handleAccountsSwitch,
+    onPrepareFleet: handleOpenPrepareFleetModal,
+    onModelTierChange: handleModelTierChange,
   });
 }
 
@@ -1373,12 +1379,107 @@ async function loadSettings() {
   }
 }
 
+async function loadArbitrage(silent = true) {
+  try {
+    state.arbitrageData = await apiRequest("/api/accounts/arbitrage");
+    if (state.activeView === "all") render();
+  } catch (e) {
+    if (!silent) showFeedback("warn", "▲", `Arbitrage : ${e.message}`);
+  }
+}
+
+async function handleAccountsSwitch(payload) {
+  try {
+    const res = await apiRequest("/api/accounts/switch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const ch = (res && res.registry_switch && res.registry_switch.changed) || 0;
+    const modeLabel = payload.mode === "auto" ? "Auto · Zéro gâchis" : (payload.mode === "relay" ? "Relais" : "Manuel");
+    showFeedback("ok", "✓", `${payload.engine} : mode ${modeLabel} appliqué (${ch} connexion(s) basculée(s), effet immédiat).`);
+    await Promise.all([loadStatus(), loadArbitrage(true)]);
+    if (state.usageData) loadUsage(false, true);
+  } catch (e) {
+    showFeedback("err", "✕", `Bascule : ${e.message}`);
+  }
+}
+
+async function handleModelTierChange(model, tier) {
+  try {
+    await apiRequest("/api/accounts/tier", {
+      method: "POST",
+      body: JSON.stringify({ model, tier }),
+    });
+    showFeedback("ok", "✓", `${model} déplacé sur Palier ${tier}.`);
+    await loadArbitrage(true);
+  } catch (e) {
+    showFeedback("err", "✕", `Palier : ${e.message}`);
+  }
+}
+
+function handleOpenPrepareFleetModal(defaultEngine) {
+  const machines = (state.arbitrageData && state.arbitrageData.machines)
+    || (state.data && (state.data.known_machines || state.data.machines))
+    || [];
+  const eng = defaultEngine || "antigravity";
+  const checks = machines.map((m) =>
+    `<label style="display:inline-flex;align-items:center;gap:5px;margin-right:10px;cursor:pointer"><input type="checkbox" name="pfMach" value="${esc(m)}" checked />${esc(m)}</label>`
+  ).join("");
+  const body = `<p>Prépare un profil isolé dédié sur les serveurs cochés (aucune copie de secrets, le compte principal reste intact), puis lance la connexion groupée OAuth.</p>
+    <div style="display:flex;flex-direction:column;gap:10px;margin-top:8px">
+      <label>Fournisseur<br/><select id="pfEngine" class="arb-tier-select" style="width:100%;margin-top:4px">
+        <option value="antigravity" ${eng === "antigravity" ? "selected" : ""}>Antigravity</option>
+        <option value="claude" ${eng === "claude" ? "selected" : ""}>Claude</option>
+        <option value="codex" ${eng === "codex" ? "selected" : ""}>Codex</option>
+      </select></label>
+      <label>Nom court du compte (ex. perso, compte-b)<br/><input id="pfSlot" type="text" placeholder="compte-b" style="width:100%;margin-top:4px;padding:6px 8px;border:1px solid var(--border);border-radius:5px;background:var(--bg);color:var(--text)" /></label>
+      <div><div style="margin-bottom:4px">Serveurs cibles</div><div>${checks}</div></div>
+      <div id="pfStatus" class="row-sub"></div>
+    </div>`;
+  openModal("Ajouter un compte isolé sur la flotte", body, [
+    { label: "Annuler", onClick: closeModal },
+    {
+      label: "Préparer et connecter",
+      primary: true,
+      onClick: async () => {
+        const engine = document.getElementById("pfEngine").value;
+        const slot = (document.getElementById("pfSlot").value || "").trim();
+        const selected = [...document.querySelectorAll('input[name="pfMach"]:checked')].map((el) => el.value);
+        const stEl = document.getElementById("pfStatus");
+        if (!slot) { if (stEl) stEl.textContent = "Indiquez un nom court (ex. compte-b)."; return; }
+        if (!selected.length) { if (stEl) stEl.textContent = "Cochez au moins un serveur."; return; }
+        if (stEl) stEl.textContent = "Préparation des profils isolés sur les serveurs…";
+        try {
+          const res = await apiRequest("/api/accounts/prepare-fleet", {
+            method: "POST",
+            body: JSON.stringify({ slot, engine, machines: selected }),
+          });
+          await loadStatus();
+          await loadArbitrage(true);
+          const createdIds = new Set((res.prepared || []).map((p) => p.connection_id));
+          const toLogin = ((state.data && state.data.connections) || []).filter((c) => createdIds.has(c.connection_id));
+          closeModal();
+          if (res.errors && res.errors.length) {
+            showFeedback("warn", "▲", `Préparation partielle : ${res.errors.join(" ; ")}`);
+          } else {
+            showFeedback("ok", "✓", `${createdIds.size} profil(s) isolé(s) prêt(s).`);
+          }
+          if (toLogin.length) handleBatchLogin(toLogin);
+        } catch (e) {
+          if (stEl) stEl.textContent = `Refusé : ${e.message}`;
+        }
+      },
+    },
+  ]);
+}
+
 async function loadStatus() {
   const btn = document.getElementById("refreshBtn");
   btn.disabled = true;
   try {
     state.data = await apiRequest("/api/status");
     render();
+    loadArbitrage(true);
   } catch (e) {
     showFeedback("err", "✕", `Refusé : ${e.message}`);
   } finally {

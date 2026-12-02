@@ -770,8 +770,8 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 4000,
-        "budget UI dépassé : {ui_lines} lignes (max 4000 pour 5 onglets incluant Activité & Graphes SVG et mode tiroir embarqué)"
+        ui_lines <= 4500,
+        "budget UI dépassé : {ui_lines} lignes (max 4500 pour 5 onglets incluant Activité & Graphes SVG, mode tiroir embarqué et pilotage multi-comptes/paliers Spec 321)"
     );
 }
 

@@ -450,3 +450,101 @@ fn spec308_antigravity_isolated_account_prepare_and_digest() {
         resolved.antigravity_home
     );
 }
+
+#[test]
+fn spec321_prepare_fleet_slot_and_switch_scoped_machines() {
+    let f = Fixture::new();
+    let registry_json = json!({
+        "agents": {
+            "antigravity": {
+                "command": "/usr/local/bin/agy",
+                "args": ["acp", "--dangerously-skip-permissions"],
+                "protocol": "acp",
+                "forbidden_env": ["GEMINI_API_KEY"],
+                "pass_env": [],
+                "permissions": "allow",
+                "queue_capacity": 32,
+                "mcp": {"interactive": "none", "acp_session": true},
+                "capabilities": {"execution_paths": ["acp"], "models": {"gemini-3.1-pro": {"efforts": []}}}
+            }
+        },
+        "machines": {
+            "cartae": {
+                "enabled": true,
+                "worker_id": "cartae",
+                "provisioning_revision": 1,
+                "credential_fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+                "allowed_agent_types": ["antigravity"],
+                "mappings": {}
+            },
+            "monordinateur": {
+                "enabled": true,
+                "worker_id": "monordinateur",
+                "provisioning_revision": 1,
+                "credential_fingerprint": "1111111111111111111111111111111111111111111111111111111111111111",
+                "allowed_agent_types": ["antigravity"],
+                "mappings": {}
+            }
+        },
+        "routing_policy": {
+            "version": 2,
+            "revision": 1,
+            "enabled": true,
+            "connections": [
+                {"connection_id": "antigravity-cartae", "machine_id": "cartae", "engine": "antigravity", "agent_type": "antigravity", "enabled": true},
+                {"connection_id": "antigravity-mac", "machine_id": "monordinateur", "engine": "antigravity", "agent_type": "antigravity", "enabled": true}
+            ],
+            "model_catalog": {
+                "antigravity-cartae": [{"model": "gemini-3.1-pro", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": null}],
+                "antigravity-mac": [{"model": "gemini-3.1-pro", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": null}]
+            },
+            "machine_policies": {
+                "cartae": {"enabled": true},
+                "monordinateur": {"enabled": true}
+            }
+        }
+    });
+    let reg_path = f.path();
+    write_new(&reg_path, serde_json::to_string_pretty(&registry_json).unwrap().as_bytes()).unwrap();
+
+    // 1. Préparer un 2e compte sur cartae uniquement.
+    let slot_res = prepare_fleet_slot_in_registry(
+        &reg_path,
+        "agy-b-cartae",
+        "antigravity-cartae",
+        "cartae",
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(slot_res["connection_id"], "account-agy-b-cartae");
+    let raw_after = fs::read_to_string(&reg_path).unwrap();
+    let val_after: Value = serde_json::from_str(&raw_after).unwrap();
+    let allowed = val_after["machines"]["cartae"]["allowed_agent_types"].as_array().unwrap();
+    assert!(allowed.iter().any(|v| v.as_str() == Some("account-agy-b-cartae")));
+
+    // 2. Switch manuel vers compte B sur cartae + monordinateur :
+    // cartae bascule vers account-agy-b-cartae ; monordinateur (qui n'a pas le compte B) reste protégé et listé dans skipped_machines.
+    let sw = switch_fleet_connections_in_registry(
+        &reg_path,
+        "antigravity",
+        &["cartae".into(), "monordinateur".into()],
+        &["account-agy-b-cartae".into()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(sw["enabled"], json!(["account-agy-b-cartae"]));
+    assert_eq!(sw["disabled"], json!(["antigravity-cartae"]));
+    assert_eq!(sw["skipped_machines"], json!(["monordinateur"]));
+
+    // 3. Passage en mode auto (`enable_all: true`) réactive les 2 comptes sur cartae.
+    let auto = switch_fleet_connections_in_registry(
+        &reg_path,
+        "antigravity",
+        &["cartae".into()],
+        &[],
+        true,
+    )
+    .unwrap();
+    assert_eq!(auto["changed"], 1);
+}

@@ -71,8 +71,26 @@ function renderMachineCell(machineId, engine, cell) {
   return `<td${clickAttr}><div class="u-cell"><div class="u-cline"><span class="dot ${dotCls}"></span>${line}</div>${subHtml}</div></td>`;
 }
 
+function renderVendorArbitrageBar(data, engine) {
+  const recs = (data.arbitrage || []).filter((r) => r.engine === engine);
+  if (!recs.length) return "";
+  const interesting = recs.some((r) => r.accounts_count >= 2 || (r.banked_reset_ready_accounts && r.banked_reset_ready_accounts.length > 0));
+  if (!interesting) return "";
+  const modeLabels = { auto: "Auto · Zéro gâchis", relay: "Relais", manual: "Manuel" };
+  const parts = recs.map((r) => {
+    const modeTxt = modeLabels[r.mode] || r.mode;
+    const poolPrefix = r.pool !== "default" ? `${esc(r.pool_label)} : ` : "";
+    const winner = r.recommended_label ? `<strong>${esc(r.recommended_label)}</strong>` : "aucun";
+    const ready = (r.banked_reset_ready_accounts && r.banked_reset_ready_accounts.length)
+      ? ` <span class="arb-pill warn">Reset en banque prêt</span>`
+      : "";
+    return `<span>[${esc(modeTxt)}] ${poolPrefix}${winner} · ${esc(r.reason)}${ready}</span>`;
+  });
+  return `<div class="u-arb-bar"><div>${parts.join(" &nbsp;|&nbsp; ")}</div><button class="u-btn" type="button" data-open-accounts="1">Piloter / Basculer</button></div>`;
+}
+
 export function renderUsageView(ctx) {
-  const { data, filter, refreshing, refreshingId, onFilter, onRefresh, onManageAccount, onManageCell } = ctx;
+  const { data, filter, refreshing, refreshingId, onFilter, onRefresh, onManageAccount, onManageCell, onOpenAccounts } = ctx;
   const root = document.getElementById("accountsRoot");
   const banner = document.getElementById("alertBanner");
   if (banner) banner.classList.add("hidden");
@@ -141,7 +159,7 @@ export function renderUsageView(ctx) {
           ${gauge}${renderResets(s, now)}${renderActs(s, refreshing, refreshingId, true)}
         </div>`;
       }).join("");
-      sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("codex", 17)}<span>Codex</span></span><span class="u-vmeta">${meta}</span></div>${rows}</section>`);
+      sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("codex", 17)}<span>Codex</span></span><span class="u-vmeta">${meta}</span></div>${rows}${renderVendorArbitrageBar(data, "codex")}</section>`);
     }
   }
 
@@ -167,7 +185,7 @@ export function renderUsageView(ctx) {
           ${gauges}${renderResets(s, now)}${renderActs(s, refreshing, refreshingId, true)}
         </div>`;
       }).join("");
-      sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("antigravity", 17)}<span>Antigravity</span></span><span class="u-vmeta">${list.length} compte${list.length > 1 ? "s" : ""}</span></div>${rows}</section>`);
+      sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("antigravity", 17)}<span>Antigravity</span></span><span class="u-vmeta">${list.length} compte${list.length > 1 ? "s" : ""}</span></div>${rows}${renderVendorArbitrageBar(data, "antigravity")}</section>`);
     }
   }
 
@@ -199,7 +217,7 @@ export function renderUsageView(ctx) {
           ${renderResets(s, now)}${renderActs(s, refreshing, refreshingId, true)}
         </div>`;
       }).join("");
-      sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("claude", 17)}<span>Claude</span></span><span class="u-vmeta">${meta}</span></div>${rows}</section>`);
+      sections.push(`<section class="u-vendor"><div class="u-vhead"><span class="u-vname">${vendorLogoSvg("claude", 17)}<span>Claude</span></span><span class="u-vmeta">${meta}</span></div>${rows}${renderVendorArbitrageBar(data, "claude")}</section>`);
     }
   }
 
@@ -257,5 +275,8 @@ export function renderUsageView(ctx) {
       const row = byMachine.get(mid);
       if (row && row[eng] && onManageCell) onManageCell(mid, eng, row[eng]);
     };
+  }
+  for (const ab of root.querySelectorAll("[data-open-accounts]")) {
+    ab.onclick = () => { if (onOpenAccounts) onOpenAccounts(); };
   }
 }

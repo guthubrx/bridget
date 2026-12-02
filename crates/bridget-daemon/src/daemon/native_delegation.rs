@@ -375,6 +375,7 @@ fn candidate_profile_dir<'a>(
     match candidate.engine.as_str() {
         "codex" => def.codex_home.as_deref(),
         "claude" => def.claude_config_dir.as_deref(),
+        "antigravity" => def.antigravity_home.as_deref(),
         _ => None,
     }
 }
@@ -2539,6 +2540,7 @@ fn observe_routing_candidates_for_project(
                             match engine.as_str() {
                                 "codex" => def.codex_home.as_deref(),
                                 "claude" => def.claude_config_dir.as_deref(),
+                                "antigravity" => def.antigravity_home.as_deref(),
                                 _ => None,
                             }
                         });
@@ -2648,16 +2650,158 @@ fn observe_routing_candidates_for_project(
             "routing_candidate_unavailable".into()
         });
     }
-    score_routing_candidates(request, plan, &host, unix_timestamp())
+    let now = unix_timestamp();
+    let yield_ctx = build_routing_yield_context(state, request, plan, now);
+    score_routing_candidates_with_yield(request, plan, &host, now, yield_ctx.as_ref())
+}
+
+/// Contexte léger d'arbitrage multi-comptes (Lot 2) et paliers qualité (Lot 3).
+struct RoutingYieldContext {
+    /// Rang intra-fournisseur par `(engine, connection_id)` (0 = meilleur compte).
+    intra_ranks: HashMap<(String, String), usize>,
+    /// Rang de palier protégé par `(engine, model)` en auto-délégation ouverte (0 = autorisé au palier requis, 1 = garde-fou empirique suspendu, 2 = sous-palier interdit au vidage).
+    tier_ranks: HashMap<(String, String), u8>,
+    /// Derniers choix calculés par `(engine, pool)` pour persistance throttlée de l'hystérésis.
+    arbitrage_path: Option<PathBuf>,
+    top_choices: Vec<(String, String, crate::account_yield::LastAccountChoice)>,
+}
+
+fn build_routing_yield_context(
+    state: &Arc<Mutex<DaemonState>>,
+    request: &AutoDelegateV2,
+    plan: &RoutingAdmissionPlan,
+    now: i64,
+) -> Option<RoutingYieldContext> {
+    if plan.candidates.len() < 2 {
+        return None;
+    }
+    let (usage_cache_path, arb_path, db_path, profile_dirs) = {
+        let st = state.lock().recover_poison();
+        let cache = usage_cache_path_for_registry(&st.registry);
+        let arb = crate::account_yield::arbitrage_path_for_registry(st.registry.source());
+        let db = st.db_path.clone();
+        let mut pdirs = HashMap::new();
+        for c in &plan.candidates {
+            if !pdirs.contains_key(&c.connection_id) {
+                pdirs.insert(
+                    c.connection_id.clone(),
+                    candidate_profile_dir(&st.registry, c).map(str::to_string),
+                );
+            }
+        }
+        (cache, arb, db, pdirs)
+    };
+
+    let mut intra_ranks = HashMap::new();
+    let mut top_choices = Vec::new();
+    let mut tier_ranks = HashMap::new();
+
+    // Lot 2 : Arbitrage intra-fournisseur dès qu'au moins 2 connexions coexistent pour un moteur.
+    if let Some(cache_path) = usage_cache_path.as_deref() {
+        let mut by_engine: HashMap<String, Vec<(String, String, Option<String>)>> = HashMap::new();
+        for c in &plan.candidates {
+            let entry = by_engine.entry(c.engine.to_ascii_lowercase()).or_default();
+            if !entry.iter().any(|(cid, _, _)| cid == &c.connection_id) {
+                entry.push((
+                    c.connection_id.clone(),
+                    c.machine_id.clone(),
+                    profile_dirs.get(&c.connection_id).cloned().flatten(),
+                ));
+            }
+        }
+        for (eng, conns) in by_engine {
+            if conns.len() < 2 {
+                continue;
+            }
+            let sample_model = request.model.as_deref().or_else(|| {
+                plan.candidates
+                    .iter()
+                    .find(|c| c.engine.eq_ignore_ascii_case(&eng))
+                    .map(|c| c.model.as_str())
+            });
+            let pool = crate::account_yield::pool_for_model(&eng, sample_model).to_string();
+            let (ranks, choice) = crate::account_yield::routing_priority_for_connections(
+                cache_path,
+                &arb_path,
+                &eng,
+                sample_model,
+                &conns,
+                now,
+            );
+            for (cid, rank) in ranks {
+                intra_ranks.insert((eng.clone(), cid), rank);
+            }
+            if let Some(ch) = choice {
+                top_choices.push((eng, pool, ch));
+            }
+        }
+    }
+
+    // Lot 3 : Paliers de modèles + garde-fou empirique en auto-délégation ouverte (moteur et modèle libres).
+    if request.engine.is_none() && request.model.is_none() && arb_path.exists() {
+        let arb_file = crate::account_yield::load_arbitrage_file(&arb_path);
+        let required_tier = match request.posture {
+            Some(SpawnPosture::Discovery) => crate::account_yield::ModelTier::Tier2,
+            _ => crate::account_yield::ModelTier::Tier1,
+        };
+        let mut declared: Vec<(String, String)> = Vec::new();
+        for c in &plan.candidates {
+            let pair = (c.engine.to_ascii_lowercase(), c.model.clone());
+            if !declared.contains(&pair) {
+                declared.push(pair);
+            }
+        }
+        let stats = crate::account_yield::collect_model_empirical_stats_cached(
+            &db_path,
+            &arb_file,
+            &declared,
+            now,
+        );
+        for st in stats {
+            let rank = if crate::account_yield::model_allows_quota_drain(
+                st.tier,
+                required_tier,
+                st.drain_blocked,
+            ) {
+                0
+            } else if st.tier <= required_tier {
+                1 // Bon palier mais garde-fou empirique suspendu
+            } else {
+                2 // Sous-palier : protégé contre le vidage sur tâche exigeante
+            };
+            tier_ranks.insert((st.engine.to_ascii_lowercase(), st.model), rank);
+        }
+    }
+
+    if intra_ranks.is_empty() && tier_ranks.is_empty() {
+        return None;
+    }
+    Some(RoutingYieldContext {
+        intra_ranks,
+        tier_ranks,
+        arbitrage_path: Some(arb_path),
+        top_choices,
+    })
 }
 
 /// O(C+P), puis un tri O(C log C). Les termes machine et connexion sont
 /// calculés une fois ; inconnue=0, continuité<=20, compilation déclarée<=10.
+#[cfg_attr(not(test), allow(dead_code))]
 fn score_routing_candidates(
     request: &AutoDelegateV2,
     plan: &mut RoutingAdmissionPlan,
     host: &str,
     now: i64,
+) -> Result<(), String> {
+    score_routing_candidates_with_yield(request, plan, host, now, None)
+}
+
+fn score_routing_candidates_with_yield(
+    request: &AutoDelegateV2,
+    plan: &mut RoutingAdmissionPlan,
+    host: &str,
+    now: i64,
+    yield_ctx: Option<&RoutingYieldContext>,
 ) -> Result<(), String> {
     // Une seule pondération compare toutes les cibles. Elle appartient à la
     // politique du coordinateur déjà figée dans ce plan, y compris en reprise.
@@ -2919,18 +3063,58 @@ fn score_routing_candidates(
             .unwrap_or(usize::MAX);
         (conn_rank, model_rank)
     };
-    ordered.sort_by(|(a, _, sa), (b, _, sb)| {
-        sb.cmp(sa)
-            .then_with(|| declared_rank(a).cmp(&declared_rank(b)))
-            .then_with(|| {
-                (&a.machine_id, &a.engine, &a.connection_id, &a.model).cmp(&(
-                    &b.machine_id,
-                    &b.engine,
-                    &b.connection_id,
-                    &b.model,
-                ))
+    let sort_key = |cand: &crate::registry::RoutingCandidate, score: i32| {
+        // Clé scalaire strictement transitive :
+        // 1. Lot 3 : protection de palier en auto-délégation ouverte (0 = autorisé, 1 = garde-fou suspendu, 2 = sous-palier).
+        let tier_rank = yield_ctx
+            .filter(|ctx| !ctx.tier_ranks.is_empty())
+            .and_then(|ctx| {
+                ctx.tier_ranks
+                    .get(&(cand.engine.to_ascii_lowercase(), cand.model.clone()))
+                    .copied()
             })
-    });
+            .unwrap_or(0);
+        // 2. Lot 2 : rang d'arbitrage intra-fournisseur « Zéro gâchis » (0 = compte optimal, pénalité 2000/rang).
+        // Quand un seul compte existe par moteur, intra_rank = 0 et le tri reste identique à `score`.
+        let intra_rank = yield_ctx
+            .and_then(|ctx| {
+                ctx.intra_ranks
+                    .get(&(cand.engine.to_ascii_lowercase(), cand.connection_id.clone()))
+                    .copied()
+            })
+            .unwrap_or(0);
+        let effective_score = score.saturating_mul(100).saturating_sub((intra_rank as i32).saturating_mul(2000));
+        (
+            tier_rank,
+            std::cmp::Reverse(effective_score),
+            declared_rank(cand),
+            (
+                cand.machine_id.clone(),
+                cand.engine.clone(),
+                cand.connection_id.clone(),
+                cand.model.clone(),
+            ),
+        )
+    };
+    ordered.sort_by(|(a, _, sa), (b, _, sb)| sort_key(a, *sa).cmp(&sort_key(b, *sb)));
+    if let Some(ctx) = yield_ctx
+        && let Some(arb_path) = ctx.arbitrage_path.as_deref()
+        && let Some((winner, _, _)) = ordered.first()
+    {
+        let win_eng = winner.engine.to_ascii_lowercase();
+        if let Some((eng, pool, choice)) = ctx
+            .top_choices
+            .iter()
+            .find(|(e, _, ch)| *e == win_eng && ch.connection_id == winner.connection_id)
+        {
+            crate::account_yield::record_routing_choice_throttled(
+                arb_path,
+                eng,
+                pool,
+                choice.clone(),
+            );
+        }
+    }
     plan.scores.clear();
     for (candidate, observation, score) in ordered {
         plan.candidates.push(candidate);

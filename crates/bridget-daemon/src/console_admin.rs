@@ -2875,3 +2875,496 @@ pub(crate) async fn route_api_machines_remove_apply(
 ) -> Response {
     machines_remove(state, headers, req, true).await
 }
+
+const MASTER_REGISTRY_PATH: &str = "/home/moi/.cache/bridget-core/agents.json";
+const MASTER_ARBITRAGE_PATH: &str = "/home/moi/.cache/bridget-core/account-arbitrage.json";
+
+fn run_bridget_accounts_on_host(
+    host: &str,
+    local_machine: &str,
+    args: &[String],
+) -> Result<Value, String> {
+    let out = if host == local_machine || host == "local" {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bridget"));
+        std::process::Command::new(exe)
+            .arg("accounts")
+            .args(args)
+            .output()
+            .map_err(|e| format!("exec local bridget : {e}"))?
+    } else {
+        let quoted: Vec<String> = args
+            .iter()
+            .map(|a| crate::accounts_connect::sh_quote(a))
+            .collect();
+        let remote_cmd = format!("\"$HOME/.local/bin/bridget\" accounts {}", quoted.join(" "));
+        std::process::Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                host,
+                &remote_cmd,
+            ])
+            .output()
+            .map_err(|e| format!("ssh {host} : {e}"))?
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        return Err(if !stdout.is_empty() {
+            stdout
+        } else if !stderr.is_empty() {
+            stderr
+        } else {
+            format!("commande accounts échouée sur {host} ({})", out.status)
+        });
+    }
+    serde_json::from_str::<Value>(&stdout)
+        .or_else(|_| {
+            stdout
+                .lines()
+                .rev()
+                .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+                .ok_or_else(|| format!("sortie JSON illisible depuis {host} : {stdout}"))
+        })
+}
+
+fn load_master_arbitrage(local_machine: &str) -> crate::account_yield::AccountArbitrageFile {
+    let local_path = crate::account_yield::default_arbitrage_path();
+    if local_machine == FEDERATION_MASTER {
+        return crate::account_yield::load_arbitrage_file(Path::new(MASTER_ARBITRAGE_PATH));
+    }
+    if let Ok(val) = run_bridget_accounts_on_host(
+        FEDERATION_MASTER,
+        local_machine,
+        &[
+            "arbitrage-get".into(),
+            "--path".into(),
+            MASTER_ARBITRAGE_PATH.into(),
+        ],
+    ) && let Ok(parsed) = serde_json::from_value::<crate::account_yield::AccountArbitrageFile>(val)
+    {
+        let _ = crate::account_yield::save_arbitrage_file(&local_path, &parsed);
+        return parsed;
+    }
+    crate::account_yield::load_arbitrage_file(&local_path)
+}
+
+fn load_master_model_stats(
+    local_machine: &str,
+    arb: &crate::account_yield::AccountArbitrageFile,
+) -> Vec<crate::account_yield::ModelEmpiricalStats> {
+    if let Ok(val) = run_bridget_accounts_on_host(
+        FEDERATION_MASTER,
+        local_machine,
+        &[
+            "model-stats".into(),
+            "--registry".into(),
+            MASTER_REGISTRY_PATH.into(),
+            "--path".into(),
+            MASTER_ARBITRAGE_PATH.into(),
+        ],
+    ) && let Ok(stats) =
+        serde_json::from_value::<Vec<crate::account_yield::ModelEmpiricalStats>>(val)
+    {
+        return stats;
+    }
+    let db = crate::account_yield::default_arbitrage_path()
+        .parent()
+        .map(|p| p.join("bridget.db"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/bridget.db"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    crate::account_yield::collect_model_empirical_stats(&db, arb, &[], now)
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AccountsSwitchRequest {
+    pub engine: String,
+    pub mode: String,
+    #[serde(default)]
+    pub machines: Vec<String>,
+    #[serde(default)]
+    pub pinned_account: Option<String>,
+    #[serde(default)]
+    pub target_connection_ids: Vec<String>,
+    #[serde(default)]
+    pub relay_order: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AccountsPrepareFleetRequest {
+    pub slot: String,
+    pub engine: String,
+    pub machines: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ModelTierSetRequest {
+    pub model: String,
+    pub tier: u8,
+}
+
+pub(crate) async fn route_api_accounts_arbitrage_get(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let reg = state.registry_override_ref();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let local_machine = crate::accounts_connect::local_machine_name();
+        let arb = load_master_arbitrage(&local_machine);
+        let usage = crate::usage_quotas::collect_usage(None, false, reg.as_deref())?;
+        let now = usage.generated_at;
+        let recommendations = crate::account_yield::recommendations_from_subscriptions(
+            &usage.subscriptions,
+            &arb,
+            now,
+        );
+        let model_tiers = load_master_model_stats(&local_machine, &arb);
+        let (_, machines, targets) =
+            crate::accounts_connect::load_fleet_connections_with_machines(reg.as_deref())
+                .unwrap_or_else(|_| (local_machine.clone(), Vec::new(), Vec::new()));
+        let conn_rows: Vec<Value> = targets
+            .iter()
+            .map(|t| {
+                json!({
+                    "connection_id": t.connection_id,
+                    "machine_id": t.machine_id,
+                    "engine": t.engine,
+                    "agent_type": t.agent_type,
+                    "enabled": t.enabled,
+                    "managed": t.managed,
+                    "display_name": t.display_name,
+                    "profile_dir": t.profile_dir,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "generated_at": now,
+            "local_machine": local_machine,
+            "machines": machines,
+            "policies": arb.policies,
+            "last_chosen": arb.last_chosen,
+            "recommendations": recommendations,
+            "model_tiers": model_tiers,
+            "connections": conn_rows,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "arbitrage_unavailable",
+            &e,
+            &format!("Refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "arbitrage_join_error",
+            &e.to_string(),
+            "Lecture de l'arbitrage interrompue",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_accounts_switch(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<AccountsSwitchRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let eng = req.engine.trim().to_ascii_lowercase();
+        if !matches!(eng.as_str(), "antigravity" | "claude" | "codex" | "cursor") {
+            return Err(format!("fournisseur non pris en charge : {eng}"));
+        }
+        let parsed_mode = crate::account_yield::ArbitrageMode::parse(&req.mode)
+            .ok_or_else(|| format!("mode invalide : {}", req.mode))?;
+        let local_machine = crate::accounts_connect::local_machine_name();
+
+        // 1. Mettre à jour account-arbitrage.json sur le maître (et miroir local).
+        let mut arb_args = vec![
+            "arbitrage-set".to_string(),
+            "--engine".to_string(),
+            eng.clone(),
+            "--mode".to_string(),
+            parsed_mode.as_str().to_string(),
+            "--path".to_string(),
+            MASTER_ARBITRAGE_PATH.to_string(),
+        ];
+        if let Some(pin) = req.pinned_account.as_deref() {
+            arb_args.push("--pinned".to_string());
+            arb_args.push(pin.to_string());
+        } else {
+            arb_args.push("--pinned".to_string());
+            arb_args.push(String::new());
+        }
+        if !req.relay_order.is_empty() {
+            arb_args.push("--relay".to_string());
+            arb_args.push(req.relay_order.join(","));
+        }
+        let _ = run_bridget_accounts_on_host(FEDERATION_MASTER, &local_machine, &arb_args)?;
+        // Miroir local immédiat.
+        let local_arb = crate::account_yield::default_arbitrage_path();
+        let mut local_file = crate::account_yield::load_arbitrage_file(&local_arb);
+        let entry = local_file.policies.entry(eng.clone()).or_default();
+        entry.mode = parsed_mode;
+        entry.pinned_account = req.pinned_account.clone();
+        if !req.relay_order.is_empty() {
+            entry.relay_order = req.relay_order.clone();
+        }
+        let _ = crate::account_yield::save_arbitrage_file(&local_arb, &local_file);
+
+        // 2. Basculer atomiquement `enabled` sur le registre maître.
+        let mut switch_args = vec![
+            "switch".to_string(),
+            "--engine".to_string(),
+            eng.clone(),
+            "--registry".to_string(),
+            MASTER_REGISTRY_PATH.to_string(),
+        ];
+        if !req.machines.is_empty() {
+            switch_args.push("--machines".to_string());
+            switch_args.push(req.machines.join(","));
+        }
+        let enable_all = parsed_mode != crate::account_yield::ArbitrageMode::Manual
+            || req.target_connection_ids.is_empty();
+        if enable_all {
+            switch_args.push("--enable-all".to_string());
+        } else {
+            switch_args.push("--targets".to_string());
+            switch_args.push(req.target_connection_ids.join(","));
+        }
+        let switch_res =
+            run_bridget_accounts_on_host(FEDERATION_MASTER, &local_machine, &switch_args)?;
+
+        Ok(json!({
+            "status": "ok",
+            "engine": eng,
+            "mode": parsed_mode.as_str(),
+            "pinned_account": req.pinned_account,
+            "machines": req.machines,
+            "registry_switch": switch_res,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "accounts_switch_failed",
+            &e,
+            &format!("Bascule refusée : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "accounts_switch_interrupted",
+            &e.to_string(),
+            "Bascule interrompue",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_accounts_prepare_fleet(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<AccountsPrepareFleetRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let reg = state.registry_override_ref();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let eng = req.engine.trim().to_ascii_lowercase();
+        if !matches!(eng.as_str(), "antigravity" | "claude" | "codex") {
+            return Err(format!(
+                "L'isolation de profil multi-comptes n'est pas prise en charge sur {eng}."
+            ));
+        }
+        let slot_clean: String = req
+            .slot
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_')
+            .collect();
+        if slot_clean.is_empty() || slot_clean.len() > 24 {
+            return Err("Nom de compte invalide (lettres minuscules, chiffres, - ou _, max 24).".into());
+        }
+        if req.machines.is_empty() {
+            return Err("Sélectionnez au moins un serveur.".into());
+        }
+        let local_machine = crate::accounts_connect::local_machine_name();
+        let (_, _, targets) =
+            crate::accounts_connect::load_fleet_connections_with_machines(reg.as_deref())?;
+
+        let mut prepared = Vec::new();
+        let mut errors = Vec::new();
+        for machine in &req.machines {
+            let source = targets.iter().find(|t| {
+                t.machine_id == *machine
+                    && t.engine.eq_ignore_ascii_case(&eng)
+                    && !t.managed
+                    && !t.connection_id.to_ascii_lowercase().contains("glm")
+                    && !t.connection_id.starts_with("detected-")
+            });
+            let Some(src) = source else {
+                errors.push(format!("{machine} : aucune connexion principale {eng} trouvée"));
+                continue;
+            };
+            let full_slot = format!("{eng}-{slot_clean}-{machine}");
+            let home_prefix = if src.registry_path.starts_with("/Users/") {
+                "/Users/moi"
+            } else {
+                "/home/moi"
+            };
+            let profile_dir = format!(
+                "{home_prefix}/.cache/bridget-core/provider-accounts/{full_slot}/{eng}"
+            );
+
+            // 1. Préparer dans le registre maître (`cartae`).
+            let create_on_master = machine == FEDERATION_MASTER;
+            let mut master_args = vec![
+                "prepare-slot".to_string(),
+                "--slot".to_string(),
+                full_slot.clone(),
+                "--from".to_string(),
+                src.connection_id.clone(),
+                "--machine".to_string(),
+                machine.clone(),
+                "--profile-dir".to_string(),
+                profile_dir.clone(),
+                "--registry".to_string(),
+                MASTER_REGISTRY_PATH.to_string(),
+            ];
+            if create_on_master {
+                master_args.push("--create-dir".to_string());
+            }
+            match run_bridget_accounts_on_host(FEDERATION_MASTER, &local_machine, &master_args) {
+                Ok(mres) => {
+                    // 2. Si machine worker distincte du maître, créer le dossier isolé et enregistrer l'agent_type dans son registre worker.
+                    if machine != FEDERATION_MASTER {
+                        let worker_reg = if !src.registry_path.is_empty()
+                            && src.registry_path != MASTER_REGISTRY_PATH
+                        {
+                            src.registry_path.clone()
+                        } else if machine == "monordinateur" {
+                            "/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json"
+                                .to_string()
+                        } else {
+                            format!("{home_prefix}/.config/bridget/agents.json")
+                        };
+                        let worker_args = vec![
+                            "prepare-slot".to_string(),
+                            "--slot".to_string(),
+                            full_slot.clone(),
+                            "--from".to_string(),
+                            src.connection_id.clone(),
+                            "--machine".to_string(),
+                            machine.clone(),
+                            "--profile-dir".to_string(),
+                            profile_dir.clone(),
+                            "--create-dir".to_string(),
+                            "--registry".to_string(),
+                            worker_reg,
+                        ];
+                        if let Err(we) =
+                            run_bridget_accounts_on_host(machine, &local_machine, &worker_args)
+                        {
+                            errors.push(format!("{machine} (worker) : {we}"));
+                        }
+                    }
+                    prepared.push(mres);
+                }
+                Err(me) => errors.push(format!("{machine} : {me}")),
+            }
+        }
+        Ok(json!({
+            "status": if errors.is_empty() { "ok" } else { "partial" },
+            "slot": slot_clean,
+            "engine": eng,
+            "prepared": prepared,
+            "errors": errors,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "prepare_fleet_failed",
+            &e,
+            &format!("Préparation refusée : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "prepare_fleet_interrupted",
+            &e.to_string(),
+            "Préparation interrompue",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_accounts_tier_set(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<ModelTierSetRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let model = req.model.trim().to_string();
+        if model.is_empty() || !(1..=3).contains(&req.tier) {
+            return Err("Modèle ou palier (1..3) invalide.".into());
+        }
+        let local_machine = crate::accounts_connect::local_machine_name();
+        let tier_str = req.tier.to_string();
+        let master_res = run_bridget_accounts_on_host(
+            FEDERATION_MASTER,
+            &local_machine,
+            &[
+                "tier-set".into(),
+                "--model".into(),
+                model.clone(),
+                "--tier".into(),
+                tier_str.clone(),
+                "--path".into(),
+                MASTER_ARBITRAGE_PATH.into(),
+            ],
+        )?;
+        // Miroir local.
+        let local_arb = crate::account_yield::default_arbitrage_path();
+        let mut local_file = crate::account_yield::load_arbitrage_file(&local_arb);
+        if let Some(parsed) = crate::account_yield::ModelTier::parse(&tier_str) {
+            local_file.model_tiers.insert(model, parsed);
+            let _ = crate::account_yield::save_arbitrage_file(&local_arb, &local_file);
+        }
+        Ok(master_res)
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "tier_set_failed",
+            &e,
+            &format!("Refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tier_set_interrupted",
+            &e.to_string(),
+            "Mise à jour du palier interrompue",
+        ),
+    }
+}

@@ -263,6 +263,93 @@ pub(crate) fn routing_quota_from_cache_at(
     })
 }
 
+/// Construit les entrées `AccountYieldInput` pour les connexions candidates d'un même `engine`
+/// depuis le cache 0-jeton `usage-quotas.json` (groupées par compte réel).
+pub(crate) fn yield_inputs_for_connections(
+    path: &Path,
+    engine: &str,
+    candidate_connections: &[(String, String, Option<String>)],
+    now: i64,
+) -> Vec<crate::account_yield::AccountYieldInput> {
+    let Some(cache) = load_routing_cache_cached(path) else {
+        return Vec::new();
+    };
+    let target_engine = engine.to_ascii_lowercase();
+    let mut grouped: BTreeMap<String, crate::account_yield::AccountYieldInput> = BTreeMap::new();
+
+    for (cid, machine_id, profile_dir) in candidate_connections {
+        let target_profile = normalized_profile_key(profile_dir.as_deref());
+        let matched = cache.entries.values().find(|entry| {
+            entry.engine.to_ascii_lowercase() == target_engine
+                && (entry.connection_id.as_deref() == Some(cid.as_str())
+                    || (entry.machine_id == *machine_id
+                        && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile))
+        });
+
+        let account_key = matched
+            .and_then(|e| {
+                e.account_email
+                    .as_deref()
+                    .or(e.account_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| cid.clone());
+
+        let slot = grouped.entry(account_key.clone()).or_insert_with(|| {
+            let mut windows = Vec::new();
+            if let Some(e) = matched {
+                for win in e.windows.values() {
+                    if win.observed_at <= 0 || win.observed_at > now + 60 {
+                        continue;
+                    }
+                    let rem = win.used_percent.map(|u| 100u8.saturating_sub(u.min(100))).unwrap_or_else(|| {
+                        if matches!(win.status.as_str(), "rejected" | "rate_limit_reached") {
+                            0
+                        } else {
+                            100
+                        }
+                    });
+                    windows.push(crate::account_yield::YieldWindowSample {
+                        window: win.window.clone(),
+                        pool: None,
+                        remaining_percent: rem,
+                        resets_at: win.resets_at,
+                        status: win.status.clone(),
+                    });
+                }
+            }
+            crate::account_yield::AccountYieldInput {
+                account_key: account_key.clone(),
+                account_label: matched
+                    .and_then(|e| e.account_email.clone())
+                    .unwrap_or_else(|| cid.clone()),
+                account_email: matched.and_then(|e| e.account_email.clone()),
+                connection_ids: Vec::new(),
+                machines: Vec::new(),
+                logged_in: matched.and_then(|e| e.logged_in).unwrap_or(true),
+                enabled: true,
+                plan_type: matched.and_then(|e| e.plan_type.clone()),
+                credits_unlimited: matched.is_some_and(|e| e.credits_unlimited),
+                manual_resets_available: matched.and_then(|e| e.manual_resets_available).unwrap_or(0),
+                manual_reset_expirations: matched
+                    .map(|e| e.manual_reset_expirations.clone())
+                    .unwrap_or_default(),
+                windows,
+            }
+        });
+        if !slot.connection_ids.contains(cid) {
+            slot.connection_ids.push(cid.clone());
+        }
+        if !slot.machines.contains(machine_id) {
+            slot.machines.push(machine_id.clone());
+        }
+    }
+
+    grouped.into_values().collect()
+}
+
 /// Rafraîchit `usage-quotas.json` en arrière-plan (0 jeton LLM, cadence `USAGE_CACHE_TTL_SECS`)
 /// afin que le maître dispose en continu des quotas réels de la flotte pour le routage.
 pub(crate) fn maybe_spawn_background_refresh(registry_path: PathBuf) {
@@ -428,6 +515,8 @@ pub(crate) struct UsageReport {
     pub subscriptions: Vec<SubscriptionQuota>,
     #[serde(default)]
     pub machines: Vec<MachineAccountRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arbitrage: Vec<crate::account_yield::EngineArbitrageRecommendation>,
     pub summary: UsageSummary,
 }
 
@@ -4162,6 +4251,16 @@ pub(crate) fn collect_usage_targeted(
         .count();
     let low_quota_alerts = alerts.len();
 
+    let arb_path = registry_override
+        .map(crate::account_yield::arbitrage_path_for_registry)
+        .unwrap_or_else(crate::account_yield::default_arbitrage_path);
+    let arb_file = crate::account_yield::load_arbitrage_file(&arb_path);
+    let arbitrage = crate::account_yield::recommendations_from_subscriptions(
+        &subscriptions,
+        &arb_file,
+        now,
+    );
+
     Ok(UsageReport {
         generated_at: now,
         cache_ttl_secs: USAGE_CACHE_TTL_SECS,
@@ -4170,6 +4269,7 @@ pub(crate) fn collect_usage_targeted(
         alerts,
         subscriptions,
         machines: machine_rows,
+        arbitrage,
         summary: UsageSummary {
             total_subscriptions,
             with_live_quota,
@@ -4438,6 +4538,27 @@ pub(crate) fn render_terminal(report: &UsageReport) -> String {
         &claude_subs,
     );
     render_vendor(&mut out, "Autres", String::new(), &other_subs);
+
+    let interesting_arb: Vec<_> = report
+        .arbitrage
+        .iter()
+        .filter(|r| r.accounts_count >= 2 || !r.banked_reset_ready_accounts.is_empty())
+        .collect();
+    if !interesting_arb.is_empty() {
+        out.push_str("Arbitrage multi-comptes\n");
+        for r in interesting_arb {
+            let winner = r.recommended_label.as_deref().unwrap_or("aucun");
+            out.push_str(&format!(
+                "  {} ({}) [{}] -> {} : {}\n",
+                r.engine,
+                r.pool_label,
+                r.mode.as_str(),
+                winner,
+                r.reason
+            ));
+        }
+        out.push('\n');
+    }
 
     if !report.machines.is_empty() {
         out.push_str("Machines\n");
@@ -5310,6 +5431,7 @@ mod tests {
             alerts: build_low_quota_alerts(&deduped),
             subscriptions: deduped,
             machines: machine_rows,
+            arbitrage: vec![],
             summary: UsageSummary {
                 total_subscriptions: 1,
                 with_live_quota: 1,
@@ -5620,6 +5742,7 @@ mod tests {
                 detail: None,
             }],
             machines: vec![],
+            arbitrage: vec![],
             summary: UsageSummary {
                 total_subscriptions: 1,
                 with_live_quota: 1,
@@ -5718,6 +5841,7 @@ mod tests {
             alerts: vec![],
             subscriptions: subs,
             machines: vec![],
+            arbitrage: vec![],
             summary: UsageSummary {
                 total_subscriptions: 1,
                 with_live_quota: 1,
