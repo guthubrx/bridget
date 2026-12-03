@@ -236,8 +236,9 @@ fn is_db_backup_name(name: &str) -> bool {
         && (name.ends_with(".bak") || name.ends_with(".bak.zst") || name.ends_with(".bak.gz"))
 }
 
-/// Rotation conservatrice des sauvegardes `bridget.db.before-*.bak{,.zst,.gz}`.
-pub fn rotate_db_backups(namespace_root: &Path, keep: usize) -> usize {
+/// Rotation conservatrice des sauvegardes `bridget.db.before-*.bak{,.zst,.gz}` + compression
+/// opportuniste des anciens `.bak` non compressés lorsque `compress` est activé.
+pub fn rotate_db_backups(namespace_root: &Path, keep: usize, compress: bool) -> usize {
     let keep = keep.max(1);
     let Ok(entries) = fs::read_dir(namespace_root) else {
         return 0;
@@ -262,9 +263,43 @@ pub fn rotate_db_backups(namespace_root: &Path, keep: usize) -> usize {
     }
     backups.sort_by(|a, b| b.1.cmp(&a.1));
     let mut removed = 0usize;
+    let kept: Vec<PathBuf> = backups.iter().take(keep).map(|(p, _)| p.clone()).collect();
     for (path, _) in backups.into_iter().skip(keep) {
         if fs::remove_file(path).is_ok() {
             removed += 1;
+        }
+    }
+    if compress {
+        for path in kept {
+            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".bak")) {
+                let zst_ok = Command::new("zstd")
+                    .args(["-q", "-T0", "-3", "--rm", "-f"])
+                    .arg(&path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if zst_ok {
+                    let mut zst_path = path.as_os_str().to_os_string();
+                    zst_path.push(".zst");
+                    let _ = fs::set_permissions(PathBuf::from(zst_path), fs::Permissions::from_mode(0o600));
+                } else {
+                    let gz_ok = Command::new("gzip")
+                        .args(["-1", "-f"])
+                        .arg(&path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if gz_ok {
+                        let mut gz_path = path.as_os_str().to_os_string();
+                        gz_path.push(".gz");
+                        let _ = fs::set_permissions(PathBuf::from(gz_path), fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
         }
     }
     removed
@@ -346,6 +381,7 @@ pub fn run_db_maintenance(
     let conn = Connection::open(db_path).map_err(|e| format!("db_open_failed: {e}"))?;
     conn.busy_timeout(Duration::from_secs(5))
         .map_err(|e| format!("db_busy_timeout_failed: {e}"))?;
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
 
     let mut report = DbMaintenanceReport {
         ran_at: now,
@@ -374,10 +410,13 @@ pub fn run_db_maintenance(
         report.rows_deleted_deliveries = n as u64;
     }
 
+    // work_submissions est référencé par executions/message_correlations/specialist_requests :
+    // on vide uniquement la colonne volumineuse `message_json` (nullable) afin de préserver
+    // toutes les clés étrangères et identifiants.
     if table_exists(&conn, "work_submissions") {
         let n = conn
             .execute(
-                "DELETE FROM work_submissions WHERE state != 'pending' AND accepted_at > 0 AND accepted_at < ?1",
+                "UPDATE work_submissions SET message_json = NULL WHERE state != 'prepared' AND accepted_at > 0 AND accepted_at < ?1 AND message_json IS NOT NULL",
                 [cutoff],
             )
             .map_err(|e| format!("purge_submissions_failed: {e}"))?;
@@ -435,7 +474,11 @@ pub fn run_db_maintenance(
     }
     drop(conn);
 
-    report.backups_removed = rotate_db_backups(namespace_root, cfg.keep_db_backups as usize);
+    report.backups_removed = rotate_db_backups(
+        namespace_root,
+        cfg.keep_db_backups as usize,
+        cfg.compress_db_backups,
+    );
     report.db_bytes_after = fs::symlink_metadata(db_path).map(|m| m.len()).unwrap_or(0);
     report.reclaimed_bytes = report.db_bytes_before.saturating_sub(report.db_bytes_after);
 
@@ -781,7 +824,8 @@ mod tests {
             r#"
             CREATE TABLE idempotency_records (state TEXT, expires_at INTEGER, payload TEXT);
             CREATE TABLE send_deliveries (phase TEXT, expires_at INTEGER, body TEXT);
-            CREATE TABLE work_submissions (state TEXT, accepted_at INTEGER, body TEXT);
+            CREATE TABLE work_submissions (submission_id TEXT PRIMARY KEY, state TEXT, accepted_at INTEGER, message_json TEXT);
+            CREATE TABLE executions (execution_id TEXT PRIMARY KEY, submission_id TEXT NOT NULL REFERENCES work_submissions(submission_id));
             CREATE TABLE auto_admission_receipts (state TEXT, updated_at INTEGER, task_id TEXT, metadata TEXT);
             CREATE TABLE native_delegations (task_id TEXT, payload TEXT);
             CREATE TABLE ledger (id TEXT, body TEXT);
@@ -802,10 +846,12 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO work_submissions VALUES ('accepted', ?1, 'old'), ('pending', ?1, 'live')",
+            "INSERT INTO work_submissions VALUES ('s-old', 'accepted', ?1, 'old-json'), ('s-prep', 'prepared', ?1, 'live-json')",
             [old],
         )
         .unwrap();
+        conn.execute("INSERT INTO executions VALUES ('e1', 's-old')", [])
+            .unwrap();
         conn.execute(
             "INSERT INTO native_delegations VALUES ('t-old', ?1), ('t-live', ?2)",
             [
