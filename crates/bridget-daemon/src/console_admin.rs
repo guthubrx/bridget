@@ -1415,6 +1415,58 @@ fn fetch_latest_cli_versions(force_refresh: bool) -> BTreeMap<String, String> {
     map
 }
 
+fn classify_ssh_error(raw: &str) -> (&'static str, String) {
+    let cleaned = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))
+        .next_back()
+        .unwrap_or_else(|| raw.trim());
+    let summary: String = cleaned.chars().take(220).collect();
+    let low = raw.to_ascii_lowercase();
+    let kind = if low.contains("permission denied")
+        || low.contains("publickey")
+        || low.contains("authentication failed")
+    {
+        "auth_denied"
+    } else if low.contains("connection refused") {
+        "port_refused"
+    } else if low.contains("timed out")
+        || low.contains("no route to host")
+        || low.contains("network is unreachable")
+        || low.contains("délai dépassé")
+    {
+        "timeout"
+    } else if low.contains("host key verification failed")
+        || low.contains("remote host identification has changed")
+    {
+        "host_key"
+    } else if low.contains("could not resolve hostname") || low.contains("nodename nor servname") {
+        "dns_error"
+    } else {
+        "ssh_error"
+    };
+    (kind, summary)
+}
+
+fn read_local_ssh_pubkey() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let ssh_dir = PathBuf::from(home).join(".ssh");
+    for name in ["id_ed25519.pub", "id_rsa.pub", "id_ecdsa.pub"] {
+        let p = ssh_dir.join(name);
+        if let Ok(content) = fs::read_to_string(&p) {
+            let line = content.lines().map(str::trim).find(|l| !l.is_empty());
+            if let Some(key) = line
+                && (key.starts_with("ssh-") || key.starts_with("ecdsa-sha2-"))
+                && key.len() <= 4096
+            {
+                return Some(key.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn probe_one_machine(
     machine_id: String,
     is_local: bool,
@@ -1429,7 +1481,7 @@ fn probe_one_machine(
             .args(["-lc", script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())
             .and_then(|c| wait_child_bounded(c, PROBE_TIMEOUT_SECS))
@@ -1445,7 +1497,7 @@ fn probe_one_machine(
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())
             .and_then(|mut c| {
@@ -1466,6 +1518,8 @@ fn probe_one_machine(
         .and_then(|m| m.get("port").and_then(|p| p.parse::<u16>().ok()));
 
     let mut reachable = false;
+    let mut ssh_error_kind: Option<&'static str> = None;
+    let mut ssh_error: Option<String> = None;
     let mut os = String::new();
     let mut arch = String::new();
     let mut hostname = String::new();
@@ -1477,65 +1531,81 @@ fn probe_one_machine(
     let mut disk_info: Value = Value::Null;
     let mut clients: Vec<Value> = Vec::new();
 
-    if let Ok(output) = out
-        && output.status.success()
-    {
-        reachable = true;
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            match parts.first().copied() {
-                Some("META") if parts.len() >= 8 => {
-                    os = parts[1].to_string();
-                    arch = parts[2].to_string();
-                    hostname = parts[3].to_string();
-                    bridget_path = parts[4].to_string();
-                    bridget_version = parts[5].to_string();
-                    worker_state = parts[6].to_string();
-                    codex_brew_status = parts[7].to_string();
-                    if parts.len() >= 9 {
-                        macos_keychain_state = parts[8].to_string();
+    match &out {
+        Ok(output) if output.status.success() => {
+            reachable = true;
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                match parts.first().copied() {
+                    Some("META") if parts.len() >= 8 => {
+                        os = parts[1].to_string();
+                        arch = parts[2].to_string();
+                        hostname = parts[3].to_string();
+                        bridget_path = parts[4].to_string();
+                        bridget_version = parts[5].to_string();
+                        worker_state = parts[6].to_string();
+                        codex_brew_status = parts[7].to_string();
+                        if parts.len() >= 9 {
+                            macos_keychain_state = parts[8].to_string();
+                        }
                     }
-                }
-                Some("DISK") if parts.len() >= 3 => {
-                    if let (Ok(total_kb), Ok(avail_kb)) =
-                        (parts[1].trim().parse::<u64>(), parts[2].trim().parse::<u64>())
-                        && total_kb > 0
-                    {
-                        let total_bytes = total_kb.saturating_mul(1024);
-                        let free_bytes = avail_kb.saturating_mul(1024);
-                        let free_pct = ((avail_kb as f64 / total_kb as f64) * 100.0).round() as u8;
-                        disk_info = json!({
-                            "free_bytes": free_bytes,
-                            "total_bytes": total_bytes,
-                            "free_pct": free_pct,
-                            "low_disk": free_pct < 15
-                        });
+                    Some("DISK") if parts.len() >= 3 => {
+                        if let (Ok(total_kb), Ok(avail_kb)) =
+                            (parts[1].trim().parse::<u64>(), parts[2].trim().parse::<u64>())
+                            && total_kb > 0
+                        {
+                            let total_bytes = total_kb.saturating_mul(1024);
+                            let free_bytes = avail_kb.saturating_mul(1024);
+                            let free_pct =
+                                ((avail_kb as f64 / total_kb as f64) * 100.0).round() as u8;
+                            disk_info = json!({
+                                "free_bytes": free_bytes,
+                                "total_bytes": total_bytes,
+                                "free_pct": free_pct,
+                                "low_disk": free_pct < 15
+                            });
+                        }
                     }
-                }
-                Some("CLI") if parts.len() >= 5 => {
-                    let cid = parts[1];
-                    if let Some(cat) = catalog_item(cid) {
-                        let installed = parts[2] == "present";
-                        let version = parts[4].trim();
-                        let latest = latest_versions.get(cat.id).map(String::as_str);
-                        let update_status = compare_cli_version(installed, version, latest);
-                        clients.push(json!({
-                            "id": cat.id,
-                            "label": cat.label,
-                            "binary": cat.binary,
-                            "installed": installed,
-                            "path": parts[3],
-                            "version": version,
-                            "latest_version": latest,
-                            "update_status": update_status,
-                            "install_summary": cat.install_summary,
-                            "update_summary": cat.update_summary,
-                            "login_hint": cat.login_hint,
-                        }));
+                    Some("CLI") if parts.len() >= 5 => {
+                        let cid = parts[1];
+                        if let Some(cat) = catalog_item(cid) {
+                            let installed = parts[2] == "present";
+                            let version = parts[4].trim();
+                            let latest = latest_versions.get(cat.id).map(String::as_str);
+                            let update_status = compare_cli_version(installed, version, latest);
+                            clients.push(json!({
+                                "id": cat.id,
+                                "label": cat.label,
+                                "binary": cat.binary,
+                                "installed": installed,
+                                "path": parts[3],
+                                "version": version,
+                                "latest_version": latest,
+                                "update_status": update_status,
+                                "install_summary": cat.install_summary,
+                                "update_summary": cat.update_summary,
+                                "login_hint": cat.login_hint,
+                            }));
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+            }
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let (kind, msg) = classify_ssh_error(&stderr);
+            ssh_error_kind = Some(kind);
+            if !msg.is_empty() {
+                ssh_error = Some(msg);
+            }
+        }
+        Err(err) => {
+            let (kind, msg) = classify_ssh_error(err);
+            ssh_error_kind = Some(kind);
+            if !msg.is_empty() {
+                ssh_error = Some(msg);
             }
         }
     }
@@ -1613,6 +1683,8 @@ fn probe_one_machine(
         "ssh_hostname": ssh_host,
         "ssh_user": ssh_user,
         "ssh_port": ssh_port,
+        "ssh_error_kind": ssh_error_kind,
+        "ssh_error": ssh_error,
         "os": os,
         "arch": arch,
         "hostname": hostname,
@@ -1737,6 +1809,7 @@ pub(crate) async fn route_api_machines_get(
         json!({
             "local_machine": local_m,
             "local_bridget_version": env!("CARGO_PKG_VERSION"),
+            "local_ssh_pubkey": read_local_ssh_pubkey(),
             "latest_cli_versions": latest_versions,
             "catalog": CLI_CATALOG,
             "machines": machines
@@ -3667,7 +3740,10 @@ pub(crate) async fn route_api_machines_preflight(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("moi");
+                .ok_or_else(|| {
+                    "ssh_user_required : renseignez l'utilisateur SSH de ce serveur (aucun utilisateur par défaut n'est appliqué)."
+                        .to_string()
+                })?;
             let port = crate::fleet_add::detect_ssh_port(host, user, used_port);
             used_port = Some(port);
             upsert_ssh_config_file(
@@ -3684,12 +3760,24 @@ pub(crate) async fn route_api_machines_preflight(
     .await;
     match res {
         Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
-        Ok(Err(e)) => error_response(
-            StatusCode::BAD_REQUEST,
-            "preflight_failed",
-            &e,
-            &format!("Pré-vol impossible : {e}"),
-        ),
+        Ok(Err(e)) => {
+            let code = if e.starts_with("ssh_user_required") {
+                "ssh_user_required"
+            } else {
+                "preflight_failed"
+            };
+            let (kind, summary) = classify_ssh_error(&e);
+            json_with_headers(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": code,
+                    "message": e,
+                    "ssh_error_kind": kind,
+                    "ssh_error": summary,
+                    "ui_state": format!("Test SSH refusé : {e}"),
+                }),
+            )
+        }
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "preflight_interrupted",

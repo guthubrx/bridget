@@ -958,18 +958,31 @@ async function handleVaultAction(machine, action) {
   } catch (e) { showFeedback("err", "✕", e.message); }
 }
 
+function copyTextWithToast(text, okLabel) {
+  if (!text) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(
+      () => showFeedback("ok", "✓", okLabel || "Copié dans le presse-papiers."),
+      () => showFeedback("warn", "▲", text),
+    );
+  } else {
+    showFeedback("warn", "▲", text);
+  }
+}
+
 function handleOpenSshModal(existing) {
   const alias = existing ? existing.machine_id : "";
   const host = existing && existing.ssh_hostname ? existing.ssh_hostname : "";
-  const user = existing && existing.ssh_user ? existing.ssh_user : "moi";
+  const user = existing && existing.ssh_user ? existing.ssh_user : "";
   const port = existing && existing.ssh_port ? existing.ssh_port : 22;
+  const pubkey = (state.machinesData && state.machinesData.local_ssh_pubkey) || "";
   const body = `<p>Ajoute ou met à jour l'entrée dans <code>~/.ssh/config</code> (droits 0600) puis teste immédiatement la connexion SSH.</p>
     <div class="field"><label for="sshAlias">Nom de la machine (alias Bridget)</label><input id="sshAlias" type="text" value="${esc(alias)}" placeholder="ex. macbook-m1, vps-gpu" autocomplete="off" /></div>
     <div class="field-inline">
       <div class="field"><label for="sshHost">Adresse (IP, nom .home ou Tailscale)</label><input id="sshHost" type="text" value="${esc(host)}" placeholder="ex. 192.168.1.51 ou macbook.home" autocomplete="off" /></div>
       <div class="field"><label for="sshPort">Port</label><input id="sshPort" type="number" value="${esc(port)}" min="1" max="65535" /></div>
     </div>
-    <div class="field"><label for="sshUser">Utilisateur SSH</label><input id="sshUser" type="text" value="${esc(user)}" autocomplete="off" /></div>
+    <div class="field"><label for="sshUser">Utilisateur SSH * (obligatoire)</label><input id="sshUser" type="text" value="${esc(user)}" placeholder="ex. francois, ubuntu" required autocomplete="off" /></div>
     <label class="check-line"><input type="checkbox" id="sshIpv4" checked /> Forcer IPv4 (évite les adresses IPv6 obsolètes sur réseau local)</label>
     <div id="sshMsg" class="row-sub"></div>`;
   openModal(existing ? `Configurer SSH · ${alias}` : "Ajouter une machine", body, [
@@ -979,6 +992,15 @@ function handleOpenSshModal(existing) {
       primary: true,
       onClick: async () => {
         const msg = document.getElementById("sshMsg");
+        const userEl = document.getElementById("sshUser");
+        const userVal = (userEl.value || "").trim();
+        if (!userVal) {
+          userEl.classList.add("is-invalid");
+          userEl.focus();
+          msg.textContent = "Renseignez l'utilisateur SSH (aucun utilisateur par défaut).";
+          return;
+        }
+        userEl.classList.remove("is-invalid");
         msg.textContent = "Enregistrement dans ~/.ssh/config et test SSH…";
         try {
           const res = await apiRequest("/api/machines/ssh-add", {
@@ -986,7 +1008,7 @@ function handleOpenSshModal(existing) {
             body: JSON.stringify({
               alias: document.getElementById("sshAlias").value.trim(),
               hostname: document.getElementById("sshHost").value.trim(),
-              user: document.getElementById("sshUser").value.trim(),
+              user: userVal,
               port: Number(document.getElementById("sshPort").value) || 22,
               ipv4_only: document.getElementById("sshIpv4").checked,
               accept_host_key: true,
@@ -995,16 +1017,34 @@ function handleOpenSshModal(existing) {
           if (res.status === "connected") {
             closeModal();
             showFeedback("ok", "✓", res.ui_state);
-            loadMachines();
+            loadMachines(true);
             loadStatus();
           } else {
-            msg.innerHTML = `${esc(res.detail || res.ui_state)}${res.copy_key_hint ? `<div class="cmd-box" style="margin-top:8px"><code>${esc(res.copy_key_hint)}</code></div>` : ""}`;
-            loadMachines();
+            msg.innerHTML = `<div class="ssh-diag-box" style="margin-top:8px">
+              <div class="ssh-diag-title">✕ ${esc(res.ui_state || "Connexion SSH refusée")}</div>
+              ${res.detail ? `<div class="ssh-diag-raw">${esc(res.detail)}</div>` : ""}
+              <div class="ssh-diag-actions">
+                ${pubkey ? `<button class="btn sm" type="button" id="sshModalCopyPub">Copier ma clé publique SSH</button>` : ""}
+                ${res.copy_key_hint ? `<button class="btn sm" type="button" id="sshModalCopyId">Copier ssh-copy-id</button>` : ""}
+              </div>
+            </div>`;
+            const bPub = document.getElementById("sshModalCopyPub");
+            if (bPub) bPub.onclick = () => copyTextWithToast(pubkey, "Clé publique SSH locale copiée.");
+            const bId = document.getElementById("sshModalCopyId");
+            if (bId) bId.onclick = () => copyTextWithToast(res.copy_key_hint, "Commande ssh-copy-id copiée.");
+            loadMachines(true);
           }
         } catch (e) { msg.textContent = e.message; }
       },
     },
   ]);
+  const userElInit = document.getElementById("sshUser");
+  if (userElInit) {
+    userElInit.oninput = () => userElInit.classList.remove("is-invalid");
+    if (existing && !existing.reachable && existing.ssh_error_kind === "auth_denied") {
+      setTimeout(() => { userElInit.focus(); userElInit.select(); }, 40);
+    }
+  }
 }
 
 // Spec 320 : aperçu sans effet, puis retrait/suppression confirmé par le nom exact (supporte serveur sans accès SSH).
@@ -1849,6 +1889,7 @@ function render() {
       onAddServer: () => handleOpenAddServerModal(),
       onEditSsh: (m) => handleOpenSshModal(m),
       onRepair: handleRepairMachine,
+      onCopyText: copyTextWithToast,
       onDeployClient: handleDeployClient,
       onBatchUpdate: handleBatchUpdateClients,
       onRemoveMachine: handleRemoveMachine,
@@ -2145,25 +2186,116 @@ async function handleSteerAgent(to, body) {
 
 let lastInlinePreflight = null;
 
+function validateInlineEnrollForm(form) {
+  const msg = document.getElementById("inlEnrollMsg");
+  const idEl = document.getElementById("inlSrvId");
+  const hostEl = document.getElementById("inlSrvHost");
+  const userEl = document.getElementById("inlSrvUser");
+  if (idEl) idEl.classList.remove("is-invalid");
+  if (hostEl) hostEl.classList.remove("is-invalid");
+  if (userEl) userEl.classList.remove("is-invalid");
+
+  if (!form.id) {
+    if (idEl) { idEl.classList.add("is-invalid"); idEl.focus(); }
+    const txt = "Indiquez d'abord le nom du serveur.";
+    if (msg) msg.textContent = txt;
+    showFeedback("warn", "▲", txt);
+    return false;
+  }
+  if (!form.host) {
+    if (hostEl) { hostEl.classList.add("is-invalid"); hostEl.focus(); }
+    const txt = "Indiquez l'adresse IP ou le domaine du serveur.";
+    if (msg) msg.textContent = txt;
+    showFeedback("warn", "▲", txt);
+    return false;
+  }
+  if (!form.user) {
+    if (userEl) { userEl.classList.add("is-invalid"); userEl.focus(); }
+    const txt = "Renseignez l'utilisateur SSH de ce serveur (aucun utilisateur par défaut).";
+    if (msg) msg.textContent = txt;
+    showFeedback("warn", "▲", txt);
+    return false;
+  }
+  return true;
+}
+
+function renderInlineSshRecovery(box, form, err, allowForceOffline) {
+  if (!box) return;
+  const payload = (err && err.payload) || {};
+  const kind = payload.ssh_error_kind || (String(err?.message || "").toLowerCase().includes("permission denied") ? "auth_denied" : "ssh_error");
+  const raw = payload.ssh_error || (err && err.message) || "Connexion SSH impossible";
+  const port = form.port || 22;
+  const host = form.host || form.id;
+  const copyIdCmd = `ssh-copy-id -p ${port} ${form.user}@${host}`;
+  const pubkey = (state.machinesData && state.machinesData.local_ssh_pubkey) || "";
+
+  let title = `Connexion SSH impossible vers ${form.user}@${host}`;
+  let desc = "Corrigez les paramètres SSH ci-dessous puis relancez le test.";
+  if (kind === "auth_denied") {
+    title = `Accès SSH refusé pour ${form.user}@${host}`;
+    desc = `Le serveur répond sur le port ${port}, mais refuse l'utilisateur « ${form.user} » ou votre clé SSH locale. Vérifiez le nom d'utilisateur ou autorisez votre clé publique sur le serveur.`;
+  } else if (kind === "port_refused") {
+    title = `Port SSH ${port} refusé sur ${host}`;
+    desc = "Le service SSH écoute sur un autre port (ex. 2222) ou n'est pas démarré sur ce serveur.";
+  } else if (kind === "timeout") {
+    title = `Serveur ${host} injoignable (délai dépassé)`;
+    desc = "Vérifiez que la machine est allumée et connectée à Tailscale.";
+  }
+
+  box.className = "ssh-diag-box";
+  box.innerHTML = `<div class="ssh-diag-head"><span class="ssh-diag-title">✕ ${esc(title)}</span></div>
+    <div class="ssh-diag-desc">${esc(desc)}</div>
+    <div class="ssh-diag-raw">${esc(raw)}</div>
+    <div class="ssh-diag-actions">
+      <button class="btn primary sm" type="button" id="inlFixUserBtn">Changer l'utilisateur SSH</button>
+      ${kind === "port_refused" ? `<button class="btn sm" type="button" id="inlFixPortBtn">Changer le port SSH</button>` : ""}
+      ${pubkey ? `<button class="btn sm" type="button" id="inlCopyPubBtn">Copier ma clé publique SSH</button>` : ""}
+      <button class="btn sm" type="button" id="inlCopyIdBtn">Copier ssh-copy-id</button>
+      <button class="btn sm" type="button" id="inlRetryConnBtn">↻ Retester</button>
+      ${allowForceOffline ? `<button class="btn subtle sm" type="button" id="inlForceEnrollBtn">Raccorder quand même (hors ligne)</button>` : ""}
+    </div>`;
+  box.classList.remove("hidden");
+
+  const fixUser = document.getElementById("inlFixUserBtn");
+  if (fixUser) fixUser.onclick = () => {
+    const el = document.getElementById("inlSrvUser");
+    if (el) { el.classList.add("is-invalid"); el.focus(); el.select(); }
+  };
+  const fixPort = document.getElementById("inlFixPortBtn");
+  if (fixPort) fixPort.onclick = () => {
+    const el = document.getElementById("inlSrvPort");
+    if (el) { el.focus(); el.select(); }
+  };
+  const copyPub = document.getElementById("inlCopyPubBtn");
+  if (copyPub) copyPub.onclick = () => copyTextWithToast(pubkey, "Clé publique SSH locale copiée.");
+  const copyId = document.getElementById("inlCopyIdBtn");
+  if (copyId) copyId.onclick = () => copyTextWithToast(copyIdCmd, "Commande ssh-copy-id copiée.");
+  const retryBtn = document.getElementById("inlRetryConnBtn");
+  if (retryBtn) retryBtn.onclick = () => document.getElementById("inlTestConnBtn")?.click();
+  const forceBtn = document.getElementById("inlForceEnrollBtn");
+  if (forceBtn) forceBtn.onclick = () => handleInlineEnroll(form, { forceOffline: true });
+}
+
 async function handleInlinePreflight(form) {
   const msg = document.getElementById("inlEnrollMsg");
   const box = document.getElementById("inlPreflightBox");
-  if (!form.id) { if (msg) msg.textContent = "Indiquez d'abord le nom du serveur."; return null; }
+  if (!validateInlineEnrollForm(form)) return null;
   if (msg) msg.textContent = "Test de connexion SSH et détection des outils...";
   try {
     const pf = await apiRequest("/api/machines/preflight", {
       method: "POST",
       body: JSON.stringify({
         ssh_target: form.id,
-        hostname: form.host || undefined,
-        user: form.user || undefined,
+        hostname: form.host,
+        user: form.user,
         port: form.port || undefined,
         ipv4_only: true,
       }),
     });
-    lastInlinePreflight = { id: form.id, host: form.host || "", pf };
+    lastInlinePreflight = { id: form.id, host: form.host, user: form.user, port: form.port || 22, pf };
     if (box) {
-      box.innerHTML = `<strong>${esc(pf.os)} ${esc(pf.arch)}</strong> · port <code>${esc(pf.detected_port || 22)}</code> · utilisateur <code>${esc(pf.remote_user)}</code> · CLIs : <code>${esc((pf.detected_engines || []).join(", ") || "aucun")}</code> · coffre : ${pf.vault_tool_ready ? "prêt" : "absent"}`;
+      box.className = "preflight-box";
+      box.innerHTML = `<strong>✓ ${esc(pf.os)} ${esc(pf.arch)}</strong> · port <code>${esc(pf.detected_port || 22)}</code> · utilisateur <code>${esc(pf.remote_user)}</code> · CLIs : <code>${esc((pf.detected_engines || []).join(", ") || "aucun")}</code> · coffre : ${pf.vault_tool_ready ? "prêt" : "absent"}`;
       box.classList.remove("hidden");
     }
     if (msg) msg.textContent = `Connexion OK (port ${pf.detected_port || 22}).`;
@@ -2171,35 +2303,45 @@ async function handleInlinePreflight(form) {
     return pf;
   } catch (e) {
     lastInlinePreflight = null;
-    if (box) box.classList.add("hidden");
-    if (msg) msg.textContent = e.message;
+    if (msg) msg.textContent = "Connexion SSH échouée : corrigez ci-dessus avant de raccorder.";
+    renderInlineSshRecovery(box, form, e, false);
     showFeedback("err", "✕", `Test connexion : ${e.message}`);
     return null;
   }
 }
 
-async function handleInlineEnroll(form) {
+async function handleInlineEnroll(form, opts = {}) {
   const msg = document.getElementById("inlEnrollMsg");
-  if (!form.id) { if (msg) msg.textContent = "Indiquez d'abord le nom du serveur."; return; }
-  if (msg) msg.textContent = "Vérification SSH et calcul de l'aperçu...";
+  const box = document.getElementById("inlPreflightBox");
+  if (!validateInlineEnrollForm(form)) return;
+  const forceOffline = Boolean(opts && opts.forceOffline);
+  if (msg) msg.textContent = forceOffline ? "Raccordement hors ligne en cours..." : "Vérification SSH et calcul de l'aperçu...";
   try {
-    let pf = (lastInlinePreflight && lastInlinePreflight.id === form.id && lastInlinePreflight.host === (form.host || ""))
+    let pf = (lastInlinePreflight
+      && lastInlinePreflight.id === form.id
+      && lastInlinePreflight.host === form.host
+      && lastInlinePreflight.user === form.user)
       ? lastInlinePreflight.pf
       : null;
-    if (!pf) {
+    if (!pf && !forceOffline) {
       try {
         pf = await apiRequest("/api/machines/preflight", {
           method: "POST",
           body: JSON.stringify({
             ssh_target: form.id,
-            hostname: form.host || undefined,
-            user: form.user || undefined,
+            hostname: form.host,
+            user: form.user,
             port: form.port || undefined,
             ipv4_only: true,
           }),
         });
-        lastInlinePreflight = { id: form.id, host: form.host || "", pf };
-      } catch {}
+        lastInlinePreflight = { id: form.id, host: form.host, user: form.user, port: form.port || 22, pf };
+      } catch (sshErr) {
+        if (msg) msg.textContent = "Raccordement mis en pause : la connexion SSH a échoué.";
+        renderInlineSshRecovery(box, form, sshErr, true);
+        showFeedback("err", "✕", `Connexion SSH refusée sur ${form.id} : vérifiez les actions proposées.`);
+        return;
+      }
     }
     const isEncrypted = form.security !== "standard";
     const engines = (pf && Array.isArray(pf.detected_engines) && pf.detected_engines.length)
@@ -2208,11 +2350,11 @@ async function handleInlineEnroll(form) {
     const base = {
       machine_id: form.id,
       ssh_host: form.id,
-      ssh_hostname: form.host || undefined,
+      ssh_hostname: form.host,
       ssh_port: form.port || (pf && pf.detected_port) || undefined,
       encrypted_vault: isEncrypted,
       remote_os: (pf && pf.os) || "Linux",
-      remote_user: (pf && pf.remote_user) || form.user || "moi",
+      remote_user: (pf && pf.remote_user) || form.user,
       remote_home: (pf && pf.remote_home) || undefined,
       engines,
     };

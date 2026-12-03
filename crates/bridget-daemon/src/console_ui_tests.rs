@@ -1512,5 +1512,17 @@ async fn spec412_modele_b_backend_features_and_routes() {
     let lay_after = raw_http(port, "GET", "/api/machines/layout", &auth_get, None).await;
     assert!(lay_after.body.contains(r#""positions":{}"#), "{}", lay_after.body);
 
+    // 5) Pré-vol SSH sans utilisateur refusé explicitement (jamais de fallback silencieux sur "moi").
+    let pf_no_user = raw_http(
+        port,
+        "POST",
+        "/api/machines/preflight",
+        &auth_post,
+        Some(r#"{"ssh_target":"serveur-test","hostname":"100.68.151.98","user":""}"#),
+    )
+    .await;
+    assert_eq!(pf_no_user.status, 400, "{}", pf_no_user.body);
+    assert!(pf_no_user.body.contains("ssh_user_required"), "{}", pf_no_user.body);
+
     let _ = fs::remove_dir_all(&dir);
 }

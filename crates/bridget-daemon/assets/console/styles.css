@@ -340,6 +340,24 @@ code, .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, mon
 .disk-bar > span { display: block; height: 100%; border-radius: 99px; background: var(--ok-solid); }
 .disk-bar.warn > span { background: var(--warn-solid); }
 .disk-bar.err > span { background: var(--err-solid); }
+.ssh-diag-box {
+  padding: 12px 14px; border-radius: 8px; border: 1px solid var(--err-border);
+  background: var(--err-bg); display: flex; flex-direction: column; gap: 8px; font-size: 12.5px;
+}
+.ssh-diag-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ssh-diag-title { font-weight: 650; color: var(--err); display: inline-flex; align-items: center; gap: 7px; }
+.ssh-diag-desc { color: var(--text); line-height: 1.45; }
+.ssh-diag-raw {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+  padding: 6px 9px; border-radius: 6px; border: 1px solid var(--err-border);
+  background: color-mix(in srgb, var(--surface) 82%, transparent); color: var(--text-2);
+  word-break: break-word;
+}
+.ssh-diag-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding-top: 2px; }
+.field input.is-invalid, .field select.is-invalid {
+  border-color: var(--err-solid) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--err-solid) 20%, transparent);
+}
 
 .fleet-table-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .fleet-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
