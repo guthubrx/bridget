@@ -734,9 +734,9 @@ pub(crate) fn save_headroom_policy(policy: &HeadroomPolicy) -> Result<(), String
     Ok(())
 }
 
-fn estimate_window_duration_secs(window: &str) -> i64 {
-    let w = window.to_ascii_lowercase();
-    if w.contains("5h") || w.contains("5_hour") || w.contains("session") {
+fn estimate_window_duration_secs(window: &str, label: &str) -> i64 {
+    let w = format!("{window} {label}").to_ascii_lowercase();
+    if w.contains("5h") || w.contains("5_hour") || w.contains("five") || w.contains("session") {
         5 * 3600
     } else if w.contains("day") || w.contains("24h") || w.contains("daily") {
         24 * 3600
@@ -766,7 +766,7 @@ pub(crate) fn compute_headroom_verdict(
         }
         let banked = sub.manual_resets_available.unwrap_or(0);
         for win in &sub.windows {
-            let dur = estimate_window_duration_secs(&win.window);
+            let dur = estimate_window_duration_secs(&win.window, &win.label);
             if dur < 24 * 3600 {
                 // Skip 5h burst windows for multi-day surplus decisions
                 continue;
