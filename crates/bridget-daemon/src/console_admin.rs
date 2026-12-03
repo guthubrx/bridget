@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SSH_CONNECT_TIMEOUT: &str = "4";
-const PROBE_TIMEOUT_SECS: u64 = 10;
+const PROBE_TIMEOUT_SECS: u64 = 20;
 const INSTALL_TIMEOUT_SECS: u64 = 240;
 const CLI_LATEST_CACHE_TTL_SECS: u64 = 900;
 const MAX_DEPLOY_LOG_BYTES: usize = 256 * 1024;
@@ -1280,21 +1280,29 @@ dfline=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $2"\t"$4}')
 if [ -n "$dfline" ]; then
   printf 'DISK\t%s\n' "$dfline"
 fi
+td=$(mktemp -d)
+trap 'rm -rf "$td"' EXIT
+idx=0
 for pair in "claude:claude" "codex:codex" "antigravity:agy" "cursor:cursor-agent" "gemini:gemini"; do
-  cid=${pair%%:*}
-  bin=${pair#*:}
-  p=$(command -v "$bin" 2>/dev/null || true)
-  if [ -n "$p" ]; then
-    v=$("$p" --version 2>/dev/null | head -n 1 | tr '\t\r\n' '   ' || true)
-    if [ -z "$v" ] && [ "$cid" = "cursor" ]; then
-      target=$(readlink "$p" 2>/dev/null || true)
-      [ -n "$target" ] && v=$(basename "$(dirname "$target")" 2>/dev/null || true)
+  idx=$((idx + 1))
+  (
+    cid=${pair%%:*}
+    bin=${pair#*:}
+    p=$(command -v "$bin" 2>/dev/null || true)
+    if [ -n "$p" ]; then
+      v=$("$p" --version 2>/dev/null | head -n 1 | tr '\t\r\n' '   ' || true)
+      if [ -z "$v" ] && [ "$cid" = "cursor" ]; then
+        target=$(readlink "$p" 2>/dev/null || true)
+        [ -n "$target" ] && v=$(basename "$(dirname "$target")" 2>/dev/null || true)
+      fi
+      printf 'CLI\t%s\tpresent\t%s\t%s\n' "$cid" "$p" "$v" > "$td/$idx"
+    else
+      printf 'CLI\t%s\tabsent\t\t\n' "$cid" > "$td/$idx"
     fi
-    printf 'CLI\t%s\tpresent\t%s\t%s\n' "$cid" "$p" "$v"
-  else
-    printf 'CLI\t%s\tabsent\t\t\n' "$cid"
-  fi
+  ) &
 done
+wait
+cat "$td"/* 2>/dev/null || true
 "#
 }
 
