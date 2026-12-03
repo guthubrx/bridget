@@ -1960,6 +1960,255 @@ impl WorkerStore {
         Ok(removed)
     }
 
+    /// Purge automatique sur disque des répertoires extraits devenus obsolètes :
+    /// - vues `commit_view` déjà closes (`closed == true`) après 2 h (compacte d'abord la preuve),
+    /// - worktrees Git propres (`git status --porcelain` vide) de tâches terminées après 4 h
+    ///   (supprime uniquement le checkout `.worktrees/<id>`, sans jamais effacer la branche
+    ///   `bridget/<id>` ni les commits dans `repository/.git`).
+    ///
+    /// Ne modifie jamais le schéma des reçus (`deny_unknown_fields`, compatibilité rollback 100 %),
+    /// ne tient jamais `self.transition` pendant les opérations Git/FS, et borne chaque balayage
+    /// à `max_purges` entrées.
+    pub(crate) fn prune_stale_workspace_checkouts(
+        &self,
+        now: i64,
+        protected_command_ids: &HashSet<String>,
+        protected_task_ids: &HashSet<String>,
+        protected_paths: &HashSet<PathBuf>,
+        skipped_dirty: &mut BTreeMap<PathBuf, Instant>,
+        max_purges: usize,
+    ) -> DiskPurgeReport {
+        const CLOSED_COMMIT_VIEW_DISK_RETENTION_SECS: i64 = 2 * 3600;
+        const CLEAN_WORKTREE_DISK_RETENTION_SECS: i64 = 4 * 3600;
+        const DIRTY_RECHECK_SECS: u64 = 30 * 60;
+
+        let mut report = DiskPurgeReport::default();
+        if max_purges == 0 {
+            return report;
+        }
+
+        let commands = match self.commands() {
+            Ok(cmds) => cmds,
+            Err(_) => return report,
+        };
+        let mut active_command_ids: HashSet<String> = protected_command_ids.clone();
+        let mut active_task_ids: HashSet<String> = protected_task_ids.clone();
+        let mut command_updated_at: BTreeMap<String, i64> = BTreeMap::new();
+        for cmd in &commands {
+            let last_ts = cmd.deadline_at.min(now).max(cmd.updated_at);
+            command_updated_at.insert(cmd.identity.command_id.clone(), last_ts);
+            if !matches!(
+                cmd.phase,
+                WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
+            ) {
+                active_command_ids.insert(cmd.identity.command_id.clone());
+                active_task_ids.insert(cmd.identity.task_id.clone());
+            }
+        }
+
+        let dir = self.root.join("workspaces");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return report;
+        };
+
+        enum Candidate {
+            CommitView {
+                key: String,
+                view_path: PathBuf,
+            },
+            Worktree {
+                toplevel: PathBuf,
+                worktree_path: PathBuf,
+            },
+        }
+
+        let now_instant = Instant::now();
+        skipped_dirty
+            .retain(|_, marked_at| now_instant.saturating_duration_since(*marked_at).as_secs() < DIRTY_RECHECK_SECS);
+
+        let mut candidates = Vec::new();
+        for entry in entries.flatten() {
+            if candidates.len() >= max_purges {
+                break;
+            }
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let receipt_mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let Ok(Some(receipt)) = read_optional::<WorkspacePreparationReceipt>(&path, MAX_METADATA_BYTES) else {
+                continue;
+            };
+            if active_command_ids.contains(&receipt.command.command_id)
+                || active_task_ids.contains(&receipt.command.task_id)
+            {
+                continue;
+            }
+            let Some(record) = receipt.record.as_ref() else {
+                continue;
+            };
+            let last_activity = command_updated_at
+                .get(&receipt.command.command_id)
+                .copied()
+                .unwrap_or(0)
+                .max(receipt_mtime);
+
+            if let Some(view) = receipt.commit_view.as_ref() {
+                if !view.closed || !valid_digest(&view.key) {
+                    continue;
+                }
+                if now.saturating_sub(last_activity) < CLOSED_COMMIT_VIEW_DISK_RETENTION_SECS {
+                    continue;
+                }
+                if !matches!(
+                    record.strategy,
+                    crate::delegation::WorkspaceStrategy::CommitView
+                ) {
+                    continue;
+                }
+                let view_path = PathBuf::from(&record.path);
+                let safe_parent = view_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some(".bridget-commit-views");
+                let safe_name = view_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    == Some(view.key.as_str());
+                if !safe_parent || !safe_name || protected_paths.contains(&view_path) {
+                    continue;
+                }
+                if !fs::symlink_metadata(&view_path).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                candidates.push(Candidate::CommitView {
+                    key: view.key.clone(),
+                    view_path,
+                });
+            } else if matches!(
+                record.strategy,
+                crate::delegation::WorkspaceStrategy::Worktree
+            ) {
+                if record.dirty == Some(true) {
+                    continue;
+                }
+                if now.saturating_sub(last_activity) < CLEAN_WORKTREE_DISK_RETENTION_SECS {
+                    continue;
+                }
+                let toplevel = PathBuf::from(&record.toplevel);
+                let wt_path = PathBuf::from(&record.path);
+                if wt_path.parent() != Some(toplevel.join(".worktrees").as_path()) {
+                    continue;
+                }
+                if protected_paths.contains(&wt_path) || skipped_dirty.contains_key(&wt_path) {
+                    continue;
+                }
+                if !fs::symlink_metadata(&wt_path).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                candidates.push(Candidate::Worktree {
+                    toplevel,
+                    worktree_path: wt_path,
+                });
+            }
+        }
+
+        if candidates.is_empty() {
+            return report;
+        }
+
+        let live_cwds = collect_live_process_cwds();
+        let path_in_use = |target: &Path| {
+            protected_paths.iter().any(|p| p == target || p.starts_with(target))
+                || live_cwds.iter().any(|cwd| cwd == target || cwd.starts_with(target))
+        };
+
+        let mut pruned_repos: BTreeSet<PathBuf> = BTreeSet::new();
+        for candidate in candidates {
+            match candidate {
+                Candidate::CommitView { key, view_path } => {
+                    if path_in_use(&view_path) {
+                        report.skipped_in_use += 1;
+                        continue;
+                    }
+                    // Compacte la preuve en ClosedViewIntent (~400 octets) avant de retirer les fichiers exportés.
+                    if let Ok(view_dir) = self.view_root().canonicalize()
+                        && let Ok(proofs) = crate::workspace_git::ViewProofs::open(&view_dir)
+                    {
+                        let _ = proofs.compact_closed_by_key(&key);
+                    }
+                    if remove_readonly_tree(&view_path).is_ok() {
+                        report.commit_views_removed += 1;
+                    }
+                }
+                Candidate::Worktree {
+                    toplevel,
+                    worktree_path,
+                } => {
+                    if path_in_use(&worktree_path) {
+                        report.skipped_in_use += 1;
+                        continue;
+                    }
+                    let status = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&worktree_path)
+                        .args(["status", "--porcelain=v1", "--untracked-files=normal"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::null())
+                        .output();
+                    match status {
+                        Ok(out) if out.status.success() && out.stdout.iter().all(|b| b.is_ascii_whitespace()) => {}
+                        _ => {
+                            skipped_dirty.insert(worktree_path, now_instant);
+                            report.skipped_dirty += 1;
+                            continue;
+                        }
+                    }
+                    // `git worktree remove --force` supprime uniquement le checkout et ses
+                    // fichiers ignorés (target/, build/) ; la branche bridget/<id> et tous
+                    // ses commits restent intacts dans `<toplevel>/.git`.
+                    let removed = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&toplevel)
+                        .args(["worktree", "remove", "--force"])
+                        .arg(&worktree_path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    if removed.is_ok_and(|s| s.success()) {
+                        report.worktrees_removed += 1;
+                        pruned_repos.insert(toplevel);
+                    }
+                }
+            }
+        }
+        for repo in pruned_repos {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["worktree", "prune"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        report
+    }
+
     fn prune_expired_markers(
         &self,
         now: i64,
@@ -5394,6 +5643,77 @@ struct PendingDeterministicGate {
     correlations: BTreeSet<String>,
 }
 
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiskPurgeReport {
+    pub worktrees_removed: usize,
+    pub commit_views_removed: usize,
+    pub skipped_dirty: usize,
+    pub skipped_in_use: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn collect_live_process_cwds() -> HashSet<PathBuf> {
+    let mut out = HashSet::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(target) = fs::read_link(entry.path().join("cwd")) {
+            out.insert(target);
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn collect_live_process_cwds() -> HashSet<PathBuf> {
+    HashSet::new()
+}
+
+/// Supprime récursivement un arbre éventuellement en lecture seule (`0555`/`0444`,
+/// cas des vues `commit_view`) sans jamais suivre de lien symbolique.
+fn remove_readonly_tree(root: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not_a_directory",
+        ));
+    }
+    let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+    let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
+    while let Some((dir, visited)) = stack.pop() {
+        if visited {
+            fs::remove_dir(&dir)?;
+            continue;
+        }
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        stack.push((dir.clone(), true));
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let child = entry.path();
+            let cmeta = fs::symlink_metadata(&child)?;
+            if cmeta.file_type().is_dir() {
+                let _ = fs::set_permissions(&child, fs::Permissions::from_mode(0o700));
+                stack.push((child, false));
+            } else {
+                if !cmeta.file_type().is_symlink() {
+                    let _ = fs::set_permissions(&child, fs::Permissions::from_mode(0o600));
+                }
+                fs::remove_file(&child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 struct WorkerRuntime {
     config: WorkerRuntimeConfig,
     identity: WorkerIdentity,
@@ -5414,6 +5734,8 @@ struct WorkerRuntime {
     deterministic_gates: BTreeMap<String, PendingDeterministicGate>,
     last_maintenance: Instant,
     last_collection: Instant,
+    last_disk_sweep: Instant,
+    skipped_dirty_worktrees: BTreeMap<PathBuf, Instant>,
     idle_reconciled_seq: Option<u64>,
     idle_collected_seq: Option<u64>,
     cancelled: Arc<Mutex<BTreeSet<String>>>,
@@ -5465,6 +5787,11 @@ impl WorkerRuntime {
             .store
             .view_receipt_for_binding(&binding)
             .map_err(refuse)?;
+        if receipt.commit_view.as_ref().is_some_and(|view| view.closed) {
+            return Ok(WorkerResponseOperation::CommitViewConserved {
+                prepare_digest: prepare_digest.into(),
+            });
+        }
         if receipt.record.is_none() {
             self.store
                 .conserve_unpublished_view(&binding)
@@ -7911,6 +8238,8 @@ impl WorkerRuntime {
             deterministic_gates: BTreeMap::new(),
             last_maintenance: Instant::now() - Duration::from_secs(1),
             last_collection: Instant::now() - Duration::from_secs(10),
+            last_disk_sweep: Instant::now() - Duration::from_secs(60),
+            skipped_dirty_worktrees: BTreeMap::new(),
             idle_reconciled_seq: None,
             idle_collected_seq: None,
             cancelled: Arc::new(Mutex::new(BTreeSet::new())),
@@ -9776,6 +10105,67 @@ impl WorkerRuntime {
             };
             self.last_collection = Instant::now();
         }
+        if self.last_disk_sweep.elapsed() >= Duration::from_secs(60) {
+            let mut protected_commands = HashSet::new();
+            let mut protected_tasks = HashSet::new();
+            let mut protected_paths = HashSet::new();
+            for cmd_id in self.running.keys() {
+                protected_commands.insert(cmd_id.clone());
+            }
+            for prep in self.prepared.values() {
+                protected_commands.insert(prep.command.command_id.clone());
+                protected_tasks.insert(prep.command.task_id.clone());
+                if let Some(p) = prep
+                    .prepared
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| ws.get("path"))
+                    .and_then(|v| v.as_str())
+                {
+                    protected_paths.insert(PathBuf::from(p));
+                }
+            }
+            for held in self.held.values() {
+                protected_commands.insert(held.prepared.command.command_id.clone());
+                protected_tasks.insert(held.prepared.command.task_id.clone());
+                if let Some(p) = held
+                    .prepared
+                    .prepared
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| ws.get("path"))
+                    .and_then(|v| v.as_str())
+                {
+                    protected_paths.insert(PathBuf::from(p));
+                }
+            }
+            for src in self.view_sources.values() {
+                protected_commands.insert(src.binding.command.command_id.clone());
+                protected_tasks.insert(src.binding.command.task_id.clone());
+            }
+            for rep in self.view_reports.values() {
+                protected_commands.insert(rep.binding.command.command_id.clone());
+                protected_tasks.insert(rep.binding.command.task_id.clone());
+            }
+            let purge = self.store.prune_stale_workspace_checkouts(
+                worker_now(),
+                &protected_commands,
+                &protected_tasks,
+                &protected_paths,
+                &mut self.skipped_dirty_worktrees,
+                8,
+            );
+            if purge.worktrees_removed > 0 || purge.commit_views_removed > 0 {
+                eprintln!(
+                    "[bridget-worker] purge disque : {} worktree(s) propres, {} vue(s) commit_view closes liberes (dirty_skips={}, in_use_skips={})",
+                    purge.worktrees_removed,
+                    purge.commit_views_removed,
+                    purge.skipped_dirty,
+                    purge.skipped_in_use
+                );
+            }
+            self.last_disk_sweep = Instant::now();
+        }
         if self.last_resource_refresh.elapsed() >= Duration::from_secs(10) {
             let capacity = self
                 .registry()
@@ -11477,4 +11867,255 @@ fn tool_probe_finds_home_cargo_and_local_bin_and_preserves_multicall_argv0() {
     assert_eq!(overridden[0].state, S::Unusable);
 
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_dirty_and_branch() {
+    let root = std::env::temp_dir().join(format!("b-prune-wt-{}", uuid::Uuid::new_v4()));
+    let store_dir = root.join("store");
+    let repo = root.join("repo");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join(".gitignore"), ".worktrees/\ntarget/\n").unwrap();
+    fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    let base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+    let wt_dir = repo.join(".worktrees");
+    fs::create_dir_all(&wt_dir).unwrap();
+    let wt_clean = wt_dir.join("clean123");
+    let wt_dirty = wt_dir.join("dirty456");
+    git(
+        &repo,
+        &["worktree", "add", "-b", "bridget/clean123", wt_clean.to_str().unwrap()],
+    );
+    git(
+        &repo,
+        &["worktree", "add", "-b", "bridget/dirty456", wt_dirty.to_str().unwrap()],
+    );
+
+    // Worktree propre avec un vrai commit + gros dossier ignore target/.
+    fs::write(wt_clean.join("work.txt"), "committed work\n").unwrap();
+    git(&wt_clean, &["add", "work.txt"]);
+    git(&wt_clean, &["commit", "-m", "feat: travail"]);
+    let committed_sha = git(&wt_clean, &["rev-parse", "HEAD"]);
+    fs::create_dir_all(wt_clean.join("target")).unwrap();
+    fs::write(wt_clean.join("target/artifact.bin"), vec![0u8; 4096]).unwrap();
+
+    // Worktree dirty avec fichier non commite -> doit rester intact.
+    fs::write(wt_dirty.join("uncommitted.txt"), "ne pas perdre\n").unwrap();
+
+    let worker = WorkerIdentity {
+        machine_id: "cartae".into(),
+        worker_id: "worker-cartae".into(),
+        provisioning_revision: 1,
+    };
+    let store = WorkerStore::open(&store_dir, worker.clone()).unwrap();
+    let write_ws = |cmd_id: &str, task_id: &str, branch: &str, path: &Path, head: &str| {
+        let cmd = WorkerCommandIdentity {
+            command_id: cmd_id.into(),
+            task_id: task_id.into(),
+            instance_id: "inst-1".into(),
+            generation: 1,
+        };
+        let receipt = WorkspacePreparationReceipt {
+            version: 1,
+            worker: worker.clone(),
+            command: cmd.clone(),
+            prepare_digest: digest_bytes(cmd_id.as_bytes()),
+            fenced_previous: None,
+            record: Some(crate::delegation::WorkspaceRecord {
+                strategy: crate::delegation::WorkspaceStrategy::Worktree,
+                state: crate::delegation::WorkspaceState::Kept,
+                toplevel: repo.to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                branch: branch.into(),
+                base_commit: base_sha.clone(),
+                head_commit: Some(head.into()),
+                branch_commit: Some(head.into()),
+                head_on_branch: Some(true),
+                commit_count: Some(1),
+                commits: Vec::new(),
+                truncated: false,
+                dirty: Some(false),
+                commit_view: None,
+            }),
+            commit_view: None,
+        };
+        store.persist(&store.workspace_path(&cmd), &receipt).unwrap();
+    };
+    write_ws("cmd-clean", "task-clean", "bridget/clean123", &wt_clean, &committed_sha);
+    write_ws("cmd-dirty", "task-dirty", "bridget/dirty456", &wt_dirty, &base_sha);
+
+    let now = worker_now();
+    let mut skipped_dirty = BTreeMap::new();
+    // Avant 4 h : rien n'est supprime.
+    let early = store.prune_stale_workspace_checkouts(
+        now + 60,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &mut skipped_dirty,
+        8,
+    );
+    assert_eq!(early.worktrees_removed, 0);
+    assert!(wt_clean.exists() && wt_dirty.exists());
+
+    // Apres 4 h : wt_clean est purge (y compris target/), wt_dirty reste intact,
+    // et la branche bridget/clean123 + son commit restent 100 % intacts dans repo/.git.
+    let report = store.prune_stale_workspace_checkouts(
+        now + 5 * 3600,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &mut skipped_dirty,
+        8,
+    );
+    assert_eq!(report.worktrees_removed, 1);
+    assert_eq!(report.skipped_dirty, 1);
+    assert!(!wt_clean.exists(), "worktree propre doit etre retire du disque");
+    assert!(wt_dirty.exists(), "worktree dirty doit rester strictement preserve");
+    assert_eq!(
+        git(&repo, &["rev-parse", "bridget/clean123"]),
+        committed_sha,
+        "la branche et le commit doivent rester intacts dans .git"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(test)]
+#[test]
+fn spec409_prune_stale_commit_view_removes_readonly_tree_and_keeps_open_view() {
+    let root = std::env::temp_dir().join(format!("b-prune-cv-{}", uuid::Uuid::new_v4()));
+    let store_dir = root.join("store");
+    let views_dir = root.join("proj/.bridget-commit-views");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&views_dir).unwrap();
+
+    let worker = WorkerIdentity {
+        machine_id: "cartae".into(),
+        worker_id: "worker-cartae".into(),
+        provisioning_revision: 1,
+    };
+    let store = WorkerStore::open(&store_dir, worker.clone()).unwrap();
+
+    let closed_key = "a".repeat(64);
+    let open_key = "b".repeat(64);
+    let closed_dir = views_dir.join(&closed_key);
+    let open_dir = views_dir.join(&open_key);
+    fs::create_dir_all(closed_dir.join("sub")).unwrap();
+    fs::write(closed_dir.join("sub/file.rs"), "fn main() {}\n").unwrap();
+    // Permissions lecture seule (comme un vrai commit_view exporte).
+    fs::set_permissions(closed_dir.join("sub/file.rs"), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(closed_dir.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&closed_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::create_dir_all(&open_dir).unwrap();
+    fs::write(open_dir.join("file.rs"), "open\n").unwrap();
+
+    let write_cv = |cmd_id: &str, task_id: &str, key: &str, path: &Path, closed: bool| {
+        let cmd = WorkerCommandIdentity {
+            command_id: cmd_id.into(),
+            task_id: task_id.into(),
+            instance_id: "inst-1".into(),
+            generation: 1,
+        };
+        let receipt = WorkspacePreparationReceipt {
+            version: 1,
+            worker: worker.clone(),
+            command: cmd.clone(),
+            prepare_digest: digest_bytes(cmd_id.as_bytes()),
+            fenced_previous: None,
+            record: Some(crate::delegation::WorkspaceRecord {
+                strategy: crate::delegation::WorkspaceStrategy::CommitView,
+                state: if closed {
+                    crate::delegation::WorkspaceState::Kept
+                } else {
+                    crate::delegation::WorkspaceState::Active
+                },
+                toplevel: root.join("proj/repository").to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                branch: String::new(),
+                base_commit: "1".repeat(40),
+                head_commit: Some("1".repeat(40)),
+                branch_commit: None,
+                head_on_branch: None,
+                commit_count: Some(0),
+                commits: Vec::new(),
+                truncated: false,
+                dirty: Some(false),
+                commit_view: None,
+            }),
+            commit_view: Some(ViewReservation {
+                key: key.into(),
+                intent_digest: "c".repeat(64),
+                planning: None,
+                reserved_bytes: 8192,
+                source_marker: None,
+                source_stopped: closed,
+                source_failure: None,
+                source_attempted: true,
+                closed,
+                materialization: None,
+            }),
+        };
+        store.persist(&store.workspace_path(&cmd), &receipt).unwrap();
+    };
+    write_cv("cmd-closed", "task-closed", &closed_key, &closed_dir, true);
+    write_cv("cmd-open", "task-open", &open_key, &open_dir, false);
+
+    let now = worker_now();
+    let mut skipped_dirty = BTreeMap::new();
+    // Avant 2 h : rien n'est retire.
+    let early = store.prune_stale_workspace_checkouts(
+        now + 1800,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &mut skipped_dirty,
+        8,
+    );
+    assert_eq!(early.commit_views_removed, 0);
+    assert!(closed_dir.exists() && open_dir.exists());
+
+    // Apres 2 h : la vue close lecture seule est supprimee, la vue ouverte reste intacte.
+    let report = store.prune_stale_workspace_checkouts(
+        now + 3 * 3600,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &mut skipped_dirty,
+        8,
+    );
+    assert_eq!(report.commit_views_removed, 1);
+    assert!(!closed_dir.exists(), "vue close doit etre purgee meme en 0555/0444");
+    assert!(open_dir.exists(), "vue ouverte doit rester strictement preservee");
+
+    let _ = fs::remove_dir_all(root);
 }
