@@ -152,9 +152,13 @@ function showFeedback(kind, icon, text) {
   document.getElementById("fbClose").onclick = () => bar.classList.add("hidden");
 }
 
-function openModal(title, bodyHtml, footButtons) {
+function openModal(title, bodyHtml, footButtons, opts) {
   document.getElementById("modalTitle").textContent = title;
-  document.getElementById("modalBody").innerHTML = bodyHtml;
+  const bodyEl = document.getElementById("modalBody");
+  bodyEl.innerHTML = bodyHtml;
+  bodyEl.scrollTop = 0;
+  const card = document.querySelector("#modalBackdrop .modal-card");
+  if (card) card.classList.toggle("modal-wide", Boolean(opts && opts.wide));
   const foot = document.getElementById("modalFoot");
   foot.innerHTML = "";
   for (const cfg of footButtons) {
@@ -165,6 +169,7 @@ function openModal(title, bodyHtml, footButtons) {
     btn.onclick = cfg.onClick;
     foot.appendChild(btn);
   }
+  document.body.classList.add("modal-open");
   document.getElementById("modalBackdrop").classList.remove("hidden");
 }
 
@@ -192,6 +197,9 @@ function closeModal() {
     apiRequest("/api/clients/deploy/cancel", { method: "POST", body: JSON.stringify({ job_id: jid }) }).catch(() => {});
   }
   deployCtx.jobId = null;
+  document.body.classList.remove("modal-open");
+  const card = document.querySelector("#modalBackdrop .modal-card");
+  if (card) card.classList.remove("modal-wide");
   document.getElementById("modalBackdrop").classList.add("hidden");
 }
 
@@ -598,39 +606,46 @@ function handleOpenAddServerModal() {
   let preflightData = null;
   let previewData = null;
   let selectedIsSelfOwner = null;
-  const body = `<p>Ajoutez un serveur via Tailscale ou en connexion SSH classique, avec détection automatique du port (22 / 2222) et rechargement à chaud.</p>
-    <div id="addSrvTsWrap" style="margin:4px 0 8px">
-      <div class="row-sub" id="addSrvTsHint">Recherche des machines Tailscale… (optionnel, SSH classique toujours disponible)</div>
+  const body = `<p>Ajoutez un serveur via Tailscale ou en connexion SSH classique, avec détection du port (22 / 2222) et rechargement à chaud.</p>
+    <div id="addSrvTsWrap">
+      <div class="form-sec-note" id="addSrvTsHint">Recherche des machines Tailscale… (optionnel, SSH classique toujours disponible)</div>
       <div id="addSrvTsPeers" class="ts-peers"></div>
     </div>
-    <div class="field-inline">
-      <div class="field"><label for="addSrvId">Nom du serveur (alias)</label><input id="addSrvId" type="text" placeholder="ex. ines, masquiia, vps-client" autocomplete="off" /></div>
-      <div class="field"><label for="addSrvDisp">Libellé affiché (optionnel)</label><input id="addSrvDisp" type="text" placeholder="ex. Inès" autocomplete="off" /></div>
+    <div class="form-sec">
+      <div class="form-sec-head"><span class="form-sec-title">Connexion SSH</span><span class="form-sec-note">Tailscale ou adresse classique</span></div>
+      <div class="field-grid-2">
+        <div class="field"><label for="addSrvId">Nom du serveur (alias)</label><input id="addSrvId" type="text" placeholder="ex. ines, masquiia" autocomplete="off" /></div>
+        <div class="field"><label for="addSrvDisp">Libellé affiché (optionnel)</label><input id="addSrvDisp" type="text" placeholder="ex. Inès" autocomplete="off" /></div>
+      </div>
+      <div class="field-grid-3">
+        <div class="field"><label for="addSrvHost">Adresse IP ou nom d'hôte</label><input id="addSrvHost" type="text" placeholder="ex. 100.68.151.98 ou 192.168.1.55" autocomplete="off" /></div>
+        <div class="field"><label for="addSrvUser">Utilisateur SSH</label><input id="addSrvUser" type="text" placeholder="ex. moi, xavier" autocomplete="off" /></div>
+        <div class="field"><label for="addSrvPort">Port SSH</label><input id="addSrvPort" type="number" placeholder="Auto 22/2222" min="1" max="65535" /></div>
+      </div>
+      <div class="form-actions-row">
+        <button class="btn" type="button" id="addSrvPreflightBtn">Tester SSH &amp; pré-vol</button>
+        <button class="btn subtle" type="button" id="addSrvSshOnlyBtn">SSH seul…</button>
+        <span id="addSrvProbeStatus" class="form-sec-note"></span>
+      </div>
+      <div id="addSrvPreflightBox" class="preflight-box hidden"></div>
     </div>
-    <div class="field-inline">
-      <div class="field"><label for="addSrvHost">Adresse IP ou nom d'hôte (SSH classique ou Tailscale)</label><input id="addSrvHost" type="text" placeholder="ex. 100.68.151.98 ou 192.168.1.55" autocomplete="off" /></div>
-      <div class="field"><label for="addSrvUser">Utilisateur SSH</label><input id="addSrvUser" type="text" placeholder="ex. moi, xavier, ubuntu" autocomplete="off" /></div>
-      <div class="field" style="max-width:130px"><label for="addSrvPort">Port SSH</label><input id="addSrvPort" type="number" placeholder="Auto (22/2222)" min="1" max="65535" /></div>
+    <div class="form-sec">
+      <div class="form-sec-head"><span class="form-sec-title">Compte Unix sur le serveur</span></div>
+      <div class="choice-list">
+        <label class="mode-card"><input type="radio" name="addSrvUnix" value="current" checked /><div><strong>Compte SSH actuel</strong><small>Utilise le compte saisi ci-dessus (aucun sudo requis).</small></div></label>
+        <label class="mode-card" id="addSrvDedLabel"><input type="radio" name="addSrvUnix" value="dedicated" id="addSrvUnixDed" /><div><strong>Compte Unix dédié (droits 0700)</strong><small>Isole vos fichiers dans un compte Linux séparé (nécessite sudo sans mot de passe).</small><div class="choice-sub-input"><input id="addSrvDedUser" type="text" value="bridget_francois" placeholder="ex. bridget_francois" aria-label="Nom du compte Unix dédié" /></div></div></label>
+      </div>
+      <div id="addSrvSudoNote" class="form-sec-note"></div>
     </div>
-    <div style="display:flex;gap:8px;align-items:center;margin:6px 0">
-      <button class="btn" type="button" id="addSrvPreflightBtn">1. Tester SSH &amp; pré-vol</button>
-      <button class="btn subtle" type="button" id="addSrvSshOnlyBtn">SSH seul…</button>
-      <span id="addSrvProbeStatus" class="row-sub"></span>
-    </div>
-    <div id="addSrvPreflightBox" class="preflight-box hidden"></div>
-    <div class="axis-box">
-      <div class="axis-title">A. Compte Unix sur le serveur</div>
-      <label class="mode-card"><input type="radio" name="addSrvUnix" value="current" checked /><div><strong>Compte SSH actuel</strong><small>Utilise le compte saisi ci-dessus (aucun sudo requis).</small></div></label>
-      <label class="mode-card" id="addSrvDedLabel"><input type="radio" name="addSrvUnix" value="dedicated" id="addSrvUnixDed" /><div><strong>Compte Unix dédié (droits 0700)</strong><small>Isole vos fichiers dans un compte Linux séparé (nécessite sudo sans mot de passe). <input id="addSrvDedUser" type="text" value="bridget_francois" placeholder="ex. bridget_francois" style="width:165px;margin-top:4px;padding:3px 6px" /></small></div></label>
-      <div id="addSrvSudoNote" class="row-sub"></div>
-    </div>
-    <div class="axis-box">
-      <div class="axis-title">B. Protection des skills et conversations (combinable librement avec A)</div>
-      <label class="mode-card"><input type="radio" name="addSrvProt" value="standard" /><div><strong>Standard dans $HOME</strong><small>Profils classiques (~/.claude, ~/.codex). Adapté à vos propres machines.</small></div></label>
-      <label class="mode-card"><input type="radio" name="addSrvProt" value="encrypted" checked /><div><strong>Protégé (skills en RAM /dev/shm + coffre disque chiffré)</strong><small>Skills filtrés en RAM et conversations dans un coffre gocryptfs/hdiutil (clé gardée sur cartae uniquement, zéro impact sur ~/.claude et ~/.codex existants). Pendant l'exécution, les données actives sont en clair en RAM.</small></div></label>
+    <div class="form-sec">
+      <div class="form-sec-head"><span class="form-sec-title">Protection des skills et conversations</span><span class="form-sec-note">Combinable avec le compte Unix</span></div>
+      <div class="choice-list">
+        <label class="mode-card"><input type="radio" name="addSrvProt" value="standard" /><div><strong>Standard dans $HOME</strong><small>Profils classiques (~/.claude, ~/.codex). Adapté à vos propres machines.</small></div></label>
+        <label class="mode-card"><input type="radio" name="addSrvProt" value="encrypted" checked /><div><strong>Protégé (skills en RAM /dev/shm + coffre chiffré)</strong><small>Skills filtrés en RAM et conversations dans un coffre gocryptfs/hdiutil (clé gardée uniquement sur cartae, aucun impact sur ~/.claude et ~/.codex existants). Données actives en clair en RAM pendant l'exécution.</small></div></label>
+      </div>
     </div>
     <div id="addSrvPreviewBox" class="preflight-box hidden"></div>
-    <div id="addSrvMsg" class="row-sub"></div>`;
+    <div id="addSrvMsg" class="form-sec-note"></div>`;
 
   const isEncrypted = () => {
     const el = document.querySelector('input[name="addSrvProt"]:checked');
@@ -667,10 +682,10 @@ function handleOpenAddServerModal() {
     return p;
   };
 
-  openModal("Ajouter un serveur (Spec 322)", body, [
+  openModal("Ajouter un serveur", body, [
     { label: "Annuler", onClick: closeModal },
     {
-      label: "2. Aperçu avant ajout",
+      label: "Aperçu avant ajout",
       onClick: async () => {
         const msg = document.getElementById("addSrvMsg");
         const box = document.getElementById("addSrvPreviewBox");
@@ -682,17 +697,18 @@ function handleOpenAddServerModal() {
           const vp = pl.vault_paths ? `<br><strong>Coffre chiffré :</strong> <code>${esc(pl.vault_paths.cipher)}</code> · <strong>Skills RAM :</strong> <code>${esc(pl.vault_paths.skills_ram)}</code>` : "";
           box.innerHTML = `<strong>Aperçu validé</strong> · ${esc(pl.mode_label || pl.mode)}${ded} · agents : <code>${esc((pl.allowed_agent_types || []).join(", "))}</code>${vp}<br><span class="row-sub">Empreinte registre : <code>${esc((previewData.registry_sha256 || "").slice(0, 16))}…</code></span>`;
           box.classList.remove("hidden");
+          box.scrollIntoView({ behavior: "smooth", block: "nearest" });
           msg.textContent = "Prêt à appliquer (avec rechargement à chaud automatique).";
         } catch (e) { previewData = null; box.classList.add("hidden"); msg.textContent = e.message; }
       },
     },
     {
-      label: "3. Ajouter et recharger à chaud",
+      label: "Ajouter et recharger",
       primary: true,
       onClick: async () => {
         const msg = document.getElementById("addSrvMsg");
         if (!previewData || !previewData.registry_sha256) {
-          msg.textContent = "Cliquez d'abord sur « 2. Aperçu avant ajout » pour verrouiller l'empreinte du registre.";
+          msg.textContent = "Cliquez d'abord sur « Aperçu avant ajout » pour verrouiller l'empreinte du registre.";
           return;
         }
         msg.textContent = "Ajout atomique dans agents.json et rechargement à chaud…";
@@ -707,10 +723,17 @@ function handleOpenAddServerModal() {
         } catch (e) { msg.textContent = e.message; }
       },
     },
-  ]);
+  ], { wide: true });
 
   document.getElementById("addSrvSshOnlyBtn").onclick = () => { closeModal(); handleOpenSshModal(null); };
   document.getElementById("addSrvHost").oninput = () => { selectedIsSelfOwner = null; };
+  const dedInputInit = document.getElementById("addSrvDedUser");
+  if (dedInputInit) {
+    dedInputInit.onfocus = () => {
+      const r = document.getElementById("addSrvUnixDed");
+      if (r && !r.disabled) r.checked = true;
+    };
+  }
 
   (async () => {
     const hint = document.getElementById("addSrvTsHint");
@@ -725,10 +748,10 @@ function handleOpenAddServerModal() {
       }
       hint.textContent = "Machines Tailscale détectées (cliquez pour pré-remplir, ou saisissez une connexion SSH classique) :";
       peersEl.innerHTML = peers.map((p, idx) => {
-        const dot = p.online ? "●" : "○";
+        const dot = `<span class="ts-dot ${p.online ? "on" : "off"}" aria-hidden="true"></span>`;
         const tag = p.already_in_federation ? "Déjà fédéré" : (p.is_self_owner ? "À vous" : "Tiers");
         const cls = p.already_in_federation ? "ts-chip is-fed" : "ts-chip";
-        return `<button type="button" class="${cls}" data-ts-idx="${idx}" title="${esc(p.owner_login || "")} · ${esc(p.ipv4)}">${dot} <strong>${esc(p.hostname)}</strong> <span class="ts-tag">${esc(tag)}</span></button>`;
+        return `<button type="button" class="${cls}" data-ts-idx="${idx}" title="${esc(p.owner_login || "")} · ${esc(p.ipv4)}">${dot}<strong>${esc(p.hostname)}</strong><span class="ts-tag">${esc(tag)}</span></button>`;
       }).join("");
       peersEl.querySelectorAll("[data-ts-idx]").forEach((btn) => {
         btn.onclick = () => {
