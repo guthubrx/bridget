@@ -38,6 +38,8 @@ pub struct Store {
     conn: Connection,
 }
 
+const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
 impl Store {
     pub(crate) fn observation_snapshot(&self) -> Result<Vec<u8>, StoreError> {
         use rusqlite::OptionalExtension;
@@ -85,6 +87,9 @@ impl Store {
         // version future est refusée sans que son en-tête soit touché.
         crate::store_schema::validate(&conn).map_err(StoreError::Schema)?;
         Self::ensure_wal(&conn)?;
+        let _ = conn.execute_batch(&format!(
+            "PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES};"
+        ));
         Self::init_schema(&conn)?;
         Ok(Store { conn })
     }
@@ -128,12 +133,15 @@ impl Store {
         &self.conn
     }
 
-    /// Entretien SQLite non bloquant : checkpoint WAL passif, récupération
-    /// incrémentale de pages libres si active, et statistiques du planificateur.
+    /// Entretien SQLite non bloquant : borne la taille du journal WAL (64 Mio),
+    /// tente un checkpoint tronquant si aucun lecteur ne bloque, puis optimise.
     pub fn maintain_storage(&self) {
-        if let Err(error) = self.conn.execute_batch(
-            "PRAGMA wal_checkpoint(PASSIVE); PRAGMA incremental_vacuum(256); PRAGMA optimize;",
-        ) {
+        if let Err(error) = self.conn.execute_batch(&format!(
+            "PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}; \
+             PRAGMA wal_checkpoint(TRUNCATE); \
+             PRAGMA incremental_vacuum(256); \
+             PRAGMA optimize;"
+        )) {
             log::warn!("entretien: maintenance SQLite ignorée : {error}");
         }
     }

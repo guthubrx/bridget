@@ -2274,6 +2274,7 @@ impl WorkerStore {
                 cfg.salvage_ref_retention_days,
             );
         }
+        let _ = crate::disk_maintenance::trim_federation_logs_default();
         report
     }
 
