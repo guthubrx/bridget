@@ -103,13 +103,15 @@ federation_label() {
 }
 
 federation_hash() {
+  local out
   if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
+    out=$(shasum -a 256 "$1") || return 1
   elif command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
+    out=$(sha256sum "$1") || return 1
   else
     federation_fail "outil SHA-256 absent"
   fi
+  printf '%s\n' "${out%% *}"
 }
 
 federation_owned_safe_dir() {
@@ -442,7 +444,7 @@ federation_stream_run() {
     ctl_path="$install_dir/m${slot}.sock"
     # OpenSSH applique la première occurrence d'une option : placer ControlMaster avant ssh_args.
     if (( ${#ctl_path} <= 100 )); then
-      stream_ssh_args=(-o ControlMaster=auto -o "ControlPath=$ctl_path" -o ControlPersist=120 "${ssh_args[@]}")
+      stream_ssh_args=(-o ControlMaster=auto -o "ControlPath=$ctl_path" -o ControlPersist=600 "${ssh_args[@]}")
     fi
   fi
   exec ssh "${stream_ssh_args[@]}" "$target" "exec env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin socat STDIO 'UNIX-CONNECT:$remote_socket'"

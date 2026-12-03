@@ -17864,9 +17864,9 @@ fn handle_wrapper_message_with_peer(
     }
 }
 
-/// Statut du daemon — interroge le daemon via la socket locale.
+/// Statut du daemon : interroge le daemon via la socket locale (ou fédérée).
 pub fn get_status(config: &DaemonConfig) -> Result<DaemonStatus, String> {
-    get_status_until(config, std::time::Instant::now() + Duration::from_secs(10))
+    get_status_until(config, std::time::Instant::now() + Duration::from_secs(12))
 }
 
 fn get_status_until(
@@ -17934,7 +17934,7 @@ fn get_status_until(
 }
 
 const BUILD_ID_PROBE_IDENTITY: &str = "bridget-status-build-id";
-const DAEMON_IDENTITY_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const DAEMON_IDENTITY_READ_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn build_id_probe_issuer_scope() -> String {
     crate::communication::issuer_scope(BUILD_ID_PROBE_IDENTITY)
@@ -18272,7 +18272,10 @@ fn read_identity_line(
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
         ) {
             format!(
-                "identité du daemon indisponible: délai de lecture de {} s dépassé pendant {phase}",
+                "identité du daemon indisponible: délai de lecture de {} s dépassé pendant {phase} \
+                 (portée: cette sonde locale ; le daemon distant n'est pas prouvé arrêté. \
+                 Action: vérifier la charge locale ou le tunnel SSH fédéré puis relancer la sonde ; \
+                 les autres travaux indépendants autorisés peuvent continuer)",
                 DAEMON_IDENTITY_READ_TIMEOUT.as_secs()
             )
         } else {

@@ -387,3 +387,30 @@ fn agent_list_vide_confirme_inventaire_disponible() {
     );
     assert!(status.agents.is_empty());
 }
+
+#[test]
+fn sonde_identite_tolere_un_tunnel_federe_lent_au_dela_de_2s() {
+    let path = std::env::temp_dir().join(format!("bridget-slow-tunnel-{}.sock", uuid::Uuid::new_v4()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let thread_path = path.clone();
+    let handle = std::thread::spawn(move || {
+        let (first, _) = listener.accept().unwrap();
+        // Simule un tunnel SSH fédéré sous charge locale (> 2 s avant RoleAccepted).
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        drop(serve_daemon_identity_at(
+            first,
+            "cartae",
+            "/home/moi/.cache/bridget-core/bridget.db",
+        ));
+    });
+    let identity = super::daemon_identity(&path)
+        .expect("un tunnel fédéré répondant en 2,3 s doit aboutir avec le délai de 6 s")
+        .expect("identité attendue");
+    handle.join().unwrap();
+    let _ = std::fs::remove_file(thread_path);
+    assert_eq!(identity.host.as_deref(), Some("cartae"));
+    assert_eq!(
+        identity.db_path.as_deref(),
+        Some("/home/moi/.cache/bridget-core/bridget.db")
+    );
+}

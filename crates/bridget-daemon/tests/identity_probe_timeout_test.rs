@@ -7,6 +7,7 @@
 use bridget_transport::protocol::{ConnectionRole, WrapperToDaemon, decode};
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -15,14 +16,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const CLIENT_DEADLINE: Duration = Duration::from_secs(4);
+const CLIENT_DEADLINE: Duration = Duration::from_secs(9);
 const CHILD_STOP_DEADLINE: Duration = Duration::from_secs(2);
 
 struct FixtureRoot(PathBuf);
 
 impl FixtureRoot {
     fn new() -> Self {
-        let root = PathBuf::from(format!("/tmp/bg51-{}", Uuid::new_v4()));
+        let base = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let root = base.join(format!("bg51-{}", Uuid::new_v4()));
         bridget_daemon::environment::Namespace::resolve(
             Some(root.join("state")),
             None,
@@ -110,6 +112,8 @@ struct SilentPeer {
 impl SilentPeer {
     fn start(socket: &Path) -> (Self, mpsc::Receiver<WrapperToDaemon>) {
         let listener = UnixListener::bind(socket).expect("lier la socket muette");
+        fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
+            .expect("rendre la socket muette privée");
         listener.set_nonblocking(true).unwrap();
         let (observed_tx, observed_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel();
@@ -260,6 +264,14 @@ fn pair_accepte_et_muet_rend_l_identite_indisponible_sans_seconde_connexion() {
     assert!(
         stderr.contains("délai de lecture"),
         "le délai dépassé doit être nommé: {stderr}"
+    );
+    assert!(
+        stderr.contains("portée: cette sonde locale"),
+        "la portée locale doit être précisée: {stderr}"
+    );
+    assert!(
+        stderr.contains("relancer la sonde"),
+        "l'action de reprise doit être indiquée: {stderr}"
     );
     assert_eq!(
         connections, 1,
