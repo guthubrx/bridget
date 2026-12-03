@@ -763,6 +763,8 @@ fn commit_view_brief_refs_materializes_local_files_readonly_and_blocks_sensitive
     assert!(note.contains("garde de sécurité"), "{note}");
     assert!(note.contains("symlink-doc"), "{note}");
     assert!(note.contains("autre-serveur"), "{note}");
+    assert!(note.contains("machine d'exécution `monordinateur`"), "{note}");
+    assert!(note.contains("machine_id=\"autre-serveur\""), "{note}");
 
     // Hors commit_view (absence de `.bridget-commit-view.json`), aucune copie n'a lieu.
     let non_view = root.join("non-view");
