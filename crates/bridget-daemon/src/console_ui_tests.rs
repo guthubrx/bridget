@@ -1302,6 +1302,11 @@ async fn spec322_console_routes_require_auth_and_ui_exposes_controls() {
     assert!(VIEW_MACHINES_JS.contains("reloadRegistryBtn"));
     assert!(VIEW_MACHINES_JS.contains("data-vault-action"));
     assert!(VIEW_MACHINES_JS.contains("data-install-worker"));
+    assert!(VIEW_SETTINGS_JS.contains("saveDiskMaintBtn"));
+    assert!(VIEW_SETTINGS_JS.contains("runDiskMaintBtn"));
+    assert!(APP_JS.contains("/api/maintenance/status"));
+    assert!(APP_JS.contains("/api/maintenance/config"));
+    assert!(APP_JS.contains("/api/maintenance/run"));
 
     let dir = std::env::temp_dir().join(format!("bridget-c322-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
@@ -1314,12 +1319,14 @@ async fn spec322_console_routes_require_auth_and_ui_exposes_controls() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let ts_res = raw_http(port, "GET", "/api/machines/tailscale-peers", &[], None).await;
-    assert!(
-        ts_res.status == 401 || ts_res.status == 403,
-        "route /api/machines/tailscale-peers doit exiger l'authentification privée (reçu {})",
-        ts_res.status
-    );
+    for get_path in ["/api/machines/tailscale-peers", "/api/maintenance/status"] {
+        let get_res = raw_http(port, "GET", get_path, &[], None).await;
+        assert!(
+            get_res.status == 401 || get_res.status == 403,
+            "route {get_path} doit exiger l'authentification privée (reçu {})",
+            get_res.status
+        );
+    }
 
     for (path, body) in [
         ("/api/machines/preflight", r#"{"ssh_target":"vps"}"#),
@@ -1328,6 +1335,8 @@ async fn spec322_console_routes_require_auth_and_ui_exposes_controls() {
         ("/api/machines/install-worker", r#"{"machine_id":"vps"}"#),
         ("/api/machines/vault", r#"{"machine_id":"vps","action":"status"}"#),
         ("/api/registry/reload", r#"{}"#),
+        ("/api/maintenance/config", r#"{"enabled":true}"#),
+        ("/api/maintenance/run", r#"{}"#),
     ] {
         let res = raw_http(port, "POST", path, &[("Content-Type", "application/json")], Some(body)).await;
         assert!(

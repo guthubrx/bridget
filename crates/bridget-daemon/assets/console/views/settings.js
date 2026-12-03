@@ -17,11 +17,14 @@ export function renderSettingsView(ctx) {
   const {
     data,
     updatesData,
+    maintenanceData,
     themePref,
     resolvedTheme,
     onSetTheme,
     onSaveAutomanaged,
     onSyncFleet,
+    onSaveMaintenance,
+    onRunMaintenance,
     onRoutingPreview,
     onUpdatesGlobal,
     onUpdatesHostMode,
@@ -273,8 +276,60 @@ export function renderSettingsView(ctx) {
     </section>`;
   }
 
-  root.innerHTML = appearanceHtml + fleetUpdatesHtml + autoHtml + routingHtml + macHelpHtml;
+  const fmtBytes = (b) => {
+    const n = Number(b || 0);
+    if (n >= 1073741824) return `${(n / 1073741824).toFixed(1)} Go`;
+    if (n >= 1048576) return `${(n / 1048576).toFixed(0)} Mo`;
+    return `${Math.round(n / 1024)} Ko`;
+  };
+  let maintHtml = "";
+  if (maintenanceData && maintenanceData.config) {
+    const mc = maintenanceData.config;
+    const ms = maintenanceData.state || {};
+    const fp = maintenanceData.footprint || {};
+    const pct = Number(fp.disk_used_pct || 0);
+    const pillCls = pct >= 90 ? "err" : (pct >= 80 ? "warn" : "ok");
+    maintHtml = `<section class="settings-card">
+      <div class="machine-head">
+        <div class="machine-title">
+          <h2>Auto-maintenance disque &amp; base de données</h2>
+          <span class="machine-meta">Dernière purge base : ${esc(formatTs(ms.last_run_at))}${ms.last_rows_deleted ? ` (${esc(ms.last_rows_deleted)} lignes)` : ""}</span>
+        </div>
+        <div class="badges">
+          <span class="status-pill ${pillCls}"><span>${esc(fmtBytes(fp.disk_free_bytes))} libres (${pct} %)</span></span>
+          <button class="btn" type="button" id="runDiskMaintBtn">Purger &amp; compacter</button>
+        </div>
+      </div>
+      <div class="row-sub" style="margin:0 0 10px">
+        Projets : <strong>${esc(fmtBytes(fp.projects_bytes))}</strong> · Base <code>bridget.db</code> : <strong>${esc(fmtBytes(fp.bridget_db_bytes))}</strong> · Sauvegardes (${esc(fp.db_backups_count || 0)}) : <strong>${esc(fmtBytes(fp.db_backups_bytes))}</strong> · Store worker : <strong>${esc(fmtBytes(fp.worker_store_bytes))}</strong> · Archives : <strong>${esc(fmtBytes(fp.maintenance_bytes))}</strong>
+      </div>
+      <div class="settings-list">
+        <label class="setting-row"><div><div class="row-label">Auto-maintenance disque activée (0 jeton IA)</div><div class="row-sub">Purge auto des vues de lecture, worktrees propres, sauvetage <code>refs/bridget-salvage</code> des worktrees non commités, purge <code>bridget.db</code> + <code>VACUUM</code>.</div></div><input type="checkbox" id="optDiskEnabled" ${mc.enabled ? "checked" : ""} /></label>
+        <div class="setting-row"><div><div class="row-label">Vues lecture / worktrees propres / sauvetage sales (heures)</div><div class="row-sub">Délais avant retrait disque : vues lecture, worktrees propres, puis sauvetage Git sans perte des worktrees sales.</div></div><div style="display:flex;gap:6px"><input id="optCvHrs" type="number" min="1" max="720" value="${esc(mc.commit_view_retention_hours)}" style="width:62px" title="Vues commit_view (h)" /><input id="optWtHrs" type="number" min="1" max="720" value="${esc(mc.clean_worktree_retention_hours)}" style="width:62px" title="Worktrees propres (h)" /><input id="optDirtyHrs" type="number" min="1" max="720" value="${esc(mc.dirty_worktree_salvage_hours)}" style="width:62px" title="Sauvetage worktrees sales (h)" /></div></div>
+        <div class="setting-row"><div><div class="row-label">Rétention sauvetages Git (j) / base <code>bridget.db</code> (j) / sauvegardes max</div><div class="row-sub">Expiration des références <code>refs/bridget-salvage/*</code>, rétention des lignes expirées SQLite et nombre de sauvegardes compressées.</div></div><div style="display:flex;gap:6px"><input id="optSalvDays" type="number" min="1" max="365" value="${esc(mc.salvage_ref_retention_days)}" style="width:62px" title="Références salvage (j)" /><input id="optDbDays" type="number" min="3" max="365" value="${esc(mc.db_retention_days)}" style="width:62px" title="Rétention bridget.db (j)" /><input id="optKeepBak" type="number" min="1" max="10" value="${esc(mc.keep_db_backups)}" style="width:54px" title="Sauvegardes max" /></div></div>
+      </div>
+      <div class="settings-foot"><button class="btn primary" type="button" id="saveDiskMaintBtn">Enregistrer l'auto-maintenance</button></div>
+    </section>`;
+  }
+
+  root.innerHTML = appearanceHtml + fleetUpdatesHtml + autoHtml + maintHtml + routingHtml + macHelpHtml;
   bindTheme();
+
+  const saveDiskBtn = document.getElementById("saveDiskMaintBtn");
+  if (saveDiskBtn && onSaveMaintenance) {
+    saveDiskBtn.onclick = () => onSaveMaintenance({
+      ...(maintenanceData && maintenanceData.config ? maintenanceData.config : {}),
+      enabled: document.getElementById("optDiskEnabled").checked,
+      commit_view_retention_hours: Number(document.getElementById("optCvHrs").value) || 2,
+      clean_worktree_retention_hours: Number(document.getElementById("optWtHrs").value) || 4,
+      dirty_worktree_salvage_hours: Number(document.getElementById("optDirtyHrs").value) || 48,
+      salvage_ref_retention_days: Number(document.getElementById("optSalvDays").value) || 30,
+      db_retention_days: Number(document.getElementById("optDbDays").value) || 30,
+      keep_db_backups: Number(document.getElementById("optKeepBak").value) || 3,
+    });
+  }
+  const runDiskBtn = document.getElementById("runDiskMaintBtn");
+  if (runDiskBtn && onRunMaintenance) runDiskBtn.onclick = () => onRunMaintenance();
 
   const fleetDefaultCb = document.getElementById("optFleetAutoDefault");
   if (fleetDefaultCb) {

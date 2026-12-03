@@ -1433,6 +1433,18 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             post(crate::console_admin::route_api_registry_reload),
         )
         .route(
+            "/api/maintenance/status",
+            get(crate::console_admin::route_api_maintenance_status),
+        )
+        .route(
+            "/api/maintenance/config",
+            post(crate::console_admin::route_api_maintenance_config),
+        )
+        .route(
+            "/api/maintenance/run",
+            post(crate::console_admin::route_api_maintenance_run),
+        )
+        .route(
             "/api/clients/deploy",
             post(crate::console_admin::route_api_clients_deploy),
         )

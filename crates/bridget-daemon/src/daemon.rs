@@ -6872,6 +6872,50 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
         warn!("ramasse-copies: thread détaché impossible: {error}");
     }
 
+    // Auto-maintenance périodique de bridget.db (purge expirés + rotation sauvegardes + VACUUM).
+    let maint_root = state_root.to_path_buf();
+    let maint_db = config.db_path.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("disk-maintenance".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(300));
+            loop {
+                let cfg = crate::disk_maintenance::DiskMaintenanceConfig::load(&maint_root);
+                if cfg.enabled {
+                    let st = crate::disk_maintenance::DiskMaintenanceState::load(&maint_root);
+                    let now = unix_timestamp();
+                    let interval = i64::from(cfg.db_sweep_interval_hours) * 3600;
+                    let due = st
+                        .last_run_at
+                        .is_none_or(|last| now.saturating_sub(last) >= interval);
+                    if due {
+                        match crate::disk_maintenance::run_db_maintenance(
+                            &maint_root,
+                            &maint_db,
+                            &cfg,
+                            false,
+                        ) {
+                            Ok(rep) => {
+                                info!(
+                                    "disk-maintenance: {} lignes purgees, {} -> {} octets (vacuum={}, backups_retires={})",
+                                    rep.total_rows_deleted,
+                                    rep.db_bytes_before,
+                                    rep.db_bytes_after,
+                                    rep.vacuum_ran,
+                                    rep.backups_removed
+                                );
+                            }
+                            Err(e) => warn!("disk-maintenance: echec cycle auto: {e}"),
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(900));
+            }
+        })
+    {
+        warn!("disk-maintenance: thread détaché impossible: {error}");
+    }
+
     let fleet = state.lock().recover_poison().fleet.clone();
     #[cfg(any(test, feature = "test-support"))]
     let executable_override =

@@ -470,6 +470,13 @@ fn run_with_args(args: Vec<String>) {
                 crate::cli_table::exit(1);
             }
         },
+        "maintenance" => match crate::disk_maintenance::run_cli(&args[2..]) {
+            Ok(value) => println!("{value}"),
+            Err(error) => {
+                println!("{}", serde_json::json!({"status":"error","error":error}));
+                crate::cli_table::exit(1);
+            }
+        },
         "registry" => match args.get(2).map(String::as_str) {
             Some("reload") => {
                 let config = crate::daemon::DaemonConfig::default();

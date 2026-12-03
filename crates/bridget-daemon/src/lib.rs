@@ -23,6 +23,7 @@ mod delivery_spool;
 pub mod desired_state;
 pub mod deterministic_gate;
 pub mod disk_hygiene;
+pub mod disk_maintenance;
 pub mod doctor;
 pub mod environment;
 pub mod execution_store;

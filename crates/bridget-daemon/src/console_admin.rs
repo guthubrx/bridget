@@ -4044,3 +4044,100 @@ pub(crate) async fn route_api_registry_reload(
         ),
     }
 }
+
+pub(crate) async fn route_api_maintenance_status(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(|| {
+        run_master_bridget_json(&["maintenance", "status"], &["--json".into()])
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "maintenance_status_failed",
+            &e,
+            &format!("Lecture maintenance impossible : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "maintenance_status_interrupted",
+            &e.to_string(),
+            "Lecture maintenance interrompue",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_maintenance_config(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(cfg): Json<crate::disk_maintenance::DiskMaintenanceConfig>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let norm = cfg.normalized();
+    let payload = match serde_json::to_string(&norm) {
+        Ok(s) => s,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "maintenance_config_invalid",
+                &e.to_string(),
+                "Configuration invalide",
+            );
+        }
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        run_master_bridget_json(&["maintenance", "set"], &["--payload".into(), payload])
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "maintenance_config_failed",
+            &e,
+            &format!("Enregistrement refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "maintenance_config_interrupted",
+            &e.to_string(),
+            "Enregistrement interrompu",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_maintenance_run(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(|| {
+        run_master_bridget_json(&["maintenance", "run"], &["--vacuum".into(), "--json".into()])
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "maintenance_run_failed",
+            &e,
+            &format!("Purge refusée : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "maintenance_run_interrupted",
+            &e.to_string(),
+            "Purge interrompue",
+        ),
+    }
+}
