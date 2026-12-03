@@ -20,7 +20,9 @@ export function renderSettingsView(ctx) {
     maintenanceData,
     themePref,
     resolvedTheme,
+    lang,
     onSetTheme,
+    onSetLang,
     onSaveAutomanaged,
     onSyncFleet,
     onSaveMaintenance,
@@ -37,20 +39,30 @@ export function renderSettingsView(ctx) {
 
   document.getElementById("viewTitle").textContent = "Paramètres Bridget";
   const pref = themePref || "system";
+  const curLang = lang === "en" ? "en" : "fr";
   const resLbl = pref === "system" ? (resolvedTheme === "dark" ? "Système · Sombre actif" : "Système · Clair actif") : "";
   const appearanceHtml = `<section class="settings-card">
     <div class="machine-head">
-      <div class="machine-title"><h2>Apparence de la console</h2><span class="machine-meta" id="themeResolved">${esc(resLbl)}</span></div>
-      <div class="theme-group" role="radiogroup" aria-label="Apparence" style="min-width:250px">
-        <button class="theme-opt" type="button" role="radio" data-theme-value="system" aria-checked="${pref === "system"}"><span>◐</span><span>Système</span></button>
-        <button class="theme-opt" type="button" role="radio" data-theme-value="light" aria-checked="${pref === "light"}"><span>☀</span><span>Clair</span></button>
-        <button class="theme-opt" type="button" role="radio" data-theme-value="dark" aria-checked="${pref === "dark"}"><span>☾</span><span>Sombre</span></button>
+      <div class="machine-title"><h2>${curLang === "en" ? "Appearance & Language" : "Apparence & langue de la console"}</h2><span class="machine-meta" id="themeResolved">${esc(resLbl)}</span></div>
+      <div class="badges">
+        <div class="theme-group" role="radiogroup" aria-label="Langue" style="grid-template-columns:repeat(2,1fr);min-width:140px">
+          <button class="theme-opt" type="button" role="radio" data-lang-value="fr" aria-checked="${curLang === "fr"}">Français</button>
+          <button class="theme-opt" type="button" role="radio" data-lang-value="en" aria-checked="${curLang === "en"}">English</button>
+        </div>
+        <div class="theme-group" role="radiogroup" aria-label="Apparence" style="min-width:250px">
+          <button class="theme-opt" type="button" role="radio" data-theme-value="system" aria-checked="${pref === "system"}"><span>◐</span><span>${curLang === "en" ? "System" : "Système"}</span></button>
+          <button class="theme-opt" type="button" role="radio" data-theme-value="light" aria-checked="${pref === "light"}"><span>☀</span><span>${curLang === "en" ? "Light" : "Clair"}</span></button>
+          <button class="theme-opt" type="button" role="radio" data-theme-value="dark" aria-checked="${pref === "dark"}"><span>☾</span><span>${curLang === "en" ? "Dark" : "Sombre"}</span></button>
+        </div>
       </div>
     </div>
   </section>`;
   const bindTheme = () => {
-    for (const b of root.querySelectorAll(".theme-opt")) {
+    for (const b of root.querySelectorAll("[data-theme-value]")) {
       b.onclick = () => onSetTheme && onSetTheme(b.getAttribute("data-theme-value"));
+    }
+    for (const b of root.querySelectorAll("[data-lang-value]")) {
+      b.onclick = () => onSetLang && onSetLang(b.getAttribute("data-lang-value"));
     }
   };
   if (!data) {

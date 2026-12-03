@@ -1276,6 +1276,10 @@ if [ "$os" = "Darwin" ]; then
   fi
 fi
 printf 'META\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$os" "$arch" "$hn" "$bpath" "$bver" "$worker" "$codex_brew" "$kc"
+dfline=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $2"\t"$4}')
+if [ -n "$dfline" ]; then
+  printf 'DISK\t%s\n' "$dfline"
+fi
 for pair in "claude:claude" "codex:codex" "antigravity:agy" "cursor:cursor-agent" "gemini:gemini"; do
   cid=${pair%%:*}
   bin=${pair#*:}
@@ -1470,6 +1474,7 @@ fn probe_one_machine(
     let mut worker_state = "unknown".to_string();
     let mut codex_brew_status = "ok".to_string();
     let mut macos_keychain_state = "na".to_string();
+    let mut disk_info: Value = Value::Null;
     let mut clients: Vec<Value> = Vec::new();
 
     if let Ok(output) = out
@@ -1490,6 +1495,22 @@ fn probe_one_machine(
                     codex_brew_status = parts[7].to_string();
                     if parts.len() >= 9 {
                         macos_keychain_state = parts[8].to_string();
+                    }
+                }
+                Some("DISK") if parts.len() >= 3 => {
+                    if let (Ok(total_kb), Ok(avail_kb)) =
+                        (parts[1].trim().parse::<u64>(), parts[2].trim().parse::<u64>())
+                        && total_kb > 0
+                    {
+                        let total_bytes = total_kb.saturating_mul(1024);
+                        let free_bytes = avail_kb.saturating_mul(1024);
+                        let free_pct = ((avail_kb as f64 / total_kb as f64) * 100.0).round() as u8;
+                        disk_info = json!({
+                            "free_bytes": free_bytes,
+                            "total_bytes": total_bytes,
+                            "free_pct": free_pct,
+                            "low_disk": free_pct < 15
+                        });
                     }
                 }
                 Some("CLI") if parts.len() >= 5 => {
@@ -1599,6 +1620,7 @@ fn probe_one_machine(
         "bridget_version": bridget_version,
         "worker_state": worker_state,
         "macos_keychain_state": macos_keychain_state,
+        "disk": disk_info,
         "can_sync_bridget": can_sync_bridget,
         "suggested_repairs": suggested_repairs,
         "clients": clients
@@ -4138,6 +4160,256 @@ pub(crate) async fn route_api_maintenance_run(
             "maintenance_run_interrupted",
             &e.to_string(),
             "Purge interrompue",
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct HeadroomPolicyRequest {
+    #[serde(default)]
+    pub batch_allowed: Option<bool>,
+    #[serde(default)]
+    pub steer_on_deplete: Option<bool>,
+}
+
+pub(crate) async fn route_api_usage_headroom_policy(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<HeadroomPolicyRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let mut pol = crate::usage_quotas::load_headroom_policy();
+        if let Some(b) = req.batch_allowed {
+            pol.batch_allowed = b;
+        }
+        if let Some(s) = req.steer_on_deplete {
+            pol.steer_on_deplete = s;
+        }
+        pol.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        crate::usage_quotas::save_headroom_policy(&pol)?;
+        serde_json::to_value(pol).map_err(|e| e.to_string())
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "headroom_policy_error",
+            &e,
+            &format!("Enregistrement refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "headroom_policy_interrupted",
+            &e.to_string(),
+            "Enregistrement interrompu",
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct SteerNotifyRequest {
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+pub(crate) async fn route_api_usage_steer_notify(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<SteerNotifyRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let body = req
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(
+                "Alerte marge Bridget : le surplus de quota est rattrapé. Termine le round en cours proprement puis mets le traitement de fond en pause.",
+            )
+            .to_string();
+        let target = req
+            .to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if req.dry_run {
+            return Ok(json!({
+                "status": "dry_run",
+                "intent": "steer",
+                "target": target.unwrap_or_else(|| "agents_batch_actifs".to_string()),
+                "body": body,
+                "ui_state": "Simulation d'envoi steer réussie (aucun agent interrompu)"
+            }));
+        }
+        let Some(recipient) = target else {
+            return Err("destinataire (to) requis hors mode simulation".to_string());
+        };
+        let exe = std::env::current_exe().map_err(|e| format!("binaire bridget introuvable : {e}"))?;
+        let out = Command::new(exe)
+            .args([
+                "send",
+                "--intent",
+                "steer",
+                "--cross-project-reason",
+                "console_steer_dispatch",
+                &recipient,
+                &body,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())
+            .and_then(|c| wait_child_bounded(c, 12))?;
+        if out.status.success() {
+            Ok(json!({
+                "status": "sent",
+                "intent": "steer",
+                "target": recipient,
+                "body": body,
+                "stdout": String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                "ui_state": format!("Consigne steer envoyée à {recipient}")
+            }))
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                "échec d'envoi steer".to_string()
+            } else {
+                stderr
+            })
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "steer_notify_failed",
+            &e,
+            &format!("Envoi refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "steer_notify_interrupted",
+            &e.to_string(),
+            "Envoi interrompu",
+        ),
+    }
+}
+
+fn action_snoozes_path(state: &ConsoleState) -> PathBuf {
+    state
+        .prefs_path_ref()
+        .parent()
+        .map(|p| p.join("action-snoozes.json"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/bridget-action-snoozes.json"))
+}
+
+fn load_active_snoozes(path: &Path) -> BTreeMap<String, i64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let raw = fs::read_to_string(path).unwrap_or_default();
+    let map: BTreeMap<String, i64> = serde_json::from_str(&raw).unwrap_or_default();
+    map.into_iter().filter(|(_, exp)| *exp > now).collect()
+}
+
+fn save_snoozes(path: &Path, map: &BTreeMap<String, i64>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("création dossier snooze : {e}"))?;
+    }
+    let body = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ActionSnoozeRequest {
+    pub key: String,
+    /// 0 pour lever la mise en sourdine, sinon durée en heures (ex. 24).
+    #[serde(default)]
+    pub hours: u32,
+}
+
+pub(crate) async fn route_api_actions_snooze_get(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let path = action_snoozes_path(&state);
+    let map = tokio::task::spawn_blocking(move || load_active_snoozes(&path))
+        .await
+        .unwrap_or_default();
+    json_with_headers(StatusCode::OK, json!({ "snoozes": map }))
+}
+
+pub(crate) async fn route_api_actions_snooze_post(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<ActionSnoozeRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let key = req.key.trim().to_string();
+    if key.is_empty() || key.len() > 160 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_snooze_key",
+            "Clé d'alerte invalide.",
+            "Refusé : clé d'alerte invalide",
+        );
+    }
+    let hours = req.hours.min(168);
+    let path = action_snoozes_path(&state);
+    let res = tokio::task::spawn_blocking(move || -> Result<BTreeMap<String, i64>, String> {
+        let mut map = load_active_snoozes(&path);
+        if hours == 0 {
+            map.remove(&key);
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            map.insert(key, now + (hours as i64) * 3600);
+        }
+        save_snoozes(&path, &map)?;
+        Ok(map)
+    })
+    .await;
+    match res {
+        Ok(Ok(map)) => json_with_headers(StatusCode::OK, json!({ "snoozes": map })),
+        Ok(Err(e)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "snooze_write_error",
+            &e,
+            &format!("Échec d'enregistrement : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "snooze_join_error",
+            &e.to_string(),
+            "Opération interrompue",
         ),
     }
 }

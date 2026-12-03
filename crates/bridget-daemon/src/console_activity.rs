@@ -219,6 +219,118 @@ pub(crate) struct ActivityCancelRequest {
     pub id: String,
 }
 
+/// Nettoie un titre brut (ex. début de prompt « Tu es Aminata Diallo-Ferrec, membre... »)
+/// en un titre métier court et lisible, sans appel LLM coûteux.
+pub(crate) fn clean_activity_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Prend d'abord la première ligne non vide significative (hors séparateurs Markdown).
+    let mut candidate = String::new();
+    for line in trimmed.lines() {
+        let l = line
+            .trim()
+            .trim_start_matches(|c: char| matches!(c, '#' | '-' | '*' | '>' | '•'))
+            .trim();
+        if l.is_empty() || l.chars().all(|c| c == '-' || c == '=' || c == '_') {
+            continue;
+        }
+        let lower = l.to_ascii_lowercase();
+        // Ignore les lignes d'introduction de persona génériques si une ligne d'objectif suit.
+        let is_persona = lower.starts_with("tu es ")
+            || lower.starts_with("vous êtes ")
+            || lower.starts_with("you are ")
+            || lower.starts_with("act as ")
+            || lower.starts_with("rôle :")
+            || lower.starts_with("role:");
+        if is_persona {
+            if candidate.is_empty() {
+                // Cherche après le premier point ou retour ligne une vraie action
+                if let Some(idx) = l.find(". ") {
+                    let rest = l[idx + 2..].trim();
+                    if rest.len() >= 12 {
+                        candidate = rest.to_string();
+                        break;
+                    }
+                }
+                candidate = l.to_string();
+            }
+            continue;
+        }
+        // Si la ligne commence par un préfixe d'objectif, on garde directement ce qui suit.
+        for prefix in [
+            "objectif :",
+            "objectif:",
+            "mission :",
+            "mission:",
+            "tâche :",
+            "tâche:",
+            "task:",
+            "goal:",
+            "sujet :",
+            "sujet:",
+        ] {
+            if lower.starts_with(prefix) {
+                let rest = l[prefix.len()..].trim();
+                if !rest.is_empty() {
+                    candidate = rest.to_string();
+                    break;
+                }
+            }
+        }
+        if !candidate.is_empty() && !candidate.to_ascii_lowercase().starts_with("tu es ") && !candidate.to_ascii_lowercase().starts_with("you are ") {
+            break;
+        }
+        candidate = l.to_string();
+        break;
+    }
+    let clean = candidate
+        .replace("**", "")
+        .replace('`', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out: String = clean.chars().take(110).collect();
+    if clean.chars().count() > 110 {
+        if let Some(sp) = out.rfind(' ')
+            && sp > 60
+        {
+            out.truncate(sp);
+        }
+        out.push('…');
+    }
+    out
+}
+
+fn clean_title_in_object(obj: &mut serde_json::Map<String, Value>) {
+    let Some(raw) = obj.get("title").and_then(Value::as_str).map(str::to_string) else {
+        return;
+    };
+    let cleaned = clean_activity_title(&raw);
+    if !cleaned.is_empty() && cleaned != raw {
+        obj.entry("raw_title".to_string())
+            .or_insert_with(|| Value::String(raw));
+        obj.insert("title".to_string(), Value::String(cleaned));
+    }
+}
+
+fn normalize_activity_payload_titles(val: &mut Value) {
+    if let Some(items) = val.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(obj) = item.as_object_mut() {
+                clean_title_in_object(obj);
+            }
+        }
+    }
+    if let Some(graph) = val.get_mut("graph").and_then(Value::as_object_mut) {
+        clean_title_in_object(graph);
+    }
+    if let Some(task) = val.get_mut("task").and_then(Value::as_object_mut) {
+        clean_title_in_object(task);
+    }
+}
+
 pub(crate) async fn route_api_activity_list(
     State(state): State<ConsoleState>,
     headers: HeaderMap,
@@ -239,8 +351,9 @@ pub(crate) async fn route_api_activity_list(
         watermark_only: false,
     };
     match tokio::task::spawn_blocking(move || backend.call_native(req)).await {
-        Ok(Ok(val)) => {
+        Ok(Ok(mut val)) => {
             if val.get("status").and_then(Value::as_str) == Some("ok") {
+                normalize_activity_payload_titles(&mut val);
                 json_with_headers(StatusCode::OK, val)
             } else {
                 map_daemon_refusal(&val)
@@ -275,8 +388,9 @@ pub(crate) async fn route_api_activity_watermark(
         watermark_only: true,
     };
     match tokio::task::spawn_blocking(move || backend.call_native(req)).await {
-        Ok(Ok(val)) => {
+        Ok(Ok(mut val)) => {
             if val.get("status").and_then(Value::as_str) == Some("ok") {
+                normalize_activity_payload_titles(&mut val);
                 json_with_headers(StatusCode::OK, val)
             } else {
                 map_daemon_refusal(&val)
@@ -319,8 +433,9 @@ pub(crate) async fn route_api_activity_detail(
     let backend = resolve_backend(&state);
     let req = NativeDelegationRequest::ActivityDetail { kind, id };
     match tokio::task::spawn_blocking(move || backend.call_native(req)).await {
-        Ok(Ok(val)) => {
+        Ok(Ok(mut val)) => {
             if val.get("status").and_then(Value::as_str) == Some("ok") {
+                normalize_activity_payload_titles(&mut val);
                 json_with_headers(StatusCode::OK, val)
             } else {
                 map_daemon_refusal(&val)

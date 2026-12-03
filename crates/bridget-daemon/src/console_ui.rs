@@ -128,6 +128,9 @@ impl ConsoleState {
     pub(crate) fn session_id_ref(&self) -> &str {
         &self.session_id
     }
+    pub(crate) fn prefs_path_ref(&self) -> &Path {
+        &self.prefs_path
+    }
     #[cfg(test)]
     pub(crate) fn client_token_ref(&self) -> &str {
         &self.client_token
@@ -159,10 +162,12 @@ impl ConsoleState {
 struct BootstrapQuery {
     token: Option<String>,
     view: Option<String>,
+    sub: Option<String>,
     graph: Option<String>,
     task: Option<String>,
     embed: Option<String>,
     theme: Option<String>,
+    lang: Option<String>,
     q: Option<String>,
 }
 
@@ -197,6 +202,9 @@ fn build_bootstrap_query_string(query: &BootstrapQuery) -> String {
     if let Some(v) = effective_view {
         parts.push(format!("view={v}"));
     }
+    if let Some(sub) = sanitize_query_token(query.sub.as_deref(), 128) {
+        parts.push(format!("sub={sub}"));
+    }
     if let Some(g) = sanitize_query_token(query.graph.as_deref(), 128) {
         parts.push(format!("graph={g}"));
     }
@@ -211,6 +219,11 @@ fn build_bootstrap_query_string(query: &BootstrapQuery) -> String {
     {
         parts.push(format!("theme={th}"));
     }
+    if let Some(lg) = query.lang.as_deref()
+        && matches!(lg, "fr" | "en")
+    {
+        parts.push(format!("lang={lg}"));
+    }
     if let Some(q) = sanitize_query_token(query.q.as_deref(), 128) {
         parts.push(format!("q={q}"));
     }
@@ -223,7 +236,10 @@ fn build_bootstrap_query_string(query: &BootstrapQuery) -> String {
 
 #[derive(Deserialize)]
 struct ThemePrefsPayload {
-    theme: String,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -421,17 +437,46 @@ pub(crate) fn load_theme_pref_from(path: &Path) -> String {
     }
 }
 
-pub(crate) fn save_theme_pref_to(path: &Path, theme: &str) -> Result<(), String> {
-    if !matches!(theme, "system" | "light" | "dark") {
-        return Err("thème invalide (attendu : system, light ou dark)".to_string());
+pub(crate) fn load_lang_pref_from(path: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return "fr".to_string();
+    };
+    let parsed: Result<Value, _> = serde_json::from_str(&raw);
+    match parsed
+        .ok()
+        .and_then(|v| v.get("lang").and_then(Value::as_str).map(str::to_string))
+        .as_deref()
+    {
+        Some("en") => "en".to_string(),
+        _ => "fr".to_string(),
     }
+}
+
+pub(crate) fn save_ui_prefs_to(
+    path: &Path,
+    theme: Option<&str>,
+    lang: Option<&str>,
+) -> Result<(String, String), String> {
+    let effective_theme = match theme {
+        Some(t) if matches!(t, "system" | "light" | "dark") => t.to_string(),
+        Some(_) => return Err("thème invalide (attendu : system, light ou dark)".to_string()),
+        None => load_theme_pref_from(path),
+    };
+    let effective_lang = match lang {
+        Some(l) if matches!(l, "fr" | "en") => l.to_string(),
+        Some(_) => return Err("langue invalide (attendue : fr ou en)".to_string()),
+        None => load_lang_pref_from(path),
+    };
     let parent = path
         .parent()
         .ok_or_else(|| "dossier parent ui-prefs manquant".to_string())?;
     crate::environment::ensure_private_directory(parent)?;
     let tmp = parent.join(format!(".ui-prefs-{}.tmp", uuid::Uuid::new_v4().simple()));
-    let body = serde_json::to_vec_pretty(&json!({ "theme": theme }))
-        .map_err(|e| format!("sérialisation ui-prefs impossible : {e}"))?;
+    let body = serde_json::to_vec_pretty(&json!({
+        "theme": effective_theme,
+        "lang": effective_lang,
+    }))
+    .map_err(|e| format!("sérialisation ui-prefs impossible : {e}"))?;
     let mut payload = body;
     payload.push(b'\n');
     let mut file = OpenOptions::new()
@@ -452,7 +497,7 @@ pub(crate) fn save_theme_pref_to(path: &Path, theme: &str) -> Result<(), String>
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
     }
-    Ok(())
+    Ok((effective_theme, effective_lang))
 }
 
 fn is_worker_registry_path(path: &Path) -> bool {
@@ -745,6 +790,11 @@ async fn route_index(
         Some("dark") => "dark".to_string(),
         _ => load_theme_pref_from(&state.prefs_path),
     };
+    let lang = match query.lang.as_deref() {
+        Some("en") => "en".to_string(),
+        Some("fr") => "fr".to_string(),
+        _ => load_lang_pref_from(&state.prefs_path),
+    };
     let embed = if query.embed.as_deref() == Some("drawer") {
         "drawer"
     } else {
@@ -752,6 +802,7 @@ async fn route_index(
     };
     let page = INDEX_HTML
         .replace("__BRIDGET_THEME__", &theme)
+        .replace("__BRIDGET_LANG__", &lang)
         .replace("__BRIDGET_EMBED__", embed);
     (StatusCode::OK, security_headers(), Html(page)).into_response()
 }
@@ -997,14 +1048,27 @@ async fn route_api_ui_prefs(
     if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
         return error_response(status, code, msg, &format!("Refusé : {msg}"));
     }
+    if req.theme.is_none() && req.lang.is_none() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_prefs",
+            "Précisez au moins theme ou lang.",
+            "Refusé : préférence vide",
+        );
+    }
     let path = state.prefs_path.clone();
     let theme = req.theme.clone();
-    let res = tokio::task::spawn_blocking(move || save_theme_pref_to(&path, &theme)).await;
+    let lang = req.lang.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        save_ui_prefs_to(&path, theme.as_deref(), lang.as_deref())
+    })
+    .await;
     match res {
-        Ok(Ok(())) => json_with_headers(
+        Ok(Ok((saved_theme, saved_lang))) => json_with_headers(
             StatusCode::OK,
             json!({
-                "theme": req.theme,
+                "theme": saved_theme,
+                "lang": saved_lang,
                 "ui_state": "Enregistré et relu"
             }),
         ),
@@ -1456,6 +1520,19 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             "/api/clients/deploy/cancel",
             post(crate::console_admin::route_api_clients_deploy_cancel),
         )
+        .route(
+            "/api/usage/headroom-policy",
+            post(crate::console_admin::route_api_usage_headroom_policy),
+        )
+        .route(
+            "/api/usage/steer-notify",
+            post(crate::console_admin::route_api_usage_steer_notify),
+        )
+        .route(
+            "/api/actions/snooze",
+            get(crate::console_admin::route_api_actions_snooze_get)
+                .post(crate::console_admin::route_api_actions_snooze_post),
+        )
         .with_state(state)
 }
 
@@ -1699,13 +1776,15 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
 fn normalize_console_view(raw: &str) -> Result<String, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "activity" | "activite" | "graphs" | "graphes" => Ok("activity".to_string()),
-        "usage" | "quotas" | "quota" => Ok("usage".to_string()),
-        "accounts" | "comptes" | "all" => Ok("all".to_string()),
-        "actions" => Ok("actions".to_string()),
-        "machines" | "cli" => Ok("machines".to_string()),
+        "usage" | "quotas" | "quota" | "energy" | "energie" | "routage" => Ok("energy".to_string()),
+        "accounts" | "comptes" | "all" => Ok("energy".to_string()),
+        "actions" | "verify" | "verifier" => Ok("actions".to_string()),
+        "machines" | "cli" | "fleet" | "flotte" | "servers" | "serveurs" => {
+            Ok("fleet".to_string())
+        }
         "settings" | "parametres" | "updates" => Ok("settings".to_string()),
         other => Err(format!(
-            "vue inconnue '{other}' (attendues : activity, usage, accounts, actions, machines, settings)"
+            "vue inconnue '{other}' (attendues : fleet, activity, energy, actions, settings)"
         )),
     }
 }

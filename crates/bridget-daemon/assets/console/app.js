@@ -1,5 +1,5 @@
 import { apiRequest } from "./api.js";
-import { renderAccountsView } from "./views/accounts.js";
+import { computeActionItems, renderAccountsView } from "./views/accounts.js";
 import { renderActivityView, resetActivityDagZoom } from "./views/activity.js";
 import { renderMachinesView } from "./views/machines.js";
 import { renderSettingsView } from "./views/settings.js";
@@ -69,9 +69,16 @@ let state = {
   })(),
   usageRefreshing: false,
   usageRefreshingId: null,
-  activeView: "all",
+  activeView: "fleet",
+  fleetSelectedId: null,
+  fleetLayer: "health",
+  tsPeersData: null,
+  snoozes: {},
   themePref: document.documentElement.getAttribute("data-theme-pref") || "system",
+  lang: document.documentElement.getAttribute("data-lang-pref") === "en" ? "en" : "fr",
 };
+let navIdx = (window.history.state && typeof window.history.state.idx === "number") ? window.history.state.idx : 0;
+let navMax = navIdx;
 let usageAutoTimer = null;
 let activityPollTimer = null;
 let activityReplayTimer = null;
@@ -129,8 +136,44 @@ async function setThemePref(value) {
   }
 }
 
-let railExpanded = false;
-try { railExpanded = localStorage.getItem("bridget_rail_expanded") === "1"; } catch {}
+function applyLangChrome() {
+  const en = state.lang === "en";
+  document.documentElement.lang = state.lang;
+  document.documentElement.setAttribute("data-lang-pref", state.lang);
+  const setTxt = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  setTxt("langToggleBtn", en ? "EN" : "FR");
+  setTxt("lblSearch", en ? "Search..." : "Rechercher...");
+  setTxt("lblWorkspaces", en ? "WORKSPACES" : "ESPACES");
+  setTxt("navLblFleet", en ? "Fleet & Servers" : "Flotte & Serveurs");
+  setTxt("navLblActivity", en ? "Activity & Graphs" : "Activité & Graphes");
+  setTxt("navLblEnergy", en ? "Energy & Routing" : "Énergie & Routage");
+  setTxt("navLblActions", en ? "To verify" : "À vérifier");
+  setTxt("navLblSettings", en ? "Settings" : "Paramètres");
+  setTxt("navLblCollapse", railExpanded ? (en ? "Collapse menu" : "Replier le menu") : (en ? "Expand menu" : "Déplier le menu"));
+  setTxt("lblRefresh", en ? "Refresh" : "Actualiser");
+  setTxt("lblCopyLink", en ? "Copy link" : "Copier le lien");
+  const cmdIn = document.getElementById("cmdkInput");
+  if (cmdIn) cmdIn.placeholder = en ? "Jump to a machine, provider, graph or action..." : "Aller à une machine, un fournisseur, un graphe, une action...";
+}
+
+async function setLangPref(value) {
+  const next = value === "en" ? "en" : "fr";
+  state.lang = next;
+  applyLangChrome();
+  updateBreadcrumbs();
+  render();
+  try {
+    await apiRequest("/api/ui-prefs", { method: "POST", body: JSON.stringify({ lang: next }) });
+  } catch (e) {
+    showFeedback("warn", "▲", `Langue appliquée mais non enregistrée : ${e.message}`);
+  }
+}
+
+let railExpanded = true;
+try {
+  const savedRail = localStorage.getItem("bridget_rail_expanded");
+  if (savedRail === "0") railExpanded = false;
+} catch {}
 function applySidebarState() {
   const sb = document.getElementById("mainSidebar");
   const sh = document.getElementById("appShell");
@@ -1377,18 +1420,7 @@ async function handleRoutingPreview(mutation) {
 
 function updateTopbarAction() {
   const btn = document.getElementById("primaryActionBtn");
-  if (!btn) return;
-  if (state.activeView === "machines") {
-    btn.textContent = "+ Ajouter un serveur";
-    btn.classList.remove("hidden");
-    btn.onclick = () => handleOpenAddServerModal();
-  } else if (state.activeView === "settings" || state.activeView === "usage" || state.activeView === "activity") {
-    btn.classList.add("hidden");
-  } else {
-    btn.textContent = "+ Nouveau compte";
-    btn.classList.remove("hidden");
-    btn.onclick = handleOpenPrepare;
-  }
+  if (btn) btn.classList.add("hidden");
 }
 
 function stopActivityReplay() {
@@ -1439,42 +1471,175 @@ function updateActivityBadge(wmOrSummary) {
 
 function syncUsageAutoRefresh() {
   if (usageAutoTimer) { clearInterval(usageAutoTimer); usageAutoTimer = null; }
-  if (state.activeView === "usage") {
+  if (state.activeView === "energy") {
     usageAutoTimer = setInterval(() => {
-      if (state.activeView === "usage" && !document.hidden && !state.usageRefreshing) {
+      if (state.activeView === "energy" && !document.hidden && !state.usageRefreshing) {
         loadUsage(false, true);
       }
     }, 60000);
   }
 }
 
-function selectView(view) {
+function normalizeViewInput(raw) {
+  const v = String(raw || "").trim();
+  if (v.startsWith("machine:") && v.length > 8) return { view: "fleet", sub: v.slice(8) };
+  const low = v.toLowerCase();
+  if (low === "fleet" || low === "machines" || low === "cli" || low === "flotte") return { view: "fleet", sub: null };
+  if (low === "activity" || low === "graphs" || low === "activite") return { view: "activity", sub: null };
+  if (low === "energy" || low === "usage" || low === "all" || low === "accounts" || low === "quotas" || low === "comptes") return { view: "energy", sub: null };
+  if (low === "actions" || low === "verify") return { view: "actions", sub: null };
+  if (low === "settings" || low === "updates" || low === "parametres") return { view: "settings", sub: null };
+  return { view: "fleet", sub: null };
+}
+
+function updateHistoryButtons() {
+  const back = document.getElementById("histBackBtn");
+  const fwd = document.getElementById("histFwdBtn");
+  if (back) back.disabled = navIdx <= 0 && window.history.length <= 1;
+  if (fwd) fwd.disabled = navIdx >= navMax;
+}
+
+function updateBreadcrumbs() {
+  const bc = document.getElementById("breadcrumbs");
+  if (!bc) return;
+  const en = state.lang === "en";
+  const labels = {
+    fleet: en ? "Fleet & Servers" : "Flotte & Serveurs",
+    activity: en ? "Activity & Graphs" : "Activité & Graphes",
+    energy: en ? "Energy & Routing" : "Énergie & Routage",
+    actions: en ? "To verify" : "À vérifier",
+    settings: en ? "Settings" : "Paramètres",
+  };
+  const viewLbl = labels[state.activeView] || state.activeView;
+  let subLbl = "";
+  if (state.activeView === "fleet" && state.fleetSelectedId) {
+    subLbl = state.fleetSelectedId === "cand:__custom__"
+      ? (en ? "Add SSH server" : "Ajouter un serveur SSH")
+      : state.fleetSelectedId.replace(/^cand:/, "");
+  } else if (state.activeView === "energy" && state.usageFilter && state.usageFilter !== "all") {
+    subLbl = state.usageFilter;
+  } else if (state.activeView === "activity" && state.activitySelected) {
+    subLbl = (state.activityDetail && state.activityDetail.graph && state.activityDetail.graph.title)
+      || (state.activityDetail && state.activityDetail.task && state.activityDetail.task.title)
+      || state.activitySelected.id.slice(0, 14);
+  }
+  const parts = [`<button class="bc-link" type="button" data-bc-root="1">Bridget</button><span class="bc-sep">/</span>`];
+  if (subLbl) {
+    parts.push(`<button class="bc-link" type="button" data-bc-view="${esc(state.activeView)}">${esc(viewLbl)}</button><span class="bc-sep">/</span><span class="bc-cur">${esc(subLbl)}</span>`);
+  } else {
+    parts.push(`<span class="bc-cur">${esc(viewLbl)}</span>`);
+  }
+  bc.innerHTML = parts.join("");
+  const rootBtn = bc.querySelector("[data-bc-root]");
+  if (rootBtn) rootBtn.onclick = () => selectView("fleet");
+  const viewBtn = bc.querySelector("[data-bc-view]");
+  if (viewBtn) viewBtn.onclick = () => {
+    if (state.activeView === "fleet") { state.fleetSelectedId = null; selectView("fleet"); }
+    else if (state.activeView === "energy") { state.usageFilter = "all"; selectView("energy"); }
+    else selectView(state.activeView);
+  };
+}
+
+function updateTopbarMetricsAndBadges() {
+  const en = state.lang === "en";
+  if (state.machinesData && Array.isArray(state.machinesData.machines)) {
+    const ms = state.machinesData.machines;
+    const online = ms.filter((m) => m.reachable).length;
+    const fc = document.getElementById("countFleet");
+    if (fc) { fc.textContent = `${online}/${ms.length}`; fc.className = `nav-count${online < ms.length ? " warn" : " ok"}`; }
+    let lowest = null;
+    for (const m of ms) {
+      if (m.reachable && m.disk && typeof m.disk.free_pct === "number") {
+        if (!lowest || m.disk.free_pct < lowest.disk.free_pct) lowest = m;
+      }
+    }
+    const dm = document.getElementById("topDiskMetric");
+    const dd = document.getElementById("topDiskDiv");
+    if (dm && dd && lowest) {
+      dm.className = `top-metric${lowest.disk.low_disk ? " err" : (lowest.disk.free_pct < 25 ? " warn" : "")}`;
+      dm.textContent = `${en ? "Min disk" : "Disque min."} : ${lowest.disk.free_pct} % (${lowest.machine_id})`;
+      dm.classList.remove("hidden");
+      dd.classList.remove("hidden");
+    }
+  }
+  const usageBadge = document.getElementById("countUsage");
+  if (usageBadge && state.usageData) {
+    const hr = state.usageData.headroom;
+    const topLag = hr && hr.opportunities && hr.opportunities[0] ? hr.opportunities[0].lag_points : 0;
+    if (hr && hr.verdict === "go" && topLag > 0) {
+      usageBadge.textContent = `+${topLag}%`;
+      usageBadge.className = "nav-count lag";
+    } else if (hr && hr.verdict === "go") {
+      usageBadge.textContent = "GO";
+      usageBadge.className = "nav-count ok";
+    } else if (state.usageData.summary) {
+      usageBadge.textContent = String(state.usageData.summary.with_live_quota ?? "-");
+      usageBadge.className = "nav-count";
+    }
+  }
+  const actEl = document.getElementById("countActions");
+  if (actEl && state.data) {
+    const { active } = computeActionItems(state.data, state.machinesData, state.snoozes, state.lang);
+    actEl.textContent = String(active.length);
+    actEl.className = `nav-count${active.length > 0 ? " err" : ""}`;
+  }
+}
+
+function selectView(rawView, opts = {}) {
+  const norm = normalizeViewInput(rawView);
+  const view = norm.view;
+  if (opts.sub !== undefined) state.fleetSelectedId = opts.sub;
+  else if (norm.sub) state.fleetSelectedId = norm.sub;
+  if (opts.layer) state.fleetLayer = opts.layer;
+  if (opts.filter) state.usageFilter = opts.filter;
   state.activeView = view;
+
   if (state.embedMode !== "drawer") {
     saveBrowserUiPrefs();
     try {
       const u = new URL(window.location.href);
       u.searchParams.set("view", view);
-      if (view !== "activity") {
-        u.searchParams.delete("graph");
-        u.searchParams.delete("task");
-        u.searchParams.delete("q");
+      if (view === "fleet" && state.fleetSelectedId) u.searchParams.set("sub", state.fleetSelectedId);
+      else u.searchParams.delete("sub");
+      if (view === "fleet" && state.fleetLayer && state.fleetLayer !== "health") u.searchParams.set("layer", state.fleetLayer);
+      else u.searchParams.delete("layer");
+      if (view !== "activity") { u.searchParams.delete("graph"); u.searchParams.delete("task"); u.searchParams.delete("q"); }
+      const targetUrl = `${u.pathname}${u.search}${u.hash}`;
+      const hState = { idx: opts.fromPop ? (opts.popIdx ?? navIdx) : (opts.replace ? navIdx : navIdx + 1), view, sub: state.fleetSelectedId, layer: state.fleetLayer, filter: state.usageFilter };
+      if (!opts.fromPop) {
+        if (opts.replace) {
+          window.history.replaceState(hState, "", targetUrl);
+        } else {
+          navIdx += 1;
+          navMax = navIdx;
+          window.history.pushState(hState, "", targetUrl);
+        }
       }
-      window.history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`);
+      updateHistoryButtons();
     } catch {}
   }
   for (const b of document.querySelectorAll(".sidebar [data-view]")) {
     b.classList.toggle("active", b.getAttribute("data-view") === view);
   }
   updateTopbarAction();
+  updateBreadcrumbs();
   syncUsageAutoRefresh();
   syncActivityAutoRefresh();
   render();
   if (view === "activity") loadActivity(false);
-  if (view === "machines" && !state.machinesData) loadMachines();
+  if (view === "fleet") {
+    if (!state.machinesData) loadMachines();
+    if (!state.tsPeersData) loadTailscalePeers();
+  }
   if (view === "settings" && !state.settingsData) loadSettings();
-  if (view === "usage" && !state.usageData) loadUsage(false);
-  if (view === "usage" && !state.arbitrageData) loadArbitrage(true);
+  if (view === "energy") {
+    if (!state.usageData) loadUsage(false);
+    if (!state.arbitrageData) loadArbitrage(true);
+  }
+  if (view === "actions") {
+    loadSnoozes();
+    if (!state.machinesData) loadMachines();
+  }
 }
 
 async function handleManageUsageAccount(sub) {
@@ -1521,6 +1686,8 @@ async function handleManageMachineCell(machineId, engine, cell) {
 
 function render() {
   updateTopbarAction();
+  updateBreadcrumbs();
+  updateTopbarMetricsAndBadges();
   const sh = document.getElementById("appShell");
   if (sh) sh.classList.toggle("is-activity", state.activeView === "activity");
   if (state.data) {
@@ -1528,10 +1695,6 @@ function render() {
     if (hb) hb.textContent = state.data.local_machine;
     const hr = document.getElementById("hostRow");
     if (hr) hr.title = `Hôte console : ${state.data.local_machine}`;
-  }
-  const usageBadge = document.getElementById("countUsage");
-  if (usageBadge && state.usageData && state.usageData.summary) {
-    usageBadge.textContent = `${state.usageData.summary.with_live_quota}/${state.usageData.summary.total_subscriptions}`;
   }
   if (state.activeView === "activity") {
     renderActivityView({
@@ -1600,30 +1763,42 @@ function render() {
         }, 1200);
       },
       onCancel: handleCancelActivity,
+      onSteerAgent: handleSteerAgent,
     });
     return;
   }
-  if (state.activeView === "usage") {
+  if (state.activeView === "energy") {
     renderUsageView({
       data: state.usageData,
       arbitrageData: state.arbitrageData,
+      statusData: state.data,
       filter: state.usageFilter,
       refreshing: state.usageRefreshing,
       refreshingId: state.usageRefreshingId,
-      onFilter: (f) => { state.usageFilter = f || "all"; saveBrowserUiPrefs(); render(); },
+      lang: state.lang,
+      onFilter: (f) => { state.usageFilter = f || "all"; saveBrowserUiPrefs(); updateBreadcrumbs(); render(); },
       onRefresh: (force, subId) => loadUsage(Boolean(force), false, subId || null),
       onManageAccount: handleManageUsageAccount,
       onManageCell: handleManageMachineCell,
-      onOpenAccounts: () => selectView("all"),
       onEditProfile: handleEditSubscriptionProfile,
       onModelTierChange: handleModelTierChange,
       onTriggerReset: handleTriggerBankedReset,
+      onAccountsSwitch: handleAccountsSwitch,
+      onPrepareFleet: handleOpenPrepareFleetModal,
+      onSaveHeadroomPolicy: handleSaveHeadroomPolicy,
+      onSimulateSteer: handleSimulateSteer,
     });
     return;
   }
-  if (state.activeView === "machines") {
+  if (state.activeView === "fleet") {
     renderMachinesView({
       data: state.machinesData,
+      tsPeersData: state.tsPeersData,
+      selectedId: state.fleetSelectedId,
+      layer: state.fleetLayer,
+      lang: state.lang,
+      onSelectNode: (id) => selectView("fleet", { sub: id }),
+      onSetLayer: (layer) => selectView("fleet", { layer, replace: true }),
       onAddSsh: () => handleOpenSshModal(null),
       onAddServer: () => handleOpenAddServerModal(),
       onEditSsh: (m) => handleOpenSshModal(m),
@@ -1634,6 +1809,9 @@ function render() {
       onReloadRegistry: handleReloadRegistry,
       onVaultAction: handleVaultAction,
       onInstallWorker: handleInstallWorker,
+      onInlinePreflight: handleInlinePreflight,
+      onInlineEnroll: handleInlineEnroll,
+      onRefreshMachines: (force) => loadMachines(Boolean(force)),
     });
     return;
   }
@@ -1644,7 +1822,9 @@ function render() {
       maintenanceData: state.maintenanceData,
       themePref: state.themePref,
       resolvedTheme: resolveTheme(state.themePref),
+      lang: state.lang,
       onSetTheme: setThemePref,
+      onSetLang: setLangPref,
       onSaveAutomanaged: handleSaveAutomanaged,
       onSyncFleet: handleSyncFleet,
       onSaveMaintenance: handleSaveMaintenance,
@@ -1657,21 +1837,20 @@ function render() {
     });
     return;
   }
-  if (!state.data) return;
   renderAccountsView({
     data: state.data,
-    arbitrageData: state.arbitrageData,
-    activeView: state.activeView,
-    onSelectView: selectView,
+    machinesData: state.machinesData,
+    snoozes: state.snoozes,
+    lang: state.lang,
     onLogin: handleLogin,
-    onBatchLogin: handleBatchLogin,
-    onTogglePreview: handleTogglePreview,
-    onShowCli: handleShowCli,
-    onAccountsSwitch: handleAccountsSwitch,
-    onPrepareFleet: handleOpenPrepareFleetModal,
-    onModelTierChange: handleModelTierChange,
-    onEditProfile: handleEditSubscriptionProfile,
-    onTriggerReset: handleTriggerBankedReset,
+    onRepairKeychain: (machineId) => {
+      const m = (state.machinesData && state.machinesData.machines || []).find((x) => x.machine_id === machineId) || { machine_id: machineId };
+      handleRepairMachine(m, { action: "macos_keychain_unlock_guide", label: "Déverrouiller le trousseau macOS" });
+    },
+    onOpenFleet: (machineId, layer) => selectView("fleet", { sub: machineId, layer: layer || "health" }),
+    onRunMaintenance: handleRunMaintenance,
+    onSnooze: handleSnoozeAction,
+    onRefresh: () => { loadStatus(); loadMachines(true); },
   });
 }
 
@@ -1701,7 +1880,8 @@ async function loadUsage(forceRefresh = false, silent = false, subscriptionId = 
     state.usageRefreshing = false;
     state.usageRefreshingId = null;
     if (!silent && btn) btn.disabled = false;
-    if (state.activeView === "usage") render();
+    updateTopbarMetricsAndBadges();
+    if (state.activeView === "energy") render();
   }
 }
 
@@ -1760,15 +1940,142 @@ async function handleUpdatesInstall(version) {
 
 async function loadMachines(forceRefresh = false) {
   const btn = document.getElementById("refreshBtn");
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   try {
     const qs = forceRefresh ? "?refresh=1" : "";
     state.machinesData = await apiRequest(`/api/machines${qs}`);
-    if (state.activeView === "machines") render();
+    updateTopbarMetricsAndBadges();
+    if (state.activeView === "fleet" || state.activeView === "actions") render();
   } catch (e) {
     showFeedback("err", "✕", `Machines : ${e.message}`);
   } finally {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function loadTailscalePeers() {
+  try {
+    state.tsPeersData = await apiRequest("/api/machines/tailscale-peers", { method: "GET" });
+    if (state.activeView === "fleet") render();
+  } catch {}
+}
+
+async function loadSnoozes() {
+  try {
+    const res = await apiRequest("/api/actions/snooze", { method: "GET" });
+    state.snoozes = (res && res.snoozes) || {};
+    updateTopbarMetricsAndBadges();
+    if (state.activeView === "actions") render();
+  } catch {}
+}
+
+async function handleSnoozeAction(key, hours, clear) {
+  try {
+    const res = await apiRequest("/api/actions/snooze", {
+      method: "POST",
+      body: JSON.stringify({ key, hours: clear ? 0 : (hours || 24) }),
+    });
+    state.snoozes = (res && res.snoozes) || state.snoozes;
+    showFeedback("ok", "✓", clear ? "Alerte réactivée." : `Alerte ignorée pendant ${hours || 24} h.`);
+    render();
+  } catch (e) {
+    showFeedback("err", "✕", `Sourdine : ${e.message}`);
+  }
+}
+
+async function handleSaveHeadroomPolicy(policy) {
+  try {
+    const res = await apiRequest("/api/usage/headroom-policy", {
+      method: "POST",
+      body: JSON.stringify(policy),
+    });
+    if (state.usageData && state.usageData.headroom && res) {
+      state.usageData.headroom.batch_allowed = Boolean(res.batch_allowed);
+      state.usageData.headroom.steer_on_deplete = Boolean(res.steer_on_deplete);
+    }
+    showFeedback("ok", "✓", "Règle de marge enregistrée (lue automatiquement par bridget_usage).");
+    loadUsage(false, true);
+  } catch (e) {
+    showFeedback("err", "✕", `Marge : ${e.message}`);
+  }
+}
+
+async function handleSimulateSteer() {
+  try {
+    const res = await apiRequest("/api/usage/steer-notify", {
+      method: "POST",
+      body: JSON.stringify({ dry_run: true }),
+    });
+    showFeedback("ok", "●", `${res.ui_state || "Simulation steer"} : ${res.body || ""}`);
+  } catch (e) {
+    showFeedback("err", "✕", `Simulation steer : ${e.message}`);
+  }
+}
+
+async function handleSteerAgent(to, body) {
+  try {
+    const res = await apiRequest("/api/usage/steer-notify", {
+      method: "POST",
+      body: JSON.stringify({ to, body }),
+    });
+    showFeedback("ok", "✓", res.ui_state || `Consigne steer envoyée à ${to}.`);
+  } catch (e) {
+    showFeedback("err", "✕", `Steer refusé : ${e.message}`);
+  }
+}
+
+async function handleInlinePreflight(form) {
+  const msg = document.getElementById("inlEnrollMsg");
+  const box = document.getElementById("inlPreflightBox");
+  if (!form.id) { if (msg) msg.textContent = "Indiquez d'abord le nom du serveur."; return; }
+  if (msg) msg.textContent = "Test de connexion SSH et détection des outils...";
+  try {
+    const pf = await apiRequest("/api/machines/preflight", {
+      method: "POST",
+      body: JSON.stringify({
+        ssh_target: form.id,
+        hostname: form.host || undefined,
+        user: form.user || undefined,
+        port: form.port || undefined,
+        ipv4_only: true,
+      }),
+    });
+    if (box) {
+      box.innerHTML = `<strong>${esc(pf.os)} ${esc(pf.arch)}</strong> · port <code>${esc(pf.detected_port || 22)}</code> · utilisateur <code>${esc(pf.remote_user)}</code> · CLIs : <code>${esc((pf.detected_engines || []).join(", ") || "aucun")}</code> · coffre : ${pf.vault_tool_ready ? "prêt" : "absent"}`;
+      box.classList.remove("hidden");
+    }
+    if (msg) msg.textContent = `Connexion OK (port ${pf.detected_port || 22}).`;
+  } catch (e) {
+    if (box) box.classList.add("hidden");
+    if (msg) msg.textContent = e.message;
+  }
+}
+
+async function handleInlineEnroll(form) {
+  const msg = document.getElementById("inlEnrollMsg");
+  if (!form.id) { if (msg) msg.textContent = "Indiquez d'abord le nom du serveur."; return; }
+  if (msg) msg.textContent = "Vérification et calcul de l'aperçu...";
+  try {
+    const base = {
+      machine_id: form.id,
+      hostname: form.host || undefined,
+      user: form.user || undefined,
+      port: form.port || undefined,
+      ipv4_only: true,
+      mode: form.security === "standard" ? "standard" : "encrypted_vault",
+    };
+    const prev = await apiRequest("/api/machines/add/preview", { method: "POST", body: JSON.stringify(base) });
+    const res = await apiRequest("/api/machines/add/apply", {
+      method: "POST",
+      body: JSON.stringify({ ...base, expected_sha256: prev.registry_sha256 }),
+    });
+    const mid = (res.registry && res.registry.machine_id) || form.id;
+    showFeedback("ok", "✓", `Serveur ${mid} raccordé et registre rechargé à chaud.`);
+    state.fleetSelectedId = mid;
+    await Promise.all([loadMachines(true), loadTailscalePeers(), loadStatus()]);
+  } catch (e) {
+    if (msg) msg.textContent = e.message;
+    showFeedback("err", "✕", `Raccordement : ${e.message}`);
   }
 }
 
@@ -1794,7 +2101,7 @@ async function loadSettings() {
 async function loadArbitrage(silent = true) {
   try {
     state.arbitrageData = await apiRequest("/api/accounts/arbitrage");
-    if (state.activeView === "all") render();
+    if (state.activeView === "energy") render();
   } catch (e) {
     if (!silent) showFeedback("warn", "▲", `Arbitrage : ${e.message}`);
   }
@@ -2176,10 +2483,66 @@ function handleCancelActivity(kind, id, title, activeStepsCount) {
 
 function refreshCurrentView() {
   if (state.activeView === "activity") return loadActivity(false);
-  if (state.activeView === "usage") return loadUsage(true);
-  if (state.activeView === "machines") return loadMachines(true);
+  if (state.activeView === "energy") { loadArbitrage(true); return loadUsage(true); }
+  if (state.activeView === "fleet") { loadTailscalePeers(); return loadMachines(true); }
   if (state.activeView === "settings") return loadSettings();
+  loadSnoozes();
+  loadMachines(true);
   return loadStatus();
+}
+
+function buildCmdkItems() {
+  const en = state.lang === "en";
+  const items = [
+    { label: en ? "Fleet & Servers" : "Flotte & Serveurs", sub: en ? "Workspace" : "Espace", run: () => selectView("fleet") },
+    { label: en ? "Activity & Graphs" : "Activité & Graphes", sub: en ? "Workspace" : "Espace", run: () => selectView("activity") },
+    { label: en ? "Energy & Routing" : "Énergie & Routage", sub: en ? "Workspace" : "Espace", run: () => selectView("energy") },
+    { label: en ? "To verify" : "À vérifier", sub: en ? "Workspace" : "Espace", run: () => selectView("actions") },
+    { label: en ? "Settings" : "Paramètres", sub: en ? "Workspace" : "Espace", run: () => selectView("settings") },
+    { label: en ? "Connect a new SSH server" : "Raccorder un nouveau serveur SSH", sub: "Action", run: () => selectView("fleet", { sub: "cand:__custom__" }) },
+    { label: en ? "Inspect disk storage across fleet" : "Voir le stockage disque de la flotte", sub: "Action", run: () => selectView("fleet", { layer: "disk" }) },
+    { label: en ? "Refresh quotas (0 LLM token)" : "Actualiser les quotas (0 jeton LLM)", sub: "Action", run: () => { selectView("energy"); loadUsage(true); } },
+    { label: en ? "Toggle Light / Dark theme" : "Basculer Clair / Sombre", sub: en ? "Theme" : "Apparence", run: () => setThemePref(resolveTheme(state.themePref) === "dark" ? "light" : "dark") },
+    { label: en ? "Switch language (FR / EN)" : "Changer la langue (FR / EN)", sub: en ? "Language" : "Langue", run: () => setLangPref(state.lang === "en" ? "fr" : "en") },
+  ];
+  for (const m of ((state.machinesData && state.machinesData.machines) || [])) {
+    items.push({ label: m.machine_id, sub: `Machine · ${m.os || "SSH"}`, run: () => selectView("fleet", { sub: m.machine_id }) });
+  }
+  for (const p of ((state.tsPeersData && state.tsPeersData.peers) || []).filter((x) => !x.already_in_federation)) {
+    items.push({ label: `${p.hostname} (Tailscale)`, sub: p.ipv4 || "", run: () => selectView("fleet", { sub: `cand:${p.hostname}` }) });
+  }
+  for (const g of ((state.activityData && state.activityData.items) || []).slice(0, 8)) {
+    items.push({ label: g.title || g.id, sub: g.kind === "graph" ? "Graphe" : "Tâche", run: () => { state.activitySelected = { kind: g.kind, id: g.id }; selectView("activity"); loadActivityDetail(g.kind, g.id); } });
+  }
+  return items;
+}
+
+function renderCmdkList(q) {
+  const listEl = document.getElementById("cmdkList");
+  if (!listEl) return;
+  const term = String(q || "").trim().toLowerCase();
+  const items = buildCmdkItems().filter((it) => !term || `${it.label} ${it.sub}`.toLowerCase().includes(term)).slice(0, 14);
+  listEl.innerHTML = items.map((it, idx) =>
+    `<button type="button" class="cmdk-item${idx === 0 ? " active" : ""}" data-cmdk-idx="${idx}"><span>${esc(it.label)}</span><span class="cmdk-item-sub">${esc(it.sub)}</span></button>`
+  ).join("") || `<div class="empty-box">Aucun résultat.</div>`;
+  listEl.querySelectorAll("[data-cmdk-idx]").forEach((btn) => {
+    btn.onclick = () => { const it = items[Number(btn.dataset.cmdkIdx)]; closeCmdk(); if (it) it.run(); };
+  });
+}
+
+function openCmdk() {
+  const bd = document.getElementById("cmdkBackdrop");
+  const inp = document.getElementById("cmdkInput");
+  if (!bd || !inp) return;
+  bd.classList.remove("hidden");
+  inp.value = "";
+  renderCmdkList("");
+  setTimeout(() => inp.focus(), 10);
+}
+
+function closeCmdk() {
+  const bd = document.getElementById("cmdkBackdrop");
+  if (bd) bd.classList.add("hidden");
 }
 
 function resetBrowserUiPrefs() {
@@ -2191,6 +2554,8 @@ function resetBrowserUiPrefs() {
     localStorage.removeItem("bridget_dag_zoom_mode");
   } catch {}
   state.usageFilter = "all";
+  state.fleetSelectedId = null;
+  state.fleetLayer = "health";
   state.activityMulti = false;
   state.activityKind = "all";
   state.activityState = "all";
@@ -2198,10 +2563,10 @@ function resetBrowserUiPrefs() {
   state.activitySort = "recent";
   state.activityQuery = "";
   state.activityRailOpen = state.embedMode !== "drawer";
-  railExpanded = false;
+  railExpanded = true;
   resetActivityDagZoom();
   applySidebarState();
-  selectView("all");
+  selectView("fleet", { replace: true });
   showFeedback("ok", "✓", "Filtres, tris et vues enregistrés dans ce navigateur réinitialisés.");
 }
 
@@ -2214,19 +2579,65 @@ if (railBtn) {
     railExpanded = !railExpanded;
     saveBrowserUiPrefs();
     applySidebarState();
+    applyLangChrome();
   };
 }
+const langBtn = document.getElementById("langToggleBtn");
+if (langBtn) langBtn.onclick = () => setLangPref(state.lang === "en" ? "fr" : "en");
+const themeBtn = document.getElementById("themeToggleBtn");
+if (themeBtn) themeBtn.onclick = () => setThemePref(resolveTheme(state.themePref) === "dark" ? "light" : "dark");
+const cmdkOpenBtn = document.getElementById("cmdkOpenBtn");
+if (cmdkOpenBtn) cmdkOpenBtn.onclick = openCmdk;
+const cmdkBackdrop = document.getElementById("cmdkBackdrop");
+if (cmdkBackdrop) cmdkBackdrop.onclick = (e) => { if (e.target === cmdkBackdrop) closeCmdk(); };
+const cmdkInput = document.getElementById("cmdkInput");
+if (cmdkInput) {
+  cmdkInput.oninput = (e) => renderCmdkList(e.target.value);
+  cmdkInput.onkeydown = (e) => {
+    if (e.key === "Enter") { const first = document.querySelector("#cmdkList .cmdk-item"); if (first) first.click(); }
+  };
+}
+const histBack = document.getElementById("histBackBtn");
+if (histBack) histBack.onclick = () => window.history.back();
+const histFwd = document.getElementById("histFwdBtn");
+if (histFwd) histFwd.onclick = () => window.history.forward();
+const topDiskBtn = document.getElementById("topDiskMetric");
+if (topDiskBtn) topDiskBtn.onclick = () => selectView("fleet", { layer: "disk" });
+const copyLinkBtn = document.getElementById("copyLinkBtn");
+if (copyLinkBtn) {
+  copyLinkBtn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      showFeedback("ok", "✓", state.lang === "en" ? "Link copied to clipboard." : "Lien exact de cette vue copié.");
+    } catch {
+      showFeedback("warn", "▲", window.location.href);
+    }
+  };
+}
+window.addEventListener("popstate", (ev) => {
+  const st = ev.state;
+  const params = new URLSearchParams(window.location.search);
+  const v = (st && st.view) || params.get("view") || "fleet";
+  const sub = (st && st.sub !== undefined) ? st.sub : (params.get("sub") || null);
+  const layer = (st && st.layer) || params.get("layer") || "health";
+  const filter = (st && st.filter) || state.usageFilter;
+  if (st && typeof st.idx === "number") navIdx = st.idx;
+  else navIdx = Math.max(0, navIdx - 1);
+  selectView(v, { fromPop: true, popIdx: navIdx, sub, layer, filter });
+});
+
 const resetPrefsBtn = document.getElementById("resetUiPrefsBtn");
 if (resetPrefsBtn) resetPrefsBtn.onclick = resetBrowserUiPrefs;
 applySidebarState();
+applyLangChrome();
 if (mediaDark) mediaDark.addEventListener("change", () => { if (state.themePref === "system") applyTheme("system"); });
 document.getElementById("refreshBtn").onclick = refreshCurrentView;
 document.getElementById("modalCloseBtn").onclick = closeModal;
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeModal();
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && state.activeView === "activity") {
-    const inp = document.getElementById("actSearchInput");
-    if (inp) { e.preventDefault(); inp.focus(); inp.select(); }
+  if (e.key === "Escape") { closeModal(); closeCmdk(); }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openCmdk();
   }
 });
 document.addEventListener("visibilitychange", () => {
@@ -2253,11 +2664,8 @@ window.addEventListener("message", (event) => {
     state.activityError = null;
     state.activityReplay = { enabled: false, index: 0, playing: false };
     if (state.embedMode === "drawer") state.activityRailOpen = false;
-    if (state.activeView !== "activity") {
-      selectView("activity");
-    } else {
-      render();
-    }
+    if (state.activeView !== "activity") selectView("activity", { replace: true });
+    else render();
     loadActivityDetail(kind, id, false);
     return;
   }
@@ -2265,50 +2673,52 @@ window.addEventListener("message", (event) => {
     if (typeof msg.query === "string") state.activityQuery = msg.query;
     state.activityPinnedDeepLink = false;
     state.activityRailOpen = true;
-    if (state.activeView !== "activity") selectView("activity");
+    if (state.activeView !== "activity") selectView("activity", { replace: true });
     else { render(); loadActivity(false); }
   }
 });
 
 const initialParamTheme = initialUrlParams.get("theme");
-if (initialParamTheme === "light" || initialParamTheme === "dark" || initialParamTheme === "system") {
-  applyTheme(initialParamTheme);
-} else {
-  applyTheme(state.themePref);
-}
-if (state.embedMode === "drawer") {
-  document.documentElement.setAttribute("data-embed", "drawer");
-}
+if (initialParamTheme === "light" || initialParamTheme === "dark" || initialParamTheme === "system") applyTheme(initialParamTheme);
+else applyTheme(state.themePref);
+const initialParamLang = initialUrlParams.get("lang");
+if (initialParamLang === "fr" || initialParamLang === "en") { state.lang = initialParamLang; applyLangChrome(); }
+if (state.embedMode === "drawer") document.documentElement.setAttribute("data-embed", "drawer");
+
 const initialParamGraph = (initialUrlParams.get("graph") || "").trim();
 const initialParamTask = (initialUrlParams.get("task") || "").trim();
 const initialParamQuery = (initialUrlParams.get("q") || "").trim();
+const initialParamSub = (initialUrlParams.get("sub") || "").trim() || null;
+const initialParamLayer = (initialUrlParams.get("layer") || "").trim() || "health";
 if (initialParamQuery) state.activityQuery = initialParamQuery;
 
 const initialParamView = initialUrlParams.get("view");
 let savedView = typeof savedPrefs.activeView === "string" ? savedPrefs.activeView : null;
 if (!savedView) { try { savedView = localStorage.getItem("bridget_active_view"); } catch {} }
-const allowedInitViews = new Set(["activity", "usage", "all", "actions", "machines", "settings"]);
-const isValidView = (v) => Boolean(v && (allowedInitViews.has(v) || (v.startsWith("machine:") && v.length > 8)));
 if (initialParamGraph || initialParamTask) {
   const kind = initialParamGraph ? "graph" : "task";
   const id = initialParamGraph || initialParamTask;
   state.activitySelected = { kind, id };
   state.activityPinnedDeepLink = true;
   if (state.embedMode === "drawer") state.activityRailOpen = false;
-  selectView("activity");
+  selectView("activity", { replace: true });
   loadActivityDetail(kind, id, false);
 } else if (state.embedMode === "drawer") {
   state.activityRailOpen = true;
-  selectView("activity");
-} else if (isValidView(initialParamView)) {
-  selectView(initialParamView);
-} else if (isValidView(savedView)) {
-  selectView(savedView);
+  selectView("activity", { replace: true });
+} else if (initialParamView) {
+  selectView(initialParamView, { replace: true, sub: initialParamSub, layer: initialParamLayer });
+} else if (savedView) {
+  selectView(savedView, { replace: true });
 } else {
-  updateTopbarAction();
+  selectView("fleet", { replace: true });
 }
 if (state.embedMode !== "drawer") {
   loadStatus();
+  loadMachines(false);
+  loadTailscalePeers();
   loadUsage(false, true);
+  loadArbitrage(true);
+  loadSnoozes();
   apiRequest("/api/activity/watermark").then((wm) => { if (wm && wm.watermark) { state.activityWatermark = wm.watermark.token; updateActivityBadge(wm.watermark); } }).catch(() => {});
 }
