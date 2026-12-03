@@ -205,12 +205,35 @@ function applySidebarState() {
 }
 
 function showFeedback(kind, icon, text) {
-  const bar = document.getElementById("feedbackBar");
-  bar.className = `feedback ${kind}`;
-  bar.innerHTML = `<span><strong>${icon}</strong> ${text.replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</span>
-    <button class="btn subtle" type="button" id="fbClose">Fermer</button>`;
-  bar.classList.remove("hidden");
-  document.getElementById("fbClose").onclick = () => bar.classList.add("hidden");
+  const stack = document.getElementById("toastStack");
+  if (!stack) return;
+  const safeText = String(text ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
+  const safeIcon = String(icon ?? "●").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
+  const toast = document.createElement("div");
+  toast.className = `toast toast-${kind || "ok"}`;
+  toast.innerHTML = `<span class="toast-ico" aria-hidden="true">${safeIcon}</span><span class="toast-msg">${safeText}</span><button class="toast-close" type="button" aria-label="Fermer">✕</button>`;
+
+  while (stack.children.length >= 3) {
+    stack.firstElementChild.remove();
+  }
+  stack.appendChild(toast);
+  requestAnimationFrame(() => toast.classList.add("is-visible"));
+
+  const duration = kind === "err" ? 4800 : (kind === "warn" ? 3600 : 2600);
+  let timer = null;
+  const dismiss = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    toast.classList.remove("is-visible");
+    setTimeout(() => toast.remove(), 220);
+  };
+  const arm = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(dismiss, duration);
+  };
+  toast.querySelector(".toast-close").onclick = dismiss;
+  toast.addEventListener("mouseenter", () => { if (timer) { clearTimeout(timer); timer = null; } });
+  toast.addEventListener("mouseleave", arm);
+  arm();
 }
 
 function openModal(title, bodyHtml, footButtons, opts) {
