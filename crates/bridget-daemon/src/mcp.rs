@@ -1026,7 +1026,8 @@ fn execute_tool_at_with_identity_once(
     {
         return Err(ToolError::Technical {
             code: "capability_denied",
-            message: "outil hors du plafond de cette tâche, posture discovery".into(),
+            message: "capability_denied : outil hors du plafond de cette tâche, posture discovery (portée: cette tâche en lecture seule ; aucun arrêt global. Action: rapporter le fait dans la réponse finale au parent propriétaire, qui dispose des droits pour transmettre ou agir ; les lectures autorisées continuent)."
+                .into(),
         });
     }
     match name {

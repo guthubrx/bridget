@@ -29768,3 +29768,43 @@ fn spec407_spec198_and_unexpired_starting_are_never_prematurely_fenced() {
     drop(state);
     cleanup(&config);
 }
+
+#[test]
+fn cross_host_brief_file_warnings_flags_out_of_repo_file_and_skips_in_repo_or_local() {
+    let brief = json!({
+        "objective": "Revue finale",
+        "summary": "Diff hors depot",
+        "references": [
+            {"kind": "file", "label": "diff-tmp", "host": "monordinateur", "path": "/private/tmp/t3-roadmap-review.txt"},
+            {"kind": "file", "label": "in-repo", "host": "monordinateur", "path": "/Users/moi/Nextcloud/10.Scripts/t3/src/app.ts"},
+            {"kind": "file", "label": "local-cartae", "host": "cartae", "path": "/tmp/local.txt"}
+        ]
+    });
+    let placement = bridget_transport::protocol::RemotePlacement {
+        machine_id: "cartae".into(),
+        worker_id: "worker-cartae".into(),
+        provisioning_revision: 1,
+        project_id: "auto-15b16e".into(),
+        mapping_revision: 1,
+        origin_host: "monordinateur".into(),
+        origin_cwd: "/Users/moi/Nextcloud/10.Scripts/t3".into(),
+        source_root_identity: "root-id".into(),
+        relative_cwd: ".".into(),
+        execution_cwd: "/home/moi/.local/share/bridget-projects/auto-15b16e".into(),
+        base_commit: Some("bc210972947e70d707c5e3da0e197ab26846370e".into()),
+        definition_digest: "def".into(),
+        permission_digest: "perm".into(),
+    };
+    let warnings = cross_host_brief_file_warnings(Some(&brief), Some(&placement));
+    assert_eq!(warnings.len(), 1, "seul le fichier hors depot sur un autre hote doit alerter: {warnings:?}");
+    assert_eq!(warnings[0]["code"], "brief_ref_cross_host_not_copied");
+    assert_eq!(warnings[0]["label"], "diff-tmp");
+    assert_eq!(warnings[0]["ref_host"], "monordinateur");
+    assert_eq!(warnings[0]["execution_machine_id"], "cartae");
+    assert!(
+        warnings[0]["action"]
+            .as_str()
+            .unwrap()
+            .contains("machine_id=\"monordinateur\"")
+    );
+}

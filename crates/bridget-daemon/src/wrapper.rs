@@ -1143,8 +1143,12 @@ fn materialize_commit_view_brief_refs(
             .iter()
             .any(|h| h == &host_lower || (!host_short.is_empty() && h == host_short));
         if !host_matches {
+            let exec_host = local_hosts
+                .first()
+                .map(String::as_str)
+                .unwrap_or("locale");
             skipped_lines.push(format!(
-                "- `{label}` : fichier sur `{host}` (hors hôte local), non copié"
+                "- `{label}` : fichier sur `{host}` non copié dans la vue (copie `.bridget-brief-refs/` limitée aux fichiers présents sur la machine d'exécution `{exec_host}` ; pour un fichier non committé hors dépôt, le parent doit épingler `machine_id=\"{host}\"` ou joindre son contenu dans `task`/`brief`)"
             ));
             continue;
         }

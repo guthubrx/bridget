@@ -7504,15 +7504,67 @@ pub(super) fn factual_summary(task: &Task, result_bytes: Option<usize>) -> Value
     })
 }
 
+fn cross_host_brief_file_warnings(
+    brief: Option<&Value>,
+    remote_placement: Option<&bridget_transport::protocol::RemotePlacement>,
+) -> Vec<Value> {
+    let (Some(brief), Some(placement)) = (brief, remote_placement) else {
+        return Vec::new();
+    };
+    let Some(refs) = brief.get("references").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let exec_lower = placement.machine_id.trim().to_ascii_lowercase();
+    let exec_short = exec_lower.split('.').next().unwrap_or("");
+    let origin_cwd = Path::new(&placement.origin_cwd);
+    let mut warnings = Vec::new();
+    for item in refs {
+        if item.get("kind").and_then(Value::as_str) != Some("file") {
+            continue;
+        }
+        let Some(ref_host) = item.get("host").and_then(Value::as_str) else {
+            continue;
+        };
+        let host_lower = ref_host.trim().to_ascii_lowercase();
+        let host_short = host_lower.split('.').next().unwrap_or("");
+        if host_lower == exec_lower || (!host_short.is_empty() && host_short == exec_short) {
+            continue;
+        }
+        if let Some(raw_path) = item.get("path").and_then(Value::as_str)
+            && !placement.origin_cwd.is_empty()
+            && Path::new(raw_path).starts_with(origin_cwd)
+        {
+            // Fichier inclus dans le dossier Git d'origine : lisible dans la vue commit_view.
+            continue;
+        }
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("fichier");
+        warnings.push(json!({
+            "code": "brief_ref_cross_host_not_copied",
+            "label": label,
+            "ref_host": ref_host,
+            "execution_machine_id": placement.machine_id,
+            "action": format!(
+                "Copie .bridget-brief-refs/ limitée aux fichiers présents sur la machine d'exécution ({}). Ce fichier hors dépôt sur {} ne sera pas copié : épinglez machine_id=\"{}\" ou joignez son contenu dans task/brief.",
+                placement.machine_id, ref_host, ref_host
+            )
+        }));
+    }
+    warnings
+}
+
 fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
-    let (agent_type, model, effort, posture) = match &task.request {
+    let (agent_type, model, effort, posture, brief) = match &task.request {
         NativeDelegationRequest::Delegate {
             agent_type,
             model,
             effort,
             posture,
+            brief,
             ..
-        } => (agent_type, model, effort, posture),
+        } => (agent_type, model, effort, posture, brief.as_ref()),
         _ => unreachable!("seules les missions sont persistées"),
     };
     let body = (task.state == "result_available" && workspace_report_ready(task))
@@ -7577,6 +7629,11 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         "mailbox":mailbox});
     if let Some(warned_at) = task.pre_timeout_warned_at {
         view["pre_timeout_warned_at"] = json!(warned_at);
+    }
+    let brief_ref_warnings =
+        cross_host_brief_file_warnings(brief, task.remote_placement.as_ref());
+    if !brief_ref_warnings.is_empty() {
+        view["brief_reference_warnings"] = Value::Array(brief_ref_warnings);
     }
     let release_unconfirmed = task.projected_error().is_some_and(|error| {
         error.starts_with("remote_start_failed:remote_release:")
