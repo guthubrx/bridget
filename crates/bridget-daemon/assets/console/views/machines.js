@@ -280,7 +280,7 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, layoutSta
         ? `${inst} CLI · ${out} ${lang === "en" ? "update(s)" : "MàJ"}`
         : `${inst} CLI · ${lang === "en" ? "up to date" : "à jour"}`;
     }
-    if (!m.reachable) return lang === "en" ? "Offline (SSH)" : "Hors ligne (SSH)";
+    if (!m.reachable) return sshFailureShortLabel(m, lang);
     if (m.os === "Darwin" && m.macos_keychain_state === "locked") return lang === "en" ? "macOS Keychain locked" : "Trousseau macOS verrouillé";
     if (m.is_master) return lang === "en" ? "Master · Active" : "Maître · Actif";
     return m.worker_state === "running"
@@ -406,7 +406,86 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, layoutSta
   return { svgInner, layout: { boxes, edges, preset, hasCustom, canvasHeight } };
 }
 
-function renderActiveMachineDock(m, lang) {
+function sshFailureShortLabel(m, lang) {
+  switch (m.ssh_error_kind) {
+    case "auth_denied":
+      return lang === "en" ? "SSH auth denied" : "Accès SSH refusé";
+    case "port_refused":
+      return lang === "en" ? "SSH port closed" : "Port SSH fermé";
+    case "timeout":
+      return lang === "en" ? "SSH timeout" : "Délai SSH dépassé";
+    case "host_key":
+      return lang === "en" ? "SSH host key changed" : "Clé d'hôte SSH modifiée";
+    case "dns_error":
+      return lang === "en" ? "Host not found" : "Adresse introuvable";
+    default:
+      return lang === "en" ? "Offline (SSH)" : "Hors ligne (SSH)";
+  }
+}
+
+function renderSshDiagPanel(m, localPubkey, lang) {
+  if (m.is_local || m.reachable) return "";
+  const host = m.ssh_hostname || m.machine_id;
+  const user = m.ssh_user || "";
+  const port = m.ssh_port || 22;
+  const target = user ? `${user}@${host}` : host;
+  const copyIdCmd = user ? `ssh-copy-id -p ${port} ${user}@${host}` : `ssh-copy-id -p ${port} <utilisateur>@${host}`;
+  let title, desc;
+  switch (m.ssh_error_kind) {
+    case "auth_denied":
+      title = lang === "en"
+        ? `SSH authentication denied for ${target}`
+        : `Accès SSH refusé pour ${target}`;
+      desc = lang === "en"
+        ? `The server answers on port ${port}, but rejected user "${user || "?"}" or your local SSH key. Check the SSH username or authorize your public key on this server.`
+        : `Le serveur répond bien sur le port ${port}, mais refuse l'utilisateur « ${user || "?"} » ou votre clé SSH locale. Vérifiez le nom d'utilisateur SSH ou autorisez votre clé publique sur ce serveur.`;
+      break;
+    case "port_refused":
+      title = lang === "en" ? `SSH port ${port} refused on ${host}` : `Port SSH ${port} refusé sur ${host}`;
+      desc = lang === "en"
+        ? "SSH is either listening on another port (e.g. 2222) or the SSH service is stopped on the server."
+        : "Le service SSH écoute sur un autre port (ex. 2222) ou est arrêté sur cette machine.";
+      break;
+    case "timeout":
+      title = lang === "en" ? `Server ${host} unreachable (timeout)` : `Serveur ${host} injoignable (délai dépassé)`;
+      desc = lang === "en"
+        ? "Check that the machine is powered on, connected to Tailscale, and that no firewall blocks SSH."
+        : "Vérifiez que la machine est allumée, connectée à Tailscale, et qu'aucun pare-feu ne bloque le port SSH.";
+      break;
+    case "host_key":
+      title = lang === "en" ? `SSH host key changed for ${host}` : `Clé d'hôte SSH modifiée pour ${host}`;
+      desc = lang === "en"
+        ? "The server's SSH fingerprint changed (reinstall or IP reuse). Remove the old line in ~/.ssh/known_hosts before reconnecting."
+        : "L'empreinte SSH du serveur a changé. Retirez l'ancienne entrée dans ~/.ssh/known_hosts puis retestez.";
+      break;
+    default:
+      title = lang === "en" ? `Cannot connect to ${target} over SSH` : `Connexion SSH impossible vers ${target}`;
+      desc = lang === "en"
+        ? "Check the SSH username, address, port and authorized SSH key."
+        : "Vérifiez l'utilisateur SSH, l'adresse, le port et la clé SSH autorisée sur le serveur.";
+      break;
+  }
+  const rawHtml = m.ssh_error ? `<div class="ssh-diag-raw">${esc(m.ssh_error)}</div>` : "";
+  const pubBtn = localPubkey
+    ? `<button class="btn sm" type="button" data-copy-text="${esc(localPubkey)}" data-copy-label="${lang === "en" ? "Local SSH public key copied." : "Clé publique SSH locale copiée."}">${lang === "en" ? "Copy my SSH public key" : "Copier ma clé publique SSH"}</button>`
+    : "";
+  const copyIdBtn = `<button class="btn sm" type="button" data-copy-text="${esc(copyIdCmd)}" data-copy-label="${lang === "en" ? "ssh-copy-id command copied." : "Commande ssh-copy-id copiée."}">${lang === "en" ? "Copy ssh-copy-id" : "Copier ssh-copy-id"}</button>`;
+  return `<div class="ssh-diag-box" id="activeSshDiagBox">
+    <div class="ssh-diag-head">
+      <span class="ssh-diag-title">✕ ${esc(title)}</span>
+    </div>
+    <div class="ssh-diag-desc">${esc(desc)}</div>
+    ${rawHtml}
+    <div class="ssh-diag-actions">
+      <button class="btn primary sm" type="button" data-edit-ssh="${esc(m.machine_id)}">${lang === "en" ? "Edit SSH user / port" : "Modifier utilisateur / port SSH"}</button>
+      ${pubBtn}
+      ${copyIdBtn}
+      <button class="btn sm" type="button" data-retest-ssh="${esc(m.machine_id)}">↻ ${lang === "en" ? "Retest SSH" : "Retester SSH"}</button>
+    </div>
+  </div>`;
+}
+
+function renderActiveMachineDock(m, lang, localPubkey) {
   const disk = m.disk;
   const diskFree = disk ? fmtGb(disk.free_bytes) : "-";
   const diskTot = disk ? fmtGb(disk.total_bytes) : "";
@@ -491,6 +570,7 @@ function renderActiveMachineDock(m, lang) {
       </div>
       <div class="badges">${machineUpdateBtn}${installWorkerBtn}${sshBtn}${removeBtn}</div>
     </div>
+    ${renderSshDiagPanel(m, localPubkey, lang)}
     <div class="dock-grid">
       <div class="dock-kv">
         <span class="dock-kv-label">${lang === "en" ? "Disk space" : "Espace disque"}</span>
@@ -500,7 +580,7 @@ function renderActiveMachineDock(m, lang) {
       <div class="dock-kv">
         <span class="dock-kv-label">Bridget</span>
         <strong class="mono">${esc(m.bridget_version || "-")}</strong>
-        <span class="row-sub">${m.ssh_hostname ? `${esc(m.ssh_user || "moi")}@${esc(m.ssh_hostname)}:${esc(m.ssh_port || 22)}` : (lang === "en" ? "Local host" : "Hôte local")}</span>
+        <span class="row-sub">${m.ssh_hostname ? `${esc(m.ssh_user || "?")}@${esc(m.ssh_hostname)}:${esc(m.ssh_port || 22)}` : (lang === "en" ? "Local host" : "Hôte local")}</span>
       </div>
       <div class="dock-kv">
         <span class="dock-kv-label">${lang === "en" ? "Access security" : "Sécurité d'accès"}</span>
@@ -521,7 +601,6 @@ function renderEnrollmentDock(selectedId, candidates, lang) {
   const peer = candidates.find((p) => p.hostname === hostKey) || null;
   const isOwn = peer ? Boolean(peer.is_self_owner) : false;
   const defProt = isOwn ? "standard" : "encrypted";
-  const defUser = isOwn ? "moi" : "";
 
   return `<section class="dock-panel" id="inlineEnrollDock">
     <div class="dock-head">
@@ -532,12 +611,12 @@ function renderEnrollmentDock(selectedId, candidates, lang) {
       <button class="btn sm" type="button" id="enrollOpenModalBtn">${lang === "en" ? "Advanced assistant..." : "Assistant complet..."}</button>
     </div>
     <div class="field-grid-3">
-      <div class="field"><label for="inlSrvId">${lang === "en" ? "Server name" : "Nom du serveur"}</label><input id="inlSrvId" type="text" value="${esc(peer ? peer.hostname : "")}" placeholder="ex. gpu-lab" /></div>
-      <div class="field"><label for="inlSrvHost">${lang === "en" ? "IP or address" : "Adresse IP ou domaine"}</label><input id="inlSrvHost" type="text" value="${esc(peer ? peer.ipv4 : "")}" placeholder="ex. 100.x.y.z" /></div>
+      <div class="field"><label for="inlSrvId">${lang === "en" ? "Server name *" : "Nom du serveur *"}</label><input id="inlSrvId" type="text" value="${esc(peer ? peer.hostname : "")}" placeholder="ex. gpu-lab" /></div>
+      <div class="field"><label for="inlSrvHost">${lang === "en" ? "IP or address *" : "Adresse IP ou domaine *"}</label><input id="inlSrvHost" type="text" value="${esc(peer ? peer.ipv4 : "")}" placeholder="ex. 100.x.y.z" /></div>
       <div class="field"><label for="inlSrvPort">Port SSH</label><input id="inlSrvPort" type="number" value="" placeholder="Auto 22" min="1" max="65535" /></div>
     </div>
     <div class="field-grid-2">
-      <div class="field"><label for="inlSrvUser">${lang === "en" ? "SSH user" : "Utilisateur SSH"}</label><input id="inlSrvUser" type="text" value="${esc(defUser)}" placeholder="moi" /></div>
+      <div class="field"><label for="inlSrvUser">${lang === "en" ? "SSH user * (required)" : "Utilisateur SSH * (obligatoire)"}</label><input id="inlSrvUser" type="text" value="" placeholder="${lang === "en" ? "e.g. ubuntu, francois" : "ex. francois, ubuntu"}" required autocomplete="off" /></div>
       <div class="field">
         <label for="inlSrvSecurity">${lang === "en" ? "Security mode (auto-adapted)" : "Niveau de sécurité (adapté automatiquement)"}</label>
         <select id="inlSrvSecurity">
@@ -559,7 +638,7 @@ export function renderMachinesView(ctx) {
   const {
     data, tsPeersData, selectedId, layer, lang, fleetLayout, fleetFullscreen,
     onSelectNode, onSetLayer, onSaveLayout, onResetLayout, onToggleFullscreen,
-    onAddSsh, onAddServer, onEditSsh, onRepair,
+    onAddSsh, onAddServer, onEditSsh, onRepair, onCopyText,
     onDeployClient, onBatchUpdate, onRemoveMachine, onReloadRegistry,
     onVaultAction, onInstallWorker, onInlinePreflight, onInlineEnroll, onRefreshMachines,
   } = ctx;
@@ -643,7 +722,7 @@ export function renderMachinesView(ctx) {
   </section>`;
 
   const dockHtml = selectedMachine
-    ? renderActiveMachineDock(selectedMachine, lang)
+    ? renderActiveMachineDock(selectedMachine, lang, data.local_ssh_pubkey || null)
     : renderEnrollmentDock(effectiveSel, candidates, lang);
 
   const clientPills = [...byClient.values()].map((g) =>
@@ -989,6 +1068,16 @@ export function renderMachinesView(ctx) {
     };
   }
   for (const b of root.querySelectorAll("[data-edit-ssh]")) b.onclick = () => { const m = byId.get(b.getAttribute("data-edit-ssh")); if (m && onEditSsh) onEditSsh(m); };
+  for (const b of root.querySelectorAll("[data-retest-ssh]")) b.onclick = () => { if (onRefreshMachines) onRefreshMachines(true); };
+  for (const b of root.querySelectorAll("[data-copy-text]")) {
+    b.onclick = () => {
+      const txt = b.getAttribute("data-copy-text") || "";
+      const lbl = b.getAttribute("data-copy-label") || (lang === "en" ? "Copied to clipboard." : "Copié dans le presse-papiers.");
+      if (onCopyText) onCopyText(txt, lbl);
+    };
+  }
+  const inlUserInput = document.getElementById("inlSrvUser");
+  if (inlUserInput) inlUserInput.oninput = () => inlUserInput.classList.remove("is-invalid");
   for (const b of root.querySelectorAll("[data-repair-m]")) {
     b.onclick = () => {
       const m = byId.get(b.getAttribute("data-repair-m"));
