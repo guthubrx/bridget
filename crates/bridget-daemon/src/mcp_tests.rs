@@ -7490,12 +7490,22 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
     let mut total_bytes = 0usize;
     for tool in &compact {
         let encoded = serde_json::to_string(tool).unwrap();
-        // Plafond empirique Antigravity ACP constaté le 27/11/2026 sur 109 outils MCP :
-        // max conservé = 575 octets, min écarté = 672 octets. Garder chaque outil <= 550 octets.
+        // Plafond empirique Antigravity ACP constaté le 03/12/2026 : 545 octets / 13 champs
+        // sur bridget_auto_delegate était retiré silencieusement alors que 533 octets / 7 champs
+        // restait exposé. Garder chaque outil <= 500 octets et <= 12 propriétés avec marge N+1.
         assert!(
-            encoded.len() <= 550,
-            "outil compact trop volumineux ({} octets > 550): {}",
+            encoded.len() <= 500,
+            "outil compact trop volumineux ({} octets > 500): {}",
             encoded.len(),
+            tool["name"]
+        );
+        let prop_count = tool
+            .pointer("/inputSchema/properties")
+            .and_then(Value::as_object)
+            .map_or(0, serde_json::Map::len);
+        assert!(
+            prop_count <= 12,
+            "outil compact avec trop de propriétés ({prop_count} > 12): {}",
             tool["name"]
         );
         let desc = tool["description"].as_str().unwrap();
@@ -7528,8 +7538,6 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
         "effort",
         "machine_id",
         "posture",
-        "reply_timeout",
-        "keep_alive_secs",
         "expected_base_commit",
         "workspace",
         "brief",
@@ -7537,6 +7545,16 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
         assert!(
             auto["inputSchema"]["properties"].get(field).is_some(),
             "champ manquant: {field}"
+        );
+    }
+    let explicit = compact
+        .iter()
+        .find(|t| t["name"] == "bridget_delegate")
+        .expect("bridget_delegate present");
+    for field in ["machine_id", "project_id"] {
+        assert!(
+            explicit["inputSchema"]["properties"].get(field).is_some(),
+            "champ placement manquant sur bridget_delegate: {field}"
         );
     }
     let specialists = compact

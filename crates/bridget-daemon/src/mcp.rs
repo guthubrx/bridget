@@ -3023,11 +3023,14 @@ const COMPACT_MCP_TOOLS: &[&str] = &[
 ];
 
 // Antigravity ACP retire silencieusement tout outil MCP dont le schéma compact
-// dépasse ~600 octets (constat empirique 27/11/2026 sur 109 outils : max conservé
-// 575 octets, min rejeté 672 octets). Garder chaque outil <= 550 octets ici ;
-// les champs avancés (connection_id, resume_on_limit, quota_fallback_authorized,
-// service_tier, workload, urgent, child_requests, project_id) restent acceptés
-// côté serveur et documentés dans le schéma complet et skills/bridget/SKILL.md.
+// atteint la falaise observée (~540-545 octets ou 13 propriétés : constat du
+// 03/12/2026 où bridget_auto_delegate à 545 octets / 13 champs était retiré
+// alors que bridget_delegate_graph à 533 octets et bridget_delegate à 524
+// octets / 12 champs restaient visibles). Garder chaque outil <= 500 octets et
+// <= 12 propriétés ici ; les champs avancés (reply_timeout, keep_alive_secs,
+// connection_id, resume_on_limit, quota_fallback_authorized, service_tier,
+// workload, urgent, child_requests, project_id sur auto) restent acceptés côté
+// serveur et documentés dans le schéma complet et skills/bridget/SKILL.md.
 const COMPACT_AUTO_DELEGATE_FIELDS: &[&str] = &[
     "request_id",
     "task",
@@ -3037,8 +3040,6 @@ const COMPACT_AUTO_DELEGATE_FIELDS: &[&str] = &[
     "effort",
     "machine_id",
     "posture",
-    "reply_timeout",
-    "keep_alive_secs",
     "expected_base_commit",
     "workspace",
     "brief",
@@ -3050,11 +3051,10 @@ const COMPACT_DELEGATE_FIELDS: &[&str] = &[
     "agent_type",
     "cwd",
     "machine_id",
+    "project_id",
     "model",
     "effort",
     "posture",
-    "reply_timeout",
-    "keep_alive_secs",
     "workspace",
     "brief",
 ];
@@ -3115,9 +3115,9 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
 
 fn compact_field_hint(tool_name: &str, field: &str) -> Option<&'static str> {
     match (tool_name, field) {
-        ("bridget_delegate_graph", "steps") => Some(
-            "[{step_id,depends_on?,when?,delegation,map?,convergence?:{verify,gate?,escalation?,max_iterations?}}]",
-        ),
+        ("bridget_delegate_graph", "steps") => {
+            Some("[{step_id,depends_on?,when?,delegation,map?,convergence?}]")
+        }
         ("bridget_task_continue", "brief") => Some(
             "Objet fermé : objective et summary (requis), results, decisions, questions, next_step, references, limitations.",
         ),

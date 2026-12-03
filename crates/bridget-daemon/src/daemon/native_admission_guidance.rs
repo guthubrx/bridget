@@ -160,6 +160,21 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "Le script distant de préparation a renvoyé un échec sans code plus spécifique. Le responsable Bridget doit vérifier le journal du worker source et l'état du dossier cible, sans supprimer un dépôt existant. Conserver la clé et lire detail.admission avant toute reprise.",
             None,
         ),
+        "remote_placement_invalid" => (
+            "Fournissez machine_id et project_id ensemble, ou omettez-les pour déléguer localement (ou utilisez bridget_auto_delegate).",
+            "bridget_delegate exige machine_id et project_id ensemble pour un placement distant explicite ; fournir machine_id seul (sans project_id) ou un couple incohérent est refusé. Pour exécuter sur la machine courante, omettez machine_id et project_id, ou appelez bridget_auto_delegate (qui résout project_id automatiquement depuis cwd). Pour un placement distant explicite, reprenez machine_id et project_id depuis bridget_capabilities. Conserver la clé et lire detail.admission avant toute nouvelle demande.",
+            Some("machine_id"),
+        ),
+        "remote_preparation_required" => (
+            "Utilisez bridget_auto_delegate ou passez par le parcours de préparation distante avant bridget_delegate avec machine_id.",
+            "Un placement distant explicite sur bridget_delegate requiert une préparation préalable du dossier projet sur la machine cible. Utilisez bridget_auto_delegate (qui orchestre la préparation et résout project_id) ou omettez machine_id pour un lancement local sur la machine courante. Conserver la clé et lire detail.admission avant toute reprise.",
+            Some("machine_id"),
+        ),
+        "remote_fallback_forbidden" => (
+            "Retirez le champ fallback pour un placement distant explicite, ou utilisez bridget_auto_delegate.",
+            "Le champ fallback local de bridget_delegate n'est pas admis avec un placement distant explicite (machine_id). Utilisez bridget_auto_delegate pour bénéficier du routage flotte, ou retirez fallback avant de soumettre une nouvelle demande. Conserver la clé et lire detail.admission avant toute reprise.",
+            Some("fallback"),
+        ),
         "expected_base_commit_required" => (
             "Fournissez expected_base_commit : le SHA Git source complet manque.",
             "Dans cwd sur la machine du parent, lire le commit résolu : HEAD en shared, workspace.base_ref (HEAD si absent) en worktree. Donner le SHA complet de 40 caractères sans changer la version demandée. Le champ est requis dans un dépôt Git et pour compilation/worktree ; hors Git en general/shared seulement il peut être omis. Consulter detail.admission avant correction de l’enveloppe : une demande en cours ou d’issue inconnue ne doit pas être dupliquée ; un refus durable ne se rouvre pas au rejeu.",
@@ -633,6 +648,9 @@ mod tests {
     #[test]
     fn spec211_refusals_name_action_scope_and_human_decision() {
         for code in [
+            "remote_placement_invalid",
+            "remote_preparation_required",
+            "remote_fallback_forbidden",
             "expected_base_commit_required",
             "cwd_outside_parent_project",
             "project_mapping_unknown",
