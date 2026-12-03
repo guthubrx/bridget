@@ -513,6 +513,57 @@ pub(crate) struct UsageSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HeadroomOpportunity {
+    pub subscription_id: String,
+    pub engine: String,
+    pub account_label: String,
+    pub window_label: String,
+    pub remaining_percent: u8,
+    pub expected_remaining_percent: u8,
+    pub lag_points: i16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_in_secs: Option<i64>,
+    pub urgent_expiring_soon: bool,
+    pub banked_resets: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HeadroomPolicy {
+    pub batch_allowed: bool,
+    pub steer_on_deplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verdict: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl Default for HeadroomPolicy {
+    fn default() -> Self {
+        Self {
+            batch_allowed: true,
+            steer_on_deplete: true,
+            last_verdict: None,
+            updated_at: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HeadroomVerdict {
+    /// "go" | "caution" | "slow_down"
+    pub verdict: String,
+    pub can_run_heavy_batch: bool,
+    pub batch_allowed: bool,
+    pub steer_on_deplete: bool,
+    pub summary_fr: String,
+    pub summary_en: String,
+    #[serde(default)]
+    pub opportunities: Vec<HeadroomOpportunity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct UsageReport {
     pub generated_at: i64,
     pub cache_ttl_secs: u64,
@@ -527,6 +578,8 @@ pub(crate) struct UsageReport {
     pub machines: Vec<MachineAccountRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arbitrage: Vec<crate::account_yield::EngineArbitrageRecommendation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headroom: Option<HeadroomVerdict>,
     pub summary: UsageSummary,
 }
 
@@ -652,6 +705,176 @@ fn cache_path() -> Result<PathBuf, String> {
 
 fn history_path() -> Result<PathBuf, String> {
     Ok(state_root_dir()?.join("usage-history.jsonl"))
+}
+
+fn headroom_policy_path() -> Result<PathBuf, String> {
+    Ok(state_root_dir()?.join("headroom-policy.json"))
+}
+
+pub(crate) fn load_headroom_policy() -> HeadroomPolicy {
+    let Ok(path) = headroom_policy_path() else {
+        return HeadroomPolicy::default();
+    };
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HeadroomPolicy>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_headroom_policy(policy: &HeadroomPolicy) -> Result<(), String> {
+    let path = headroom_policy_path()?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("création dossier politique marge : {e}"))?;
+    }
+    let body = serde_json::to_vec_pretty(policy)
+        .map_err(|e| format!("encodage politique marge : {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body).map_err(|e| format!("écriture politique marge : {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("validation politique marge : {e}"))?;
+    Ok(())
+}
+
+fn estimate_window_duration_secs(window: &str) -> i64 {
+    let w = window.to_ascii_lowercase();
+    if w.contains("5h") || w.contains("5_hour") || w.contains("session") {
+        5 * 3600
+    } else if w.contains("day") || w.contains("24h") || w.contains("daily") {
+        24 * 3600
+    } else if w.contains("month") || w.contains("30d") {
+        30 * 86400
+    } else {
+        // Default weekly window (7 days)
+        7 * 86400
+    }
+}
+
+pub(crate) fn compute_headroom_verdict(
+    subscriptions: &[SubscriptionQuota],
+    policy: &HeadroomPolicy,
+    now: i64,
+) -> HeadroomVerdict {
+    let mut opportunities: Vec<HeadroomOpportunity> = Vec::new();
+    let mut overconsumed_count = 0usize;
+    let mut live_weekly_count = 0usize;
+
+    for sub in subscriptions {
+        if !matches!(
+            sub.source_state.as_str(),
+            "live_probe" | "observed" | "stale_reset" | "inactive_cached"
+        ) {
+            continue;
+        }
+        let banked = sub.manual_resets_available.unwrap_or(0);
+        for win in &sub.windows {
+            let dur = estimate_window_duration_secs(&win.window);
+            if dur < 24 * 3600 {
+                // Skip 5h burst windows for multi-day surplus decisions
+                continue;
+            }
+            let Some(rem) = win.remaining_percent else {
+                continue;
+            };
+            let used = win.used_percent.unwrap_or_else(|| 100u8.saturating_sub(rem));
+            live_weekly_count += 1;
+            let resets_in = win.resets_at.map(|ts| (ts - now).max(0));
+            let expected_rem: u8 = match resets_in {
+                Some(secs_left) => {
+                    let frac = (secs_left as f64 / dur as f64).clamp(0.0, 1.0);
+                    (frac * 100.0).round() as u8
+                }
+                None => 50,
+            };
+            let expected_used = 100u8.saturating_sub(expected_rem);
+            // lag_points > 0 means under-consumed (surplus available)
+            let lag_points = (expected_used as i16) - (used as i16);
+            let urgent = rem >= 10 && resets_in.is_some_and(|s| s > 0 && s <= 24 * 3600);
+
+            if lag_points < -8 {
+                overconsumed_count += 1;
+            }
+            if urgent || lag_points >= 8 || (banked > 0 && rem >= 40) {
+                opportunities.push(HeadroomOpportunity {
+                    subscription_id: sub.id.clone(),
+                    engine: sub.engine.clone(),
+                    account_label: sub.account_label.clone(),
+                    window_label: win.label.clone(),
+                    remaining_percent: rem,
+                    expected_remaining_percent: expected_rem,
+                    lag_points,
+                    resets_at: win.resets_at,
+                    resets_in_secs: resets_in,
+                    urgent_expiring_soon: urgent,
+                    banked_resets: banked,
+                });
+            }
+        }
+    }
+
+    opportunities.sort_by(|a, b| {
+        b.urgent_expiring_soon
+            .cmp(&a.urgent_expiring_soon)
+            .then_with(|| b.lag_points.cmp(&a.lag_points))
+            .then_with(|| b.remaining_percent.cmp(&a.remaining_percent))
+    });
+
+    let has_urgent = opportunities.iter().any(|o| o.urgent_expiring_soon);
+    let has_surplus = !opportunities.is_empty();
+
+    let (verdict, summary_fr, summary_en) = if has_urgent {
+        let top = &opportunities[0];
+        let hrs = top.resets_in_secs.unwrap_or(0) / 3600;
+        (
+            "go".to_string(),
+            format!(
+                "Feu vert : {} % disponibles sur {} (remise à zéro dans {} h).",
+                top.remaining_percent, top.account_label, hrs.max(1)
+            ),
+            format!(
+                "GO: {}% left on {} (resets in {}h).",
+                top.remaining_percent, top.account_label, hrs.max(1)
+            ),
+        )
+    } else if has_surplus {
+        let top = &opportunities[0];
+        (
+            "go".to_string(),
+            format!(
+                "Feu vert : marge disponible ({} % restants sur {}, +{} pts de retard de consommation).",
+                top.remaining_percent,
+                top.account_label,
+                top.lag_points.max(0)
+            ),
+            format!(
+                "GO: headroom available ({}% left on {}, +{} pts under pace).",
+                top.remaining_percent,
+                top.account_label,
+                top.lag_points.max(0)
+            ),
+        )
+    } else if live_weekly_count > 0 && overconsumed_count * 2 >= live_weekly_count {
+        (
+            "slow_down".to_string(),
+            "Freiner : consommation en avance sur le rythme hebdomadaire.".to_string(),
+            "Slow down: consumption is ahead of weekly pace.".to_string(),
+        )
+    } else {
+        (
+            "caution".to_string(),
+            "Rythme équilibré : pas de surplus urgent à écouler.".to_string(),
+            "Balanced pace: no urgent surplus to consume.".to_string(),
+        )
+    };
+
+    let can_run_heavy_batch = verdict == "go" && policy.batch_allowed;
+    HeadroomVerdict {
+        verdict,
+        can_run_heavy_batch,
+        batch_allowed: policy.batch_allowed,
+        steer_on_deplete: policy.steer_on_deplete,
+        summary_fr,
+        summary_en,
+        opportunities,
+    }
 }
 
 /// Normalise un alias fournisseur vers l'identifiant canonique (`claude`, `codex`,
@@ -4313,6 +4536,9 @@ pub(crate) fn collect_usage_targeted(
         now,
     );
 
+    let headroom_policy = load_headroom_policy();
+    let headroom = compute_headroom_verdict(&subscriptions, &headroom_policy, now);
+
     Ok(UsageReport {
         generated_at: now,
         cache_ttl_secs: USAGE_CACHE_TTL_SECS,
@@ -4322,6 +4548,7 @@ pub(crate) fn collect_usage_targeted(
         subscriptions,
         machines: machine_rows,
         arbitrage,
+        headroom: Some(headroom),
         summary: UsageSummary {
             total_subscriptions,
             with_live_quota,
@@ -5484,6 +5711,7 @@ mod tests {
             subscriptions: deduped,
             machines: machine_rows,
             arbitrage: vec![],
+            headroom: None,
             summary: UsageSummary {
                 total_subscriptions: 1,
                 with_live_quota: 1,
@@ -5795,6 +6023,7 @@ mod tests {
             }],
             machines: vec![],
             arbitrage: vec![],
+            headroom: None,
             summary: UsageSummary {
                 total_subscriptions: 1,
                 with_live_quota: 1,
@@ -5894,6 +6123,7 @@ mod tests {
             subscriptions: subs,
             machines: vec![],
             arbitrage: vec![],
+            headroom: None,
             summary: UsageSummary {
                 total_subscriptions: 1,
                 with_live_quota: 1,

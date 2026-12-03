@@ -352,10 +352,18 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
   const bbHtml = bbEntries.length ? `<details class="insp-details" data-det-key="bb-${esc(graph.graph_id)}"><summary>Tableau noir (${bbEntries.length})</summary>${bbEntries.map(([k, e]) => `<div class="bb-row"><div class="iter-head"><code>${esc(k)}</code><span class="row-sub">${esc(e.updated_by_step || "—")} · ${esc(fmtTime(e.updated_at))}</span></div><pre class="log-pre">${esc(JSON.stringify(e.value, null, 2).slice(0, 600))}</pre></div>`).join("")}</details>` : "";
   const leftCol = errHtml || iterHtml || mapHtml || (step.factual_summary ? `<div class="insp-box"><div class="insp-sub">Résumé factuel</div><div class="wrap-text">${esc(step.factual_summary)}</div></div>` : "");
   const extraBelow = (errHtml && (iterHtml || mapHtml)) ? `${iterHtml}${mapHtml}` : "";
+  const steerTarget = step.child_agent_id || step.agent_id || step.task_id || "";
+  const isStepRunning = step.state === "running" || step.state === "launching";
+  const steerHtml = isStepRunning && steerTarget
+    ? `<div class="steer-box">
+        <input id="actSteerInput" type="text" placeholder="Envoyer une consigne immédiate (steer) à l'agent en cours..." autocomplete="off" />
+        <button class="btn primary sm" type="button" id="actSteerSendBtn" data-steer-target="${esc(steerTarget)}">Envoyer (steer)</button>
+      </div>`
+    : "";
   return `<section class="s2a-popover${isErr ? " is-err" : ""}"><div class="s2a-pointer" style="left:${ptrPct.toFixed(1)}%"></div>
     <div class="s2a-pop-head"><div class="s2a-pop-title">${stateBadge(step.state)}${logo}<strong class="wrap-text">${stepNumTag(stepNum)} ${esc(step.step_id)}</strong><span class="mono row-sub">${esc(step.engine || "auto")} · ${esc(step.model || "auto")} · ${esc(step.machine_id || "auto")}</span></div></div>
-    <div class="s2a-pop-grid${leftCol ? "" : " single"}">${leftCol}${metaCard}</div>${extraBelow}
-    <div class="s2a-pop-details"><details class="insp-details" data-det-key="prompt-${esc(step.step_id)}"><summary>Consigne de l'étape</summary><pre class="log-pre">${esc(step.task_prompt_excerpt || "—")}</pre></details>${step.result_excerpt ? `<details class="insp-details" data-det-key="res-${esc(step.step_id)}"><summary>Résultat de l'étape</summary><pre class="log-pre">${esc(step.result_excerpt)}</pre></details>` : ""}${bbHtml}</div>
+    <div class="s2a-pop-grid${leftCol ? "" : " single"}">${leftCol}${metaCard}</div>${extraBelow}${steerHtml}
+    <div class="s2a-pop-details"><details class="insp-details" data-det-key="prompt-${esc(step.step_id)}"><summary>Consigne de l'étape</summary><pre class="log-pre">${esc(step.task_prompt_excerpt || "-")}</pre></details>${step.result_excerpt ? `<details class="insp-details" data-det-key="res-${esc(step.step_id)}"><summary>Résultat de l'étape</summary><pre class="log-pre">${esc(step.result_excerpt)}</pre></details>` : ""}${bbHtml}</div>
   </section>`;
 }
 
@@ -389,6 +397,7 @@ function renderTaskDetail(task, nowTs, railOpen, embedMode) {
         <div class="insp-kv"><span class="row-sub">Durée / Tokens / Coût</span><strong class="mono">${esc(durTxt)} · ${tokStr}</strong></div>
       </div>
       ${task.graph_link ? `<div class="insp-box" style="margin-top:10px;flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap"><span>Sous-tâche rattachée au graphe <code>${esc(task.graph_link.graph_id)}</code> (étape <code>${esc(task.graph_link.step_id)}</code>).</span><button class="btn subtle" type="button" data-open-parent-graph="${esc(task.graph_link.graph_id)}">Ouvrir le graphe parent →</button></div>` : ""}
+      ${task.is_active && (task.child_agent_id || task.agent_id) ? `<div class="steer-box"><input id="actSteerInput" type="text" placeholder="Envoyer une consigne immédiate (steer) à cet agent..." autocomplete="off" /><button class="btn primary sm" type="button" id="actSteerSendBtn" data-steer-target="${esc(task.child_agent_id || task.agent_id)}">Envoyer (steer)</button></div>` : ""}
       ${task.error ? `<div class="err-alert" style="margin-top:10px"><div class="err-alert-head">▲ Erreur</div><div class="err-alert-code">${esc(task.error)}</div></div>` : ""}
       <div class="s2a-pop-details" style="margin-top:10px">
         <details class="insp-details" data-det-key="tprompt-${esc(task.task_id)}"><summary>Consigne envoyée</summary><pre class="log-pre">${esc(task.prompt_excerpt || "—")}</pre></details>
@@ -620,4 +629,17 @@ function bindCommon(ctx, root, graphSteps, activeStepId) {
   if (cg && ctx.detail && ctx.detail.graph) cg.onclick = () => ctx.onCancel("graph", ctx.detail.graph.graph_id, ctx.detail.graph.title || ctx.detail.graph.graph_id, Number(cg.getAttribute("data-active-steps") || 0));
   const ct = document.getElementById("actCancelTaskBtn");
   if (ct && ctx.detail && ctx.detail.task) ct.onclick = () => ctx.onCancel("task", ctx.detail.task.task_id, ctx.detail.task.title || ctx.detail.task.task_id, 1);
+  const steerBtn = document.getElementById("actSteerSendBtn");
+  const steerInput = document.getElementById("actSteerInput");
+  if (steerBtn && steerInput && ctx.onSteerAgent) {
+    const sendSteer = () => {
+      const msg = (steerInput.value || "").trim();
+      const target = steerBtn.getAttribute("data-steer-target");
+      if (!msg || !target) return;
+      steerInput.value = "";
+      ctx.onSteerAgent(target, msg);
+    };
+    steerBtn.onclick = sendSteer;
+    steerInput.onkeydown = (ev) => { if (ev.key === "Enter") sendSteer(); };
+  }
 }

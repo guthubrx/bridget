@@ -770,8 +770,8 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 5400,
-        "budget UI dépassé : {ui_lines} lignes (max 5400 pour 5 onglets incluant Activité & Graphes SVG, mode tiroir, pilotage multi-comptes Spec 321, assistant enrôlement serveur/coffre & persistance navigateur Spec 322)"
+        ui_lines <= 6000,
+        "budget UI dépassé : {ui_lines} lignes (max 6000 incluant Modèle B v5 : carte SVG flotte 3 couches, enrôlement inline, marge/steer, alertes bilingues FR/EN, palette Cmd+K et historique URL)"
     );
 }
 
@@ -1345,6 +1345,130 @@ async fn spec322_console_routes_require_auth_and_ui_exposes_controls() {
             res.status
         );
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn spec412_modele_b_backend_features_and_routes() {
+    // 1) Nettoyage des titres d'activité (sans LLM, déterministe).
+    assert_eq!(
+        crate::console_activity::clean_activity_title(
+            "Tu es un expert Rust senior. Auditer les timeouts du worker sur macbook-m1\nContraintes : aucune."
+        ),
+        "Auditer les timeouts du worker sur macbook-m1"
+    );
+    assert_eq!(
+        crate::console_activity::clean_activity_title(
+            "You are a staff engineer. **Refactor** cache eviction policy."
+        ),
+        "Refactor cache eviction policy."
+    );
+    assert_eq!(
+        crate::console_activity::clean_activity_title("Perf Lot 9"),
+        "Perf Lot 9"
+    );
+
+    // 2) Verdict Marge / Surplus (headroom) déterministe.
+    let now = 1_800_000_000i64;
+    let sub = crate::usage_quotas::SubscriptionQuota {
+        id: "agy-main".into(),
+        engine: "antigravity".into(),
+        provider_label: "Antigravity".into(),
+        account_label: "perso@example.com".into(),
+        account_email: Some("perso@example.com".into()),
+        account_id: None,
+        plan_type: Some("AI Pro".into()),
+        machine_id: "monordinateur".into(),
+        machines: vec!["monordinateur".into()],
+        connection_ids: vec!["agy".into()],
+        source_state: "live_probe".into(),
+        source_label: "live".into(),
+        logged_in: Some(true),
+        credits_balance: None,
+        credits_unlimited: false,
+        windows: vec![crate::usage_quotas::QuotaWindow {
+            pool: None,
+            label: "7j".into(),
+            window: "weekly".into(),
+            remaining_percent: Some(78),
+            used_percent: Some(22),
+            resets_at: Some(now + 2 * 86400),
+            status: "ok".into(),
+            delta_1h: None,
+        }],
+        observed_at: Some(now),
+        detail: None,
+        manual_resets_available: None,
+        manual_reset_expirations: Vec::new(),
+    };
+    let policy = crate::usage_quotas::HeadroomPolicy {
+        batch_allowed: true,
+        steer_on_deplete: true,
+        last_verdict: None,
+        updated_at: now,
+    };
+    let verdict = crate::usage_quotas::compute_headroom_verdict(&[sub], &policy, now);
+    assert_eq!(verdict.verdict, "go");
+    assert!(verdict.can_run_heavy_batch);
+    assert_eq!(verdict.opportunities.len(), 1);
+    assert!(verdict.opportunities[0].lag_points >= 40);
+
+    // 3) Routes authentifiées : ui-prefs lang, actions/snooze, usage/headroom-policy, usage/steer-notify.
+    let dir = temp_private_dir("spec412");
+    let prefs = dir.join("ui-prefs.json");
+    let reg = dir.join("agents.json");
+    write_private_registry(&reg, false);
+    let (port, launch_token, _) = spawn_test_server(
+        Some(reg.clone()),
+        Some(reg),
+        prefs.clone(),
+        SESSION_TTL,
+    )
+    .await;
+
+    for (method, path, body) in [
+        ("GET", "/api/actions/snooze", None),
+        ("POST", "/api/actions/snooze", Some(r#"{"key":"k1","hours":24}"#)),
+        ("POST", "/api/usage/headroom-policy", Some(r#"{"allow_background_on_surplus":true}"#)),
+        ("POST", "/api/usage/steer-notify", Some(r#"{"dry_run":true}"#)),
+    ] {
+        let r = raw_http(port, method, path, &[], body).await;
+        assert!(r.status == 401 || r.status == 403, "{method} {path} -> {}", r.status);
+    }
+
+    let (cookie, token) = bootstrap_session(port, &launch_token).await;
+    let origin = format!("http://127.0.0.1:{port}");
+    let auth_post = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("x-bridget-token", token.as_str()),
+    ];
+    let auth_get = [
+        ("Cookie", cookie.as_str()),
+        ("x-bridget-token", token.as_str()),
+    ];
+
+    let lang_res = raw_http(port, "POST", "/api/ui-prefs", &auth_post, Some(r#"{"lang":"en"}"#)).await;
+    assert_eq!(lang_res.status, 200, "{}", lang_res.body);
+    assert!(lang_res.body.contains(r#""lang":"en""#));
+    let html_res = raw_http(port, "GET", "/", &[("Cookie", cookie.as_str())], None).await;
+    assert_eq!(html_res.status, 200);
+    assert!(html_res.body.contains(r#"lang="en""#));
+
+    let snz = raw_http(port, "POST", "/api/actions/snooze", &auth_post, Some(r#"{"key":"alert-kc-m1","hours":24}"#)).await;
+    assert_eq!(snz.status, 200, "{}", snz.body);
+    let snz_get = raw_http(port, "GET", "/api/actions/snooze", &auth_get, None).await;
+    assert_eq!(snz_get.status, 200);
+    assert!(snz_get.body.contains("alert-kc-m1"));
+    let snz_clr = raw_http(port, "POST", "/api/actions/snooze", &auth_post, Some(r#"{"key":"alert-kc-m1","hours":0}"#)).await;
+    assert_eq!(snz_clr.status, 200);
+    let snz_get2 = raw_http(port, "GET", "/api/actions/snooze", &auth_get, None).await;
+    assert!(!snz_get2.body.contains("alert-kc-m1"));
+
+    let dry = raw_http(port, "POST", "/api/usage/steer-notify", &auth_post, Some(r#"{"dry_run":true}"#)).await;
+    assert_eq!(dry.status, 200, "{}", dry.body);
+    assert!(dry.body.contains(r#""status":"dry_run""#));
 
     let _ = fs::remove_dir_all(&dir);
 }

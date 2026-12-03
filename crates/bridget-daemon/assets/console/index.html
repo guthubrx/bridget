@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fr" data-theme-pref="__BRIDGET_THEME__" data-embed="__BRIDGET_EMBED__">
+<html lang="__BRIDGET_LANG__" data-theme-pref="__BRIDGET_THEME__" data-lang-pref="__BRIDGET_LANG__" data-embed="__BRIDGET_EMBED__">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -19,57 +19,89 @@
 <link rel="stylesheet" href="./assets/styles.css" />
 </head>
 <body>
-<div class="shell" id="appShell">
-  <aside class="sidebar" id="mainSidebar" aria-label="Navigation principale">
-    <div class="brand" title="Bridget Console">
-      <span class="brand-mark" aria-hidden="true"><img class="brand-logo" src="./assets/bridget-logo.svg" alt="" /></span>
-      <div class="brand-text nav-txt">
-        <span class="brand-name">Bridget</span><span class="brand-sep" aria-hidden="true">/</span><span class="brand-section">Console</span>
+<div class="shell rail-expanded" id="appShell">
+  <aside class="sidebar expanded" id="mainSidebar" aria-label="Navigation principale">
+    <div class="brand-row">
+      <div class="brand" title="Bridget Console">
+        <span class="brand-mark" aria-hidden="true"><img class="brand-logo" src="./assets/bridget-logo.svg" alt="" /></span>
+        <span class="brand-name nav-txt">Bridget</span>
+      </div>
+      <div class="brand-tools nav-txt">
+        <button class="mini-btn" type="button" id="langToggleBtn" title="Changer la langue (FR / EN)">FR</button>
+        <button class="mini-btn" type="button" id="themeToggleBtn" title="Basculer Clair / Sombre">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
       </div>
     </div>
+
+    <button class="search-btn nav-txt" type="button" id="cmdkOpenBtn" title="Recherche rapide (Cmd+K)">
+      <span class="search-btn-l"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span id="lblSearch">Rechercher...</span></span>
+      <span class="kbd">⌘K</span>
+    </button>
+
+    <div class="nav-group-label nav-txt" id="lblWorkspaces">ESPACES</div>
     <nav class="nav-group">
-      <button class="nav-item" type="button" data-view="activity" title="Activité & Graphes"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span class="nav-txt">Activité &amp; Graphes</span><span class="nav-count" id="countActivity">0</span></button>
-      <button class="nav-item" type="button" data-view="usage" title="Quotas"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg><span class="nav-txt">Quotas</span><span class="nav-count" id="countUsage">—</span></button>
-      <button class="nav-item active" type="button" data-view="all" title="Comptes"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg><span class="nav-txt">Comptes</span><span class="nav-count" id="countAll">0</span></button>
-      <button class="nav-item" type="button" data-view="actions" title="Actions requises"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/></svg><span class="nav-txt">Actions requises</span><span class="nav-count" id="countActions">0</span></button>
-      <button class="nav-item" type="button" data-view="machines" title="Machines & CLI"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg><span class="nav-txt">Machines &amp; CLI</span></button>
+      <button class="nav-item" type="button" data-view="fleet" title="Flotte &amp; Serveurs">
+        <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg><span class="nav-txt" id="navLblFleet">Flotte &amp; Serveurs</span></span>
+        <span class="nav-count" id="countFleet">-</span>
+      </button>
+      <button class="nav-item" type="button" data-view="activity" title="Activité &amp; Graphes">
+        <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span class="nav-txt" id="navLblActivity">Activité &amp; Graphes</span></span>
+        <span class="nav-count" id="countActivity">0</span>
+      </button>
+      <button class="nav-item" type="button" data-view="energy" title="Énergie &amp; Routage">
+        <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span class="nav-txt" id="navLblEnergy">Énergie &amp; Routage</span></span>
+        <span class="nav-count" id="countUsage">-</span>
+      </button>
+      <button class="nav-item" type="button" data-view="actions" title="À vérifier">
+        <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span class="nav-txt" id="navLblActions">À vérifier</span></span>
+        <span class="nav-count" id="countActions">0</span>
+      </button>
     </nav>
-    <div class="rail-sep"></div>
-    <nav class="nav-group">
-      <button class="nav-item" type="button" data-view="settings" title="Paramètres & Apparence"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="nav-txt">Paramètres</span></button>
-    </nav>
-    <div class="nav-group rail-machines">
-      <div class="nav-label">MACHINES</div>
-      <div id="machineNav" class="machine-nav"></div>
-    </div>
+
     <div class="sidebar-bottom">
+      <button class="nav-item" type="button" data-view="settings" title="Paramètres">
+        <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="nav-txt" id="navLblSettings">Paramètres</span></span>
+      </button>
       <div class="host-row" id="hostRow" title="Hôte exécutant cette console">
         <span class="host-dot" aria-hidden="true"></span>
         <span class="nav-txt host-label" id="hostBadge">Console locale</span>
+        <button class="mini-icon-btn nav-txt" type="button" id="resetUiPrefsBtn" title="Réinitialiser les vues, filtres et tris enregistrés dans ce navigateur" aria-label="Réinitialiser les préférences navigateur">↺</button>
       </div>
-      <button class="nav-item rail-toggle" type="button" id="railCollapseBtn" title="Déplier le menu" aria-expanded="false">
-        <svg class="nav-ico rail-chev" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
-        <span class="nav-txt">Replier le menu</span>
+      <button class="nav-item rail-toggle" type="button" id="railCollapseBtn" title="Replier le menu" aria-expanded="true">
+        <span class="nav-item-l"><svg class="nav-ico rail-chev" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span class="nav-txt" id="navLblCollapse">Replier le menu</span></span>
       </button>
     </div>
   </aside>
 
   <main class="main" id="mainPane">
-    <header class="topbar">
-      <div>
-        <h1 id="viewTitle">Tous les comptes</h1>
-        <div class="summary" id="viewSummary">Chargement de l'état de la flotte…</div>
+    <header class="topbar-single" id="mainTopbar">
+      <div class="nav-left">
+        <div class="hist-btns">
+          <button class="hist-btn" type="button" id="histBackBtn" title="Précédent" aria-label="Précédent">←</button>
+          <button class="hist-btn" type="button" id="histFwdBtn" title="Suivant" aria-label="Suivant">→</button>
+        </div>
+        <nav class="breadcrumbs" id="breadcrumbs" aria-label="Fil d'Ariane"></nav>
       </div>
-      <div class="topbar-actions">
-        <button class="btn" type="button" id="primaryActionBtn">+ Nouveau compte</button>
-        <button class="btn subtle" type="button" id="resetUiPrefsBtn" title="Réinitialiser les vues, filtres et tris enregistrés dans ce navigateur">Réinitialiser</button>
-        <button class="btn refresh-btn" type="button" id="refreshBtn" title="Actualiser"><svg class="refresh-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>Actualiser</span></button>
+      <div class="topbar-right">
+        <button class="top-metric hidden" type="button" id="topDiskMetric" title="Espace disque libre le plus bas sur la flotte"></button>
+        <span class="top-div hidden" id="topDiskDiv"></span>
+        <button class="btn sm" type="button" id="refreshBtn" title="Actualiser"><svg class="refresh-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span id="lblRefresh">Actualiser</span></button>
+        <button class="btn sm" type="button" id="copyLinkBtn" title="Copier le lien exact de cette vue">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <span id="lblCopyLink">Copier le lien</span>
+        </button>
       </div>
     </header>
 
-    <div id="feedbackBar" class="feedback hidden" role="status" aria-live="polite"></div>
-    <div id="alertBanner" class="alert-banner hidden"></div>
-    <div id="accountsRoot" class="content"></div>
+    <div class="main-inner">
+      <span class="sr-only" id="viewTitle">Bridget Console</span>
+      <span class="sr-only" id="viewSummary"></span>
+      <button class="hidden" type="button" id="primaryActionBtn"></button>
+      <div id="feedbackBar" class="feedback hidden" role="status" aria-live="polite"></div>
+      <div id="alertBanner" class="alert-banner hidden"></div>
+      <div id="accountsRoot" class="content"></div>
+    </div>
   </main>
 </div>
 
@@ -81,6 +113,17 @@
     </div>
     <div id="modalBody" class="modal-body"></div>
     <div id="modalFoot" class="modal-foot"></div>
+  </div>
+</div>
+
+<div class="cmdk-backdrop hidden" id="cmdkBackdrop" role="dialog" aria-modal="true" aria-label="Recherche rapide">
+  <div class="cmdk-box">
+    <div class="cmdk-input-row">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input type="text" id="cmdkInput" placeholder="Aller à une machine, un fournisseur, un graphe, une action..." autocomplete="off" />
+      <span class="kbd">ESC</span>
+    </div>
+    <div class="cmdk-list" id="cmdkList"></div>
   </div>
 </div>
 
