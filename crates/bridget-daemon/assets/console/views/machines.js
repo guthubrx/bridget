@@ -8,7 +8,60 @@ function fmtGb(bytes) {
   return n >= 1073741824 ? `${(n / 1073741824).toFixed(0)} Go` : `${(n / 1048576).toFixed(0)} Mo`;
 }
 
-function renderFleetSvg(machines, candidates, selectedId, layer, lang) {
+const GRID_SNAP = 8;
+
+function snapGrid(v) {
+  return Math.round(v / GRID_SNAP) * GRID_SNAP;
+}
+
+function computeEdgeGeometry(src, dst) {
+  const sx = src.x + src.w / 2;
+  const sy = src.y + src.h / 2;
+  const tx = dst.x + dst.w / 2;
+  const ty = dst.y + dst.h / 2;
+  const dx = tx - sx;
+  const dy = ty - sy;
+  let x0, y0, x1, y1, c1x, c1y, c2x, c2y;
+  if (Math.abs(dy) >= Math.abs(dx) * 0.55) {
+    if (dy >= 0) {
+      x0 = sx; y0 = src.y + src.h;
+      x1 = tx; y1 = dst.y;
+    } else {
+      x0 = sx; y0 = src.y;
+      x1 = tx; y1 = dst.y + dst.h;
+    }
+    const bend = Math.max(36, Math.abs(y1 - y0) * 0.5);
+    const dir = dy >= 0 ? 1 : -1;
+    c1x = x0; c1y = y0 + dir * bend;
+    c2x = x1; c2y = y1 - dir * bend;
+  } else {
+    if (dx >= 0) {
+      x0 = src.x + src.w; y0 = sy;
+      x1 = dst.x; y1 = ty;
+    } else {
+      x0 = src.x; y0 = sy;
+      x1 = dst.x + dst.w; y1 = ty;
+    }
+    const bend = Math.max(40, Math.abs(x1 - x0) * 0.5);
+    const dir = dx >= 0 ? 1 : -1;
+    c1x = x0 + dir * bend; c1y = y0;
+    c2x = x1 - dir * bend; c2y = y1;
+  }
+  const midX = Math.round(0.125 * x0 + 0.375 * c1x + 0.375 * c2x + 0.125 * x1);
+  const midY = Math.round(0.125 * y0 + 0.375 * c1y + 0.375 * c2y + 0.125 * y1);
+  const d = `M ${Math.round(x0)} ${Math.round(y0)} C ${Math.round(c1x)} ${Math.round(c1y)}, ${Math.round(c2x)} ${Math.round(c2y)}, ${Math.round(x1)} ${Math.round(y1)}`;
+  return { d, midX, midY };
+}
+
+function resolvePos(id, defX, defY, customPositions) {
+  const saved = customPositions && customPositions[id];
+  if (saved && typeof saved.x === "number" && typeof saved.y === "number" && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+    return { x: Math.round(saved.x), y: Math.round(saved.y), isCustom: true };
+  }
+  return { x: defX, y: defY, isCustom: false };
+}
+
+function renderFleetSvg(machines, candidates, selectedId, layer, lang, customPositions) {
   const master = machines.find((m) => m.is_master) || machines[0] || null;
   const workers = machines.filter((m) => !master || m.machine_id !== master.machine_id);
   const candNodes = [
@@ -16,19 +69,47 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang) {
     { kind: "custom", id: "cand:__custom__", peer: null },
   ];
 
-  const W = 860;
-  const masterX = W / 2 - 115, masterY = 18, nodeW = 230, nodeH = 74;
+  const baseW = 860;
+  const nodeW = 230, nodeH = 74;
+  const defMasterX = Math.round(baseW / 2 - nodeW / 2), defMasterY = 18;
   const wCols = Math.max(1, workers.length);
   const wGap = 24;
-  const wCardW = Math.min(240, Math.max(175, Math.floor((W - 40 - (wCols - 1) * wGap) / wCols)));
-  const wStartX = Math.round((W - (wCols * wCardW + (wCols - 1) * wGap)) / 2);
-  const wY = 148;
+  const wCardW = Math.min(240, Math.max(175, Math.floor((baseW - 40 - (wCols - 1) * wGap) / wCols)));
+  const wStartX = Math.round((baseW - (wCols * wCardW + (wCols - 1) * wGap)) / 2);
+  const defWY = 148;
 
   const cCols = candNodes.length;
-  const cCardW = Math.min(195, Math.max(150, Math.floor((W - 40 - (cCols - 1) * 16) / cCols)));
-  const cStartX = Math.round((W - (cCols * cCardW + (cCols - 1) * 16)) / 2);
-  const cY = workers.length ? 268 : 158;
-  const H = cY + 80;
+  const cCardW = Math.min(195, Math.max(150, Math.floor((baseW - 40 - (cCols - 1) * 16) / cCols)));
+  const cStartX = Math.round((baseW - (cCols * cCardW + (cCols - 1) * 16)) / 2);
+  const defCY = workers.length ? 268 : 158;
+  const cCardH = 62;
+
+  const boxes = new Map();
+  let hasCustom = false;
+  if (master) {
+    const p = resolvePos(master.machine_id, defMasterX, defMasterY, customPositions);
+    if (p.isCustom) hasCustom = true;
+    boxes.set(master.machine_id, { x: p.x, y: p.y, w: nodeW, h: nodeH });
+  }
+  workers.forEach((m, idx) => {
+    const defX = wStartX + idx * (wCardW + wGap);
+    const p = resolvePos(m.machine_id, defX, defWY, customPositions);
+    if (p.isCustom) hasCustom = true;
+    boxes.set(m.machine_id, { x: p.x, y: p.y, w: wCardW, h: nodeH });
+  });
+  candNodes.forEach((cn, idx) => {
+    const defX = cStartX + idx * (cCardW + 16);
+    const p = resolvePos(cn.id, defX, defCY, customPositions);
+    if (p.isCustom) hasCustom = true;
+    boxes.set(cn.id, { x: p.x, y: p.y, w: cCardW, h: cCardH });
+  });
+
+  let W = baseW;
+  let H = Math.max(defCY + 96, 380);
+  for (const b of boxes.values()) {
+    W = Math.max(W, Math.ceil(b.x + b.w + 24));
+    H = Math.max(H, Math.ceil(b.y + b.h + 28));
+  }
 
   const subLineFor = (m) => {
     if (layer === "disk") {
@@ -63,64 +144,77 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang) {
   };
 
   const wires = [];
+  const pills = [];
   const nodes = [];
-  const mCx = masterX + nodeW / 2, mBot = masterY + nodeH;
+  const edges = [];
+  const masterId = master ? master.machine_id : null;
+  const mBox = masterId ? boxes.get(masterId) : null;
 
-  if (master) {
+  if (master && mBox) {
     const sel = selectedId === master.machine_id ? " is-selected" : "";
     const diskPct = master.disk ? Math.max(0, Math.min(100, 100 - master.disk.free_pct)) : 0;
-    nodes.push(`<g class="svg-node${sel}" data-svg-node="${esc(master.machine_id)}" transform="translate(${masterX},${masterY})">
-      <rect class="node-box" width="${nodeW}" height="${nodeH}" rx="8" />
+    nodes.push(`<g class="svg-node${sel}" data-svg-node="${esc(master.machine_id)}" transform="translate(${mBox.x},${mBox.y})">
+      <title>${lang === "en" ? "Click to inspect · Drag to move" : "Cliquer pour inspecter · Glisser pour déplacer"}</title>
+      <rect class="node-box" width="${mBox.w}" height="${mBox.h}" rx="8" />
       <circle cx="16" cy="22" r="4.5" fill="${dotColor(master)}" />
       <text x="28" y="26" font-size="13" font-weight="650" fill="var(--text)">${esc(master.machine_id)}</text>
-      <text x="${nodeW - 12}" y="25" text-anchor="end" font-size="10.5" fill="var(--accent)" font-weight="600">${lang === "en" ? "MASTER" : "MAÎTRE"}</text>
+      <text x="${mBox.w - 12}" y="25" text-anchor="end" font-size="10.5" fill="var(--accent)" font-weight="600">${lang === "en" ? "MASTER" : "MAÎTRE"}</text>
       <text x="16" y="47" font-size="11.5" fill="var(--muted)">${esc(subLineFor(master))}</text>
-      ${layer === "disk" && master.disk ? `<rect x="16" y="56" width="${nodeW - 32}" height="5" rx="2.5" fill="var(--pill-bg)"/><rect x="16" y="56" width="${Math.round(((nodeW - 32) * diskPct) / 100)}" height="5" rx="2.5" fill="${master.disk.low_disk ? "var(--err-solid)" : "var(--ok-solid)"}"/>` : `<text x="16" y="63" font-size="10.5" fill="var(--muted)">${esc(master.bridget_version || "")}</text>`}
+      ${layer === "disk" && master.disk ? `<rect x="16" y="56" width="${mBox.w - 32}" height="5" rx="2.5" fill="var(--pill-bg)"/><rect x="16" y="56" width="${Math.round(((mBox.w - 32) * diskPct) / 100)}" height="5" rx="2.5" fill="${master.disk.low_disk ? "var(--err-solid)" : "var(--ok-solid)"}"/>` : `<text x="16" y="63" font-size="10.5" fill="var(--muted)">${esc(master.bridget_version || "")}</text>`}
     </g>`);
   }
 
-  workers.forEach((m, idx) => {
-    const x = wStartX + idx * (wCardW + wGap);
-    const cx = x + wCardW / 2;
+  workers.forEach((m) => {
+    const wBox = boxes.get(m.machine_id);
     const isSel = selectedId === m.machine_id;
-    wires.push(`<path class="svg-wire${isSel ? " active" : ""}" d="M ${mCx} ${mBot} C ${mCx} ${(mBot + wY) / 2}, ${cx} ${(mBot + wY) / 2}, ${cx} ${wY}" />`);
-    const pillX = Math.round((mCx + cx) / 2);
-    const pillY = Math.round((mBot + wY) / 2);
-    const portTxt = m.ssh_port ? `Port ${m.ssh_port}` : "SSH";
-    const statusShort = m.reachable ? `${portTxt} · OK ↻` : `${portTxt} · KO ↻`;
-    wires.push(`<g class="svg-pill-btn" data-svg-retest="${esc(m.machine_id)}" transform="translate(${pillX - 44},${pillY - 10})">
-      <rect width="88" height="20" rx="10" fill="var(--surface)" stroke="${m.reachable ? "var(--border-strong)" : "var(--err-border)"}" stroke-width="1"/>
-      <text x="44" y="13.5" text-anchor="middle" font-size="10" font-weight="600" fill="${m.reachable ? "var(--text-2)" : "var(--err)"}">${esc(statusShort)}</text>
-    </g>`);
+    if (mBox && wBox) {
+      const edgeId = `w:${m.machine_id}`;
+      const geom = computeEdgeGeometry(mBox, wBox);
+      edges.push({ id: edgeId, src: masterId, dst: m.machine_id, hasPill: true });
+      wires.push(`<path class="svg-wire${isSel ? " active" : ""}" data-svg-edge="${esc(edgeId)}" d="${geom.d}" />`);
+      const portTxt = m.ssh_port ? `Port ${m.ssh_port}` : "SSH";
+      const statusShort = m.reachable ? `${portTxt} · OK ↻` : `${portTxt} · KO ↻`;
+      pills.push(`<g class="svg-pill-btn" data-svg-pill="${esc(edgeId)}" data-svg-retest="${esc(m.machine_id)}" transform="translate(${geom.midX - 44},${geom.midY - 10})">
+        <rect width="88" height="20" rx="10" fill="var(--surface)" stroke="${m.reachable ? "var(--border-strong)" : "var(--err-border)"}" stroke-width="1"/>
+        <text x="44" y="13.5" text-anchor="middle" font-size="10" font-weight="600" fill="${m.reachable ? "var(--text-2)" : "var(--err)"}">${esc(statusShort)}</text>
+      </g>`);
+    }
 
     const diskPct = m.disk ? Math.max(0, Math.min(100, 100 - m.disk.free_pct)) : 0;
     const tag = m.is_local ? "LOCAL" : (m.vault_configured ? (lang === "en" ? "VAULT" : "COFFRE") : "SSH");
-    nodes.push(`<g class="svg-node${isSel ? " is-selected" : ""}" data-svg-node="${esc(m.machine_id)}" transform="translate(${x},${wY})">
-      <rect class="node-box" width="${wCardW}" height="${nodeH}" rx="8" />
+    nodes.push(`<g class="svg-node${isSel ? " is-selected" : ""}" data-svg-node="${esc(m.machine_id)}" transform="translate(${wBox.x},${wBox.y})">
+      <title>${lang === "en" ? "Click to inspect · Drag to move" : "Cliquer pour inspecter · Glisser pour déplacer"}</title>
+      <rect class="node-box" width="${wBox.w}" height="${wBox.h}" rx="8" />
       <circle cx="16" cy="22" r="4.5" fill="${dotColor(m)}" />
       <text x="28" y="26" font-size="13" font-weight="650" fill="var(--text)">${esc(m.machine_id)}</text>
-      <text x="${wCardW - 12}" y="25" text-anchor="end" font-size="10" fill="var(--muted)" font-weight="600">${esc(tag)}</text>
+      <text x="${wBox.w - 12}" y="25" text-anchor="end" font-size="10" fill="var(--muted)" font-weight="600">${esc(tag)}</text>
       <text x="16" y="47" font-size="11.5" fill="var(--muted)">${esc(subLineFor(m))}</text>
-      ${layer === "disk" && m.disk ? `<rect x="16" y="56" width="${wCardW - 32}" height="5" rx="2.5" fill="var(--pill-bg)"/><rect x="16" y="56" width="${Math.round(((wCardW - 32) * diskPct) / 100)}" height="5" rx="2.5" fill="${m.disk.low_disk ? "var(--err-solid)" : "var(--ok-solid)"}"/>` : `<text x="16" y="63" font-size="10.5" fill="var(--muted)">${esc(`${m.os || ""} ${m.arch || ""}`.trim())}</text>`}
+      ${layer === "disk" && m.disk ? `<rect x="16" y="56" width="${wBox.w - 32}" height="5" rx="2.5" fill="var(--pill-bg)"/><rect x="16" y="56" width="${Math.round(((wBox.w - 32) * diskPct) / 100)}" height="5" rx="2.5" fill="${m.disk.low_disk ? "var(--err-solid)" : "var(--ok-solid)"}"/>` : `<text x="16" y="63" font-size="10.5" fill="var(--muted)">${esc(`${m.os || ""} ${m.arch || ""}`.trim())}</text>`}
     </g>`);
   });
 
-  candNodes.forEach((cn, idx) => {
-    const x = cStartX + idx * (cCardW + 16);
-    const cx = x + cCardW / 2;
+  candNodes.forEach((cn) => {
+    const cBox = boxes.get(cn.id);
     const isSel = selectedId === cn.id;
-    wires.push(`<path class="svg-wire cand${isSel ? " active" : ""}" d="M ${mCx} ${mBot} L ${cx} ${cY}" opacity="0.35" />`);
+    if (mBox && cBox) {
+      const edgeId = `c:${cn.id}`;
+      const geom = computeEdgeGeometry(mBox, cBox);
+      edges.push({ id: edgeId, src: masterId, dst: cn.id, hasPill: false });
+      wires.push(`<path class="svg-wire cand${isSel ? " active" : ""}" data-svg-edge="${esc(edgeId)}" d="${geom.d}" />`);
+    }
     if (cn.kind === "custom") {
-      nodes.push(`<g class="svg-node is-cand${isSel ? " is-selected" : ""}" data-svg-node="${esc(cn.id)}" transform="translate(${x},${cY})">
-        <rect class="node-box" width="${cCardW}" height="62" rx="8" />
-        <text x="${cCardW / 2}" y="28" text-anchor="middle" font-size="12.5" font-weight="650" fill="var(--accent)">+ ${lang === "en" ? "Other SSH server" : "Autre serveur SSH"}</text>
-        <text x="${cCardW / 2}" y="46" text-anchor="middle" font-size="11" fill="var(--muted)">${lang === "en" ? "Manual IP or alias" : "IP, domaine ou alias"}</text>
+      nodes.push(`<g class="svg-node is-cand${isSel ? " is-selected" : ""}" data-svg-node="${esc(cn.id)}" transform="translate(${cBox.x},${cBox.y})">
+        <title>${lang === "en" ? "Click to connect · Drag to move" : "Cliquer pour raccorder · Glisser pour déplacer"}</title>
+        <rect class="node-box" width="${cBox.w}" height="${cBox.h}" rx="8" />
+        <text x="${cBox.w / 2}" y="28" text-anchor="middle" font-size="12.5" font-weight="650" fill="var(--accent)">+ ${lang === "en" ? "Other SSH server" : "Autre serveur SSH"}</text>
+        <text x="${cBox.w / 2}" y="46" text-anchor="middle" font-size="11" fill="var(--muted)">${lang === "en" ? "Manual IP or alias" : "IP, domaine ou alias"}</text>
       </g>`);
     } else {
       const p = cn.peer;
       const ownerTag = p.is_self_owner ? (lang === "en" ? "Yours · Open bar" : "À vous · Open bar") : (lang === "en" ? "Shared · Vault" : "Tiers · Coffre");
-      nodes.push(`<g class="svg-node is-cand${isSel ? " is-selected" : ""}" data-svg-node="${esc(cn.id)}" transform="translate(${x},${cY})">
-        <rect class="node-box" width="${cCardW}" height="62" rx="8" />
+      nodes.push(`<g class="svg-node is-cand${isSel ? " is-selected" : ""}" data-svg-node="${esc(cn.id)}" transform="translate(${cBox.x},${cBox.y})">
+        <title>${lang === "en" ? "Click to connect · Drag to move" : "Cliquer pour raccorder · Glisser pour déplacer"}</title>
+        <rect class="node-box" width="${cBox.w}" height="${cBox.h}" rx="8" />
         <circle cx="14" cy="21" r="4" fill="${p.online ? "var(--ok-solid)" : "var(--muted)"}" />
         <text x="24" y="25" font-size="12" font-weight="650" fill="var(--text)">${esc(p.hostname)}</text>
         <text x="14" y="42" font-size="10.5" fill="var(--muted)">${esc(p.ipv4 || "")}</text>
@@ -129,7 +223,8 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang) {
     }
   });
 
-  return `<div class="fleet-svg-wrap"><svg class="fleet-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${lang === "en" ? "Fleet topology map" : "Carte de la flotte Bridget"}">${wires.join("")}${nodes.join("")}</svg></div>`;
+  const html = `<div class="fleet-svg-wrap"><svg class="fleet-svg" id="fleetTopoSvg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${lang === "en" ? "Fleet topology map" : "Carte de la flotte Bridget"}"><g data-svg-layer="wires">${wires.join("")}</g><g data-svg-layer="nodes">${nodes.join("")}</g><g data-svg-layer="pills">${pills.join("")}</g></svg></div>`;
+  return { html, layout: { boxes, edges, width: W, height: H, hasCustom } };
 }
 
 function renderActiveMachineDock(m, lang) {
@@ -283,8 +378,9 @@ function renderEnrollmentDock(selectedId, candidates, lang) {
 
 export function renderMachinesView(ctx) {
   const {
-    data, tsPeersData, selectedId, layer, lang,
-    onSelectNode, onSetLayer, onAddSsh, onAddServer, onEditSsh, onRepair,
+    data, tsPeersData, selectedId, layer, lang, fleetLayout,
+    onSelectNode, onSetLayer, onSaveLayout, onResetLayout,
+    onAddSsh, onAddServer, onEditSsh, onRepair,
     onDeployClient, onBatchUpdate, onRemoveMachine, onReloadRegistry,
     onVaultAction, onInstallWorker, onInlinePreflight, onInlineEnroll, onRefreshMachines,
   } = ctx;
@@ -328,6 +424,7 @@ export function renderMachinesView(ctx) {
     ["tools", lang === "en" ? "Tools & Updates" : "Outils & MàJ"],
   ];
 
+  const svgResult = renderFleetSvg(machines, candidates, effectiveSel, activeLayer, lang, fleetLayout || {});
   const topoHtml = `<section class="topo-card">
     <div class="topo-head">
       <div class="topo-title-grp">
@@ -335,11 +432,14 @@ export function renderMachinesView(ctx) {
         <span class="pill ${online === machines.length ? "ok" : "warn"}">${online}/${machines.length} ${lang === "en" ? "online" : "en ligne"}</span>
         ${candidates.length ? `<span class="pill lag">+${candidates.length} Tailscale</span>` : ""}
       </div>
-      <div class="layer-bar" role="tablist">
-        ${layers.map(([id, lbl]) => `<button type="button" class="layer-btn${activeLayer === id ? " active" : ""}" data-fleet-layer="${id}">${esc(lbl)}</button>`).join("")}
+      <div class="topo-controls">
+        ${svgResult.layout.hasCustom ? `<button type="button" class="btn subtle sm" id="resetFleetLayoutBtn" title="${lang === "en" ? "Restore default 3-tier layout" : "Revenir à la disposition par défaut"}">↺ ${lang === "en" ? "Reset layout" : "Réinitialiser la carte"}</button>` : ""}
+        <div class="layer-bar" role="tablist">
+          ${layers.map(([id, lbl]) => `<button type="button" class="layer-btn${activeLayer === id ? " active" : ""}" data-fleet-layer="${id}">${esc(lbl)}</button>`).join("")}
+        </div>
       </div>
     </div>
-    ${renderFleetSvg(machines, candidates, effectiveSel, activeLayer, lang)}
+    ${svgResult.html}
   </section>`;
 
   const dockHtml = selectedMachine
@@ -390,8 +490,105 @@ export function renderMachinesView(ctx) {
   for (const b of root.querySelectorAll("[data-fleet-layer]")) {
     b.onclick = () => onSetLayer && onSetLayer(b.getAttribute("data-fleet-layer"));
   }
-  for (const n of root.querySelectorAll("[data-svg-node]")) {
-    n.onclick = () => onSelectNode && onSelectNode(n.getAttribute("data-svg-node"));
+  const resetLayoutBtn = document.getElementById("resetFleetLayoutBtn");
+  if (resetLayoutBtn && onResetLayout) resetLayoutBtn.onclick = () => onResetLayout();
+
+  const topoSvg = document.getElementById("fleetTopoSvg");
+  if (topoSvg) {
+    const { boxes, edges, width: svgW, height: svgH } = svgResult.layout;
+    const nodesLayer = topoSvg.querySelector('[data-svg-layer="nodes"]');
+    const edgeEls = new Map();
+    for (const p of topoSvg.querySelectorAll("[data-svg-edge]")) {
+      edgeEls.set(p.getAttribute("data-svg-edge"), p);
+    }
+    const pillEls = new Map();
+    for (const g of topoSvg.querySelectorAll("[data-svg-pill]")) {
+      pillEls.set(g.getAttribute("data-svg-pill"), g);
+    }
+    const clientToSvg = (clientX, clientY) => {
+      const ctm = topoSvg.getScreenCTM();
+      if (!ctm) return { x: clientX, y: clientY };
+      const pt = topoSvg.createSVGPoint();
+      pt.x = clientX;
+      pt.y = clientY;
+      const mapped = pt.matrixTransform(ctm.inverse());
+      return { x: mapped.x, y: mapped.y };
+    };
+    const refreshEdgesFor = (nodeId) => {
+      for (const edge of edges) {
+        if (edge.src !== nodeId && edge.dst !== nodeId) continue;
+        const srcBox = boxes.get(edge.src);
+        const dstBox = boxes.get(edge.dst);
+        if (!srcBox || !dstBox) continue;
+        const geom = computeEdgeGeometry(srcBox, dstBox);
+        const pathEl = edgeEls.get(edge.id);
+        if (pathEl) pathEl.setAttribute("d", geom.d);
+        if (edge.hasPill) {
+          const pillEl = pillEls.get(edge.id);
+          if (pillEl) pillEl.setAttribute("transform", `translate(${geom.midX - 44},${geom.midY - 10})`);
+        }
+      }
+    };
+
+    for (const nodeEl of topoSvg.querySelectorAll("[data-svg-node]")) {
+      const nodeId = nodeEl.getAttribute("data-svg-node");
+      let drag = null;
+
+      nodeEl.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0) return;
+        const box = boxes.get(nodeId);
+        if (!box) return;
+        const startPt = clientToSvg(ev.clientX, ev.clientY);
+        drag = {
+          pointerId: ev.pointerId,
+          startClientX: ev.clientX,
+          startClientY: ev.clientY,
+          offsetX: startPt.x - box.x,
+          offsetY: startPt.y - box.y,
+          moved: false,
+        };
+        try { nodeEl.setPointerCapture(ev.pointerId); } catch {}
+      });
+
+      nodeEl.addEventListener("pointermove", (ev) => {
+        if (!drag || ev.pointerId !== drag.pointerId) return;
+        const box = boxes.get(nodeId);
+        if (!box) return;
+        if (!drag.moved) {
+          if (Math.hypot(ev.clientX - drag.startClientX, ev.clientY - drag.startClientY) < 5) return;
+          drag.moved = true;
+          nodeEl.classList.add("is-dragging");
+          if (nodesLayer) nodesLayer.appendChild(nodeEl);
+        }
+        const pt = clientToSvg(ev.clientX, ev.clientY);
+        const maxX = Math.max(svgW - box.w - 12, 12);
+        const maxY = Math.max(svgH - box.h - 12, 12);
+        box.x = Math.max(12, Math.min(maxX, snapGrid(pt.x - drag.offsetX)));
+        box.y = Math.max(12, Math.min(maxY, snapGrid(pt.y - drag.offsetY)));
+        nodeEl.setAttribute("transform", `translate(${box.x},${box.y})`);
+        refreshEdgesFor(nodeId);
+      });
+
+      const finishDrag = (ev, cancelled) => {
+        if (!drag || ev.pointerId !== drag.pointerId) return;
+        const wasMoved = drag.moved;
+        drag = null;
+        nodeEl.classList.remove("is-dragging");
+        try { nodeEl.releasePointerCapture(ev.pointerId); } catch {}
+        if (cancelled) return;
+        if (wasMoved) {
+          const box = boxes.get(nodeId);
+          if (box && onSaveLayout) {
+            onSaveLayout({ ...(fleetLayout || {}), [nodeId]: { x: box.x, y: box.y } });
+          }
+        } else if (onSelectNode) {
+          onSelectNode(nodeId);
+        }
+      };
+
+      nodeEl.addEventListener("pointerup", (ev) => finishDrag(ev, false));
+      nodeEl.addEventListener("pointercancel", (ev) => finishDrag(ev, true));
+    }
   }
   for (const r of root.querySelectorAll("[data-tbl-node]")) {
     r.onclick = () => onSelectNode && onSelectNode(r.getAttribute("data-tbl-node"));

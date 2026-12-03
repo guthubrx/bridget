@@ -72,6 +72,16 @@ let state = {
   activeView: "fleet",
   fleetSelectedId: null,
   fleetLayer: "health",
+  fleetLayout: (() => {
+    try {
+      const raw = localStorage.getItem("bridget_fleet_layout_v1");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return {};
+  })(),
   tsPeersData: null,
   snoozes: {},
   themePref: document.documentElement.getAttribute("data-theme-pref") || "system",
@@ -1797,8 +1807,11 @@ function render() {
       selectedId: state.fleetSelectedId,
       layer: state.fleetLayer,
       lang: state.lang,
+      fleetLayout: state.fleetLayout,
       onSelectNode: (id) => selectView("fleet", { sub: id }),
       onSetLayer: (layer) => selectView("fleet", { layer, replace: true }),
+      onSaveLayout: handleSaveFleetLayout,
+      onResetLayout: handleResetFleetLayout,
       onAddSsh: () => handleOpenSshModal(null),
       onAddServer: () => handleOpenAddServerModal(),
       onEditSsh: (m) => handleOpenSshModal(m),
@@ -1958,6 +1971,46 @@ async function loadTailscalePeers() {
     state.tsPeersData = await apiRequest("/api/machines/tailscale-peers", { method: "GET" });
     if (state.activeView === "fleet") render();
   } catch {}
+}
+
+async function loadFleetLayout() {
+  try {
+    const res = await apiRequest("/api/machines/layout", { method: "GET" });
+    if (res && res.positions && typeof res.positions === "object") {
+      state.fleetLayout = res.positions;
+      try { localStorage.setItem("bridget_fleet_layout_v1", JSON.stringify(state.fleetLayout)); } catch {}
+      if (state.activeView === "fleet") render();
+    }
+  } catch {}
+}
+
+async function handleSaveFleetLayout(positions) {
+  state.fleetLayout = positions && typeof positions === "object" ? positions : {};
+  try { localStorage.setItem("bridget_fleet_layout_v1", JSON.stringify(state.fleetLayout)); } catch {}
+  if (state.activeView === "fleet") render();
+  try {
+    await apiRequest("/api/machines/layout", {
+      method: "POST",
+      body: JSON.stringify({ positions: state.fleetLayout }),
+    });
+  } catch (e) {
+    showFeedback("err", "✕", `Disposition de carte : ${e.message}`);
+  }
+}
+
+async function handleResetFleetLayout() {
+  state.fleetLayout = {};
+  try { localStorage.removeItem("bridget_fleet_layout_v1"); } catch {}
+  if (state.activeView === "fleet") render();
+  try {
+    await apiRequest("/api/machines/layout", {
+      method: "POST",
+      body: JSON.stringify({ positions: {} }),
+    });
+    showFeedback("ok", "✓", state.lang === "en" ? "Default map layout restored." : "Disposition par défaut de la carte rétablie.");
+  } catch (e) {
+    showFeedback("err", "✕", `Réinitialisation de carte : ${e.message}`);
+  }
 }
 
 async function loadSnoozes() {
@@ -2717,6 +2770,7 @@ if (state.embedMode !== "drawer") {
   loadStatus();
   loadMachines(false);
   loadTailscalePeers();
+  loadFleetLayout();
   loadUsage(false, true);
   loadArbitrage(true);
   loadSnoozes();

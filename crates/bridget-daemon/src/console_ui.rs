@@ -1533,6 +1533,11 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             get(crate::console_admin::route_api_actions_snooze_get)
                 .post(crate::console_admin::route_api_actions_snooze_post),
         )
+        .route(
+            "/api/machines/layout",
+            get(crate::console_admin::route_api_machines_layout_get)
+                .post(crate::console_admin::route_api_machines_layout_post),
+        )
         .with_state(state)
 }
 
