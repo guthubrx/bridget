@@ -1978,14 +1978,37 @@ impl WorkerStore {
         skipped_dirty: &mut BTreeMap<PathBuf, Instant>,
         max_purges: usize,
     ) -> DiskPurgeReport {
-        const CLOSED_COMMIT_VIEW_DISK_RETENTION_SECS: i64 = 2 * 3600;
-        const CLEAN_WORKTREE_DISK_RETENTION_SECS: i64 = 4 * 3600;
+        let cfg = crate::disk_maintenance::DiskMaintenanceConfig::load_default();
+        self.prune_stale_workspace_checkouts_with_config(
+            now,
+            &cfg,
+            protected_command_ids,
+            protected_task_ids,
+            protected_paths,
+            skipped_dirty,
+            max_purges,
+        )
+    }
+
+    pub(crate) fn prune_stale_workspace_checkouts_with_config(
+        &self,
+        now: i64,
+        cfg: &crate::disk_maintenance::DiskMaintenanceConfig,
+        protected_command_ids: &HashSet<String>,
+        protected_task_ids: &HashSet<String>,
+        protected_paths: &HashSet<PathBuf>,
+        skipped_dirty: &mut BTreeMap<PathBuf, Instant>,
+        max_purges: usize,
+    ) -> DiskPurgeReport {
         const DIRTY_RECHECK_SECS: u64 = 30 * 60;
 
         let mut report = DiskPurgeReport::default();
-        if max_purges == 0 {
+        if max_purges == 0 || !cfg.enabled {
             return report;
         }
+        let commit_view_retention_secs = i64::from(cfg.commit_view_retention_hours) * 3600;
+        let clean_worktree_retention_secs = i64::from(cfg.clean_worktree_retention_hours) * 3600;
+        let dirty_salvage_retention_secs = i64::from(cfg.dirty_worktree_salvage_hours) * 3600;
 
         let commands = match self.commands() {
             Ok(cmds) => cmds,
@@ -2019,6 +2042,8 @@ impl WorkerStore {
             Worktree {
                 toplevel: PathBuf,
                 worktree_path: PathBuf,
+                short_id: String,
+                age_secs: i64,
             },
         }
 
@@ -2063,12 +2088,13 @@ impl WorkerStore {
                 .copied()
                 .unwrap_or(0)
                 .max(receipt_mtime);
+            let age_secs = now.saturating_sub(last_activity);
 
             if let Some(view) = receipt.commit_view.as_ref() {
                 if !view.closed || !valid_digest(&view.key) {
                     continue;
                 }
-                if now.saturating_sub(last_activity) < CLOSED_COMMIT_VIEW_DISK_RETENTION_SECS {
+                if age_secs < commit_view_retention_secs {
                     continue;
                 }
                 if !matches!(
@@ -2101,10 +2127,12 @@ impl WorkerStore {
                 record.strategy,
                 crate::delegation::WorkspaceStrategy::Worktree
             ) {
-                if record.dirty == Some(true) {
-                    continue;
-                }
-                if now.saturating_sub(last_activity) < CLEAN_WORKTREE_DISK_RETENTION_SECS {
+                let min_age = if record.dirty == Some(true) {
+                    dirty_salvage_retention_secs
+                } else {
+                    clean_worktree_retention_secs
+                };
+                if age_secs < min_age {
                     continue;
                 }
                 let toplevel = PathBuf::from(&record.toplevel);
@@ -2112,15 +2140,25 @@ impl WorkerStore {
                 if wt_path.parent() != Some(toplevel.join(".worktrees").as_path()) {
                     continue;
                 }
-                if protected_paths.contains(&wt_path) || skipped_dirty.contains_key(&wt_path) {
+                if protected_paths.contains(&wt_path) {
+                    continue;
+                }
+                if age_secs < dirty_salvage_retention_secs && skipped_dirty.contains_key(&wt_path) {
                     continue;
                 }
                 if !fs::symlink_metadata(&wt_path).is_ok_and(|m| m.is_dir()) {
                     continue;
                 }
+                let short_id = wt_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&receipt.command.task_id)
+                    .to_owned();
                 candidates.push(Candidate::Worktree {
                     toplevel,
                     worktree_path: wt_path,
+                    short_id,
+                    age_secs,
                 });
             }
         }
@@ -2156,6 +2194,8 @@ impl WorkerStore {
                 Candidate::Worktree {
                     toplevel,
                     worktree_path,
+                    short_id,
+                    age_secs,
                 } => {
                     if path_in_use(&worktree_path) {
                         report.skipped_in_use += 1;
@@ -2169,17 +2209,36 @@ impl WorkerStore {
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::null())
                         .output();
-                    match status {
-                        Ok(out) if out.status.success() && out.stdout.iter().all(|b| b.is_ascii_whitespace()) => {}
-                        _ => {
+                    let is_clean = matches!(
+                        status,
+                        Ok(ref out) if out.status.success() && out.stdout.iter().all(|b| b.is_ascii_whitespace())
+                    );
+                    let mut salvaged = false;
+                    if !is_clean {
+                        if age_secs >= dirty_salvage_retention_secs {
+                            match crate::disk_maintenance::salvage_dirty_worktree_to_git(
+                                &toplevel,
+                                &worktree_path,
+                                &short_id,
+                            ) {
+                                Ok(_) => {
+                                    salvaged = true;
+                                }
+                                Err(_) => {
+                                    skipped_dirty.insert(worktree_path, now_instant);
+                                    report.skipped_dirty += 1;
+                                    continue;
+                                }
+                            }
+                        } else {
                             skipped_dirty.insert(worktree_path, now_instant);
                             report.skipped_dirty += 1;
                             continue;
                         }
                     }
                     // `git worktree remove --force` supprime uniquement le checkout et ses
-                    // fichiers ignorés (target/, build/) ; la branche bridget/<id> et tous
-                    // ses commits restent intacts dans `<toplevel>/.git`.
+                    // fichiers ignorés (target/, build/) ; la branche bridget/<id> (et
+                    // l'éventuelle référence refs/bridget-salvage/<id>) restent intacts dans `.git`.
                     let removed = std::process::Command::new("git")
                         .arg("-C")
                         .arg(&toplevel)
@@ -2190,7 +2249,11 @@ impl WorkerStore {
                         .stderr(std::process::Stdio::null())
                         .status();
                     if removed.is_ok_and(|s| s.success()) {
-                        report.worktrees_removed += 1;
+                        if salvaged {
+                            report.dirty_worktrees_salvaged += 1;
+                        } else {
+                            report.worktrees_removed += 1;
+                        }
                         pruned_repos.insert(toplevel);
                     }
                 }
@@ -2205,6 +2268,11 @@ impl WorkerStore {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
+            report.salvage_refs_expired += crate::disk_maintenance::prune_expired_salvage_refs(
+                &repo,
+                now,
+                cfg.salvage_ref_retention_days,
+            );
         }
         report
     }
@@ -5646,7 +5714,9 @@ struct PendingDeterministicGate {
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiskPurgeReport {
     pub worktrees_removed: usize,
+    pub dirty_worktrees_salvaged: usize,
     pub commit_views_removed: usize,
+    pub salvage_refs_expired: usize,
     pub skipped_dirty: usize,
     pub skipped_in_use: usize,
 }
@@ -10155,11 +10225,17 @@ impl WorkerRuntime {
                 &mut self.skipped_dirty_worktrees,
                 8,
             );
-            if purge.worktrees_removed > 0 || purge.commit_views_removed > 0 {
+            if purge.worktrees_removed > 0
+                || purge.dirty_worktrees_salvaged > 0
+                || purge.commit_views_removed > 0
+                || purge.salvage_refs_expired > 0
+            {
                 eprintln!(
-                    "[bridget-worker] purge disque : {} worktree(s) propres, {} vue(s) commit_view closes liberes (dirty_skips={}, in_use_skips={})",
+                    "[bridget-worker] purge disque : {} worktree(s) propres, {} worktree(s) sales sauves (refs/bridget-salvage), {} vue(s) commit_view closes, {} ref(s) de sauvetage expirees (dirty_skips={}, in_use_skips={})",
                     purge.worktrees_removed,
+                    purge.dirty_worktrees_salvaged,
                     purge.commit_views_removed,
+                    purge.salvage_refs_expired,
                     purge.skipped_dirty,
                     purge.skipped_in_use
                 );
@@ -11986,10 +12062,12 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
     assert_eq!(early.worktrees_removed, 0);
     assert!(wt_clean.exists() && wt_dirty.exists());
 
-    // Apres 4 h : wt_clean est purge (y compris target/), wt_dirty reste intact,
+    // Apres 4 h : wt_clean est purge (y compris target/), wt_dirty reste intact (< 48 h),
     // et la branche bridget/clean123 + son commit restent 100 % intacts dans repo/.git.
-    let report = store.prune_stale_workspace_checkouts(
+    let cfg = crate::disk_maintenance::DiskMaintenanceConfig::default();
+    let report = store.prune_stale_workspace_checkouts_with_config(
         now + 5 * 3600,
+        &cfg,
         &HashSet::new(),
         &HashSet::new(),
         &HashSet::new(),
@@ -11997,13 +12075,32 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
         8,
     );
     assert_eq!(report.worktrees_removed, 1);
+    assert_eq!(report.dirty_worktrees_salvaged, 0);
     assert_eq!(report.skipped_dirty, 1);
     assert!(!wt_clean.exists(), "worktree propre doit etre retire du disque");
-    assert!(wt_dirty.exists(), "worktree dirty doit rester strictement preserve");
+    assert!(wt_dirty.exists(), "worktree dirty < 48h doit rester strictement preserve");
     assert_eq!(
         git(&repo, &["rev-parse", "bridget/clean123"]),
         committed_sha,
         "la branche et le commit doivent rester intacts dans .git"
+    );
+
+    // Apres 49 h : wt_dirty est sauve sans perte dans refs/bridget-salvage/dirty456 puis retire du disque.
+    let salvaged = store.prune_stale_workspace_checkouts_with_config(
+        now + 49 * 3600,
+        &cfg,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &mut skipped_dirty,
+        8,
+    );
+    assert_eq!(salvaged.dirty_worktrees_salvaged, 1);
+    assert!(!wt_dirty.exists(), "worktree dirty sauve doit etre retire du disque");
+    assert_eq!(
+        git(&repo, &["show", "refs/bridget-salvage/dirty456:uncommitted.txt"]),
+        "ne pas perdre",
+        "le fichier non commite doit rester recuperable dans refs/bridget-salvage"
     );
 
     let _ = fs::remove_dir_all(root);

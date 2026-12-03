@@ -296,10 +296,15 @@ def rotate_db_backups_in_dir(
     *,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Conserve les `keep` sauvegardes `bridget.db.before-*.bak` les plus récentes."""
+    """Conserve les `keep` sauvegardes `bridget.db.before-*.bak{,.zst,.gz}` les plus récentes."""
     keep = max(1, keep)
     candidates = sorted(
-        (p for p in cache_dir.glob("bridget.db.before-*.bak") if p.is_file() and not p.is_symlink()),
+        (
+            p for p in cache_dir.iterdir()
+            if p.is_file() and not p.is_symlink()
+            and p.name.startswith("bridget.db.before-")
+            and (p.name.endswith(".bak") or p.name.endswith(".bak.zst") or p.name.endswith(".bak.gz"))
+        ),
         key=lambda p: (p.stat().st_mtime, p.name),
         reverse=True,
     )
@@ -338,7 +343,12 @@ cache_dir = Path.home() / ".cache" / "bridget-core"
 keep = {keep}
 dry_run = {bool(dry_run)!r}
 candidates = sorted(
-    (p for p in cache_dir.glob("bridget.db.before-*.bak") if p.is_file() and not p.is_symlink()),
+    (
+        p for p in cache_dir.iterdir()
+        if p.is_file() and not p.is_symlink()
+        and p.name.startswith("bridget.db.before-")
+        and (p.name.endswith(".bak") or p.name.endswith(".bak.zst") or p.name.endswith(".bak.gz"))
+    ),
     key=lambda p: (p.stat().st_mtime, p.name),
     reverse=True,
 )

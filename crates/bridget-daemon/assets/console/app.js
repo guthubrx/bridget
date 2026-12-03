@@ -59,6 +59,7 @@ let state = {
   embedMode: initialEmbedMode,
   machinesData: null,
   settingsData: null,
+  maintenanceData: null,
   updatesData: null,
   usageData: null,
   arbitrageData: null,
@@ -1262,6 +1263,25 @@ function handleDeployClient(machine, client, mode) {
   ]);
 }
 
+async function handleSaveMaintenance(payload) {
+  try {
+    await apiRequest("/api/maintenance/config", { method: "POST", body: JSON.stringify(payload) });
+    showFeedback("ok", "✓", "Réglages d'auto-maintenance disque enregistrés sur le maître.");
+    loadSettings();
+  } catch (e) { showFeedback("err", "✕", e.message); }
+}
+
+async function handleRunMaintenance() {
+  showFeedback("warn", "⏳", "Purge SQLite, rotation des sauvegardes et compactage VACUUM en cours sur le maître…");
+  try {
+    const res = await apiRequest("/api/maintenance/run", { method: "POST", body: JSON.stringify({}) });
+    const r = res.report || {};
+    const mb = ((r.reclaimed_bytes || 0) / 1048576).toFixed(1);
+    showFeedback("ok", "✓", `Purge terminée : ${r.total_rows_deleted || 0} lignes supprimées, ${mb} Mo récupérés sur bridget.db (${r.backups_removed || 0} ancienne(s) sauvegarde(s) retirée(s)).`);
+    loadSettings();
+  } catch (e) { showFeedback("err", "✕", e.message); }
+}
+
 async function handleSaveAutomanaged(payload) {
   try {
     const res = await apiRequest("/api/settings/automanaged", {
@@ -1598,11 +1618,14 @@ function render() {
     renderSettingsView({
       data: state.settingsData,
       updatesData: state.updatesData,
+      maintenanceData: state.maintenanceData,
       themePref: state.themePref,
       resolvedTheme: resolveTheme(state.themePref),
       onSetTheme: setThemePref,
       onSaveAutomanaged: handleSaveAutomanaged,
       onSyncFleet: handleSyncFleet,
+      onSaveMaintenance: handleSaveMaintenance,
+      onRunMaintenance: handleRunMaintenance,
       onRoutingPreview: handleRoutingPreview,
       onUpdatesGlobal: handleUpdatesGlobal,
       onUpdatesHostMode: handleUpdatesHostMode,
@@ -1730,13 +1753,15 @@ async function loadSettings() {
   const btn = document.getElementById("refreshBtn");
   btn.disabled = true;
   try {
-    const [settingsRes, updatesRes] = await Promise.allSettled([
+    const [settingsRes, updatesRes, maintRes] = await Promise.allSettled([
       apiRequest("/api/settings"),
       apiRequest("/api/updates/status"),
+      apiRequest("/api/maintenance/status"),
     ]);
     if (settingsRes.status === "fulfilled") state.settingsData = settingsRes.value;
     else showFeedback("err", "✕", `Paramètres : ${settingsRes.reason.message}`);
     if (updatesRes.status === "fulfilled") state.updatesData = updatesRes.value;
+    if (maintRes.status === "fulfilled") state.maintenanceData = maintRes.value;
     if (state.activeView === "settings") render();
   } finally {
     btn.disabled = false;

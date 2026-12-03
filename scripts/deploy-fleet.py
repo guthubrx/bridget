@@ -321,16 +321,19 @@ def deploy_one_host(
         plan["status"] = "dry_run"
         return plan
 
-    # 1. Sauvegarde SQLite optionnelle sur le maître avant activation (+ rotation conservatrice).
+    # 1. Sauvegarde SQLite compressée (zstd/gzip) sur le maître avant activation (+ rotation conservatrice).
     if is_master and backup_db:
         bak = f"{home_dir}/{CACHE_DIR_REL}/bridget.db.before-{build_name}.bak"
         bak_res = runner.run(
-            f"set -e; sqlite3 {shlex.quote(home_dir + '/' + CACHE_DIR_REL + '/bridget.db')} \".backup '{bak}'\"; chmod 600 {shlex.quote(bak)}",
-            timeout=60,
+            f"set -e; sqlite3 {shlex.quote(home_dir + '/' + CACHE_DIR_REL + '/bridget.db')} \".backup '{bak}'\"; chmod 600 {shlex.quote(bak)}; "
+            f"if command -v zstd >/dev/null 2>&1; then zstd -q -T0 -3 --rm -f {shlex.quote(bak)}; chmod 600 {shlex.quote(bak + '.zst')}; echo {shlex.quote(bak + '.zst')}; "
+            f"elif command -v gzip >/dev/null 2>&1; then gzip -1 -f {shlex.quote(bak)}; chmod 600 {shlex.quote(bak + '.gz')}; echo {shlex.quote(bak + '.gz')}; "
+            f"else echo {shlex.quote(bak)}; fi",
+            timeout=90,
         )
         if bak_res.returncode != 0:
             raise RuntimeError(f"sauvegarde bridget.db échouée: {bak_res.stderr.strip()}")
-        plan["db_backup"] = bak
+        plan["db_backup"] = bak_res.stdout.strip().splitlines()[-1] if bak_res.stdout.strip() else bak
         if keep_db_backups is not None and keep_db_backups > 0:
             rot_script = f"""
 python3 - <<'PY'
@@ -338,8 +341,21 @@ import json
 from pathlib import Path
 cache_dir = Path({(home_dir + '/' + CACHE_DIR_REL)!r})
 keep = {int(keep_db_backups)}
+cfg_file = cache_dir / "disk-maintenance.json"
+if cfg_file.is_file():
+    try:
+        cfg_keep = int(json.loads(cfg_file.read_text()).get("keep_db_backups", keep))
+        if 1 <= cfg_keep <= 10:
+            keep = cfg_keep
+    except Exception:
+        pass
 cands = sorted(
-    (p for p in cache_dir.glob("bridget.db.before-*.bak") if p.is_file() and not p.is_symlink()),
+    (
+        p for p in cache_dir.iterdir()
+        if p.is_file() and not p.is_symlink()
+        and p.name.startswith("bridget.db.before-")
+        and (p.name.endswith(".bak") or p.name.endswith(".bak.zst") or p.name.endswith(".bak.gz"))
+    ),
     key=lambda p: (p.stat().st_mtime, p.name),
     reverse=True,
 )
