@@ -449,6 +449,13 @@ fn run_with_args(args: Vec<String>) {
                     crate::cli_table::exit(1);
                 }
             },
+            Some("worker-bundle") => match crate::fleet_add::run_worker_bundle_cli(&args[3..]) {
+                Ok(value) => println!("{value}"),
+                Err(error) => {
+                    println!("{}", serde_json::json!({"status":"error","error":error}));
+                    crate::cli_table::exit(1);
+                }
+            },
             _ => {
                 eprintln!(
                     "Usage : bridget fleet <preflight|add-machine|remove-machine> ..."

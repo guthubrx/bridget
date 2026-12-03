@@ -3562,6 +3562,55 @@ fn load_fleet_vault_records()
     map
 }
 
+pub(crate) async fn route_api_machines_tailscale_peers(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let reg_override = state.registry_override_ref();
+    let res = tokio::task::spawn_blocking(move || -> Value {
+        let mut val = crate::fleet_add::discover_tailscale_peers();
+        let mut fed: BTreeSet<String> = BTreeSet::new();
+        if let Ok((_, known, _)) = load_fleet_connections_with_machines(reg_override.as_deref()) {
+            fed.extend(known);
+        }
+        let ssh_hosts = std::env::var("HOME")
+            .ok()
+            .and_then(|h| fs::read_to_string(PathBuf::from(h).join(".ssh/config")).ok())
+            .map(|t| parse_ssh_config_hosts(&t))
+            .unwrap_or_default();
+        if let Some(peers) = val.get_mut("peers").and_then(Value::as_array_mut) {
+            for peer in peers.iter_mut() {
+                let name = peer["hostname"].as_str().unwrap_or("");
+                let ip = peer["ipv4"].as_str().unwrap_or("");
+                let in_fed = fed.contains(name)
+                    || name
+                        .strip_prefix("bridget-")
+                        .is_some_and(|stripped| fed.contains(stripped));
+                let in_ssh = ssh_hosts.contains_key(name)
+                    || ssh_hosts
+                        .values()
+                        .any(|e| e.get("hostname").map(String::as_str) == Some(ip));
+                peer["already_in_federation"] = json!(in_fed);
+                peer["already_in_ssh_config"] = json!(in_ssh);
+            }
+        }
+        val
+    })
+    .await;
+    match res {
+        Ok(val) => json_with_headers(StatusCode::OK, val),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tailscale_probe_interrupted",
+            &e.to_string(),
+            "Détection Tailscale interrompue",
+        ),
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct MachinePreflightRequest {
     pub ssh_target: String,
@@ -3573,6 +3622,8 @@ pub(crate) struct MachinePreflightRequest {
     pub port: Option<u16>,
     #[serde(default)]
     pub ipv4_only: Option<bool>,
+    #[serde(default)]
+    pub is_self_owner: Option<bool>,
 }
 
 pub(crate) async fn route_api_machines_preflight(
@@ -3585,6 +3636,7 @@ pub(crate) async fn route_api_machines_preflight(
     }
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let alias = req.ssh_target.trim();
+        let mut used_port = req.port.filter(|p| *p > 0);
         if let Some(host) = req.hostname.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let home = std::env::var("HOME").map_err(|_| "variable HOME absente".to_string())?;
             let ssh_config = PathBuf::from(&home).join(".ssh/config");
@@ -3594,16 +3646,18 @@ pub(crate) async fn route_api_machines_preflight(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("moi");
+            let port = crate::fleet_add::detect_ssh_port(host, user, used_port);
+            used_port = Some(port);
             upsert_ssh_config_file(
                 &ssh_config,
                 alias,
                 host,
                 user,
-                req.port.unwrap_or(22),
+                port,
                 req.ipv4_only.unwrap_or(true),
             )?;
         }
-        crate::fleet_add::preflight_host(alias)
+        crate::fleet_add::preflight_host_with_hint(alias, used_port, req.is_self_owner)
     })
     .await;
     match res {
@@ -3629,8 +3683,17 @@ pub(crate) struct MachineAddRequest {
     #[serde(default)]
     pub ssh_host: Option<String>,
     #[serde(default)]
+    pub ssh_hostname: Option<String>,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
     pub display_name: Option<String>,
-    pub mode: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub encrypted_vault: Option<bool>,
+    #[serde(default)]
+    pub dedicated_unix_user: Option<String>,
     #[serde(default)]
     pub remote_os: Option<String>,
     #[serde(default)]
@@ -3670,10 +3733,37 @@ async fn machines_add(
             .filter(|s| !s.is_empty())
             .unwrap_or(&machine)
             .to_owned(),
-        "--mode".into(),
-        req.mode.trim().to_owned(),
         "--json".into(),
     ];
+    if let Some(m) = req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["--mode".into(), m.to_owned()]);
+    }
+    if let Some(enc) = req.encrypted_vault {
+        args.push(if enc {
+            "--encrypted-vault".into()
+        } else {
+            "--standard-protection".into()
+        });
+    }
+    if let Some(ded) = req
+        .dedicated_unix_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.extend(["--dedicated-user".into(), ded.to_owned()]);
+    }
+    if let Some(h) = req
+        .ssh_hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.extend(["--ssh-hostname".into(), h.to_owned()]);
+    }
+    if let Some(p) = req.ssh_port.filter(|p| *p > 0) {
+        args.extend(["--ssh-port".into(), p.to_string()]);
+    }
     if let Some(os) = req.remote_os.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.extend(["--os".into(), os.to_owned()]);
     }
@@ -3728,6 +3818,124 @@ async fn machines_add(
             "machine_add_interrupted",
             &e.to_string(),
             "Résultat incertain : relancez l'aperçu",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MachineInstallWorkerRequest {
+    pub machine_id: String,
+    #[serde(default)]
+    pub ssh_alias: Option<String>,
+    #[serde(default)]
+    pub dedicated_unix_user: Option<String>,
+}
+
+pub(crate) async fn route_api_machines_install_worker(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MachineInstallWorkerRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let machine = req.machine_id.trim().to_owned();
+    if !valid_machine_id(&machine) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "machine_id_invalid",
+            "Nom de machine invalide.",
+            "Refusé",
+        );
+    }
+    let ssh_alias = req
+        .ssh_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&machine)
+        .to_owned();
+    let ded_override = req
+        .dedicated_unix_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let bundle = run_master_bridget_json(
+            &["fleet", "worker-bundle"],
+            &[machine.clone(), "--json".into()],
+        )?;
+        let secret = bundle["credential_secret"]
+            .as_str()
+            .ok_or("worker_bundle_missing_secret")?;
+        let worker_reg = bundle["worker_registry_json"]
+            .as_str()
+            .ok_or("worker_bundle_missing_registry")?;
+        let dedicated = ded_override
+            .or_else(|| bundle["dedicated_unix_user"].as_str().map(str::to_owned));
+
+        // Récupère un binaire Linux x86_64 qualifié depuis le maître (cartae) si besoin.
+        let mut tmp_linux_bin: Option<PathBuf> = None;
+        let local_linux_bin = if local_machine_name() == FEDERATION_MASTER {
+            std::env::current_exe().ok()
+        } else {
+            let tmp = std::env::temp_dir().join(format!(
+                "bridget-linux-install-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let ok = Command::new("scp")
+                .args([
+                    "-q",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    &format!("{FEDERATION_MASTER}:.local/bin/bridget"),
+                    &tmp.display().to_string(),
+                ])
+                .stdin(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok && tmp.is_file() {
+                tmp_linux_bin = Some(tmp.clone());
+                Some(tmp)
+            } else {
+                let _ = fs::remove_file(&tmp);
+                None
+            }
+        };
+
+        let result = crate::fleet_add::install_worker_remote(
+            &machine,
+            &ssh_alias,
+            secret,
+            worker_reg,
+            dedicated.as_deref(),
+            local_linux_bin.as_deref(),
+        );
+        if let Some(tmp) = tmp_linux_bin {
+            let _ = fs::remove_file(tmp);
+        }
+        let mut out = result?;
+        out["registry_fingerprint_matches"] = bundle["registry_fingerprint_matches"].clone();
+        Ok(out)
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "install_worker_failed",
+            &e,
+            &format!("Installation worker refusée : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "install_worker_interrupted",
+            &e.to_string(),
+            "Installation worker interrompue",
         ),
     }
 }

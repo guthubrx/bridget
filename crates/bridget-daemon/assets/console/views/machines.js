@@ -7,7 +7,7 @@ function esc(value) {
 }
 
 export function renderMachinesView(ctx) {
-  const { data, onAddSsh, onAddServer, onEditSsh, onRepair, onDeployClient, onBatchUpdate, onRemoveMachine, onReloadRegistry, onVaultAction } = ctx;
+  const { data, onAddSsh, onAddServer, onEditSsh, onRepair, onDeployClient, onBatchUpdate, onRemoveMachine, onReloadRegistry, onVaultAction, onInstallWorker } = ctx;
   const root = document.getElementById("accountsRoot");
   const banner = document.getElementById("alertBanner");
   if (banner) banner.classList.add("hidden");
@@ -113,6 +113,9 @@ export function renderMachinesView(ctx) {
     const sshBtn = !m.is_local
       ? `<button class="btn subtle" type="button" data-edit-ssh="${esc(m.machine_id)}">SSH</button>`
       : "";
+    const installWorkerBtn = !m.is_local && m.in_federation && m.reachable && m.worker_state !== "running"
+      ? `<button class="btn primary" type="button" data-install-worker="${esc(m.machine_id)}">Installer / démarrer worker</button>`
+      : "";
 
     const cliRows = (m.clients || []).map((c) => {
       let st;
@@ -176,7 +179,7 @@ export function renderMachinesView(ctx) {
           <h2>${esc(m.machine_id)}</h2>
           <span class="machine-meta">${esc(metaParts.join(" · "))}</span>
         </div>
-        <div class="badges">${machineUpdateBtn}${modeBadge}${workerBadge}${sshBtn}${removeBtn}</div>
+        <div class="badges">${machineUpdateBtn}${installWorkerBtn}${modeBadge}${workerBadge}${sshBtn}${removeBtn}</div>
       </div>
       ${vaultBar}
       ${macNote}
@@ -254,6 +257,12 @@ export function renderMachinesView(ctx) {
       const m = byId.get(b.getAttribute("data-vault-m"));
       const action = b.getAttribute("data-vault-action");
       if (m && action && onVaultAction) onVaultAction(m, action);
+    };
+  }
+  for (const b of root.querySelectorAll("[data-install-worker]")) {
+    b.onclick = () => {
+      const m = byId.get(b.getAttribute("data-install-worker"));
+      if (m && onInstallWorker) onInstallWorker(m);
     };
   }
   const addBtn = document.getElementById("primaryActionBtn");
