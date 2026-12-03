@@ -72,15 +72,23 @@ let state = {
   activeView: "fleet",
   fleetSelectedId: null,
   fleetLayer: "health",
+  fleetFullscreen: false,
   fleetLayout: (() => {
     try {
-      const raw = localStorage.getItem("bridget_fleet_layout_v1");
+      const raw = localStorage.getItem("bridget_fleet_layout_v2");
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return {
+            preset: ["concentric", "horizontal", "vertical"].includes(parsed.preset) ? parsed.preset : "concentric",
+            positions: (parsed.positions && typeof parsed.positions === "object") ? parsed.positions : {},
+            viewport: (parsed.viewport && typeof parsed.viewport === "object") ? parsed.viewport : null,
+            canvas_height: typeof parsed.canvas_height === "number" ? parsed.canvas_height : 460,
+          };
+        }
       }
     } catch {}
-    return {};
+    return { preset: "concentric", positions: {}, viewport: null, canvas_height: 460 };
   })(),
   tsPeersData: null,
   snoozes: {},
@@ -1808,10 +1816,12 @@ function render() {
       layer: state.fleetLayer,
       lang: state.lang,
       fleetLayout: state.fleetLayout,
+      fleetFullscreen: state.fleetFullscreen,
       onSelectNode: (id) => selectView("fleet", { sub: id }),
       onSetLayer: (layer) => selectView("fleet", { layer, replace: true }),
       onSaveLayout: handleSaveFleetLayout,
       onResetLayout: handleResetFleetLayout,
+      onToggleFullscreen: () => { state.fleetFullscreen = !state.fleetFullscreen; render(); },
       onAddSsh: () => handleOpenSshModal(null),
       onAddServer: () => handleOpenAddServerModal(),
       onEditSsh: (m) => handleOpenSshModal(m),
@@ -1973,43 +1983,76 @@ async function loadTailscalePeers() {
   } catch {}
 }
 
+let fleetLayoutSaveTimer = null;
+
+function normalizeFleetLayout(raw) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  return {
+    preset: ["concentric", "horizontal", "vertical"].includes(obj.preset) ? obj.preset : "concentric",
+    positions: (obj.positions && typeof obj.positions === "object" && !Array.isArray(obj.positions)) ? obj.positions : {},
+    viewport: (obj.viewport && typeof obj.viewport === "object" && Number.isFinite(obj.viewport.x) && Number.isFinite(obj.viewport.y) && Number.isFinite(obj.viewport.zoom))
+      ? { x: obj.viewport.x, y: obj.viewport.y, zoom: obj.viewport.zoom }
+      : null,
+    canvas_height: typeof obj.canvas_height === "number" && Number.isFinite(obj.canvas_height)
+      ? Math.max(300, Math.min(1000, Math.round(obj.canvas_height)))
+      : 460,
+  };
+}
+
 async function loadFleetLayout() {
   try {
     const res = await apiRequest("/api/machines/layout", { method: "GET" });
-    if (res && res.positions && typeof res.positions === "object") {
-      state.fleetLayout = res.positions;
-      try { localStorage.setItem("bridget_fleet_layout_v1", JSON.stringify(state.fleetLayout)); } catch {}
+    if (res && typeof res === "object") {
+      state.fleetLayout = normalizeFleetLayout(res);
+      try { localStorage.setItem("bridget_fleet_layout_v2", JSON.stringify(state.fleetLayout)); } catch {}
       if (state.activeView === "fleet") render();
     }
   } catch {}
 }
 
-async function handleSaveFleetLayout(positions) {
-  state.fleetLayout = positions && typeof positions === "object" ? positions : {};
-  try { localStorage.setItem("bridget_fleet_layout_v1", JSON.stringify(state.fleetLayout)); } catch {}
-  if (state.activeView === "fleet") render();
-  try {
-    await apiRequest("/api/machines/layout", {
-      method: "POST",
-      body: JSON.stringify({ positions: state.fleetLayout }),
-    });
-  } catch (e) {
-    showFeedback("err", "✕", `Disposition de carte : ${e.message}`);
+function persistFleetLayoutRemote(layout, debounceMs = 0) {
+  const send = async () => {
+    try {
+      await apiRequest("/api/machines/layout", {
+        method: "POST",
+        body: JSON.stringify(layout),
+      });
+    } catch (e) {
+      showFeedback("err", "✕", `Disposition de carte : ${e.message}`);
+    }
+  };
+  if (fleetLayoutSaveTimer) { clearTimeout(fleetLayoutSaveTimer); fleetLayoutSaveTimer = null; }
+  if (debounceMs > 0) {
+    fleetLayoutSaveTimer = setTimeout(send, debounceMs);
+  } else {
+    send();
   }
 }
 
-async function handleResetFleetLayout() {
-  state.fleetLayout = {};
-  try { localStorage.removeItem("bridget_fleet_layout_v1"); } catch {}
+function handleSaveFleetLayout(patch, opts = {}) {
+  const next = normalizeFleetLayout({ ...state.fleetLayout, ...(patch || {}) });
+  state.fleetLayout = next;
+  try { localStorage.setItem("bridget_fleet_layout_v2", JSON.stringify(next)); } catch {}
+  if (opts.rerender !== false && state.activeView === "fleet") render();
+  persistFleetLayoutRemote(next, opts.debounceMs || 0);
+}
+
+async function handleResetFleetLayout(presetOverride) {
+  const preset = ["concentric", "horizontal", "vertical"].includes(presetOverride)
+    ? presetOverride
+    : (state.fleetLayout.preset || "concentric");
+  const next = normalizeFleetLayout({
+    preset,
+    positions: {},
+    viewport: null,
+    canvas_height: state.fleetLayout.canvas_height || 460,
+  });
+  state.fleetLayout = next;
+  try { localStorage.setItem("bridget_fleet_layout_v2", JSON.stringify(next)); } catch {}
   if (state.activeView === "fleet") render();
-  try {
-    await apiRequest("/api/machines/layout", {
-      method: "POST",
-      body: JSON.stringify({ positions: {} }),
-    });
-    showFeedback("ok", "✓", state.lang === "en" ? "Default map layout restored." : "Disposition par défaut de la carte rétablie.");
-  } catch (e) {
-    showFeedback("err", "✕", `Réinitialisation de carte : ${e.message}`);
+  persistFleetLayoutRemote(next, 0);
+  if (!presetOverride) {
+    showFeedback("ok", "✓", state.lang === "en" ? "Map layout restored." : "Disposition de la carte réinitialisée.");
   }
 }
 
