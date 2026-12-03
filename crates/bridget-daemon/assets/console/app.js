@@ -2143,10 +2143,12 @@ async function handleSteerAgent(to, body) {
   }
 }
 
+let lastInlinePreflight = null;
+
 async function handleInlinePreflight(form) {
   const msg = document.getElementById("inlEnrollMsg");
   const box = document.getElementById("inlPreflightBox");
-  if (!form.id) { if (msg) msg.textContent = "Indiquez d'abord le nom du serveur."; return; }
+  if (!form.id) { if (msg) msg.textContent = "Indiquez d'abord le nom du serveur."; return null; }
   if (msg) msg.textContent = "Test de connexion SSH et détection des outils...";
   try {
     const pf = await apiRequest("/api/machines/preflight", {
@@ -2159,29 +2161,60 @@ async function handleInlinePreflight(form) {
         ipv4_only: true,
       }),
     });
+    lastInlinePreflight = { id: form.id, host: form.host || "", pf };
     if (box) {
       box.innerHTML = `<strong>${esc(pf.os)} ${esc(pf.arch)}</strong> · port <code>${esc(pf.detected_port || 22)}</code> · utilisateur <code>${esc(pf.remote_user)}</code> · CLIs : <code>${esc((pf.detected_engines || []).join(", ") || "aucun")}</code> · coffre : ${pf.vault_tool_ready ? "prêt" : "absent"}`;
       box.classList.remove("hidden");
     }
     if (msg) msg.textContent = `Connexion OK (port ${pf.detected_port || 22}).`;
+    showFeedback("ok", "✓", `Connexion SSH vérifiée sur ${form.id} (port ${pf.detected_port || 22}).`);
+    return pf;
   } catch (e) {
+    lastInlinePreflight = null;
     if (box) box.classList.add("hidden");
     if (msg) msg.textContent = e.message;
+    showFeedback("err", "✕", `Test connexion : ${e.message}`);
+    return null;
   }
 }
 
 async function handleInlineEnroll(form) {
   const msg = document.getElementById("inlEnrollMsg");
   if (!form.id) { if (msg) msg.textContent = "Indiquez d'abord le nom du serveur."; return; }
-  if (msg) msg.textContent = "Vérification et calcul de l'aperçu...";
+  if (msg) msg.textContent = "Vérification SSH et calcul de l'aperçu...";
   try {
+    let pf = (lastInlinePreflight && lastInlinePreflight.id === form.id && lastInlinePreflight.host === (form.host || ""))
+      ? lastInlinePreflight.pf
+      : null;
+    if (!pf) {
+      try {
+        pf = await apiRequest("/api/machines/preflight", {
+          method: "POST",
+          body: JSON.stringify({
+            ssh_target: form.id,
+            hostname: form.host || undefined,
+            user: form.user || undefined,
+            port: form.port || undefined,
+            ipv4_only: true,
+          }),
+        });
+        lastInlinePreflight = { id: form.id, host: form.host || "", pf };
+      } catch {}
+    }
+    const isEncrypted = form.security !== "standard";
+    const engines = (pf && Array.isArray(pf.detected_engines) && pf.detected_engines.length)
+      ? pf.detected_engines
+      : ["codex", "claude"];
     const base = {
       machine_id: form.id,
-      hostname: form.host || undefined,
-      user: form.user || undefined,
-      port: form.port || undefined,
-      ipv4_only: true,
-      mode: form.security === "standard" ? "standard" : "encrypted_vault",
+      ssh_host: form.id,
+      ssh_hostname: form.host || undefined,
+      ssh_port: form.port || (pf && pf.detected_port) || undefined,
+      encrypted_vault: isEncrypted,
+      remote_os: (pf && pf.os) || "Linux",
+      remote_user: (pf && pf.remote_user) || form.user || "moi",
+      remote_home: (pf && pf.remote_home) || undefined,
+      engines,
     };
     const prev = await apiRequest("/api/machines/add/preview", { method: "POST", body: JSON.stringify(base) });
     const res = await apiRequest("/api/machines/add/apply", {
@@ -2189,6 +2222,7 @@ async function handleInlineEnroll(form) {
       body: JSON.stringify({ ...base, expected_sha256: prev.registry_sha256 }),
     });
     const mid = (res.registry && res.registry.machine_id) || form.id;
+    lastInlinePreflight = null;
     showFeedback("ok", "✓", `Serveur ${mid} raccordé et registre rechargé à chaud.`);
     state.fleetSelectedId = mid;
     await Promise.all([loadMachines(true), loadTailscalePeers(), loadStatus()]);
