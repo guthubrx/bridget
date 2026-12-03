@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,6 +19,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CONFIG_FILE_NAME: &str = "disk-maintenance.json";
 pub const STATE_FILE_NAME: &str = "disk-maintenance-state.json";
+const WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+const FEDERATION_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const FEDERATION_LOG_KEEP_TAIL_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -464,6 +467,13 @@ pub fn run_db_maintenance(
     let freelist_bytes = freelist_count.saturating_mul(page_size);
     report.freelist_bytes_before_vacuum = freelist_bytes;
 
+    let _ = conn.execute_batch(&format!(
+        "PRAGMA journal_size_limit = {WAL_TRUNCATE_THRESHOLD_BYTES};"
+    ));
+
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let wal_bytes_before = fs::symlink_metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
     let min_vacuum_bytes = u64::from(cfg.db_vacuum_min_freelist_mb) * 1024 * 1024;
     if force_vacuum || freelist_bytes >= min_vacuum_bytes {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -471,8 +481,11 @@ pub fn run_db_maintenance(
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             report.vacuum_ran = true;
         }
+    } else if wal_bytes_before > WAL_TRUNCATE_THRESHOLD_BYTES || report.total_rows_deleted > 0 {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     drop(conn);
+    let _ = trim_federation_logs_default();
 
     report.backups_removed = rotate_db_backups(
         namespace_root,
@@ -493,6 +506,63 @@ pub fn run_db_maintenance(
     };
     let _ = state.save(namespace_root);
     Ok(report)
+}
+
+/// Tronque en place tout journal de tunnel SSH fédéré (`logs/*.log`) dépassant `max_bytes`
+/// en conservant ses `keep_tail_bytes` derniers octets, sans casser le descripteur ouvert
+/// par launchd ou systemd. Retourne le nombre de fichiers tronqués.
+pub(crate) fn trim_federation_logs_in_dir(
+    federation_root: &Path,
+    max_bytes: u64,
+    keep_tail_bytes: u64,
+) -> usize {
+    let Ok(entries) = fs::read_dir(federation_root) else {
+        return 0;
+    };
+    let mut trimmed = 0usize;
+    for entry in entries.flatten() {
+        let logs_dir = entry.path().join("logs");
+        let Ok(log_entries) = fs::read_dir(&logs_dir) else {
+            continue;
+        };
+        for log_entry in log_entries.flatten() {
+            let path = log_entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("log") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.len() <= max_bytes {
+                continue;
+            }
+            let keep = keep_tail_bytes.min(meta.len()) as usize;
+            let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {
+                continue;
+            };
+            let mut tail = vec![0u8; keep];
+            let start = meta.len().saturating_sub(keep as u64);
+            if file.seek(SeekFrom::Start(start)).is_ok()
+                && file.read_exact(&mut tail).is_ok()
+                && file.seek(SeekFrom::Start(0)).is_ok()
+                && file.write_all(&tail).is_ok()
+                && file.set_len(tail.len() as u64).is_ok()
+            {
+                let _ = file.sync_data();
+                trimmed += 1;
+            }
+        }
+    }
+    trimmed
+}
+
+/// Applique la rotation bornée des journaux de fédération sous `~/.local/share/bridget-federation`.
+pub(crate) fn trim_federation_logs_default() -> usize {
+    let Ok(home) = std::env::var("HOME") else {
+        return 0;
+    };
+    let root = PathBuf::from(home).join(".local/share/bridget-federation");
+    trim_federation_logs_in_dir(&root, FEDERATION_LOG_MAX_BYTES, FEDERATION_LOG_KEEP_TAIL_BYTES)
 }
 
 /// Sauvegarde sans perte tous les fichiers modifiés et non suivis (hors `.gitignore`) d'un
@@ -904,6 +974,80 @@ mod tests {
         assert_eq!(live_del, 1, "tache active preservee");
         assert_eq!(live_adm, 1, "recu de tache active preserve");
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn wal_depassant_seuil_est_tronque_meme_sans_vacuum() {
+        let root = std::env::temp_dir().join(format!(
+            "bridget-maint-wal-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("bridget.db");
+        let wal = root.join("bridget.db-wal");
+
+        let store = crate::store::Store::open(&db).unwrap();
+        let limit: i64 = store
+            .connection()
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(limit, 64 * 1024 * 1024);
+
+        // Desactive l'autocheckpoint pour accumuler des pages dans le WAL comme sous charge.
+        store
+            .connection()
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE kv_wal_test (id INTEGER PRIMARY KEY, blob TEXT);",
+            )
+            .unwrap();
+        let payload = "x".repeat(4096);
+        for i in 0..40 {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO kv_wal_test VALUES (?1, ?2)",
+                    rusqlite::params![i, payload],
+                )
+                .unwrap();
+        }
+
+        let wal_before = fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert!(wal_before > 0, "le WAL doit contenir des pages non checkpointees");
+
+        store.maintain_storage();
+
+        let wal_after = fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            wal_after < wal_before,
+            "le WAL doit etre tronque meme connexion ouverte ({wal_before} -> {wal_after})"
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trim_federation_logs_tronque_en_place_et_garde_la_fin() {
+        let root = std::env::temp_dir().join(format!(
+            "bridget-fedlog-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let logs = root.join("cartae-master177/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let log_path = logs.join("stderr.log");
+        let mut data = vec![b'A'; 4096];
+        data.extend_from_slice(b"DERNIERE_LIGNE_UTILE\n");
+        fs::write(&log_path, &data).unwrap();
+
+        let trimmed = trim_federation_logs_in_dir(&root, 1024, 256);
+        assert_eq!(trimmed, 1);
+        let after = fs::read(&log_path).unwrap();
+        assert_eq!(after.len(), 256);
+        assert!(after.ends_with(b"DERNIERE_LIGNE_UTILE\n"));
+
+        // Second passage : sous le seuil -> aucune troncature.
+        assert_eq!(trim_federation_logs_in_dir(&root, 1024, 256), 0);
         let _ = fs::remove_dir_all(root);
     }
 }
