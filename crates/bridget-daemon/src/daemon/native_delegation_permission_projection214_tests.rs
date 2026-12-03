@@ -1870,3 +1870,328 @@ fn spec376_declared_model_missing_from_fresh_list_is_reported_unannounced() {
     }
     super::tests::cleanup(&config);
 }
+
+#[test]
+fn sign_in_required_connection_excluded_from_auto_routing_when_healthy_candidate_exists() {
+    use super::super::native_provider_catalogue as catalogue;
+    use bridget_transport::protocol::{WorkerCapability, WorkerContactState, WorkerIdentity};
+    use bridget_transport::provider_catalogue::*;
+    let (shared, config, _rx, _reader, mut request, _root) = super::tests::routing168_fixture(1);
+    // Tâche de lecture seule pour que claude-absent et main soient tous deux
+    // admissibles en discovery : seul sign_in_required écarte claude-absent.
+    request.task = "Analyser la structure du projet".into();
+    {
+        let mut st = shared.lock().unwrap();
+        let path = st.registry.source().to_path_buf();
+        let mut raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["agents"]["agent-absent"] = json!({
+            "command": "/bin/sh",
+            "args": ["app-server"],
+            "protocol": "codex_app_server",
+            "forbidden_env": [],
+            "capabilities": {
+                "execution_paths": ["codex_app_server"],
+                "models": {"m-absent": {"efforts": ["low", "high"]}}
+            }
+        });
+        // Placer conn-absent en index 0 (premier au tie-break déterministe),
+        // exactement comme claude-mac sur monordinateur face aux moteurs sains.
+        raw["routing_policy"]["connections"] = json!([
+            {
+                "connection_id": "conn-absent",
+                "machine_id": "local",
+                "engine": "codex",
+                "agent_type": "agent-absent",
+                "enabled": true
+            },
+            {
+                "connection_id": "main",
+                "machine_id": "local",
+                "engine": "codex",
+                "agent_type": "native-test",
+                "enabled": true
+            }
+        ]);
+        raw["routing_policy"]["model_catalog"]["conn-absent"] = json!([{
+            "model": "m-absent",
+            "supported_efforts": ["low", "high"],
+            "default_effort": "high",
+            "provenance": "operator_observation",
+            "observed_at": null
+        }]);
+        std::fs::write(&path, raw.to_string()).unwrap();
+        st.registry = AgentRegistry::load_from_path_quiet(path).unwrap();
+        let absent_digest = st
+            .registry
+            .resolved_definition("agent-absent")
+            .unwrap()
+            .digest;
+        let codex_digest = st
+            .registry
+            .resolved_definition("native-test")
+            .unwrap()
+            .digest;
+        let now = unix_timestamp();
+        let mut catalogues = HashMap::new();
+        catalogues.insert(
+            "conn-absent".into(),
+            catalogue::CachedCatalogue {
+                sequence: 1,
+                received: Instant::now(),
+                received_at: now,
+                value: ProviderCatalogue {
+                    connection_id: "conn-absent".into(),
+                    definition_digest: absent_digest,
+                    observed_at: now,
+                    state: CatalogueState::SignInRequired,
+                    account_scope: None,
+                    models: Vec::new(),
+                    cause: None,
+                },
+            },
+        );
+        catalogues.insert(
+            "main".into(),
+            catalogue::CachedCatalogue {
+                sequence: 1,
+                received: Instant::now(),
+                received_at: now,
+                value: ProviderCatalogue {
+                    connection_id: "main".into(),
+                    definition_digest: codex_digest,
+                    observed_at: now,
+                    state: CatalogueState::Observed,
+                    account_scope: Some("b".repeat(32)),
+                    models: vec![CatalogueModel {
+                        service_tiers_unavailable: false,
+                        model: "m000".into(),
+                        supported_efforts: vec!["low".into(), "high".into()],
+                        default_effort: Some("high".into()),
+                        service_tiers: Vec::new(),
+                        default_service_tier: None,
+                    }],
+                    cause: None,
+                },
+            },
+        );
+        st.remote_workers.insert(
+            "local".into(),
+            RemoteWorkerConnection {
+                identity: WorkerIdentity {
+                    machine_id: "local".into(),
+                    worker_id: "worker-local".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "worker-local".into(),
+                epoch: "epoch".into(),
+                capabilities: vec![WorkerCapability::ProviderCatalogueV1],
+                catalogues,
+                catalogue_refresh_id: "epoch".into(),
+                catalogue_refresh_at: None,
+                contact: WorkerContactState::Connected,
+                last_contact: Instant::now(),
+                last_contact_at: now,
+            },
+        );
+        let absent = catalogue::sign_in_required_connections(&st, &st.registry);
+        assert!(absent.contains("conn-absent"), "{absent:?}");
+        assert!(!absent.contains("main"), "{absent:?}");
+    }
+
+    // 1. Auto-délégation sans contrainte engine/connection_id : conn-absent
+    // doit être écarté et seul main (sain) doit rester candidat.
+    let mut plan = {
+        let st = shared.lock().unwrap();
+        routing_admission_plan(&st.registry, "local", &request).unwrap()
+    };
+    assert_eq!(plan.candidates.len(), 2);
+    assert_eq!(plan.candidates[0].connection_id, "conn-absent");
+    observe_routing_candidates_for_project("conn-1", &request, &mut plan, None, &shared, None, None)
+        .unwrap();
+    assert_eq!(plan.candidates.len(), 1, "{:?}", plan.candidates);
+    assert_eq!(plan.candidates[0].connection_id, "main");
+
+    // 2. Connexion explicitement demandée : garde le parcours d'admission
+    // habituel sans blocage silencieux en cas de reconnexion récente.
+    let mut explicit = request.clone();
+    explicit.connection_id = Some("conn-absent".into());
+    let mut explicit_plan = {
+        let st = shared.lock().unwrap();
+        routing_admission_plan(&st.registry, "local", &explicit).unwrap()
+    };
+    observe_routing_candidates_for_project(
+        "conn-1",
+        &explicit,
+        &mut explicit_plan,
+        None,
+        &shared,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(explicit_plan.candidates.len(), 1);
+    assert_eq!(explicit_plan.candidates[0].connection_id, "conn-absent");
+
+    super::tests::cleanup(&config);
+}
+
+#[test]
+fn oauth_session_expired_marks_connection_sign_in_required_without_blocking_later_worker_update() {
+    use super::super::native_provider_catalogue as catalogue;
+    use bridget_transport::protocol::{WorkerCapability, WorkerContactState, WorkerIdentity};
+    use bridget_transport::provider_catalogue::*;
+    let (shared, config, _rx, _reader, _request, _root) = super::tests::routing168_fixture(1);
+    {
+        let mut st = shared.lock().unwrap();
+        let path = st.registry.source().to_path_buf();
+        let mut raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["agents"]["claude-local-agent"] = json!({
+            "command": "/bin/sh",
+            "args": ["--model", "claude-fable-5-2"],
+            "protocol": "claude_stream_json",
+            "forbidden_env": [],
+            "capabilities": {
+                "execution_paths": ["claude_stream_json"],
+                "models": {"claude-fable-5-2": {"efforts": []}}
+            }
+        });
+        raw["routing_policy"]["connections"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "connection_id": "claude-local",
+                "machine_id": "local",
+                "engine": "claude",
+                "agent_type": "claude-local-agent",
+                "enabled": true
+            }));
+        raw["routing_policy"]["model_catalog"]["claude-local"] = json!([{
+            "model": "claude-fable-5-2",
+            "supported_efforts": [],
+            "default_effort": null,
+            "provenance": "declared",
+            "observed_at": null
+        }]);
+        std::fs::write(&path, raw.to_string()).unwrap();
+        st.registry = AgentRegistry::load_from_path_quiet(path).unwrap();
+        let digest = st
+            .registry
+            .resolved_definition("claude-local-agent")
+            .unwrap()
+            .digest;
+        let now = unix_timestamp();
+        let mut catalogues = HashMap::new();
+        catalogues.insert(
+            "claude-local".into(),
+            catalogue::CachedCatalogue {
+                sequence: 4,
+                received: Instant::now(),
+                received_at: now,
+                value: ProviderCatalogue {
+                    connection_id: "claude-local".into(),
+                    definition_digest: digest.clone(),
+                    observed_at: now,
+                    state: CatalogueState::Observed,
+                    account_scope: Some("c".repeat(32)),
+                    models: Vec::new(),
+                    cause: None,
+                },
+            },
+        );
+        let identity = WorkerIdentity {
+            machine_id: "local".into(),
+            worker_id: "worker-claude".into(),
+            provisioning_revision: 1,
+        };
+        st.remote_workers.insert(
+            "local".into(),
+            RemoteWorkerConnection {
+                identity: identity.clone(),
+                conn_id: "worker-claude".into(),
+                epoch: "epoch".into(),
+                capabilities: vec![WorkerCapability::ProviderCatalogueV1],
+                catalogues,
+                catalogue_refresh_id: "epoch".into(),
+                catalogue_refresh_at: None,
+                contact: WorkerContactState::Connected,
+                last_contact: Instant::now(),
+                last_contact_at: now,
+            },
+        );
+        assert!(catalogue::sign_in_required_connections(&st, &st.registry).is_empty());
+
+        let (_, _, mut task, _) = super::tests::remote162_capture_fixture();
+        task.remote_placement = None;
+        task.request = NativeDelegationRequest::Delegate {
+            request_id: "req-oauth-mark".into(),
+            agent_type: "claude-local-agent".into(),
+            model: "claude-fable-5-2".into(),
+            effort: None,
+            task: "test".into(),
+            cwd: "/tmp".into(),
+            brief: None,
+            posture: None,
+            workspace: None,
+            machine_id: Some("local".into()),
+            reply_timeout: None,
+            keep_alive_secs: None,
+            fallback: Vec::new(),
+            resume_on_limit: None,
+            child_requests: None,
+            project_id: None,
+            quota_fallback_authorized: None,
+        };
+        catalogue::note_oauth_session_expired(&mut st, &task);
+        let absent = catalogue::sign_in_required_connections(&st, &st.registry);
+        assert!(absent.contains("claude-local"), "{absent:?}");
+        assert_eq!(
+            st.remote_workers["local"].catalogues["claude-local"].sequence, 4,
+            "la séquence du worker ne doit pas être incrémentée"
+        );
+
+        // Après reconnexion, la sonde worker suivante (sequence 5) rétablit Observed.
+        let rejection = catalogue::ingest(
+            &mut st,
+            "worker-claude",
+            WorkerCatalogueUpdate {
+                version: 1,
+                worker: identity,
+                connection_epoch: "epoch".into(),
+                sequence: 5,
+                refresh_id: "epoch".into(),
+                catalogue: ProviderCatalogue {
+                    connection_id: "claude-local".into(),
+                    definition_digest: digest,
+                    observed_at: unix_timestamp(),
+                    state: CatalogueState::Observed,
+                    account_scope: Some("d".repeat(32)),
+                    models: vec![CatalogueModel {
+                        service_tiers_unavailable: false,
+                        model: "claude-fable-5-2".into(),
+                        supported_efforts: Vec::new(),
+                        default_effort: None,
+                        service_tiers: Vec::new(),
+                        default_service_tier: None,
+                    }],
+                    cause: None,
+                },
+            },
+        );
+        assert!(rejection.is_none(), "{rejection:?}");
+        assert!(catalogue::sign_in_required_connections(&st, &st.registry).is_empty());
+    }
+    super::tests::cleanup(&config);
+}
+
+#[test]
+fn capabilities_and_oauth_recovery_document_local_pre_launch_fallback_scope() {
+    let cap = catalogue_projection177(Vec::new(), false, false, None, None, None);
+    assert_eq!(cap["features"]["fallback"], true);
+    assert_eq!(cap["features"]["fallback_max"], 3);
+    assert_eq!(cap["features"]["fallback_scope"], "local_pre_launch_only");
+    let recovery = provider_error_recovery("api_error:oauth_session_expired").unwrap();
+    assert!(recovery.contains("Aucun fallback automatique"));
+    assert!(recovery.contains("autre moteur sain"));
+}

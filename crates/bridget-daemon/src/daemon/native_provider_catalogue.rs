@@ -203,6 +203,104 @@ pub(super) fn unannounced_models(
         .collect()
 }
 
+/// Connexions dont le catalogue frais rapporte explicitement une absence de
+/// session connectée (`status == "sign_in_required"`, soit `auth == "reported_absent"`).
+/// Sert au placement automatique flotte V2 pour éviter de sélectionner une
+/// connexion connue non connectée dès qu'un autre candidat admissible existe.
+/// O(C), une seule projection partageant toutes les gardes de fraîcheur.
+pub(super) fn sign_in_required_connections(
+    st: &DaemonState,
+    registry: &AgentRegistry,
+) -> HashSet<String> {
+    project(st, registry)
+        .iter()
+        .filter(|view| view["status"] == "sign_in_required")
+        .filter_map(|view| view["connection_id"].as_str())
+        .filter(|connection| !connection.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Enregistre dans le cache catalogue du worker concerné qu'un tour natif vient
+/// d'échouer avec `api_error:oauth_session_expired`, afin d'éviter que les
+/// auto-délégations suivantes ne retombent sur la même session expirée avant la
+/// prochaine sonde périodique. Ne modifie pas `sequence` pour qu'une sonde
+/// ultérieure après reconnexion remplace immédiatement cet état. O(C).
+pub(super) fn note_oauth_session_expired(st: &mut DaemonState, task: &crate::delegation::Task) {
+    let bridget_transport::protocol::NativeDelegationRequest::Delegate {
+        agent_type,
+        machine_id: req_machine,
+        ..
+    } = &task.request
+    else {
+        return;
+    };
+    let machine_id = task
+        .remote_placement
+        .as_ref()
+        .map(|p| p.machine_id.clone())
+        .or_else(|| req_machine.clone())
+        .unwrap_or_else(|| st.host.clone());
+    let registry = AgentRegistry::load_from_path_quiet(st.registry.source().to_path_buf())
+        .unwrap_or_else(|_| st.registry.clone());
+    let Some(policy) = registry.routing_policy().filter(|p| p.enabled) else {
+        return;
+    };
+    let matching: Vec<(String, String)> = policy
+        .connections
+        .iter()
+        .filter(|c| c.machine_id == machine_id && c.agent_type == *agent_type)
+        .map(|c| (c.connection_id.clone(), c.agent_type.clone()))
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    let Some(worker) = st.remote_workers.get_mut(&machine_id) else {
+        return;
+    };
+    let now = unix_timestamp();
+    let instant = Instant::now();
+    for (connection_id, conn_agent_type) in matching {
+        if let Some(cached) = worker.catalogues.get_mut(&connection_id) {
+            cached.value.state = CatalogueState::SignInRequired;
+            cached.value.account_scope = None;
+            cached.value.models.clear();
+            cached.value.cause = None;
+            cached.value.observed_at = now;
+            cached.received = instant;
+            cached.received_at = now;
+            eprintln!(
+                "bridget_catalogue_oauth_expired_marked machine={} connection={} task_id={}",
+                machine_id, connection_id, task.task_id
+            );
+        } else if worker.catalogues.len() < MAX_CATALOGUE_CONNECTIONS
+            && let Ok(def) = registry.resolved_definition(&conn_agent_type)
+        {
+            worker.catalogues.insert(
+                connection_id.clone(),
+                CachedCatalogue {
+                    sequence: 0,
+                    received: instant,
+                    received_at: now,
+                    value: ProviderCatalogue {
+                        connection_id: connection_id.clone(),
+                        definition_digest: def.digest,
+                        observed_at: now,
+                        state: CatalogueState::SignInRequired,
+                        account_scope: None,
+                        models: Vec::new(),
+                        cause: None,
+                    },
+                },
+            );
+            eprintln!(
+                "bridget_catalogue_oauth_expired_marked machine={} connection={} task_id={}",
+                machine_id, connection_id, task.task_id
+            );
+        }
+    }
+}
+
 pub(super) fn project(st: &DaemonState, registry: &AgentRegistry) -> Vec<Value> {
     project_at(st, registry, unix_timestamp(), Instant::now())
 }
