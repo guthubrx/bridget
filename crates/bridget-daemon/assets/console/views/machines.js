@@ -598,9 +598,9 @@ export function renderMachinesView(ctx) {
   const selectedMachine = machines.find((m) => m.machine_id === effectiveSel) || null;
 
   const layers = [
-    ["health", lang === "en" ? "Health & Actions" : "Santé & Actions"],
-    ["disk", lang === "en" ? "Disk Storage" : "Stockage Disque"],
-    ["tools", lang === "en" ? "Tools & Updates" : "Outils & MàJ"],
+    ["health", lang === "en" ? "Health" : "Santé"],
+    ["disk", lang === "en" ? "Disk" : "Disque"],
+    ["tools", lang === "en" ? "Tools" : "Outils"],
   ];
 
   const layoutObj = fleetLayout || { preset: "concentric", positions: {}, viewport: null, canvas_height: 460 };
