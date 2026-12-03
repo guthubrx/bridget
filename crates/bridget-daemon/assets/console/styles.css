@@ -525,3 +525,10 @@ html[data-embed="drawer"] .act-detail-title { font-size: 14px; }
 .preflight-box { padding: 9px 11px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); font-size: 12px; line-height: 1.45; margin: 8px 0; }
 .vault-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 8px 12px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); font-size: 12px; }
 .vault-bar-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ts-peers { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+.ts-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 12px; cursor: pointer; }
+.ts-chip:hover { border-color: var(--muted); background: var(--surface-hover); }
+.ts-chip.selected { border-color: var(--focus); background: var(--surface-hover); box-shadow: inset 0 0 0 1px var(--focus); }
+.ts-chip .ts-tag { font-size: 10.5px; padding: 1px 5px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); color: var(--muted); }
+.axis-box { border: 1px solid var(--border); border-radius: 7px; padding: 9px 11px; margin: 8px 0; background: var(--surface); }
+.axis-title { font-size: 12px; font-weight: 600; margin-bottom: 6px; color: var(--text); }

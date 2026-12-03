@@ -1405,6 +1405,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             post(crate::console_admin::route_api_machines_remove_apply),
         )
         .route(
+            "/api/machines/tailscale-peers",
+            get(crate::console_admin::route_api_machines_tailscale_peers),
+        )
+        .route(
             "/api/machines/preflight",
             post(crate::console_admin::route_api_machines_preflight),
         )
@@ -1415,6 +1419,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route(
             "/api/machines/add/apply",
             post(crate::console_admin::route_api_machines_add_apply),
+        )
+        .route(
+            "/api/machines/install-worker",
+            post(crate::console_admin::route_api_machines_install_worker),
         )
         .route(
             "/api/machines/vault",

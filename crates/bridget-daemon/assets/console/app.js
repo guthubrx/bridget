@@ -596,43 +596,67 @@ function handleShowCli(conn) {
 function handleOpenAddServerModal() {
   let preflightData = null;
   let previewData = null;
-  const body = `<p>Ajoute un serveur dans la fédération maître avec détection SSH, choix du niveau d'isolation et rechargement à chaud sans redémarrer Bridget.</p>
-    <div class="field-inline">
-      <div class="field"><label for="addSrvId">Nom du serveur (alias SSH)</label><input id="addSrvId" type="text" placeholder="ex. vps-client, gpu-lab" autocomplete="off" /></div>
-      <div class="field"><label for="addSrvDisp">Libellé affiché (optionnel)</label><input id="addSrvDisp" type="text" placeholder="ex. Serveur client" autocomplete="off" /></div>
+  let selectedIsSelfOwner = null;
+  const body = `<p>Ajoutez un serveur via Tailscale ou en connexion SSH classique, avec détection automatique du port (22 / 2222) et rechargement à chaud.</p>
+    <div id="addSrvTsWrap" style="margin:4px 0 8px">
+      <div class="row-sub" id="addSrvTsHint">Recherche des machines Tailscale… (optionnel, SSH classique toujours disponible)</div>
+      <div id="addSrvTsPeers" class="ts-peers"></div>
     </div>
-    <details style="margin:6px 0 8px"><summary class="row-sub" style="cursor:pointer">Paramètres SSH (facultatif si l'alias existe déjà dans ~/.ssh/config)</summary>
-      <div class="field-inline" style="margin-top:6px">
-        <div class="field"><label for="addSrvHost">Adresse IP / hôte</label><input id="addSrvHost" type="text" placeholder="ex. 192.168.1.55" autocomplete="off" /></div>
-        <div class="field"><label for="addSrvUser">Utilisateur</label><input id="addSrvUser" type="text" value="moi" autocomplete="off" /></div>
-        <div class="field"><label for="addSrvPort">Port</label><input id="addSrvPort" type="number" value="22" min="1" max="65535" /></div>
-      </div>
-    </details>
-    <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
-      <button class="btn" type="button" id="addSrvPreflightBtn">1. Lancer le pré-vol SSH</button>
+    <div class="field-inline">
+      <div class="field"><label for="addSrvId">Nom du serveur (alias)</label><input id="addSrvId" type="text" placeholder="ex. ines, masquiia, vps-client" autocomplete="off" /></div>
+      <div class="field"><label for="addSrvDisp">Libellé affiché (optionnel)</label><input id="addSrvDisp" type="text" placeholder="ex. Inès" autocomplete="off" /></div>
+    </div>
+    <div class="field-inline">
+      <div class="field"><label for="addSrvHost">Adresse IP ou nom d'hôte (SSH classique ou Tailscale)</label><input id="addSrvHost" type="text" placeholder="ex. 100.68.151.98 ou 192.168.1.55" autocomplete="off" /></div>
+      <div class="field"><label for="addSrvUser">Utilisateur SSH</label><input id="addSrvUser" type="text" placeholder="ex. moi, xavier, ubuntu" autocomplete="off" /></div>
+      <div class="field" style="max-width:130px"><label for="addSrvPort">Port SSH</label><input id="addSrvPort" type="number" placeholder="Auto (22/2222)" min="1" max="65535" /></div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin:6px 0">
+      <button class="btn" type="button" id="addSrvPreflightBtn">1. Tester SSH &amp; pré-vol</button>
       <button class="btn subtle" type="button" id="addSrvSshOnlyBtn">SSH seul…</button>
       <span id="addSrvProbeStatus" class="row-sub"></span>
     </div>
     <div id="addSrvPreflightBox" class="preflight-box hidden"></div>
-    <div class="mode-cards" id="addSrvModes">
-      <label class="mode-card"><input type="radio" name="addSrvMode" value="dedicated" /><div><strong>Machine à soi</strong><small>Profils standards dans $HOME (~/.claude, ~/.codex). Adapté à vos propres machines.</small></div></label>
-      <label class="mode-card"><input type="radio" name="addSrvMode" value="shared_user" /><div><strong>Serveur partagé (compte Unix dédié)</strong><small>Profils isolés (~/.claude-bridget, ~/.codex-bridget) sur un compte Unix séparé en droits 0700.</small></div></label>
-      <label class="mode-card"><input type="radio" name="addSrvMode" value="ephemeral_third_party" checked /><div><strong>Serveur tiers chiffré (RAM skills + coffre disque)</strong><small>Skills filtrés en RAM (/dev/shm, 0 ms/requête) et conversations dans un coffre chiffré gocryptfs/hdiutil (clé gardée sur le maître, zéro sudo, zéro impact sur ~/.claude et ~/.codex du propriétaire). Pendant l'exécution, les données actives sont en clair en RAM.</small></div></label>
+    <div class="axis-box">
+      <div class="axis-title">A. Compte Unix sur le serveur</div>
+      <label class="mode-card"><input type="radio" name="addSrvUnix" value="current" checked /><div><strong>Compte SSH actuel</strong><small>Utilise le compte saisi ci-dessus (aucun sudo requis).</small></div></label>
+      <label class="mode-card" id="addSrvDedLabel"><input type="radio" name="addSrvUnix" value="dedicated" id="addSrvUnixDed" /><div><strong>Compte Unix dédié (droits 0700)</strong><small>Isole vos fichiers dans un compte Linux séparé (nécessite sudo sans mot de passe). <input id="addSrvDedUser" type="text" value="bridget_francois" placeholder="ex. bridget_francois" style="width:165px;margin-top:4px;padding:3px 6px" /></small></div></label>
+      <div id="addSrvSudoNote" class="row-sub"></div>
+    </div>
+    <div class="axis-box">
+      <div class="axis-title">B. Protection des skills et conversations (combinable librement avec A)</div>
+      <label class="mode-card"><input type="radio" name="addSrvProt" value="standard" /><div><strong>Standard dans $HOME</strong><small>Profils classiques (~/.claude, ~/.codex). Adapté à vos propres machines.</small></div></label>
+      <label class="mode-card"><input type="radio" name="addSrvProt" value="encrypted" checked /><div><strong>Protégé (skills en RAM /dev/shm + coffre disque chiffré)</strong><small>Skills filtrés en RAM et conversations dans un coffre gocryptfs/hdiutil (clé gardée sur cartae uniquement, zéro impact sur ~/.claude et ~/.codex existants). Pendant l'exécution, les données actives sont en clair en RAM.</small></div></label>
     </div>
     <div id="addSrvPreviewBox" class="preflight-box hidden"></div>
     <div id="addSrvMsg" class="row-sub"></div>`;
 
-  const selectedMode = () => {
-    const el = document.querySelector('input[name="addSrvMode"]:checked');
-    return el ? el.value : "ephemeral_third_party";
+  const isEncrypted = () => {
+    const el = document.querySelector('input[name="addSrvProt"]:checked');
+    return !el || el.value === "encrypted";
+  };
+  const dedicatedUser = () => {
+    const el = document.querySelector('input[name="addSrvUnix"]:checked');
+    if (!el || el.value !== "dedicated") return undefined;
+    const v = (document.getElementById("addSrvDedUser").value || "").trim();
+    return v || "bridget_francois";
   };
   const buildPayload = (withSha) => {
     const id = document.getElementById("addSrvId").value.trim();
     const disp = document.getElementById("addSrvDisp").value.trim();
+    const host = document.getElementById("addSrvHost").value.trim();
+    const portRaw = Number(document.getElementById("addSrvPort").value);
+    const port = portRaw > 0 ? portRaw : (preflightData && preflightData.detected_port ? preflightData.detected_port : undefined);
     const engines = preflightData && preflightData.detected_engines && preflightData.detected_engines.length
       ? preflightData.detected_engines : ["codex", "claude"];
     const p = {
-      machine_id: id, ssh_host: id, display_name: disp || undefined, mode: selectedMode(),
+      machine_id: id,
+      ssh_host: id,
+      ssh_hostname: host || undefined,
+      ssh_port: port,
+      display_name: disp || undefined,
+      encrypted_vault: isEncrypted(),
+      dedicated_unix_user: dedicatedUser(),
       remote_os: preflightData ? preflightData.os : "Linux",
       remote_user: preflightData ? preflightData.remote_user : (document.getElementById("addSrvUser").value.trim() || "moi"),
       remote_home: preflightData ? preflightData.remote_home : undefined,
@@ -653,8 +677,9 @@ function handleOpenAddServerModal() {
         try {
           previewData = await apiRequest("/api/machines/add/preview", { method: "POST", body: JSON.stringify(buildPayload(false)) });
           const pl = previewData.plan || {};
+          const ded = pl.dedicated_unix_user ? ` · compte Unix dédié <code>${esc(pl.dedicated_unix_user)}</code>` : "";
           const vp = pl.vault_paths ? `<br><strong>Coffre chiffré :</strong> <code>${esc(pl.vault_paths.cipher)}</code> · <strong>Skills RAM :</strong> <code>${esc(pl.vault_paths.skills_ram)}</code>` : "";
-          box.innerHTML = `<strong>Aperçu validé</strong> · mode <code>${esc(pl.mode)}</code> · agents : <code>${esc((pl.allowed_agent_types || []).join(", "))}</code>${vp}<br><span class="row-sub">Empreinte registre : <code>${esc((previewData.registry_sha256 || "").slice(0, 16))}…</code></span>`;
+          box.innerHTML = `<strong>Aperçu validé</strong> · ${esc(pl.mode_label || pl.mode)}${ded} · agents : <code>${esc((pl.allowed_agent_types || []).join(", "))}</code>${vp}<br><span class="row-sub">Empreinte registre : <code>${esc((previewData.registry_sha256 || "").slice(0, 16))}…</code></span>`;
           box.classList.remove("hidden");
           msg.textContent = "Prêt à appliquer (avec rechargement à chaud automatique).";
         } catch (e) { previewData = null; box.classList.add("hidden"); msg.textContent = e.message; }
@@ -673,8 +698,9 @@ function handleOpenAddServerModal() {
         try {
           const res = await apiRequest("/api/machines/add/apply", { method: "POST", body: JSON.stringify(buildPayload(true)) });
           const hr = res.hot_reload && res.hot_reload.reloaded ? " · registre rechargé à chaud" : "";
+          const mid = res.registry && res.registry.machine_id || "";
           closeModal();
-          showFeedback("ok", "✓", `Serveur ${res.registry && res.registry.machine_id || ""} ajouté (${res.registry && res.registry.mode_label || ""})${hr}.`);
+          showFeedback("ok", "✓", `Serveur ${mid} ajouté (${res.registry && res.registry.mode_label || ""})${hr}. Utilisez « Installer / démarrer worker » sur sa carte pour démarrer le worker distant.`);
           loadMachines(true);
           loadStatus();
         } catch (e) { msg.textContent = e.message; }
@@ -683,33 +709,98 @@ function handleOpenAddServerModal() {
   ]);
 
   document.getElementById("addSrvSshOnlyBtn").onclick = () => { closeModal(); handleOpenSshModal(null); };
+  document.getElementById("addSrvHost").oninput = () => { selectedIsSelfOwner = null; };
+
+  (async () => {
+    const hint = document.getElementById("addSrvTsHint");
+    const peersEl = document.getElementById("addSrvTsPeers");
+    if (!hint || !peersEl) return;
+    try {
+      const ts = await apiRequest("/api/machines/tailscale-peers", { method: "GET" });
+      const peers = (ts && ts.peers) || [];
+      if (!ts || !ts.available || !peers.length) {
+        hint.textContent = "Tailscale non détecté ou aucun pair disponible : saisissez une connexion SSH classique ci-dessous.";
+        return;
+      }
+      hint.textContent = "Machines Tailscale détectées (cliquez pour pré-remplir, ou saisissez une connexion SSH classique) :";
+      peersEl.innerHTML = peers.map((p, idx) => {
+        const dot = p.online ? "●" : "○";
+        const tag = p.already_in_federation ? "Déjà fédéré" : (p.is_self_owner ? "À vous" : "Tiers");
+        const cls = p.already_in_federation ? "ts-chip is-fed" : "ts-chip";
+        return `<button type="button" class="${cls}" data-ts-idx="${idx}" title="${esc(p.owner_login || "")} · ${esc(p.ipv4)}">${dot} <strong>${esc(p.hostname)}</strong> <span class="ts-tag">${esc(tag)}</span></button>`;
+      }).join("");
+      peersEl.querySelectorAll("[data-ts-idx]").forEach((btn) => {
+        btn.onclick = () => {
+          const p = peers[Number(btn.dataset.tsIdx)];
+          if (!p) return;
+          document.getElementById("addSrvId").value = p.hostname;
+          document.getElementById("addSrvHost").value = p.ipv4;
+          document.getElementById("addSrvPort").value = "";
+          const userEl = document.getElementById("addSrvUser");
+          userEl.value = p.is_self_owner ? "moi" : "";
+          selectedIsSelfOwner = Boolean(p.is_self_owner);
+          const protVal = p.is_self_owner ? "standard" : "encrypted";
+          const protRadio = document.querySelector(`input[name="addSrvProt"][value="${protVal}"]`);
+          if (protRadio) protRadio.checked = true;
+          peersEl.querySelectorAll(".ts-chip").forEach((c) => c.classList.remove("is-selected"));
+          btn.classList.add("is-selected");
+          const st = document.getElementById("addSrvProbeStatus");
+          if (st) st.textContent = p.is_self_owner ? "Pré-rempli (votre machine Tailscale)." : `Serveur tiers (${p.owner_login || "externe"}) : indiquez l'utilisateur SSH puis testez.`;
+        };
+      });
+    } catch {
+      hint.textContent = "Détection Tailscale indisponible : saisissez une connexion SSH classique ci-dessous.";
+    }
+  })();
+
   document.getElementById("addSrvPreflightBtn").onclick = async () => {
     const id = document.getElementById("addSrvId").value.trim();
     const st = document.getElementById("addSrvProbeStatus");
     const box = document.getElementById("addSrvPreflightBox");
+    const sudoNote = document.getElementById("addSrvSudoNote");
     if (!id) { st.textContent = "Indiquez d'abord le nom du serveur."; return; }
-    st.textContent = "Sonde SSH en cours…";
+    st.textContent = "Sonde SSH (port auto 22 / 2222) et pré-vol…";
     try {
       const host = document.getElementById("addSrvHost").value.trim();
+      const portRaw = Number(document.getElementById("addSrvPort").value);
       preflightData = await apiRequest("/api/machines/preflight", {
         method: "POST",
         body: JSON.stringify({
           ssh_target: id,
           hostname: host || undefined,
           user: document.getElementById("addSrvUser").value.trim() || undefined,
-          port: Number(document.getElementById("addSrvPort").value) || 22,
+          port: portRaw > 0 ? portRaw : undefined,
           ipv4_only: true,
+          is_self_owner: selectedIsSelfOwner === null ? undefined : selectedIsSelfOwner,
         }),
       });
+      if (preflightData.detected_port && !portRaw) {
+        document.getElementById("addSrvPort").value = String(preflightData.detected_port);
+      }
       const ep = preflightData.existing_profiles || {};
       const warns = (preflightData.warnings || []).map((w) => `<div style="color:var(--warn)">▲ ${esc(w)}</div>`).join("");
-      box.innerHTML = `<strong>${esc(preflightData.os)} ${esc(preflightData.arch)}</strong> · utilisateur <code>${esc(preflightData.remote_user)}</code> (<code>${esc(preflightData.remote_home)}</code>)<br>`
-        + `CLIs : <code>${esc((preflightData.detected_engines || []).join(", ") || "aucun")}</code> · outil coffre <code>${esc(preflightData.vault_tool)}</code> : ${preflightData.vault_tool_ready ? "prêt" : "absent"} · /dev/shm libre : ${esc(preflightData.shm_free_mb)} Mio<br>`
-        + `Profils déjà présents : Claude ${ep.claude ? "oui" : "non"}, Codex ${ep.codex ? "oui" : "non"} · Mode recommandé : <strong>${esc(preflightData.recommended_mode_label)}</strong>${warns}`;
+      box.innerHTML = `<strong>${esc(preflightData.os)} ${esc(preflightData.arch)}</strong> · port <code>${esc(preflightData.detected_port || 22)}</code> · utilisateur <code>${esc(preflightData.remote_user)}</code> (<code>${esc(preflightData.remote_home)}</code>)<br>`
+        + `CLIs : <code>${esc((preflightData.detected_engines || []).join(", ") || "aucun")}</code> · sudo sans mot de passe : <strong>${preflightData.has_sudo_nopass ? "oui" : "non"}</strong> · coffre <code>${esc(preflightData.vault_tool)}</code> : ${preflightData.vault_tool_ready ? "prêt" : "absent"} · /dev/shm : ${esc(preflightData.shm_free_mb)} Mio<br>`
+        + `Profils présents : Claude ${ep.claude ? "oui" : "non"}, Codex ${ep.codex ? "oui" : "non"}${warns}`;
       box.classList.remove("hidden");
-      const recRadio = document.querySelector(`input[name="addSrvMode"][value="${preflightData.recommended_mode}"]`);
-      if (recRadio) recRadio.checked = true;
-      st.textContent = "Pré-vol réussi.";
+
+      const dedRadio = document.getElementById("addSrvUnixDed");
+      const dedInput = document.getElementById("addSrvDedUser");
+      const canDed = Boolean(preflightData.can_create_dedicated_user);
+      if (dedRadio) dedRadio.disabled = !canDed;
+      if (dedInput) dedInput.disabled = !canDed;
+      const recUnix = canDed && preflightData.recommended_unix_account === "dedicated_user" ? "dedicated" : "current";
+      const unixRadio = document.querySelector(`input[name="addSrvUnix"][value="${recUnix}"]`);
+      if (unixRadio) unixRadio.checked = true;
+      if (sudoNote) {
+        sudoNote.textContent = canDed
+          ? "sudo sans mot de passe détecté : vous pouvez isoler dans un compte Unix dédié (combinable avec le coffre chiffré)."
+          : "sudo non disponible sans mot de passe : le compte SSH actuel sera utilisé (le coffre chiffré fonctionne sans sudo).";
+      }
+      const recProt = preflightData.recommended_protection === "standard" ? "standard" : "encrypted";
+      const protRadio = document.querySelector(`input[name="addSrvProt"][value="${recProt}"]`);
+      if (protRadio) protRadio.checked = true;
+      st.textContent = `Pré-vol réussi (port ${preflightData.detected_port || 22}).`;
     } catch (e) { preflightData = null; box.classList.add("hidden"); st.textContent = e.message; }
   };
 }
@@ -719,6 +810,20 @@ async function handleReloadRegistry() {
     const res = await apiRequest("/api/registry/reload", { method: "POST" });
     const count = (res.machines || []).length;
     showFeedback("ok", "✓", `Registre rechargé à chaud (${count} machines actives, aucun redémarrage).`);
+    loadMachines(true);
+    loadStatus();
+  } catch (e) { showFeedback("err", "✕", e.message); }
+}
+
+async function handleInstallWorker(machine) {
+  showFeedback("ok", "…", `Installation et démarrage du worker sur ${machine.machine_id} (compte dédié si demandé, binaire, secret 0600, service systemd)…`);
+  try {
+    const res = await apiRequest("/api/machines/install-worker", {
+      method: "POST",
+      body: JSON.stringify({ machine_id: machine.machine_id }),
+    });
+    const steps = (res.steps || []).map((s) => `${s.step}: ${s.active || s.status}`).join(" · ");
+    showFeedback("ok", "✓", `Worker installé sur ${machine.machine_id} (${res.effective_user || "?"}) : ${steps}`);
     loadMachines(true);
     loadStatus();
   } catch (e) { showFeedback("err", "✕", e.message); }
@@ -1485,6 +1590,7 @@ function render() {
       onRemoveMachine: handleRemoveMachine,
       onReloadRegistry: handleReloadRegistry,
       onVaultAction: handleVaultAction,
+      onInstallWorker: handleInstallWorker,
     });
     return;
   }

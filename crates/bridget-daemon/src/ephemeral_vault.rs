@@ -97,7 +97,13 @@ pub(crate) struct VaultRecord {
     pub version: u8,
     pub machine_id: String,
     pub ssh_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
     pub mode: DeploymentMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedicated_unix_user: Option<String>,
     pub remote_os: VaultOs,
     pub remote_user: String,
     pub remote_home: String,
@@ -185,7 +191,10 @@ impl VaultRecord {
             version: 1,
             machine_id: machine_id.to_owned(),
             ssh_host: ssh_host.to_owned(),
+            ssh_hostname: None,
+            ssh_port: None,
             mode,
+            dedicated_unix_user: None,
             remote_os,
             remote_user: remote_user.to_owned(),
             remote_home: home.to_owned(),
@@ -216,6 +225,38 @@ pub(crate) fn vault_record_path(namespace_root: &Path, machine_id: &str) -> Path
 
 pub(crate) fn vault_key_path(namespace_root: &Path, machine_id: &str) -> PathBuf {
     vault_keys_dir(namespace_root).join(format!("{machine_id}.key"))
+}
+
+pub(crate) fn worker_credential_path(namespace_root: &Path, machine_id: &str) -> PathBuf {
+    vault_keys_dir(namespace_root).join(format!("{machine_id}.worker-cred"))
+}
+
+/// Charge ou génère le secret worker (64 hex, 0600) côté maître et retourne
+/// `(secret_brut, sha256_fingerprint_64hex, chemin)`.
+pub(crate) fn ensure_master_worker_credential(
+    namespace_root: &Path,
+    machine_id: &str,
+) -> Result<(String, String, PathBuf), String> {
+    use sha2::{Digest, Sha256};
+    if !crate::accounts_connect::valid_machine_id(machine_id) {
+        return Err("machine_id_invalid".into());
+    }
+    let path = worker_credential_path(namespace_root, machine_id);
+    let secret = if path.exists() {
+        fs::read_to_string(&path)
+            .map_err(|e| format!("worker_cred_read_failed ({}) : {e}", path.display()))?
+            .trim()
+            .to_owned()
+    } else {
+        let generated = generate_random_passphrase_hex()?;
+        write_private_atomic(&path, format!("{generated}\n").as_bytes())?;
+        generated
+    };
+    if secret.len() < 32 {
+        return Err("worker_cred_corrupt".into());
+    }
+    let fp = format!("{:x}", Sha256::digest(secret.as_bytes()));
+    Ok((secret, fp, path))
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

@@ -1290,13 +1290,18 @@ async fn spec322_console_routes_require_auth_and_ui_exposes_controls() {
     assert!(INDEX_HTML.contains("id=\"resetUiPrefsBtn\""));
     assert!(APP_JS.contains("bridget_console_prefs_v1"));
     assert!(APP_JS.contains("resetBrowserUiPrefs"));
+    assert!(APP_JS.contains("/api/machines/tailscale-peers"));
     assert!(APP_JS.contains("/api/machines/preflight"));
     assert!(APP_JS.contains("/api/machines/add/preview"));
     assert!(APP_JS.contains("/api/machines/add/apply"));
+    assert!(APP_JS.contains("/api/machines/install-worker"));
     assert!(APP_JS.contains("/api/machines/vault"));
     assert!(APP_JS.contains("/api/registry/reload"));
+    assert!(APP_JS.contains("addSrvTsPeers"));
+    assert!(APP_JS.contains("addSrvDedUser"));
     assert!(VIEW_MACHINES_JS.contains("reloadRegistryBtn"));
     assert!(VIEW_MACHINES_JS.contains("data-vault-action"));
+    assert!(VIEW_MACHINES_JS.contains("data-install-worker"));
 
     let dir = std::env::temp_dir().join(format!("bridget-c322-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
@@ -1309,10 +1314,18 @@ async fn spec322_console_routes_require_auth_and_ui_exposes_controls() {
         axum::serve(listener, app).await.unwrap();
     });
 
+    let ts_res = raw_http(port, "GET", "/api/machines/tailscale-peers", &[], None).await;
+    assert!(
+        ts_res.status == 401 || ts_res.status == 403,
+        "route /api/machines/tailscale-peers doit exiger l'authentification privée (reçu {})",
+        ts_res.status
+    );
+
     for (path, body) in [
         ("/api/machines/preflight", r#"{"ssh_target":"vps"}"#),
         ("/api/machines/add/preview", r#"{"machine_id":"vps","mode":"dedicated"}"#),
         ("/api/machines/add/apply", r#"{"machine_id":"vps","mode":"dedicated"}"#),
+        ("/api/machines/install-worker", r#"{"machine_id":"vps"}"#),
         ("/api/machines/vault", r#"{"machine_id":"vps","action":"status"}"#),
         ("/api/registry/reload", r#"{}"#),
     ] {

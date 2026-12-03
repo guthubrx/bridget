@@ -12,7 +12,7 @@
 
 use crate::ephemeral_vault::{
     DeploymentMode, THIRD_PARTY_SECURITY_NOTICE, VaultOs, VaultRecord, ensure_master_vault_key,
-    save_vault_record,
+    ensure_master_worker_credential, load_vault_record, save_vault_record,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,13 +30,70 @@ pub(crate) struct AddMachinePlanInput {
     pub machine_id: String,
     pub display_name: Option<String>,
     pub ssh_host: String,
+    pub ssh_hostname: Option<String>,
+    pub ssh_port: Option<u16>,
     pub mode: DeploymentMode,
+    pub dedicated_unix_user: Option<String>,
     pub remote_os: VaultOs,
     pub remote_user: String,
     pub remote_home: String,
     pub engines: Vec<String>,
     pub worker_id: Option<String>,
     pub credential_fingerprint: Option<String>,
+}
+
+pub(crate) fn valid_unix_username(name: &str) -> bool {
+    let s = name.trim();
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes().enumerate().all(|(idx, b)| {
+            if idx == 0 {
+                b.is_ascii_lowercase() || b == b'_'
+            } else {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+            }
+        })
+        && s != "root"
+}
+
+/// Résout les 2 axes indépendants (compte Unix + protection chiffrée) en un
+/// `DeploymentMode` rétrocompatible + `remote_user` / `remote_home` effectifs.
+pub(crate) fn resolve_axes_to_mode(
+    encrypted_vault: bool,
+    dedicated_unix_user: Option<&str>,
+    remote_os: VaultOs,
+    ssh_user: &str,
+    ssh_home: &str,
+) -> Result<(DeploymentMode, Option<String>, String, String), String> {
+    let ded = dedicated_unix_user
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref u) = ded
+        && !valid_unix_username(u)
+    {
+        return Err(format!(
+            "dedicated_user_invalid : nom de compte Unix « {u} » invalide (minuscules, chiffres, _ ou -, jamais root)."
+        ));
+    }
+    let mode = if encrypted_vault {
+        DeploymentMode::EphemeralThirdParty
+    } else if ded.is_some() {
+        DeploymentMode::SharedUser
+    } else {
+        DeploymentMode::Dedicated
+    };
+    let (eff_user, eff_home) = match &ded {
+        Some(u) => {
+            let home = match remote_os {
+                VaultOs::Macos => format!("/Users/{u}"),
+                VaultOs::Linux => format!("/home/{u}"),
+            };
+            (u.clone(), home)
+        }
+        None => (ssh_user.to_owned(), ssh_home.to_owned()),
+    };
+    Ok((mode, ded, eff_user, eff_home))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -187,7 +244,7 @@ pub(crate) fn plan_registry_addition(
         ),
     };
 
-    let vault_record = VaultRecord::build(
+    let mut vault_record = VaultRecord::build(
         machine,
         &input.ssh_host,
         input.mode,
@@ -195,6 +252,9 @@ pub(crate) fn plan_registry_addition(
         &input.remote_user,
         &input.remote_home,
     );
+    vault_record.dedicated_unix_user = input.dedicated_unix_user.clone();
+    vault_record.ssh_hostname = input.ssh_hostname.clone();
+    vault_record.ssh_port = input.ssh_port;
 
     if next.get("agents").is_none() {
         next["agents"] = json!({});
@@ -336,6 +396,10 @@ pub(crate) fn plan_registry_addition(
         "ssh_host": input.ssh_host,
         "mode": input.mode.as_str(),
         "mode_label": input.mode.label_fr(),
+        "dedicated_unix_user": input.dedicated_unix_user,
+        "encrypted_vault": input.mode == DeploymentMode::EphemeralThirdParty,
+        "remote_user": input.remote_user,
+        "remote_home": input.remote_home,
         "worker_id": worker_id,
         "allowed_agent_types": allowed_agent_types,
         "agent_types_added": added_agent_defs,
@@ -360,8 +424,159 @@ pub(crate) fn plan_registry_addition(
     Ok((next, summary, vault_record))
 }
 
+/// Parse la sortie JSON de `tailscale status --json` en liste triée de pairs.
+pub(crate) fn parse_tailscale_status_json(raw: &str) -> Result<Value, String> {
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("tailscale_json_invalid : {e}"))?;
+    let self_uid = parsed["Self"]["UserID"]
+        .as_i64()
+        .map(|n| n.to_string())
+        .or_else(|| parsed["Self"]["UserID"].as_u64().map(|n| n.to_string()))
+        .unwrap_or_default();
+    let users = parsed["User"].as_object();
+    let self_login = users
+        .and_then(|u| u.get(&self_uid))
+        .and_then(|u| u["LoginName"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let mut peers = Vec::new();
+    if let Some(map) = parsed["Peer"].as_object() {
+        for peer in map.values() {
+            let hostname = peer["HostName"].as_str().unwrap_or("").trim().to_owned();
+            if hostname.is_empty() {
+                continue;
+            }
+            let dns_name = peer["DNSName"]
+                .as_str()
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_owned();
+            let ipv4 = peer["TailscaleIPs"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .find(|ip| ip.contains('.'))
+                })
+                .unwrap_or("")
+                .to_owned();
+            if ipv4.is_empty() {
+                continue;
+            }
+            let uid = peer["UserID"]
+                .as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| peer["UserID"].as_u64().map(|n| n.to_string()))
+                .unwrap_or_default();
+            let owner_login = users
+                .and_then(|u| u.get(&uid))
+                .and_then(|u| u["LoginName"].as_str())
+                .unwrap_or("inconnu")
+                .to_owned();
+            let is_self_owner = !self_uid.is_empty() && uid == self_uid;
+            let os = peer["OS"].as_str().unwrap_or("linux").to_owned();
+            let online = peer["Online"].as_bool().unwrap_or(false);
+            peers.push(json!({
+                "hostname": hostname,
+                "dns_name": dns_name,
+                "ipv4": ipv4,
+                "os": os,
+                "online": online,
+                "owner_login": owner_login,
+                "is_self_owner": is_self_owner,
+            }));
+        }
+    }
+    peers.sort_by(|a, b| {
+        let a_on = a["online"].as_bool().unwrap_or(false);
+        let b_on = b["online"].as_bool().unwrap_or(false);
+        b_on.cmp(&a_on)
+            .then_with(|| a["hostname"].as_str().cmp(&b["hostname"].as_str()))
+    });
+    Ok(json!({
+        "available": true,
+        "self_login": self_login,
+        "peers": peers,
+    }))
+}
+
+/// Découvre les machines visibles sur Tailscale (optionnel : renvoie `available: false` si absent).
+pub(crate) fn discover_tailscale_peers() -> Value {
+    let candidates = [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+    ];
+    for bin in candidates {
+        if let Ok(out) = Command::new(bin)
+            .args(["status", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Ok(val) = parse_tailscale_status_json(&text) {
+                return val;
+            }
+        }
+    }
+    json!({
+        "available": false,
+        "self_login": "",
+        "peers": [],
+    })
+}
+
+/// Détecte le port SSH qui répond en mode non interactif parmi `[22, 2222]` si aucun port
+/// n'a été imposé. Retourne le port trouvé (ou `22` par défaut si aucun ne répond encore).
+pub(crate) fn detect_ssh_port(hostname: &str, user: &str, preferred: Option<u16>) -> u16 {
+    if let Some(p) = preferred.filter(|p| *p > 0) {
+        return p;
+    }
+    for port in [22u16, 2222u16] {
+        let dest = if user.trim().is_empty() {
+            hostname.trim().to_owned()
+        } else {
+            format!("{}@{}", user.trim(), hostname.trim())
+        };
+        let ok = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=4",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-p",
+                &port.to_string(),
+                &dest,
+                "true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return port;
+        }
+    }
+    22
+}
+
 /// Sonde pré-vol SSH en lecture seule sur un serveur candidat.
 pub(crate) fn preflight_host(ssh_target: &str) -> Result<Value, String> {
+    preflight_host_with_hint(ssh_target, None, None)
+}
+
+pub(crate) fn preflight_host_with_hint(
+    ssh_target: &str,
+    detected_port: Option<u16>,
+    is_self_owner_hint: Option<bool>,
+) -> Result<Value, String> {
     let target = ssh_target.trim();
     if target.is_empty() || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("ssh_target_invalid : cible SSH vide ou contenant des espaces.".into());
@@ -451,23 +666,41 @@ printf 'OS=%s\nARCH=%s\nHOST=%s\nUSER=%s\nHOME=%s\nHAS_CLAUDE=%s\nHAS_CODEX=%s\n
     let is_macos = VaultOs::parse(&os) == VaultOs::Macos;
     let vault_ready = if is_macos { has_hdiutil } else { has_gocryptfs };
 
-    let recommended_mode = if existing_claude || existing_codex {
-        DeploymentMode::EphemeralThirdParty
-    } else if flag("HAS_SUDO_NOPASS") {
-        DeploymentMode::Dedicated
+    let has_sudo_nopass = flag("HAS_SUDO_NOPASS");
+    let is_third_party = is_self_owner_hint == Some(false) || existing_claude || existing_codex;
+    let can_create_dedicated_user = has_sudo_nopass && !is_macos;
+    let recommended_protection = if is_third_party {
+        "encrypted_vault"
     } else {
+        "standard"
+    };
+    let recommended_unix_account = if is_third_party && can_create_dedicated_user {
+        "dedicated_user"
+    } else {
+        "current_user"
+    };
+    let recommended_mode = if recommended_protection == "encrypted_vault" {
         DeploymentMode::EphemeralThirdParty
+    } else if recommended_unix_account == "dedicated_user" {
+        DeploymentMode::SharedUser
+    } else {
+        DeploymentMode::Dedicated
     };
 
     let mut warnings = Vec::new();
     if existing_claude || existing_codex {
         warnings.push(
-            "Des profils Claude/Codex existent déjà sur ce compte distant : le mode Serveur tiers chiffré (ou compte dédié) évite toute interférence avec ces profils.".to_owned(),
+            "Des profils Claude/Codex existent déjà sur ce compte distant : la protection par coffre chiffré (et/ou un compte Unix dédié) évite toute interférence avec ces profils.".to_owned(),
         );
     }
     if !is_macos && !has_gocryptfs {
         warnings.push(
-            "gocryptfs n'est pas encore installé sur ce serveur Linux : requis pour le mode Serveur tiers chiffré (installable sans sudo dans ~/.local/bin/gocryptfs).".to_owned(),
+            "gocryptfs n'est pas encore installé sur ce serveur Linux : requis pour le coffre chiffré sur disque (installable sans sudo dans ~/.local/bin/gocryptfs).".to_owned(),
+        );
+    }
+    if !has_sudo_nopass && !is_macos {
+        warnings.push(
+            "sudo sans mot de passe non détecté : la création automatique d'un compte Unix dédié n'est pas disponible, mais le coffre chiffré fonctionne sans sudo.".to_owned(),
         );
     }
 
@@ -488,6 +721,7 @@ printf 'OS=%s\nARCH=%s\nHOST=%s\nUSER=%s\nHOME=%s\nHAS_CLAUDE=%s\nHAS_CODEX=%s\n
     Ok(json!({
         "reachable": true,
         "ssh_target": target,
+        "detected_port": detected_port.unwrap_or(22),
         "os": os,
         "arch": arch,
         "remote_hostname": remote_host,
@@ -495,7 +729,8 @@ printf 'OS=%s\nARCH=%s\nHOST=%s\nUSER=%s\nHOME=%s\nHAS_CLAUDE=%s\nHAS_CODEX=%s\n
         "remote_home": remote_home,
         "detected_engines": detected_engines,
         "has_bridget": flag("HAS_BRIDGET"),
-        "has_sudo_nopass": flag("HAS_SUDO_NOPASS"),
+        "has_sudo_nopass": has_sudo_nopass,
+        "can_create_dedicated_user": can_create_dedicated_user,
         "vault_tool_ready": vault_ready,
         "vault_tool": if is_macos { "hdiutil" } else { "gocryptfs" },
         "existing_profiles": {
@@ -506,6 +741,8 @@ printf 'OS=%s\nARCH=%s\nHOST=%s\nUSER=%s\nHOME=%s\nHAS_CLAUDE=%s\nHAS_CODEX=%s\n
         "shm_free_mb": num("SHM_FREE_MB"),
         "disk_free_mb": num("DISK_FREE_MB"),
         "active_users_count": num("OTHER_USERS"),
+        "recommended_unix_account": recommended_unix_account,
+        "recommended_protection": recommended_protection,
         "recommended_mode": recommended_mode.as_str(),
         "recommended_mode_label": recommended_mode.label_fr(),
         "warnings": warnings,
@@ -595,7 +832,11 @@ pub(crate) fn run_preflight_cli(args: &[String]) -> Result<Value, String> {
 pub(crate) fn run_add_cli(args: &[String]) -> Result<Value, String> {
     let mut machine: Option<String> = None;
     let mut ssh_host: Option<String> = None;
-    let mut mode = DeploymentMode::Dedicated;
+    let mut ssh_hostname: Option<String> = None;
+    let mut ssh_port: Option<u16> = None;
+    let mut mode_explicit: Option<DeploymentMode> = None;
+    let mut encrypted_vault_opt: Option<bool> = None;
+    let mut dedicated_unix_user: Option<String> = None;
     let mut remote_os = VaultOs::Linux;
     let mut remote_user = String::from("moi");
     let mut remote_home: Option<String> = None;
@@ -610,8 +851,25 @@ pub(crate) fn run_add_cli(args: &[String]) -> Result<Value, String> {
                 ssh_host = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--ssh-hostname" if i + 1 < args.len() => {
+                ssh_hostname = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--ssh-port" if i + 1 < args.len() => {
+                ssh_port = args[i + 1].parse::<u16>().ok().filter(|p| *p > 0);
+                i += 1;
+            }
             "--mode" if i + 1 < args.len() => {
-                mode = DeploymentMode::parse(&args[i + 1])?;
+                mode_explicit = Some(DeploymentMode::parse(&args[i + 1])?);
+                i += 1;
+            }
+            "--encrypted-vault" => encrypted_vault_opt = Some(true),
+            "--standard-protection" => encrypted_vault_opt = Some(false),
+            "--dedicated-user" if i + 1 < args.len() => {
+                let u = args[i + 1].trim().to_owned();
+                if !u.is_empty() {
+                    dedicated_unix_user = Some(u);
+                }
                 i += 1;
             }
             "--os" if i + 1 < args.len() => {
@@ -652,13 +910,34 @@ pub(crate) fn run_add_cli(args: &[String]) -> Result<Value, String> {
         i += 1;
     }
     let machine = machine.ok_or(
-        "usage : bridget fleet add-machine <machine> --host <ssh> --mode dedicated|shared_user|ephemeral_third_party [--apply --expect-sha <sha>]",
+        "usage : bridget fleet add-machine <machine> --host <ssh> [--encrypted-vault|--standard-protection] [--dedicated-user <user>] [--apply --expect-sha <sha>]",
     )?;
     let ssh_host = ssh_host.unwrap_or_else(|| machine.clone());
-    let remote_home = remote_home.unwrap_or_else(|| match remote_os {
+    let base_home = remote_home.unwrap_or_else(|| match remote_os {
         VaultOs::Macos => format!("/Users/{remote_user}"),
         VaultOs::Linux => format!("/home/{remote_user}"),
     });
+    let encrypted_vault = encrypted_vault_opt.unwrap_or_else(|| {
+        matches!(mode_explicit, Some(DeploymentMode::EphemeralThirdParty))
+    });
+    let (mode, dedicated_unix_user, eff_user, eff_home) = if encrypted_vault_opt.is_some()
+        || dedicated_unix_user.is_some()
+    {
+        resolve_axes_to_mode(
+            encrypted_vault,
+            dedicated_unix_user.as_deref(),
+            remote_os,
+            &remote_user,
+            &base_home,
+        )?
+    } else {
+        (
+            mode_explicit.unwrap_or(DeploymentMode::Dedicated),
+            None,
+            remote_user,
+            base_home,
+        )
+    };
 
     let config = crate::daemon::DaemonConfig::default();
     let namespace_root = config
@@ -673,17 +952,27 @@ pub(crate) fn run_add_cli(args: &[String]) -> Result<Value, String> {
     let value: Value =
         serde_json::from_str(&raw).map_err(|e| format!("registry_invalid : {e}"))?;
 
+    let cred_fp = if apply {
+        let (_, fp, _) = ensure_master_worker_credential(&namespace_root, &machine)?;
+        Some(fp)
+    } else {
+        None
+    };
+
     let input = AddMachinePlanInput {
         machine_id: machine.clone(),
         display_name,
         ssh_host,
+        ssh_hostname,
+        ssh_port,
         mode,
+        dedicated_unix_user,
         remote_os,
-        remote_user,
-        remote_home,
+        remote_user: eff_user,
+        remote_home: eff_home,
         engines,
         worker_id: None,
-        credential_fingerprint: None,
+        credential_fingerprint: cred_fp,
     };
 
     if !apply {
@@ -716,6 +1005,368 @@ pub(crate) fn run_add_cli(args: &[String]) -> Result<Value, String> {
         "vault_record_path": vault_record_path,
         "master_key_created": master_key_created,
         "hot_reload": hot_reload,
+    }))
+}
+
+/// Prépare le serveur distant en 1 clic : compte Unix dédié optionnel (via sudo),
+/// copie du binaire `bridget`, secret worker (`0600`), registre minimal et service
+/// `bridget-worker-<id>.service` (`systemd --user`, `KillMode=process`, `SendSIGKILL=no`).
+pub(crate) fn install_worker_remote(
+    machine_id: &str,
+    ssh_alias: &str,
+    worker_credential_secret: &str,
+    worker_agents_json: &str,
+    dedicated_unix_user: Option<&str>,
+    local_linux_binary: Option<&Path>,
+) -> Result<Value, String> {
+    if !crate::accounts_connect::valid_machine_id(machine_id) {
+        return Err("machine_id_invalid".into());
+    }
+    let sh_q = crate::accounts_connect::sh_quote;
+    let mut steps = Vec::new();
+
+    // 1. Sonde rapide de l'hôte distant (OS/arch/user).
+    let probe = preflight_host(ssh_alias)?;
+    let os = probe["os"].as_str().unwrap_or("Linux").to_owned();
+    let arch = probe["arch"].as_str().unwrap_or("x86_64").to_owned();
+    let ssh_user = probe["remote_user"].as_str().unwrap_or("moi").to_owned();
+    let is_macos = VaultOs::parse(&os) == VaultOs::Macos;
+
+    // 2. Optionnel : création du compte Unix dédié si demandé et différent du compte SSH courant.
+    let mut effective_user = ssh_user.clone();
+    let mut effective_ssh_dest = ssh_alias.to_owned();
+    if let Some(ded) = dedicated_unix_user.map(str::trim).filter(|s| !s.is_empty())
+        && ded != ssh_user
+    {
+        if is_macos {
+            return Err(
+                "dedicated_user_macos_unsupported : la création automatique d'un compte Unix dédié n'est supportée que sur Linux.".into(),
+            );
+        }
+        if !valid_unix_username(ded) {
+            return Err(format!("dedicated_user_invalid : « {ded} »"));
+        }
+        let ded_q = sh_q(ded);
+        let create_script = format!(
+            r#"set -eu
+if ! id -u {ded_q} >/dev/null 2>&1; then
+  sudo -n useradd -m -s /bin/bash {ded_q}
+fi
+sudo -n chmod 700 "/home/"{ded_q}
+sudo -n mkdir -p -m 700 "/home/"{ded_q}"/.ssh"
+if [ -f "$HOME/.ssh/authorized_keys" ]; then
+  sudo -n cp "$HOME/.ssh/authorized_keys" "/home/"{ded_q}"/.ssh/authorized_keys"
+  sudo -n chmod 600 "/home/"{ded_q}"/.ssh/authorized_keys"
+fi
+sudo -n chown -R {ded_q}":"{ded_q} "/home/"{ded_q}"/.ssh"
+sudo -n loginctl enable-linger {ded_q} >/dev/null 2>&1 || true
+printf 'DEDICATED_OK=%s\n' {ded_q}
+"#
+        );
+        let out = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                ssh_alias,
+                "sh",
+                "-c",
+                &create_script,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("ssh_dedicated_user_failed : {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "dedicated_user_create_failed : {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        effective_user = ded.to_owned();
+        effective_ssh_dest = format!("{ded}@{ssh_alias}");
+        steps.push(json!({"step": "dedicated_unix_user", "status": "ok", "user": ded}));
+    }
+
+    // 3. Copie du binaire `bridget` si absent ou obsolète sur la cible (Linux x86_64 ou macOS arm64).
+    let bin_source: Option<PathBuf> = if !is_macos && arch == "x86_64" {
+        local_linux_binary
+            .map(Path::to_path_buf)
+            .filter(|p| p.is_file())
+    } else if is_macos && arch == "arm64" {
+        std::env::current_exe().ok().filter(|p| p.is_file())
+    } else {
+        None
+    };
+
+    if let Some(src_bin) = bin_source {
+        let mk = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                &effective_ssh_dest,
+                "mkdir -p -m 700 \"$HOME/.local/bin\" \"$HOME/.config/bridget\" \"$HOME/.cache/bridget-core\" \"$HOME/.local/share/bridget-worker\"",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("ssh_mkdir_failed : {e}"))?;
+        if !mk.status.success() {
+            return Err(format!(
+                "remote_mkdir_failed : {}",
+                String::from_utf8_lossy(&mk.stderr).trim()
+            ));
+        }
+        let scp_target = format!("{effective_ssh_dest}:.local/bin/bridget.new");
+        let scp = Command::new("scp")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
+                &src_bin.display().to_string(),
+                &scp_target,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("scp_binary_failed : {e}"))?;
+        if !scp.status.success() {
+            return Err(format!(
+                "scp_binary_failed : {}",
+                String::from_utf8_lossy(&scp.stderr).trim()
+            ));
+        }
+        let mv = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                &effective_ssh_dest,
+                "chmod 755 \"$HOME/.local/bin/bridget.new\" && mv -f \"$HOME/.local/bin/bridget.new\" \"$HOME/.local/bin/bridget\"",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("ssh_install_bin_failed : {e}"))?;
+        if !mv.status.success() {
+            return Err(format!(
+                "ssh_install_bin_failed : {}",
+                String::from_utf8_lossy(&mv.stderr).trim()
+            ));
+        }
+        steps.push(json!({"step": "binary_installed", "status": "ok", "os": os, "arch": arch}));
+    } else {
+        steps.push(json!({
+            "step": "binary_installed",
+            "status": "skipped",
+            "detail": format!("Aucun binaire précompilé local trouvé pour {os}/{arch} ; vérifiez ~/.local/bin/bridget sur la cible.")
+        }));
+    }
+
+    // 4. Écriture du secret worker (0600 via stdin, jamais dans argv) et du registre minimal.
+    let m_q = sh_q(machine_id);
+    let write_cred_cmd = format!(
+        "set -eu; umask 077; mkdir -p -m 700 \"$HOME/.config/bridget\"; cat > \"$HOME/.config/bridget/worker-\"{m_q}\".credential\"; chmod 600 \"$HOME/.config/bridget/worker-\"{m_q}\".credential\""
+    );
+    let mut cred_child = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            &effective_ssh_dest,
+            "sh",
+            "-c",
+            &write_cred_cmd,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ssh_cred_spawn_failed : {e}"))?;
+    if let Some(mut stdin) = cred_child.stdin.take() {
+        let _ = stdin.write_all(worker_credential_secret.trim().as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+    let cred_out = cred_child
+        .wait_with_output()
+        .map_err(|e| format!("ssh_cred_wait_failed : {e}"))?;
+    if !cred_out.status.success() {
+        return Err(format!(
+            "worker_credential_write_failed : {}",
+            String::from_utf8_lossy(&cred_out.stderr).trim()
+        ));
+    }
+
+    let write_reg_cmd = format!(
+        "set -eu; umask 077; cat > \"$HOME/.config/bridget/worker-\"{m_q}\"-agents.json\"; chmod 600 \"$HOME/.config/bridget/worker-\"{m_q}\"-agents.json\""
+    );
+    let mut reg_child = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            &effective_ssh_dest,
+            "sh",
+            "-c",
+            &write_reg_cmd,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ssh_reg_spawn_failed : {e}"))?;
+    if let Some(mut stdin) = reg_child.stdin.take() {
+        let _ = stdin.write_all(worker_agents_json.as_bytes());
+    }
+    let reg_out = reg_child
+        .wait_with_output()
+        .map_err(|e| format!("ssh_reg_wait_failed : {e}"))?;
+    if !reg_out.status.success() {
+        return Err(format!(
+            "worker_registry_write_failed : {}",
+            String::from_utf8_lossy(&reg_out.stderr).trim()
+        ));
+    }
+    steps.push(json!({"step": "worker_config", "status": "ok"}));
+
+    // 5. Service systemd --user sur Linux (KillMode=process, SendSIGKILL=no, UMask=0077).
+    if !is_macos {
+        let unit_name = format!("bridget-worker-{machine_id}.service");
+        let unit_cmd = format!(
+            r#"set -eu
+umask 077
+HOME_DIR="$HOME"
+mkdir -p "$HOME_DIR/.config/systemd/user" "$HOME_DIR/.local/share/bridget-worker/"{m_q} "$HOME_DIR/.cache/bridget-core"
+cat > "$HOME_DIR/.config/systemd/user/bridget-worker-"{m_q}".service" <<EOF
+[Unit]
+Description=Bridget worker {machine_id}
+After=network-online.target
+
+[Service]
+Environment="PATH=$HOME_DIR/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME_DIR/.cargo/bin"
+Type=simple
+WorkingDirectory=$HOME_DIR
+ExecStart=$HOME_DIR/.local/bin/bridget worker --machine-id {machine_id} --worker-id worker-{machine_id} --provisioning-revision 1 --credential-file $HOME_DIR/.config/bridget/worker-{machine_id}.credential --state-root $HOME_DIR/.local/share/bridget-worker/{machine_id} --registry-file $HOME_DIR/.config/bridget/worker-{machine_id}-agents.json --master-socket $HOME_DIR/.cache/bridget-core/bridget.sock
+UMask=0077
+Nice=10
+Restart=on-failure
+RestartSec=5
+KillMode=process
+KillSignal=SIGTERM
+SendSIGKILL=no
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
+EOF
+export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"
+systemctl --user daemon-reload
+systemctl --user enable --now "bridget-worker-"{m_q}".service"
+systemctl --user is-active "bridget-worker-"{m_q}".service" || true
+"#
+        );
+        let svc_out = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
+                &effective_ssh_dest,
+                "sh",
+                "-c",
+                &unit_cmd,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("ssh_systemd_failed : {e}"))?;
+        let active_str = String::from_utf8_lossy(&svc_out.stdout).trim().to_owned();
+        if svc_out.status.success() {
+            steps.push(json!({"step": "systemd_worker", "status": "ok", "unit": unit_name, "active": active_str}));
+        } else {
+            steps.push(json!({
+                "step": "systemd_worker",
+                "status": "warning",
+                "unit": unit_name,
+                "detail": String::from_utf8_lossy(&svc_out.stderr).trim().to_owned()
+            }));
+        }
+    } else {
+        steps.push(json!({
+            "step": "launchd_worker",
+            "status": "manual_hint",
+            "detail": format!("Sur macOS distant, lancez le worker avec : ~/.local/bin/bridget worker --machine-id {machine_id} --worker-id worker-{machine_id} --provisioning-revision 1 --credential-file ~/.config/bridget/worker-{machine_id}.credential --state-root ~/.local/share/bridget-worker/{machine_id} --registry-file ~/.config/bridget/worker-{machine_id}-agents.json --master-socket ~/.cache/bridget-core/bridget.sock")
+        }));
+    }
+
+    Ok(json!({
+        "status": "ok",
+        "machine_id": machine_id,
+        "effective_user": effective_user,
+        "ssh_target": effective_ssh_dest,
+        "steps": steps,
+    }))
+}
+
+/// CLI maître : `bridget fleet worker-bundle <machine> [--json]`, retourne le secret
+/// worker et le registre minimal extrait de `agents.json` pour installation par la console.
+pub(crate) fn run_worker_bundle_cli(args: &[String]) -> Result<Value, String> {
+    let machine = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .cloned()
+        .ok_or("usage : bridget fleet worker-bundle <machine> [--json]")?;
+    if !crate::accounts_connect::valid_machine_id(&machine) {
+        return Err("machine_id_invalid".into());
+    }
+    let config = crate::daemon::DaemonConfig::default();
+    let namespace_root = config
+        .db_path
+        .parent()
+        .ok_or("namespace_root_unavailable")?
+        .to_path_buf();
+    crate::heavy_work::require_local_master_authority(&namespace_root, &config.socket_path)?;
+    let registry_path = namespace_root.join("agents.json");
+    let raw = crate::registry::read_private_registry(&registry_path)?;
+    let reg: Value = serde_json::from_str(&raw).map_err(|e| format!("registry_invalid : {e}"))?;
+    let Some(m_entry) = reg["machines"].get(&machine) else {
+        return Err(format!(
+            "machine_not_in_federation : « {machine} » n'est pas dans agents.json."
+        ));
+    };
+    let (secret, fp, _) = ensure_master_worker_credential(&namespace_root, &machine)?;
+    let allowed: Vec<String> = m_entry["allowed_agent_types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let mut sub_agents = serde_json::Map::new();
+    if let Some(all_agents) = reg["agents"].as_object() {
+        for name in &allowed {
+            if let Some(def) = all_agents.get(name) {
+                sub_agents.insert(name.clone(), def.clone());
+            }
+        }
+    }
+    let worker_registry = json!({
+        "agents": sub_agents,
+        "machines": {
+            machine.clone(): m_entry.clone()
+        }
+    });
+    let vault_rec = load_vault_record(&namespace_root, &machine).ok().flatten();
+    Ok(json!({
+        "machine_id": machine,
+        "worker_id": m_entry["worker_id"].as_str().unwrap_or(""),
+        "credential_secret": secret,
+        "credential_fingerprint": fp,
+        "registry_fingerprint_matches": m_entry["credential_fingerprint"].as_str() == Some(fp.as_str()),
+        "worker_registry_json": serde_json::to_string_pretty(&worker_registry).map_err(|e| e.to_string())?,
+        "dedicated_unix_user": vault_rec.as_ref().and_then(|v| v.dedicated_unix_user.clone()),
+        "remote_user": vault_rec.as_ref().map(|v| v.remote_user.clone()),
     }))
 }
 
@@ -787,7 +1438,10 @@ mod tests {
             machine_id: "vps-client".into(),
             display_name: Some("Serveur client".into()),
             ssh_host: "vps-client".into(),
+            ssh_hostname: Some("100.68.151.98".into()),
+            ssh_port: Some(22),
             mode: DeploymentMode::EphemeralThirdParty,
+            dedicated_unix_user: Some("francois".into()),
             remote_os: VaultOs::Linux,
             remote_user: "francois".into(),
             remote_home: "/home/francois".into(),
@@ -822,7 +1476,10 @@ mod tests {
             machine_id: "cartae".into(),
             display_name: None,
             ssh_host: "cartae".into(),
+            ssh_hostname: None,
+            ssh_port: None,
             mode: DeploymentMode::Dedicated,
+            dedicated_unix_user: None,
             remote_os: VaultOs::Linux,
             remote_user: "moi".into(),
             remote_home: "/home/moi".into(),
@@ -842,7 +1499,10 @@ mod tests {
             machine_id: "srv-partage".into(),
             display_name: None,
             ssh_host: "srv-partage".into(),
+            ssh_hostname: None,
+            ssh_port: None,
             mode: DeploymentMode::SharedUser,
+            dedicated_unix_user: Some("bridget_fr".into()),
             remote_os: VaultOs::Linux,
             remote_user: "bridget_fr".into(),
             remote_home: "/home/bridget_fr".into(),
@@ -859,5 +1519,69 @@ mod tests {
         assert_eq!(summary["machine_id"], "srv-partage");
         assert_eq!(vault.claude_config_dir, "/home/bridget_fr/.claude-bridget");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec322_axes_combine_dedicated_user_and_encrypted_vault() {
+        let (mode, ded, user, home) = resolve_axes_to_mode(
+            true,
+            Some("bridget_francois"),
+            VaultOs::Linux,
+            "xavier",
+            "/home/xavier",
+        )
+        .unwrap();
+        assert_eq!(mode, DeploymentMode::EphemeralThirdParty);
+        assert_eq!(ded.as_deref(), Some("bridget_francois"));
+        assert_eq!(user, "bridget_francois");
+        assert_eq!(home, "/home/bridget_francois");
+
+        assert!(
+            resolve_axes_to_mode(true, Some("root"), VaultOs::Linux, "xavier", "/home/xavier")
+                .is_err(),
+            "root doit être refusé comme compte dédié"
+        );
+    }
+
+    #[test]
+    fn spec322_tailscale_json_parser_separates_self_and_third_party() {
+        let sample = json!({
+            "Self": { "UserID": 1001 },
+            "User": {
+                "1001": { "LoginName": "guthubrx@github" },
+                "2002": { "LoginName": "xavier.blondeau.pro@gmail.com" }
+            },
+            "Peer": {
+                "p1": {
+                    "HostName": "ines",
+                    "DNSName": "ines.tail51c5b0.ts.net.",
+                    "TailscaleIPs": ["100.68.151.98"],
+                    "OS": "linux",
+                    "Online": true,
+                    "UserID": 2002
+                },
+                "p2": {
+                    "HostName": "bridget-cartae",
+                    "DNSName": "bridget-cartae.tailcfbac4.ts.net.",
+                    "TailscaleIPs": ["100.114.71.70"],
+                    "OS": "linux",
+                    "Online": true,
+                    "UserID": 1001
+                }
+            }
+        });
+        let parsed = parse_tailscale_status_json(&sample.to_string()).unwrap();
+        assert_eq!(parsed["available"], true);
+        assert_eq!(parsed["self_login"], "guthubrx@github");
+        let peers = parsed["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 2);
+        let ines = peers.iter().find(|p| p["hostname"] == "ines").unwrap();
+        assert_eq!(ines["is_self_owner"], false);
+        assert_eq!(ines["ipv4"], "100.68.151.98");
+        let cartae = peers
+            .iter()
+            .find(|p| p["hostname"] == "bridget-cartae")
+            .unwrap();
+        assert_eq!(cartae["is_self_owner"], true);
     }
 }
