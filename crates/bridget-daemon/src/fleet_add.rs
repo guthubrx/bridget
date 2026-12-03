@@ -289,8 +289,14 @@ pub(crate) fn plan_registry_addition(
                         "claude_config_dir".into(),
                         json!(vault_record.claude_config_dir),
                     );
+                    if let Some(pass_env) = obj.get_mut("pass_env").and_then(Value::as_array_mut) {
+                        pass_env.retain(|v| v.as_str() != Some("CLAUDE_CONFIG_DIR"));
+                    }
                 } else if engine == "codex" {
                     obj.insert("codex_home".into(), json!(vault_record.codex_home));
+                    if let Some(pass_env) = obj.get_mut("pass_env").and_then(Value::as_array_mut) {
+                        pass_env.retain(|v| v.as_str() != Some("CODEX_HOME"));
+                    }
                 }
                 let caps = obj
                     .entry("capabilities")
@@ -1466,6 +1472,24 @@ mod tests {
         let parsed = crate::registry::AgentRegistry::from_json(&serialized, &reg_path)
             .expect("le registre généré doit passer toutes les validations AgentRegistry::from_json");
         assert!(parsed.machines().contains_key("vps-client"));
+
+        // Régression : si le profil de base hérite CLAUDE_CONFIG_DIR ou CODEX_HOME
+        // dans pass_env, l'agent isolé/coffre doit les retirer pour passer la validation.
+        let mut base_with_env = sample_registry();
+        base_with_env["agents"]["claude"]["pass_env"] = json!(["CLAUDE_CONFIG_DIR", "CUSTOM_FLAG"]);
+        base_with_env["agents"]["codex"]["pass_env"] = json!(["CODEX_HOME", "CUSTOM_FLAG"]);
+        let (next2, _, _) = plan_registry_addition(&base_with_env, &input).unwrap();
+        assert_eq!(
+            next2["agents"]["claude-vps-client-vault"]["pass_env"],
+            json!(["CUSTOM_FLAG"])
+        );
+        assert_eq!(
+            next2["agents"]["codex-vps-client-vault"]["pass_env"],
+            json!(["CUSTOM_FLAG"])
+        );
+        let serialized2 = serde_json::to_string_pretty(&next2).unwrap();
+        crate::registry::AgentRegistry::from_json(&serialized2, &reg_path)
+            .expect("le registre coffre doit être valide même si pass_env source hérite CLAUDE_CONFIG_DIR/CODEX_HOME");
         let _ = fs::remove_dir_all(&dir);
     }
 
