@@ -1470,5 +1470,35 @@ async fn spec412_modele_b_backend_features_and_routes() {
     assert_eq!(dry.status, 200, "{}", dry.body);
     assert!(dry.body.contains(r#""status":"dry_run""#));
 
+    // 4) Disposition persistée de la carte flotte (/api/machines/layout).
+    let lay_unauth = raw_http(port, "GET", "/api/machines/layout", &[], None).await;
+    assert!(lay_unauth.status == 401 || lay_unauth.status == 403);
+    let lay_empty = raw_http(port, "GET", "/api/machines/layout", &auth_get, None).await;
+    assert_eq!(lay_empty.status, 200);
+    assert!(lay_empty.body.contains(r#""positions":{}"#), "{}", lay_empty.body);
+    let lay_save = raw_http(
+        port,
+        "POST",
+        "/api/machines/layout",
+        &auth_post,
+        Some(r#"{"positions":{"cartae":{"x":320,"y":24},"monordinateur":{"x":80,"y":192}}}"#),
+    )
+    .await;
+    assert_eq!(lay_save.status, 200, "{}", lay_save.body);
+    let lay_read = raw_http(port, "GET", "/api/machines/layout", &auth_get, None).await;
+    assert_eq!(lay_read.status, 200);
+    assert!(lay_read.body.contains(r#""monordinateur":{"x":80.0,"y":192.0}"#), "{}", lay_read.body);
+    let lay_reset = raw_http(
+        port,
+        "POST",
+        "/api/machines/layout",
+        &auth_post,
+        Some(r#"{"positions":{}}"#),
+    )
+    .await;
+    assert_eq!(lay_reset.status, 200);
+    let lay_after = raw_http(port, "GET", "/api/machines/layout", &auth_get, None).await;
+    assert!(lay_after.body.contains(r#""positions":{}"#), "{}", lay_after.body);
+
     let _ = fs::remove_dir_all(&dir);
 }

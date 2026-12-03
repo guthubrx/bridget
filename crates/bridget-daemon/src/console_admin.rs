@@ -4413,3 +4413,125 @@ pub(crate) async fn route_api_actions_snooze_post(
         ),
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FleetNodePosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct FleetLayoutPayload {
+    #[serde(default)]
+    pub positions: BTreeMap<String, FleetNodePosition>,
+}
+
+fn fleet_layout_path(state: &ConsoleState) -> PathBuf {
+    state
+        .prefs_path_ref()
+        .parent()
+        .map(|p| p.join("fleet-layout.json"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/bridget-fleet-layout.json"))
+}
+
+fn load_fleet_layout(path: &Path) -> BTreeMap<String, FleetNodePosition> {
+    let raw = fs::read_to_string(path).unwrap_or_default();
+    let parsed: FleetLayoutPayload = serde_json::from_str(&raw).unwrap_or_default();
+    parsed
+        .positions
+        .into_iter()
+        .filter(|(k, p)| !k.is_empty() && k.len() <= 120 && p.x.is_finite() && p.y.is_finite())
+        .take(128)
+        .collect()
+}
+
+fn save_fleet_layout(
+    path: &Path,
+    positions: &BTreeMap<String, FleetNodePosition>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("création dossier disposition : {e}"))?;
+    }
+    let payload = FleetLayoutPayload {
+        positions: positions.clone(),
+    };
+    let body = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) async fn route_api_machines_layout_get(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let path = fleet_layout_path(&state);
+    let positions = tokio::task::spawn_blocking(move || load_fleet_layout(&path))
+        .await
+        .unwrap_or_default();
+    json_with_headers(StatusCode::OK, json!({ "positions": positions }))
+}
+
+pub(crate) async fn route_api_machines_layout_post(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<FleetLayoutPayload>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    if req.positions.len() > 128 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "layout_too_many_nodes",
+            "Trop de positions enregistrées (maximum 128).",
+            "Refusé : trop de nœuds",
+        );
+    }
+    let mut sanitized = BTreeMap::new();
+    for (k, pos) in req.positions {
+        let key = k.trim().to_string();
+        if key.is_empty() || key.len() > 120 || !pos.x.is_finite() || !pos.y.is_finite() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_layout_node",
+                "Coordonnées ou identifiant de serveur invalides.",
+                "Refusé : coordonnées invalides",
+            );
+        }
+        sanitized.insert(
+            key,
+            FleetNodePosition {
+                x: pos.x.clamp(0.0, 2400.0).round(),
+                y: pos.y.clamp(0.0, 1600.0).round(),
+            },
+        );
+    }
+    let path = fleet_layout_path(&state);
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<BTreeMap<String, FleetNodePosition>, String> {
+            save_fleet_layout(&path, &sanitized)?;
+            Ok(sanitized)
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok(positions)) => json_with_headers(StatusCode::OK, json!({ "positions": positions })),
+        Ok(Err(e)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "layout_write_error",
+            &e,
+            &format!("Échec d'enregistrement : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "layout_join_error",
+            &e.to_string(),
+            "Opération interrompue",
+        ),
+    }
+}
