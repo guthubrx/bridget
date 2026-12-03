@@ -9,20 +9,41 @@ function fmtGb(bytes) {
 }
 
 const GRID_SNAP = 8;
+const ZOOM_MIN = 0.35;
+const ZOOM_MAX = 2.2;
+let fleetEscHandler = null;
 
 function snapGrid(v) {
   return Math.round(v / GRID_SNAP) * GRID_SNAP;
 }
 
-function computeEdgeGeometry(src, dst) {
+function clampZoom(z) {
+  return Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, z));
+}
+
+function segmentHitsBox(x0, y0, x1, y1, box, pad = 12) {
+  const minX = box.x - pad, maxX = box.x + box.w + pad;
+  const minY = box.y - pad, maxY = box.y + box.h + pad;
+  for (let i = 1; i <= 9; i++) {
+    const t = i / 10;
+    const px = x0 + (x1 - x0) * t;
+    const py = y0 + (y1 - y0) * t;
+    if (px >= minX && px <= maxX && py >= minY && py <= maxY) return true;
+  }
+  return false;
+}
+
+function computeEdgeGeometry(src, dst, allBoxes, srcId, dstId) {
   const sx = src.x + src.w / 2;
   const sy = src.y + src.h / 2;
   const tx = dst.x + dst.w / 2;
   const ty = dst.y + dst.h / 2;
   const dx = tx - sx;
   const dy = ty - sy;
+  const isVert = Math.abs(dy) >= Math.abs(dx) * 0.55;
   let x0, y0, x1, y1, c1x, c1y, c2x, c2y;
-  if (Math.abs(dy) >= Math.abs(dx) * 0.55) {
+
+  if (isVert) {
     if (dy >= 0) {
       x0 = sx; y0 = src.y + src.h;
       x1 = tx; y1 = dst.y;
@@ -30,7 +51,7 @@ function computeEdgeGeometry(src, dst) {
       x0 = sx; y0 = src.y;
       x1 = tx; y1 = dst.y + dst.h;
     }
-    const bend = Math.max(36, Math.abs(y1 - y0) * 0.5);
+    const bend = Math.max(40, Math.abs(y1 - y0) * 0.48);
     const dir = dy >= 0 ? 1 : -1;
     c1x = x0; c1y = y0 + dir * bend;
     c2x = x1; c2y = y1 - dir * bend;
@@ -42,26 +63,182 @@ function computeEdgeGeometry(src, dst) {
       x0 = src.x; y0 = sy;
       x1 = dst.x + dst.w; y1 = ty;
     }
-    const bend = Math.max(40, Math.abs(x1 - x0) * 0.5);
+    const bend = Math.max(44, Math.abs(x1 - x0) * 0.48);
     const dir = dx >= 0 ? 1 : -1;
     c1x = x0 + dir * bend; c1y = y0;
     c2x = x1 - dir * bend; c2y = y1;
   }
+
+  // Détection et contournement des obstacles pour qu'aucun lien ne passe derrière une carte.
+  if (allBoxes && allBoxes.size > 2) {
+    let obsMinX = Infinity, obsMaxX = -Infinity, obsMinY = Infinity, obsMaxY = -Infinity;
+    let blocked = false;
+    for (const [id, b] of allBoxes.entries()) {
+      if (id === srcId || id === dstId) continue;
+      if (segmentHitsBox(x0, y0, x1, y1, b, 12)) {
+        blocked = true;
+        obsMinX = Math.min(obsMinX, b.x);
+        obsMaxX = Math.max(obsMaxX, b.x + b.w);
+        obsMinY = Math.min(obsMinY, b.y);
+        obsMaxY = Math.max(obsMaxY, b.y + b.h);
+      }
+    }
+    if (blocked) {
+      if (isVert) {
+        const leftFlank = obsMinX - 44;
+        const rightFlank = obsMaxX + 44;
+        const leftCost = Math.abs(x0 - leftFlank) + Math.abs(x1 - leftFlank);
+        const rightCost = Math.abs(x0 - rightFlank) + Math.abs(x1 - rightFlank);
+        const flankX = leftCost <= rightCost ? leftFlank : rightFlank;
+        const midY = (y0 + y1) / 2;
+        c1x = flankX; c1y = (y0 + midY) / 2;
+        c2x = flankX; c2y = (y1 + midY) / 2;
+      } else {
+        const topFlank = obsMinY - 44;
+        const botFlank = obsMaxY + 44;
+        const topCost = Math.abs(y0 - topFlank) + Math.abs(y1 - topFlank);
+        const botCost = Math.abs(y0 - botFlank) + Math.abs(y1 - botFlank);
+        const flankY = topCost <= botCost ? topFlank : botFlank;
+        const midX = (x0 + x1) / 2;
+        c1x = (x0 + midX) / 2; c1y = flankY;
+        c2x = (x1 + midX) / 2; c2y = flankY;
+      }
+    }
+  }
+
   const midX = Math.round(0.125 * x0 + 0.375 * c1x + 0.375 * c2x + 0.125 * x1);
   const midY = Math.round(0.125 * y0 + 0.375 * c1y + 0.375 * c2y + 0.125 * y1);
   const d = `M ${Math.round(x0)} ${Math.round(y0)} C ${Math.round(c1x)} ${Math.round(c1y)}, ${Math.round(c2x)} ${Math.round(c2y)}, ${Math.round(x1)} ${Math.round(y1)}`;
   return { d, midX, midY };
 }
 
-function resolvePos(id, defX, defY, customPositions) {
-  const saved = customPositions && customPositions[id];
-  if (saved && typeof saved.x === "number" && typeof saved.y === "number" && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
-    return { x: Math.round(saved.x), y: Math.round(saved.y), isCustom: true };
+function computePresetBoxes(preset, master, workers, candNodes) {
+  const boxes = new Map();
+  const nodeW = 230, nodeH = 74;
+  const cCardW = 192, cCardH = 62;
+
+  if (preset === "horizontal") {
+    // Candidats (gauche) <-- Maître (centre) --> Workers actifs (droite) : 0 croisement.
+    if (master) boxes.set(master.machine_id, { x: -Math.round(nodeW / 2), y: -Math.round(nodeH / 2), w: nodeW, h: nodeH });
+    const wGapY = 36;
+    const wTotH = workers.length ? workers.length * nodeH + (workers.length - 1) * wGapY : 0;
+    const wStartY = -Math.round(wTotH / 2);
+    workers.forEach((m, i) => {
+      boxes.set(m.machine_id, { x: 256, y: snapGrid(wStartY + i * (nodeH + wGapY)), w: nodeW, h: nodeH });
+    });
+    const cGapY = 20;
+    const cTotH = candNodes.length ? candNodes.length * cCardH + (candNodes.length - 1) * cGapY : 0;
+    const cStartY = -Math.round(cTotH / 2);
+    candNodes.forEach((cn, i) => {
+      boxes.set(cn.id, { x: -456, y: snapGrid(cStartY + i * (cCardH + cGapY)), w: cCardW, h: cCardH });
+    });
+    return boxes;
   }
-  return { x: defX, y: defY, isCustom: false };
+
+  if (preset === "vertical") {
+    // Maître (haut) -> Workers (milieu, couloir central aéré) -> Candidats (bas, liens routés sans recouvrement).
+    if (master) boxes.set(master.machine_id, { x: -Math.round(nodeW / 2), y: -192, w: nodeW, h: nodeH });
+    const wGapX = 56;
+    const wTotW = workers.length ? workers.length * nodeW + (workers.length - 1) * wGapX : 0;
+    const wStartX = -Math.round(wTotW / 2);
+    workers.forEach((m, i) => {
+      boxes.set(m.machine_id, { x: snapGrid(wStartX + i * (nodeW + wGapX)), y: -32, w: nodeW, h: nodeH });
+    });
+    const cGapX = 24;
+    const cTotW = candNodes.length ? candNodes.length * cCardW + (candNodes.length - 1) * cGapX : 0;
+    const cStartX = -Math.round(cTotW / 2);
+    const cY = workers.length ? 136 : -16;
+    candNodes.forEach((cn, i) => {
+      boxes.set(cn.id, { x: snapGrid(cStartX + i * (cCardW + cGapX)), y: cY, w: cCardW, h: cCardH });
+    });
+    return boxes;
+  }
+
+  // Concentrique (par défaut) : Maître au centre, workers en anneau intérieur, candidats dans les secteurs libres.
+  if (master) boxes.set(master.machine_id, { x: -Math.round(nodeW / 2), y: -Math.round(nodeH / 2), w: nodeW, h: nodeH });
+  const wCount = workers.length;
+  const wAngles = [];
+  if (wCount === 1) {
+    wAngles.push(0);
+  } else if (wCount === 2) {
+    wAngles.push(Math.PI, 0);
+  } else {
+    for (let i = 0; i < wCount; i++) {
+      wAngles.push(-Math.PI / 2 + (2 * Math.PI * i) / wCount);
+    }
+  }
+  const rxW = Math.max(328, 220 + wCount * 36);
+  const ryW = Math.max(176, 132 + wCount * 22);
+  workers.forEach((m, i) => {
+    const a = wAngles[i];
+    const cx = Math.cos(a) * rxW;
+    const cy = Math.sin(a) * ryW;
+    boxes.set(m.machine_id, { x: snapGrid(cx - nodeW / 2), y: snapGrid(cy - nodeH / 2), w: nodeW, h: nodeH });
+  });
+
+  const cCount = candNodes.length;
+  const cAngles = [];
+  if (wCount === 2 && cCount > 0) {
+    // Secteurs haut et bas dégagés (workers à gauche/droite) : zéro croisement garanti.
+    const topN = Math.ceil(cCount / 2);
+    const botN = cCount - topN;
+    const spreadArc = (n, startDeg, endDeg) => {
+      if (n <= 0) return [];
+      if (n === 1) return [((startDeg + endDeg) / 2) * Math.PI / 180];
+      const out = [];
+      for (let i = 0; i < n; i++) {
+        const deg = startDeg + ((endDeg - startDeg) * i) / (n - 1);
+        out.push(deg * Math.PI / 180);
+      }
+      return out;
+    };
+    cAngles.push(...spreadArc(topN, -132, -48), ...spreadArc(botN, 132, 48));
+  } else {
+    for (let j = 0; j < cCount; j++) {
+      let a = -Math.PI / 2 + (2 * Math.PI * (j + 0.5)) / Math.max(1, cCount);
+      for (const wa of wAngles) {
+        const diff = Math.atan2(Math.sin(a - wa), Math.cos(a - wa));
+        if (Math.abs(diff) < 0.28) a += diff >= 0 ? 0.3 : -0.3;
+      }
+      cAngles.push(a);
+    }
+  }
+  const rxC = Math.max(416, rxW + 84);
+  const ryC = Math.max(220, ryW + 44);
+  candNodes.forEach((cn, j) => {
+    const a = cAngles[j] ?? 0;
+    const cx = Math.cos(a) * rxC;
+    const cy = Math.sin(a) * ryC;
+    boxes.set(cn.id, { x: snapGrid(cx - cCardW / 2), y: snapGrid(cy - cCardH / 2), w: cCardW, h: cCardH });
+  });
+  return boxes;
 }
 
-function renderFleetSvg(machines, candidates, selectedId, layer, lang, customPositions) {
+function computeFitViewport(boxes, viewW, viewH) {
+  if (!boxes || boxes.size === 0 || viewW <= 0 || viewH <= 0) {
+    return { x: Math.round(viewW / 2), y: Math.round(viewH / 2), zoom: 1 };
+  }
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const b of boxes.values()) {
+    minX = Math.min(minX, b.x);
+    minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.w);
+    maxY = Math.max(maxY, b.y + b.h);
+  }
+  const pad = 44;
+  const contentW = Math.max(120, (maxX - minX) + pad * 2);
+  const contentH = Math.max(120, (maxY - minY) + pad * 2);
+  const zoom = clampZoom(Math.min(1.08, Math.min(viewW / contentW, viewH / contentH)));
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  return {
+    x: Math.round((viewW / 2 - cx * zoom) * 10) / 10,
+    y: Math.round((viewH / 2 - cy * zoom) * 10) / 10,
+    zoom: Math.round(zoom * 1000) / 1000,
+  };
+}
+
+function renderFleetSvg(machines, candidates, selectedId, layer, lang, layoutState) {
   const master = machines.find((m) => m.is_master) || machines[0] || null;
   const workers = machines.filter((m) => !master || m.machine_id !== master.machine_id);
   const candNodes = [
@@ -69,46 +246,19 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, customPos
     { kind: "custom", id: "cand:__custom__", peer: null },
   ];
 
-  const baseW = 860;
-  const nodeW = 230, nodeH = 74;
-  const defMasterX = Math.round(baseW / 2 - nodeW / 2), defMasterY = 18;
-  const wCols = Math.max(1, workers.length);
-  const wGap = 24;
-  const wCardW = Math.min(240, Math.max(175, Math.floor((baseW - 40 - (wCols - 1) * wGap) / wCols)));
-  const wStartX = Math.round((baseW - (wCols * wCardW + (wCols - 1) * wGap)) / 2);
-  const defWY = 148;
-
-  const cCols = candNodes.length;
-  const cCardW = Math.min(195, Math.max(150, Math.floor((baseW - 40 - (cCols - 1) * 16) / cCols)));
-  const cStartX = Math.round((baseW - (cCols * cCardW + (cCols - 1) * 16)) / 2);
-  const defCY = workers.length ? 268 : 158;
-  const cCardH = 62;
-
-  const boxes = new Map();
+  const preset = ["concentric", "horizontal", "vertical"].includes(layoutState?.preset)
+    ? layoutState.preset
+    : "concentric";
+  const customPositions = (layoutState && layoutState.positions) || {};
+  const boxes = computePresetBoxes(preset, master, workers, candNodes);
   let hasCustom = false;
-  if (master) {
-    const p = resolvePos(master.machine_id, defMasterX, defMasterY, customPositions);
-    if (p.isCustom) hasCustom = true;
-    boxes.set(master.machine_id, { x: p.x, y: p.y, w: nodeW, h: nodeH });
-  }
-  workers.forEach((m, idx) => {
-    const defX = wStartX + idx * (wCardW + wGap);
-    const p = resolvePos(m.machine_id, defX, defWY, customPositions);
-    if (p.isCustom) hasCustom = true;
-    boxes.set(m.machine_id, { x: p.x, y: p.y, w: wCardW, h: nodeH });
-  });
-  candNodes.forEach((cn, idx) => {
-    const defX = cStartX + idx * (cCardW + 16);
-    const p = resolvePos(cn.id, defX, defCY, customPositions);
-    if (p.isCustom) hasCustom = true;
-    boxes.set(cn.id, { x: p.x, y: p.y, w: cCardW, h: cCardH });
-  });
-
-  let W = baseW;
-  let H = Math.max(defCY + 96, 380);
-  for (const b of boxes.values()) {
-    W = Math.max(W, Math.ceil(b.x + b.w + 24));
-    H = Math.max(H, Math.ceil(b.y + b.h + 28));
+  for (const [id, box] of boxes.entries()) {
+    const saved = customPositions[id];
+    if (saved && typeof saved.x === "number" && typeof saved.y === "number" && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+      box.x = Math.round(saved.x);
+      box.y = Math.round(saved.y);
+      hasCustom = true;
+    }
   }
 
   const subLineFor = (m) => {
@@ -169,7 +319,7 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, customPos
     const isSel = selectedId === m.machine_id;
     if (mBox && wBox) {
       const edgeId = `w:${m.machine_id}`;
-      const geom = computeEdgeGeometry(mBox, wBox);
+      const geom = computeEdgeGeometry(mBox, wBox, boxes, masterId, m.machine_id);
       edges.push({ id: edgeId, src: masterId, dst: m.machine_id, hasPill: true });
       wires.push(`<path class="svg-wire${isSel ? " active" : ""}" data-svg-edge="${esc(edgeId)}" d="${geom.d}" />`);
       const portTxt = m.ssh_port ? `Port ${m.ssh_port}` : "SSH";
@@ -198,7 +348,7 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, customPos
     const isSel = selectedId === cn.id;
     if (mBox && cBox) {
       const edgeId = `c:${cn.id}`;
-      const geom = computeEdgeGeometry(mBox, cBox);
+      const geom = computeEdgeGeometry(mBox, cBox, boxes, masterId, cn.id);
       edges.push({ id: edgeId, src: masterId, dst: cn.id, hasPill: false });
       wires.push(`<path class="svg-wire cand${isSel ? " active" : ""}" data-svg-edge="${esc(edgeId)}" d="${geom.d}" />`);
     }
@@ -223,8 +373,31 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, customPos
     }
   });
 
-  const html = `<div class="fleet-svg-wrap"><svg class="fleet-svg" id="fleetTopoSvg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${lang === "en" ? "Fleet topology map" : "Carte de la flotte Bridget"}"><g data-svg-layer="wires">${wires.join("")}</g><g data-svg-layer="nodes">${nodes.join("")}</g><g data-svg-layer="pills">${pills.join("")}</g></svg></div>`;
-  return { html, layout: { boxes, edges, width: W, height: H, hasCustom } };
+  const canvasHeight = Math.max(300, Math.min(1000, Math.round(layoutState?.canvas_height || 460)));
+  const html = `<div class="fleet-canvas-shell" id="fleetCanvasShell" style="height:${canvasHeight}px">
+    <svg class="fleet-svg" id="fleetTopoSvg" width="100%" height="100%" role="img" aria-label="${lang === "en" ? "Fleet topology map" : "Carte de la flotte Bridget"}">
+      <defs>
+        <pattern id="fleetDotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+          <circle cx="12" cy="12" r="1.2" fill="var(--svg-dot)" />
+        </pattern>
+      </defs>
+      <rect class="fleet-pan-bg" id="fleetPanBg" x="0" y="0" width="100%" height="100%" fill="url(#fleetDotGrid)" />
+      <g id="fleetViewport" transform="translate(460,230) scale(1)">
+        <g data-svg-layer="wires">${wires.join("")}</g>
+        <g data-svg-layer="nodes">${nodes.join("")}</g>
+        <g data-svg-layer="pills">${pills.join("")}</g>
+      </g>
+    </svg>
+    <div class="fleet-hud-hint">${lang === "en" ? "Wheel: zoom · Drag canvas: pan · Drag card: move" : "Molette : zoom · Fond : déplacer · Carte : repositionner"}</div>
+    <div class="fleet-hud-zoom">
+      <button type="button" class="fleet-hud-btn" id="fleetZoomOutBtn" title="${lang === "en" ? "Zoom out" : "Dézoomer"}">−</button>
+      <button type="button" class="fleet-hud-btn fleet-hud-pct" id="fleetZoomPctBtn" title="${lang === "en" ? "Reset zoom to 100%" : "Zoom 100 %"}">100 %</button>
+      <button type="button" class="fleet-hud-btn" id="fleetZoomInBtn" title="${lang === "en" ? "Zoom in" : "Zoomer"}">+</button>
+      <button type="button" class="fleet-hud-btn" id="fleetFitBtn" title="${lang === "en" ? "Fit all servers in view" : "Recadrer tous les serveurs"}">⊡</button>
+    </div>
+  </div>
+  <div class="fleet-resize-handle" id="fleetResizeHandle" title="${lang === "en" ? "Drag vertically to resize map" : "Glisser verticalement pour agrandir ou réduire la carte"}"></div>`;
+  return { html, layout: { boxes, edges, preset, hasCustom, canvasHeight } };
 }
 
 function renderActiveMachineDock(m, lang) {
@@ -378,8 +551,8 @@ function renderEnrollmentDock(selectedId, candidates, lang) {
 
 export function renderMachinesView(ctx) {
   const {
-    data, tsPeersData, selectedId, layer, lang, fleetLayout,
-    onSelectNode, onSetLayer, onSaveLayout, onResetLayout,
+    data, tsPeersData, selectedId, layer, lang, fleetLayout, fleetFullscreen,
+    onSelectNode, onSetLayer, onSaveLayout, onResetLayout, onToggleFullscreen,
     onAddSsh, onAddServer, onEditSsh, onRepair,
     onDeployClient, onBatchUpdate, onRemoveMachine, onReloadRegistry,
     onVaultAction, onInstallWorker, onInlinePreflight, onInlineEnroll, onRefreshMachines,
@@ -424,8 +597,16 @@ export function renderMachinesView(ctx) {
     ["tools", lang === "en" ? "Tools & Updates" : "Outils & MàJ"],
   ];
 
-  const svgResult = renderFleetSvg(machines, candidates, effectiveSel, activeLayer, lang, fleetLayout || {});
-  const topoHtml = `<section class="topo-card">
+  const layoutObj = fleetLayout || { preset: "concentric", positions: {}, viewport: null, canvas_height: 460 };
+  const presets = [
+    ["concentric", lang === "en" ? "Concentric" : "Concentrique", "◎"],
+    ["horizontal", lang === "en" ? "Horizontal" : "Horizontal", "⇄"],
+    ["vertical", lang === "en" ? "Vertical" : "Vertical", "⇅"],
+  ];
+
+  const svgResult = renderFleetSvg(machines, candidates, effectiveSel, activeLayer, lang, layoutObj);
+  const activePreset = svgResult.layout.preset;
+  const topoHtml = `<section class="topo-card${fleetFullscreen ? " is-fullscreen" : ""}" id="fleetTopoCard">
     <div class="topo-head">
       <div class="topo-title-grp">
         <h2>${lang === "en" ? "Fleet & Servers" : "Flotte & Serveurs"}</h2>
@@ -433,10 +614,14 @@ export function renderMachinesView(ctx) {
         ${candidates.length ? `<span class="pill lag">+${candidates.length} Tailscale</span>` : ""}
       </div>
       <div class="topo-controls">
-        ${svgResult.layout.hasCustom ? `<button type="button" class="btn subtle sm" id="resetFleetLayoutBtn" title="${lang === "en" ? "Restore default 3-tier layout" : "Revenir à la disposition par défaut"}">↺ ${lang === "en" ? "Reset layout" : "Réinitialiser la carte"}</button>` : ""}
+        <div class="layer-bar" role="group" aria-label="${lang === "en" ? "Map layout" : "Disposition de la carte"}">
+          ${presets.map(([id, lbl, ico]) => `<button type="button" class="layer-btn${activePreset === id ? " active" : ""}" data-fleet-preset="${id}" title="${esc(lbl)}">${ico} ${esc(lbl)}</button>`).join("")}
+        </div>
         <div class="layer-bar" role="tablist">
           ${layers.map(([id, lbl]) => `<button type="button" class="layer-btn${activeLayer === id ? " active" : ""}" data-fleet-layer="${id}">${esc(lbl)}</button>`).join("")}
         </div>
+        ${svgResult.layout.hasCustom ? `<button type="button" class="btn subtle sm" id="resetFleetLayoutBtn" title="${lang === "en" ? "Reset cards to active layout" : "Replacer les cartes selon la disposition active"}">↺ ${lang === "en" ? "Reset" : "Réinitialiser"}</button>` : ""}
+        <button type="button" class="btn subtle sm" id="fleetExpandBtn" title="${fleetFullscreen ? (lang === "en" ? "Exit fullscreen (Esc)" : "Réduire (Échap)") : (lang === "en" ? "Expand map" : "Agrandir la carte")}">${fleetFullscreen ? (lang === "en" ? "✕ Exit" : "✕ Réduire") : (lang === "en" ? "⤢ Expand" : "⤢ Agrandir")}</button>
       </div>
     </div>
     ${svgResult.html}
@@ -490,37 +675,166 @@ export function renderMachinesView(ctx) {
   for (const b of root.querySelectorAll("[data-fleet-layer]")) {
     b.onclick = () => onSetLayer && onSetLayer(b.getAttribute("data-fleet-layer"));
   }
+  for (const b of root.querySelectorAll("[data-fleet-preset]")) {
+    b.onclick = () => {
+      const preset = b.getAttribute("data-fleet-preset");
+      if (preset && onResetLayout) onResetLayout(preset);
+    };
+  }
   const resetLayoutBtn = document.getElementById("resetFleetLayoutBtn");
   if (resetLayoutBtn && onResetLayout) resetLayoutBtn.onclick = () => onResetLayout();
+  const expandBtn = document.getElementById("fleetExpandBtn");
+  if (expandBtn && onToggleFullscreen) expandBtn.onclick = () => onToggleFullscreen();
+  if (fleetEscHandler) {
+    window.removeEventListener("keydown", fleetEscHandler);
+    fleetEscHandler = null;
+  }
+  if (fleetFullscreen && onToggleFullscreen) {
+    fleetEscHandler = (ev) => {
+      if (ev.key === "Escape") onToggleFullscreen();
+    };
+    window.addEventListener("keydown", fleetEscHandler);
+  }
 
   const topoSvg = document.getElementById("fleetTopoSvg");
-  if (topoSvg) {
-    const { boxes, edges, width: svgW, height: svgH } = svgResult.layout;
-    const nodesLayer = topoSvg.querySelector('[data-svg-layer="nodes"]');
+  const viewportG = document.getElementById("fleetViewport");
+  const dotGrid = document.getElementById("fleetDotGrid");
+  const canvasShell = document.getElementById("fleetCanvasShell");
+  const zoomPctBtn = document.getElementById("fleetZoomPctBtn");
+
+  if (topoSvg && viewportG) {
+    const { boxes, edges } = svgResult.layout;
+    const nodesLayer = viewportG.querySelector('[data-svg-layer="nodes"]');
     const edgeEls = new Map();
-    for (const p of topoSvg.querySelectorAll("[data-svg-edge]")) {
+    for (const p of viewportG.querySelectorAll("[data-svg-edge]")) {
       edgeEls.set(p.getAttribute("data-svg-edge"), p);
     }
     const pillEls = new Map();
-    for (const g of topoSvg.querySelectorAll("[data-svg-pill]")) {
+    for (const g of viewportG.querySelectorAll("[data-svg-pill]")) {
       pillEls.set(g.getAttribute("data-svg-pill"), g);
     }
-    const clientToSvg = (clientX, clientY) => {
-      const ctm = topoSvg.getScreenCTM();
-      if (!ctm) return { x: clientX, y: clientY };
-      const pt = topoSvg.createSVGPoint();
-      pt.x = clientX;
-      pt.y = clientY;
-      const mapped = pt.matrixTransform(ctm.inverse());
-      return { x: mapped.x, y: mapped.y };
+
+    const svgDims = () => {
+      const r = topoSvg.getBoundingClientRect();
+      return { w: Math.max(320, r.width || 900), h: Math.max(260, r.height || svgResult.layout.canvasHeight) };
     };
-    const refreshEdgesFor = (nodeId) => {
+
+    const vp = (!fleetFullscreen && layoutObj.viewport && Number.isFinite(layoutObj.viewport.x) && Number.isFinite(layoutObj.viewport.y) && Number.isFinite(layoutObj.viewport.zoom))
+      ? { x: layoutObj.viewport.x, y: layoutObj.viewport.y, zoom: clampZoom(layoutObj.viewport.zoom) }
+      : computeFitViewport(boxes, svgDims().w, svgDims().h);
+
+    const applyViewport = () => {
+      viewportG.setAttribute("transform", `translate(${vp.x},${vp.y}) scale(${vp.zoom})`);
+      if (dotGrid) {
+        dotGrid.setAttribute("patternTransform", `translate(${vp.x} ${vp.y}) scale(${vp.zoom})`);
+      }
+      if (zoomPctBtn) {
+        zoomPctBtn.textContent = `${Math.round(vp.zoom * 100)} %`;
+      }
+    };
+    applyViewport();
+
+    const saveViewport = (debounceMs = 250) => {
+      if (fleetFullscreen || !onSaveLayout) return;
+      onSaveLayout({ viewport: { x: Math.round(vp.x * 10) / 10, y: Math.round(vp.y * 10) / 10, zoom: Math.round(vp.zoom * 1000) / 1000 } }, { rerender: false, debounceMs });
+    };
+
+    const zoomAroundClient = (newZoom, clientX, clientY, debounceMs = 250) => {
+      const clamped = clampZoom(newZoom);
+      if (Math.abs(clamped - vp.zoom) < 0.0005) return;
+      const rect = topoSvg.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+      const worldX = (px - vp.x) / vp.zoom;
+      const worldY = (py - vp.y) / vp.zoom;
+      vp.zoom = clamped;
+      vp.x = px - worldX * vp.zoom;
+      vp.y = py - worldY * vp.zoom;
+      applyViewport();
+      saveViewport(debounceMs);
+    };
+
+    const fitView = (persist = true) => {
+      const { w, h } = svgDims();
+      const fitted = computeFitViewport(boxes, w, h);
+      vp.x = fitted.x;
+      vp.y = fitted.y;
+      vp.zoom = fitted.zoom;
+      applyViewport();
+      if (persist) saveViewport(0);
+    };
+
+    const zoomOutBtn = document.getElementById("fleetZoomOutBtn");
+    const zoomInBtn = document.getElementById("fleetZoomInBtn");
+    const fitBtn = document.getElementById("fleetFitBtn");
+    if (zoomOutBtn) zoomOutBtn.onclick = () => {
+      const r = topoSvg.getBoundingClientRect();
+      zoomAroundClient(vp.zoom / 1.18, r.left + r.width / 2, r.top + r.height / 2, 120);
+    };
+    if (zoomInBtn) zoomInBtn.onclick = () => {
+      const r = topoSvg.getBoundingClientRect();
+      zoomAroundClient(vp.zoom * 1.18, r.left + r.width / 2, r.top + r.height / 2, 120);
+    };
+    if (zoomPctBtn) zoomPctBtn.onclick = () => {
+      const r = topoSvg.getBoundingClientRect();
+      zoomAroundClient(1, r.left + r.width / 2, r.top + r.height / 2, 0);
+    };
+    if (fitBtn) fitBtn.onclick = () => fitView(true);
+
+    // Zoom à la molette (centré sur le curseur).
+    topoSvg.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const delta = ev.ctrlKey ? -ev.deltaY * 0.012 : -ev.deltaY * 0.0022;
+      const factor = Math.exp(Math.max(-0.4, Math.min(0.4, delta)));
+      zoomAroundClient(vp.zoom * factor, ev.clientX, ev.clientY, 260);
+    }, { passive: false });
+
+    // Pan libre par glisser-déposer sur le fond.
+    let pan = null;
+    const panBg = document.getElementById("fleetPanBg");
+    if (panBg) {
+      panBg.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 && ev.button !== 1) return;
+        pan = { pointerId: ev.pointerId, startX: ev.clientX, startY: ev.clientY, origX: vp.x, origY: vp.y, moved: false };
+        topoSvg.classList.add("is-panning");
+        try { panBg.setPointerCapture(ev.pointerId); } catch {}
+      });
+      panBg.addEventListener("pointermove", (ev) => {
+        if (!pan || ev.pointerId !== pan.pointerId) return;
+        const dx = ev.clientX - pan.startX;
+        const dy = ev.clientY - pan.startY;
+        if (!pan.moved && Math.hypot(dx, dy) < 3) return;
+        pan.moved = true;
+        vp.x = pan.origX + dx;
+        vp.y = pan.origY + dy;
+        applyViewport();
+      });
+      const finishPan = (ev) => {
+        if (!pan || ev.pointerId !== pan.pointerId) return;
+        const moved = pan.moved;
+        pan = null;
+        topoSvg.classList.remove("is-panning");
+        try { panBg.releasePointerCapture(ev.pointerId); } catch {}
+        if (moved) saveViewport(150);
+      };
+      panBg.addEventListener("pointerup", finishPan);
+      panBg.addEventListener("pointercancel", finishPan);
+    }
+
+    const clientToWorld = (clientX, clientY) => {
+      const rect = topoSvg.getBoundingClientRect();
+      return {
+        x: (clientX - rect.left - vp.x) / vp.zoom,
+        y: (clientY - rect.top - vp.y) / vp.zoom,
+      };
+    };
+
+    const refreshAllEdges = () => {
       for (const edge of edges) {
-        if (edge.src !== nodeId && edge.dst !== nodeId) continue;
         const srcBox = boxes.get(edge.src);
         const dstBox = boxes.get(edge.dst);
         if (!srcBox || !dstBox) continue;
-        const geom = computeEdgeGeometry(srcBox, dstBox);
+        const geom = computeEdgeGeometry(srcBox, dstBox, boxes, edge.src, edge.dst);
         const pathEl = edgeEls.get(edge.id);
         if (pathEl) pathEl.setAttribute("d", geom.d);
         if (edge.hasPill) {
@@ -530,15 +844,16 @@ export function renderMachinesView(ctx) {
       }
     };
 
-    for (const nodeEl of topoSvg.querySelectorAll("[data-svg-node]")) {
+    for (const nodeEl of viewportG.querySelectorAll("[data-svg-node]")) {
       const nodeId = nodeEl.getAttribute("data-svg-node");
       let drag = null;
 
       nodeEl.addEventListener("pointerdown", (ev) => {
         if (ev.button !== 0) return;
+        ev.stopPropagation();
         const box = boxes.get(nodeId);
         if (!box) return;
-        const startPt = clientToSvg(ev.clientX, ev.clientY);
+        const startPt = clientToWorld(ev.clientX, ev.clientY);
         drag = {
           pointerId: ev.pointerId,
           startClientX: ev.clientX,
@@ -560,13 +875,11 @@ export function renderMachinesView(ctx) {
           nodeEl.classList.add("is-dragging");
           if (nodesLayer) nodesLayer.appendChild(nodeEl);
         }
-        const pt = clientToSvg(ev.clientX, ev.clientY);
-        const maxX = Math.max(svgW - box.w - 12, 12);
-        const maxY = Math.max(svgH - box.h - 12, 12);
-        box.x = Math.max(12, Math.min(maxX, snapGrid(pt.x - drag.offsetX)));
-        box.y = Math.max(12, Math.min(maxY, snapGrid(pt.y - drag.offsetY)));
+        const pt = clientToWorld(ev.clientX, ev.clientY);
+        box.x = Math.max(-3600, Math.min(3600, snapGrid(pt.x - drag.offsetX)));
+        box.y = Math.max(-3600, Math.min(3600, snapGrid(pt.y - drag.offsetY)));
         nodeEl.setAttribute("transform", `translate(${box.x},${box.y})`);
-        refreshEdgesFor(nodeId);
+        refreshAllEdges();
       });
 
       const finishDrag = (ev, cancelled) => {
@@ -579,7 +892,10 @@ export function renderMachinesView(ctx) {
         if (wasMoved) {
           const box = boxes.get(nodeId);
           if (box && onSaveLayout) {
-            onSaveLayout({ ...(fleetLayout || {}), [nodeId]: { x: box.x, y: box.y } });
+            onSaveLayout({
+              positions: { ...(layoutObj.positions || {}), [nodeId]: { x: box.x, y: box.y } },
+              viewport: fleetFullscreen ? layoutObj.viewport : { x: Math.round(vp.x * 10) / 10, y: Math.round(vp.y * 10) / 10, zoom: Math.round(vp.zoom * 1000) / 1000 },
+            });
           }
         } else if (onSelectNode) {
           onSelectNode(nodeId);
@@ -589,6 +905,35 @@ export function renderMachinesView(ctx) {
       nodeEl.addEventListener("pointerup", (ev) => finishDrag(ev, false));
       nodeEl.addEventListener("pointercancel", (ev) => finishDrag(ev, true));
     }
+  }
+
+  // Poignée de redimensionnement vertical en bas de la carte.
+  const resizeHandle = document.getElementById("fleetResizeHandle");
+  if (resizeHandle && canvasShell && !fleetFullscreen) {
+    let rsz = null;
+    resizeHandle.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      rsz = { pointerId: ev.pointerId, startY: ev.clientY, startH: canvasShell.getBoundingClientRect().height };
+      resizeHandle.classList.add("is-resizing");
+      try { resizeHandle.setPointerCapture(ev.pointerId); } catch {}
+    });
+    resizeHandle.addEventListener("pointermove", (ev) => {
+      if (!rsz || ev.pointerId !== rsz.pointerId) return;
+      const nextH = Math.max(300, Math.min(920, Math.round(rsz.startH + (ev.clientY - rsz.startY))));
+      canvasShell.style.height = `${nextH}px`;
+    });
+    const finishResize = (ev, cancelled) => {
+      if (!rsz || ev.pointerId !== rsz.pointerId) return;
+      rsz = null;
+      resizeHandle.classList.remove("is-resizing");
+      try { resizeHandle.releasePointerCapture(ev.pointerId); } catch {}
+      if (!cancelled && onSaveLayout) {
+        const finalH = Math.max(300, Math.min(920, Math.round(canvasShell.getBoundingClientRect().height)));
+        onSaveLayout({ canvas_height: finalH }, { rerender: false, debounceMs: 0 });
+      }
+    };
+    resizeHandle.addEventListener("pointerup", (ev) => finishResize(ev, false));
+    resizeHandle.addEventListener("pointercancel", (ev) => finishResize(ev, true));
   }
   for (const r of root.querySelectorAll("[data-tbl-node]")) {
     r.onclick = () => onSelectNode && onSelectNode(r.getAttribute("data-tbl-node"));

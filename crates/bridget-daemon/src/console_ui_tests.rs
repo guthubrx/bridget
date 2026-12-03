@@ -1481,13 +1481,25 @@ async fn spec412_modele_b_backend_features_and_routes() {
         "POST",
         "/api/machines/layout",
         &auth_post,
-        Some(r#"{"positions":{"cartae":{"x":320,"y":24},"monordinateur":{"x":80,"y":192}}}"#),
+        Some(r#"{"preset":"horizontal","canvas_height":540,"viewport":{"x":42.5,"y":-18.0,"zoom":1.25},"positions":{"cartae":{"x":-115,"y":-37},"monordinateur":{"x":220,"y":80}}}"#),
     )
     .await;
     assert_eq!(lay_save.status, 200, "{}", lay_save.body);
     let lay_read = raw_http(port, "GET", "/api/machines/layout", &auth_get, None).await;
     assert_eq!(lay_read.status, 200);
-    assert!(lay_read.body.contains(r#""monordinateur":{"x":80.0,"y":192.0}"#), "{}", lay_read.body);
+    assert!(lay_read.body.contains(r#""preset":"horizontal""#), "{}", lay_read.body);
+    assert!(lay_read.body.contains(r#""canvas_height":540"#), "{}", lay_read.body);
+    assert!(lay_read.body.contains(r#""zoom":1.25"#), "{}", lay_read.body);
+    assert!(lay_read.body.contains(r#""cartae":{"x":-115.0,"y":-37.0}"#), "{}", lay_read.body);
+    let lay_bad = raw_http(
+        port,
+        "POST",
+        "/api/machines/layout",
+        &auth_post,
+        Some(r#"{"preset":"unknown_mode","positions":{}}"#),
+    )
+    .await;
+    assert_eq!(lay_bad.status, 400, "{}", lay_bad.body);
     let lay_reset = raw_http(
         port,
         "POST",

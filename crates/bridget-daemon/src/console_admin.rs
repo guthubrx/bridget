@@ -4420,10 +4420,23 @@ pub(crate) struct FleetNodePosition {
     pub y: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FleetViewport {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct FleetLayoutPayload {
     #[serde(default)]
     pub positions: BTreeMap<String, FleetNodePosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<FleetViewport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_height: Option<u32>,
 }
 
 fn fleet_layout_path(state: &ConsoleState) -> PathBuf {
@@ -4434,28 +4447,48 @@ fn fleet_layout_path(state: &ConsoleState) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/bridget-fleet-layout.json"))
 }
 
-fn load_fleet_layout(path: &Path) -> BTreeMap<String, FleetNodePosition> {
+fn sanitize_fleet_preset(raw: Option<String>) -> Option<String> {
+    match raw.as_deref() {
+        Some("concentric") => Some("concentric".into()),
+        Some("horizontal") => Some("horizontal".into()),
+        Some("vertical") => Some("vertical".into()),
+        _ => None,
+    }
+}
+
+fn load_fleet_layout(path: &Path) -> FleetLayoutPayload {
     let raw = fs::read_to_string(path).unwrap_or_default();
     let parsed: FleetLayoutPayload = serde_json::from_str(&raw).unwrap_or_default();
-    parsed
+    let positions = parsed
         .positions
         .into_iter()
         .filter(|(k, p)| !k.is_empty() && k.len() <= 120 && p.x.is_finite() && p.y.is_finite())
         .take(128)
-        .collect()
+        .collect();
+    let viewport = parsed.viewport.and_then(|v| {
+        if v.x.is_finite() && v.y.is_finite() && v.zoom.is_finite() {
+            Some(FleetViewport {
+                x: v.x.clamp(-6000.0, 6000.0),
+                y: v.y.clamp(-6000.0, 6000.0),
+                zoom: v.zoom.clamp(0.3, 2.5),
+            })
+        } else {
+            None
+        }
+    });
+    FleetLayoutPayload {
+        positions,
+        preset: sanitize_fleet_preset(parsed.preset),
+        viewport,
+        canvas_height: parsed.canvas_height.map(|h| h.clamp(300, 1000)),
+    }
 }
 
-fn save_fleet_layout(
-    path: &Path,
-    positions: &BTreeMap<String, FleetNodePosition>,
-) -> Result<(), String> {
+fn save_fleet_layout(path: &Path, payload: &FleetLayoutPayload) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("création dossier disposition : {e}"))?;
     }
-    let payload = FleetLayoutPayload {
-        positions: positions.clone(),
-    };
-    let body = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    let body = serde_json::to_vec_pretty(payload).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, body).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())?;
@@ -4470,10 +4503,10 @@ pub(crate) async fn route_api_machines_layout_get(
         return error_response(status, code, msg, &format!("Refusé : {msg}"));
     }
     let path = fleet_layout_path(&state);
-    let positions = tokio::task::spawn_blocking(move || load_fleet_layout(&path))
+    let payload = tokio::task::spawn_blocking(move || load_fleet_layout(&path))
         .await
         .unwrap_or_default();
-    json_with_headers(StatusCode::OK, json!({ "positions": positions }))
+    json_with_headers(StatusCode::OK, json!(payload))
 }
 
 pub(crate) async fn route_api_machines_layout_post(
@@ -4492,7 +4525,7 @@ pub(crate) async fn route_api_machines_layout_post(
             "Refusé : trop de nœuds",
         );
     }
-    let mut sanitized = BTreeMap::new();
+    let mut sanitized_positions = BTreeMap::new();
     for (k, pos) in req.positions {
         let key = k.trim().to_string();
         if key.is_empty() || key.len() > 120 || !pos.x.is_finite() || !pos.y.is_finite() {
@@ -4503,24 +4536,61 @@ pub(crate) async fn route_api_machines_layout_post(
                 "Refusé : coordonnées invalides",
             );
         }
-        sanitized.insert(
+        sanitized_positions.insert(
             key,
             FleetNodePosition {
-                x: pos.x.clamp(0.0, 2400.0).round(),
-                y: pos.y.clamp(0.0, 1600.0).round(),
+                x: pos.x.clamp(-4000.0, 4000.0).round(),
+                y: pos.y.clamp(-4000.0, 4000.0).round(),
             },
         );
     }
+    let preset = if let Some(raw_preset) = req.preset {
+        match sanitize_fleet_preset(Some(raw_preset)) {
+            Some(valid) => Some(valid),
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_layout_preset",
+                    "Disposition inconnue (concentric, horizontal ou vertical).",
+                    "Refusé : disposition inconnue",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let viewport = match req.viewport {
+        Some(v) if v.x.is_finite() && v.y.is_finite() && v.zoom.is_finite() => {
+            Some(FleetViewport {
+                x: (v.x.clamp(-6000.0, 6000.0) * 10.0).round() / 10.0,
+                y: (v.y.clamp(-6000.0, 6000.0) * 10.0).round() / 10.0,
+                zoom: (v.zoom.clamp(0.3, 2.5) * 1000.0).round() / 1000.0,
+            })
+        }
+        Some(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_layout_viewport",
+                "Paramètres de vue invalides.",
+                "Refusé : vue invalide",
+            );
+        }
+        None => None,
+    };
+    let sanitized = FleetLayoutPayload {
+        positions: sanitized_positions,
+        preset,
+        viewport,
+        canvas_height: req.canvas_height.map(|h| h.clamp(300, 1000)),
+    };
     let path = fleet_layout_path(&state);
-    let res = tokio::task::spawn_blocking(
-        move || -> Result<BTreeMap<String, FleetNodePosition>, String> {
-            save_fleet_layout(&path, &sanitized)?;
-            Ok(sanitized)
-        },
-    )
+    let res = tokio::task::spawn_blocking(move || -> Result<FleetLayoutPayload, String> {
+        save_fleet_layout(&path, &sanitized)?;
+        Ok(sanitized)
+    })
     .await;
     match res {
-        Ok(Ok(positions)) => json_with_headers(StatusCode::OK, json!({ "positions": positions })),
+        Ok(Ok(payload)) => json_with_headers(StatusCode::OK, json!(payload)),
         Ok(Err(e)) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "layout_write_error",
