@@ -225,15 +225,19 @@ function computeFitViewport(boxes, viewW, viewH) {
     maxX = Math.max(maxX, b.x + b.w);
     maxY = Math.max(maxY, b.y + b.h);
   }
-  const pad = 44;
-  const contentW = Math.max(120, (maxX - minX) + pad * 2);
-  const contentH = Math.max(120, (maxY - minY) + pad * 2);
-  const zoom = clampZoom(Math.min(1.08, Math.min(viewW / contentW, viewH / contentH)));
+  const padX = 44;
+  const padTop = 64;
+  const padBot = 46;
+  const availW = Math.max(160, viewW - padX * 2);
+  const availH = Math.max(140, viewH - padTop - padBot);
+  const contentW = Math.max(120, maxX - minX);
+  const contentH = Math.max(120, maxY - minY);
+  const zoom = clampZoom(Math.min(1.06, Math.min(availW / contentW, availH / contentH)));
   const cx = (minX + maxX) / 2;
   const cy = (minY + maxY) / 2;
   return {
     x: Math.round((viewW / 2 - cx * zoom) * 10) / 10,
-    y: Math.round((viewH / 2 - cy * zoom) * 10) / 10,
+    y: Math.round((padTop + availH / 2 - cy * zoom) * 10) / 10,
     zoom: Math.round(zoom * 1000) / 1000,
   };
 }
@@ -353,19 +357,23 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, layoutSta
       wires.push(`<path class="svg-wire cand${isSel ? " active" : ""}" data-svg-edge="${esc(edgeId)}" d="${geom.d}" />`);
     }
     if (cn.kind === "custom") {
+      const extraTs = Math.max(0, candidates.length - 3);
+      const customSub = extraTs > 0
+        ? (lang === "en" ? `IP, alias or +${extraTs} Tailscale` : `IP, alias ou +${extraTs} Tailscale`)
+        : (lang === "en" ? "Manual IP or alias" : "IP, domaine ou alias");
       nodes.push(`<g class="svg-node is-cand${isSel ? " is-selected" : ""}" data-svg-node="${esc(cn.id)}" transform="translate(${cBox.x},${cBox.y})">
         <title>${lang === "en" ? "Click to connect · Drag to move" : "Cliquer pour raccorder · Glisser pour déplacer"}</title>
         <rect class="node-box" width="${cBox.w}" height="${cBox.h}" rx="8" />
         <text x="${cBox.w / 2}" y="28" text-anchor="middle" font-size="12.5" font-weight="650" fill="var(--accent)">+ ${lang === "en" ? "Other SSH server" : "Autre serveur SSH"}</text>
-        <text x="${cBox.w / 2}" y="46" text-anchor="middle" font-size="11" fill="var(--muted)">${lang === "en" ? "Manual IP or alias" : "IP, domaine ou alias"}</text>
+        <text x="${cBox.w / 2}" y="46" text-anchor="middle" font-size="11" fill="var(--muted)">${esc(customSub)}</text>
       </g>`);
     } else {
       const p = cn.peer;
       const ownerTag = p.is_self_owner ? (lang === "en" ? "Yours · Open bar" : "À vous · Open bar") : (lang === "en" ? "Shared · Vault" : "Tiers · Coffre");
       nodes.push(`<g class="svg-node is-cand${isSel ? " is-selected" : ""}" data-svg-node="${esc(cn.id)}" transform="translate(${cBox.x},${cBox.y})">
-        <title>${lang === "en" ? "Click to connect · Drag to move" : "Cliquer pour raccorder · Glisser pour déplacer"}</title>
+        <title>${lang === "en" ? "Not yet linked to Bridget · Click to connect" : "Non relié à Bridget · Cliquer pour raccorder"}</title>
         <rect class="node-box" width="${cBox.w}" height="${cBox.h}" rx="8" />
-        <circle cx="14" cy="21" r="4" fill="${p.online ? "var(--ok-solid)" : "var(--muted)"}" />
+        <circle cx="14" cy="21" r="4" fill="var(--muted)" fill-opacity="0.65" />
         <text x="24" y="25" font-size="12" font-weight="650" fill="var(--text)">${esc(p.hostname)}</text>
         <text x="14" y="42" font-size="10.5" fill="var(--muted)">${esc(p.ipv4 || "")}</text>
         <text x="14" y="55" font-size="10" fill="var(--accent)" font-weight="600">${esc(ownerTag)}</text>
@@ -373,31 +381,29 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, layoutSta
     }
   });
 
+  const hasOffline = machines.some((m) => !m.reachable);
   const canvasHeight = Math.max(300, Math.min(1000, Math.round(layoutState?.canvas_height || 460)));
-  const html = `<div class="fleet-canvas-shell" id="fleetCanvasShell" style="height:${canvasHeight}px">
-    <svg class="fleet-svg" id="fleetTopoSvg" width="100%" height="100%" role="img" aria-label="${lang === "en" ? "Fleet topology map" : "Carte de la flotte Bridget"}">
-      <defs>
-        <pattern id="fleetDotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
-          <circle cx="12" cy="12" r="1.2" fill="var(--svg-dot)" />
-        </pattern>
-      </defs>
-      <rect class="fleet-pan-bg" id="fleetPanBg" x="0" y="0" width="100%" height="100%" fill="url(#fleetDotGrid)" />
+  const svgInner = `<svg class="fleet-svg" id="fleetTopoSvg" width="100%" height="100%" role="img" aria-label="${lang === "en" ? "Fleet topology map" : "Carte de la flotte Bridget"}">
+      <rect class="fleet-pan-bg" id="fleetPanBg" x="0" y="0" width="100%" height="100%" />
       <g id="fleetViewport" transform="translate(460,230) scale(1)">
         <g data-svg-layer="wires">${wires.join("")}</g>
         <g data-svg-layer="nodes">${nodes.join("")}</g>
         <g data-svg-layer="pills">${pills.join("")}</g>
       </g>
     </svg>
-    <div class="fleet-hud-hint">${lang === "en" ? "Wheel: zoom · Drag canvas: pan · Drag card: move" : "Molette : zoom · Fond : déplacer · Carte : repositionner"}</div>
+    <div class="fleet-legend" aria-hidden="true">
+      <span class="fleet-legend-item"><span class="fleet-legend-dot ok"></span>${lang === "en" ? "Online" : "En ligne"}</span>
+      <span class="fleet-legend-item"><span class="fleet-legend-dot warn"></span>${lang === "en" ? "Attention" : "Alerte"}</span>
+      ${hasOffline ? `<span class="fleet-legend-item"><span class="fleet-legend-dot err"></span>${lang === "en" ? "Offline" : "Hors ligne"}</span>` : ""}
+      <span class="fleet-legend-item"><span class="fleet-legend-dot unlinked"></span>${lang === "en" ? "Not linked" : "Non relié"}</span>
+    </div>
     <div class="fleet-hud-zoom">
       <button type="button" class="fleet-hud-btn" id="fleetZoomOutBtn" title="${lang === "en" ? "Zoom out" : "Dézoomer"}">−</button>
       <button type="button" class="fleet-hud-btn fleet-hud-pct" id="fleetZoomPctBtn" title="${lang === "en" ? "Reset zoom to 100%" : "Zoom 100 %"}">100 %</button>
       <button type="button" class="fleet-hud-btn" id="fleetZoomInBtn" title="${lang === "en" ? "Zoom in" : "Zoomer"}">+</button>
       <button type="button" class="fleet-hud-btn" id="fleetFitBtn" title="${lang === "en" ? "Fit all servers in view" : "Recadrer tous les serveurs"}">⊡</button>
-    </div>
-  </div>
-  <div class="fleet-resize-handle" id="fleetResizeHandle" title="${lang === "en" ? "Drag vertically to resize map" : "Glisser verticalement pour agrandir ou réduire la carte"}"></div>`;
-  return { html, layout: { boxes, edges, preset, hasCustom, canvasHeight } };
+    </div>`;
+  return { svgInner, layout: { boxes, edges, preset, hasCustom, canvasHeight } };
 }
 
 function renderActiveMachineDock(m, lang) {
@@ -606,25 +612,34 @@ export function renderMachinesView(ctx) {
 
   const svgResult = renderFleetSvg(machines, candidates, effectiveSel, activeLayer, lang, layoutObj);
   const activePreset = svgResult.layout.preset;
+  const activePresetMeta = presets.find(([id]) => id === activePreset) || presets[0];
   const topoHtml = `<section class="topo-card${fleetFullscreen ? " is-fullscreen" : ""}" id="fleetTopoCard">
-    <div class="topo-head">
-      <div class="topo-title-grp">
-        <h2>${lang === "en" ? "Fleet & Servers" : "Flotte & Serveurs"}</h2>
-        <span class="pill ${online === machines.length ? "ok" : "warn"}">${online}/${machines.length} ${lang === "en" ? "online" : "en ligne"}</span>
-        ${candidates.length ? `<span class="pill lag">+${candidates.length} Tailscale</span>` : ""}
-      </div>
-      <div class="topo-controls">
-        <div class="layer-bar" role="group" aria-label="${lang === "en" ? "Map layout" : "Disposition de la carte"}">
-          ${presets.map(([id, lbl, ico]) => `<button type="button" class="layer-btn${activePreset === id ? " active" : ""}" data-fleet-preset="${id}" title="${esc(lbl)}">${ico} ${esc(lbl)}</button>`).join("")}
+    <div class="fleet-canvas-shell" id="fleetCanvasShell" style="height:${svgResult.layout.canvasHeight}px">
+      <div class="fleet-overlay-top">
+        <div class="topo-title-grp">
+          <h2>${lang === "en" ? "Fleet & Servers" : "Flotte & Serveurs"}</h2>
         </div>
-        <div class="layer-bar" role="tablist">
-          ${layers.map(([id, lbl]) => `<button type="button" class="layer-btn${activeLayer === id ? " active" : ""}" data-fleet-layer="${id}">${esc(lbl)}</button>`).join("")}
+        <div class="topo-controls">
+          <div class="fleet-combo" id="fleetPresetCombo">
+            <button type="button" class="fleet-combo-btn" id="fleetPresetComboBtn" aria-haspopup="listbox" aria-expanded="false">
+              <span>${activePresetMeta[2]}</span>
+              <span>${esc(activePresetMeta[1])}</span>
+              <span class="fleet-combo-chev" aria-hidden="true">▾</span>
+            </button>
+            <div class="fleet-combo-menu" role="listbox" aria-label="${lang === "en" ? "Map layout" : "Disposition de la carte"}">
+              ${presets.map(([id, lbl, ico]) => `<button type="button" role="option" aria-selected="${activePreset === id ? "true" : "false"}" class="fleet-combo-item${activePreset === id ? " active" : ""}" data-fleet-preset="${id}"><span class="fleet-combo-item-l"><span>${ico}</span><span>${esc(lbl)}</span></span>${activePreset === id ? "<span>✓</span>" : ""}</button>`).join("")}
+            </div>
+          </div>
+          <div class="layer-bar" role="tablist">
+            ${layers.map(([id, lbl]) => `<button type="button" class="layer-btn${activeLayer === id ? " active" : ""}" data-fleet-layer="${id}">${esc(lbl)}</button>`).join("")}
+          </div>
+          ${svgResult.layout.hasCustom ? `<button type="button" class="fleet-float-btn" id="resetFleetLayoutBtn" title="${lang === "en" ? "Reset cards to active layout" : "Replacer les cartes selon la disposition active"}">↺ ${lang === "en" ? "Reset" : "Réinitialiser"}</button>` : ""}
+          <button type="button" class="fleet-float-btn" id="fleetExpandBtn" title="${fleetFullscreen ? (lang === "en" ? "Exit fullscreen (Esc)" : "Réduire (Échap)") : (lang === "en" ? "Expand map" : "Agrandir la carte")}">${fleetFullscreen ? (lang === "en" ? "✕ Exit" : "✕ Réduire") : (lang === "en" ? "⤢ Expand" : "⤢ Agrandir")}</button>
         </div>
-        ${svgResult.layout.hasCustom ? `<button type="button" class="btn subtle sm" id="resetFleetLayoutBtn" title="${lang === "en" ? "Reset cards to active layout" : "Replacer les cartes selon la disposition active"}">↺ ${lang === "en" ? "Reset" : "Réinitialiser"}</button>` : ""}
-        <button type="button" class="btn subtle sm" id="fleetExpandBtn" title="${fleetFullscreen ? (lang === "en" ? "Exit fullscreen (Esc)" : "Réduire (Échap)") : (lang === "en" ? "Expand map" : "Agrandir la carte")}">${fleetFullscreen ? (lang === "en" ? "✕ Exit" : "✕ Réduire") : (lang === "en" ? "⤢ Expand" : "⤢ Agrandir")}</button>
       </div>
+      ${svgResult.svgInner}
     </div>
-    ${svgResult.html}
+    <div class="fleet-resize-handle" id="fleetResizeHandle" title="${lang === "en" ? "Drag vertically to resize map" : "Glisser verticalement pour agrandir ou réduire la carte"}"></div>
   </section>`;
 
   const dockHtml = selectedMachine
@@ -675,8 +690,29 @@ export function renderMachinesView(ctx) {
   for (const b of root.querySelectorAll("[data-fleet-layer]")) {
     b.onclick = () => onSetLayer && onSetLayer(b.getAttribute("data-fleet-layer"));
   }
+  const presetCombo = document.getElementById("fleetPresetCombo");
+  const presetComboBtn = document.getElementById("fleetPresetComboBtn");
+  const closeCombo = () => {
+    if (!presetCombo) return;
+    presetCombo.classList.remove("is-open");
+    if (presetComboBtn) presetComboBtn.setAttribute("aria-expanded", "false");
+  };
+  if (presetCombo && presetComboBtn) {
+    presetComboBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      const open = presetCombo.classList.toggle("is-open");
+      presetComboBtn.setAttribute("aria-expanded", String(open));
+    };
+    const onDocClick = (ev) => {
+      if (!presetCombo.isConnected) { document.removeEventListener("click", onDocClick); return; }
+      if (!presetCombo.contains(ev.target)) closeCombo();
+    };
+    document.addEventListener("click", onDocClick);
+  }
   for (const b of root.querySelectorAll("[data-fleet-preset]")) {
-    b.onclick = () => {
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      closeCombo();
       const preset = b.getAttribute("data-fleet-preset");
       if (preset && onResetLayout) onResetLayout(preset);
     };
@@ -698,7 +734,6 @@ export function renderMachinesView(ctx) {
 
   const topoSvg = document.getElementById("fleetTopoSvg");
   const viewportG = document.getElementById("fleetViewport");
-  const dotGrid = document.getElementById("fleetDotGrid");
   const canvasShell = document.getElementById("fleetCanvasShell");
   const zoomPctBtn = document.getElementById("fleetZoomPctBtn");
 
@@ -725,9 +760,6 @@ export function renderMachinesView(ctx) {
 
     const applyViewport = () => {
       viewportG.setAttribute("transform", `translate(${vp.x},${vp.y}) scale(${vp.zoom})`);
-      if (dotGrid) {
-        dotGrid.setAttribute("patternTransform", `translate(${vp.x} ${vp.y}) scale(${vp.zoom})`);
-      }
       if (zoomPctBtn) {
         zoomPctBtn.textContent = `${Math.round(vp.zoom * 100)} %`;
       }
