@@ -1993,14 +1993,15 @@ fn observe_routing_candidates_for_project(
                 )
             })
             .collect::<HashSet<_>>();
-        // Modèle laissé au choix de Bridget : un modèle absent de la liste
-        // fraîche du programme échoue au démarrage (ex. Antigravity « Unknown
-        // model ID »). On l'écarte du choix tant qu'un candidat annoncé reste ;
-        // un modèle imposé par la demande garde le parcours d'admission habituel.
-        let unannounced = if request.model.is_none() {
-            let set = super::native_provider_catalogue::unannounced_models(&st, &registry);
+        // Connexion laissée au choix de Bridget : une connexion dont le
+        // catalogue frais rapporte une absence de session (sign_in_required /
+        // auth="reported_absent") échoue au démarrage (ex. oauth_session_expired).
+        // On l'écarte tant qu'un autre candidat non marqué absent reste ; une
+        // connexion imposée garde le parcours d'admission habituel.
+        let sign_in_required = if request.connection_id.is_none() {
+            let set = super::native_provider_catalogue::sign_in_required_connections(&st, &registry);
             let skipped = |c: &crate::registry::RoutingCandidate| {
-                set.contains(&(c.connection_id.clone(), c.model.clone()))
+                set.contains(&c.connection_id)
             };
             if plan.candidates.iter().all(skipped) {
                 HashSet::new()
@@ -2010,8 +2011,37 @@ fn observe_routing_candidates_for_project(
         } else {
             HashSet::new()
         };
+        // Modèle laissé au choix de Bridget : un modèle absent de la liste
+        // fraîche du programme échoue au démarrage (ex. Antigravity « Unknown
+        // model ID »). On l'écarte du choix tant qu'un candidat annoncé reste ;
+        // un modèle imposé par la demande garde le parcours d'admission habituel.
+        let unannounced = if request.model.is_none() {
+            let set = super::native_provider_catalogue::unannounced_models(&st, &registry);
+            let skipped = |c: &crate::registry::RoutingCandidate| {
+                set.contains(&(c.connection_id.clone(), c.model.clone()))
+            };
+            if plan
+                .candidates
+                .iter()
+                .filter(|c| !sign_in_required.contains(&c.connection_id))
+                .all(skipped)
+            {
+                HashSet::new()
+            } else {
+                set
+            }
+        } else {
+            HashSet::new()
+        };
         for (index, candidate) in plan.candidates.iter().enumerate() {
             let candidate_id = routing_candidate_id(index);
+            if sign_in_required.contains(&candidate.connection_id) {
+                eprintln!(
+                    "bridget_routing_connection_sign_in_required connection={} machine={} candidate={candidate_id}",
+                    candidate.connection_id, candidate.machine_id
+                );
+                continue;
+            }
             if unannounced.contains(&(candidate.connection_id.clone(), candidate.model.clone())) {
                 eprintln!(
                     "bridget_routing_model_not_announced connection={} model={} candidate={candidate_id}",
@@ -7197,7 +7227,7 @@ fn project_sender_and_prepare_refusals(task: &Task, view: &mut Value) {
 /// Closed provider diagnostic shared by status and both failure-notice paths.
 /// No raw provider text, account identifier or credential is copied into a notice.
 pub(super) fn provider_error_recovery(error: &str) -> Option<&'static str> {
-    (error == "api_error:oauth_session_expired").then_some("Reconnectez la session Claude sur la machine de cette tâche, avec le compte existant : sa session OAuth a expiré et son renouvellement a échoué. Le code fournisseur api_error est conservé. Cette connexion doit être réauthentifiée ; ce constat ne prouve aucun arrêt global. Conservez la tâche, sa clé et ses fichiers. Ne rejouez pas une tâche failed et ne créez pas de remplacement avant la reconnexion, la confirmation de son arrêt natif et la vérification du dossier. Une suite distincte reste soumise à son autorisation. Les autres travaux autorisés suivent leur propre état.")
+    (error == "api_error:oauth_session_expired").then_some("Reconnectez la session Claude sur la machine de cette tâche, avec le compte existant : sa session OAuth a expiré et son renouvellement a échoué. Le code fournisseur api_error est conservé. Cette connexion doit être réauthentifiée ; ce constat ne prouve aucun arrêt global. Aucun fallback automatique ne relance un tour déjà démarré. Conservez la tâche, sa clé et ses fichiers. Ne rejouez pas une tâche failed et ne créez pas de remplacement avant la reconnexion, la confirmation de son arrêt natif et la vérification du dossier. Une suite distincte sur un autre moteur sain reste possible si elle est autorisée. Les autres travaux autorisés suivent leur propre état.")
 }
 
 fn format_duration_fr(secs: i64) -> String {
@@ -12378,7 +12408,7 @@ fn catalogue_projection177(
     permission: Option<&ParentPermission>,
     verdict_cwd: Option<&Path>,
 ) -> Value {
-    json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"fallback":true,"fallback_max":3,"resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":16,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8})
+    json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":16,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8})
 }
 
 // O(P+O), P entrées locales et O options déclarées. Aucun accès fournisseur,
@@ -12403,6 +12433,7 @@ pub(super) fn catalogue_scope212(
     result["catalogue_guidance"] = json!({
         "next_action":"Pour une auto-délégation distante, choisir les identifiants machine_id, engine et model dans fleet.options. L’admission vérifie ensuite la cible et les droits.",
         "scope":"Les verdicts providers portent seulement sur la machine d’origine. Un refus local ne prouve pas que le programme manque sur un serveur.",
+        "fallback":"features.fallback (local_pre_launch_only) s'applique uniquement à la substitution locale avant lancement (Delegate.fallback), jamais à une relance automatique après échec d'un tour lancé (ex. api_error:oauth_session_expired) ni en délégation distante. En auto-délégation flotte V2, les connexions rapportées sign_in_required (auth=reported_absent) sont écartées avant admission dès qu'un autre candidat admissible existe.",
         "project_resources":"Le placement traduit le dépôt et les racines déclarées ; il ne copie pas les données externes, alias SSH, clés ni accès à un autre hôte. Si la mission exige une ressource déjà disponible sur une machine précise, vérifier ce prérequis et fournir machine_id avant l'admission. Une option de flotte ne prouve pas cet accès.",
         "web":"L'accès web dépend de la politique effective de la mission, pas seulement de la machine. Avec Claude/GLM, discovery limite les outils à Read, Glob et Grep et interdit WebSearch, WebFetch et Bash. Changer de machine ne lève pas cette limite. Pour une recherche web, vérifier les droits hérités et les outils de la connexion avant l'admission ; ne pas demander discovery/commit_view pour obtenir ces outils ni élargir les droits pour contourner un refus. Le catalogue n'atteste pas la disponibilité web d'une connexion.",
         "other_work":"Les autres travaux autorisés suivent leur propre état."
@@ -15241,6 +15272,9 @@ pub(super) fn rejected(
         task.state = "failed".into();
         task.error = Some(reason.chars().take(1024).collect());
         st.delegation_store.save(&task)?;
+        if reason == "api_error:oauth_session_expired" {
+            super::native_provider_catalogue::note_oauth_session_expired(st, &task);
+        }
         return Ok(NativeRejection::NativeFailed);
     }
     let snapshot = st
@@ -15302,6 +15336,9 @@ pub(super) fn rejected(
             return Ok(NativeRejection::NativeFailed);
         }
         return Ok(NativeRejection::QuotaHold);
+    }
+    if reason == "api_error:oauth_session_expired" {
+        super::native_provider_catalogue::note_oauth_session_expired(st, &task);
     }
     let Some(snapshot) = snapshot else {
         fail_quota_task(st, &mut task, reason, unix_timestamp())?;
