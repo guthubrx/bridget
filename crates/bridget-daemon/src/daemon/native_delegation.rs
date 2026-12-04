@@ -2684,13 +2684,7 @@ fn observe_routing_candidates_for_project(
             .filter_map(|fact| serde_json::from_str::<Value>(&fact.summary).ok())
             .find(|quota| quota["launch_blocked"] == true)
         {
-            format!(
-                "provider_quota_exhausted:{}",
-                json!({
-                    "message":"Le quota d’une connexion compatible est épuisé ; aucune autre cible n’est disponible.",
-                    "detail":{"resets_at":quota["resets_at"]},
-                })
-            )
+            provider_quota_exhausted_refusal(&quota, &plan.decision_notes)
         } else {
             "routing_candidate_unavailable".into()
         });
@@ -2698,6 +2692,41 @@ fn observe_routing_candidates_for_project(
     let now = unix_timestamp();
     let yield_ctx = build_routing_yield_context(state, request, plan, now);
     score_routing_candidates_with_yield(request, plan, &host, now, yield_ctx.as_ref())
+}
+
+fn provider_quota_exhausted_refusal(quota: &Value, decision_notes: &[String]) -> String {
+    let worker_rejected: Vec<Value> = decision_notes
+        .iter()
+        .filter_map(|note| serde_json::from_str::<Value>(note).ok())
+        .filter(|note| {
+            note["event"] == "routing_probe_refused"
+                && note["kind"] == "candidate"
+                && note["code"] == "capability_unavailable"
+        })
+        .map(|note| {
+            json!({
+                "candidate_id": note["candidate_id"],
+                "machine_id": note["machine_id"],
+                "code": note["code"],
+            })
+        })
+        .collect();
+    let message = if worker_rejected.is_empty() {
+        "Le quota d’une connexion compatible est épuisé ; aucune autre cible n’est disponible."
+    } else {
+        "Le quota d’une connexion compatible est épuisé et au moins une autre connexion déclarée sur le maître a été écartée par le worker cible (capability_unavailable : vérifier la synchronisation du registre --registry-file du worker)."
+    };
+    let mut detail = json!({"resets_at": quota["resets_at"]});
+    if !worker_rejected.is_empty() {
+        detail["worker_rejected_candidates"] = json!(worker_rejected);
+    }
+    format!(
+        "provider_quota_exhausted:{}",
+        json!({
+            "message": message,
+            "detail": detail,
+        })
+    )
 }
 
 /// Contexte léger d'arbitrage multi-comptes (Lot 2) et paliers qualité (Lot 3).
