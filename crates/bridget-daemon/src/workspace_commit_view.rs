@@ -1094,10 +1094,56 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
+fn fstype_name_supports_exec_bit(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "exfat" | "msdos" | "vfat" | "ntfs" | "ntfs3"
+    )
+}
+
+/// Indique si le système de fichiers de ce descripteur conserve réellement les
+/// bits exécutables POSIX par fichier (`0o111`). Sur ExFAT/FAT/NTFS sans droits
+/// POSIX par fichier, tous les fichiers héritent du mode de montage (ex. `0700`) :
+/// le contenu SHA-1 et la taille restent audités intégralement, seul le bit `0o111`
+/// ne peut pas distinguer `100644` de `100755`. Fail-closed (`true`) en cas d'erreur.
+fn fs_supports_exec_bit(file: &fs::File) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `file` est un descripteur valide et `stat` est un tampon alloué de taille `libc::statfs`.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return true;
+        }
+        // SAFETY: `fstatfs` a retourné 0 et initialisé la structure `libc::statfs` (chaîne C terminée par NUL).
+        let stat = unsafe { stat.assume_init() };
+        let fstype = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+        fstype_name_supports_exec_bit(&fstype.to_string_lossy())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `file` est un descripteur valide et `stat` est un tampon alloué de taille `libc::statfs`.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return true;
+        }
+        // SAFETY: `fstatfs` a retourné 0 et initialisé la structure `libc::statfs`.
+        let stat = unsafe { stat.assume_init() };
+        let ftype = stat.f_type as u64;
+        // EXFAT_SUPER_MAGIC | MSDOS_SUPER_MAGIC | NTFS_SB_MAGIC | NTFS3_SUPER_MAGIC
+        !matches!(ftype, 0x2011_BAB0 | 0x4d44 | 0x5346_544e | 0x7366_746e)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = file;
+        true
+    }
+}
+
 fn check_file(
     entry: &Entry,
     parent: &Directory,
     name: &str,
+    check_exec_bit: bool,
     deadline: Instant,
 ) -> Result<(), String> {
     let mut hash = blob_hash(entry.bytes);
@@ -1112,7 +1158,8 @@ fn check_file(
         let metadata = file.metadata().map_err(compact::io_failure)?;
         if !metadata.is_file()
             || metadata.len() != entry.bytes
-            || (metadata.permissions().mode() & 0o111 != 0) != (entry.mode == "100755")
+            || (check_exec_bit
+                && (metadata.permissions().mode() & 0o111 != 0) != (entry.mode == "100755"))
         {
             return Err(refusal("view_integrity_failed"));
         }
@@ -1155,6 +1202,7 @@ fn audit_inventory(manifest: &Manifest, root: &Path) -> Result<Audit, String> {
     }
     let deadline = Instant::now() + DEADLINE;
     let anchor = Directory::open(root)?;
+    let check_exec_bit = fs_supports_exec_bit(&anchor.0);
     let links = observed_links(&anchor, manifest, deadline)?;
     let expected_notice = notice(manifest, &links)?;
     let entries = manifest
@@ -1262,7 +1310,7 @@ fn audit_inventory(manifest: &Manifest, root: &Path) -> Result<Audit, String> {
             audited_bytes = audited_bytes
                 .checked_add(entry.bytes)
                 .ok_or_else(|| refusal("byte_count_overflow"))?;
-            check_file(entry, directory, &name, deadline)?;
+            check_file(entry, directory, &name, check_exec_bit, deadline)?;
         } else {
             return Err(refusal("view_integrity_failed"));
         }
@@ -1330,7 +1378,8 @@ pub(super) fn materialize(
     file.sync_all().map_err(compact::io_failure)?;
     parent.0.sync_all().map_err(compact::io_failure)?;
     objects.stop()?;
-    check_file(entry, &parent, &name, Instant::now() + DEADLINE)?;
+    let check_exec_bit = fs_supports_exec_bit(&root.0);
+    check_file(entry, &parent, &name, check_exec_bit, Instant::now() + DEADLINE)?;
     Ok(true)
 }
 

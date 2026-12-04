@@ -2412,3 +2412,50 @@ fn commit_view_audit_accepts_readonly_brief_refs_and_rejects_symlink_inside_brie
         "un lien symbolique dans .bridget-brief-refs doit échouer l'audit"
     );
 }
+
+#[test]
+fn spec412r_commit_view_exec_bit_policy_distinguishes_exfat_from_posix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert!(!fstype_name_supports_exec_bit("exfat"));
+    assert!(!fstype_name_supports_exec_bit("ExFAT"));
+    assert!(!fstype_name_supports_exec_bit("msdos"));
+    assert!(!fstype_name_supports_exec_bit("vfat"));
+    assert!(!fstype_name_supports_exec_bit("ntfs"));
+    assert!(fstype_name_supports_exec_bit("apfs"));
+    assert!(fstype_name_supports_exec_bit("ext4"));
+    assert!(fstype_name_supports_exec_bit("tmpfs"));
+
+    let f = Fixture::new();
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let manifest = plan(&f.repo, &head).expect("plan valide");
+    let destination = f.root.join("view-exfat-check");
+    export(&f.repo, &manifest, &destination).expect("export valide");
+
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|e| e.selected && e.mode == "100644" && !e.path.contains('/'))
+        .expect("fichier regulier racine attendu");
+    let file_path = destination.join(&entry.path);
+    // Simuler un montage ExFAT qui impose 0700 sur un fichier 100644.
+    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let dir = Directory::open(&destination).unwrap();
+    // 1) Sur un volume POSIX (check_exec_bit=true), un bit executable inattendu reste refuse.
+    assert!(
+        check_file(entry, &dir, &entry.path, true, Instant::now() + DEADLINE)
+            .unwrap_err()
+            .contains("view_integrity_failed")
+    );
+    // 2) Sur un volume sans bits POSIX par fichier (check_exec_bit=false), le SHA-1 exact passe.
+    check_file(entry, &dir, &entry.path, false, Instant::now() + DEADLINE)
+        .expect("contenu SHA-1 intact doit passer sans bit POSIX");
+    // 3) Meme avec check_exec_bit=false, toute alteration de contenu reste refusee.
+    fs::write(&file_path, b"altered").unwrap();
+    assert!(
+        check_file(entry, &dir, &entry.path, false, Instant::now() + DEADLINE)
+            .unwrap_err()
+            .contains("view_integrity_failed")
+    );
+}
