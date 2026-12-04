@@ -3295,6 +3295,29 @@ pub(crate) async fn route_api_accounts_switch(
     }
 }
 
+/// Résout le chemin réel du `--registry-file` du worker d'une machine donnée,
+/// distinct du registre maître `/home/moi/.cache/bridget-core/agents.json`.
+pub(crate) fn worker_registry_path_for_machine(
+    machine: &str,
+    home_prefix: &str,
+    src_registry_path: &str,
+) -> String {
+    if machine == FEDERATION_MASTER {
+        return format!("{home_prefix}/.config/bridget/agents.json");
+    }
+    if machine == "monordinateur" {
+        return "/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json".to_string();
+    }
+    let trimmed = src_registry_path.trim();
+    if !trimmed.is_empty()
+        && trimmed != MASTER_REGISTRY_PATH
+        && !trimmed.ends_with("/.cache/bridget-core/agents.json")
+    {
+        return trimmed.to_string();
+    }
+    format!("{home_prefix}/.config/bridget/agents.json")
+}
+
 pub(crate) async fn route_api_accounts_prepare_fleet(
     State(state): State<ConsoleState>,
     headers: HeaderMap,
@@ -3372,18 +3395,12 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
             }
             match run_bridget_accounts_on_host(FEDERATION_MASTER, &local_machine, &master_args) {
                 Ok(mres) => {
-                    // 2. Si machine worker distincte du maître, créer le dossier isolé et enregistrer l'agent_type dans son registre worker.
-                    if machine != FEDERATION_MASTER {
-                        let worker_reg = if !src.registry_path.is_empty()
-                            && src.registry_path != MASTER_REGISTRY_PATH
-                        {
-                            src.registry_path.clone()
-                        } else if machine == "monordinateur" {
-                            "/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json"
-                                .to_string()
-                        } else {
-                            format!("{home_prefix}/.config/bridget/agents.json")
-                        };
+                    // 2. Synchroniser aussi le registre `--registry-file` du worker de la machine
+                    //    cible (y compris sur `cartae`, dont le worker lit `~/.config/bridget/agents.json`
+                    //    et non `~/.cache/bridget-core/agents.json`).
+                    let worker_reg =
+                        worker_registry_path_for_machine(machine, home_prefix, &src.registry_path);
+                    if worker_reg != MASTER_REGISTRY_PATH {
                         let worker_args = vec![
                             "prepare-slot".to_string(),
                             "--slot".to_string(),

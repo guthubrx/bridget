@@ -432,3 +432,39 @@ fn spec320_describe_and_remove_ssh_config_host_multi_alias_with_backup() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn worker_registry_path_for_machine_couvre_cartae_monordinateur_et_distant() {
+    assert_eq!(
+        crate::console_admin::worker_registry_path_for_machine(
+            "cartae",
+            "/home/moi",
+            "/home/moi/.cache/bridget-core/agents.json"
+        ),
+        "/home/moi/.config/bridget/agents.json"
+    );
+    assert_eq!(
+        crate::console_admin::worker_registry_path_for_machine(
+            "monordinateur",
+            "/Users/moi",
+            "/Users/moi/.cache/bridget-core/agents.json"
+        ),
+        "/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json"
+    );
+    assert_eq!(
+        crate::console_admin::worker_registry_path_for_machine(
+            "macbook-m1",
+            "/Users/moi",
+            "/Users/moi/.config/bridget/worker-macbook-m1-agents.json"
+        ),
+        "/Users/moi/.config/bridget/worker-macbook-m1-agents.json"
+    );
+    assert_eq!(
+        crate::console_admin::worker_registry_path_for_machine(
+            "ines",
+            "/home/moi",
+            "/home/moi/.cache/bridget-core/agents.json"
+        ),
+        "/home/moi/.config/bridget/agents.json"
+    );
+}

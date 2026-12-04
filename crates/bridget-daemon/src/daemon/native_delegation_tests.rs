@@ -29841,3 +29841,47 @@ fn cross_host_brief_file_warnings_flags_out_of_repo_file_and_skips_in_repo_or_lo
             .contains("machine_id=\"monordinateur\"")
     );
 }
+
+#[test]
+fn provider_quota_exhausted_refusal_signale_desync_registre_worker() {
+    let quota = json!({"launch_blocked": true, "resets_at": 1_796_709_998_i64});
+    let plain = provider_quota_exhausted_refusal(&quota, &[]);
+    let plain_payload: Value =
+        serde_json::from_str(plain.strip_prefix("provider_quota_exhausted:").unwrap()).unwrap();
+    assert_eq!(plain_payload["detail"]["resets_at"], 1_796_709_998_i64);
+    assert!(plain_payload["detail"].get("worker_rejected_candidates").is_none());
+
+    let notes = vec![
+        json!({
+            "event": "routing_probe_refused",
+            "candidate_id": "c002",
+            "kind": "candidate",
+            "code": "capability_unavailable",
+            "machine_id": "cartae",
+        })
+        .to_string(),
+    ];
+    let with_desync = provider_quota_exhausted_refusal(&quota, &notes);
+    let desync_payload: Value =
+        serde_json::from_str(with_desync.strip_prefix("provider_quota_exhausted:").unwrap())
+            .unwrap();
+    assert!(
+        desync_payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("capability_unavailable")
+            && desync_payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("--registry-file"),
+        "{desync_payload}"
+    );
+    assert_eq!(
+        desync_payload["detail"]["worker_rejected_candidates"][0]["candidate_id"],
+        "c002"
+    );
+    assert_eq!(
+        desync_payload["detail"]["worker_rejected_candidates"][0]["machine_id"],
+        "cartae"
+    );
+}
