@@ -96,5 +96,21 @@ class IncidentPreflightTests(unittest.TestCase):
             self.assertEqual(r2["occurrences"], 2)
 
 
+    def test_filters_transient_reconnect_when_recovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = preflight.evaluate_incident(
+                project="/Users/moi/Nextcloud/10.Scripts/73.parix",
+                code="permission_attestation_unavailable:origin_binding_unavailable",
+                action="bridget_auto_delegate",
+                summary="Refus transitoire recupere 45 s plus tard",
+                build_id="cc3ec0e8f1a9",
+                recovered=True,
+                cache_path=Path(tmp) / "cache.json",
+                now=1_800_000_000,
+            )
+            self.assertEqual(res["verdict"], "false_positive")
+            self.assertEqual(res["reason"], "transient_reconnect_recovered")
+
+
 if __name__ == "__main__":
     unittest.main()

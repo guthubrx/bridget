@@ -36,6 +36,12 @@ DEFAULT_BUSY_WAIT_SECS = 1800
 ACTIVE_BUSY_STATES = {"busy", "working", "running", "in_turn", "streaming"}
 IN_FLIGHT_TOKENS = ("in_flight", "dispatching", "delivery_delay", "message_lent", "pending_delivery")
 QUEUE_EMPTY_TOKENS = ("queue_empty", "entries_empty", "bare_client", "file_vide")
+TRANSIENT_RECONNECT_TOKENS = (
+    "origin_binding_unavailable",
+    "origin_worker_unavailable",
+    "origin_proof_unavailable",
+    "permission_attestation_unavailable",
+)
 
 SECRET_PATTERNS = (
     re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
@@ -189,6 +195,7 @@ def evaluate_incident(
     summary: str,
     build_id: str,
     blocking: bool = False,
+    recovered: bool = False,
     reporter: str | None = None,
     task_id: str | None = None,
     graph_id: str | None = None,
@@ -244,6 +251,19 @@ def evaluate_incident(
                 "(BareClient) est le filtrage de confidentialite R5 attendu."
             ),
             "next_action": "Ne pas signaler ; lire la file depuis une session d'agent attestee si necessaire.",
+            "dedup_key": f"{norm_code}@{build_id}",
+        }
+
+    # 2b. Faux positif : refus transitoire d'attestation pendant un redemarrage/reconnexion deja recupere.
+    if recovered and any(tok in norm_code for tok in TRANSIENT_RECONNECT_TOKENS):
+        return {
+            "verdict": "false_positive",
+            "reason": "transient_reconnect_recovered",
+            "explanation": (
+                "Un refus temporaire d'attestation d'origine qui disparait au rejeu strict "
+                "correspond a une fenetre normale de reconnexion ou de deploiement du daemon."
+            ),
+            "next_action": "Ne pas signaler un episode isole deja recupere ; signaler uniquement si le refus persiste apres retour du lien.",
             "dedup_key": f"{norm_code}@{build_id}",
         }
 
@@ -365,6 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--in-flight-secs", type=int, default=None, help="Duree d'attente en secondes")
     parser.add_argument("--caller-kind", default=None, help="Type d'appelant (ex. bare_client, agent)")
     parser.add_argument("--blocking", action="store_true", help="Indique un blocage actif du travail en cours")
+    parser.add_argument("--recovered", action="store_true", help="Indique qu'un rejeu strict a deja reussi juste apres")
     parser.add_argument("--incidents-db", type=Path, default=None, help="Base locale incidents.db (prioritaire)")
     parser.add_argument("--master", default="cartae", help="Alias SSH du maitre pour consulter incidents.db (vide pour local seul)")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE)
@@ -386,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         summary=args.summary,
         build_id=build_id,
         blocking=args.blocking,
+        recovered=args.recovered,
         reporter=args.reporter,
         task_id=args.task_id,
         graph_id=args.graph_id,
