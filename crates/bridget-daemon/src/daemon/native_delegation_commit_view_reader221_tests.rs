@@ -1366,3 +1366,101 @@ fn spec354_commit_view_conservation_backoff_progression() {
     assert_eq!(conservation_backoff_delay(5), Duration::from_secs(300));
     assert_eq!(conservation_backoff_delay(99), Duration::from_secs(300));
 }
+
+#[test]
+fn spec412s_commit_view_prepare_refusal_before_start_marks_failed_and_enables_conservation() {
+    use crate::delegation::ViewBinding;
+    use bridget_transport::protocol::{CommitViewFailure as V, WorkerCommandIdentity, WorkerRefusal};
+
+    let (state, config, mut task, _) = super::tests::remote162_capture_fixture();
+    let state = Arc::new(Mutex::new(state));
+    let worker = remote_worker_identity(task.remote_placement.as_ref().unwrap());
+    let command = WorkerCommandIdentity {
+        command_id: task.task_id.clone(),
+        task_id: task.task_id.clone(),
+        instance_id: String::new(),
+        generation: 0,
+    };
+    let binding = ViewBinding {
+        worker: worker.clone(),
+        command: command.clone(),
+        prepare_digest: "b".repeat(64),
+    };
+    task.state = "queued".into();
+    task.launch_issued_at = None;
+    task.mission_issued_at = None;
+    task.child_instance = None;
+    task.workspace = None;
+    task.workspace_report_mission = None;
+    task.commit_view_prepare = Some(binding.clone());
+    task.guarded = false;
+    task.guard_released = false;
+    task.cleanup_done = false;
+    task.failure_sent = false;
+    task.completed_at = None;
+    state.lock().unwrap().delegation_store.save(&task).unwrap();
+
+    // 1) Refus avant démarrage : remote_admission_outcome passe en failed et débloque la conservation native.
+    let code = workspace_preparation::view_error_code(
+        WorkerRefusal::WorkspacePrepareFailed,
+        V::LinkOutsideView,
+    );
+    let view = remote_admission_outcome(&state, &task.task_id, Err(code)).unwrap();
+    assert_eq!(view["status"], "failed");
+    assert_eq!(view["work_state"], "failed");
+    assert_eq!(
+        view["detail"]["commit_view_failure"]["cause"],
+        "link_outside_view"
+    );
+    assert_eq!(
+        view["detail"]["commit_view_preparation"]["publication"],
+        "not_attested"
+    );
+    assert!(
+        !view["detail"]["commit_view_preparation"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("Attendre la fin de cette préparation"),
+        "{view}"
+    );
+    let saved = state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .get(&task.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.state, "failed");
+    assert!(saved.completed_at.is_some());
+    assert!(saved.failure_sent);
+    assert!(!saved.cleanup_done);
+    assert!(super::super::commit_view_conservation_matches(
+        &saved,
+        &worker,
+        &command,
+        &binding.prepare_digest
+    ));
+
+    // Rejeu idempotent : ne remplace pas l'erreur d'origine.
+    let replay =
+        remote_admission_outcome(&state, &task.task_id, Err("permission_changed".into())).unwrap();
+    assert_eq!(replay["error"], view["error"]);
+    assert_eq!(replay["status"], "failed");
+
+    // 2) Ancienne tâche déjà enregistrée en `queued` avec erreur commit_view : `work_state` vaut `failed`.
+    let mut legacy = saved.clone();
+    legacy.state = "queued".into();
+    legacy.completed_at = None;
+    let legacy_view = task_view(&legacy, None, true);
+    assert_eq!(legacy_view["work_state"], "failed");
+    assert!(
+        !legacy_view["detail"]["commit_view_preparation"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("Attendre la fin de cette préparation"),
+        "{legacy_view}"
+    );
+
+    drop(state);
+    super::tests::cleanup(&config);
+}

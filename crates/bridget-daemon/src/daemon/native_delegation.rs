@@ -7608,6 +7608,7 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         && task.mission_issued_at.is_none()
         && task.error.as_deref().is_some_and(|error| {
             error.starts_with(workspace_preparation::REMOTE_WORKSPACE_PREPARE_PREFIX)
+                || error.starts_with(workspace_preparation::REMOTE_COMMIT_VIEW_PREPARE_PREFIX)
         });
     let result_reservation_failed = task.mission_issued_at.is_none()
         && task
@@ -8214,7 +8215,7 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "message":"La publication du dossier de cette tâche n'est pas attestée ; cela ne prouve pas son absence.",
             "next_action":if task.cleanup_done {
                 "Conserver les fichiers et preuves privées. La conservation native est confirmée, mais aucun rapport de fichiers n'autorise leur retrait. Faire inspecter cette liaison sur le serveur avant toute suppression. Les autres travaux autorisés suivent leur propre état."
-            } else if task.terminal() || task.state=="cancelling" {
+            } else if task.terminal() || task.state=="cancelling" || preparation_failed {
                 "Conserver cette tâche, sa clé et ses preuves. Faire clôturer la préparation par son propriétaire puis attendre la confirmation native. Une annulation déjà demandée ne prouve pas l'arrêt ; ne pas créer de remplacement d'issue inconnue. Si la preuve manque, demander au responsable Bridget une inspection ciblée de ce bootstrap. Les autres travaux autorisés suivent leur propre état."
             } else {
                 "Attendre la fin de cette préparation et relire la même tâche. Ne pas créer de demande concurrente pour le même travail. Les autres travaux autorisés suivent leur propre état."
@@ -10962,8 +10963,18 @@ fn remote_admission_outcome(
     {
         // L’admission et la clé sont déjà durables. Rendre leur reçu avec
         // l’erreur de démarrage, comme au rejeu ; aucun nouveau lancement.
-        if remote_spawn_quota_limit(&code).is_some() {
+        let commit_view_failed = code.starts_with("remote_commit_view_prepare:");
+        if remote_spawn_quota_limit(&code).is_some() || commit_view_failed {
             task.state = "failed".into();
+            if task.completed_at.is_none() {
+                task.completed_at = Some(unix_timestamp());
+            }
+            if commit_view_failed {
+                // L'appelant reçoit déjà ce refus directement dans le reçu synchrone
+                // d'admission : éviter un second avis asynchrone redondant tout en
+                // laissant la boucle de maintenance clôturer la conservation native.
+                task.failure_sent = true;
+            }
         }
         task.error = Some(format!("remote_start_failed:{code}"));
         st.delegation_store.save(&task)?;
