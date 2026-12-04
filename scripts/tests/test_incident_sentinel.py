@@ -249,6 +249,54 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(rep2["wake_count"], 0)
             self.assertEqual(rep2["suppressed_count"], 3)
 
+    def test_native_result_uses_completed_at_not_task_created_at(self) -> None:
+        now = 1_796_397_100
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "bridget.db"
+            con = create_fixture_db(db)
+            con.row_factory = sqlite3.Row
+            # Tache longue creee il y a 18 min, terminee il y a 27 s : PAS bloquee
+            con.execute(
+                "INSERT INTO native_delegations VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "1d95ac8d-2839-4254-ba7f-d746cc161bf2",
+                    "inst-1",
+                    "req-long",
+                    b"{}",
+                    json.dumps(
+                        {
+                            "state": "result_available",
+                            "created_at": now - 1126,
+                            "completed_at": now - 27,
+                            "updated_at": now - 27,
+                        }
+                    ),
+                    "c46498a6cdcc",
+                ),
+            )
+            con.execute(
+                "INSERT INTO idempotency_records VALUES ('sc', 'send', ?, ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
+                ("native-result-1d95ac8d-2839-4254-ba7f-d746cc161bf2", b"x", now - 1126, now + 3600),
+            )
+            con.execute(
+                "INSERT INTO send_deliveries (delivery_id, issuer_scope, operation_kind, idempotency_key, "
+                "recipient_instance_id, delivery_generation, phase, expires_at, message_bytes, recipient_agent) "
+                "VALUES ('del-fresh-result', 'sc', 'send', ?, 'ri1', 1, 'dispatching', ?, ?, 'agent-idle')",
+                ("native-result-1d95ac8d-2839-4254-ba7f-d746cc161bf2", now + 3600, b"{}"),
+            )
+            con.execute(
+                "INSERT INTO agent_tracking VALUES ('agent-idle', ?)",
+                (json.dumps({"display_name": "Sentinelles 3D", "state": "connected"}),),
+            )
+            con.commit()
+            self.assertEqual(sentinel.detect_stuck_dispatching(con, now=now), [])
+
+            # Meme tache si toujours en dispatching 16 min APRES completed_at : bien detectee
+            anomalies = sentinel.detect_stuck_dispatching(con, now=now + 950)
+            self.assertEqual(len(anomalies), 1)
+            self.assertEqual(anomalies[0]["key"], "stuck_dispatching:agent-idle")
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

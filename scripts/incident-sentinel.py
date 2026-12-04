@@ -259,6 +259,37 @@ def detect_prepare_failures(
     return anomalies
 
 
+def _native_delivery_enqueued_at(
+    con: sqlite3.Connection,
+    idempotency_key: str,
+    issued_at: int,
+    has_delegations: bool,
+) -> int:
+    """Pour native-result-* / native-failure-*, issued_at est la creation de la tache, pas sa fin."""
+    if not has_delegations:
+        return issued_at
+    task_id = None
+    for prefix in ("native-result-", "native-failure-"):
+        if idempotency_key.startswith(prefix):
+            task_id = idempotency_key[len(prefix) :].strip()
+            break
+    if not task_id:
+        return issued_at
+    row = con.execute(
+        "SELECT payload FROM native_delegations WHERE task_id = ? LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if not row or not row["payload"]:
+        return issued_at
+    try:
+        payload = json.loads(row["payload"])
+    except (TypeError, json.JSONDecodeError):
+        return issued_at
+    completed_at = int(payload.get("completed_at") or 0)
+    updated_at = int(payload.get("updated_at") or 0)
+    return max(issued_at, completed_at, updated_at)
+
+
 def detect_stuck_dispatching(
     con: sqlite3.Connection,
     now: int,
@@ -273,12 +304,14 @@ def detect_stuck_dispatching(
     ):
         return []
 
+    has_delegations = table_exists(con, "native_delegations")
     cutoff = now - stuck_secs
     oldest = now - max_age_secs
     rows = con.execute(
         """
         SELECT
             d.delivery_id,
+            d.idempotency_key,
             d.recipient_agent,
             d.turn_gate,
             i.issued_at,
@@ -301,6 +334,15 @@ def detect_stuck_dispatching(
 
     grouped: dict[str, dict[str, Any]] = {}
     for row in rows:
+        enqueued_at = _native_delivery_enqueued_at(
+            con,
+            str(row["idempotency_key"] or ""),
+            int(row["issued_at"]),
+            has_delegations,
+        )
+        if enqueued_at > cutoff or enqueued_at < oldest:
+            continue
+
         agent_state = "unknown"
         display_name = str(row["recipient_agent"])
         if row["snapshot"]:
@@ -316,7 +358,7 @@ def detect_stuck_dispatching(
             continue
 
         recipient = str(row["recipient_agent"])
-        age_secs = max(0, now - int(row["issued_at"]))
+        age_secs = max(0, now - enqueued_at)
         bucket = grouped.setdefault(
             recipient,
             {
