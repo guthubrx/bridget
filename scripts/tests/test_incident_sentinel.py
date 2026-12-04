@@ -221,6 +221,17 @@ class IncidentSentinelTests(unittest.TestCase):
                 "INSERT INTO agent_tracking VALUES ('agent-idle', ?)",
                 (json.dumps({"display_name": "AgentIdle", "state": "connected"}),),
             )
+            # 1 livraison ancienne (> 24 h) vers un agent inconnu/arrete (ne doit PAS alerter)
+            con.execute(
+                "INSERT INTO idempotency_records VALUES ('sc3', 'send', 'k-old-dead', ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
+                (b"x", now - 5 * 86400, now + 3600),
+            )
+            con.execute(
+                "INSERT INTO send_deliveries (delivery_id, issuer_scope, operation_kind, idempotency_key, "
+                "recipient_instance_id, delivery_generation, phase, expires_at, message_bytes, recipient_agent) "
+                "VALUES ('del-old', 'sc3', 'send', 'k-old-dead', 'ri3', 1, 'dispatching', ?, ?, 'agent-gone')",
+                (now + 3600, b"{}"),
+            )
             con.commit()
             con.close()
 
