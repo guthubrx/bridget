@@ -2412,6 +2412,14 @@ fn graph_failure(code: &str, message: &str) -> Value {
     })
 }
 
+fn graph_terminal_notice_intent(state: &str) -> Option<bridget_core::MessageIntent> {
+    if state == "cancelled" {
+        Some(bridget_core::MessageIntent::StoreOnly)
+    } else {
+        None
+    }
+}
+
 fn format_graph_summary_message(graph: &NativeGraphRecord) -> String {
     let title = graph
         .title
@@ -7908,6 +7916,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     );
                     notice.id = format!("{prefix}-{}", graph.graph_id);
                     notice.origin = Some(bridget_core::MessageOrigin::System);
+                    // Une annulation explicite (Stop / Esc humain ou bridget_graph_cancel)
+                    // reste consignée dans le journal sans réveiller le fil parent, pour
+                    // éviter toute collision avec le message suivant de l'utilisateur et
+                    // tout blocage dans la file interne T3. Les succès et vrais échecs
+                    // conservent leur réveil normal.
+                    notice.intent = graph_terminal_notice_intent(&graph.state);
                     let outcome = super::native_delegation::send_as(
                         &mut st,
                         &graph.owner,
@@ -13264,5 +13278,15 @@ mod tests {
                 .unwrap_or("")
                 .starts_with("convergence_gate_unavailable:")
         );
+    }
+
+    #[test]
+    fn cancelled_graph_notice_is_store_only_without_waking_parent() {
+        assert_eq!(
+            graph_terminal_notice_intent("cancelled"),
+            Some(bridget_core::MessageIntent::StoreOnly)
+        );
+        assert_eq!(graph_terminal_notice_intent("completed"), None);
+        assert_eq!(graph_terminal_notice_intent("failed"), None);
     }
 }
