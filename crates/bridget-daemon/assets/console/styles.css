@@ -397,8 +397,8 @@ code, .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, mon
 .u-vhead-l { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .u-vname { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 650; }
 .u-vmeta { font-size: 12px; color: var(--muted); }
-.u-row { display: grid; grid-template-columns: minmax(210px, 1fr) minmax(340px, 2fr) minmax(95px, 0.45fr) auto; gap: 14px; align-items: center; padding: 11px 8px; border-bottom: 1px solid var(--border); border-left: 3px solid transparent; border-radius: 6px; }
-.u-row.is-active { background: var(--accent-soft); border-left-color: var(--accent); }
+.u-row { display: grid; grid-template-columns: minmax(210px, 1fr) minmax(340px, 2fr) minmax(95px, 0.45fr) auto; gap: 14px; align-items: center; padding: 11px 8px; border-bottom: 1px solid var(--border); border-left: 2px solid transparent; border-radius: 0; }
+.u-row.is-active { background: var(--accent-soft); border-left-color: var(--accent-hover); }
 .u-row:last-child { border-bottom: 0; padding-bottom: 8px; }
 .u-who { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .u-email { font-weight: 600; font-size: 13px; word-break: break-word; }
