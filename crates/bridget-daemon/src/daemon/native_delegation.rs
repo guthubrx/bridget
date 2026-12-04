@@ -7443,6 +7443,11 @@ pub(super) fn factual_summary(task: &Task, result_bytes: Option<usize>) -> Value
             )
         }
     } else {
+        if let Some(w) = remote_shared_workspace_warning(task)
+            && let Some(msg) = w.get("message").and_then(Value::as_str)
+        {
+            warnings.push(msg.to_string());
+        }
         (
             json!({
                 "strategy": "shared",
@@ -7571,6 +7576,36 @@ fn cross_host_brief_file_warnings(
     warnings
 }
 
+fn remote_shared_workspace_warning(task: &Task) -> Option<Value> {
+    if task.workspace.is_some() {
+        return None;
+    }
+    let placement = task.remote_placement.as_ref()?;
+    let origin = placement.origin_host.trim();
+    let exec = placement.machine_id.trim();
+    if origin.is_empty() || exec.is_empty() {
+        return None;
+    }
+    let origin_lower = origin.to_ascii_lowercase();
+    let exec_lower = exec.to_ascii_lowercase();
+    let origin_short = origin_lower.split('.').next().unwrap_or("");
+    let exec_short = exec_lower.split('.').next().unwrap_or("");
+    if origin_lower == exec_lower || (!origin_short.is_empty() && origin_short == exec_short) {
+        return None;
+    }
+    Some(json!({
+        "code": "remote_shared_omits_uncommitted_changes",
+        "origin_host": origin,
+        "execution_machine_id": exec,
+        "message": format!(
+            "Placement distant en mode shared ({exec} != {origin}) : les modifications locales non commitées et fichiers non suivis de {origin} ne sont pas présents sur la machine d'exécution."
+        ),
+        "action": format!(
+            "Pour inspecter des modifications non commitées, épinglez machine_id=\"{origin}\" ou committez vos changements puis déléguez avec workspace.strategy=\"commit_view\" et expected_base_commit."
+        ),
+    }))
+}
+
 fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
     let (agent_type, model, effort, posture, brief) = match &task.request {
         NativeDelegationRequest::Delegate {
@@ -7651,6 +7686,9 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         cross_host_brief_file_warnings(brief, task.remote_placement.as_ref());
     if !brief_ref_warnings.is_empty() {
         view["brief_reference_warnings"] = Value::Array(brief_ref_warnings);
+    }
+    if let Some(ws_warn) = remote_shared_workspace_warning(task) {
+        view["workspace_warnings"] = json!([ws_warn]);
     }
     let release_unconfirmed = task.projected_error().is_some_and(|error| {
         error.starts_with("remote_start_failed:remote_release:")

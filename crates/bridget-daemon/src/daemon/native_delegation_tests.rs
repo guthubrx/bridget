@@ -29319,6 +29319,39 @@ fn spec340_factual_summary_projects_authoritative_execution_git_and_warnings() {
         shared_view["factual_summary"]["git"]["report_status"],
         "not_applicable"
     );
+    assert!(shared_view.get("workspace_warnings").is_none());
+
+    // 5. Dossier partagé placé sur un hôte distant → avertissement explicite d'omission des changements non commités.
+    task.remote_placement = Some(bridget_transport::protocol::RemotePlacement {
+        machine_id: "macbook-m1".into(),
+        worker_id: "worker-macbook-m1".into(),
+        provisioning_revision: 1,
+        project_id: "auto-revue".into(),
+        mapping_revision: 1,
+        origin_host: "monordinateur".into(),
+        origin_cwd: "/Volumes/8TB2/revue".into(),
+        source_root_identity: "mirror.git".into(),
+        relative_cwd: ".".into(),
+        execution_cwd: "/Users/moi/.local/share/bridget-projects/auto-revue/repository".into(),
+        base_commit: Some("7c183dbfecc94a037cc8e3aa29373ab061e92308".into()),
+        definition_digest: "d".into(),
+        permission_digest: "p".into(),
+    });
+    let remote_shared = task_view(&task, None, true);
+    assert_eq!(
+        remote_shared["workspace_warnings"][0]["code"],
+        "remote_shared_omits_uncommitted_changes"
+    );
+    assert!(
+        remote_shared["factual_summary"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w
+                .as_str()
+                .unwrap()
+                .contains("modifications locales non commitées"))
+    );
     cleanup(&config);
 }
 
