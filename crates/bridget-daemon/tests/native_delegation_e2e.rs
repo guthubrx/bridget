@@ -180,7 +180,7 @@ impl Fixture {
             support::private_write(
                 &root.join("provider/.claude/settings.json"),
                 serde_json::to_vec(&json!({"permissions":{
-                    "defaultMode":if complete152 { "bypassPermissions" } else { "plan" },
+                    "defaultMode":if complete152 { "bypassPermissions" } else { "dontAsk" },
                     "deny":["Bash","Edit","Write","NotebookEdit","WebFetch","WebSearch"]
                 }}))
                 .unwrap(),
@@ -561,7 +561,7 @@ if initialized:
           "session_id": args[args.index("--resume") + 1]})
 for line in sys.stdin:"#;
     let permissions = r#"mode = args[args.index("--permission-mode") + 1]
-assert mode == "plan"
+assert mode == "dontAsk"
 denied = {"Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"}
 profile = os.environ["CLAUDE_CONFIG_DIR"]
 with open(os.path.join(profile, "settings.json"), encoding="utf-8") as settings_file:
@@ -578,13 +578,13 @@ if "--restricted" not in args:
     assert denied.issubset(set(args[args.index("--disallowedTools") + 1].split(",")))"#;
     let permissions = if complete152 {
         permissions
-            .replacen("assert mode == \"plan\"", "assert mode == (\"plan\" if \"--tools\" in args else \"bypassPermissions\")", 1)
+            .replacen("assert mode == \"dontAsk\"", "assert mode == (\"dontAsk\" if \"--tools\" in args else \"bypassPermissions\")", 1)
             .replacen("assert permissions[\"defaultMode\"] == mode", "assert permissions[\"defaultMode\"] == \"bypassPermissions\"", 1)
             .replacen("tools = [\"Read\", \"Glob\", \"Grep\"]", "tools = [\"Read\", \"Glob\", \"Grep\", \"Bash\"]", 1)
             .replacen("assert set(tools).issubset({\"Read\", \"Glob\", \"Grep\"})",
-                "if mode == \"plan\":\n    assert set(tools).issubset({\"Read\", \"Glob\", \"Grep\"})\nelse:\n    assert tools == [\"Read\", \"Glob\", \"Grep\", \"Bash\"]", 1)
+                "if mode == \"dontAsk\":\n    assert set(tools).issubset({\"Read\", \"Glob\", \"Grep\"})\nelse:\n    assert tools == [\"Read\", \"Glob\", \"Grep\", \"Bash\"]", 1)
             .replacen("    assert denied.issubset(set(args[args.index(\"--disallowedTools\") + 1].split(\",\")))",
-                "    if mode == \"plan\":\n        assert denied.issubset(set(args[args.index(\"--disallowedTools\") + 1].split(\",\")))\n    else:\n        assert \"--disallowedTools\" not in args", 1)
+                "    if mode == \"dontAsk\":\n        assert denied.issubset(set(args[args.index(\"--disallowedTools\") + 1].split(\",\")))\n    else:\n        assert \"--disallowedTools\" not in args", 1)
     } else {
         permissions.to_string()
     };
@@ -630,7 +630,7 @@ if "--restricted" not in args:
             1,
         )
         .replacen(
-            "assert \"--restricted\" in args\nassert args[args.index(\"--permission-mode\") + 1] == \"plan\"",
+            "assert \"--restricted\" in args\nassert args[args.index(\"--permission-mode\") + 1] == \"dontAsk\"",
             &permissions,
             1,
         )

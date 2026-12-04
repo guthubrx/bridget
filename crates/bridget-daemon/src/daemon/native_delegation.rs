@@ -6973,6 +6973,7 @@ fn parent_fact(
                 runtime_mode: crate::native_permissions::runtime_mode(&policy).into(),
                 interaction_mode: if policy["permission_mode"] == "plan"
                     || policy["sandbox_policy"]["type"] == "readOnly"
+                    || crate::native_permissions::claude_is_readonly_policy(&policy)
                 {
                     "plan"
                 } else {

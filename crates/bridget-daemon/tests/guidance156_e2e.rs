@@ -586,7 +586,7 @@ model = args[args.index("--model") + 1]
 effort = args[args.index("--effort") + 1]
 assert model == "glm5.3" and effort == "high"
 assert "--restricted" in args
-assert args[args.index("--permission-mode") + 1] == "plan"
+assert args[args.index("--permission-mode") + 1] == "dontAsk"
 assert not any(key.startswith("T3CODE_") or key.startswith("BRIDGET_T3_") for key in os.environ)
 evidence = sys.argv[1]
 

@@ -3184,9 +3184,11 @@ fn add_project_discovery_definitions(agents: &mut BTreeMap<String, AgentDefiniti
 /// Produit une définition strictement moins permissive que sa source.
 ///
 /// Codex reçoit un bac à sable lecture seule explicite et aucun bypass.
-/// Claude reçoit son mode restreint et le mode plan, qui écarte les outils
-/// d'exécution et toute écriture sans décision humaine. Les autres protocoles
-/// sont refusés faute de preuve équivalente.
+/// Claude reçoit son mode restreint et `dontAsk` combiné aux seuls outils
+/// lecture (`Read`, `Glob`, `Grep`) et au blocage explicite des outils
+/// modifiants, afin d'éviter le mode plan interactif (`~/.claude/plans` /
+/// `ExitPlanMode`) tout en écartant toute exécution ou écriture. Les autres
+/// protocoles sont refusés faute de preuve équivalente.
 fn project_discovery_definition(source: &AgentDefinition) -> Option<AgentDefinition> {
     let mut definition = source.clone();
     definition.permissions = "deny".to_string();
@@ -3204,7 +3206,11 @@ fn project_discovery_definition(source: &AgentDefinition) -> Option<AgentDefinit
             definition.args.extend([
                 "--restricted".to_string(),
                 "--permission-mode".to_string(),
-                "plan".to_string(),
+                "dontAsk".to_string(),
+                "--tools".to_string(),
+                "Read,Glob,Grep".to_string(),
+                "--disallowedTools".to_string(),
+                "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch".to_string(),
             ]);
         }
         _ => return None,
@@ -3257,23 +3263,37 @@ fn strip_claude_discovery_unsafe_arguments(args: &mut Vec<String>) {
     let mut cleaned = Vec::with_capacity(args.len());
     let mut index = 0;
     while index < args.len() {
-        if args[index].contains("dangerously-skip-permissions") {
+        let arg = &args[index];
+        let flag = arg.split('=').next().unwrap_or(arg);
+        if arg.contains("dangerously-skip-permissions") {
             index += 1;
             continue;
         }
-        if args[index] == "--permission-mode" {
-            index += 2;
+        if flag == "--permission-mode" {
+            index += if arg.contains('=') { 1 } else { 2 };
             continue;
         }
-        if args[index] == "bypassPermissions" {
+        if matches!(
+            flag,
+            "--tools" | "--disallowedTools" | "--disallowed-tools"
+        ) {
+            index += 1;
+            if !arg.contains('=') {
+                while index < args.len() && !args[index].starts_with('-') {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if arg == "bypassPermissions" {
             index += 1;
             continue;
         }
-        if args[index] == "--restricted" {
+        if arg == "--restricted" {
             index += 1;
             continue;
         }
-        cleaned.push(args[index].clone());
+        cleaned.push(arg.clone());
         index += 1;
     }
     *args = cleaned;

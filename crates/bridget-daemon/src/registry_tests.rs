@@ -1146,8 +1146,20 @@ fn spec_076_coordinateurs_decouverte_sont_derives_et_restreints() {
     assert!(
         discovery_claude
             .args
-            .iter()
-            .any(|argument| argument == "plan")
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "dontAsk"])
+    );
+    assert!(
+        discovery_claude
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--tools", "Read,Glob,Grep"])
+    );
+    assert!(
+        discovery_claude
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"])
     );
     assert!(
         discovery_claude

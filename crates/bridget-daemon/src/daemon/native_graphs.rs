@@ -1533,8 +1533,15 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
 - `approve` : livrable conforme, clôt la boucle et débloque les étapes suivantes.\n\
 - `revise` : défauts corrigeables dans le périmètre ; le producteur reprendra avec tes `blocking_points`.\n\
 - `escalate` : blocage hors périmètre, ambiguïté produit ou arbitrage humain requis ; arrêt immédiat vers le parent.\n";
+    let readonly_note = if verify.posture == Some(SpawnPosture::Discovery)
+        || matches!(verify.workspace, Some(WorkspaceRequest::CommitView { .. }))
+    {
+        "- Vérification en lecture seule (`discovery` / `commit_view`) : l'absence de dépôt `.git`, de shell ou d'outil d'écriture est normale. Appuie-toi sur les fichiers de la vue, le diff attesté et le résultat de la porte `gate` fournis ci-dessous pour rendre `approve` ou `revise` ; n'utilise pas `escalate` pour ce seul motif.\n"
+    } else {
+        ""
+    };
     let invariant_prefix = format!(
-        "{contract}\n## Consigne de vérification (étape `{}`)\n{}\n",
+        "{contract}{readonly_note}\n## Consigne de vérification (étape `{}`)\n{}\n",
         step.step_id, verify.task
     );
 
@@ -1592,8 +1599,15 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
 - `approve` : livrable conforme, clôt la boucle et débloque les étapes suivantes.\n\
 - `revise` : défauts corrigeables dans le périmètre ; le producteur reprendra avec tes `blocking_points`.\n\
 - `escalate` : blocage hors périmètre, ambiguïté produit ou arbitrage humain requis ; arrêt immédiat vers le parent.\n";
+    let readonly_note = if verify.posture == Some(SpawnPosture::Discovery)
+        || matches!(verify.workspace, Some(WorkspaceRequest::CommitView { .. }))
+    {
+        "- Vérification en lecture seule (`discovery` / `commit_view`) : l'absence de dépôt `.git`, de shell ou d'outil d'écriture est normale. Appuie-toi sur les fichiers de la vue, le diff attesté et le résultat de la porte `gate` fournis ci-dessous pour rendre `approve` ou `revise` ; n'utilise pas `escalate` pour ce seul motif.\n"
+    } else {
+        ""
+    };
     let invariant_prefix = format!(
-        "{contract}\n## Consigne de vérification (étape `{}`)\n{}\n",
+        "{contract}{readonly_note}\n## Consigne de vérification (étape `{}`)\n{}\n",
         step.step_id, verify.task
     );
     let mut variable_tail = format!(
@@ -10472,6 +10486,11 @@ mod tests {
             started_at: Some(10),
             finished_at: None,
         };
+        let mut verify_ro = sample_auto("Vérifier sécurité et tests unitaires");
+        verify_ro.posture = Some(SpawnPosture::Discovery);
+        let p_ro = build_verifier_task(&step_v, &verify_ro, 1, 3);
+        assert!(p_ro.contains("Vérification en lecture seule"));
+        assert!(p_ro.contains("n'utilise pas `escalate` pour ce seul motif"));
         let verify = sample_auto("Vérifier sécurité et tests unitaires");
         let p1 = build_verifier_task(&step_v, &verify, 1, 3);
         step_v.result_excerpt = Some("extrait iter 2 complètement différent".into());

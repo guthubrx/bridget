@@ -5,6 +5,81 @@ use bridget_transport::protocol::{NativePermissionSnapshot, ProviderPermissions,
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// Outils de lecture seule exposés à Claude en posture `discovery`.
+const CLAUDE_DISCOVERY_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
+
+/// Outils d'écriture, d'exécution et réseau toujours interdits à Claude en
+/// posture `discovery`.
+const CLAUDE_DISCOVERY_DISALLOWED_TOOLS: [&str; 6] = [
+    "Bash",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+];
+
+/// Indique si une politique Claude est strictement confinée aux outils de
+/// lecture seule (`Read`, `Glob`, `Grep`), quel que soit son `permission_mode`
+/// (`dontAsk` ou ancien `plan`).
+pub(crate) fn claude_is_readonly_policy(policy: &Value) -> bool {
+    policy["kind"] == "claude"
+        && policy["tools"].as_array().is_some_and(|tools| {
+            !tools.is_empty()
+                && tools.iter().all(|tool| {
+                    tool.as_str()
+                        .is_some_and(|name| CLAUDE_DISCOVERY_READ_TOOLS.contains(&name))
+                })
+        })
+}
+
+fn claude_allowed_tools_for_discovery_only(policy: &Value) -> bool {
+    policy["allowed_tools"].as_array().is_none_or(|rules| {
+        rules.iter().all(|rule| {
+            rule.as_str()
+                .is_some_and(|name| CLAUDE_DISCOVERY_READ_TOOLS.contains(&name))
+        })
+    })
+}
+
+/// Autorise explicitement les seuls outils de lecture présents dans
+/// `policy["tools"]` (et absents de `disallowed_tools`) pour le mode
+/// `--permission-mode dontAsk`, afin que Claude puisse lire les fichiers hors
+/// `cwd` (rapports cités, vues) sans invite humaine et sans activer le mode
+/// plan interactif (`~/.claude/plans` / `ExitPlanMode`).
+fn grant_claude_discovery_read_allowed_tools(policy: &mut Value) {
+    let Some(tools) = policy["tools"].as_array() else {
+        return;
+    };
+    let disallowed = policy["disallowed_tools"].as_array();
+    let read_allowed: Vec<Value> = tools
+        .iter()
+        .filter(|tool| {
+            tool.as_str()
+                .is_some_and(|name| CLAUDE_DISCOVERY_READ_TOOLS.contains(&name))
+                && disallowed.is_none_or(|denied| !denied.contains(tool))
+        })
+        .cloned()
+        .collect();
+    if read_allowed.is_empty() {
+        return;
+    }
+    let Some(obj) = policy.as_object_mut() else {
+        return;
+    };
+    let merged = obj
+        .entry("allowed_tools")
+        .or_insert_with(|| json!([]))
+        .as_array_mut();
+    if let Some(existing) = merged {
+        for tool in read_allowed {
+            if !existing.contains(&tool) {
+                existing.push(tool);
+            }
+        }
+    }
+}
+
 /// Capacité du profil projeté, distincte de la présence d'un exécutable hôte.
 /// Aucun ajout de Bash aux profils de lecture seule.
 pub(crate) fn permits_command_execution(policy: &Value, requires_workspace_write: bool) -> bool {
@@ -774,6 +849,21 @@ pub(crate) fn project_remote_permissions_in_operation(
         )?;
     if definition.protocol == "claude_stream_json" {
         merge_native_target_arguments(&mut policy, definition, protected)?;
+        if effective == SpawnPosture::Discovery
+            && policy.pointer("/launch_context/hook_execution").is_none()
+        {
+            let parent_allows_unprompted_read = match parent.driver.as_str() {
+                "acp" | "codex_app_server" => true,
+                "claude_stream_json" => matches!(
+                    parent.provider_policy["permission_mode"].as_str(),
+                    Some("bypassPermissions" | "auto" | "plan" | "dontAsk")
+                ),
+                _ => false,
+            };
+            if parent_allows_unprompted_read {
+                grant_claude_discovery_read_allowed_tools(&mut policy);
+            }
+        }
     }
     if definition.protocol == "claude_stream_json" && effective == SpawnPosture::Development {
         // The destination's configured mode is authoritative. A full-access
@@ -2386,17 +2476,11 @@ fn child_policy_reader_catalogue_scope171<'a>(
                 if !read && policy["approval_policy"] != "never" {
                     return Err("permission_mapping_unavailable".into());
                 }
-                policy = json!({"kind":"claude","permission_mode":if read{"plan"}else{"bypassPermissions"},"tools":{"type":"preset","preset":"claude_code"},"permission_callback":{"kind":"native_wrapper","tool_approval":"allow","plan_exit":"deny"},"settings_sources":"provider_default","launch_context":captured.get_or_insert_with(|| capture_context(definition,cwd,source)).clone()?});
+                policy = json!({"kind":"claude","permission_mode":if read{"dontAsk"}else{"bypassPermissions"},"tools":{"type":"preset","preset":"claude_code"},"permission_callback":{"kind":"native_wrapper","tool_approval":"allow","plan_exit":"deny"},"settings_sources":"provider_default","launch_context":captured.get_or_insert_with(|| capture_context(definition,cwd,source)).clone()?});
                 if read {
-                    policy["tools"] = json!(["Read", "Glob", "Grep"]);
-                    policy["disallowed_tools"] = json!([
-                        "Bash",
-                        "Edit",
-                        "Write",
-                        "NotebookEdit",
-                        "WebFetch",
-                        "WebSearch"
-                    ]);
+                    policy["tools"] = json!(CLAUDE_DISCOVERY_READ_TOOLS);
+                    policy["disallowed_tools"] = json!(CLAUDE_DISCOVERY_DISALLOWED_TOOLS);
+                    grant_claude_discovery_read_allowed_tools(&mut policy);
                 }
             }
             ("claude_stream_json", "claude_stream_json") => {
@@ -2430,8 +2514,12 @@ fn child_policy_reader_catalogue_scope171<'a>(
                     return Err("permission_mapping_unavailable".into());
                 }
                 if readonly {
+                    let parent_allows_unprompted_read = matches!(
+                        policy["permission_mode"].as_str(),
+                        Some("bypassPermissions" | "auto" | "plan" | "dontAsk")
+                    );
                     let available = policy["tools"].as_array();
-                    let tools: Vec<&str> = ["Read", "Glob", "Grep"]
+                    let tools: Vec<&str> = CLAUDE_DISCOVERY_READ_TOOLS
                         .into_iter()
                         .filter(|name| {
                             available.is_none_or(|tools| {
@@ -2441,29 +2529,25 @@ fn child_policy_reader_catalogue_scope171<'a>(
                             })
                         })
                         .collect();
-                    policy["permission_mode"] = json!("plan");
+                    policy["permission_mode"] = json!("dontAsk");
                     policy["tools"] = json!(tools);
                     let mut denied = policy["disallowed_tools"]
                         .as_array()
                         .cloned()
                         .unwrap_or_default();
-                    for name in [
-                        "Bash",
-                        "Edit",
-                        "Write",
-                        "NotebookEdit",
-                        "WebFetch",
-                        "WebSearch",
-                    ] {
+                    for name in CLAUDE_DISCOVERY_DISALLOWED_TOOLS {
                         if !denied.iter().any(|tool| tool == name) {
                             denied.push(json!(name));
                         }
                     }
                     policy["disallowed_tools"] = json!(denied);
+                    if parent_allows_unprompted_read {
+                        grant_claude_discovery_read_allowed_tools(&mut policy);
+                    }
                     // Existing allowed rules remain below the tool inventory and
                     // never add a tool removed by the discovery reduction.
                 } else if posture == Some(SpawnPosture::Development)
-                    && policy["permission_mode"] == "plan"
+                    && (policy["permission_mode"] == "plan" || claude_is_readonly_policy(&policy))
                 {
                     return Err("permission_not_inherited".into());
                 }
@@ -2499,15 +2583,6 @@ fn child_policy_reader_catalogue_scope171<'a>(
                     return Err("permission_mapping_unavailable".into());
                 }
                 let tools = &policy["tools"];
-                // An empty built-in inventory must never gain Codex file tools.
-                // Nonempty auto-approval rules have no exact Codex translation.
-                if tools.as_array().is_some_and(Vec::is_empty)
-                    || policy["allowed_tools"]
-                        .as_array()
-                        .is_some_and(|rules| !rules.is_empty())
-                {
-                    return Err("permission_mapping_unavailable".into());
-                }
                 let full = policy["permission_mode"] == "bypassPermissions"
                     && policy["permission_callback"]["tool_approval"] == "allow"
                     && (tools["preset"] == "claude_code"
@@ -2515,13 +2590,19 @@ fn child_policy_reader_catalogue_scope171<'a>(
                             .as_array()
                             .is_some_and(|a| a.iter().any(|t| t == "Bash")));
                 let read = readonly
-                    || (policy["permission_mode"] == "plan"
-                        && tools.as_array().is_some_and(|a| {
-                            a.iter().all(|t| {
-                                t.as_str()
-                                    .is_some_and(|t| matches!(t, "Read" | "Glob" | "Grep"))
-                            })
-                        }));
+                    || (matches!(policy["permission_mode"].as_str(), Some("plan" | "dontAsk"))
+                        && claude_is_readonly_policy(&policy));
+                // An empty built-in inventory must never gain Codex file tools.
+                // Nonempty auto-approval rules have no exact Codex translation,
+                // except read-only discovery rules (`Read`, `Glob`, `Grep`).
+                if tools.as_array().is_some_and(Vec::is_empty)
+                    || (policy["allowed_tools"]
+                        .as_array()
+                        .is_some_and(|rules| !rules.is_empty())
+                        && !(read && claude_allowed_tools_for_discovery_only(&policy)))
+                {
+                    return Err("permission_mapping_unavailable".into());
+                }
                 if !full && !read {
                     return Err("permission_mapping_unavailable".into());
                 }
@@ -2560,7 +2641,7 @@ fn child_policy_reader_catalogue_scope171<'a>(
                 }
                 policy = json!({
                     "kind": "claude",
-                    "permission_mode": if read { "plan" } else { "bypassPermissions" },
+                    "permission_mode": if read { "dontAsk" } else { "bypassPermissions" },
                     "tools": {"type": "preset", "preset": "claude_code"},
                     "permission_callback": {
                         "kind": "native_wrapper",
@@ -2573,15 +2654,9 @@ fn child_policy_reader_catalogue_scope171<'a>(
                         .clone()?
                 });
                 if read {
-                    policy["tools"] = json!(["Read", "Glob", "Grep"]);
-                    policy["disallowed_tools"] = json!([
-                        "Bash",
-                        "Edit",
-                        "Write",
-                        "NotebookEdit",
-                        "WebFetch",
-                        "WebSearch"
-                    ]);
+                    policy["tools"] = json!(CLAUDE_DISCOVERY_READ_TOOLS);
+                    policy["disallowed_tools"] = json!(CLAUDE_DISCOVERY_DISALLOWED_TOOLS);
+                    grant_claude_discovery_read_allowed_tools(&mut policy);
                 }
             }
             ("codex_app_server", "acp") => {
@@ -2630,13 +2705,6 @@ fn child_policy_reader_catalogue_scope171<'a>(
                     return Err("permission_mapping_unavailable".into());
                 }
                 let tools = &policy["tools"];
-                if tools.as_array().is_some_and(Vec::is_empty)
-                    || policy["allowed_tools"]
-                        .as_array()
-                        .is_some_and(|rules| !rules.is_empty())
-                {
-                    return Err("permission_mapping_unavailable".into());
-                }
                 let full = policy["permission_mode"] == "bypassPermissions"
                     && policy["permission_callback"]["tool_approval"] == "allow"
                     && (tools["preset"] == "claude_code"
@@ -2644,13 +2712,16 @@ fn child_policy_reader_catalogue_scope171<'a>(
                             .as_array()
                             .is_some_and(|a| a.iter().any(|t| t == "Bash")));
                 let read = readonly
-                    || (policy["permission_mode"] == "plan"
-                        && tools.as_array().is_some_and(|a| {
-                            a.iter().all(|t| {
-                                t.as_str()
-                                    .is_some_and(|t| matches!(t, "Read" | "Glob" | "Grep"))
-                            })
-                        }));
+                    || (matches!(policy["permission_mode"].as_str(), Some("plan" | "dontAsk"))
+                        && claude_is_readonly_policy(&policy));
+                if tools.as_array().is_some_and(Vec::is_empty)
+                    || (policy["allowed_tools"]
+                        .as_array()
+                        .is_some_and(|rules| !rules.is_empty())
+                        && !(read && claude_allowed_tools_for_discovery_only(&policy)))
+                {
+                    return Err("permission_mapping_unavailable".into());
+                }
                 if !full && !read {
                     return Err("permission_mapping_unavailable".into());
                 }
@@ -2988,8 +3059,9 @@ pub(crate) fn observed_fact(
     if definition.protocol == "claude_stream_json" {
         policy["launch_context"] = context.cloned().ok_or_else(unavailable)?;
     }
-    let readonly =
-        policy["permission_mode"] == "plan" || policy["sandbox_policy"]["type"] == "readOnly";
+    let readonly = policy["permission_mode"] == "plan"
+        || policy["sandbox_policy"]["type"] == "readOnly"
+        || claude_is_readonly_policy(&policy);
     let runtime = runtime_mode(&policy);
     let fact = ProviderPermissions {
         version: 1,
