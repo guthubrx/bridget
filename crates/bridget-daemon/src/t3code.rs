@@ -2085,6 +2085,9 @@ struct LinkWorker {
     /// Un tour observé occupé ne peut que différer une lecture inutile.
     /// Toute remise conserve sa propre lecture fraîche avant dispatch.
     observed_busy: bool,
+    /// Dernier tour signalé en état `queued` sans `active_turn_id` (possible
+    /// file gelée `queueHeld` après redémarrage T3), pour journaliser une fois.
+    warned_queued_turn_id: Option<String>,
     /// Clé observée juste avant un dispatch qui a pu démarrer un nouveau tour.
     /// Tant que T3 la republie, le lien ne peut pas se déclarer drainé.
     awaiting_snapshot_change: Option<String>,
@@ -2216,10 +2219,8 @@ impl LinkWorker {
             project_context: None,
             project_retry_at: None,
             last_key: String::new(),
-            observed_busy: summary
-                .session
-                .as_ref()
-                .is_some_and(|s| s.active_turn_id.is_some()),
+            observed_busy: summary_is_actively_busy(summary),
+            warned_queued_turn_id: None,
             awaiting_snapshot_change: None,
             detail_page_cap: None,
             turn_wait: turn_wait(),
@@ -2317,21 +2318,11 @@ impl LinkWorker {
     fn handle_event(&mut self, event: LinkEvent) {
         match event {
             LinkEvent::Tick(summary) => {
-                self.observed_busy = summary
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.active_turn_id.is_some());
+                let busy = summary_is_actively_busy(&summary);
+                self.observed_busy = busy;
                 self.report_project_context(&summary);
                 send_wrapper_message(&self.writer, WrapperToDaemon::Heartbeat);
-                send_wrapper_message(
-                    &self.writer,
-                    WrapperToDaemon::TurnState {
-                        in_progress: summary
-                            .session
-                            .as_ref()
-                            .is_some_and(|s| s.active_turn_id.is_some()),
-                    },
-                );
+                send_wrapper_message(&self.writer, WrapperToDaemon::TurnState { in_progress: busy });
                 let title = display_title(&summary.title);
                 let retry = self
                     .title_refused_at
@@ -3025,10 +3016,7 @@ impl LinkWorker {
             self.report_discard(&frame, Discard::GuidanceUnavailable(reason));
             return None;
         }
-        let busy = summary
-            .session
-            .as_ref()
-            .is_some_and(|session| session.active_turn_id.is_some());
+        let busy = summary_is_actively_busy(summary);
         if guidance.is_none()
             && busy
             && (!v2
@@ -3099,11 +3087,28 @@ impl LinkWorker {
         else {
             return;
         };
-        let busy = summary
-            .session
-            .as_ref()
-            .is_some_and(|s| s.active_turn_id.is_some());
+        let busy = summary_is_actively_busy(&summary);
         self.observed_busy = busy;
+        if !busy
+            && let Some(turn) = summary
+                .latest_turn
+                .as_ref()
+                .filter(|turn| turn.state == "queued")
+            && self.warned_queued_turn_id.as_deref() != Some(turn.turn_id.as_str())
+        {
+            warn!(
+                "fil {} : tour {} en file T3 (status=queued sans tour actif, possible queueHeld après redémarrage) ; la remise suivante continue sans être bloquée",
+                self.thread_id, turn.turn_id
+            );
+            self.warned_queued_turn_id = Some(turn.turn_id.clone());
+        } else if busy
+            || summary
+                .latest_turn
+                .as_ref()
+                .is_none_or(|turn| turn.state != "queued")
+        {
+            self.warned_queued_turn_id = None;
+        }
         let Some(index) = self.next_delivery_index(&summary) else {
             return;
         };
@@ -4434,6 +4439,22 @@ fn explicit_steering_supported(provider: Option<&str>) -> bool {
     matches!(provider, Some("claude" | "codex"))
 }
 
+/// Indique si le fil T3 est en cours d'exécution ou en phase transitoire active.
+/// `active_turn_id` fait foi pour un tour `running` ; on inclut en plus les
+/// états transitoires `preparing`/`starting`/`waiting` publiés dans `latest_turn.state`
+/// lorsque `active_turn_id` peut être absent (ex. `waiting` sur une demande en cours),
+/// tout en excluant `queued` afin qu'une file gelée (`queueHeld`) côté T3 ne
+/// bloque pas les remises ultérieures.
+fn summary_is_actively_busy(summary: &ThreadSummary) -> bool {
+    summary
+        .session
+        .as_ref()
+        .is_some_and(|session| session.active_turn_id.is_some())
+        || summary.latest_turn.as_ref().is_some_and(|turn| {
+            matches!(turn.state.as_str(), "preparing" | "starting" | "waiting")
+        })
+}
+
 fn deliverable_while_busy(provider: Option<&str>, groupable_front: bool) -> bool {
     groupable_front && matches!(provider, Some("claude" | "codex"))
 }
@@ -5076,5 +5097,55 @@ mod mobile183_compaction_projection_tests {
         assert!(bridget_transport::act_kind::validate_journal_write("update", &facts[0]).is_ok());
         activity.payload["turn_id"] = json!("foreign");
         assert!(activity_payloads(&activity, "codex", Path::new("/tmp")).is_empty());
+    }
+
+    #[test]
+    fn summary_is_actively_busy_tracks_starting_turns_without_deadlocking_on_queued() {
+        let make = |active_turn_id: Option<&str>, latest_state: Option<&str>| ThreadSummary {
+            id: "t-chef".into(),
+            project_id: "p-1".into(),
+            workspace_root: Some("/tmp".into()),
+            title: "Chef".into(),
+            provider_instance_id: Some("antigravity".into()),
+            relationship_to_parent: None,
+            runtime_mode: "full-access".into(),
+            interaction_mode: "default".into(),
+            worktree_path: None,
+            archived_at: None,
+            deleted_at: None,
+            settled_override: None,
+            updated_at: "2026-12-04T05:00:00Z".into(),
+            latest_turn: latest_state.map(|state| contract::LatestTurn {
+                turn_id: "run:1".into(),
+                state: state.into(),
+                requested_at: Some("2026-12-04T05:00:00Z".into()),
+                assistant_message_id: None,
+            }),
+            session: Some(contract::SessionSummary {
+                provider_name: "antigravity".into(),
+                provider_instance_id: Some("antigravity".into()),
+                status: if active_turn_id.is_some() {
+                    "running".into()
+                } else {
+                    "ready".into()
+                },
+                active_turn_id: active_turn_id.map(str::to_owned),
+            }),
+        };
+
+        assert!(summary_is_actively_busy(&make(Some("run:1"), Some("running"))));
+        for state in ["preparing", "starting", "waiting"] {
+            assert!(
+                summary_is_actively_busy(&make(None, Some(state))),
+                "un fil en état transitoire {state} doit être considéré occupé même sans active_turn_id"
+            );
+        }
+        for state in ["queued", "completed", "error", "interrupted", "running"] {
+            assert!(
+                !summary_is_actively_busy(&make(None, Some(state))),
+                "un fil en état {state} sans active_turn_id ne doit pas bloquer les remises"
+            );
+        }
+        assert!(!summary_is_actively_busy(&make(None, None)));
     }
 }
