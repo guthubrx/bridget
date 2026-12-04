@@ -352,6 +352,7 @@ fn managed_resume_context(
             "Identité figée : nom={agent}; type={agent_type}; protocole={protocol}; definition_digest={definition_digest}."
         ),
         format!("Dossier courant : {}.", resume_card_external_text(&worktree.display().to_string())),
+        "Exécutez toujours vos commandes shell depuis ce dossier courant (sans workdir vers un autre chemin absolu) : un chemin absolu cité dans la mission peut provenir d'une autre machine et ne pas exister ici (os error 2).".to_string(),
     ];
     match managed_resume_worktree(worktree) {
         Ok(attested) => {

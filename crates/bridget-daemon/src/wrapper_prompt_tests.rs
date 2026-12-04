@@ -774,3 +774,17 @@ fn commit_view_brief_refs_materializes_local_files_readonly_and_blocks_sensitive
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn carte_reprise_guide_workdir_shell_local_contre_chemin_autre_machine() {
+    let root = resume_root("remote-workdir-guidance");
+    let context = managed_resume_context(&root, "codex-macbook-m1", "codex", "acp", "digest");
+    assert!(context.contains(&format!("Dossier courant : {}.", root.display())));
+    assert!(
+        context.contains("Exécutez toujours vos commandes shell depuis ce dossier courant")
+            && context.contains("sans workdir vers un autre chemin absolu")
+            && context.contains("os error 2"),
+        "la carte doit prévenir le passage d'un workdir d'une autre machine: {context}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
