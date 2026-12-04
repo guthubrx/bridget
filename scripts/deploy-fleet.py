@@ -658,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--notify-message", default=None, help="Message envoyé aux destinataires --notify-waiting / --notify-info")
     parser.add_argument("--notify-reason", default=None, help="Motif cross-project transmis à bridget send")
     parser.add_argument("--canary-only", action="store_true", help="S'arrêter après validation du lot canari")
+    parser.add_argument("--no-smoke", action="store_true", help="Ne pas lancer le test fumée post-déploiement (post-deploy-smoke.py)")
     parser.add_argument("--dry-run", action="store_true", help="Planifier et sonder sans modifier aucun hôte")
     parser.add_argument("--json", action="store_true", help="Afficher le bilan complet au format JSON")
     args = parser.parse_args(argv)
@@ -766,6 +767,20 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=False,
         )
 
+    smoke_ok = True
+    if canary_ok and not report["failed"] and not args.dry_run and not args.canary_only and not args.no_smoke:
+        import importlib.util as _ilu_smoke
+
+        smoke_path = Path(__file__).resolve().parent / "post-deploy-smoke.py"
+        if smoke_path.is_file():
+            spec_smoke = _ilu_smoke.spec_from_file_location("bridget_post_deploy_smoke", smoke_path)
+            assert spec_smoke and spec_smoke.loader
+            smoke_mod = _ilu_smoke.module_from_spec(spec_smoke)
+            spec_smoke.loader.exec_module(smoke_mod)
+            smoke_res = smoke_mod.run_smoke(master_ssh=ssh_map.get(args.master, args.master))
+            report["smoke"] = smoke_res
+            smoke_ok = bool(smoke_res.get("ok"))
+
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
@@ -781,8 +796,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  IGNORE (binaire absent) {item['machine_id']} ({item['os']}/{item['arch']})")
         for item in report["failed"]:
             print(f"  ECHEC [{item['phase']}] {item['machine_id']} : {item['error']}")
+        if "smoke" in report:
+            sm = report["smoke"]
+            label = "OK" if sm.get("ok") else f"ECHEC ({', '.join(sm.get('failed') or [])})"
+            print(f"  SMOKE {label} ({sm.get('passed_count')}/{sm.get('total_count')})")
 
-    return 0 if (canary_ok and not report["failed"]) else 1
+    return 0 if (canary_ok and not report["failed"] and smoke_ok) else 1
 
 
 if __name__ == "__main__":
