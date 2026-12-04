@@ -257,11 +257,17 @@ export function renderUsageView(ctx) {
   const renderRow = (s, withRefresh, engineMode) => {
     const ya = findYieldAccount(data, arbitrageData, s);
     const isRec = Boolean(ya && ya.is_recommended);
+    const isActive = isRec && s.logged_in !== false;
     const badge = s.logged_in === false
       ? `<span class="arb-state">${lang === "en" ? "Offline" : "Hors session"}</span>`
-      : (isRec ? `<span class="arb-state active">${lang === "en" ? "Active" : "Actif"}</span>` : `<span class="arb-state">${lang === "en" ? "Standby" : "En réserve"}</span>`);
+      : (isActive
+          ? `<span class="arb-state active">● ${lang === "en" ? "Active (primary)" : "Actif (prioritaire)"}</span>`
+          : `<span class="arb-state">${lang === "en" ? "Standby" : "En réserve"}</span>`);
     const hosts = (s.machines && s.machines.length) ? s.machines : (s.machine_id ? [s.machine_id] : []);
-    const chips = `<div class="u-chips">${hosts.map((m) => `<span class="u-chip">${esc(m)}</span>`).join("")}</div>`;
+    const chipTitle = isActive
+      ? (lang === "en" ? "Primary active account on this machine" : "Compte actif en priorité sur cette machine")
+      : (lang === "en" ? "Connected in standby on this machine" : "Compte connecté en réserve sur cette machine");
+    const chips = `<div class="u-chips">${hosts.map((m) => `<span class="u-chip${isActive ? " active" : ""}" title="${esc(chipTitle)}">${isActive ? "● " : ""}${esc(m)}</span>`).join("")}</div>`;
 
     let gauges = `<div class="u-muted">${esc(s.source_label || "-")}</div>`;
     const wins = s.windows || [];
@@ -283,9 +289,12 @@ export function renderUsageView(ctx) {
     const pinBtn = engineMode === "manual" && s.logged_in !== false
       ? `<button class="u-btn" type="button" data-pin-eng="${esc(s.engine)}" data-pin-key="${esc(s.account_email || s.account_id || s.id)}">${lang === "en" ? "Use" : "Choisir"}</button>`
       : "";
-    const manageBtn = `<button class="u-btn${s.logged_in === false ? " warn-b" : ""}" type="button" data-manage-sub="${esc(s.id)}">${s.logged_in === false ? (lang === "en" ? "Sign in" : "Connecter") : (lang === "en" ? "Switch" : "Changer")}</button>`;
+    const manageTitle = s.logged_in === false
+      ? (lang === "en" ? "Sign in on one or more machines" : "Connecter sur une ou plusieurs machines")
+      : (lang === "en" ? "Switch OAuth account on one or all machines" : "Changer le compte connecté sur une ou plusieurs machines d'un coup");
+    const manageBtn = `<button class="u-btn${s.logged_in === false ? " warn-b" : ""}" type="button" title="${esc(manageTitle)}" data-manage-sub="${esc(s.id)}">${s.logged_in === false ? (lang === "en" ? "Sign in" : "Connecter") : (lang === "en" ? "Switch" : "Changer")}</button>`;
 
-    return `<div class="u-row">
+    return `<div class="u-row${isActive ? " is-active" : ""}">
       <div class="u-who">
         <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span class="u-email">${esc(s.account_label)}</span>${badge}${renderPlanBtn(s)}</div>
         ${chips}
