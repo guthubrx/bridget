@@ -1094,6 +1094,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn fstype_name_supports_exec_bit(name: &str) -> bool {
     !matches!(
         name.to_ascii_lowercase().as_str(),
