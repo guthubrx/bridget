@@ -866,7 +866,7 @@ fn native149_decouverte_reduit_et_conserve_les_refus_existant() {
     )
     .unwrap();
     assert_eq!(effective, SpawnPosture::Discovery);
-    assert_eq!(policy["permission_mode"], json!("plan"));
+    assert_eq!(policy["permission_mode"], json!("dontAsk"));
     assert_eq!(policy["tools"], json!(["Read", "Glob", "Grep"]));
     let denied: Vec<String> = policy["disallowed_tools"]
         .as_array()
@@ -2043,8 +2043,9 @@ fn native171_remote_uses_destination_configuration_without_cloning_origin() {
     )
     .unwrap();
     assert_eq!(posture, SpawnPosture::Discovery);
-    assert_eq!(readonly["permission_mode"], "plan");
+    assert_eq!(readonly["permission_mode"], "dontAsk");
     assert_eq!(readonly["tools"], json!(["Read", "Glob", "Grep"]));
+    assert_eq!(readonly["allowed_tools"], json!(["Read", "Glob", "Grep"]));
     assert!(
         readonly["disallowed_tools"]
             .as_array()
@@ -2520,7 +2521,9 @@ fn acp_permissions_bidirectional_translation_and_arguments_preserve_ceiling() {
     )
     .unwrap();
     assert_eq!(posture, SpawnPosture::Discovery);
-    assert_eq!(claude_pol["permission_mode"], "plan");
+    assert_eq!(claude_pol["permission_mode"], "dontAsk");
+    assert_eq!(claude_pol["tools"], json!(["Read", "Glob", "Grep"]));
+    assert_eq!(claude_pol["allowed_tools"], json!(["Read", "Glob", "Grep"]));
 
     let (acp_pol, posture) = project_remote_permissions(
         &parent_full,
@@ -2691,6 +2694,140 @@ fn acp_permissions_bidirectional_translation_and_arguments_preserve_ceiling() {
     assert_eq!(
         crate::wrapper::resolve_acp_runtime_permissions_and_mode(true, Some(&to_acp_ro), "allow"),
         ("deny".to_string(), Some("plan".to_string()))
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+
+#[test]
+fn claude_discovery_uses_dontask_with_read_allowed_tools_and_blocks_escalation() {
+    let (root, env, mapping, protected) = remote162_fixture("claude-discovery-dontask");
+    let cwd = mapping.remote_root.join("src");
+    let claude_def = claude_definition(&root, &[]);
+    let codex_def = codex_definition();
+    let mut acp_def = codex_definition();
+    acp_def.command = "/usr/local/bin/agy".into();
+    acp_def.protocol = "acp".into();
+    acp_def.args = vec!["acp".into()];
+    acp_def.mcp.interactive = "none".into();
+    acp_def.mcp.acp_session = true;
+
+    // 1. Reproduction exacte de l'incident : parent ACP full-access -> vérificateur Claude Discovery.
+    // Ne doit jamais imposer --permission-mode plan (piège Mode plan / ExitPlanMode),
+    // doit passer dontAsk + tools/allowed_tools lecture seule + disallowed_tools modifiants.
+    let parent_acp = ProviderPermissions {
+        version: 1,
+        source: "provider_turn".into(),
+        run_id: "run-parix-verify".into(),
+        provider_session_id: "sess-parix-verify".into(),
+        provider_instance_id: "antigravity".into(),
+        revision: 1,
+        driver: "acp".into(),
+        cwd: "/origin162/project/src".into(),
+        runtime_mode: "full-access".into(),
+        interaction_mode: "default".into(),
+        provider_policy: json!({"kind": "acp", "permission_mode": "full-access"}),
+    };
+    let (policy, posture) = project_remote_permissions(
+        &parent_acp,
+        &claude_def,
+        &mapping,
+        &cwd,
+        &env,
+        Some(SpawnPosture::Discovery),
+        &protected,
+    )
+    .unwrap();
+    assert_eq!(posture, SpawnPosture::Discovery);
+    assert_eq!(policy["permission_mode"], "dontAsk");
+    assert_eq!(policy["tools"], json!(["Read", "Glob", "Grep"]));
+    assert_eq!(policy["allowed_tools"], json!(["Read", "Glob", "Grep"]));
+    assert!(claude_is_readonly_policy(&policy));
+    assert!(!permits_command_execution(&policy, false));
+    assert!(!permits_command_execution(&policy, true));
+
+    let mut args = claude_def.args.clone();
+    apply_child_arguments("claude_stream_json", &policy, &mut args).unwrap();
+    assert!(args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+    assert!(!args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+    assert!(args.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
+    assert!(args.windows(2).any(|w| w == ["--allowedTools", "Read,Glob,Grep"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"])
+    );
+
+    // 2. Sécurité en cascade : cet enfant Claude Discovery (dontAsk + outils lecture)
+    // ne peut JAMAIS déléguer en Development, peut relayer en Discovery vers Claude
+    // en conservant ses restrictions, et ne peut pas contourner disallowed_tools=["Bash",...]
+    // en basculant vers Codex readOnly (qui autorise des commandes shell en lecture seule).
+    let child_as_parent = ProviderPermissions {
+        version: 1,
+        source: "native_wrapper".into(),
+        run_id: "run-child-discovery".into(),
+        provider_session_id: "sess-child-discovery".into(),
+        provider_instance_id: "inst-child-discovery".into(),
+        revision: 1,
+        driver: "claude_stream_json".into(),
+        cwd: "/origin162/project/src".into(),
+        runtime_mode: runtime_mode(&policy).into(),
+        interaction_mode: "plan".into(),
+        provider_policy: policy.clone(),
+    };
+    assert_eq!(
+        project_remote_permissions(
+            &child_as_parent,
+            &claude_def,
+            &mapping,
+            &cwd,
+            &env,
+            Some(SpawnPosture::Development),
+            &protected,
+        )
+        .unwrap_err(),
+        "permission_not_inherited"
+    );
+    let (to_claude, claude_posture) = project_remote_permissions(
+        &child_as_parent,
+        &claude_def,
+        &mapping,
+        &cwd,
+        &env,
+        Some(SpawnPosture::Discovery),
+        &protected,
+    )
+    .unwrap();
+    assert_eq!(claude_posture, SpawnPosture::Discovery);
+    assert_eq!(to_claude["permission_mode"], "dontAsk");
+    assert_eq!(to_claude["tools"], json!(["Read", "Glob", "Grep"]));
+    assert_eq!(to_claude["allowed_tools"], json!(["Read", "Glob", "Grep"]));
+
+    assert_eq!(
+        project_remote_permissions(
+            &child_as_parent,
+            &codex_def,
+            &mapping,
+            &cwd,
+            &env,
+            Some(SpawnPosture::Discovery),
+            &protected,
+        )
+        .unwrap_err(),
+        "permission_mapping_unavailable"
+    );
+    assert_eq!(
+        project_remote_permissions(
+            &child_as_parent,
+            &acp_def,
+            &mapping,
+            &cwd,
+            &env,
+            Some(SpawnPosture::Discovery),
+            &protected,
+        )
+        .unwrap_err(),
+        "permission_mapping_unavailable"
     );
 
     fs::remove_dir_all(root).unwrap();

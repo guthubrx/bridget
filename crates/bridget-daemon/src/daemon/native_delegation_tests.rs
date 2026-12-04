@@ -20044,7 +20044,7 @@ fn native148_glm_catalogue_uses_native_registry_and_discovery_permissions() {
         prepared
             .args
             .windows(2)
-            .any(|args| args == ["--permission-mode", "plan"])
+            .any(|args| args == ["--permission-mode", "dontAsk"])
     );
     assert!(
         !prepared

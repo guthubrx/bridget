@@ -5999,7 +5999,11 @@ fn native157_fallback_aucune_elevation_des_droits() {
         .unwrap()
         .unwrap();
     let snapshot = task.permission_snapshot.unwrap();
-    assert_eq!(snapshot.child_policy["permission_mode"], "plan");
+    assert_eq!(snapshot.child_policy["permission_mode"], "dontAsk");
+    assert_eq!(
+        snapshot.child_policy["allowed_tools"],
+        json!(["Read", "Glob", "Grep"])
+    );
     assert_eq!(
         snapshot.child_policy["tools"],
         json!(["Read", "Glob", "Grep"])
