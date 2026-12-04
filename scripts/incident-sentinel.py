@@ -26,12 +26,15 @@ DEFAULT_DB = Path.home() / ".cache" / "bridget-core" / "bridget.db"
 DEFAULT_STATE = Path.home() / ".cache" / "bridget-core" / "incident-sentinel-state.json"
 DEFAULT_WINDOW_SECS = 15 * 60
 DEFAULT_STUCK_DISPATCH_SECS = 15 * 60
+DEFAULT_MAX_STUCK_AGE_SECS = 24 * 3600
 DEFAULT_COOLDOWN_SECS = 2 * 3600
 DEFAULT_STATE_TTL_SECS = 7 * 24 * 3600
 DEFAULT_MIN_REFUSALS = 2
 DEFAULT_DISK_WARN_PCT = 85.0
 DEFAULT_DISK_CRIT_PCT = 90.0
 ACTIVE_BUSY_STATES = {"busy", "working", "running", "in_turn", "streaming"}
+CONNECTED_IDLE_STATES = {"connected", "idle", "ready"}
+DEFAULT_CROSS_PROJECT_REASON = "Sentinelle proactive de maintenance Bridget autorisee par Francois"
 PREPARE_ERROR_MARKERS = (
     "remote_commit_view_prepare:",
     "remote_workspace_prepare:",
@@ -254,8 +257,9 @@ def detect_stuck_dispatching(
     con: sqlite3.Connection,
     now: int,
     stuck_secs: int = DEFAULT_STUCK_DISPATCH_SECS,
+    max_age_secs: int = DEFAULT_MAX_STUCK_AGE_SECS,
 ) -> list[dict[str, Any]]:
-    """Detecte les livraisons bloquees en dispatching, en ignorant les agents occupes (busy)."""
+    """Detecte les livraisons bloquees en dispatching vers un agent connecte non occupe."""
     if not (
         table_exists(con, "send_deliveries")
         and table_exists(con, "idempotency_records")
@@ -264,6 +268,7 @@ def detect_stuck_dispatching(
         return []
 
     cutoff = now - stuck_secs
+    oldest = now - max_age_secs
     rows = con.execute(
         """
         SELECT
@@ -282,9 +287,10 @@ def detect_stuck_dispatching(
         WHERE d.phase = 'dispatching'
           AND d.expires_at > ?
           AND i.issued_at <= ?
+          AND i.issued_at >= ?
         ORDER BY i.issued_at ASC
         """,
-        (now, cutoff),
+        (now, cutoff, oldest),
     ).fetchall()
 
     grouped: dict[str, dict[str, Any]] = {}
@@ -300,9 +306,12 @@ def detect_stuck_dispatching(
             except (TypeError, json.JSONDecodeError):
                 pass
 
-        # Evite le faux positif classique : un agent en long tour continu (busy)
-        # garde ses messages en dispatching jusqu'a la fin du tour.
-        if agent_state in ACTIVE_BUSY_STATES:
+        # Evite deux faux positifs :
+        # 1. un agent en long tour continu (busy) garde ses messages en dispatching
+        #    jusqu'a la fin du tour ;
+        # 2. un ancien agent deconnecte ou disparu (unknown/stopped) n'est pas un
+        #    blocage de remise sur agent actif.
+        if agent_state in ACTIVE_BUSY_STATES or agent_state not in CONNECTED_IDLE_STATES:
             continue
 
         recipient = str(row["recipient_agent"])
@@ -473,6 +482,7 @@ def send_alert(
     message: str,
     intent: str,
     project_root: Path | None = None,
+    cross_project_reason: str = DEFAULT_CROSS_PROJECT_REASON,
 ) -> dict[str, Any]:
     cmd = [
         bridget_bin,
@@ -481,6 +491,8 @@ def send_alert(
         maintainer_id,
         "--intent",
         intent,
+        "--cross-project-reason",
+        cross_project_reason,
     ]
     if project_root and project_root.exists():
         cmd.extend(["--project-root", str(project_root)])
