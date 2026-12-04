@@ -4,17 +4,21 @@
 Objectifs :
 1. Filtrer les faux positifs frequents (message in_flight vers un agent occupe
    en long tour continu, file bridget queue vide depuis un BareClient R5).
-2. Eviter les doublons sur le meme couple (code, build_id) dans une fenetre
-   glissante configurable (6 h par defaut).
-3. Choisir automatiquement le canal adapte (intent="queue" si bloquant,
-   intent="information" si non bloquant) et formater un diagnostic factuel
-   nettoye de tout motif de secret evident.
+2. Consulter le registre partage d'incidents sur le serveur maitre (ou en
+   local) afin d'eviter tout spam : si le mainteneur a deja pris l'incident en
+   charge (`in_progress`), l'a corrige sur `main` (`fixed_on_main`) ou l'a
+   classe (`resolved`/`dismissed`), l'occurrence et le demandeur sont ajoutes
+   sur le ticket mais aucun nouveau reveil n'est declenche (`already_handled`).
+3. Pour un incident reel nouveau, recommander `intent="queue"` (afin que le
+   mainteneur soit reellement reveille), fournir l'`incident_id` et nettoyer
+   tout secret evident du corps de message.
 """
 
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -109,6 +113,74 @@ def normalize_code(code: str) -> str:
     return re.sub(r"\s+", "_", str(code or "unknown").strip().lower())
 
 
+def _consult_shared_registry(
+    *,
+    signature: str,
+    build_id: str,
+    title: str,
+    summary: str,
+    severity: str,
+    reporter: str | None,
+    references: list[str],
+    incidents_db: Path | None,
+    master_ssh: str | None,
+    now: int,
+) -> dict[str, Any] | None:
+    if incidents_db is not None:
+        reg_path = Path(__file__).resolve().parent / "incident-registry.py"
+        spec = importlib.util.spec_from_file_location("bridget_incident_registry_pf", reg_path)
+        assert spec and spec.loader
+        reg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reg)
+        con = reg.connect_db(incidents_db)
+        try:
+            return reg.report_incident(
+                con,
+                signature=signature,
+                build_id=build_id,
+                title=title,
+                summary=summary,
+                severity=severity,
+                reporter=reporter,
+                references=references,
+                now=now,
+            )
+        finally:
+            con.close()
+
+    if master_ssh:
+        cmd = [
+            "ssh",
+            "-o",
+            "ConnectTimeout=4",
+            master_ssh,
+            "python3",
+            "/home/moi/10.Scripts/64.bridget/scripts/incident-registry.py",
+            "report",
+            "--signature",
+            signature,
+            "--build-id",
+            build_id,
+            "--title",
+            title[:160],
+            "--summary",
+            summary[:600],
+            "--severity",
+            severity,
+        ]
+        if reporter:
+            cmd.extend(["--reporter", reporter])
+        for ref in references[:5]:
+            cmd.extend(["--ref", ref])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8, check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return json.loads(proc.stdout)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return None
+    return None
+
+
 def evaluate_incident(
     *,
     project: str,
@@ -117,6 +189,7 @@ def evaluate_incident(
     summary: str,
     build_id: str,
     blocking: bool = False,
+    reporter: str | None = None,
     task_id: str | None = None,
     graph_id: str | None = None,
     request_id: str | None = None,
@@ -126,6 +199,8 @@ def evaluate_incident(
     cache_path: Path = DEFAULT_CACHE,
     dedup_secs: int = DEFAULT_DEDUP_SECS,
     record: bool = False,
+    incidents_db: Path | None = None,
+    master_ssh: str | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
     now_ts = int(time.time()) if now is None else int(now)
@@ -172,25 +247,67 @@ def evaluate_incident(
             "dedup_key": f"{norm_code}@{build_id}",
         }
 
-    # 3. Deduplication locale par (code, build_id).
-    dedup_key = f"{norm_code}@{build_id}"
-    cache = load_cache(cache_path)
-    last_reported = (cache.get("reported") or {}).get(dedup_key)
-    if isinstance(last_reported, (int, float)) and (now_ts - int(last_reported)) < dedup_secs:
-        age_min = (now_ts - int(last_reported)) // 60
-        return {
-            "verdict": "duplicate",
-            "reason": "already_reported_on_build",
-            "explanation": (
-                f"Le couple ({norm_code}, build={build_id}) a deja ete signale "
-                f"il y a {age_min} min (fenetre de deduplication : {dedup_secs // 60} min)."
-            ),
-            "next_action": "Conserver le recu existant et ne pas envoyer de doublon tant que build_id ne change pas.",
-            "dedup_key": dedup_key,
-        }
+    safe_project = redact_secrets(project)
+    safe_action = redact_secrets(action)
+    safe_code = redact_secrets(code)
+    safe_summary = redact_secrets(summary)
+    refs_plain = [redact_secrets(x) for x in (request_id, task_id, graph_id) if x]
+    severity = "blocking" if blocking else "info"
 
-    # 4. Incident retenu : preparer un diagnostic structure et sobre.
-    intent = "queue" if blocking else "information"
+    # 3. Consultation du registre partage cote serveur maitre (boucle anti-spam globale)
+    incident_id: str | None = None
+    reg_outcome = _consult_shared_registry(
+        signature=f"agent:{norm_code}",
+        build_id=build_id,
+        title=f"{safe_code} ({safe_action})",
+        summary=safe_summary,
+        severity=severity,
+        reporter=reporter or safe_project,
+        references=refs_plain,
+        incidents_db=incidents_db,
+        master_ssh=master_ssh,
+        now=now_ts,
+    )
+    if reg_outcome is not None:
+        inc = reg_outcome.get("incident") or {}
+        incident_id = inc.get("incident_id")
+        if not reg_outcome.get("should_wake"):
+            return {
+                "verdict": "already_handled",
+                "reason": reg_outcome.get("reason") or inc.get("status") or "already_handled",
+                "incident_id": incident_id,
+                "incident_status": inc.get("status"),
+                "owner_agent": inc.get("owner_agent"),
+                "fix_commit": inc.get("fix_commit"),
+                "occurrences": inc.get("occurrences"),
+                "explanation": (
+                    f"Incident {incident_id} deja enregistre sur le build {build_id} "
+                    f"(etat={inc.get('status')}, motif={reg_outcome.get('reason')}). "
+                    "Ton occurrence a ete comptabilisee sans reveiller le mainteneur en double."
+                ),
+                "next_action": "Poursuivre les travaux independants ; tu seras informe a la cloture si necessaire.",
+                "dedup_key": f"{norm_code}@{build_id}",
+            }
+
+    # 4. Repli local de deduplication par (code, build_id) si le registre distant est injoignable
+    dedup_key = f"{norm_code}@{build_id}"
+    if reg_outcome is None:
+        cache = load_cache(cache_path)
+        last_reported = (cache.get("reported") or {}).get(dedup_key)
+        if isinstance(last_reported, (int, float)) and (now_ts - int(last_reported)) < dedup_secs:
+            age_min = (now_ts - int(last_reported)) // 60
+            return {
+                "verdict": "duplicate",
+                "reason": "already_reported_on_build",
+                "explanation": (
+                    f"Le couple ({norm_code}, build={build_id}) a deja ete signale "
+                    f"il y a {age_min} min (fenetre de deduplication : {dedup_secs // 60} min)."
+                ),
+                "next_action": "Conserver le recu existant et ne pas envoyer de doublon tant que build_id ne change pas.",
+                "dedup_key": dedup_key,
+            }
+
+    # 5. Incident retenu : toujours recommander intent="queue" pour reveiller le mainteneur !
     ts_utc = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     refs = []
     if request_id:
@@ -200,15 +317,11 @@ def evaluate_incident(
     if graph_id:
         refs.append(f"graph_id={redact_secrets(graph_id)}")
     refs_line = ", ".join(refs) if refs else "aucune"
-
-    safe_project = redact_secrets(project)
-    safe_action = redact_secrets(action)
-    safe_code = redact_secrets(code)
-    safe_summary = redact_secrets(summary)
     impact_label = "bloquant (travail arrete)" if blocking else "non bloquant (travail poursuivi ou contourne)"
 
     report_lines = [
         "Signalement automatique Bridget :",
+        f"- Incident ID : {incident_id or 'local-sans-registre'}",
         f"- Projet : {safe_project}",
         f"- Build actif : {build_id}",
         f"- Heure UTC : {ts_utc}",
@@ -221,16 +334,18 @@ def evaluate_incident(
     ]
     report_body = "\n".join(report_lines)
 
-    if record:
+    if record and reg_outcome is None:
+        cache = load_cache(cache_path)
         cache.setdefault("reported", {})[dedup_key] = now_ts
         save_cache_atomic(cache_path, cache, now_ts)
 
     return {
         "verdict": "send",
-        "recommended_intent": intent,
+        "recommended_intent": "queue",
         "reply": False,
+        "incident_id": incident_id,
         "dedup_key": dedup_key,
-        "recorded": bool(record),
+        "recorded": bool(record or reg_outcome is not None),
         "report_body": report_body,
     }
 
@@ -242,6 +357,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--action", required=True, help="Action ou outil MCP tente")
     parser.add_argument("--summary", required=True, help="Fait observe en une phrase")
     parser.add_argument("--build-id", default=None, help="build_id actif (detecte automatiquement sinon)")
+    parser.add_argument("--reporter", default=None, help="UUID ou nom de l'agent demandeur")
     parser.add_argument("--task-id", default=None)
     parser.add_argument("--graph-id", default=None)
     parser.add_argument("--request-id", default=None)
@@ -249,6 +365,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--in-flight-secs", type=int, default=None, help="Duree d'attente en secondes")
     parser.add_argument("--caller-kind", default=None, help="Type d'appelant (ex. bare_client, agent)")
     parser.add_argument("--blocking", action="store_true", help="Indique un blocage actif du travail en cours")
+    parser.add_argument("--incidents-db", type=Path, default=None, help="Base locale incidents.db (prioritaire)")
+    parser.add_argument("--master", default="cartae", help="Alias SSH du maitre pour consulter incidents.db (vide pour local seul)")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE)
     parser.add_argument("--dedup-secs", type=int, default=DEFAULT_DEDUP_SECS)
     parser.add_argument("--record", action="store_true", help="Enregistrer cet incident dans le cache anti-doublon")
@@ -260,6 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     build_id = args.build_id or detect_local_build_id(args.bridget_bin)
+    master = args.master.strip() if args.master else None
     result = evaluate_incident(
         project=args.project,
         code=args.code,
@@ -267,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         summary=args.summary,
         build_id=build_id,
         blocking=args.blocking,
+        reporter=args.reporter,
         task_id=args.task_id,
         graph_id=args.graph_id,
         request_id=args.request_id,
@@ -276,13 +396,15 @@ def main(argv: list[str] | None = None) -> int:
         cache_path=args.cache,
         dedup_secs=args.dedup_secs,
         record=args.record,
+        incidents_db=args.incidents_db,
+        master_ssh=None if args.incidents_db else master,
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(f"[incident-preflight] verdict={result['verdict']} dedup_key={result['dedup_key']}")
         if result["verdict"] == "send":
-            print(f"intent_recommande={result['recommended_intent']} reply=false")
+            print(f"intent_recommande={result['recommended_intent']} incident_id={result.get('incident_id')} reply=false")
             print("--- MESSAGE ---")
             print(result["report_body"])
         else:

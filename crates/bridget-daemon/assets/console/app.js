@@ -58,6 +58,7 @@ let state = {
   activityError: null,
   embedMode: initialEmbedMode,
   machinesData: null,
+  incidentsData: null,
   settingsData: null,
   maintenanceData: null,
   updatesData: null,
@@ -1719,6 +1720,7 @@ function selectView(rawView, opts = {}) {
   }
   if (view === "actions") {
     loadSnoozes();
+    loadIncidents();
     if (!state.machinesData) loadMachines();
   }
 }
@@ -1927,6 +1929,7 @@ function render() {
   renderAccountsView({
     data: state.data,
     machinesData: state.machinesData,
+    incidentsData: state.incidentsData,
     snoozes: state.snoozes,
     lang: state.lang,
     onLogin: handleLogin,
@@ -1937,8 +1940,43 @@ function render() {
     onOpenFleet: (machineId, layer) => selectView("fleet", { sub: machineId, layer: layer || "health" }),
     onRunMaintenance: handleRunMaintenance,
     onSnooze: handleSnoozeAction,
-    onRefresh: () => { loadStatus(); loadMachines(true); },
+    onToggleIncidentsPause: handleToggleIncidentsPause,
+    onIncidentAction: handleIncidentAction,
+    onRefresh: () => { loadStatus(); loadMachines(true); loadIncidents(); },
   });
+}
+
+async function loadIncidents() {
+  try {
+    state.incidentsData = await apiRequest("/api/incidents");
+    if (state.activeView === "actions") render();
+  } catch {}
+}
+
+async function handleToggleIncidentsPause(paused) {
+  try {
+    await apiRequest("/api/incidents/pause", {
+      method: "POST",
+      body: JSON.stringify({ paused: Boolean(paused), reason: paused ? "Pause console Bridget" : "" }),
+    });
+    showToast(paused ? "Auto-maintenance mise en pause." : "Auto-maintenance reprise.", "ok");
+    await loadIncidents();
+  } catch (err) {
+    showToast(err.message || "Erreur de mise en pause.", "err");
+  }
+}
+
+async function handleIncidentAction(incidentId, action) {
+  try {
+    await apiRequest("/api/incidents/action", {
+      method: "POST",
+      body: JSON.stringify({ incident_id: incidentId, action }),
+    });
+    showToast(action === "dismiss" ? "Incident classé faux positif." : "Incident clôturé.", "ok");
+    await loadIncidents();
+  } catch (err) {
+    showToast(err.message || "Action incident refusée.", "err");
+  }
 }
 
 async function loadUsage(forceRefresh = false, silent = false, subscriptionId = null) {

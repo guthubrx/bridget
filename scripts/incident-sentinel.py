@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Sentinelle proactive 0-jeton des anomalies Bridget sur le serveur maitre.
 
-Lit uniquement la base SQLite Bridget en mode lecture seule et l'espace disque
-local. N'invoque aucun modele LLM. Envoie au plus un avis factuel deduplique au
-specialiste actif charge de la maintenance de Bridget (resolu dynamiquement dans
-le catalogue specialists, sans aucun UUID code en dur).
+Lit uniquement la base SQLite Bridget en lecture seule et l'espace disque
+local. N'invoque aucun modele LLM. Synchronise chaque anomalie avec le registre
+partage d'incidents (`incidents.db`) :
+- seul un nouvel incident `open`, une regression sur un nouveau `build_id` ou
+  un bail expire (au plus 1 fois) declenche un reveil `intent="queue"` ;
+- si l'incident est deja `in_progress`, `fixed_on_main`, `resolved` ou
+  `dismissed`, aucun reveil n'est envoye (zero spam) ;
+- si le mainteneur Bridget est hors ligne, confie le reveil borne a
+  `maintainer-wake.py` (hebergeur de session interactif si vivant, puis repli
+  natif headless, avec plafond 2 demarrages/heure et anti-recursion).
 """
 
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,28 +25,33 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any
 
 DEFAULT_DB = Path.home() / ".cache" / "bridget-core" / "bridget.db"
-DEFAULT_STATE = Path.home() / ".cache" / "bridget-core" / "incident-sentinel-state.json"
+DEFAULT_INCIDENTS_DB = Path.home() / ".cache" / "bridget-core" / "incidents.db"
 DEFAULT_WINDOW_SECS = 15 * 60
 DEFAULT_STUCK_DISPATCH_SECS = 15 * 60
 DEFAULT_MAX_STUCK_AGE_SECS = 24 * 3600
-DEFAULT_COOLDOWN_SECS = 2 * 3600
-DEFAULT_STATE_TTL_SECS = 7 * 24 * 3600
 DEFAULT_MIN_REFUSALS = 2
 DEFAULT_DISK_WARN_PCT = 85.0
 DEFAULT_DISK_CRIT_PCT = 90.0
 ACTIVE_BUSY_STATES = {"busy", "working", "running", "in_turn", "streaming"}
 CONNECTED_IDLE_STATES = {"connected", "idle", "ready"}
-DEFAULT_CROSS_PROJECT_REASON = "Sentinelle proactive de maintenance Bridget autorisee par Francois"
 PREPARE_ERROR_MARKERS = (
     "remote_commit_view_prepare:",
     "remote_workspace_prepare:",
     "workspace_prepare_failed",
 )
+
+
+def _load_sibling(filename: str, mod_name: str):
+    path = Path(__file__).resolve().parent / filename
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def connect_readonly(db_path: Path) -> sqlite3.Connection:
@@ -172,11 +184,8 @@ def detect_repeated_refusals(
                 "key": f"refusal:{code}",
                 "kind": "repeated_admission_refusal",
                 "severity": "info",
-                "code": code,
-                "count": info["count"],
-                "distinct_owners": len(info["owners"]),
-                "sample_request_ids": info["request_ids"],
-                "window_secs": window_secs,
+                "title": f"Refus repete {code}",
+                "references": info["request_ids"],
                 "summary": (
                     f"Refus d'admission repete ({code}) : {info['count']} fois "
                     f"en {window_secs // 60} min ({len(info['owners'])} demandeur(s), "
@@ -227,7 +236,7 @@ def detect_prepare_failures(
 
     anomalies: list[dict[str, Any]] = []
     for sig, info in sorted(grouped.items()):
-        severity = "urgent" if info["stuck_queued"] > 0 else "info"
+        severity = "urgent" if info["stuck_queued"] > 0 else "blocking"
         stuck_note = (
             f" ATTENTION: {info['stuck_queued']} tache(s) restee(s) en etat queued."
             if info["stuck_queued"] > 0
@@ -238,11 +247,8 @@ def detect_prepare_failures(
                 "key": f"prepare:{sig}",
                 "kind": "workspace_prepare_failed",
                 "severity": severity,
-                "signature": sig,
-                "count": info["count"],
-                "stuck_queued": info["stuck_queued"],
-                "sample_task_ids": info["task_ids"],
-                "sample_request_ids": info["request_ids"],
+                "title": f"Echec preparation {sig[:80]}",
+                "references": info["task_ids"],
                 "summary": (
                     f"Echec de preparation avant demarrage ({sig}) : "
                     f"{info['count']} tache(s) en {window_secs // 60} min "
@@ -306,11 +312,6 @@ def detect_stuck_dispatching(
             except (TypeError, json.JSONDecodeError):
                 pass
 
-        # Evite deux faux positifs :
-        # 1. un agent en long tour continu (busy) garde ses messages en dispatching
-        #    jusqu'a la fin du tour ;
-        # 2. un ancien agent deconnecte ou disparu (unknown/stopped) n'est pas un
-        #    blocage de remise sur agent actif.
         if agent_state in ACTIVE_BUSY_STATES or agent_state not in CONNECTED_IDLE_STATES:
             continue
 
@@ -338,13 +339,9 @@ def detect_stuck_dispatching(
             {
                 "key": f"stuck_dispatching:{recipient}",
                 "kind": "stuck_dispatching",
-                "severity": "info",
-                "recipient_agent": recipient,
-                "display_name": info["display_name"],
-                "agent_state": info["agent_state"],
-                "count": info["count"],
-                "max_age_secs": info["max_age_secs"],
-                "sample_delivery_ids": info["delivery_ids"],
+                "severity": "blocking",
+                "title": f"Livraison bloquee vers {info['display_name']}",
+                "references": info["delivery_ids"],
                 "summary": (
                     f"Livraison bloquee en dispatching vers {info['display_name']} "
                     f"({recipient}, etat={info['agent_state']}) : {info['count']} message(s), "
@@ -381,15 +378,14 @@ def detect_disk_pressure(
         if used_pct < warn_pct:
             continue
         tier = int(used_pct // 5) * 5
-        severity = "urgent" if used_pct >= crit_pct else "info"
+        severity = "urgent" if used_pct >= crit_pct else "blocking"
         anomalies.append(
             {
                 "key": f"disk:{target}:{tier}",
                 "kind": "disk_pressure",
                 "severity": severity,
-                "path": str(target),
-                "used_pct": used_pct,
-                "free_gib": free_gib,
+                "title": f"Pression disque {target} ({used_pct}%)",
+                "references": [],
                 "summary": (
                     f"Pression disque sur {target} : {used_pct}% utilise "
                     f"({free_gib} Gio libres)."
@@ -399,63 +395,8 @@ def detect_disk_pressure(
     return anomalies
 
 
-def load_state(state_path: Path) -> dict[str, Any]:
-    if not state_path.exists():
-        return {"sent": {}}
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("sent"), dict):
-            return data
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {"sent": {}}
-
-
-def save_state_atomic(state_path: Path, state: dict[str, Any], now: int) -> None:
-    sent = state.get("sent") or {}
-    pruned = {
-        k: v
-        for k, v in sent.items()
-        if isinstance(v, (int, float)) and (now - int(v)) <= DEFAULT_STATE_TTL_SECS
-    }
-    payload = json.dumps({"sent": pruned, "updated_at": now}, ensure_ascii=False, indent=2) + "\n"
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".incident-sentinel-", dir=state_path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, state_path)
-    finally:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-
-
-def filter_by_cooldown(
-    anomalies: list[dict[str, Any]],
-    build_id: str,
-    state: dict[str, Any],
-    now: int,
-    cooldown_secs: int = DEFAULT_COOLDOWN_SECS,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    sent = state.get("sent") or {}
-    fresh: list[dict[str, Any]] = []
-    suppressed: list[dict[str, Any]] = []
-    for item in anomalies:
-        dedup_key = f"{item['key']}@{build_id}"
-        last_sent = sent.get(dedup_key)
-        item_copy = dict(item, dedup_key=dedup_key)
-        if isinstance(last_sent, (int, float)) and (now - int(last_sent)) < cooldown_secs:
-            suppressed.append(item_copy)
-        else:
-            fresh.append(item_copy)
-    return fresh, suppressed
-
-
-def format_digest_message(
-    anomalies: list[dict[str, Any]],
+def format_wake_message(
+    to_wake: list[dict[str, Any]],
     build_id: str,
     host: str,
     now: int,
@@ -465,74 +406,46 @@ def format_digest_message(
         f"Sentinelle proactive Bridget (0 jeton LLM) sur {host} :",
         f"- Build actif : {build_id}",
         f"- Heure UTC : {ts}",
-        f"- Anomalies detectees : {len(anomalies)}",
+        f"- Incidents a prendre en charge : {len(to_wake)}",
     ]
-    for item in anomalies:
-        lines.append(f"- [{item['severity']}] {item['summary']}")
+    for item in to_wake:
+        inc = item["incident"]
+        reg_tag = " [REGRESSION]" if inc.get("is_regression") else ""
+        lines.append(
+            f"- [{inc['incident_id']}] [{inc['severity']}]{reg_tag} {inc['summary']}"
+        )
+    ids_hint = " ".join(item["incident"]["incident_id"] for item in to_wake)
     lines.append(
-        "Action : verifier la cause racine avant tout rejeu ; "
-        "cet avis est deduplique par (anomalie, build_id) avec fenetre de refroidissement."
+        "Prise en charge anti-spam : declarer le debut d'intervention avec "
+        f"`ssh cartae 'python3 /home/moi/10.Scripts/64.bridget/scripts/incident-registry.py claim --id <ID> --owner mainteneur-bridget'` "
+        f"(IDs : {ids_hint}), puis `fixed-on-main` ou `resolve` ou `dismiss`."
     )
     return "\n".join(lines)
 
 
-def send_alert(
-    bridget_bin: str,
-    maintainer_id: str,
-    message: str,
-    intent: str,
-    project_root: Path | None = None,
-    cross_project_reason: str = DEFAULT_CROSS_PROJECT_REASON,
-) -> dict[str, Any]:
-    cmd = [
-        bridget_bin,
-        "send",
-        "--to",
-        maintainer_id,
-        "--intent",
-        intent,
-        "--cross-project-reason",
-        cross_project_reason,
-    ]
-    if project_root and project_root.exists():
-        cmd.extend(["--project-root", str(project_root)])
-    cmd.extend(["--", message])
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
-    return {
-        "ok": proc.returncode == 0,
-        "returncode": proc.returncode,
-        "intent": intent,
-        "stdout": proc.stdout.strip()[:400],
-        "stderr": proc.stderr.strip()[:400],
-    }
-
-
 def run_sentinel(
     db_path: Path,
-    state_path: Path,
+    incidents_db_path: Path,
     bridget_bin: str,
     now: int | None = None,
     window_secs: int = DEFAULT_WINDOW_SECS,
     stuck_secs: int = DEFAULT_STUCK_DISPATCH_SECS,
-    cooldown_secs: int = DEFAULT_COOLDOWN_SECS,
     min_refusals: int = DEFAULT_MIN_REFUSALS,
     disk_warn_pct: float = DEFAULT_DISK_WARN_PCT,
     disk_crit_pct: float = DEFAULT_DISK_CRIT_PCT,
     disk_paths: list[Path] | None = None,
     send: bool = False,
-    allow_queue_urgent: bool = True,
+    allow_autostart: bool = True,
     project_root: Path | None = None,
     host: str | None = None,
 ) -> dict[str, Any]:
     now_ts = int(time.time()) if now is None else int(now)
     host_name = host or os.uname().nodename
+    reg = _load_registry_module()
+    wake_mod = _load_sibling("maintainer-wake.py", "bridget_maintainer_wake")
+
     con = connect_readonly(db_path)
+    reg_con = reg.connect_db(incidents_db_path)
     try:
         build_id = detect_build_id(con, bridget_bin=bridget_bin)
         maintainer = find_bridget_maintainer(con)
@@ -540,74 +453,122 @@ def run_sentinel(
         anomalies.extend(detect_repeated_refusals(con, now_ts, window_secs=window_secs, min_count=min_refusals))
         anomalies.extend(detect_prepare_failures(con, now_ts, window_secs=window_secs))
         anomalies.extend(detect_stuck_dispatching(con, now_ts, stuck_secs=stuck_secs))
+
+        check_paths = disk_paths if disk_paths is not None else [Path("/"), db_path.expanduser().parent]
+        anomalies.extend(detect_disk_pressure(check_paths, warn_pct=disk_warn_pct, crit_pct=disk_crit_pct))
+
+        to_wake: list[dict[str, Any]] = []
+        suppressed: list[dict[str, Any]] = []
+        for item in anomalies:
+            if send:
+                outcome = reg.report_incident(
+                    reg_con,
+                    signature=item["key"],
+                    build_id=build_id,
+                    title=item["title"],
+                    summary=item["summary"],
+                    severity=item["severity"],
+                    reporter="incident-sentinel",
+                    references=item.get("references") or [],
+                    now=now_ts,
+                )
+            else:
+                # Mode dry-run : simule sans muter la base incidents.db
+                paused, _ = reg.is_paused(reg_con)
+                existing = reg_con.execute(
+                    "SELECT * FROM incidents WHERE signature = ? AND build_id = ?",
+                    (item["key"], build_id),
+                ).fetchone()
+                if existing is None:
+                    outcome = {
+                        "action": "opened_dry_run",
+                        "should_wake": not paused,
+                        "reason": "paused" if paused else "new_incident",
+                        "incident": {
+                            "incident_id": "inc-dryrun",
+                            "signature": item["key"],
+                            "build_id": build_id,
+                            "status": "open",
+                            "severity": item["severity"],
+                            "title": item["title"],
+                            "summary": item["summary"],
+                            "is_regression": False,
+                        },
+                    }
+                else:
+                    inc_dict = reg._row_to_dict(existing)
+                    should_w = (
+                        inc_dict["status"] == "open"
+                        and int(inc_dict.get("wake_count") or 0) == 0
+                        and not paused
+                    )
+                    outcome = {
+                        "action": "already_handled",
+                        "should_wake": should_w,
+                        "reason": inc_dict["status"],
+                        "incident": inc_dict,
+                    }
+
+            if outcome.get("should_wake"):
+                to_wake.append(outcome)
+            else:
+                suppressed.append(outcome)
+
+        report: dict[str, Any] = {
+            "host": host_name,
+            "now": now_ts,
+            "build_id": build_id,
+            "maintainer": maintainer,
+            "detected_count": len(anomalies),
+            "wake_count": len(to_wake),
+            "suppressed_count": len(suppressed),
+            "to_wake": to_wake,
+            "suppressed": suppressed,
+            "wake_result": None,
+        }
+
+        if not to_wake:
+            return report
+
+        message = format_wake_message(to_wake, build_id=build_id, host=host_name, now=now_ts)
+        report["message"] = message
+        if not send:
+            return report
+
+        if maintainer.get("status") != "ok" or not maintainer.get("agent_id"):
+            report["wake_result"] = {
+                "ok": False,
+                "mode": "skipped",
+                "reason": f"maintainer_{maintainer.get('status')}",
+            }
+            return report
+
+        report["wake_result"] = wake_mod.wake_or_autostart(
+            reg_con=reg_con,
+            bridget_con=con,
+            bridget_bin=bridget_bin,
+            maintainer_id=str(maintainer["agent_id"]),
+            incident_records=[x["incident"] for x in to_wake],
+            message=message,
+            build_id=build_id,
+            project_root=project_root or Path(__file__).resolve().parent.parent,
+            allow_autostart=allow_autostart,
+            now=now_ts,
+        )
+        return report
     finally:
         con.close()
+        reg_con.close()
 
-    check_paths = disk_paths if disk_paths is not None else [Path("/"), db_path.expanduser().parent]
-    anomalies.extend(detect_disk_pressure(check_paths, warn_pct=disk_warn_pct, crit_pct=disk_crit_pct))
 
-    state = load_state(state_path)
-    fresh, suppressed = filter_by_cooldown(
-        anomalies,
-        build_id=build_id,
-        state=state,
-        now=now_ts,
-        cooldown_secs=cooldown_secs,
-    )
-
-    report: dict[str, Any] = {
-        "host": host_name,
-        "now": now_ts,
-        "build_id": build_id,
-        "maintainer": maintainer,
-        "detected_count": len(anomalies),
-        "fresh_count": len(fresh),
-        "suppressed_count": len(suppressed),
-        "fresh": fresh,
-        "suppressed": suppressed,
-        "delivery": None,
-    }
-
-    if not fresh:
-        return report
-
-    has_urgent = any(item.get("severity") == "urgent" for item in fresh)
-    intent = "queue" if (has_urgent and allow_queue_urgent) else "information"
-    message = format_digest_message(fresh, build_id=build_id, host=host_name, now=now_ts)
-    report["planned_intent"] = intent
-    report["message"] = message
-
-    if not send:
-        return report
-
-    if maintainer.get("status") != "ok" or not maintainer.get("agent_id"):
-        report["delivery"] = {
-            "ok": False,
-            "skipped": True,
-            "reason": f"maintainer_{maintainer.get('status')}",
-        }
-        return report
-
-    delivery = send_alert(
-        bridget_bin=bridget_bin,
-        maintainer_id=str(maintainer["agent_id"]),
-        message=message,
-        intent=intent,
-        project_root=project_root,
-    )
-    report["delivery"] = delivery
-    if delivery.get("ok"):
-        sent_map = state.setdefault("sent", {})
-        for item in fresh:
-            sent_map[item["dedup_key"]] = now_ts
-        save_state_atomic(state_path, state, now_ts)
-    return report
+def _load_registry_module():
+    return _load_sibling("incident-registry.py", "bridget_incident_registry")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Chemin de bridget.db (lecture seule)")
-    parser.add_argument("--state", type=Path, default=DEFAULT_STATE, help="Fichier d'etat de deduplication")
+    parser.add_argument("--incidents-db", type=Path, default=DEFAULT_INCIDENTS_DB, help="Registre incidents.db")
     parser.add_argument(
         "--bridget-bin",
         default=shutil.which("bridget") or str(Path.home() / ".local" / "bin" / "bridget"),
@@ -616,14 +577,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--window-secs", type=int, default=DEFAULT_WINDOW_SECS)
     parser.add_argument("--stuck-secs", type=int, default=DEFAULT_STUCK_DISPATCH_SECS)
-    parser.add_argument("--cooldown-secs", type=int, default=DEFAULT_COOLDOWN_SECS)
     parser.add_argument("--min-refusals", type=int, default=DEFAULT_MIN_REFUSALS)
     parser.add_argument("--disk-warn-pct", type=float, default=DEFAULT_DISK_WARN_PCT)
     parser.add_argument("--disk-crit-pct", type=float, default=DEFAULT_DISK_CRIT_PCT)
     parser.add_argument("--now", type=int, default=None, help="Horodatage Unix optionnel (tests)")
-    parser.add_argument("--send", action="store_true", help="Envoyer l'alerte dedupliquee au mainteneur")
+    parser.add_argument("--send", action="store_true", help="Enregistrer et declencher le reveil borne")
     parser.add_argument("--dry-run", action="store_true", help="Analyser sans rien envoyer ni ecrire")
-    parser.add_argument("--no-queue-urgent", action="store_true", help="Forcer intent=information meme sur urgence")
+    parser.add_argument("--no-autostart", action="store_true", help="Ne pas demarrer le mainteneur s'il est hors ligne")
     parser.add_argument("--json", action="store_true", help="Sortie JSON")
     return parser
 
@@ -633,17 +593,16 @@ def main(argv: list[str] | None = None) -> int:
     do_send = bool(args.send and not args.dry_run)
     report = run_sentinel(
         db_path=args.db,
-        state_path=args.state,
+        incidents_db_path=args.incidents_db,
         bridget_bin=args.bridget_bin,
         now=args.now,
         window_secs=args.window_secs,
         stuck_secs=args.stuck_secs,
-        cooldown_secs=args.cooldown_secs,
         min_refusals=args.min_refusals,
         disk_warn_pct=args.disk_warn_pct,
         disk_crit_pct=args.disk_crit_pct,
         send=do_send,
-        allow_queue_urgent=not args.no_queue_urgent,
+        allow_autostart=not args.no_autostart,
         project_root=args.project_root,
     )
     if args.json:
@@ -651,15 +610,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(
             f"[incident-sentinel] host={report['host']} build={report['build_id']} "
-            f"detected={report['detected_count']} fresh={report['fresh_count']} "
+            f"detected={report['detected_count']} to_wake={report['wake_count']} "
             f"suppressed={report['suppressed_count']} maintainer={report['maintainer']['status']}"
         )
-        for item in report["fresh"]:
-            print(f"  - [{item['severity']}] {item['summary']}")
-        if report.get("delivery"):
-            print(f"  delivery={report['delivery']}")
-    delivery = report.get("delivery")
-    if isinstance(delivery, dict) and not delivery.get("ok") and not delivery.get("skipped"):
+        for item in report["to_wake"]:
+            inc = item["incident"]
+            print(f"  - [{inc['incident_id']}] [{inc['severity']}] {inc['summary']}")
+        if report.get("wake_result"):
+            print(f"  wake_result={report['wake_result']}")
+    wake_res = report.get("wake_result")
+    if isinstance(wake_res, dict) and not wake_res.get("ok") and wake_res.get("mode") not in ("skipped", "autostart_blocked"):
         return 1
     return 0
 

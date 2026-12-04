@@ -82,13 +82,14 @@ const NAMESPACE_098: uuid::Uuid = uuid::Uuid::from_bytes([
 // Entrée CLI
 // ---------------------------------------------------------------------------
 
-const USAGE: &str = "Usage : bridget t3 <install [--no-service] | status | uninstall | serve>
+const USAGE: &str = "Usage : bridget t3 <install [--no-service] | status | uninstall | serve | open-session>
 
-  install    Émet une session t3 dédiée (`t3 auth session issue`), enregistre
-             le service de pont, n'écrit rien dans t3code. Idempotent.
-  status     Serveur t3code, session, service et fils exposés.
-  uninstall  Retire le service, révoque la session, efface l'état du pont.
-  serve      Lance le pont au premier plan (utilisé par le service).
+  install       Émet une session t3 dédiée (`t3 auth session issue`), enregistre
+                le service de pont, n'écrit rien dans t3code. Idempotent.
+  status        Serveur t3code, session, service et fils exposés.
+  uninstall     Retire le service, révoque la session, efface l'état du pont.
+  serve         Lance le pont au premier plan (utilisé par le service).
+  open-session  Ouvre un nouveau fil T3 dans un projet existant et lance le premier tour.
 
 Prérequis : t3code démarré et le CLI `t3` installé (npm i -g t3).
 ";
@@ -130,6 +131,7 @@ fn invoke(arguments: &[String]) -> Result<i32, String> {
             serve(&Paths::from_environment()?)?;
             Ok(0)
         }
+        "open-session" => open_session_cli(&Paths::from_environment()?, rest),
         "--help" | "-h" | "help" => {
             print!("{USAGE}");
             Ok(0)
@@ -654,6 +656,160 @@ fn status(paths: &Paths) -> Result<i32, String> {
             Err(ContractError::Unauthorized) => println!("  session refusée par t3code (401)"),
             Err(e) => println!("  fils illisibles : {e}"),
         }
+    }
+    Ok(0)
+}
+
+fn open_session_cli(paths: &Paths, args: &[String]) -> Result<i32, String> {
+    let mut project_root: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut provider: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut as_json = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--project-root" => {
+                idx += 1;
+                project_root = args.get(idx).cloned();
+            }
+            "--title" => {
+                idx += 1;
+                title = args.get(idx).cloned();
+            }
+            "--prompt" => {
+                idx += 1;
+                prompt = args.get(idx).cloned();
+            }
+            "--provider" => {
+                idx += 1;
+                provider = args.get(idx).cloned();
+            }
+            "--model" => {
+                idx += 1;
+                model = args.get(idx).cloned();
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("option inconnue pour open-session : {other}")),
+        }
+        idx += 1;
+    }
+    let project_root = project_root
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "open-session exige --project-root <chemin>".to_string())?;
+    let title = title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Maintenance Bridget".to_string());
+    let prompt = prompt
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "open-session exige --prompt <message>".to_string())?;
+
+    let token = read_json::<TokenFile>(&paths.token())?
+        .ok_or_else(|| "session t3 absente (lancer bridget t3 install)".to_string())?;
+    let base = contract::base_dir().map_err(|e| e.to_string())?;
+    let runtime = contract::read_runtime(&base).map_err(|e| e.to_string())?;
+    let client = Client::new(&runtime, &token.token);
+    let snapshot = client.snapshot().map_err(|e| e.to_string())?;
+
+    let wanted_canon = std::fs::canonicalize(&project_root).ok();
+    let project = snapshot
+        .projects
+        .iter()
+        .find(|p| {
+            p.workspace_root == project_root
+                || wanted_canon.as_ref().is_some_and(|w| {
+                    std::fs::canonicalize(&p.workspace_root)
+                        .ok()
+                        .as_ref()
+                        == Some(w)
+                })
+        })
+        .ok_or_else(|| format!("project_not_found_in_t3:{project_root}"))?;
+
+    let (chosen_provider, chosen_model) = match (provider, model) {
+        (Some(p), Some(m)) => (p, m),
+        (Some(p), None) => {
+            let m = match p.as_str() {
+                "claude" | "claudeAgent" => "claude-opus-4-6",
+                "antigravity" => "gemini-3.1-pro-high",
+                _ => "gpt-5.4",
+            };
+            (p, m.to_string())
+        }
+        _ => {
+            let inferred_provider = snapshot
+                .threads
+                .iter()
+                .filter(|t| t.project_id == project.id && t.is_live())
+                .find_map(|t| t.provider_instance_id.clone())
+                .unwrap_or_else(|| "codex".to_string());
+            let inferred_model = match inferred_provider.as_str() {
+                "claude" | "claudeAgent" => "claude-opus-4-6",
+                "antigravity" => "gemini-3.1-pro-high",
+                _ => "gpt-5.4",
+            };
+            (inferred_provider, inferred_model.to_string())
+        }
+    };
+
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    let create_cmd = json!({
+        "type": "thread.create",
+        "commandId": uuid::Uuid::new_v4().to_string(),
+        "threadId": thread_id,
+        "projectId": project.id,
+        "title": title,
+        "createdBy": "agent",
+        "creationSource": "mcp",
+        "modelSelection": {
+            "instanceId": chosen_provider,
+            "model": chosen_model,
+        },
+        "runtimeMode": "approval-required",
+        "interactionMode": "default",
+        "branch": null,
+        "worktreePath": null,
+    });
+    crate::t3code_contract_v2::rpc(
+        &runtime.base_url(),
+        &token.token,
+        "orchestration.dispatchCommand",
+        &create_cmd,
+    )
+    .map_err(|e| format!("t3_thread_create_failed:{e}"))?;
+
+    let dispatch_cmd = json!({
+        "type": "message.dispatch",
+        "commandId": uuid::Uuid::new_v4().to_string(),
+        "threadId": thread_id,
+        "messageId": uuid::Uuid::new_v4().to_string(),
+        "text": prompt,
+        "attachments": [],
+        "createdBy": "agent",
+        "creationSource": "mcp",
+        "dispatchMode": {"type": "queue_after_active"},
+    });
+    crate::t3code_contract_v2::rpc(
+        &runtime.base_url(),
+        &token.token,
+        "orchestration.dispatchCommand",
+        &dispatch_cmd,
+    )
+    .map_err(|e| format!("t3_message_dispatch_failed:{e}"))?;
+
+    let payload = json!({
+        "ok": true,
+        "thread_id": thread_id,
+        "project_id": project.id,
+        "title": title,
+        "provider": chosen_provider,
+        "model": chosen_model,
+    });
+    if as_json {
+        println!("{payload}");
+    } else {
+        println!("fil T3 ouvert : {thread_id} (projet {}, titre : {title})", project.id);
     }
     Ok(0)
 }

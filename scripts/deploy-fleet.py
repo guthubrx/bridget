@@ -781,6 +781,37 @@ def main(argv: list[str] | None = None) -> int:
             report["smoke"] = smoke_res
             smoke_ok = bool(smoke_res.get("ok"))
 
+    if canary_ok and not report["failed"] and smoke_ok and not args.dry_run and not args.canary_only:
+        master_alias = ssh_map.get(args.master, args.master)
+        deployed_build_id = None
+        for chk in (report.get("smoke") or {}).get("checks") or []:
+            if chk.get("name") == "daemon_status" and chk.get("build_id"):
+                deployed_build_id = str(chk["build_id"])
+                break
+        if deployed_build_id:
+            try:
+                res_inc = subprocess.run(
+                    [
+                        "ssh",
+                        "-o",
+                        "ConnectTimeout=5",
+                        master_alias,
+                        "python3",
+                        "/home/moi/10.Scripts/64.bridget/scripts/incident-registry.py",
+                        "resolve-deployed",
+                        "--build-id",
+                        deployed_build_id,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                    check=False,
+                )
+                if res_inc.returncode == 0 and res_inc.stdout.strip():
+                    report["resolved_incidents"] = json.loads(res_inc.stdout)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                pass
+
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

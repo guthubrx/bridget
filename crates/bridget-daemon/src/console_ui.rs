@@ -1431,6 +1431,18 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             "/api/settings",
             get(crate::console_admin::route_api_settings_get),
         )
+        .route(
+            "/api/incidents",
+            get(crate::console_admin::route_api_incidents_get),
+        )
+        .route(
+            "/api/incidents/pause",
+            post(crate::console_admin::route_api_incidents_pause),
+        )
+        .route(
+            "/api/incidents/action",
+            post(crate::console_admin::route_api_incidents_action),
+        )
         .route("/api/session", get(route_api_session))
         .route(
             "/api/settings/automanaged",

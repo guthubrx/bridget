@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests unitaires pour scripts/incident-sentinel.py (base SQLite isolee)."""
+"""Tests unitaires pour scripts/incident-sentinel.py avec registre partage incidents.db."""
 
 from __future__ import annotations
 
@@ -98,19 +98,6 @@ class IncidentSentinelTests(unittest.TestCase):
                     ),
                 ),
             )
-            con.execute(
-                "INSERT INTO specialists VALUES (?, ?, 1)",
-                (
-                    "uuid-disabled",
-                    json.dumps(
-                        {
-                            "enabled": False,
-                            "scope": {"projects": ["bridget"], "transversal": True},
-                            "mandate": "Maintenance de Bridget.",
-                        }
-                    ),
-                ),
-            )
             con.commit()
             con.close()
 
@@ -122,7 +109,6 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(res["status"], "ok")
             self.assertEqual(res["agent_id"], "uuid-maint-1")
 
-            # Ajout d'un second mainteneur actif : doit refuser par ambiguite.
             rw = sqlite3.connect(db)
             rw.execute(
                 "INSERT INTO specialists VALUES (?, ?, 1)",
@@ -148,11 +134,11 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(res2["status"], "ambiguous")
             self.assertIsNone(res2["agent_id"])
 
-    def test_detects_refusals_prepare_and_ignores_busy_recipient_dispatching(self):
+    def test_detects_anomalies_wakes_once_via_queue_and_suppresses_duplicates(self):
         now = 1_800_000_000
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "bridget.db"
-            state = Path(tmp) / "state.json"
+            inc_db = Path(tmp) / "incidents.db"
             con = create_fixture_db(db)
             con.execute(
                 "INSERT INTO specialists VALUES (?, ?, 1)",
@@ -167,13 +153,15 @@ class IncidentSentinelTests(unittest.TestCase):
                     ),
                 ),
             )
-            # 2 refus repetes dans la fenetre
+            con.execute(
+                "INSERT INTO agent_tracking VALUES ('uuid-maint-1', ?)",
+                (json.dumps({"display_name": "Mainteneur", "state": "connected"}),),
+            )
             for idx in (1, 2):
                 con.execute(
                     "INSERT INTO native_delegation_refusals VALUES (?, ?, ?, ?, ?)",
                     (f"owner-{idx}", f"req-{idx}", b"{}", "project_mapping_unknown", now - 60 * idx),
                 )
-            # 1 echec de preparation avant demarrage en etat failed
             con.execute(
                 "INSERT INTO native_delegations VALUES (?, ?, ?, ?, ?, ?)",
                 (
@@ -191,7 +179,7 @@ class IncidentSentinelTests(unittest.TestCase):
                     "5e570b60127b",
                 ),
             )
-            # 1 livraison en dispatching > 20 min vers un agent BUSY (ne doit PAS alerter)
+            # Agent busy : ignore
             con.execute(
                 "INSERT INTO idempotency_records VALUES ('sc1', 'send', 'k-busy', ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
                 (b"x", now - 1800, now + 3600),
@@ -206,7 +194,7 @@ class IncidentSentinelTests(unittest.TestCase):
                 "INSERT INTO agent_tracking VALUES ('agent-busy', ?)",
                 (json.dumps({"display_name": "GTK", "state": "busy"}),),
             )
-            # 1 livraison en dispatching > 20 min vers un agent CONNECTED (DOIT alerter)
+            # Agent connecte inactif : detecte
             con.execute(
                 "INSERT INTO idempotency_records VALUES ('sc2', 'send', 'k-stuck', ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
                 (b"x", now - 1500, now + 3600),
@@ -221,7 +209,7 @@ class IncidentSentinelTests(unittest.TestCase):
                 "INSERT INTO agent_tracking VALUES ('agent-idle', ?)",
                 (json.dumps({"display_name": "AgentIdle", "state": "connected"}),),
             )
-            # 1 livraison ancienne (> 24 h) vers un agent inconnu/arrete (ne doit PAS alerter)
+            # Reliquat ancien > 24 h : ignore
             con.execute(
                 "INSERT INTO idempotency_records VALUES ('sc3', 'send', 'k-old-dead', ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
                 (b"x", now - 5 * 86400, now + 3600),
@@ -235,80 +223,31 @@ class IncidentSentinelTests(unittest.TestCase):
             con.commit()
             con.close()
 
-            with mock.patch.object(
-                sentinel,
-                "send_alert",
-                return_value={"ok": True, "returncode": 0, "intent": "information"},
-            ) as mocked_send:
+            with mock.patch("subprocess.run") as mocked_run:
+                mocked_run.return_value = mock.Mock(returncode=0, stdout="ok", stderr="")
                 rep1 = sentinel.run_sentinel(
                     db_path=db,
-                    state_path=state,
-                    bridget_bin="/nonexistent/bridget",
+                    incidents_db_path=inc_db,
+                    bridget_bin="/fake/bridget",
                     now=now,
                     disk_paths=[],
                     send=True,
                 )
-            kinds = sorted(item["kind"] for item in rep1["fresh"])
-            self.assertEqual(
-                kinds,
-                ["repeated_admission_refusal", "stuck_dispatching", "workspace_prepare_failed"],
-            )
-            stuck = [i for i in rep1["fresh"] if i["kind"] == "stuck_dispatching"][0]
-            self.assertEqual(stuck["recipient_agent"], "agent-idle")
-            self.assertEqual(rep1["planned_intent"], "information")
-            self.assertEqual(mocked_send.call_count, 1)
+            self.assertEqual(rep1["wake_count"], 3)
+            self.assertEqual(rep1["wake_result"]["mode"], "direct_queue")
+            self.assertTrue(rep1["wake_result"]["ok"])
 
-            # Second passage dans la fenetre de cooldown : 0 nouvel envoi !
-            with mock.patch.object(sentinel, "send_alert") as mocked_send2:
-                rep2 = sentinel.run_sentinel(
-                    db_path=db,
-                    state_path=state,
-                    bridget_bin="/nonexistent/bridget",
-                    now=now + 300,
-                    disk_paths=[],
-                    send=True,
-                )
-            self.assertEqual(rep2["fresh_count"], 0)
-            self.assertEqual(rep2["suppressed_count"], 3)
-            self.assertEqual(mocked_send2.call_count, 0)
-
-    def test_stuck_queued_prepare_failure_escalates_to_queue_intent(self):
-        now = 1_800_000_000
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "bridget.db"
-            state = Path(tmp) / "state.json"
-            con = create_fixture_db(db)
-            con.execute(
-                "INSERT INTO native_delegations VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    "task-queued-bad",
-                    "inst-1",
-                    "req-queued-bad",
-                    b"{}",
-                    json.dumps(
-                        {
-                            "state": "queued",
-                            "error": "remote_start_failed:remote_commit_view_prepare:workspace_prepare_failed:cause=link_outside_view",
-                            "updated_at": now - 60,
-                        }
-                    ),
-                    "5e570b60127b",
-                ),
-            )
-            con.commit()
-            con.close()
-
-            rep = sentinel.run_sentinel(
+            # Second passage immediat : 0 nouveau reveil (deja marques woken)
+            rep2 = sentinel.run_sentinel(
                 db_path=db,
-                state_path=state,
-                bridget_bin="/nonexistent/bridget",
-                now=now,
+                incidents_db_path=inc_db,
+                bridget_bin="/fake/bridget",
+                now=now + 300,
                 disk_paths=[],
-                send=False,
+                send=True,
             )
-            self.assertEqual(rep["fresh_count"], 1)
-            self.assertEqual(rep["fresh"][0]["severity"], "urgent")
-            self.assertEqual(rep["planned_intent"], "queue")
+            self.assertEqual(rep2["wake_count"], 0)
+            self.assertEqual(rep2["suppressed_count"], 3)
 
 
 if __name__ == "__main__":

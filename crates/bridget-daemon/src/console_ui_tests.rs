@@ -770,9 +770,40 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 6000,
-        "budget UI dépassé : {ui_lines} lignes (max 6000 incluant Modèle B v5 : carte SVG flotte 3 couches, enrôlement inline, marge/steer, alertes bilingues FR/EN, palette Cmd+K et historique URL)"
+        ui_lines <= 7200,
+        "budget UI dépassé : {ui_lines} lignes (max 7200 incluant Modèle B v5, enrôlement inline, activité graphes et panneau Incidents & Coupe-circuits)"
     );
+}
+
+#[tokio::test]
+async fn spec413_incidents_console_routes_require_auth() {
+    let dir = std::env::temp_dir().join(format!("bridget-inc-ui-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let prefs = dir.join("prefs.json");
+    let (port, _token, _state) = spawn_test_server(None, None, prefs, Duration::from_secs(60)).await;
+
+    let r_get = raw_http(port, "GET", "/api/incidents", &[], None).await;
+    assert_eq!(r_get.status, 401);
+    let r_pause = raw_http(
+        port,
+        "POST",
+        "/api/incidents/pause",
+        &[],
+        Some(r#"{"paused":true}"#),
+    )
+    .await;
+    assert!(matches!(r_pause.status, 401 | 403));
+    let r_act = raw_http(
+        port,
+        "POST",
+        "/api/incidents/action",
+        &[],
+        Some(r#"{"incident_id":"inc-1","action":"dismiss"}"#),
+    )
+    .await;
+    assert!(matches!(r_act.status, 401 | 403));
+    assert!(VIEW_ACCOUNTS_JS.contains("incidentsPauseToggleBtn"));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 struct FakeActivityBackend {
