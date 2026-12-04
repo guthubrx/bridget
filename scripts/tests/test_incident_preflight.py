@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests unitaires pour scripts/incident-preflight.py."""
+"""Tests unitaires pour scripts/incident-preflight.py avec registre partage incidents.db."""
 
 from __future__ import annotations
 
@@ -13,6 +13,12 @@ SPEC = importlib.util.spec_from_file_location("incident_preflight", SCRIPT_PATH)
 assert SPEC and SPEC.loader
 preflight = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(preflight)
+
+REG_PATH = Path(__file__).resolve().parent.parent / "incident-registry.py"
+SPEC_R = importlib.util.spec_from_file_location("incident_registry_pf_t", REG_PATH)
+assert SPEC_R and SPEC_R.loader
+reg = importlib.util.module_from_spec(SPEC_R)
+SPEC_R.loader.exec_module(reg)
 
 
 class IncidentPreflightTests(unittest.TestCase):
@@ -47,9 +53,10 @@ class IncidentPreflightTests(unittest.TestCase):
             self.assertEqual(res["verdict"], "false_positive")
             self.assertEqual(res["reason"], "bare_client_r5_filter")
 
-    def test_deduplicates_by_code_and_build_id_and_redacts_secrets(self):
+    def test_shared_registry_recommends_queue_once_and_suppresses_when_claimed(self):
+        now = 1_800_000_000
         with tempfile.TemporaryDirectory() as tmp:
-            cache = Path(tmp) / "cache.json"
+            inc_db = Path(tmp) / "incidents.db"
             r1 = preflight.evaluate_incident(
                 project="/Users/moi/Nextcloud/10.Scripts/75.roadmap",
                 code="project_mapping_unknown",
@@ -57,43 +64,36 @@ class IncidentPreflightTests(unittest.TestCase):
                 summary="Refus avec token Bearer abcdef1234567890 et ghp_1234567890abcdef1234",
                 build_id="5e570b60127b",
                 blocking=False,
+                reporter="roadmappeur",
                 request_id="req-01",
-                cache_path=cache,
-                record=True,
-                now=1_800_000_000,
+                incidents_db=inc_db,
+                now=now,
             )
             self.assertEqual(r1["verdict"], "send")
-            self.assertEqual(r1["recommended_intent"], "information")
+            self.assertEqual(r1["recommended_intent"], "queue")
+            self.assertTrue(str(r1["incident_id"]).startswith("inc-"))
             self.assertNotIn("abcdef1234567890", r1["report_body"])
             self.assertNotIn("ghp_1234567890abcdef1234", r1["report_body"])
             self.assertIn("[REDACTED]", r1["report_body"])
 
-            # Meme code + meme build dans la fenetre -> doublon bloque
-            r2 = preflight.evaluate_incident(
-                project="/Users/moi/Nextcloud/10.Scripts/75.roadmap",
-                code="project_mapping_unknown",
-                action="bridget_delegate_graph",
-                summary="Second essai",
-                build_id="5e570b60127b",
-                blocking=False,
-                cache_path=cache,
-                now=1_800_000_600,
-            )
-            self.assertEqual(r2["verdict"], "duplicate")
+            # Le mainteneur prend l'incident en charge -> le second agent obtient already_handled (0 spam)
+            con = reg.connect_db(inc_db)
+            reg.claim_incident(con, r1["incident_id"], "mainteneur-bridget", now=now + 30)
+            con.close()
 
-            # Nouveau build_id -> autorise un nouvel envoi, et blocking=True choisit queue
-            r3 = preflight.evaluate_incident(
-                project="/Users/moi/Nextcloud/10.Scripts/75.roadmap",
+            r2 = preflight.evaluate_incident(
+                project="/Users/moi/Nextcloud/10.Scripts/73.parix",
                 code="project_mapping_unknown",
                 action="bridget_delegate_graph",
-                summary="Toujours present apres mise a jour",
-                build_id="deadbeef9999",
-                blocking=True,
-                cache_path=cache,
-                now=1_800_000_600,
+                summary="Second agent touche",
+                build_id="5e570b60127b",
+                reporter="agent-parix",
+                incidents_db=inc_db,
+                now=now + 60,
             )
-            self.assertEqual(r3["verdict"], "send")
-            self.assertEqual(r3["recommended_intent"], "queue")
+            self.assertEqual(r2["verdict"], "already_handled")
+            self.assertEqual(r2["incident_status"], "in_progress")
+            self.assertEqual(r2["occurrences"], 2)
 
 
 if __name__ == "__main__":

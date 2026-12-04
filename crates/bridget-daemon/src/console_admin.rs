@@ -4701,3 +4701,225 @@ pub(crate) async fn route_api_machines_layout_post(
         ),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Incidents & Auto-maintenance (lecture/controle du registre partage incidents.db)
+// ---------------------------------------------------------------------------
+
+fn run_incident_registry_cli(args: &[String]) -> Result<Value, String> {
+    let local_db = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".cache/bridget-core/incidents.db"))
+        .filter(|p| p.exists());
+    let local_script = PathBuf::from("/home/moi/10.Scripts/64.bridget/scripts/incident-registry.py");
+    let output = if local_db.is_some() && local_script.is_file() {
+        Command::new("python3")
+            .arg(&local_script)
+            .args(args)
+            .output()
+            .map_err(|e| format!("execution locale incident-registry impossible : {e}"))?
+    } else {
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-o",
+            "ConnectTimeout=4",
+            "-o",
+            "BatchMode=yes",
+            "cartae",
+            "python3",
+            "/home/moi/10.Scripts/64.bridget/scripts/incident-registry.py",
+        ]);
+        cmd.args(args);
+        cmd.output()
+            .map_err(|e| format!("appel ssh cartae incident-registry impossible : {e}"))?
+    };
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Err(if !err.is_empty() { err } else { out });
+    }
+    serde_json::from_slice::<Value>(&output.stdout)
+        .map_err(|e| format!("JSON incident-registry invalide : {e}"))
+}
+
+fn valid_incident_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub(crate) async fn route_api_incidents_get(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(|| {
+        run_incident_registry_cli(&["status".into(), "--limit".into(), "30".into()])
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => json_with_headers(
+            StatusCode::OK,
+            json!({
+                "unavailable": true,
+                "error": e,
+                "paused": false,
+                "autostart_last_hour": 0,
+                "max_autostart_per_hour": 2,
+                "counts": {"open": 0, "in_progress": 0, "fixed_on_main": 0, "resolved": 0, "dismissed": 0},
+                "live_session_hosts": [],
+                "incidents": []
+            }),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "incidents_join_error",
+            &e.to_string(),
+            "Lecture incidents interrompue",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct IncidentsPauseRequest {
+    paused: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+pub(crate) async fn route_api_incidents_pause(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<IncidentsPauseRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let reason: String = req
+        .reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(180)
+        .collect();
+    let args = if req.paused {
+        vec![
+            "pause".into(),
+            "--reason".into(),
+            if reason.trim().is_empty() {
+                "Pause demandée depuis la console Bridget".into()
+            } else {
+                reason
+            },
+        ]
+    } else {
+        vec!["resume".into()]
+    };
+    let res = tokio::task::spawn_blocking(move || run_incident_registry_cli(&args)).await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "incidents_pause_failed",
+            &e,
+            &format!("Échec mise en pause : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "incidents_join_error",
+            &e.to_string(),
+            "Opération interrompue",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct IncidentsActionRequest {
+    incident_id: String,
+    action: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    build_id: String,
+}
+
+pub(crate) async fn route_api_incidents_action(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<IncidentsActionRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    if !valid_incident_id(&req.incident_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_incident_id",
+            "Identifiant d'incident invalide.",
+            "Refusé : identifiant invalide",
+        );
+    }
+    let clean_reason: String = req
+        .reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect();
+    let args: Vec<String> = match req.action.as_str() {
+        "dismiss" => vec![
+            "dismiss".into(),
+            "--id".into(),
+            req.incident_id,
+            "--reason".into(),
+            if clean_reason.trim().is_empty() {
+                "Classé faux positif depuis la console Bridget".into()
+            } else {
+                clean_reason
+            },
+        ],
+        "resolve" => vec![
+            "resolve".into(),
+            "--id".into(),
+            req.incident_id,
+            "--build-id".into(),
+            if req.build_id.trim().is_empty() {
+                "manual-console".into()
+            } else {
+                req.build_id.chars().filter(|c| !c.is_control()).take(64).collect()
+            },
+            "--note".into(),
+            if clean_reason.trim().is_empty() {
+                "Clôturé depuis la console Bridget".into()
+            } else {
+                clean_reason
+            },
+        ],
+        _ => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_incident_action",
+                "Action inconnue (dismiss ou resolve).",
+                "Refusé : action inconnue",
+            );
+        }
+    };
+    let res = tokio::task::spawn_blocking(move || run_incident_registry_cli(&args)).await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "incidents_action_failed",
+            &e,
+            &format!("Échec action incident : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "incidents_join_error",
+            &e.to_string(),
+            "Opération interrompue",
+        ),
+    }
+}

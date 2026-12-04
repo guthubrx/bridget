@@ -113,7 +113,7 @@ export function computeActionItems(statusData, machinesData, snoozes, lang) {
 }
 
 export function renderAccountsView(ctx) {
-  const { data, machinesData, snoozes, lang, onLogin, onRepairKeychain, onOpenFleet, onRunMaintenance, onSnooze, onRefresh } = ctx;
+  const { data, machinesData, incidentsData, snoozes, lang, onLogin, onRepairKeychain, onOpenFleet, onRunMaintenance, onSnooze, onRefresh, onToggleIncidentsPause, onIncidentAction } = ctx;
   const root = document.getElementById("accountsRoot");
   const banner = document.getElementById("alertBanner");
   if (banner) banner.classList.add("hidden");
@@ -125,6 +125,53 @@ export function renderAccountsView(ctx) {
   }
 
   const { active, snoozed } = computeActionItems(data, machinesData, snoozes, lang);
+
+  const renderIncidentsPanel = () => {
+    const inc = incidentsData;
+    if (!inc) return "";
+    const paused = Boolean(inc.paused);
+    const hosts = Array.isArray(inc.live_session_hosts) ? inc.live_session_hosts : [];
+    const list = (Array.isArray(inc.incidents) ? inc.incidents : []).filter((x) => x.status !== "resolved" && x.status !== "dismissed");
+    const counts = inc.counts || {};
+    const statusLabel = (s) => ({ open: en ? "Open" : "Ouvert", in_progress: en ? "In progress" : "En cours", fixed_on_main: en ? "Fixed on main" : "Corrigé sur main" }[s] || s);
+    const hostBadges = hosts.length
+      ? hosts.map((h) => `<span class="pill ok">${esc(h.host_id)} (${esc(h.kind)})</span>`).join(" ")
+      : `<span class="pill">${en ? "Headless fallback only" : "Repli headless natif uniquement"}</span>`;
+    const rowsHtml = list.length
+      ? list.map((it) => `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border)">
+            <div style="min-width:0">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span class="pill ${it.severity === "urgent" ? "err" : (it.status === "in_progress" ? "ok" : "warn")}">${esc(statusLabel(it.status))}</span>
+                <strong>${esc(it.title || it.signature)}</strong>
+                <span class="row-sub">(${esc(it.incident_id)} · ${it.occurrences || 1}x)</span>
+              </div>
+              <div class="row-sub" style="margin-top:3px">${esc(it.summary || "")}${it.owner_agent ? ` · ${en ? "Owner" : "Pris en charge"}: ${esc(it.owner_agent)}` : ""}${it.fix_commit ? ` · main: ${esc(String(it.fix_commit).slice(0, 8))}` : ""}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0">
+              <button class="btn sm" type="button" data-inc-act="resolve" data-inc-id="${esc(it.incident_id)}">${en ? "Resolve" : "Clore"}</button>
+              <button class="btn sm" type="button" data-inc-act="dismiss" data-inc-id="${esc(it.incident_id)}">${en ? "Dismiss" : "Faux positif"}</button>
+            </div>
+          </div>`).join("")
+      : `<div class="row-sub" style="margin-top:8px">${en ? "No active Bridget incident." : "Aucun incident Bridget actif."}</div>`;
+    return `<article class="verify-card" style="margin-bottom:14px">
+      <div class="verify-head">
+        <div class="verify-title">
+          <span class="pill ${paused ? "warn" : "ok"}">${paused ? (en ? "Auto-maintenance paused" : "Auto-maintenance en pause") : (en ? "Auto-maintenance active" : "Auto-maintenance active")}</span>
+          <span>${en ? "Bridget Incidents & Circuit Breaker" : "Incidents Bridget & Coupe-circuits"}</span>
+        </div>
+        <button class="btn sm ${paused ? "primary" : ""}" type="button" id="incidentsPauseToggleBtn">${paused ? (en ? "Resume" : "Reprendre") : (en ? "Pause" : "Mettre en pause")}</button>
+      </div>
+      <div class="row-sub" style="display:flex;gap:12px;flex-wrap:wrap;margin:6px 0">
+        <span>${en ? "Autostarts (1h)" : "Démarrages auto (1 h)"} : <strong>${Number(inc.autostart_last_hour || 0)} / ${Number(inc.max_autostart_per_hour || 2)}</strong></span>
+        <span>${en ? "Open" : "Ouverts"} : <strong>${Number(counts.open || 0)}</strong></span>
+        <span>${en ? "In progress" : "En cours"} : <strong>${Number(counts.in_progress || 0)}</strong></span>
+        <span>${en ? "Waiting rollout" : "Sur main"} : <strong>${Number(counts.fixed_on_main || 0)}</strong></span>
+      </div>
+      <div class="row-sub" style="margin-bottom:6px">${en ? "Interactive session hosts" : "Hébergeurs de session actifs"} : ${hostBadges}</div>
+      ${rowsHtml}
+    </article>`;
+  };
 
   const renderCard = (it, isSnoozed) => {
     const pillCls = it.severity === "err" ? "err" : "warn";
@@ -161,7 +208,15 @@ export function renderAccountsView(ctx) {
       </details>`
     : "";
 
-  root.innerHTML = mainHtml + snoozedHtml;
+  root.innerHTML = renderIncidentsPanel() + mainHtml + snoozedHtml;
+
+  const pauseBtn = root.querySelector("#incidentsPauseToggleBtn");
+  if (pauseBtn && onToggleIncidentsPause && incidentsData) {
+    pauseBtn.onclick = () => onToggleIncidentsPause(!incidentsData.paused);
+  }
+  for (const b of root.querySelectorAll("[data-inc-act]")) {
+    b.onclick = () => onIncidentAction && onIncidentAction(b.getAttribute("data-inc-id"), b.getAttribute("data-inc-act"));
+  }
 
   const byKey = new Map([...active, ...snoozed].map((it) => [it.key, it]));
   for (const b of root.querySelectorAll("[data-act-key]")) {
