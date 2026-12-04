@@ -74,6 +74,69 @@ class PremiereVue(unittest.TestCase):
         remote = {"machine_id": "cartae", "origin_host": "monordinateur"}
         self.assertFalse(prep.first_view_prepares_project(False, "auto-x", {"mappings": {}}, remote))
 
+    def test_spec412q_same_host_git_new_repo_and_first_commit_view_without_ssh(self):
+        import json
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "roadmap"
+            repo.mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            for args in (
+                ["git", "init"],
+                ["git", "config", "user.email", "test@example.invalid"],
+                ["git", "config", "user.name", "Test"],
+            ):
+                subprocess.run(args, cwd=repo, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            (repo / "README.md").write_text("ok\n")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://github.com/guthubrx/75.roadmap.git"],
+                cwd=repo,
+                env=env,
+                check=True,
+            )
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, env=env, check=True, stdout=subprocess.PIPE
+            ).stdout.decode().strip()
+
+            reg_dir = root / "reg"
+            reg_dir.mkdir(mode=0o700)
+            reg_path = reg_dir / "agents.json"
+            reg_path.write_text(json.dumps({
+                "machines": {
+                    "monordinateur": {
+                        "enabled": True,
+                        "worker_id": "worker-mac",
+                        "provisioning_revision": 1,
+                        "credential_fingerprint": "a" * 64,
+                        "mappings": {},
+                    }
+                }
+            }))
+            os.chmod(reg_path, 0o600)
+
+            # Premier CommitView sur projet Git neuf sur la même machine : pas de SSH !
+            res = prep.prepare({
+                "registry": str(reg_path),
+                "machine_id": "monordinateur",
+                "origin_host": "monordinateur",
+                "source_root": str(repo),
+                "cwd": str(repo),
+                "commit": head,
+                "project_id": None,
+                "origin_worker_registry": True,
+                "objects_only": True,
+            })
+            self.assertFalse(res["needs_bundle"])
+            self.assertTrue(res["project_id"].startswith("auto-"))
+            self.assertEqual(res["mapping"]["remote_root"], str(repo))
+            self.assertEqual(res["mapping"]["expected_git_identity"], "https://github.com/guthubrx/75.roadmap.git")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3419,12 +3419,14 @@ impl OriginProofRequest {
                     .map_err(|_| ("parent", WorkerRefusal::PermissionsChanged))?;
                 require(worker_atom(target_machine, 128), "target_machine")?;
                 // Le helper objects_only sait préparer une vue sur sa propre machine.
-                // Le helper sait aussi rattacher un dossier partagé local hors Git.
+                // Le helper sait aussi rattacher un dossier partagé local hors Git
+                // ainsi qu'un dépôt Git local sur la machine source.
                 require(
                     target_machine != &self.worker.machine_id
                         || matches!(source.workspace, Some(WorkspaceRequest::CommitView {}))
                         || source
-                            .is_local_shared_directory(&self.worker.machine_id, target_machine),
+                            .is_local_shared_directory(&self.worker.machine_id, target_machine)
+                        || source.is_local_git_repository(&self.worker.machine_id, target_machine),
                     "target_machine",
                 )?;
                 require(
@@ -4151,6 +4153,11 @@ impl WorkerSourceBase {
             && self.expected_base_commit.is_none()
             && self.workload == AutoDelegateWorkload::General
             && matches!(self.workspace, None | Some(WorkspaceRequest::Shared {}))
+    }
+
+    /// Dépôt Git local sur la même machine : rattachement direct sans SSH ni copie.
+    pub fn is_local_git_repository(&self, origin: &str, target: &str) -> bool {
+        origin == target && self.expected_base_commit.is_some()
     }
 }
 

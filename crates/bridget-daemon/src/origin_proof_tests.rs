@@ -152,23 +152,37 @@ fn spec254_local_directory_prepare_reaches_real_helper_without_git_or_ssh() {
     };
     assert!(envelope.validate_shape().is_ok());
     let before = std::fs::read(&path).unwrap();
-    for case in 0..4 {
+    for case in 0..3 {
         let mut wrong = envelope.clone();
         if let OriginProofOperation::PrepareProject { source, .. } = &mut wrong.request {
             match case {
-                0 => source.expected_base_commit = Some("a".repeat(40)),
-                1 => {
+                0 => {
                     source.workspace = Some(WorkspaceRequest::Worktree {
                         base_ref: None,
                         branch: None,
                     })
                 }
-                2 => source.workload = AutoDelegateWorkload::Compilation,
+                1 => source.workload = AutoDelegateWorkload::Compilation,
                 _ => source.cwd = "relative".into(),
             }
         }
         assert!(wrong.validate_shape().is_err());
     }
+    // Avec expected_base_commit sur un dossier hors Git, l'enveloppe est admise en forme
+    // (dépôt Git local sur la même machine) mais l'exécution refuse sans modifier le registre.
+    let mut non_git_commit = envelope.clone();
+    if let OriginProofOperation::PrepareProject { source, .. } = &mut non_git_commit.request {
+        source.expected_base_commit = Some("a".repeat(40));
+    }
+    assert!(non_git_commit.validate_shape().is_ok());
+    assert!(matches!(
+        execute_with_context(&non_git_commit, || 10_000, |_| panic!("no provider"), Some(&path)),
+        OriginProofResult::ProjectPrepared {
+            preparation_error: Some(_),
+            project: None,
+            ..
+        }
+    ));
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let result = execute_with_context(&envelope, || 10_000, |_| panic!("no provider"), Some(&path));
     assert!(
@@ -396,8 +410,18 @@ fn mobile177_origin_sources_read_real_git_and_reject_escape_without_launching() 
             Some(&root.join("agents.json"))),OriginProofResult::ProjectPrepared {preparation_error:Some(code),..}
             if code=="expected_base_commit_mismatch")
     );
-    if let OriginProofOperation::PrepareProject { target_machine, .. } = &mut envelope.request {
+    if let OriginProofOperation::PrepareProject {
+        target_machine,
+        source,
+        ..
+    } = &mut envelope.request
+    {
         *target_machine = "origin177".into();
+        source.expected_base_commit = None;
+        source.workspace = Some(WorkspaceRequest::Worktree {
+            branch: None,
+            base_ref: None,
+        });
     }
     assert_eq!(
         envelope.validate_shape_detailed().unwrap_err().0,
@@ -443,6 +467,8 @@ fn mobile177_origin_sources_read_real_git_and_reject_escape_without_launching() 
         assert_eq!(found, field);
         assert_eq!(wrong.validate_shape(), Err(reason));
     }
+    // Sur la même machine avec un commit Git attesté, Shared et Worktree sont admis en forme.
+    // Sans commit Git, Worktree ou Compilation sur la même machine restent refusés sur target_machine.
     for workspace in [
         WorkspaceRequest::Shared {},
         WorkspaceRequest::Worktree {
@@ -450,9 +476,27 @@ fn mobile177_origin_sources_read_real_git_and_reject_escape_without_launching() 
             base_ref: None,
         },
     ] {
+        let mut same_git = valid.clone();
+        if let OriginProofOperation::PrepareProject { source, .. } = &mut same_git.request {
+            source.workspace = Some(workspace);
+        }
+        assert!(same_git.validate_shape().is_ok());
+    }
+    for (workspace, workload) in [
+        (
+            WorkspaceRequest::Worktree {
+                branch: None,
+                base_ref: None,
+            },
+            AutoDelegateWorkload::General,
+        ),
+        (WorkspaceRequest::Shared {}, AutoDelegateWorkload::Compilation),
+    ] {
         let mut wrong = valid.clone();
         if let OriginProofOperation::PrepareProject { source, .. } = &mut wrong.request {
+            source.expected_base_commit = None;
             source.workspace = Some(workspace);
+            source.workload = workload;
         }
         assert_eq!(
             wrong.validate_shape_detailed().unwrap_err().0,
@@ -494,4 +538,198 @@ fn mobile177_origin_sources_read_real_git_and_reject_escape_without_launching() 
     assert_eq!(git(&["rev-parse", "HEAD"]), head);
     assert!(!source.join(".worktrees").exists());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn spec412q_same_host_new_git_repo_prepares_without_ssh() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+    if std::env::var_os("BRIDGET_TEST_LOCAL412Q").is_none() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("b412q-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "origin_proof::tests::spec412q_same_host_new_git_repo_prepares_without_ssh",
+                "--nocapture",
+            ])
+            .env("BRIDGET_TEST_LOCAL412Q", &root)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os("BRIDGET_TEST_LOCAL412Q").unwrap());
+    let repo_with_remote = root.join("roadmap");
+    let repo_without_remote = root.join("local-only");
+    for repo in [&repo_with_remote, &repo_without_remote] {
+        std::fs::create_dir(repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {:?}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "fixture@example.invalid"]);
+        run_git(&["config", "user.name", "Fixture"]);
+        std::fs::write(repo.join("README.md"), "ok\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+    }
+    let set_origin = std::process::Command::new("git")
+        .args(["remote", "add", "origin", "https://github.com/guthubrx/75.roadmap.git"])
+        .current_dir(&repo_with_remote)
+        .output()
+        .unwrap();
+    assert!(set_origin.status.success());
+    let head_with_remote = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_with_remote)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let head_without_remote = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_without_remote)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let namespace = root.join("registry");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&namespace)
+        .unwrap();
+    let path = namespace.join("agents.json");
+    let mut envelope = request();
+    let config = serde_json::json!({"machines":{envelope.worker.machine_id.clone():{
+        "enabled":true,"worker_id":envelope.worker.worker_id,"provisioning_revision":1,
+        "credential_fingerprint":"a".repeat(64),"mappings":{}}}});
+    bridget_transport::fsutil::write_private_file_atomic(
+        &path,
+        &serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+
+    // 1) Dépôt Git local sans remote.origin.url -> refus fermé explicite, registre intact.
+    let parent_no_remote = ProviderPermissions {
+        version: 1,
+        source: "provider_turn".into(),
+        run_id: "run412q-1".into(),
+        provider_session_id: "session412q".into(),
+        provider_instance_id: "instance412q".into(),
+        revision: 1,
+        driver: "codex_app_server".into(),
+        cwd: repo_without_remote.to_string_lossy().into_owned(),
+        runtime_mode: "full-access".into(),
+        interaction_mode: "default".into(),
+        provider_policy: serde_json::json!({"kind":"codex","approval_policy":"never",
+            "approvals_reviewer":"user","sandbox_policy":{"type":"dangerFullAccess"}}),
+    };
+    envelope.request = OriginProofOperation::PrepareProject {
+        parent: parent_no_remote,
+        source: WorkerSourceBase {
+            cwd: repo_without_remote.to_string_lossy().into_owned(),
+            expected_base_commit: Some(head_without_remote),
+            workspace: Some(WorkspaceRequest::Worktree {
+                base_ref: None,
+                branch: None,
+            }),
+            workload: AutoDelegateWorkload::General,
+        },
+        target_machine: envelope.worker.machine_id.clone(),
+        project_id: None,
+        return_context: true,
+    };
+    assert!(envelope.validate_shape().is_ok());
+    let refused = execute_with_context(&envelope, || 10_000, |_| panic!("no provider"), Some(&path));
+    assert!(
+        matches!(
+            refused,
+            OriginProofResult::ProjectPrepared {
+                preparation_error: Some(ref code),
+                project: None,
+                ..
+            } if code == "project_preparation_git_remote_missing"
+        ),
+        "{refused:?}"
+    );
+
+    // 2) Dépôt Git local neuf avec remote.origin.url -> auto-rattaché sans SSH.
+    let parent_ok = ProviderPermissions {
+        version: 1,
+        source: "provider_turn".into(),
+        run_id: "run412q-2".into(),
+        provider_session_id: "session412q".into(),
+        provider_instance_id: "instance412q".into(),
+        revision: 1,
+        driver: "codex_app_server".into(),
+        cwd: repo_with_remote.to_string_lossy().into_owned(),
+        runtime_mode: "full-access".into(),
+        interaction_mode: "default".into(),
+        provider_policy: serde_json::json!({"kind":"codex","approval_policy":"never",
+            "approvals_reviewer":"user","sandbox_policy":{"type":"dangerFullAccess"}}),
+    };
+    envelope.request = OriginProofOperation::PrepareProject {
+        parent: parent_ok,
+        source: WorkerSourceBase {
+            cwd: repo_with_remote.to_string_lossy().into_owned(),
+            expected_base_commit: Some(head_with_remote),
+            workspace: Some(WorkspaceRequest::Worktree {
+                base_ref: None,
+                branch: None,
+            }),
+            workload: AutoDelegateWorkload::General,
+        },
+        target_machine: envelope.worker.machine_id.clone(),
+        project_id: None,
+        return_context: true,
+    };
+    assert!(envelope.validate_shape().is_ok());
+    let prepared = execute_with_context(&envelope, || 10_000, |_| panic!("no provider"), Some(&path));
+    let OriginProofResult::ProjectPrepared {
+        preparation_error: None,
+        project: Some(project),
+        ..
+    } = prepared
+    else {
+        panic!("same-host git prepare failed: {prepared:?}");
+    };
+    assert!(project.project_id.starts_with("auto-"));
+    assert_eq!(
+        project.mapping["remote_root"].as_str().unwrap(),
+        repo_with_remote.to_string_lossy()
+    );
+    assert_eq!(
+        project.mapping["expected_git_identity"].as_str().unwrap(),
+        "https://github.com/guthubrx/75.roadmap.git"
+    );
 }
