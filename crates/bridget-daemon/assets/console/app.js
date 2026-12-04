@@ -537,17 +537,18 @@ async function handleLogin(conn, logoutFirst, enableOnSuccess) {
     setLoginBanner("err", `✕ Connexion interrompue (code ${res.exitCode})`, "Ouvrez le journal technique ci-dessous pour voir le détail.");
   }
   loadStatus();
-  if (state.activeView === "usage") loadUsage(true, true);
+  if (state.activeView === "usage" || state.activeView === "energy") loadUsage(true, true);
 }
 
 // Connexion groupée : une seule fenêtre OAuth, machines traitées l'une après l'autre.
 // L'ordre séquentiel garantit que le code copié depuis la page du fournisseur
 // part vers la bonne machine (un code ne porte pas l'identité de son serveur).
-async function handleBatchLogin(conns) {
+async function handleBatchLogin(conns, forceLogoutFirst) {
   if (!conns || !conns.length) return;
   if (conns.length === 1) {
     const c = conns[0];
-    handleLogin(c, c.auth_state === "authenticated", false);
+    const doLogout = typeof forceLogoutFirst === "boolean" ? forceLogoutFirst : c.auth_state === "authenticated";
+    handleLogin(c, doLogout, false);
     return;
   }
   stopLoginPolling();
@@ -562,7 +563,8 @@ async function handleBatchLogin(conns) {
   const body = `<p>Une seule fenêtre de connexion s'ouvre. Bridget y charge chaque machine à son tour : validez le compte, cliquez « Copier » sur la page du fournisseur, puis la machine suivante s'affiche.</p>
     <div class="batch-list">${listHtml}</div>
     <div id="batchLoginWidgets"></div>`;
-  openModal(`Connexion groupée · ${conns.length} comptes`, body, [{ label: "Annuler", onClick: closeModal }]);
+  const verb = forceLogoutFirst ? "Changement groupé" : "Connexion groupée";
+  openModal(`${verb} · ${conns.length} profils`, body, [{ label: "Annuler", onClick: closeModal }]);
   let okCount = 0;
   const failures = [];
   for (let i = 0; i < conns.length; i += 1) {
@@ -574,7 +576,8 @@ async function handleBatchLogin(conns) {
     const st = document.getElementById(`blStat${i}`);
     if (row) row.classList.add("running");
     if (st) st.innerHTML = `<span class="spinner" aria-hidden="true"></span> En cours (${i + 1}/${conns.length})…`;
-    const r = await runLoginSession(c, c.auth_state === "authenticated", false, { keepPopup: true });
+    const doLogout = typeof forceLogoutFirst === "boolean" ? forceLogoutFirst : c.auth_state === "authenticated";
+    const r = await runLoginSession(c, doLogout, false, { keepPopup: true });
     if (r.cancelled || cancelled) break;
     if (row) { row.classList.remove("running"); row.classList.add(r.ok ? "done" : "err"); }
     if (st) st.textContent = r.ok ? `✓ ${r.who || "Connecté"}` : `✕ ${r.state}`;
@@ -591,9 +594,9 @@ async function handleBatchLogin(conns) {
   } else {
     setLoginBanner("warn", `▲ ${okCount}/${conns.length} connexions réussies`, `Échec sur : ${failures.join(", ")}. Relancez ces lignes seules pour voir leur journal.`);
   }
-  showFeedback(failures.length ? "warn" : "ok", failures.length ? "▲" : "✓", `Connexion groupée : ${okCount}/${conns.length} réussies.`);
+  showFeedback(failures.length ? "warn" : "ok", failures.length ? "▲" : "✓", `${verb} : ${okCount}/${conns.length} réussies.`);
   loadStatus();
-  if (state.activeView === "usage") loadUsage(true, true);
+  if (state.activeView === "usage" || state.activeView === "energy") loadUsage(true, true);
 }
 
 function handleOpenPrepare() {
@@ -1730,32 +1733,102 @@ async function handleManageUsageAccount(sub) {
   const conns = (state.data && state.data.connections) || [];
   const cids = new Set(sub.connection_ids || []);
   const hosts = new Set((sub.machines && sub.machines.length) ? sub.machines : [sub.machine_id]);
-  const matches = conns.filter((c) => {
+  const exactMatches = conns.filter((c) => {
     const cidHit = cids.has(c.connection_id) || (c.covered_connections || []).some((cc) => cids.has(cc));
-    return hosts.has(c.machine_id) && (cidHit || c.engine === sub.engine);
+    return hosts.has(c.machine_id) && cidHit;
   });
+  const exactIds = new Set(exactMatches.map((c) => `${c.machine_id}:${c.connection_id}`));
+  const otherMatches = conns.filter((c) =>
+    hosts.has(c.machine_id) && c.engine === sub.engine && !exactIds.has(`${c.machine_id}:${c.connection_id}`)
+  );
+  const primaryList = exactMatches.length ? exactMatches : otherMatches;
+  const extraList = exactMatches.length ? otherMatches : [];
+  const allList = [...primaryList, ...extraList];
   const logoutFirst = sub.logged_in !== false;
-  if (matches.length === 1) {
-    handleLogin(matches[0], logoutFirst, false);
-    return;
-  }
-  if (matches.length === 0) {
+  if (allList.length === 0) {
     selectView("all");
     return;
   }
-  const listHtml = matches.map((c, idx) =>
-    `<button class="btn" type="button" data-pick-conn="${idx}" style="justify-content:space-between;width:100%"><span><strong>${esc(c.machine_id)}</strong> · ${esc(c.account_label || c.engine)}</span><span class="row-sub">${esc(c.connection_id)}</span></button>`
-  ).join("");
-  openModal(`${logoutFirst ? "Changer de compte" : "Connecter"} · ${sub.account_label}`, `<div style="display:flex;flex-direction:column;gap:8px">${listHtml}</div>`, [
+  if (primaryList.length === 1 && extraList.length === 0) {
+    handleLogin(primaryList[0], logoutFirst, false);
+    return;
+  }
+  const kindLabel = (c) => (c.managed || String(c.connection_id || "").startsWith("account-"))
+    ? "Profil isolé"
+    : "Profil par défaut";
+  const renderPickRow = (c, idx, checked) => {
+    const emailTag = c.account_email ? `<span class="pick-conn-email">${esc(c.account_email)}</span>` : "";
+    return `<label class="pick-conn-row">
+      <input type="checkbox" data-pick-conn="${idx}" ${checked ? "checked" : ""} />
+      <span class="pick-conn-main">
+        <span class="pick-conn-top"><strong>${esc(c.machine_id)}</strong> · <span class="pick-conn-kind">${kindLabel(c)}</span>${emailTag}</span>
+        <span class="pick-conn-id" title="${esc(c.connection_id)}">${esc(c.connection_id)}</span>
+      </span>
+    </label>`;
+  };
+  const primaryHtml = primaryList.map((c, idx) => renderPickRow(c, idx, true)).join("");
+  const extraHtml = extraList.length
+    ? `<details class="pick-conn-extra">
+        <summary>Autres profils ${esc(sub.engine)} sur ces machines (${extraList.length} · autre compte)</summary>
+        <div class="pick-conn-list" style="margin-top:8px">${extraList.map((c, idx) => renderPickRow(c, primaryList.length + idx, false)).join("")}</div>
+      </details>`
+    : "";
+  const verb = logoutFirst ? "Changer" : "Connecter";
+  const body = `<p class="row-sub" style="margin:0 0 10px">Cochez les machines à modifier : Bridget enchaîne la reconnexion l'une après l'autre dans une seule fenêtre.</p>
+    <div style="display:flex;justify-content:flex-end;margin-bottom:8px">
+      <button class="btn sm" type="button" id="pickConnToggleAll">Tout décocher</button>
+    </div>
+    <div class="pick-conn-list">${primaryHtml}</div>
+    ${extraHtml}`;
+  openModal(`${logoutFirst ? "Changer de compte" : "Connecter"} · ${sub.account_label}`, body, [
     { label: "Annuler", onClick: closeModal },
+    {
+      label: `${verb} (${primaryList.length})`,
+      primary: true,
+      onClick: () => {
+        const picked = [];
+        for (const cb of document.querySelectorAll("input[data-pick-conn]:checked")) {
+          const item = allList[Number(cb.getAttribute("data-pick-conn"))];
+          if (item) picked.push(item);
+        }
+        if (!picked.length) return;
+        closeModal();
+        handleBatchLogin(picked, logoutFirst);
+      },
+    },
   ]);
-  for (const b of document.querySelectorAll("[data-pick-conn]")) {
-    b.onclick = () => {
-      const conn = matches[Number(b.getAttribute("data-pick-conn"))];
-      closeModal();
-      if (conn) handleLogin(conn, logoutFirst, false);
+  const syncControls = () => {
+    const boxes = Array.from(document.querySelectorAll("input[data-pick-conn]"));
+    const checkedCount = boxes.filter((b) => b.checked).length;
+    const submitBtn = document.querySelector("#modalFoot .btn.primary");
+    if (submitBtn) {
+      submitBtn.disabled = checkedCount === 0;
+      submitBtn.textContent = checkedCount > 0 ? `${verb} (${checkedCount})` : "Sélectionnez au moins 1 machine";
+    }
+    const toggleBtn = document.getElementById("pickConnToggleAll");
+    if (toggleBtn) {
+      const primaryBoxes = boxes.slice(0, primaryList.length);
+      const allPrimaryChecked = primaryBoxes.every((b) => b.checked);
+      toggleBtn.textContent = allPrimaryChecked ? "Tout décocher" : "Cocher ce compte";
+    }
+  };
+  for (const cb of document.querySelectorAll("input[data-pick-conn]")) {
+    cb.onchange = syncControls;
+  }
+  const toggleBtn = document.getElementById("pickConnToggleAll");
+  if (toggleBtn) {
+    toggleBtn.onclick = () => {
+      const boxes = Array.from(document.querySelectorAll("input[data-pick-conn]"));
+      const primaryBoxes = boxes.slice(0, primaryList.length);
+      const next = !primaryBoxes.every((b) => b.checked);
+      for (const b of primaryBoxes) b.checked = next;
+      if (!next) {
+        for (const b of boxes.slice(primaryList.length)) b.checked = false;
+      }
+      syncControls();
     };
   }
+  syncControls();
 }
 
 async function handleManageMachineCell(machineId, engine, cell) {
