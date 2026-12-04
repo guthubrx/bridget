@@ -8109,7 +8109,7 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             (
                 "view_conservation_unconfirmed",
                 "La clôture de conservation de cette vue n'est pas confirmée.",
-                "Conserver la tâche, sa clé et tous les fichiers. Faire vérifier la capacité WorkspaceViewV1 et le reçu de conservation de la même liaison par le responsable Bridget ; la cause précise de l'absence d'accusé reste inconnue. Ne pas effacer un marqueur, déduire l'arrêt ou relancer une mission. Si cet accès manque, demander une intervention ciblée du responsable. Les autres travaux autorisés suivent leur propre état.",
+                "Juste après la remise du résultat ou bridget_task_ack, la clôture asynchrone peut encore être en cours pendant quelques secondes : relire bridget_task_status une fois après quelques secondes avant d'escalader. Conserver la tâche, sa clé et tous les fichiers. Si l'état persiste après relecture, faire vérifier la capacité WorkspaceViewV1 et le reçu de conservation de la même liaison par le responsable Bridget ; la cause précise de l'absence d'accusé reste inconnue. Ne pas effacer un marqueur, déduire l'arrêt ou relancer une mission. Si cet accès manque, demander une intervention ciblée du responsable. Les autres travaux autorisés suivent leur propre état.",
             )
         } else if !task.cleanup_done {
             (

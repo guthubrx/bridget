@@ -111,6 +111,21 @@ class IncidentPreflightTests(unittest.TestCase):
             self.assertEqual(res["verdict"], "false_positive")
             self.assertEqual(res["reason"], "transient_reconnect_recovered")
 
+    def test_filters_async_view_conservation_closure_when_recovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = preflight.evaluate_incident(
+                project="/Volumes/8TB2/50-repos-archives/11.Repositories/revue",
+                code="view_conservation_unconfirmed",
+                action="bridget_task_status",
+                summary="Cloture en cours juste apres ack puis cleanup_done=true",
+                build_id="cc3ec0e8f1a9",
+                recovered=True,
+                cache_path=Path(tmp) / "cache.json",
+                now=1_800_000_000,
+            )
+            self.assertEqual(res["verdict"], "false_positive")
+            self.assertEqual(res["reason"], "async_closure_completed")
+
 
 if __name__ == "__main__":
     unittest.main()
