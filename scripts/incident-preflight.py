@@ -42,6 +42,10 @@ TRANSIENT_RECONNECT_TOKENS = (
     "origin_proof_unavailable",
     "permission_attestation_unavailable",
 )
+ASYNC_CLOSURE_TOKENS = (
+    "view_conservation_unconfirmed",
+    "stop_unconfirmed",
+)
 
 SECRET_PATTERNS = (
     re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
@@ -264,6 +268,19 @@ def evaluate_incident(
                 "correspond a une fenetre normale de reconnexion ou de deploiement du daemon."
             ),
             "next_action": "Ne pas signaler un episode isole deja recupere ; signaler uniquement si le refus persiste apres retour du lien.",
+            "dedup_key": f"{norm_code}@{build_id}",
+        }
+
+    # 2c. Faux positif : cloture asynchrone de vue/arret enfant verifiee trop tot apres ack.
+    if recovered and any(tok in norm_code for tok in ASYNC_CLOSURE_TOKENS):
+        return {
+            "verdict": "false_positive",
+            "reason": "async_closure_completed",
+            "explanation": (
+                "La cloture de conservation (commit_view) et la confirmation d'arret enfant "
+                "s'executent de facon asynchrone sur le cycle suivant du daemon apres bridget_task_ack."
+            ),
+            "next_action": "Relire bridget_task_status une fois apres quelques secondes ; ne signaler que si l'etat persiste.",
             "dedup_key": f"{norm_code}@{build_id}",
         }
 
