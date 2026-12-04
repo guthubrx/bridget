@@ -2337,6 +2337,7 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
                 "state": s.state,
                 "task_id": s.task_id,
                 "error": s.error,
+                "error_detail": s.error_detail,
                 "factual_summary": s.factual_summary,
                 "result_excerpt": s.result_excerpt,
                 "convergence": s.convergence_state,
@@ -2856,6 +2857,7 @@ pub(super) fn handle_submit(
                     },
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -3234,6 +3236,94 @@ fn task_is_cancellable_for_graph(st: &DaemonState, task_id: &str) -> bool {
         })
 }
 
+/// Construit un message d'erreur lisible pour un refus d'admission de graphe en
+/// conservant les faits essentiels de `result["detail"]` (`stage`, `project_checks`,
+/// `field`, `cause`) afin que le message ne renvoie jamais vers un détail absent.
+fn format_admission_refusal_error(
+    prefix: Option<&str>,
+    result: &Value,
+    code: &str,
+    hint: &str,
+    max_chars: usize,
+) -> String {
+    let msg = result["message"].as_str().unwrap_or(code);
+    let mut facts = Vec::new();
+    if let Some(detail) = result.get("detail").and_then(Value::as_object) {
+        if let Some(stage) = detail.get("stage").and_then(Value::as_str)
+            && !stage.is_empty()
+        {
+            facts.push(format!("stage={stage}"));
+        }
+        if let Some(checks) = detail.get("project_checks").and_then(Value::as_array) {
+            let items: Vec<String> = checks
+                .iter()
+                .filter_map(|c| {
+                    let machine = c.get("machine_id").and_then(Value::as_str)?;
+                    let reason = c.get("code").and_then(Value::as_str)?;
+                    Some(format!("{machine}:{reason}"))
+                })
+                .collect();
+            if !items.is_empty() {
+                facts.push(format!("project_checks={}", items.join(",")));
+            }
+        }
+        if let Some(field) = detail.get("field").and_then(Value::as_str)
+            && !field.is_empty()
+        {
+            facts.push(format!("field={field}"));
+        }
+        if let Some(cause) = detail.get("cause").and_then(Value::as_str)
+            && !cause.is_empty()
+        {
+            facts.push(format!("cause={cause}"));
+        }
+    }
+    let detail_suffix = if facts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", facts.join("; "))
+    };
+    let head = match prefix {
+        Some(p) if !p.is_empty() => format!("{p}:{code}"),
+        _ => code.to_owned(),
+    };
+    format!("{head}: {msg}{detail_suffix}{hint}")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Conserve une projection bornée de `result["detail"]` pour `bridget_graph_status`
+/// (`stage`, `project_checks`, `field`, `cause`, `recovery`, `human_action`, etc.).
+fn extract_admission_error_detail(result: &Value) -> Option<Value> {
+    let detail = result.get("detail")?;
+    let obj = detail.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let serialized = serde_json::to_string(detail).ok()?;
+    if serialized.len() <= 4096 {
+        return Some(detail.clone());
+    }
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "stage",
+        "scope",
+        "context_status",
+        "project_checks",
+        "field",
+        "cause",
+        "recovery",
+        "human_action",
+        "resets_at",
+    ] {
+        if let Some(val) = obj.get(key) {
+            compact.insert(key.to_owned(), val.clone());
+        }
+    }
+    (!compact.is_empty()).then_some(Value::Object(compact))
+}
+
 fn apply_admission_response_locked(
     graph: &mut NativeGraphRecord,
     idx: usize,
@@ -3279,9 +3369,11 @@ fn apply_admission_response_locked(
                     );
                     return;
                 }
-                let msg = result["message"].as_str().unwrap_or(code);
                 graph.steps[idx].state = "failed".into();
-                graph.steps[idx].error = Some(format!("{code}: {msg}").chars().take(512).collect());
+                graph.steps[idx].error = Some(format_admission_refusal_error(
+                    None, &result, code, "", 768,
+                ));
+                graph.steps[idx].error_detail = extract_admission_error_detail(&result);
                 graph.steps[idx].finished_at = Some(now);
                 if let Some(cs) = graph.steps[idx].convergence_state.as_mut() {
                     cs.phase = "done".into();
@@ -4986,6 +5078,7 @@ pub(super) fn handle_activity_detail(
                     "cwd": step.delegation.cwd,
                     "task_prompt_excerpt": truncate_chars(&step.delegation.task, 4000),
                     "error": step.error,
+                    "error_detail": step.error_detail,
                     "factual_summary": step.factual_summary,
                     "result_excerpt": step.result_excerpt.as_deref().map(|r| truncate_chars(r, 4000)),
                     "convergence": step.convergence_state,
@@ -8223,7 +8316,6 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             &task_id, &graph_id, &step_id, suppress,
                                         );
                                     } else {
-                                        let msg = result["message"].as_str().unwrap_or(code);
                                         let hint = if code == "expected_base_commit_mismatch"
                                             || code == "base_commit_not_found"
                                             || code == "workspace_base_unavailable"
@@ -8233,12 +8325,16 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             ""
                                         };
                                         current.steps[pos].state = "failed".into();
-                                        current.steps[pos].error = Some(
-                                            format!("convergence_verify_failed:{code}: {msg}{hint}")
-                                                .chars()
-                                                .take(640)
-                                                .collect(),
-                                        );
+                                        current.steps[pos].error =
+                                            Some(format_admission_refusal_error(
+                                                Some("convergence_verify_failed"),
+                                                &result,
+                                                code,
+                                                hint,
+                                                768,
+                                            ));
+                                        current.steps[pos].error_detail =
+                                            extract_admission_error_detail(&result);
                                         current.steps[pos].finished_at = Some(now);
                                         if let Some(cs) =
                                             current.steps[pos].convergence_state.as_mut()
@@ -8444,14 +8540,17 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                                 now,
                                             );
                                         } else {
-                                            let msg = result["message"].as_str().unwrap_or(code);
                                             current.steps[pos].state = "failed".into();
-                                            current.steps[pos].error = Some(
-                                                format!("convergence_produce_failed:{code}: {msg}")
-                                                    .chars()
-                                                    .take(512)
-                                                    .collect(),
-                                            );
+                                            current.steps[pos].error =
+                                                Some(format_admission_refusal_error(
+                                                    Some("convergence_produce_failed"),
+                                                    &result,
+                                                    code,
+                                                    "",
+                                                    768,
+                                                ));
+                                            current.steps[pos].error_detail =
+                                                extract_admission_error_detail(&result);
                                             current.steps[pos].finished_at = Some(now);
                                             if let Some(cs) =
                                                 current.steps[pos].convergence_state.as_mut()
@@ -8665,20 +8764,20 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                                 suppress,
                                             );
                                         } else {
-                                            let msg = result["message"].as_str().unwrap_or(code);
                                             apply_map_item_failed(
                                                 &mut current,
                                                 pos,
                                                 item_index,
                                                 false,
-                                                Some(
-                                                    format!("{code}: {msg}")
-                                                        .chars()
-                                                        .take(512)
-                                                        .collect(),
-                                                ),
+                                                Some(format_admission_refusal_error(
+                                                    None, &result, code, "", 768,
+                                                )),
                                                 now,
                                             );
+                                            if current.steps[pos].error_detail.is_none() {
+                                                current.steps[pos].error_detail =
+                                                    extract_admission_error_detail(&result);
+                                            }
                                         }
                                     }
                                     other => {
@@ -8827,7 +8926,6 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             &tid, &graph_id, &step_id, suppress,
                                         );
                                     } else {
-                                        let msg = result["message"].as_str().unwrap_or(code);
                                         if let Some(cs) =
                                             current.steps[pos].convergence_state.as_mut()
                                             && let Some(cand) = cs
@@ -8836,12 +8934,13 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                                 .find(|c| c.candidate_id == candidate_id)
                                         {
                                             cand.phase = "failed".into();
-                                            cand.reason = Some(
-                                                format!("{code}: {msg}")
-                                                    .chars()
-                                                    .take(400)
-                                                    .collect(),
-                                            );
+                                            cand.reason = Some(format_admission_refusal_error(
+                                                None, &result, code, "", 640,
+                                            ));
+                                        }
+                                        if current.steps[pos].error_detail.is_none() {
+                                            current.steps[pos].error_detail =
+                                                extract_admission_error_detail(&result);
                                         }
                                         finalize_candidates_if_all_failed(
                                             &mut current.steps[pos],
@@ -9075,7 +9174,6 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             &tid, &graph_id, &step_id, suppress,
                                         );
                                     } else {
-                                        let msg = result["message"].as_str().unwrap_or(code);
                                         let hint = if code == "expected_base_commit_mismatch"
                                             || code == "base_commit_not_found"
                                             || code == "workspace_base_unavailable"
@@ -9092,12 +9190,13 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                                 .find(|c| c.candidate_id == candidate_id)
                                         {
                                             cand.phase = "failed".into();
-                                            cand.reason = Some(
-                                                format!("{code}: {msg}{hint}")
-                                                    .chars()
-                                                    .take(512)
-                                                    .collect(),
-                                            );
+                                            cand.reason = Some(format_admission_refusal_error(
+                                                None, &result, code, hint, 768,
+                                            ));
+                                        }
+                                        if current.steps[pos].error_detail.is_none() {
+                                            current.steps[pos].error_detail =
+                                                extract_admission_error_detail(&result);
                                         }
                                         finalize_candidates_if_all_failed(
                                             &mut current.steps[pos],
@@ -9254,6 +9353,7 @@ mod tests {
                     state: "waiting_dependencies".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -9359,6 +9459,7 @@ mod tests {
                     state: "failed".into(),
                     task_id: Some("t-a".into()),
                     error: Some("boom".into()),
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: Some(1),
@@ -9386,6 +9487,7 @@ mod tests {
                     state: "waiting_dependencies".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -9413,6 +9515,7 @@ mod tests {
                     state: "waiting_dependencies".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -9440,6 +9543,7 @@ mod tests {
                     state: "running".into(),
                     task_id: Some("t-x".into()),
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: Some(1),
@@ -9711,6 +9815,7 @@ mod tests {
             state: "running".into(),
             task_id: Some("ver-1".into()),
             error: None,
+            error_detail: None,
             result_excerpt: Some("code prêt".into()),
             factual_summary: Some(json!({"commit": "a".repeat(40), "files_changed": 2})),
             started_at: Some(10),
@@ -9898,6 +10003,7 @@ mod tests {
                     state: "completed".into(),
                     task_id: Some("t-a".into()),
                     error: None,
+                    error_detail: None,
                     result_excerpt: Some("prep ok".into()),
                     factual_summary: None,
                     started_at: Some(1),
@@ -9931,6 +10037,7 @@ mod tests {
                     state: "waiting_dependencies".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -10062,6 +10169,7 @@ mod tests {
             state: "running".into(),
             task_id: Some("prod-t0".into()),
             error: None,
+            error_detail: None,
             result_excerpt: None,
             factual_summary: None,
             started_at: Some(10),
@@ -10324,6 +10432,7 @@ mod tests {
                     state: a_state.into(),
                     task_id: Some("t-a".into()),
                     error: (a_state == "failed").then(|| "stagnation".into()),
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: Some(1),
@@ -10351,6 +10460,7 @@ mod tests {
                     state: "waiting_dependencies".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -10378,6 +10488,7 @@ mod tests {
                     state: "waiting_dependencies".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -10495,6 +10606,7 @@ mod tests {
             state: "running".into(),
             task_id: Some("t1".into()),
             error: None,
+            error_detail: None,
             result_excerpt: Some("extrait iter 1".into()),
             factual_summary: None,
             started_at: Some(10),
@@ -10578,6 +10690,7 @@ mod tests {
                     state: "waiting_dependencies".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -10794,6 +10907,7 @@ mod tests {
                     state: "running".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: Some(10),
@@ -10821,6 +10935,7 @@ mod tests {
                     state: "waiting_dependencies".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -10996,6 +11111,7 @@ mod tests {
             state: "running".into(),
             task_id: Some("ver-t0".into()),
             error: None,
+            error_detail: None,
             result_excerpt: None,
             factual_summary: None,
             started_at: Some(10),
@@ -11279,6 +11395,7 @@ mod tests {
                     state: "running".into(),
                     task_id: Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into()),
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: Some(now + 1),
@@ -11306,6 +11423,7 @@ mod tests {
                     state: "waiting_dependencies".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -11824,6 +11942,7 @@ mod tests {
             state: "running".into(),
             task_id: Some("task-prod-1".into()),
             error: None,
+            error_detail: None,
             result_excerpt: None,
             factual_summary: None,
             started_at: Some(100),
@@ -11972,6 +12091,7 @@ mod tests {
             state: "running".into(),
             task_id: Some("prod-1".into()),
             error: None,
+            error_detail: None,
             result_excerpt: None,
             factual_summary: None,
             started_at: Some(100),
@@ -12239,6 +12359,7 @@ mod tests {
             state: "completed".into(),
             task_id: None,
             error: None,
+            error_detail: None,
             result_excerpt: None,
             factual_summary: Some(serde_json::json!({"git": {"head_commit": commit_a}})),
             started_at: Some(1),
@@ -12473,6 +12594,7 @@ mod tests {
             state: "running".into(),
             task_id: Some("prod-1".into()),
             error: None,
+            error_detail: None,
             result_excerpt: None,
             factual_summary: None,
             started_at: Some(100),
@@ -12764,6 +12886,7 @@ mod tests {
             started_at: Some(100),
             finished_at: None,
             error: None,
+            error_detail: None,
             result_excerpt: None,
             factual_summary: None,
         };
@@ -13027,6 +13150,7 @@ mod tests {
                     state: "launching".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -13054,6 +13178,7 @@ mod tests {
                     state: "completed".into(),
                     task_id: Some("t-done".into()),
                     error: None,
+                    error_detail: None,
                     result_excerpt: Some("ok".into()),
                     factual_summary: None,
                     started_at: Some(1),
@@ -13082,6 +13207,7 @@ mod tests {
                     state: "launching".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -13110,6 +13236,7 @@ mod tests {
                     state: "launching".into(),
                     task_id: None,
                     error: None,
+                    error_detail: None,
                     result_excerpt: None,
                     factual_summary: None,
                     started_at: None,
@@ -13214,6 +13341,7 @@ mod tests {
             state: "running".into(),
             task_id: Some("prod-1".into()),
             error: None,
+            error_detail: None,
             result_excerpt: None,
             factual_summary: None,
             started_at: Some(100),
@@ -13288,5 +13416,37 @@ mod tests {
         );
         assert_eq!(graph_terminal_notice_intent("completed"), None);
         assert_eq!(graph_terminal_notice_intent("failed"), None);
+    }
+
+    #[test]
+    fn spec412q_graph_admission_refusal_exposes_project_checks_and_stage() {
+        let refusal = serde_json::json!({
+            "status": "refused",
+            "code": "project_mapping_unknown",
+            "message": "Faire vérifier les correspondances indiquées dans detail.project_checks, sur les machines et à l’étape nommées.",
+            "detail": {
+                "stage": "candidate_mapping",
+                "scope": "this_admission",
+                "project_checks": [
+                    {"machine_id": "monordinateur", "code": "project_mapping_unknown"}
+                ]
+            }
+        });
+        let formatted = format_admission_refusal_error(
+            None,
+            &refusal,
+            "project_mapping_unknown",
+            "",
+            768,
+        );
+        assert!(formatted.contains("stage=candidate_mapping"), "{formatted}");
+        assert!(
+            formatted.contains("project_checks=monordinateur:project_mapping_unknown"),
+            "{formatted}"
+        );
+        let detail = extract_admission_error_detail(&refusal).expect("detail preserved");
+        assert_eq!(detail["stage"], "candidate_mapping");
+        assert_eq!(detail["project_checks"][0]["machine_id"], "monordinateur");
+        assert_eq!(detail["project_checks"][0]["code"], "project_mapping_unknown");
     }
 }

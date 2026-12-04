@@ -3824,6 +3824,8 @@ pub struct NativeGraphStepRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub factual_summary: Option<serde_json::Value>,

@@ -195,6 +195,8 @@ fn execute_with_context(
                         .map_err(closed_source_error)?;
                     let local_worker_registry = source
                         .is_local_shared_directory(&request.worker.machine_id, target_machine)
+                        || source
+                            .is_local_git_repository(&request.worker.machine_id, target_machine)
                         || (request.worker.machine_id == *target_machine
                             && matches!(source.workspace, Some(WorkspaceRequest::CommitView {})));
                     if !local_worker_registry

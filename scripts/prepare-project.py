@@ -693,19 +693,43 @@ def prepare(request):
                 require(not result["needs_bundle"], "project_preparation_destination_missing")
             publish_mapping(registry_path, request, key, mapping)
             return result
-        if objects_only and request["machine_id"] == request["origin_host"]:
-            # Même machine attestée : réutiliser le registre du worker natif,
-            # sans exiger un tunnel SSH vers soi-même ni créer un checkout.
+        if commit is not None and request["machine_id"] == request["origin_host"]:
+            # Même machine attestée avec commit Git : réutiliser le registre du
+            # worker natif sans tunnel SSH vers soi-même. Pour un dépôt neuf,
+            # rattacher directement le dépôt local vérifié (avec remote.origin.url).
             target_registry = remote_registry(request)
-            result = remote_inspect(request, target_registry)
-            if result["needs_bundle"]:
-                root = no_links(result["mapping"]["remote_root"])
-                require(root.is_dir(), "project_preparation_destination_missing")
-                git(root, "fetch", "--no-tags", "--no-write-fetch-head",
-                    "--no-recurse-submodules", str(source), commit, phase="bundle_import")
-                require(commit_present(root, commit), "project_preparation_commit_missing")
-                result = remote_inspect(request, target_registry)
-            require(not result["needs_bundle"], "project_preparation_commit_missing")
+            target_lock = target_registry.parent / "project-preparation.lock"
+            own_lock = registry_path.parent / "project-preparation.lock"
+            with (contextlib.nullcontext() if target_lock == own_lock else locked(target_lock)):
+                _, native = registry_read(target_registry)
+                native_machine = machine(native, request)
+                key, mapping = select_mapping(native_machine, request, native)
+                if key not in native_machine.get("mappings", {}):
+                    physical = source.resolve()
+                    home = Path.home().resolve()
+                    protected = [target_registry.parent.resolve(), registry_path.parent.resolve(),
+                                 home / ".cache/bridget-core", home / ".local/share/bridget-federation"]
+                    require(physical != Path("/") and physical != home and not any(
+                        contained(physical, root) or contained(root, physical) for root in protected),
+                        "project_preparation_path_protected")
+                    origin = git(source, "config", "--local", "--no-includes",
+                                 "--get", "remote.origin.url", check=False)
+                    origin_url = origin.stdout.decode().strip() if origin.returncode == 0 else ""
+                    require(bool(origin_url) and len(origin_url) <= 2048
+                            and not any(ord(c) < 32 for c in origin_url),
+                            "project_preparation_git_remote_missing")
+                    mapping = dict(mapping, remote_root=str(source),
+                                   expected_git_identity=origin_url)
+                    publish_mapping(target_registry, request, key, mapping)
+                result = remote_inspect(dict(request, project_id=key), target_registry)
+                if result["needs_bundle"]:
+                    root = no_links(result["mapping"]["remote_root"])
+                    require(root.is_dir(), "project_preparation_destination_missing")
+                    git(root, "fetch", "--no-tags", "--no-write-fetch-head",
+                        "--no-recurse-submodules", str(source), commit, phase="bundle_import")
+                    require(commit_present(root, commit), "project_preparation_commit_missing")
+                    result = remote_inspect(dict(request, project_id=key), target_registry)
+                require(not result["needs_bundle"], "project_preparation_commit_missing")
             publish_mapping(registry_path, request, result["project_id"], result["mapping"])
             return result
         links = installed_links(registry_path.parent)
@@ -800,9 +824,8 @@ def remote_registry(request):
     if request.get("origin_worker_registry", False):
         require(request["machine_id"] == request["origin_host"]
                 and (request.get("commit") is None
-                     or (request.get("objects_only") is True
-                         and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",
-                                          request["commit"]) is not None)),
+                     or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",
+                                     request["commit"]) is not None),
                 "project_preparation_operation")
         _, config = registry_read(expected)
         machine(config, request)

@@ -1206,10 +1206,25 @@ fn prepare_routing_projects_with_producer(
     }
     let mut machines = std::collections::BTreeSet::new();
     for candidate in &plan.candidates {
+        let same_host_mapping_unknown = foreign
+            && candidate.machine_id == origin_host
+            && request.project_id.is_none()
+            && request.expected_base_commit.is_some()
+            && matches!(
+                routing_project_mapping(
+                    &registry,
+                    &candidate.machine_id,
+                    None,
+                    &origin_host,
+                    Path::new(&request.cwd),
+                ),
+                Err(ref code) if code == "project_mapping_unknown"
+            );
         if is_view
             || (foreign
                 && candidate.machine_id == origin_host
                 && request.expected_base_commit.is_none())
+            || same_host_mapping_unknown
             || (candidate.machine_id != origin_host
                 && (foreign || !routing_is_local(&candidate.machine_id, &host)))
         {

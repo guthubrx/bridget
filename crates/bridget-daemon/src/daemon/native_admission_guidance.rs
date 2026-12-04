@@ -120,6 +120,11 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "Après synchronisation, le SHA exact expected_base_commit reste introuvable dans le dépôt cible. Ne pas substituer HEAD ou une autre base. Le responsable Bridget doit vérifier la présence du commit sur la source et le transfert vers la cible, puis relire detail.admission avant toute reprise.",
             Some("expected_base_commit"),
         ),
+        "project_preparation_git_remote_missing" => (
+            "Configurer une adresse remote.origin.url sur ce dépôt Git local ou déclarer sa correspondance avant de relancer.",
+            "La préparation automatique sur la machine source requiert une identité Git locale explicite (git config --local --get remote.origin.url) pour attester le dépôt auprès du worker. Ajoutez une origine Git (par exemple git remote add origin ...) ou demandez au responsable Bridget une correspondance explicite. Conserver la clé et lire detail.admission avant toute reprise.",
+            Some("cwd"),
+        ),
         "project_preparation_mapping_changed" => (
             "Faire aligner la correspondance de ce projet entre les registres source, maître et worker cible.",
             "Le mapping du projet a changé ou diverge entre le registre source, le maître et le worker cible. Le responsable Bridget doit comparer leurs entrées sans déplacer de dossier actif. Conserver la clé et lire detail.admission avant toute reprise.",
