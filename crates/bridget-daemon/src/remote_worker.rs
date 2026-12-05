@@ -11030,6 +11030,7 @@ fn unexpected_frame_diagnostic235(
             ("master_rejected", None, None, None, Some(*reason))
         }
         DaemonToWrapper::UpdateInProgress => ("update_in_progress", None, None, None, None),
+        DaemonToWrapper::Disconnect { .. } => ("disconnect", None, None, None, None),
         DaemonToWrapper::OriginProofRequest { request } => (
             "origin_proof_request",
             Some(request.worker == *worker),

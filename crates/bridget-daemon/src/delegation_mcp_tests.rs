@@ -1494,3 +1494,97 @@ fn mcp_wait_timeout_applique_marge_retour_sous_frontiere_rpc() {
         .expect("description wait_timeout présente");
     assert!(desc.contains("180 s") && desc.contains("10 s"), "{desc}");
 }
+
+#[test]
+fn specialists_compact_payload_is_flattened_and_validated() {
+    let identity = ResolvedIdentity {
+        name: "3b3b7942-7d4c-43fd-bf98-f9de28611e75".into(),
+        instance_id: "inst-roadie".into(),
+        delegated_origin: None,
+    };
+
+    // 1) Repro exacte du signalement roadied : declare_roles avec champs dans `payload`
+    // (schéma MCP compact Antigravity) doit passer la validation d'arguments et atteindre
+    // la couche transport (erreur socket absente, pas InvalidParams).
+    let declare_via_payload = execute_with_proof(
+        &identity,
+        "bridget_specialists",
+        &json!({
+            "version": 1,
+            "action": "declare_roles",
+            "payload": {
+                "request_id": "req-roadie-declare-1",
+                "expected_revision": 0,
+                "roles": [{
+                    "role_id": "mainteneur-roadie",
+                    "label": "Maintenance du daemon roadied",
+                    "scope": {"projects": ["roadie"]}
+                }]
+            }
+        }),
+        Path::new("/missing/never-connected422.sock"),
+        None,
+    );
+    assert!(
+        declare_via_payload.is_err()
+            && !matches!(declare_via_payload, Err(ClientError::InvalidParams(_))),
+        "declare_roles via payload doit passer la validation d'arguments : {declare_via_payload:?}"
+    );
+
+    // 2) Un champ inconnu placé DANS payload reste refusé par la liste blanche `allowed`.
+    let unknown_in_payload = execute_with_proof(
+        &identity,
+        "bridget_specialists",
+        &json!({
+            "version": 1,
+            "action": "list",
+            "payload": {"champ_inconnu_xyz": 42}
+        }),
+        Path::new("/missing/never-connected422.sock"),
+        None,
+    );
+    assert!(
+        matches!(unknown_in_payload, Err(ClientError::InvalidParams(ref msg)) if msg.contains("`champ_inconnu_xyz`")),
+        "un champ inconnu dans payload doit être refusé : {unknown_in_payload:?}"
+    );
+
+    // 3) Un doublon contradictoire entre la racine et payload est refusé explicitement.
+    let conflicting_dup = execute_with_proof(
+        &identity,
+        "bridget_specialists",
+        &json!({
+            "version": 1,
+            "action": "search",
+            "role_id": "mainteneur-roadie",
+            "payload": {"role_id": "autre-role"}
+        }),
+        Path::new("/missing/never-connected422.sock"),
+        None,
+    );
+    assert!(
+        matches!(conflicting_dup, Err(ClientError::InvalidParams(ref msg)) if msg.contains("dupliqué") && msg.contains("`role_id`")),
+        "un doublon contradictoire racine/payload doit être refusé : {conflicting_dup:?}"
+    );
+
+    // 4) Un payload non-objet est refusé proprement ; payload=null est accepté.
+    let bad_payload_type = execute_with_proof(
+        &identity,
+        "bridget_specialists",
+        &json!({"version": 1, "action": "list", "payload": "pas-un-objet"}),
+        Path::new("/missing/never-connected422.sock"),
+        None,
+    );
+    assert!(matches!(bad_payload_type, Err(ClientError::InvalidParams(_))));
+
+    let null_payload = execute_with_proof(
+        &identity,
+        "bridget_specialists",
+        &json!({"version": 1, "action": "list", "payload": null}),
+        Path::new("/missing/never-connected422.sock"),
+        None,
+    );
+    assert!(
+        null_payload.is_err() && !matches!(null_payload, Err(ClientError::InvalidParams(_))),
+        "payload=null doit passer : {null_payload:?}"
+    );
+}

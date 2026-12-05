@@ -1637,6 +1637,53 @@ pub(crate) fn execute(
     )
 }
 
+/// Aplatit le conteneur optionnel `payload` exposé par le schéma MCP compact de
+/// `bridget_specialists` (<= 5 propriétés pour rester sous le plafond Antigravity ACP)
+/// vers la racine attendue par le routeur et le contrôle `allowed`, sans jamais contourner
+/// la liste blanche ni autoriser un champ dupliqué contradictoire.
+fn normalize_specialists_args(args: &Value) -> Result<Value, ClientError> {
+    let Some(map) = args.as_object() else {
+        return Err(ClientError::InvalidParams("arguments objet requis".into()));
+    };
+    let Some(payload) = map.get("payload") else {
+        return Ok(args.clone());
+    };
+    let mut merged = map.clone();
+    merged.remove("payload");
+    match payload {
+        Value::Null => Ok(Value::Object(merged)),
+        Value::Object(inner) => {
+            for (k, v) in inner {
+                if k == "payload" {
+                    return Err(ClientError::InvalidParams(
+                        "Corrigez payload : un objet payload imbriqué est interdit pour bridget_specialists. Placez directement les champs de l'action dans payload (ex. request_id, expected_revision, roles). Cet appel n'a pas été envoyé.".into(),
+                    ));
+                }
+                if let Some(existing) = merged.get(k)
+                    && existing != v
+                {
+                    let label = if !k.is_empty()
+                        && k.len() <= 64
+                        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        format!("`{k}`")
+                    } else {
+                        "(champ non affiché)".into()
+                    };
+                    return Err(ClientError::InvalidParams(format!(
+                        "Corrigez le champ dupliqué {label} présent à la fois à la racine et dans payload pour bridget_specialists avec des valeurs différentes. Cet appel n'a pas été envoyé."
+                    )));
+                }
+                merged.insert(k.clone(), v.clone());
+            }
+            Ok(Value::Object(merged))
+        }
+        _ => Err(ClientError::InvalidParams(
+            "Corrigez payload : attendu un objet JSON contenant les champs supplémentaires de l'action bridget_specialists (ex. request_id, expected_revision, roles, project_id, query, cursor, limit). Cet appel n'a pas été envoyé.".into(),
+        )),
+    }
+}
+
 fn execute_with_proof(
     identity: &ResolvedIdentity,
     name: &str,
@@ -1644,6 +1691,12 @@ fn execute_with_proof(
     socket: &Path,
     proof: Option<bridget_transport::protocol::NativePermissionProof>,
 ) -> Result<Value, ClientError> {
+    let effective_args = if name == "bridget_specialists" {
+        normalize_specialists_args(args)?
+    } else {
+        args.clone()
+    };
+    let args = &effective_args;
     let object = args
         .as_object()
         .ok_or_else(|| ClientError::InvalidParams("arguments objet requis".into()))?;
