@@ -152,6 +152,13 @@ pub(crate) fn routing_quota_from_cache_at(
     )
 }
 
+fn is_weekly_window_key(wkey: &str) -> bool {
+    wkey.starts_with("seven_day")
+        || wkey == "weekly"
+        || wkey == "secondary"
+        || wkey.ends_with("-weekly")
+}
+
 pub(crate) fn routing_quota_from_cache_for_model_at(
     path: &Path,
     connection_id: &str,
@@ -185,9 +192,10 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
         return None;
     }
 
-    // Si une entrée directe porte un `account_id` attesté, inclure les entrées
-    // partageant exactement ce même `(engine, account_id)` (même abonnement,
-    // sans jamais transposer entre deux comptes distincts).
+    // Si une entrée directe porte un `account_id` attesté (ou un `account_email` attesté
+    // lorsque le fournisseur n'expose pas d'`account_id`, ex. Claude), inclure les entrées
+    // partageant exactement ce même compte afin qu'une recharge/sonde OAuth sur une machine
+    // débloque immédiatement les autres machines du même abonnement.
     let account_ids: BTreeSet<&str> = matched
         .iter()
         .filter_map(|e| {
@@ -197,14 +205,36 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
                 .filter(|s| !s.is_empty())
         })
         .collect();
-    if !account_ids.is_empty() {
-        for entry in cache.entries.values() {
-            if entry.engine.to_ascii_lowercase() == target_engine
-                && entry
-                    .account_id
+    let account_emails: BTreeSet<String> = if account_ids.is_empty() {
+        matched
+            .iter()
+            .filter_map(|e| {
+                e.account_email
                     .as_deref()
                     .map(str::trim)
-                    .is_some_and(|acc| account_ids.contains(acc))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    if !account_ids.is_empty() || !account_emails.is_empty() {
+        for entry in cache.entries.values() {
+            let same_account = entry.engine.to_ascii_lowercase() == target_engine
+                && ((!account_ids.is_empty()
+                    && entry
+                        .account_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|acc| account_ids.contains(acc)))
+                    || (!account_emails.is_empty()
+                        && entry
+                            .account_email
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|em| account_emails.contains(&em.to_ascii_lowercase()))));
+            if same_account
                 && !matched
                     .iter()
                     .any(|existing| std::ptr::eq(*existing, entry))
@@ -250,6 +280,27 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
         return None;
     }
 
+    // Une observation hebdomadaire fraîche non épuisée (ou un tour Claude réussi `unknown=allowed`)
+    // qui est strictement plus récente qu'un rejet hebdomadaire (ex. `seven_day_overage_included`
+    // avant une recharge ou un reset manuel) prouve la reprise du compte et lève l'ancien blocage.
+    // Une fenêtre 5h ne lève jamais un blocage hebdomadaire.
+    let newest_weekly_recovery_at = best_windows
+        .iter()
+        .filter_map(|(wkey, (win, _))| {
+            let is_ex = matches!(win.status.as_str(), "rejected" | "rate_limit_reached")
+                || win.used_percent.is_some_and(|p| p >= 100);
+            if is_ex || now.saturating_sub(win.observed_at) > ROUTING_POSITIVE_CACHE_MAX_AGE_SECS {
+                return None;
+            }
+            let proves_weekly_recovery = *wkey == "seven_day"
+                || *wkey == "weekly"
+                || *wkey == "secondary"
+                || wkey.ends_with("-weekly")
+                || (target_engine == "claude" && *wkey == "unknown" && win.status == "allowed");
+            proves_weekly_recovery.then_some(win.observed_at)
+        })
+        .max();
+
     let mut windows = Vec::new();
     let mut exhausted = false;
     let mut launch_blocked = false;
@@ -258,9 +309,15 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
     let mut observed_at: Option<i64> = None;
     let mut codex_credits: Option<bridget_transport::protocol::CodexCredits> = None;
 
-    for (win, entry) in best_windows.values() {
+    for (wkey, (win, entry)) in &best_windows {
         let is_exhausted = matches!(win.status.as_str(), "rejected" | "rate_limit_reached")
             || win.used_percent.is_some_and(|p| p >= 100);
+        if is_exhausted
+            && is_weekly_window_key(wkey)
+            && newest_weekly_recovery_at.is_some_and(|rec_at| rec_at > win.observed_at)
+        {
+            continue;
+        }
         let has_attested_account = entry
             .account_id
             .as_deref()
@@ -1361,6 +1418,32 @@ pub(crate) fn record_passive_observation(
                 observed_at: now,
             },
         );
+        // Si une observation fraîche non épuisée arrive sur la fenêtre hebdomadaire (ou un tour
+        // Claude réussi `unknown=allowed`), purger les anciens rejets de sous-fenêtres hebdomadaires
+        // (ex. `seven_day_overage_included`) devenus obsolètes après une recharge/reset manuel.
+        let is_healthy_weekly_recovery = !matches!(
+            fact.status.as_str(),
+            "rejected" | "rate_limit_reached"
+        ) && effective_used.is_none_or(|p| p < 100)
+            && (fact.window == "seven_day"
+                || (engine.eq_ignore_ascii_case("claude")
+                    && fact.window == "unknown"
+                    && fact.status == "allowed"));
+        if is_healthy_weekly_recovery {
+            let before_len = entry.windows.len();
+            entry.windows.retain(|k, w| {
+                if k == &fact.window || !k.starts_with("seven_day") {
+                    return true;
+                }
+                let stale_rejected =
+                    matches!(w.status.as_str(), "rejected" | "rate_limit_reached")
+                        && w.observed_at <= now;
+                !stale_rejected
+            });
+            if entry.windows.len() != before_len {
+                meaningful_change = true;
+            }
+        }
     }
     if meaningful_change || now.saturating_sub(*last_flush) >= PASSIVE_FLUSH_MIN_INTERVAL_SECS {
         cache.version = 1;
@@ -7006,5 +7089,181 @@ __BRIDGET_AGY_RC__0
         assert!(!row.logged_in);
         assert!(!row.eligible);
         assert_eq!(row.score, 0);
+    }
+
+    #[test]
+    fn inc20261205_claude_stale_overage_rejection_cleared_by_newer_recovery_never_by_5h() {
+        let now = 1_796_506_400;
+        let tmp = std::env::temp_dir().join(format!(
+            "bridget-claude-overage-recovery-{}.json",
+            std::process::id()
+        ));
+
+        // 1) Rejet `seven_day_overage_included` à t1 suivi d'un `seven_day=allowed` à t2 > t1
+        // sur la même entrée `claude-mac` : le blocage est levé.
+        let mut cache = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+            remembered_accounts: BTreeMap::new(),
+        };
+        cache.entries.insert(
+            "claude:monordinateur:default:claude-mac".into(),
+            CachedQuotaEntry {
+                engine: "claude".into(),
+                machine_id: "monordinateur".into(),
+                agent_type: "claude-mac".into(),
+                connection_id: Some("claude-mac".into()),
+                profile_dir: None,
+                account_id: None,
+                account_email: Some("fullflare@runbox.com".into()),
+                logged_in: Some(true),
+                plan_type: Some("Max 20x".into()),
+                source: "claude-stream-json".into(),
+                windows: BTreeMap::from([
+                    (
+                        "seven_day_overage_included".into(),
+                        CachedWindow {
+                            window: "seven_day_overage_included".into(),
+                            pool: None,
+                            used_percent: None,
+                            resets_at: Some(now + 100_000),
+                            status: "rejected".into(),
+                            observed_at: now - 2_500,
+                        },
+                    ),
+                    (
+                        "seven_day".into(),
+                        CachedWindow {
+                            window: "seven_day".into(),
+                            pool: None,
+                            used_percent: Some(50),
+                            resets_at: Some(now + 100_000),
+                            status: "allowed".into(),
+                            observed_at: now - 60,
+                        },
+                    ),
+                ]),
+                observed_at: now - 60,
+                ..CachedQuotaEntry::default()
+            },
+        );
+        save_cache_to(&tmp, &cache).unwrap();
+        let q = routing_quota_from_cache_for_model_at(
+            &tmp,
+            "claude-mac",
+            "claude",
+            "monordinateur",
+            None,
+            Some("claude-opus-5-5"),
+            now,
+        )
+        .expect("quota lu");
+        assert!(
+            !q.launch_blocked,
+            "un rejet seven_day_overage_included plus ancien qu'un seven_day allowed ne doit plus bloquer"
+        );
+
+        // 2) Même compte Claude partagé par `account_email` : une sonde OAuth fraîche sur cartae
+        // débloque claude-mac sur monordinateur sans attendre un tour réussi sur le Mac.
+        cache.entries.get_mut("claude:monordinateur:default:claude-mac").unwrap().windows.remove("seven_day");
+        cache.entries.insert(
+            "claude:cartae:default:claude-cartae".into(),
+            CachedQuotaEntry {
+                engine: "claude".into(),
+                machine_id: "cartae".into(),
+                agent_type: "claude".into(),
+                connection_id: Some("claude-cartae".into()),
+                account_email: Some("fullflare@runbox.com".into()),
+                logged_in: Some(true),
+                source: "claude_oauth_usage".into(),
+                windows: BTreeMap::from([(
+                    "seven_day".into(),
+                    CachedWindow {
+                        window: "seven_day".into(),
+                        pool: None,
+                        used_percent: Some(51),
+                        resets_at: Some(now + 100_000),
+                        status: "allowed".into(),
+                        observed_at: now - 30,
+                    },
+                )]),
+                observed_at: now - 30,
+                ..CachedQuotaEntry::default()
+            },
+        );
+        save_cache_to(&tmp, &cache).unwrap();
+        let q_shared = routing_quota_from_cache_for_model_at(
+            &tmp,
+            "claude-mac",
+            "claude",
+            "monordinateur",
+            None,
+            Some("claude-opus-5-5"),
+            now,
+        )
+        .expect("quota partagé lu");
+        assert!(
+            !q_shared.launch_blocked,
+            "une sonde OAuth fraîche sur le même account_email doit débloquer le Mac"
+        );
+
+        // 3) Anti-régression : une fenêtre five_hour non épuisée plus récente NE DOIT JAMAIS
+        // lever un rejet hebdomadaire `seven_day`.
+        cache.entries.clear();
+        cache.entries.insert(
+            "claude:monordinateur:default:claude-mac".into(),
+            CachedQuotaEntry {
+                engine: "claude".into(),
+                machine_id: "monordinateur".into(),
+                agent_type: "claude-mac".into(),
+                connection_id: Some("claude-mac".into()),
+                account_id: Some("claude-acc-1".into()),
+                logged_in: Some(true),
+                source: "claude_oauth_usage".into(),
+                windows: BTreeMap::from([
+                    (
+                        "seven_day".into(),
+                        CachedWindow {
+                            window: "seven_day".into(),
+                            pool: None,
+                            used_percent: Some(100),
+                            resets_at: Some(now + 100_000),
+                            status: "rejected".into(),
+                            observed_at: now - 600,
+                        },
+                    ),
+                    (
+                        "five_hour".into(),
+                        CachedWindow {
+                            window: "five_hour".into(),
+                            pool: None,
+                            used_percent: Some(0),
+                            resets_at: Some(now + 18_000),
+                            status: "idle".into(),
+                            observed_at: now - 30,
+                        },
+                    ),
+                ]),
+                observed_at: now - 30,
+                ..CachedQuotaEntry::default()
+            },
+        );
+        save_cache_to(&tmp, &cache).unwrap();
+        let q_5h = routing_quota_from_cache_for_model_at(
+            &tmp,
+            "claude-mac",
+            "claude",
+            "monordinateur",
+            None,
+            Some("claude-opus-5-5"),
+            now,
+        )
+        .expect("quota 5h/7d lu");
+        assert!(
+            q_5h.launch_blocked,
+            "une fenêtre five_hour fraîche ne doit jamais lever un blocage seven_day"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

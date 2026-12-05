@@ -94,6 +94,88 @@ fn routing_coordinator(registry: &AgentRegistry, host: &str) -> String {
     }
 }
 
+/// Pré-contrôle statique d'une délégation V2 contre le catalogue déclaré et `allowed_agent_types`
+/// (0 jeton, aucune sonde réseau ni blocage sur quota transitoire). Utilisé à l'admission d'un graphe
+/// afin de refuser immédiatement un modèle retiré/non déclaré ou une machine non autorisée sur
+/// `convergence.verify` avant de lancer le producteur.
+pub(super) fn preflight_auto_delegate_static(
+    registry: &AgentRegistry,
+    host: &str,
+    request: &AutoDelegateV2,
+) -> Result<(), (String, String)> {
+    let Some(policy) = registry.routing_policy().filter(|p| p.enabled) else {
+        return Ok(());
+    };
+    let coordinator = routing_coordinator(registry, host);
+    if !policy.machine_policies.contains_key(&coordinator) {
+        return Ok(());
+    }
+    match routing_admission_plan(registry, &coordinator, request) {
+        Ok(plan) => {
+            let has_permitted = plan.candidates.iter().any(|candidate| {
+                routing_is_local(&candidate.machine_id, host)
+                    || registry
+                        .machine(&candidate.machine_id)
+                        .is_ok_and(|provision| provision.permits_agent_type(&candidate.agent_type))
+            });
+            if !has_permitted {
+                let machines: Vec<String> = plan
+                    .candidates
+                    .iter()
+                    .map(|c| format!("{} ({})", c.machine_id, c.agent_type))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                return Err((
+                    "routing_candidate_unavailable:machine_agent_type_not_allowed".into(),
+                    format!(
+                        "La politique de placement (allowed_agent_types) exclut tous les profils candidats ({}) pour cette étape. Choisissez une autre machine/moteur ou demandez l'activation du profil avant de relancer le graphe.",
+                        machines.join(", ")
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(code) if code.starts_with("routing_candidate_unavailable:") => {
+            let mut detail = String::new();
+            if code == "routing_candidate_unavailable:catalogue_axis_model" {
+                let relaxed = RoutingCandidateFilters {
+                    service_tier: request.service_tier.clone(),
+                    engine: request.engine.clone(),
+                    model: None,
+                    machine_id: request.machine_id.clone(),
+                    connection_id: request.connection_id.clone(),
+                    effort: None,
+                };
+                if let Ok(avail) = registry.select_routing_candidates(&coordinator, &relaxed) {
+                    let models: Vec<String> = avail
+                        .into_iter()
+                        .map(|s| s.candidate.model)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .take(12)
+                        .collect();
+                    if !models.is_empty() {
+                        detail = format!(
+                            " Modèles déclarés disponibles pour ces autres critères : {}.",
+                            models.join(", ")
+                        );
+                    }
+                }
+            }
+            let req_model = request.model.as_deref().unwrap_or("(non précisé)");
+            let req_engine = request.engine.as_deref().unwrap_or("(auto)");
+            Err((
+                code.clone(),
+                format!(
+                    "Combinaison non déclarée dans le catalogue actif (engine={req_engine}, model={req_model}, code={code}).{detail} Consultez bridget_capabilities avant de soumettre le graphe."
+                ),
+            ))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 /// T011 : les axes de la requête ne se substituent jamais les uns aux autres.
 /// La sélection pure A applique les valeurs fixes, sans découverte.
 fn routing_admission_plan(

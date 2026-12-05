@@ -2770,6 +2770,39 @@ pub(super) fn handle_submit(
             return graph_view(&existing);
         }
 
+        // Pré-contrôle statique du catalogue et de allowed_agent_types sur les producteurs
+        // (hors model_tier dynamique) et surtout sur chaque convergence.verify avant de lancer
+        // quoi que ce soit, pour éviter qu'un producteur travaille puis échoue en vérification.
+        for s in &request.steps {
+            if s.model_tier.is_none()
+                && let Err((code, msg)) = super::native_delegation::preflight_auto_delegate_static(
+                    &st.registry,
+                    &st.host,
+                    &s.delegation,
+                )
+            {
+                return graph_failure(
+                    &code,
+                    &format!("Pré-contrôle refusé sur l'étape '{}' (delegation) : {msg}", s.step_id),
+                );
+            }
+            if let Some(conv) = &s.convergence {
+                if let Err((code, msg)) = super::native_delegation::preflight_auto_delegate_static(
+                    &st.registry,
+                    &st.host,
+                    &conv.verify,
+                ) {
+                    return graph_failure(
+                        &code,
+                        &format!(
+                            "Pré-contrôle refusé sur l'étape '{}' (convergence.verify) : {msg}",
+                            s.step_id
+                        ),
+                    );
+                }
+            }
+        }
+
         let steps: Vec<NativeGraphStepRecord> = request
             .steps
             .iter()
