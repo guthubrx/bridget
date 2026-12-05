@@ -1472,3 +1472,25 @@ fn spec352_specialists_rejects_query_on_list_with_action_specific_guidance() {
         "unexpected missing_get error: {missing_get:?}"
     );
 }
+
+#[test]
+fn mcp_wait_timeout_applique_marge_retour_sous_frontiere_rpc() {
+    assert_eq!(effective_mcp_wait_timeout(1), 1);
+    assert_eq!(effective_mcp_wait_timeout(30), 30);
+    assert_eq!(effective_mcp_wait_timeout(59), 59);
+    assert_eq!(effective_mcp_wait_timeout(60), 55);
+    assert_eq!(effective_mcp_wait_timeout(119), 114);
+    assert_eq!(effective_mcp_wait_timeout(120), 110);
+    assert_eq!(effective_mcp_wait_timeout(180), 170);
+    assert_eq!(effective_mcp_wait_timeout(600), 590);
+    assert_eq!(effective_mcp_wait_timeout(3600), 3590);
+
+    let wait = crate::mcp::tools()
+        .into_iter()
+        .find(|tool| tool["name"] == "bridget_task_wait")
+        .expect("outil bridget_task_wait présent");
+    let desc = wait["inputSchema"]["properties"]["wait_timeout"]["description"]
+        .as_str()
+        .expect("description wait_timeout présente");
+    assert!(desc.contains("180 s") && desc.contains("10 s"), "{desc}");
+}
