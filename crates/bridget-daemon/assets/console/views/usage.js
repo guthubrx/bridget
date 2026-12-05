@@ -96,7 +96,10 @@ function renderPacingGauge(label, w, now, idleText, lang) {
 
 function vendorSubs(subs, engine) {
   const all = subs.filter((s) => s.engine === engine);
-  const active = all.filter((s) => ["live_probe", "observed", "connected_no_quota", "stale_reset", "inactive_cached"].includes(s.source_state));
+  const active = all.filter((s) =>
+    ["live_probe", "observed", "connected_no_quota", "stale_reset", "inactive_cached"].includes(s.source_state)
+    || (s.source_state === "disconnected" && (s.connection_ids || []).some((c) => String(c).startsWith("account-")))
+  );
   return active.length ? active : all;
 }
 
@@ -264,9 +267,11 @@ export function renderUsageView(ctx) {
           ? `<span class="arb-state active">● ${lang === "en" ? "Active (primary)" : "Actif (prioritaire)"}</span>`
           : `<span class="arb-state">${lang === "en" ? "Standby" : "En réserve"}</span>`);
     const hosts = (s.machines && s.machines.length) ? s.machines : (s.machine_id ? [s.machine_id] : []);
-    const chipTitle = isActive
-      ? (lang === "en" ? "Primary active account on this machine" : "Compte actif en priorité sur cette machine")
-      : (lang === "en" ? "Connected in standby on this machine" : "Compte connecté en réserve sur cette machine");
+    const chipTitle = s.source_state === "disconnected"
+      ? (lang === "en" ? "Isolated profile ready, waiting for sign-in" : "Profil prêt, en attente de connexion")
+      : (isActive
+          ? (lang === "en" ? "Primary active account on this machine" : "Compte actif en priorité sur cette machine")
+          : (lang === "en" ? "Connected in standby on this machine" : "Compte connecté en réserve sur cette machine"));
     const chips = `<div class="u-chips">${hosts.map((m) => `<span class="u-chip${isActive ? " active" : ""}" title="${esc(chipTitle)}">${isActive ? "● " : ""}${esc(m)}</span>`).join("")}</div>`;
 
     let gauges = `<div class="u-muted">${esc(s.source_label || "-")}</div>`;
@@ -274,6 +279,8 @@ export function renderUsageView(ctx) {
     if (s.engine === "glm" || s.engine === "cursor") {
       const stCls = s.logged_in === true ? "u-ok" : (s.logged_in === false ? "u-warn" : "u-muted");
       gauges = `<div class="${stCls}">${esc(s.logged_in === true ? (lang === "en" ? "Connected" : "Connecté") : (s.logged_in === false ? (lang === "en" ? "Not connected" : "Non connecté") : s.source_label))}</div>`;
+    } else if (s.source_state === "disconnected" && !wins.length) {
+      gauges = `<div class="u-warn">${esc(lang === "en" ? "Not connected · click Sign in" : "Non connecté · cliquez sur Connecter")}</div>`;
     } else if (wins.length || s.engine === "claude" || s.engine === "codex") {
       const w5List = wins.filter((w) => isFiveHourWindow(w));
       const w7List = wins.filter((w) => !isFiveHourWindow(w));
@@ -319,7 +326,13 @@ export function renderUsageView(ctx) {
     const engRecs = ((arbitrageData && arbitrageData.recommendations) || (data.arbitrage || [])).filter((r) => r.engine === eng);
     const engMode = (policies[eng] && policies[eng].mode) || (engRecs[0] && engRecs[0].mode) || "auto";
     const tot = (data.provider_totals || []).find((t) => t.engine === eng);
-    const meta = tot ? `<span class="u-${tot.remaining_sum === 0 ? "err" : "ok"}">${tot.remaining_sum} %</span> / ${tot.capacity_max} % · ${list.length} compte${list.length > 1 ? "s" : ""}` : `${list.length} compte${list.length > 1 ? "s" : ""}`;
+    const pendingCount = list.filter((s) => s.source_state === "disconnected").length;
+    const connectedCount = list.length - pendingCount;
+    const accWord = (n) => lang === "en" ? (n > 1 ? "accounts" : "account") : (n > 1 ? "comptes" : "compte");
+    const countTxt = pendingCount > 0
+      ? `${connectedCount} ${accWord(connectedCount)} · ${pendingCount} ${lang === "en" ? "to sign in" : "à connecter"}`
+      : `${list.length} ${accWord(list.length)}`;
+    const meta = tot ? `<span class="u-${tot.remaining_sum === 0 ? "err" : "ok"}">${tot.remaining_sum} %</span> / ${tot.capacity_max} % · ${countTxt}` : countTxt;
     const recNote = engRecs.length
       ? `<div class="u-arb-bar"><span>${engRecs.map((r) => `${r.pool !== "default" ? `${esc(r.pool_label)} : ` : ""}<strong>${esc(r.recommended_label || "-")}</strong> · ${esc(r.reason)}`).join(" | ")}</span></div>`
       : "";

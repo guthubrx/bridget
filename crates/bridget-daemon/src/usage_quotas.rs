@@ -726,6 +726,8 @@ struct AgyProbeResult {
     windows: Vec<CachedWindow>,
     /// Refus du compte par Google (machine joignable, compte bloqué) : jamais de cache conservé.
     account_error: Option<String>,
+    /// Profil isolé joignable mais sans session connectée (aucun jeton ni email détecté).
+    not_logged_in: bool,
 }
 
 struct ClaudeAuthProbeResult {
@@ -1627,6 +1629,7 @@ fn parse_antigravity_usage_response(value: &Value, now: i64) -> Option<AgyProbeR
         account_email: None,
         windows,
         account_error: None,
+        not_logged_in: false,
     })
 }
 
@@ -1713,6 +1716,7 @@ fn parse_antigravity_probe_output(raw: &str, now: i64) -> Result<AgyProbeResult,
         account_error: Some(format!(
             "Google refuse {account_label} : {msg}. Action : ouvrez agy une fois sur un poste avec navigateur pour vérifier ce compte, ou connectez un autre compte (bouton Changer dans Comptes)."
         )),
+        not_logged_in: false,
     };
     let json_val = body
         .find('{')
@@ -1754,11 +1758,16 @@ fn parse_antigravity_probe_output(raw: &str, now: i64) -> Result<AgyProbeResult,
                 account_email: email,
                 windows: Vec::new(),
                 account_error: None,
+                not_logged_in: false,
             });
         }
-        return Err(
-            "profil Antigravity isolé sans fichier jeton local ni email détecté".to_string(),
-        );
+        return Ok(AgyProbeResult {
+            account_fingerprint: None,
+            account_email: None,
+            windows: Vec::new(),
+            account_error: None,
+            not_logged_in: true,
+        });
     }
     if !status.eq_ignore_ascii_case("SUCCESS") {
         let msg = antigravity_error_message(&val);
@@ -2871,8 +2880,32 @@ fn propagate_known_emails_by_account_id(subs: &mut [SubscriptionQuota]) {
     }
 }
 
+/// Identifie le nom court `<slug>` d'un profil isolé non connecté (`account-<engine>-<slug>-<machine>`)
+/// afin de regrouper ses emplacements sur une même ligne multi-machines avant la première connexion OAuth.
+fn managed_disconnected_fleet_slug(sub: &SubscriptionQuota) -> Option<String> {
+    if sub.source_state != "disconnected"
+        || sub.logged_in != Some(false)
+        || sub.account_email.is_some()
+        || sub.account_id.is_some()
+    {
+        return None;
+    }
+    let prefix = format!("account-{}-", sub.engine);
+    let suffix = format!("-{}", sub.machine_id);
+    for cid in &sub.connection_ids {
+        if let Some(rest) = cid.strip_prefix(&prefix)
+            && let Some(slug) = rest.strip_suffix(&suffix)
+            && !slug.is_empty()
+        {
+            return Some(slug.to_string());
+        }
+    }
+    None
+}
+
 /// Fusionne les abonnements partageant le même compte réel (Codex par `account_id`/`email`,
-/// Antigravity par `empreinte`/`email`, Claude connecté par `email`, GLM et Cursor regroupés).
+/// Antigravity par `empreinte`/`email`, Claude connecté par `email`, GLM et Cursor regroupés,
+/// ainsi que les profils isolés multi-machines non connectés partageant le même nom court).
 fn deduplicate_shared_accounts(
     subs: Vec<SubscriptionQuota>,
     local_machine: &str,
@@ -2887,17 +2920,19 @@ fn deduplicate_shared_accounts(
                 .account_id
                 .clone()
                 .filter(|s| !s.is_empty())
-                .or_else(|| sub.account_email.clone().filter(|s| !s.is_empty())),
+                .or_else(|| sub.account_email.clone().filter(|s| !s.is_empty()))
+                .or_else(|| managed_disconnected_fleet_slug(&sub).map(|slug| format!("slot:{slug}"))),
             "antigravity" => sub
                 .account_email
                 .clone()
                 .filter(|s| !s.is_empty())
-                .or_else(|| sub.account_id.clone().filter(|s| !s.is_empty())),
+                .or_else(|| sub.account_id.clone().filter(|s| !s.is_empty()))
+                .or_else(|| managed_disconnected_fleet_slug(&sub).map(|slug| format!("slot:{slug}"))),
             "claude" => {
                 if sub.logged_in == Some(true) {
                     sub.account_email.clone().filter(|s| !s.is_empty())
                 } else {
-                    None
+                    managed_disconnected_fleet_slug(&sub).map(|slug| format!("slot:{slug}"))
                 }
             }
             "glm" => Some("glm".to_string()),
@@ -3003,7 +3038,7 @@ fn deduplicate_shared_accounts(
         }
     }
 
-    for sub in by_account.values_mut() {
+    for ((_, acc_key), sub) in &mut by_account {
         sub.account_label = match sub.engine.as_str() {
             "glm" => "GLM (gclaude)".to_string(),
             "cursor" => "Cursor".to_string(),
@@ -3011,6 +3046,12 @@ fn deduplicate_shared_accounts(
                 .account_email
                 .clone()
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    acc_key
+                        .strip_prefix("slot:")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
                 .unwrap_or_else(|| match sub.engine.as_str() {
                     "codex" => "Codex".to_string(),
                     "antigravity" => "Compte Google".to_string(),
@@ -4111,6 +4152,33 @@ pub(crate) fn collect_usage_targeted(
                             );
                             cache_dirty = true;
                         }
+                        Ok(pr) if pr.not_logged_in => {
+                            // Profil isolé prêt sur une machine joignable, pas encore connecté en OAuth.
+                            machine_online
+                                .entry(group.machine_id.clone())
+                                .or_insert(true);
+                            cache.entries.insert(
+                                ckey.clone(),
+                                CachedQuotaEntry {
+                                    engine: "antigravity".to_string(),
+                                    machine_id: group.machine_id.clone(),
+                                    agent_type: group
+                                        .agent_types
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    connection_id: group.connection_ids.first().cloned(),
+                                    profile_dir: group.profile_dir.clone(),
+                                    account_email: None,
+                                    logged_in: Some(false),
+                                    source: "antigravity_not_logged_in".to_string(),
+                                    auth_checked_at: Some(now),
+                                    observed_at: now,
+                                    ..CachedQuotaEntry::default()
+                                },
+                            );
+                            cache_dirty = true;
+                        }
                         Ok(pr) => {
                             let mut map = BTreeMap::new();
                             for w in pr.windows {
@@ -4187,6 +4255,8 @@ pub(crate) fn collect_usage_targeted(
                         "Connecté (trousseau macOS)".to_string(),
                         None,
                     )
+                } else if cached.is_some_and(|e| e.logged_in == Some(false)) {
+                    ("disconnected".to_string(), "Non connecté".to_string(), None)
                 } else {
                     (
                         "unavailable".to_string(),
@@ -4726,7 +4796,8 @@ fn vendor_visible_subs<'a>(
                     | "connected_no_quota"
                     | "stale_reset"
                     | "inactive_cached"
-            )
+            ) || (s.source_state == "disconnected"
+                && s.connection_ids.iter().any(|c| c.starts_with("account-")))
         })
         .collect();
     if !active.is_empty() { active } else { all }
@@ -6800,5 +6871,140 @@ __BRIDGET_AGY_RC__0
             .find(|s| s.account_email.as_deref() == Some("fullflare@runbox.com"))
             .unwrap();
         assert_eq!(runbox.windows[0].remaining_percent, Some(81));
+    }
+
+    #[test]
+    fn spec419_isolated_disconnected_fleet_slots_are_grouped_visible_and_excluded_from_arbitrage() {
+        let now = 1_796_504_400;
+        let raw_unauthed = r#"{"status":"ISOLATED_KEYCHAIN_ONLY"}
+__BRIDGET_AGY_ACC_START__
+
+__BRIDGET_AGY_ACC_END__
+__BRIDGET_AGY_RC__0
+"#;
+        let parsed = parse_antigravity_probe_output(raw_unauthed, now).unwrap();
+        assert!(parsed.not_logged_in);
+        assert!(parsed.account_email.is_none());
+        assert!(parsed.account_error.is_none());
+        assert!(parsed.windows.is_empty());
+
+        let mk_disconnected = |machine: &str| SubscriptionQuota {
+            id: format!("antigravity:{machine}:profile:/p/marguerite"),
+            engine: "antigravity".into(),
+            provider_label: "Antigravity".into(),
+            account_label: format!("antigravity-marguerite-{machine}"),
+            account_email: None,
+            logged_in: Some(false),
+            machine_id: machine.into(),
+            machines: vec![machine.into()],
+            account_id: None,
+            connection_ids: vec![format!("account-antigravity-marguerite-{machine}")],
+            plan_type: None,
+            source_state: "disconnected".into(),
+            source_label: "Non connecté".into(),
+            windows: vec![],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            observed_at: Some(now),
+            detail: None,
+        };
+        let live_gmail = SubscriptionQuota {
+            id: "antigravity:cartae:profile:/p/gmail".into(),
+            engine: "antigravity".into(),
+            provider_label: "Antigravity".into(),
+            account_label: "fullflare@gmail.com".into(),
+            account_email: Some("fullflare@gmail.com".into()),
+            logged_in: Some(true),
+            machine_id: "cartae".into(),
+            machines: vec!["cartae".into()],
+            account_id: Some("agy:gemini-weekly:1796793410".into()),
+            connection_ids: vec!["account-antigravity-gmail-cartae".into()],
+            plan_type: None,
+            source_state: "live_probe".into(),
+            source_label: "Sonde agy /usage (0 jeton)".into(),
+            windows: vec![QuotaWindow {
+                window: "gemini-weekly".into(),
+                label: "Gemini · 7j".into(),
+                pool: Some("Gemini".into()),
+                used_percent: Some(68),
+                remaining_percent: Some(32),
+                resets_at: Some(now + 288_000),
+                status: "available".into(),
+                delta_1h: None,
+            }],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            observed_at: Some(now),
+            detail: None,
+        };
+        let offline_unmanaged = SubscriptionQuota {
+            id: "antigravity:ines:default".into(),
+            engine: "antigravity".into(),
+            provider_label: "Antigravity".into(),
+            account_label: "ines".into(),
+            account_email: None,
+            logged_in: None,
+            machine_id: "ines".into(),
+            machines: vec!["ines".into()],
+            account_id: None,
+            connection_ids: vec!["antigravity-ines".into()],
+            plan_type: None,
+            source_state: "unavailable".into(),
+            source_label: "Hors ligne ou indisponible".into(),
+            windows: vec![],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            observed_at: None,
+            detail: Some("SSH refusé".into()),
+        };
+
+        let deduped = deduplicate_shared_accounts(
+            vec![
+                live_gmail,
+                mk_disconnected("cartae"),
+                mk_disconnected("macbook-m1"),
+                mk_disconnected("monordinateur"),
+                offline_unmanaged,
+            ],
+            "monordinateur",
+        );
+        // 3 slots marguerite regroupés en 1 ligne + gmail + ines (unavailable).
+        assert_eq!(deduped.len(), 3);
+        let marg = deduped
+            .iter()
+            .find(|s| s.account_label == "marguerite")
+            .expect("profil isolé marguerite regroupé");
+        assert_eq!(marg.machines, vec!["monordinateur", "cartae", "macbook-m1"]);
+        assert_eq!(marg.connection_ids.len(), 3);
+        assert_eq!(marg.logged_in, Some(false));
+        assert_eq!(marg.source_state, "disconnected");
+
+        // Visible dans la vue éditeur, mais ines (unavailable) reste masquée.
+        let visible = vendor_visible_subs(&deduped, "antigravity");
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().any(|s| s.account_label == "fullflare@gmail.com"));
+        assert!(visible.iter().any(|s| s.account_label == "marguerite"));
+
+        // Arbitrage : marguerite est marquée hors session et non éligible (score 0).
+        let arb = crate::account_yield::recommendations_from_subscriptions(
+            &deduped,
+            &crate::account_yield::AccountArbitrageFile::default(),
+            now,
+        );
+        let gem = arb.iter().find(|r| r.pool == "gemini").unwrap();
+        let row = gem
+            .ranking
+            .iter()
+            .find(|r| r.account_label == "marguerite")
+            .expect("ligne marguerite dans arbitrage");
+        assert!(!row.logged_in);
+        assert!(!row.eligible);
+        assert_eq!(row.score, 0);
     }
 }
