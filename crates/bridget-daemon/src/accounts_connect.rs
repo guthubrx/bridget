@@ -525,9 +525,14 @@ pub(crate) fn antigravity_email_shell(profile: &str) -> String {
         let p = sh_quote(profile);
         format!("{p}/antigravity-bridget {p}/antigravity-cli {p}")
     };
+    // Sur macOS, `agy` stocke son jeton actif dans le trousseau et écrit immédiatement
+    // l'email réellement authentifié dans `cli.log`, même si un ancien fichier
+    // `antigravity-oauth-token` subsiste sur disque. Si `cli.log` est plus récent que
+    // `antigravity-oauth-token` (ou si aucun fichier jeton n'existe), on lit `cli.log` en premier.
     format!(
         "_age=''; for _d in {dirs}; do \
-         if [ -r \"$_d/antigravity-oauth-token\" ]; then _age=$(sed -n 's/.*\"id_token_email\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$_d/antigravity-oauth-token\" 2>/dev/null | head -n 1); fi; \
+         if [ -r \"$_d/cli.log\" ] && {{ [ ! -r \"$_d/antigravity-oauth-token\" ] || [ \"$_d/cli.log\" -nt \"$_d/antigravity-oauth-token\" ]; }}; then _age=$(grep -h 'applyAuthResult: email=' \"$_d/cli.log\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); fi; \
+         if [ -z \"$_age\" ] && [ -r \"$_d/antigravity-oauth-token\" ]; then _age=$(sed -n 's/.*\"id_token_email\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$_d/antigravity-oauth-token\" 2>/dev/null | head -n 1); fi; \
          if [ -z \"$_age\" ] && [ -r \"$_d/cli.log\" ]; then _age=$(grep -h 'applyAuthResult: email=' \"$_d/cli.log\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); fi; \
          if [ -z \"$_age\" ] && [ -d \"$_d/log\" ]; then for _lf in $(ls -t \"$_d\"/log/*.log 2>/dev/null | head -n 10); do _age=$(grep -h 'applyAuthResult: email=' \"$_lf\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); [ -n \"$_age\" ] && break; done; fi; \
          [ -n \"$_age\" ] && break; done"
