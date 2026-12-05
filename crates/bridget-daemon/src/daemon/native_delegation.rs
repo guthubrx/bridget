@@ -430,7 +430,16 @@ fn deterministic_fallback_effort(
 
 fn record_plan_connection(connections: &mut Vec<RoutingDecisionFact>, fact: RoutingDecisionFact) {
     if let Some(existing) = connections.iter_mut().find(|entry| entry.id == fact.id) {
-        *existing = fact;
+        // Ne jamais écraser un fait de pool ouvert par un autre pool bloqué sur la même connexion.
+        let existing_unblocked = serde_json::from_str::<Value>(&existing.summary)
+            .ok()
+            .is_some_and(|v| v["launch_blocked"] == false);
+        let new_blocked = serde_json::from_str::<Value>(&fact.summary)
+            .ok()
+            .is_some_and(|v| v["launch_blocked"] == true);
+        if !(existing_unblocked && new_blocked) {
+            *existing = fact;
+        }
     } else {
         connections.push(fact);
     }
@@ -2103,8 +2112,12 @@ fn observe_routing_candidates_for_project(
                 let definition = registry.resolved_definition(&candidate.agent_type)?;
                 let ttl = routing_telemetry(plan, &candidate.machine_id)
                     .map_or(30, |policy| policy.max_age_secs);
+                let candidate_pool = crate::account_yield::pool_for_model(
+                    &candidate.engine.to_ascii_lowercase(),
+                    Some(candidate.model.as_str()),
+                );
                 let blocked = *quota_seen
-                    .entry(candidate.connection_id.clone())
+                    .entry((candidate.connection_id.clone(), candidate_pool))
                     .or_insert_with(|| {
                         let scope = registry
                             .routing_connection_scope(&candidate.connection_id)
@@ -2123,12 +2136,13 @@ fn observe_routing_candidates_for_project(
                             st.provider_limits
                                 .account_quota244(quota, account.as_deref(), now);
                         let cached = usage_cache_path_for_registry(&registry).and_then(|path| {
-                            crate::usage_quotas::routing_quota_from_cache_at(
+                            crate::usage_quotas::routing_quota_from_cache_for_model_at(
                                 &path,
                                 &candidate.connection_id,
                                 &candidate.engine,
                                 &candidate.machine_id,
                                 candidate_profile_dir(&registry, candidate),
+                                Some(candidate.model.as_str()),
                                 now,
                             )
                         });
@@ -2347,6 +2361,7 @@ fn observe_routing_candidates_for_project(
                             candidate.connection_id.clone(),
                             candidate.engine.clone(),
                             candidate.agent_type.clone(),
+                            candidate.model.clone(),
                         ),
                     )
                 })
@@ -2556,9 +2571,13 @@ fn observe_routing_candidates_for_project(
                 && observed_at > 0
                 && routing_fact_fresh(received_at, unix_timestamp(), ttl)
             {
-                let (connection, engine, agent_type) = &candidate_connections[&candidate_id];
+                let (connection, engine, agent_type, model) = &candidate_connections[&candidate_id];
+                let candidate_pool = crate::account_yield::pool_for_model(
+                    &engine.to_ascii_lowercase(),
+                    Some(model.as_str()),
+                );
                 let blocked = *quota_seen
-                    .entry((connection.clone(), definition_digest.clone()))
+                    .entry((connection.clone(), definition_digest.clone(), candidate_pool))
                     .or_insert_with(|| {
                         let st = state.lock().recover_poison();
                         let live = st.conn_instances.values().cloned().collect();
@@ -2590,12 +2609,13 @@ fn observe_routing_candidates_for_project(
                             }
                         });
                         let cached = usage_cache_path_for_registry(&st.registry).and_then(|path| {
-                            crate::usage_quotas::routing_quota_from_cache_at(
+                            crate::usage_quotas::routing_quota_from_cache_for_model_at(
                                 &path,
                                 connection,
                                 engine,
                                 &machine,
                                 profile_dir,
+                                Some(model.as_str()),
                                 received_at,
                             )
                         });
@@ -19996,12 +20016,13 @@ fn healthy_families_for_routing(
                 .provider_limits
                 .account_quota244(rq, account.as_deref(), now);
             let cached = cache_path.as_deref().and_then(|path| {
-                crate::usage_quotas::routing_quota_from_cache_at(
+                crate::usage_quotas::routing_quota_from_cache_for_model_at(
                     path,
                     &cand.connection_id,
                     &cand.engine,
                     &cand.machine_id,
                     candidate_profile_dir(&st.registry, &cand),
+                    Some(cand.model.as_str()),
                     now,
                 )
             });

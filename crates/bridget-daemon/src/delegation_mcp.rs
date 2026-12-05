@@ -2235,6 +2235,7 @@ fn execute_with_proof(
         NativeDelegationRequest::AutoDelegateV2(_)
             | NativeDelegationRequest::AutoDelegate(_)
             | NativeDelegationRequest::Delegate { .. }
+            | NativeDelegationRequest::DelegateGraph(_)
             | NativeDelegationRequest::RepairWorkspace { .. }
     );
     if admission {
