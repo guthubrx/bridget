@@ -437,6 +437,60 @@ def detect_disk_pressure(
     return anomalies
 
 
+def detect_silent_maintainer_reports(
+    con: sqlite3.Connection,
+    maintainer_id: str | None,
+    now: int,
+    window_secs: int = DEFAULT_WINDOW_SECS,
+) -> list[dict[str, Any]]:
+    """Rattrape les signalements envoyes au mainteneur en intent=information (dans ledger sans send_deliveries)."""
+    if not (
+        maintainer_id
+        and table_exists(con, "ledger")
+        and table_exists(con, "send_deliveries")
+    ):
+        return []
+    since = now - window_secs
+    rows = con.execute(
+        """
+        SELECT l.id, l.ts, l.sender, l.body
+        FROM ledger l
+        WHERE l.target = ?
+          AND l.sender != ?
+          AND l.ts >= ?
+          AND NOT EXISTS (
+              SELECT 1 FROM send_deliveries d
+              WHERE d.recipient_agent = l.target
+                AND d.idempotency_key = l.id
+          )
+        ORDER BY l.ts ASC
+        LIMIT 10
+        """,
+        (maintainer_id, maintainer_id, since),
+    ).fetchall()
+    anomalies: list[dict[str, Any]] = []
+    for row in rows:
+        body = " ".join(str(row["body"] or "").strip().split())
+        if not body:
+            continue
+        excerpt = body[:220] + ("..." if len(body) > 220 else "")
+        msg_id = str(row["id"])
+        sender = str(row["sender"])
+        anomalies.append(
+            {
+                "key": f"silent_report:{msg_id}",
+                "kind": "silent_maintainer_report",
+                "severity": "blocking",
+                "title": f"Signalement silencieux recu dans ledger ({msg_id})",
+                "references": [msg_id],
+                "summary": (
+                    f"Message envoye sans reveil au mainteneur par {sender} (id={msg_id}) : {excerpt}"
+                ),
+            }
+        )
+    return anomalies
+
+
 def format_wake_message(
     to_wake: list[dict[str, Any]],
     build_id: str,
@@ -495,6 +549,14 @@ def run_sentinel(
         anomalies.extend(detect_repeated_refusals(con, now_ts, window_secs=window_secs, min_count=min_refusals))
         anomalies.extend(detect_prepare_failures(con, now_ts, window_secs=window_secs))
         anomalies.extend(detect_stuck_dispatching(con, now_ts, stuck_secs=stuck_secs))
+        anomalies.extend(
+            detect_silent_maintainer_reports(
+                con,
+                maintainer.get("agent_id"),
+                now_ts,
+                window_secs=window_secs,
+            )
+        )
 
         check_paths = disk_paths if disk_paths is not None else [Path("/"), db_path.expanduser().parent]
         anomalies.extend(detect_disk_pressure(check_paths, warn_pct=disk_warn_pct, crit_pct=disk_crit_pct))

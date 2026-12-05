@@ -100,11 +100,37 @@ fn normalized_profile_key(profile_dir: Option<&str>) -> Option<&str> {
         .filter(|s| !s.is_empty() && *s != "default")
 }
 
+/// Détermine si une fenêtre de quota du cache correspond au pool demandé pour un moteur donné.
+/// Sur Antigravity, les pools `gemini` (`gemini-5h`, `gemini-weekly`) et `3p` (`3p-5h`, `3p-weekly`,
+/// Claude/GPT) sont indépendants : un épuisement sur `gemini` ne doit jamais bloquer `3p` ni inversement.
+fn window_matches_routing_pool(
+    engine: &str,
+    window_key: &str,
+    window_pool: Option<&str>,
+    target_pool: &str,
+) -> bool {
+    if engine != "antigravity" || target_pool == "default" {
+        return true;
+    }
+    let key_lower = window_key.to_ascii_lowercase();
+    let pool_lower = window_pool.unwrap_or("").to_ascii_lowercase();
+    match target_pool {
+        "gemini" => key_lower.starts_with("gemini") || pool_lower.contains("gemini"),
+        "3p" => {
+            key_lower.starts_with("3p")
+                || pool_lower.contains("claude")
+                || pool_lower.contains("gpt")
+                || pool_lower.contains("3p")
+        }
+        _ => true,
+    }
+}
+
 /// Projette le cache 0-jeton `usage-quotas.json` vers un fait `Quota` exploitable
 /// par le routage (`observe_routing_candidates_for_project`) :
-/// - bloque immédiatement toute connexion dont une fenêtre active est à 100 % / `rejected` /
-///   `rate_limit_reached` (sans crédits Codex utilisables), y compris pour les profils frères
-///   partageant le même `account_id` attesté ;
+/// - bloque immédiatement toute connexion dont une fenêtre active du pool demandé est à 100 % /
+///   `rejected` / `rate_limit_reached` (sans crédits Codex utilisables), y compris pour les profils
+///   frères partageant le même `account_id` attesté ;
 /// - fournit le `used_percent` réel (si observé depuis <= 30 min) afin que les connexions saines
 ///   reçoivent leur véritable score `quota_remaining`.
 pub(crate) fn routing_quota_from_cache_at(
@@ -115,9 +141,31 @@ pub(crate) fn routing_quota_from_cache_at(
     profile_dir: Option<&str>,
     now: i64,
 ) -> Option<crate::provider_limits::Quota> {
+    routing_quota_from_cache_for_model_at(
+        path,
+        connection_id,
+        engine,
+        machine_id,
+        profile_dir,
+        None,
+        now,
+    )
+}
+
+pub(crate) fn routing_quota_from_cache_for_model_at(
+    path: &Path,
+    connection_id: &str,
+    engine: &str,
+    machine_id: &str,
+    profile_dir: Option<&str>,
+    model: Option<&str>,
+    now: i64,
+) -> Option<crate::provider_limits::Quota> {
     let cache = load_routing_cache_cached(path)?;
     let target_engine = engine.to_ascii_lowercase();
     let target_profile = normalized_profile_key(profile_dir);
+    let target_pool =
+        model.map(|m| crate::account_yield::pool_for_model(&target_engine, Some(m)));
 
     let mut matched: Vec<&CachedQuotaEntry> = cache
         .entries
@@ -170,10 +218,20 @@ pub(crate) fn routing_quota_from_cache_at(
         return None;
     }
 
-    // Pour chaque fenêtre, conserver l'observation la plus récente non expirée.
+    // Pour chaque fenêtre du pool ciblé, conserver l'observation la plus récente non expirée.
     let mut best_windows: BTreeMap<&str, (&CachedWindow, &CachedQuotaEntry)> = BTreeMap::new();
     for entry in &matched {
         for (wkey, win) in &entry.windows {
+            if let Some(pool) = target_pool
+                && !window_matches_routing_pool(
+                    &target_engine,
+                    wkey,
+                    win.pool.as_deref(),
+                    pool,
+                )
+            {
+                continue;
+            }
             if win.observed_at <= 0 || win.observed_at > now + 60 {
                 continue;
             }
@@ -6371,6 +6429,163 @@ mod tests {
             )
             .is_some_and(|q| q.launch_blocked)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_routing_quota_isole_pools_gemini_et_3p() {
+        let now = 1_796_502_000_i64;
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-agy-pool-routing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("usage-quotas.json");
+        let mut cache = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+            remembered_accounts: BTreeMap::new(),
+        };
+        // Compte runbox : 3p disponible (41 % utilisé -> 59 % restant), Gemini épuisé (100 %).
+        cache.entries.insert(
+            "antigravity:cartae:default".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "cartae".into(),
+                agent_type: "antigravity".into(),
+                connection_id: Some("antigravity-cartae".into()),
+                account_id: Some("agy:3p-weekly:1796566194|gemini-weekly:1796709998".into()),
+                account_email: Some("fullflare@runbox.com".into()),
+                logged_in: Some(true),
+                observed_at: now - 60,
+                windows: BTreeMap::from([
+                    (
+                        "3p-weekly".into(),
+                        CachedWindow {
+                            window: "3p-weekly".into(),
+                            pool: Some("Claude/GPT".into()),
+                            used_percent: Some(41),
+                            resets_at: Some(now + 64_000),
+                            status: "available".into(),
+                            observed_at: now - 60,
+                        },
+                    ),
+                    (
+                        "gemini-weekly".into(),
+                        CachedWindow {
+                            window: "gemini-weekly".into(),
+                            pool: Some("Gemini".into()),
+                            used_percent: Some(100),
+                            resets_at: Some(now + 200_000),
+                            status: "rejected".into(),
+                            observed_at: now - 60,
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+        );
+        // Compte gmail : Gemini disponible (64 % utilisé -> 36 % restant), 3p épuisé (100 %).
+        cache.entries.insert(
+            "antigravity:cartae:profile:/home/moi/gmail".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "cartae".into(),
+                agent_type: "account-antigravity-gmail-cartae".into(),
+                connection_id: Some("account-antigravity-gmail-cartae".into()),
+                profile_dir: Some("/home/moi/gmail".into()),
+                account_id: Some("agy:3p-weekly:1797029380|gemini-weekly:1796793410".into()),
+                account_email: Some("fullflare@gmail.com".into()),
+                logged_in: Some(true),
+                observed_at: now - 60,
+                windows: BTreeMap::from([
+                    (
+                        "3p-weekly".into(),
+                        CachedWindow {
+                            window: "3p-weekly".into(),
+                            pool: Some("Claude/GPT".into()),
+                            used_percent: Some(100),
+                            resets_at: Some(now + 500_000),
+                            status: "rejected".into(),
+                            observed_at: now - 60,
+                        },
+                    ),
+                    (
+                        "gemini-weekly".into(),
+                        CachedWindow {
+                            window: "gemini-weekly".into(),
+                            pool: Some("Gemini".into()),
+                            used_percent: Some(64),
+                            resets_at: Some(now + 290_000),
+                            status: "available".into(),
+                            observed_at: now - 60,
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+        );
+        save_cache_to(&path, &cache).unwrap();
+
+        // 1. Demande Claude Sonnet (pool 3p) : runbox OUVERT (41 %), gmail BLOQUE (100 %).
+        let runbox_3p = routing_quota_from_cache_for_model_at(
+            &path,
+            "antigravity-cartae",
+            "antigravity",
+            "cartae",
+            None,
+            Some("claude-sonnet-5-5-medium"),
+            now,
+        )
+        .expect("quota 3p runbox attendu");
+        assert!(!runbox_3p.launch_blocked, "runbox doit rester ouvert sur Claude/GPT");
+        assert_eq!(runbox_3p.windows.len(), 1);
+        assert_eq!(runbox_3p.windows[0]["used_percent"], 41);
+
+        let gmail_3p = routing_quota_from_cache_for_model_at(
+            &path,
+            "account-antigravity-gmail-cartae",
+            "antigravity",
+            "cartae",
+            Some("/home/moi/gmail"),
+            Some("claude-sonnet-5-5-medium"),
+            now,
+        )
+        .expect("quota 3p gmail attendu");
+        assert!(gmail_3p.launch_blocked, "gmail doit etre bloque sur Claude/GPT");
+
+        // 2. Demande Gemini (pool gemini) : gmail OUVERT (64 %), runbox BLOQUE (100 %).
+        let gmail_gemini = routing_quota_from_cache_for_model_at(
+            &path,
+            "account-antigravity-gmail-cartae",
+            "antigravity",
+            "cartae",
+            Some("/home/moi/gmail"),
+            Some("gemini-4-neon-high"),
+            now,
+        )
+        .expect("quota gemini gmail attendu");
+        assert!(!gmail_gemini.launch_blocked, "gmail doit rester ouvert sur Gemini");
+        assert_eq!(gmail_gemini.windows.len(), 1);
+        assert_eq!(gmail_gemini.windows[0]["used_percent"], 64);
+
+        let runbox_gemini = routing_quota_from_cache_for_model_at(
+            &path,
+            "antigravity-cartae",
+            "antigravity",
+            "cartae",
+            None,
+            Some("gemini-4-neon-high"),
+            now,
+        )
+        .expect("quota gemini runbox attendu");
+        assert!(runbox_gemini.launch_blocked, "runbox doit etre bloque sur Gemini");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
