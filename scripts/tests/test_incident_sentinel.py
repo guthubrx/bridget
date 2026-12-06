@@ -438,6 +438,82 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertIn("age max 20 min", anomalies[0]["summary"])
             con.close()
 
+    def test_silent_report_not_reopened_as_regression_on_new_build_and_skipped_after_reply(self):
+        now = 1_796_543_350
+        reg_path = Path(__file__).resolve().parent.parent / "incident-registry.py"
+        reg_spec = importlib.util.spec_from_file_location("incident_registry_test", reg_path)
+        assert reg_spec and reg_spec.loader
+        reg_mod = importlib.util.module_from_spec(reg_spec)
+        reg_spec.loader.exec_module(reg_mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_db = Path(tmp) / "incidents.db"
+            reg = reg_mod.connect_db(reg_db)
+            first = reg_mod.report_incident(
+                reg,
+                signature="silent_report:mcp-7442-6b151087-1",
+                build_id="build-old",
+                title="Signalement silencieux",
+                summary="Signalement Parix",
+                severity="blocking",
+                reporter="incident-sentinel",
+                references=["mcp-7442-6b151087-1"],
+                now=now - 600,
+            )
+            self.assertTrue(first["should_wake"])
+            reg_mod.resolve_incident(
+                reg,
+                first["incident"]["incident_id"],
+                resolved_build_id="build-new",
+                note="corrige",
+                now=now - 10,
+            )
+            # Sur le nouveau build, le meme msg_id historique ne doit jamais rouvrir de [REGRESSION].
+            dup = reg_mod.report_incident(
+                reg,
+                signature="silent_report:mcp-7442-6b151087-1",
+                build_id="build-new",
+                title="Signalement silencieux",
+                summary="Signalement Parix",
+                severity="blocking",
+                reporter="incident-sentinel",
+                references=["mcp-7442-6b151087-1"],
+                now=now,
+            )
+            self.assertFalse(dup["should_wake"])
+            self.assertEqual(dup["action"], "suppressed_historical_event")
+            reg.close()
+
+            # Et dans detect_silent_maintainer_reports, un signalement suivi d'une reponse est ignore,
+            # tandis qu'un nouveau signalement posterieur du meme emetteur est bien detecte.
+            db = Path(tmp) / "bridget.db"
+            con = create_fixture_db(db)
+            con.row_factory = sqlite3.Row
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT)"
+            )
+            con.execute(
+                "INSERT INTO ledger (id, ts, sender, target, body) VALUES (?, ?, ?, ?, ?)",
+                ("mcp-old", now - 300, "parix", "maint", "Signalement ancien"),
+            )
+            con.execute(
+                "INSERT INTO ledger (id, ts, sender, target, body) VALUES (?, ?, ?, ?, ?)",
+                ("mcp-reply", now - 100, "maint", "parix", "Retour correctif"),
+            )
+            con.commit()
+            self.assertEqual(
+                sentinel.detect_silent_maintainer_reports(con, "maint", now=now),
+                [],
+            )
+            con.execute(
+                "INSERT INTO ledger (id, ts, sender, target, body) VALUES (?, ?, ?, ?, ?)",
+                ("mcp-new", now - 10, "parix", "maint", "Nouveau signalement"),
+            )
+            con.commit()
+            anomalies = sentinel.detect_silent_maintainer_reports(con, "maint", now=now)
+            self.assertEqual(len(anomalies), 1)
+            self.assertEqual(anomalies[0]["key"], "silent_report:mcp-new")
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

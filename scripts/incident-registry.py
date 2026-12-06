@@ -231,6 +231,22 @@ def report_incident(
             (sig, bid),
         ).fetchone()
 
+        # Une signature liee a un evenement unique immuable (ex. silent_report:<msg_id>)
+        # deja traitee sur un build anterieur ne constitue jamais une regression sur un
+        # nouveau build : c'est exactement le meme message historique encore present dans ledger.
+        if row is None and sig.startswith("silent_report:"):
+            existing_event = con.execute(
+                "SELECT * FROM incidents WHERE signature = ? ORDER BY updated_at DESC LIMIT 1",
+                (sig,),
+            ).fetchone()
+            if existing_event is not None:
+                return {
+                    "action": "suppressed_historical_event",
+                    "should_wake": False,
+                    "reason": f"already_{existing_event['status']}_on_prior_build",
+                    "incident": _row_to_dict(existing_event),
+                }
+
         if row is None:
             prior = con.execute(
                 "SELECT incident_id, build_id, status FROM incidents "
