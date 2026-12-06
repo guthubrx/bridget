@@ -29888,3 +29888,44 @@ fn provider_quota_exhausted_refusal_signale_desync_registre_worker() {
         "cartae"
     );
 }
+
+#[test]
+fn spec321_quota_exhausted_refuses_honestly_and_proposes_zero_gachis_alternatives() {
+    let quota = json!({"launch_blocked": true, "resets_at": 1_796_709_998_i64});
+    let alts = vec![
+        json!({
+            "engine": "codex",
+            "model": "gpt-6.2-sol",
+            "pool": "default",
+            "account": "codex-macbook-m1",
+            "score": 255,
+            "reason": "en retard · 73 % avant reset dans 4j 2h (0.74 %/h)"
+        }),
+        json!({
+            "engine": "antigravity",
+            "model": "gemini-4-neon-high",
+            "pool": "gemini",
+            "account": "fullflare@gmail.com",
+            "score": 182,
+            "reason": "5h à écouler · 84 % avant reset dans 6j 1h"
+        }),
+    ];
+    let raw = provider_quota_exhausted_refusal_with_alternatives(
+        &quota,
+        &[],
+        Some("claude"),
+        Some("claude-opus-5-5"),
+        &alts,
+    );
+    let payload: Value =
+        serde_json::from_str(raw.strip_prefix("provider_quota_exhausted:").unwrap()).unwrap();
+    let msg = payload["message"].as_str().unwrap();
+    assert!(msg.contains("Plus de tokens disponibles sur claude/claude-opus-5-5"), "{msg}");
+    assert!(msg.contains("aucune substitution silencieuse"), "{msg}");
+    assert!(msg.contains("1) codex/gpt-6.2-sol"), "{msg}");
+    assert!(msg.contains("2) antigravity/gemini-4-neon-high"), "{msg}");
+    assert_eq!(payload["detail"]["resets_at"], 1_796_709_998_i64);
+    assert_eq!(payload["detail"]["exhausted_target"]["engine"], "claude");
+    assert_eq!(payload["detail"]["exhausted_target"]["model"], "claude-opus-5-5");
+    assert_eq!(payload["detail"]["alternatives"].as_array().unwrap().len(), 2);
+}

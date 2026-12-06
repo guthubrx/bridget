@@ -449,74 +449,136 @@ pub(crate) fn yield_inputs_for_connections(
 
     for (cid, machine_id, profile_dir) in candidate_connections {
         let target_profile = normalized_profile_key(profile_dir.as_deref());
-        // Priorité absolue à la correspondance exacte `connection_id` avant le repli `(machine_id, profile_dir)`.
-        let matched = cache
+        let slot_key = isolated_account_slot_key(cid, machine_id);
+        let mut matched_entries: Vec<&CachedQuotaEntry> = cache
             .entries
             .values()
-            .find(|entry| {
-                entry.engine.to_ascii_lowercase() == target_engine
-                    && entry.connection_id.as_deref() == Some(cid.as_str())
-            })
-            .or_else(|| {
-                cache.entries.values().find(|entry| {
-                    entry.engine.to_ascii_lowercase() == target_engine
-                        && entry.machine_id == *machine_id
-                        && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile
+            .filter(|entry| {
+                if entry.engine.to_ascii_lowercase() != target_engine {
+                    return false;
+                }
+                if entry.connection_id.as_deref() == Some(cid.as_str()) {
+                    return true;
+                }
+                if entry.machine_id == *machine_id
+                    && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile
+                {
+                    return true;
+                }
+                slot_key.as_deref().is_some_and(|sk| {
+                    entry
+                        .connection_id
+                        .as_deref()
+                        .and_then(|ecid| isolated_account_slot_key(ecid, &entry.machine_id))
+                        .as_deref()
+                        == Some(sk)
                 })
-            });
-
-        let account_key = matched
-            .and_then(|e| {
-                e.account_email
-                    .as_deref()
-                    .or(e.account_id.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_ascii_lowercase())
             })
+            .collect();
+        // Prioriser les sondes fraiches et attestees (`account_email` / `account_id`).
+        matched_entries.sort_by(|a, b| {
+            let a_att = a.account_email.is_some() || a.account_id.is_some();
+            let b_att = b.account_email.is_some() || b.account_id.is_some();
+            b_att.cmp(&a_att).then_with(|| b.observed_at.cmp(&a.observed_at))
+        });
+
+        let primary = matched_entries.first().copied();
+        let account_email = matched_entries.iter().find_map(|e| {
+            e.account_email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let account_id = matched_entries.iter().find_map(|e| {
+            e.account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let account_key = account_email
+            .as_deref()
+            .or(account_id.as_deref())
+            .map(str::to_ascii_lowercase)
+            .or_else(|| slot_key.clone())
             .unwrap_or_else(|| cid.clone());
 
         let slot = grouped.entry(account_key.clone()).or_insert_with(|| {
-            let mut windows = Vec::new();
-            if let Some(e) = matched {
-                for win in e.windows.values() {
+            let mut best_wins: BTreeMap<&str, &CachedWindow> = BTreeMap::new();
+            for e in &matched_entries {
+                for (wkey, win) in &e.windows {
                     if win.observed_at <= 0
                         || win.observed_at > now + 60
-                        || is_corrupted_unknown_allowed(&win.window, win)
+                        || win.resets_at.is_some_and(|at| at <= now)
+                        || is_corrupted_unknown_allowed(wkey, win)
                     {
                         continue;
                     }
-                    let rem = win.used_percent.map(|u| 100u8.saturating_sub(u.min(100))).unwrap_or_else(|| {
+                    match best_wins.get(wkey.as_str()) {
+                        Some(prev) if prev.observed_at >= win.observed_at => {}
+                        _ => {
+                            best_wins.insert(wkey.as_str(), win);
+                        }
+                    }
+                }
+            }
+            let newest_authoritative_at = best_wins
+                .iter()
+                .filter(|(k, _)| **k != "unknown")
+                .map(|(_, w)| w.observed_at)
+                .max();
+            let mut windows = Vec::new();
+            for (wkey, win) in best_wins {
+                if wkey == "unknown"
+                    && newest_authoritative_at.is_some_and(|ts| ts > win.observed_at)
+                {
+                    continue;
+                }
+                let rem = win
+                    .used_percent
+                    .map(|u| 100u8.saturating_sub(u.min(100)))
+                    .unwrap_or_else(|| {
                         if matches!(win.status.as_str(), "rejected" | "rate_limit_reached") {
                             0
                         } else {
                             100
                         }
                     });
-                    windows.push(crate::account_yield::YieldWindowSample {
-                        window: win.window.clone(),
-                        pool: None,
-                        remaining_percent: rem,
-                        resets_at: win.resets_at,
-                        status: win.status.clone(),
-                    });
-                }
+                windows.push(crate::account_yield::YieldWindowSample {
+                    window: win.window.clone(),
+                    pool: win.pool.clone(),
+                    remaining_percent: rem,
+                    resets_at: win.resets_at,
+                    status: win.status.clone(),
+                });
             }
+            let logged_in = if matched_entries.is_empty() {
+                true
+            } else {
+                !matched_entries.iter().all(|e| e.logged_in == Some(false))
+            };
             crate::account_yield::AccountYieldInput {
                 account_key: account_key.clone(),
-                account_label: matched
-                    .and_then(|e| e.account_email.clone())
-                    .unwrap_or_else(|| cid.clone()),
-                account_email: matched.and_then(|e| e.account_email.clone()),
+                account_label: account_email
+                    .clone()
+                    .unwrap_or_else(|| slot_key.clone().unwrap_or_else(|| cid.clone())),
+                account_email: account_email.clone(),
                 connection_ids: Vec::new(),
                 machines: Vec::new(),
-                logged_in: matched.and_then(|e| e.logged_in).unwrap_or(true),
+                logged_in,
                 enabled: true,
-                plan_type: matched.and_then(|e| e.plan_type.clone()),
+                plan_type: matched_entries
+                    .iter()
+                    .find_map(|e| e.plan_type.clone()),
                 monthly_price: None,
-                credits_unlimited: matched.is_some_and(|e| e.credits_unlimited),
-                manual_resets_available: matched.and_then(|e| e.manual_resets_available).unwrap_or(0),
-                manual_reset_expirations: matched
+                credits_unlimited: matched_entries.iter().any(|e| e.credits_unlimited),
+                manual_resets_available: matched_entries
+                    .iter()
+                    .filter_map(|e| e.manual_resets_available)
+                    .max()
+                    .unwrap_or(0),
+                manual_reset_expirations: primary
                     .map(|e| e.manual_reset_expirations.clone())
                     .unwrap_or_default(),
                 windows,
@@ -7809,6 +7871,61 @@ mod tests {
         )
         .expect("3p doit rester bloque");
         assert!(mon_gmail_3p_after_stale.launch_blocked);
+
+        // 1 quater. yield_inputs_for_connections (arbitre Zero gachis) doit aussi fusionner
+        // account-antigravity-gmail-monordinateur + account-antigravity-gmail-cartae sous
+        // fullflare@gmail.com et propager le pool reel (zero faux "Quota non expose" sur 3p).
+        let y_inputs = yield_inputs_for_connections(
+            &path,
+            "antigravity",
+            &[
+                (
+                    "account-antigravity-gmail-monordinateur".into(),
+                    "monordinateur".into(),
+                    Some("/Users/moi/.cache/bridget-core/provider-accounts/antigravity-gmail-monordinateur/antigravity".into()),
+                ),
+                (
+                    "account-antigravity-gmail-cartae".into(),
+                    "cartae".into(),
+                    Some("/home/moi/gmail".into()),
+                ),
+            ],
+            now,
+        );
+        assert_eq!(
+            y_inputs.len(),
+            1,
+            "les deux machines du meme compte isole doivent fusionner en 1 seul compte Zero gachis : {y_inputs:?}"
+        );
+        assert_eq!(y_inputs[0].account_key, "fullflare@gmail.com");
+        assert_eq!(y_inputs[0].connection_ids.len(), 2);
+        let pol = crate::account_yield::EngineArbitragePolicy::default();
+        let rec_3p = crate::account_yield::score_account_snapshots(
+            "antigravity",
+            "3p",
+            &y_inputs,
+            &pol,
+            None,
+            now,
+        );
+        assert!(
+            !rec_3p.ranking[0].eligible && rec_3p.ranking[0].score == 0,
+            "3p epuise doit etre inEligible (score 0) pour les deux machines : {:?}",
+            rec_3p.ranking
+        );
+        let rec_gem = crate::account_yield::score_account_snapshots(
+            "antigravity",
+            "gemini",
+            &y_inputs,
+            &pol,
+            None,
+            now,
+        );
+        assert!(
+            rec_gem.ranking[0].eligible && rec_gem.ranking[0].score > 0,
+            "gemini ouvert doit etre eligible (score > 0) pour les deux machines : {:?}",
+            rec_gem.ranking
+        );
 
         let gmail_3p = routing_quota_from_cache_for_model_at(
             &path,
