@@ -474,7 +474,28 @@ export function renderActivityView(ctx) {
   const data = ctx.data, summary = (data && data.summary) || { active_graphs: 0, active_tasks: 0, total_active: 0 };
   const nowTs = (data && data.now) || Math.floor(Date.now() / 1000);
   const sortMode = ctx.sort || "recent";
-  const items = sortItems((data && data.items) || [], sortMode, nowTs);
+  const allItems = sortItems((data && data.items) || [], sortMode, nowTs);
+  const kairnFilter = ctx.kairnFilter || "all";
+  const kairnRefKeys = [];
+  const kairnRefSeen = new Set();
+  let kairnItemsCount = 0;
+  for (const it of allItems) {
+    const r = it.roadmap_ref;
+    if (r && r.item_id) {
+      kairnItemsCount += 1;
+      const k = `${r.project_id || ""}/${r.item_id}`;
+      if (!kairnRefSeen.has(k)) {
+        kairnRefSeen.add(k);
+        kairnRefKeys.push([k, `${r.project_id ? `${r.project_id} · ` : ""}${r.item_id}`]);
+      }
+    }
+  }
+  const items = allItems.filter((it) => {
+    if (kairnFilter === "all") return true;
+    const r = it.roadmap_ref;
+    if (kairnFilter === "any") return Boolean(r && r.item_id);
+    return Boolean(r && `${r.project_id || ""}/${r.item_id}` === kairnFilter);
+  });
   const railOpen = ctx.railOpen !== false;
 
   document.getElementById("viewTitle").textContent = "Activité & Graphes";
@@ -491,9 +512,13 @@ export function renderActivityView(ctx) {
   if (ctx.stateFilter === "active") chips.push(["state", "En cours"]);
   if (ctx.stateFilter === "failed") chips.push(["state", "Échecs"]);
   if (ctx.engineFilter && ctx.engineFilter !== "all") chips.push(["engine", ctx.engineFilter]);
+  if (kairnFilter !== "all") chips.push(["kairn", kairnFilter === "any" ? "Avec lot Kairn" : `Kairn : ${kairnFilter.split("/").pop()}`]);
   if (ctx.query && ctx.query.trim()) chips.push(["query", `« ${ctx.query.trim().slice(0, 14)} »`]);
   const chipsHtml = chips.length
     ? `<div class="act-chips">${chips.map(([k, lbl]) => `<button class="filter-chip" type="button" data-rm-chip="${k}"><span>${esc(lbl)}</span><span class="chip-x">×</span></button>`).join("")}<button class="btn subtle chip-clear" type="button" id="actClearFilters">Effacer</button></div>`
+    : "";
+  const kairnSelectHtml = (kairnRefKeys.length > 0 || kairnFilter !== "all")
+    ? `<div class="act-kairn-filter"><select id="actKairnSelect" class="act-select" aria-label="Filtrer par lot Kairn"><option value="all"${kairnFilter === "all" ? " selected" : ""}>Lot Kairn : tous</option><option value="any"${kairnFilter === "any" ? " selected" : ""}>Avec lot Kairn (${kairnItemsCount})</option>${kairnRefKeys.map(([k, lbl]) => `<option value="${esc(k)}"${kairnFilter === k ? " selected" : ""}>${esc(lbl)}</option>`).join("")}</select></div>`
     : "";
 
   const railHtml = railOpen ? `<aside class="b3-rail">
@@ -511,6 +536,7 @@ export function renderActivityView(ctx) {
       <select id="actSortSelect" class="act-select" aria-label="Trier la liste">${sorts.map(([v, l]) => `<option value="${v}"${sortMode === v ? " selected" : ""}>${l}</option>`).join("")}</select>
       <select id="actEngineSelect" class="act-select" aria-label="Filtrer par moteur">${engines.map((e) => `<option value="${e}"${ctx.engineFilter === e ? " selected" : ""}>${e === "all" ? "Moteur : tous" : e}</option>`).join("")}</select>
     </div>
+    ${kairnSelectHtml}
     <div class="act-list">${items.map((it) => {
       const sel = ctx.selected && ctx.selected.kind === it.kind && ctx.selected.id === it.id;
       const durTxt = it.duration_secs != null ? fmtSecs(it.duration_secs) : fmtDuration(it.created_at, it.finished_at, nowTs);
@@ -626,11 +652,13 @@ function bindCommon(ctx, root, graphSteps, activeStepId) {
       else if (k === "kind") ctx.onKindFilter("all");
       else if (k === "state") ctx.onStateFilter("all");
       else if (k === "engine") ctx.onEngineFilter("all");
+      else if (k === "kairn") ctx.onKairnFilter && ctx.onKairnFilter("all");
       else if (k === "query") ctx.onQuery("");
     };
   }
   const clr = document.getElementById("actClearFilters"); if (clr) clr.onclick = () => ctx.onClearFilters();
   const eng = document.getElementById("actEngineSelect"); if (eng) eng.onchange = () => ctx.onEngineFilter(eng.value);
+  const krn = document.getElementById("actKairnSelect"); if (krn && ctx.onKairnFilter) krn.onchange = () => ctx.onKairnFilter(krn.value);
   const srt = document.getElementById("actSortSelect"); if (srt) srt.onchange = () => ctx.onSort(srt.value);
   for (const b of root.querySelectorAll("[data-act-id]")) b.onclick = () => ctx.onSelectItem(b.getAttribute("data-act-kind"), b.getAttribute("data-act-id"));
   for (const el of root.querySelectorAll("[data-sync-step]")) {

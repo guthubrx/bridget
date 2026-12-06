@@ -35,8 +35,8 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
 | Besoin | Outil Bridget | Points clés |
 |---|---|---|
 | Explorer les moteurs / machines | `bridget_capabilities` | **Toujours passer `compact: true`** (et `machine_id` / `engine` si connus) : réduit la réponse de ~300 Ko à quelques Ko. |
-| Une mission isolée | `bridget_auto_delegate` | Placement flotte V2 (`engine`, `model`, `effort`, `machine_id`, `workspace`, `expected_base_commit`). |
-| Enchaînement `A -> B + C -> D` ou cycle `produire <-> vérifier` | `bridget_delegate_graph` | 1 à 16 étapes DAG, porte 0 jeton `gate`, vérificateur orthogonal, escalade, replis, budget, `map`, `on_complete_handoff`. |
+| Une mission isolée | `bridget_auto_delegate` | Placement flotte V2 (`engine`, `model`, `effort`, `machine_id`, `workspace`, `expected_base_commit`, `roadmap_ref`). |
+| Enchaînement `A -> B + C -> D` ou cycle `produire <-> vérifier` | `bridget_delegate_graph` | 1 à 16 étapes DAG, porte 0 jeton `gate`, vérificateur orthogonal, escalade, replis, budget, `map`, `roadmap_ref`, `on_complete_handoff`. |
 | Veille périodique 0 jeton sur service / test / état | `bridget_wake` + `probe` | `probe: {argv, cwd?, timeout_secs?: 1..=60, trigger_on?: "nonzero"\|"change"\|"always"}` sans shell ; 0 réveil LLM tant que la sonde est verte ou inchangée. |
 | Consulter un résultat / un graphe | `bridget_task_status` / `bridget_graph_status` | Lecture pure sans polling ; `bridget_task_wait` attend sans boucle ; `bridget_task_ack` acquitte. |
 | Contacter un agent ou spécialiste | `bridget_who` + `bridget_send` / `bridget_specialists` | Même projet prioritaire ; `cross_project_reason` obligatoire entre projets différents. |
@@ -47,6 +47,7 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
 - **`commit_view`** : lecture seule figée sur un commit exact. Exige `posture: "discovery"` et `expected_base_commit` ; **ne pas passer `workspace.base_ref` ni `workspace.branch`**. Avec Claude/GLM, `discovery` limite aux outils `Read`, `Glob` et `Grep` (sans web ni Bash).
 - **`shared` vs `worktree`** : en `shared`, seul `strategy` est autorisé (pas de `base_ref` ni `branch`) et peut renvoyer `workspace_busy` si un worktree descendant est actif. En écriture concurrente, utiliser `worktree` + `posture: "development"`.
 - **Pré-alerte douce avant timeout** : sur toute mission `>= 300 s`, le daemon injecte automatiquement un `SteerCurrent` unique à `-3` à `-5 min` de `effective_deadline` pour demander à l'enfant de faire un `git commit` propre et de rendre un bilan factuel.
+- **Lien Kairn automatique (`roadmap_ref`)** : dès qu'une mission ou un graphe correspond à un lot pris en charge dans Kairn (`roadmap claim`), passer automatiquement `roadmap_ref: {"project_id": "<projet>", "item_id": "<lot>", "url": "https://.../?project=<projet>#<lot>"}` sur `bridget_auto_delegate` ou `bridget_delegate_graph` (au niveau du graphe, avec surcharge optionnelle par étape). Omettre `roadmap_ref` hors projet roadmap.
 - **Retour parent compact** : tout avis de résultat de tâche ou de graphe dépassant `2 Ko` est automatiquement compacté (`<= 2 Ko` avec SHA et extrait) pour préserver le contexte parent ; le rapport intégral est sauvegardé sur disque (`task-results/`) et reste intact dans `bridget_task_status` / `bridget_graph_status`.
 
 ## Graphes de missions et convergence adaptative (`bridget_delegate_graph`)

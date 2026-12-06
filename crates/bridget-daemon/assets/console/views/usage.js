@@ -922,9 +922,92 @@ function wireProviderTrajectoriesHover(groups, colorByKey, now, lang) {
   }
 }
 
+function safeKairnBase(url) {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (!trimmed || trimmed.length > 256 || /\s/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return null;
+    if (parsed.protocol === "https:") return parsed.origin;
+    if (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")) {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function fmtKairnTokens(n) {
+  const v = Number(n || 0);
+  if (v >= 1e6) return `${(v / 1e6).toFixed(2)} M`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)} k`;
+  return String(Math.round(v));
+}
+
+function fmtKairnDur(secs) {
+  const s = Math.max(0, Math.round(Number(secs || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60), r = s % 60;
+  if (m < 60) return r ? `${m}m ${r}s` : `${m}m`;
+  const h = Math.floor(m / 60), rm = m % 60;
+  return rm ? `${h}h ${rm}m` : `${h}h`;
+}
+
+function renderKairnCostsSection(kairnCostsData, lang) {
+  if (!kairnCostsData || typeof kairnCostsData !== "object") return "";
+  const items = Array.isArray(kairnCostsData.items) ? kairnCostsData.items : [];
+  if (!kairnCostsData.kairn_configured && items.length === 0) return "";
+  const winDays = Number(kairnCostsData.window_days || 90);
+  const baseUrl = safeKairnBase(kairnCostsData.base_url);
+  if (items.length === 0) {
+    const isDegraded = Boolean(kairnCostsData.degraded);
+    const summarySub = isDegraded
+      ? (lang === "en" ? "Master metrics unavailable" : "Métriques maître indisponibles")
+      : (lang === "en" ? "Waiting for first linked graph" : "En attente d'un premier graphe lié");
+    const emptyMsg = isDegraded
+      ? (lang === "en" ? "Could not read Kairn cost aggregates from the master daemon right now." : "Lecture temporairement impossible auprès du daemon maître Bridget.")
+      : (lang === "en" ? "Costs will appear here automatically as soon as a Bridget graph or task carries a roadmap_ref." : "Les coûts apparaîtront ici automatiquement dès qu'un graphe ou une tâche Bridget portera une référence Kairn (roadmap_ref).");
+    return `<details class="arb-tiers kairn-costs-section">
+      <summary><span>${lang === "en" ? `Real cost by Kairn item (${winDays} days)` : `Coûts réels par lot Kairn (${winDays} jours)`}</span><span class="row-sub">${esc(summarySub)}</span></summary>
+      <p class="row-sub kairn-costs-empty">${esc(emptyMsg)}</p>
+    </details>`;
+  }
+  const totalUsd = items.reduce((acc, it) => acc + Number(it.estimated_api_equiv_usd || 0), 0);
+  const rowsHtml = items.map((it) => {
+    const proj = String(it.roadmap_project || "");
+    const itemId = String(it.roadmap_item || "");
+    const href = baseUrl && proj && itemId
+      ? `${baseUrl}/?project=${encodeURIComponent(proj)}#${encodeURIComponent(itemId)}`
+      : null;
+    const itemCell = href
+      ? `<a class="kairn-table-link mono" href="${esc(href)}" target="_blank" rel="noopener noreferrer">↗ ${esc(itemId)}</a>`
+      : `<span class="mono">${esc(itemId)}</span>`;
+    const usd = Number(it.estimated_api_equiv_usd || 0);
+    const usdStr = usd > 0 ? `~$${usd.toFixed(usd >= 10 ? 2 : 3)}` : "$0";
+    return `<tr>
+      <td>${esc(proj || "-")}</td>
+      <td>${itemCell}</td>
+      <td>${Number(it.approved_steps || 0)}/${Number(it.steps || 0)}</td>
+      <td>${Number(it.iterations || 0)}</td>
+      <td class="mono">${esc(fmtKairnDur(it.duration_secs))}</td>
+      <td class="mono">${esc(fmtKairnTokens(it.facturable_tokens))}</td>
+      <td class="mono">${esc(usdStr)}</td>
+    </tr>`;
+  }).join("");
+  return `<details class="arb-tiers kairn-costs-section" open>
+    <summary><span>${lang === "en" ? `Real cost by Kairn item (${winDays} days)` : `Coûts réels par lot Kairn (${winDays} jours)`}</span><span class="row-sub">${items.length} ${lang === "en" ? "items" : "lot(s)"} · ~$${totalUsd.toFixed(2)}</span></summary>
+    <table class="arb-tier-table">
+      <thead><tr><th>${lang === "en" ? "Project" : "Projet"}</th><th>${lang === "en" ? "Kairn item" : "Lot Kairn"}</th><th>${lang === "en" ? "Steps (OK)" : "Étapes (OK)"}</th><th>${lang === "en" ? "Iters" : "Itér."}</th><th>${lang === "en" ? "Duration" : "Durée"}</th><th>${lang === "en" ? "Billable tok." : "Jetons fact."}</th><th>${lang === "en" ? "Est. USD" : "Coût ind."}</th></tr></thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+  </details>`;
+}
+
 export function renderUsageView(ctx) {
   const {
-    data, arbitrageData, statusData, filter, refreshing, refreshingId, lang,
+    data, kairnCostsData, arbitrageData, statusData, filter, refreshing, refreshingId, lang,
     onFilter, onRefresh, onManageAccount, onManageCell, onEditProfile,
     onModelTierChange, onTriggerReset, onAccountsSwitch, onPrepareFleet,
     onSaveHeadroomPolicy, onSimulateSteer,
@@ -1168,6 +1251,9 @@ export function renderUsageView(ctx) {
       </table>
     </details>`);
   }
+
+  const kairnSection = renderKairnCostsSection(kairnCostsData, lang);
+  if (kairnSection) sections.push(kairnSection);
 
   const trajSection = renderTrajectorySection(providerGroups, allProviderIds, colorByKey, now, lang, activeFilter);
   root.innerHTML = renderHeadroomCard(data, lang, refreshing) + trajSection + toolbar + paceLegend + `<div class="u-wrap">${sections.length ? sections.join("") : `<div class="empty-box">${lang === "en" ? "No subscriptions for this filter." : "Aucun abonnement pour ce filtre."}</div>`}</div>`;

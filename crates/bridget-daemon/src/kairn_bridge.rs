@@ -16,9 +16,13 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static PRESENCE_SENT_COUNT: AtomicU64 = AtomicU64::new(0);
+static PRESENCE_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
+static PRESENCE_CIRCUIT_OPEN_UNTIL: AtomicI64 = AtomicI64::new(0);
 
 const HTTP_TIMEOUT_SECS: u64 = 2;
 const MAX_TAXONOMY_BYTES: usize = 512 * 1024;
@@ -267,6 +271,8 @@ fn presence_worker_loop(
         if ok {
             consecutive_failures = 0;
             circuit_open_until = 0;
+            PRESENCE_SENT_COUNT.fetch_add(1, Ordering::Relaxed);
+            PRESENCE_CIRCUIT_OPEN_UNTIL.store(0, Ordering::Relaxed);
             if last_sent.len() >= MAX_TRACKED_KEYS && !last_sent.contains_key(&key) {
                 last_sent.clear();
             }
@@ -281,10 +287,12 @@ fn presence_worker_loop(
             );
         } else {
             consecutive_failures = consecutive_failures.saturating_add(1);
+            PRESENCE_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
             if consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
                 let step = (consecutive_failures - CIRCUIT_FAILURE_THRESHOLD) as usize;
                 let pause = backoff_secs[step.min(backoff_secs.len() - 1)];
                 circuit_open_until = now.saturating_add(pause);
+                PRESENCE_CIRCUIT_OPEN_UNTIL.store(circuit_open_until, Ordering::Relaxed);
             }
         }
     }
@@ -482,6 +490,56 @@ pub(crate) fn is_kairn_configured() -> bool {
 
 pub(crate) fn taxonomy_snapshot_nonblocking() -> KairnTaxonomySnapshot {
     GLOBAL_TAXONOMY.snapshot_nonblocking()
+}
+
+/// Etat lecture seule du pont Kairn expose dans la console (Spec 324, zero secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct KairnBridgeStatus {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// "disabled" | "active" | "circuit_open"
+    pub presence_state: String,
+    pub presence_sent_count: u64,
+    pub presence_error_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_open_until: Option<i64>,
+    pub taxonomy_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taxonomy_fetched_at: Option<i64>,
+    pub taxonomy_families_count: usize,
+}
+
+pub(crate) fn bridge_status_nonblocking() -> KairnBridgeStatus {
+    let snap = taxonomy_snapshot_nonblocking();
+    let configured = is_kairn_configured();
+    let now = now_unix();
+    let open_until = PRESENCE_CIRCUIT_OPEN_UNTIL.load(Ordering::Relaxed);
+    let presence_state = if !configured {
+        "disabled"
+    } else if open_until > now {
+        "circuit_open"
+    } else {
+        "active"
+    };
+    let taxonomy_families_count = snap
+        .taxonomy
+        .as_ref()
+        .and_then(|v| v.get("familles").or_else(|| v.get("transverses")))
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    KairnBridgeStatus {
+        configured,
+        base_url: snap.base_url,
+        presence_state: presence_state.into(),
+        presence_sent_count: PRESENCE_SENT_COUNT.load(Ordering::Relaxed),
+        presence_error_count: PRESENCE_ERROR_COUNT.load(Ordering::Relaxed),
+        circuit_open_until: (open_until > now).then_some(open_until),
+        taxonomy_status: snap.status,
+        taxonomy_fetched_at: snap.fetched_at,
+        taxonomy_families_count,
+    }
 }
 
 #[cfg(test)]

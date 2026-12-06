@@ -588,7 +588,8 @@ pub(crate) async fn route_api_settings_get(
             "bridget_version": env!("CARGO_PKG_VERSION"),
             "bridget_build_id": crate::build_info::BUILD_ID,
             "automanaged": auto,
-            "routing": routing
+            "routing": routing,
+            "kairn_bridge": crate::kairn_bridge::bridge_status_nonblocking()
         })
     })
     .await;

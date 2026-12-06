@@ -28,6 +28,7 @@ function saveBrowserUiPrefs() {
       activityKind: state.activityKind,
       activityState: state.activityState,
       activityEngine: state.activityEngine,
+      activityKairn: state.activityKairn,
       activitySort: state.activitySort,
       activityQuery: state.activityQuery,
       activityRailOpen: state.activityRailOpen,
@@ -49,6 +50,7 @@ let state = {
   activityKind: ["all", "graph", "task"].includes(savedPrefs.activityKind) ? savedPrefs.activityKind : "all",
   activityState: ["all", "active", "failed"].includes(savedPrefs.activityState) ? savedPrefs.activityState : "all",
   activityEngine: typeof savedPrefs.activityEngine === "string" && savedPrefs.activityEngine ? savedPrefs.activityEngine : "all",
+  activityKairn: typeof savedPrefs.activityKairn === "string" && savedPrefs.activityKairn ? savedPrefs.activityKairn : "all",
   activitySort: ["recent", "oldest", "active", "duration", "cost"].includes(savedPrefs.activitySort) ? savedPrefs.activitySort : "recent",
   activityQuery: typeof savedPrefs.activityQuery === "string" ? savedPrefs.activityQuery : "",
   activityRailOpen: typeof savedPrefs.activityRailOpen === "boolean" ? savedPrefs.activityRailOpen : (initialEmbedMode !== "drawer"),
@@ -63,6 +65,7 @@ let state = {
   maintenanceData: null,
   updatesData: null,
   usageData: null,
+  kairnCostsData: null,
   arbitrageData: null,
   usageFilter: (() => {
     if (typeof savedPrefs.usageFilter === "string" && savedPrefs.usageFilter) return savedPrefs.usageFilter;
@@ -1859,7 +1862,7 @@ function render() {
     renderActivityView({
       data: state.activityData, detail: state.activityDetail, selected: state.activitySelected, selectedStepId: state.activityStepId,
       multi: state.activityMulti, kindFilter: state.activityKind, stateFilter: state.activityState,
-      engineFilter: state.activityEngine, sort: state.activitySort, query: state.activityQuery,
+      engineFilter: state.activityEngine, kairnFilter: state.activityKairn, sort: state.activitySort, query: state.activityQuery,
       railOpen: state.activityRailOpen, replay: state.activityReplay, loading: state.activityLoading, error: state.activityError,
       embedMode: state.embedMode,
       onRefresh: () => loadActivity(false),
@@ -1867,8 +1870,9 @@ function render() {
       onKindFilter: (k) => { state.activityKind = (state.activityKind === k ? "all" : (k || "all")); if (state.activityKind === "task") state.activityMulti = false; saveBrowserUiPrefs(); loadActivity(false); },
       onStateFilter: (s) => { state.activityState = (state.activityState === s ? "all" : (s || "all")); saveBrowserUiPrefs(); loadActivity(false); },
       onEngineFilter: (e) => { state.activityEngine = e || "all"; saveBrowserUiPrefs(); loadActivity(false); },
+      onKairnFilter: (k) => { state.activityKairn = k || "all"; saveBrowserUiPrefs(); render(); },
       onSort: (s) => { state.activitySort = s || "recent"; saveBrowserUiPrefs(); render(); },
-      onClearFilters: () => { state.activityMulti = false; state.activityKind = "all"; state.activityState = "all"; state.activityEngine = "all"; state.activityQuery = ""; saveBrowserUiPrefs(); loadActivity(false); },
+      onClearFilters: () => { state.activityMulti = false; state.activityKind = "all"; state.activityState = "all"; state.activityEngine = "all"; state.activityKairn = "all"; state.activityQuery = ""; saveBrowserUiPrefs(); loadActivity(false); },
       onQuery: (q) => {
         state.activityQuery = q || "";
         saveBrowserUiPrefs();
@@ -1929,6 +1933,7 @@ function render() {
   if (state.activeView === "energy") {
     renderUsageView({
       data: state.usageData,
+      kairnCostsData: state.kairnCostsData,
       arbitrageData: state.arbitrageData,
       statusData: state.data,
       filter: state.usageFilter,
@@ -2068,6 +2073,12 @@ async function loadUsage(forceRefresh = false, silent = false, subscriptionId = 
           body: JSON.stringify(subscriptionId ? { subscription_id: subscriptionId } : {}),
         })
       : await apiRequest("/api/usage");
+    if (!(state.data && state.data.kairn_configured === false)) {
+      apiRequest("/api/kairn/costs?window_days=90").then((kc) => {
+        state.kairnCostsData = kc;
+        if (state.activeView === "energy") render();
+      }).catch(() => {});
+    }
     const usageBadge = document.getElementById("countUsage");
     if (usageBadge && state.usageData && state.usageData.summary) {
       usageBadge.textContent = `${state.usageData.summary.with_live_quota}`;
