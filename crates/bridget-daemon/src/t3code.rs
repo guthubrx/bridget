@@ -4576,7 +4576,7 @@ pub(crate) fn batch_envelope(messages: &[bridget_core::BridgetMessage]) -> Strin
             rendered.push_str(" Les résultats destinés aux autres agents se transmettent à ces agents par Bridget.");
         } else {
             rendered.push('\n');
-            rendered.push_str(bridget_core::envelope::NO_REPLY_NOTICE);
+            rendered.push_str(bridget_core::envelope::NO_REPLY_INTERACTIVE_NOTICE);
         }
         return rendered;
     };
@@ -4718,7 +4718,7 @@ pub(crate) fn envelope(message: &bridget_core::BridgetMessage) -> String {
             sender,
             message.id,
             message.body,
-            bridget_core::envelope::NO_REPLY_NOTICE
+            bridget_core::envelope::NO_REPLY_INTERACTIVE_NOTICE
         );
     }
     format!(

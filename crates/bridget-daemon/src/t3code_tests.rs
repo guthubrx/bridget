@@ -651,8 +651,9 @@ fn mobile177_human_single_and_batched_instructions_reply_here() {
 #[test]
 fn spec253_lot_sans_reponse_conserve_le_parcours_de_mission() {
     let text = batch_envelope(&[plain114("une"), plain114("deux")]);
-    assert!(text.contains(bridget_core::envelope::NO_REPLY_NOTICE));
+    assert!(text.contains(bridget_core::envelope::NO_REPLY_INTERACTIVE_NOTICE));
     assert!(!text.contains("Le pont ne relaie pas ta réponse finale pour ce tour"));
+    assert!(!text.contains("mission native"));
 }
 
 #[test]

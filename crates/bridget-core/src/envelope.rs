@@ -71,11 +71,13 @@ pub fn wrap_envelope(msg: &BridgetMessage) -> String {
     }
 }
 
-/// Consigne d'un message sans réponse attendue (reply=no), commune à tous
-/// les pilotes. Session 127 : l'ancienne formule « Aucune réponse inter-agent
-/// attendue » a été lue comme « rien à faire », et un défaut signalé est resté
-/// sans traitement. Elle sépare désormais l'accusé de réception de l'action.
-pub const NO_REPLY_NOTICE: &str = "Pas d'accusé de réception : n'envoie aucun « bien reçu ». Si ce message demande une action, fais-la. reply=no concerne cette notification : il ne désactive pas la remise finale automatique d'une mission native en cours. Pour cette mission, rends ta réponse finale normalement ; ne la renvoie pas avec bridget_send. Une réponse distincte à l'auteur de la notification nécessite un nouvel envoi Bridget.";
+/// Consigne d'un message sans réponse attendue (reply=no) pour les pilotes et
+/// missions natives. Session 127 : sépare l'accusé de réception de l'action.
+/// Spec 253 : préserve la remise finale automatique d'une mission native.
+pub const NO_REPLY_NOTICE: &str = "Pas d'accusé de réception (« bien reçu »). Agis si demandé. Pour une mission native en cours, rends ta réponse finale normalement (remise automatique, sans bridget_send). Répondre à l'auteur exige un nouvel envoi Bridget.";
+
+/// Variante compacte pour un fil interactif hors mission native (ex. T3).
+pub const NO_REPLY_INTERACTIVE_NOTICE: &str = "Pas d'accusé de réception (« bien reçu »). Agis si demandé. Pour répondre à l'expéditeur, fais un nouvel envoi Bridget.";
 
 const DEFAULT_MAX_GUARD_ENTRIES: usize = 10_000;
 
@@ -197,10 +199,12 @@ mod tests {
     fn spec253_notification_ne_detourne_pas_le_resultat_natif() {
         let msg = BridgetMessage::new("parent", "enfant", "Complément de travail");
         let env = wrap_envelope(&msg);
-        assert!(env.contains("reply=no concerne cette notification"));
-        assert!(env.contains("ne désactive pas la remise finale automatique"));
-        assert!(env.contains("ne la renvoie pas avec bridget_send"));
+        assert!(env.contains("mission native en cours"));
+        assert!(env.contains("remise automatique"));
+        assert!(env.contains("sans bridget_send"));
         assert!(!env.contains("Ta réponse finale ne sera pas relayée"));
+        assert!(NO_REPLY_INTERACTIVE_NOTICE.contains("Pas d'accusé de réception"));
+        assert!(!NO_REPLY_INTERACTIVE_NOTICE.contains("mission native"));
     }
 
     #[test]
