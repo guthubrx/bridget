@@ -10721,6 +10721,20 @@ fn spec172_workspace_limit_reason_is_closed_and_legacy_safe() {
         workspace_probe_reason_for_master(R::WorkspaceBusy, false),
         R::WorkspaceBusy
     );
+    assert_eq!(
+        read::workspace_preflight_closed_code(
+            "workspace_dir_not_ignored: .worktrees/ doit être ignoré"
+        ),
+        "workspace_dir_not_ignored"
+    );
+    assert_eq!(
+        read::workspace_preflight_closed_code("workspace_branch_exists: /private/secret/repo"),
+        "workspace_branch_exists"
+    );
+    assert_eq!(
+        read::workspace_preflight_closed_code("unknown_error: /private/secret/repo"),
+        "workspace_preflight_other"
+    );
 }
 
 #[test]
