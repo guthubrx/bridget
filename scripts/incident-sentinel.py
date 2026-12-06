@@ -72,6 +72,48 @@ def table_exists(con: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
+def fetch_live_agent_states(bridget_bin: str | None) -> dict[str, dict[str, str]] | None:
+    """Interroge l'etat live des agents en memoire dans bridget-core (0 jeton LLM).
+
+    Retourne `{agent_id: {"state": ..., "display_name": ...}}` ou `None` si le
+    daemon n'est pas joignable. Evite de se fier a `agent_tracking.snapshot`,
+    qui est une fiche statique de secours figee au `bind()` et non mise a jour
+    sur les transitions `TurnState` (`connected` <-> `busy`).
+    """
+    if not bridget_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [bridget_bin, "agents", "--json", "--global"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    agents = payload if isinstance(payload, list) else payload.get("agents") if isinstance(payload, dict) else None
+    if not isinstance(agents, list):
+        return None
+    result: dict[str, dict[str, str]] = {}
+    for item in agents:
+        if not isinstance(item, dict):
+            continue
+        agent_id = str(item.get("agent_id") or "").strip()
+        if not agent_id:
+            continue
+        state = str(item.get("state") or "unknown").strip().lower()
+        display_name = str(item.get("display_name") or "").strip()
+        result[agent_id] = {"state": state, "display_name": display_name}
+    return result
+
+
 def detect_build_id(con: sqlite3.Connection, bridget_bin: str | None = None) -> str:
     if bridget_bin:
         try:
@@ -345,13 +387,24 @@ def detect_stuck_dispatching(
     now: int,
     stuck_secs: int = DEFAULT_STUCK_DISPATCH_SECS,
     max_age_secs: int = DEFAULT_MAX_STUCK_AGE_SECS,
+    live_agents: dict[str, dict[str, str]] | None = None,
+    require_live: bool = False,
 ) -> list[dict[str, Any]]:
-    """Detecte les livraisons bloquees en dispatching vers un agent connecte non occupe."""
-    if not (
-        table_exists(con, "send_deliveries")
-        and table_exists(con, "idempotency_records")
-        and table_exists(con, "agent_tracking")
-    ):
+    """Detecte les livraisons bloquees en dispatching vers un agent connecte non occupe.
+
+    Quand `live_agents` est fourni (sortie live de `bridget agents --json --global`),
+    son etat fait autorite sur `agent_tracking.snapshot` :
+    - evite les faux positifs quand un agent est reellement `busy` ou hors ligne
+      alors que sa fiche statique SQLite reste figee a `connected` ;
+    - evite les faux negatifs quand un agent est reellement `connected` alors que
+      sa fiche statique SQLite est restee figee a `busy`.
+    Si `require_live=True` et `live_agents is None` (daemon temporairement
+    injoignable), on n'emet aucune alerte sur la fiche perimee.
+    """
+    if not (table_exists(con, "send_deliveries") and table_exists(con, "idempotency_records")):
+        return []
+    has_tracking = table_exists(con, "agent_tracking")
+    if live_agents is None and (require_live or not has_tracking):
         return []
 
     has_delegations = table_exists(con, "native_delegations")
@@ -359,29 +412,52 @@ def detect_stuck_dispatching(
     has_ledger = table_exists(con, "ledger")
     cutoff = now - stuck_secs
     oldest = now - max_age_secs
-    rows = con.execute(
-        """
-        SELECT
-            d.delivery_id,
-            d.idempotency_key,
-            d.recipient_agent,
-            d.turn_gate,
-            i.issued_at,
-            a.snapshot
-        FROM send_deliveries d
-        JOIN idempotency_records i
-          ON i.issuer_scope = d.issuer_scope
-         AND i.operation_kind = d.operation_kind
-         AND i.idempotency_key = d.idempotency_key
-        LEFT JOIN agent_tracking a
-          ON a.agent_id = d.recipient_agent
-        WHERE d.phase = 'dispatching'
-          AND d.expires_at > ?
-          AND i.issued_at <= ?
-        ORDER BY i.issued_at ASC
-        """,
-        (now, cutoff),
-    ).fetchall()
+    if has_tracking:
+        rows = con.execute(
+            """
+            SELECT
+                d.delivery_id,
+                d.idempotency_key,
+                d.recipient_agent,
+                d.turn_gate,
+                i.issued_at,
+                a.snapshot
+            FROM send_deliveries d
+            JOIN idempotency_records i
+              ON i.issuer_scope = d.issuer_scope
+             AND i.operation_kind = d.operation_kind
+             AND i.idempotency_key = d.idempotency_key
+            LEFT JOIN agent_tracking a
+              ON a.agent_id = d.recipient_agent
+            WHERE d.phase = 'dispatching'
+              AND d.expires_at > ?
+              AND i.issued_at <= ?
+            ORDER BY i.issued_at ASC
+            """,
+            (now, cutoff),
+        ).fetchall()
+    else:
+        rows = con.execute(
+            """
+            SELECT
+                d.delivery_id,
+                d.idempotency_key,
+                d.recipient_agent,
+                d.turn_gate,
+                i.issued_at,
+                NULL AS snapshot
+            FROM send_deliveries d
+            JOIN idempotency_records i
+              ON i.issuer_scope = d.issuer_scope
+             AND i.operation_kind = d.operation_kind
+             AND i.idempotency_key = d.idempotency_key
+            WHERE d.phase = 'dispatching'
+              AND d.expires_at > ?
+              AND i.issued_at <= ?
+            ORDER BY i.issued_at ASC
+            """,
+            (now, cutoff),
+        ).fetchall()
 
     grouped: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -397,21 +473,32 @@ def detect_stuck_dispatching(
         if enqueued_at > cutoff or enqueued_at < oldest:
             continue
 
-        agent_state = "unknown"
-        display_name = str(row["recipient_agent"])
+        recipient = str(row["recipient_agent"])
+        snap_state = "unknown"
+        display_name = recipient
         if row["snapshot"]:
             try:
                 snap = json.loads(row["snapshot"])
-                agent_state = str(snap.get("state") or "unknown").strip().lower()
+                snap_state = str(snap.get("state") or "unknown").strip().lower()
                 if snap.get("display_name"):
                     display_name = str(snap["display_name"])
             except (TypeError, json.JSONDecodeError):
                 pass
 
+        if live_agents is not None:
+            live_entry = live_agents.get(recipient)
+            if live_entry is not None:
+                agent_state = str(live_entry.get("state") or "unknown").strip().lower()
+                if live_entry.get("display_name"):
+                    display_name = str(live_entry["display_name"])
+            else:
+                agent_state = "unobserved"
+        else:
+            agent_state = snap_state
+
         if agent_state in ACTIVE_BUSY_STATES or agent_state not in CONNECTED_IDLE_STATES:
             continue
 
-        recipient = str(row["recipient_agent"])
         age_secs = max(0, now - enqueued_at)
         bucket = grouped.setdefault(
             recipient,
@@ -594,6 +681,7 @@ def run_sentinel(
     allow_autostart: bool = True,
     project_root: Path | None = None,
     host: str | None = None,
+    live_agents: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     now_ts = int(time.time()) if now is None else int(now)
     host_name = host or os.uname().nodename
@@ -605,10 +693,20 @@ def run_sentinel(
     try:
         build_id = detect_build_id(con, bridget_bin=bridget_bin)
         maintainer = find_bridget_maintainer(con)
+        resolved_live = live_agents if live_agents is not None else fetch_live_agent_states(bridget_bin)
+        require_live_for_stuck = bool(bridget_bin and Path(bridget_bin).is_file())
         anomalies: list[dict[str, Any]] = []
         anomalies.extend(detect_repeated_refusals(con, now_ts, window_secs=window_secs, min_count=min_refusals))
         anomalies.extend(detect_prepare_failures(con, now_ts, window_secs=window_secs))
-        anomalies.extend(detect_stuck_dispatching(con, now_ts, stuck_secs=stuck_secs))
+        anomalies.extend(
+            detect_stuck_dispatching(
+                con,
+                now_ts,
+                stuck_secs=stuck_secs,
+                live_agents=resolved_live,
+                require_live=require_live_for_stuck,
+            )
+        )
         anomalies.extend(
             detect_silent_maintainer_reports(
                 con,
@@ -718,6 +816,7 @@ def run_sentinel(
             project_root=project_root or Path(__file__).resolve().parent.parent,
             allow_autostart=allow_autostart,
             now=now_ts,
+            live_agents=resolved_live,
         )
         return report
     finally:

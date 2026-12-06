@@ -40,7 +40,48 @@ def _load_registry_module():
     return mod
 
 
-def is_maintainer_online(bridget_con: sqlite3.Connection, maintainer_id: str) -> tuple[bool, str]:
+def _fetch_live_agent_state(bridget_bin: str | None, agent_id: str) -> str | None:
+    """Interroge l'etat live d'un agent dans bridget-core (0 jeton LLM)."""
+    if not bridget_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [bridget_bin, "agents", "--json", "--global"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    agents = payload if isinstance(payload, list) else payload.get("agents") if isinstance(payload, dict) else None
+    if not isinstance(agents, list):
+        return None
+    for item in agents:
+        if isinstance(item, dict) and str(item.get("agent_id") or "").strip() == agent_id:
+            return str(item.get("state") or "unknown").strip().lower()
+    return "unobserved"
+
+
+def is_maintainer_online(
+    bridget_con: sqlite3.Connection,
+    maintainer_id: str,
+    live_agents: dict[str, dict[str, str]] | None = None,
+    bridget_bin: str | None = None,
+) -> tuple[bool, str]:
+    if live_agents is not None:
+        entry = live_agents.get(maintainer_id)
+        state = str(entry.get("state") or "unobserved").strip().lower() if entry else "unobserved"
+        return (state in ONLINE_AGENT_STATES), state
+    live_state = _fetch_live_agent_state(bridget_bin, maintainer_id)
+    if live_state is not None:
+        return (live_state in ONLINE_AGENT_STATES), live_state
     row = bridget_con.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_tracking'"
     ).fetchone()
@@ -138,6 +179,7 @@ def wake_or_autostart(
     host_wait_secs: int = 18,
     poll_interval_secs: float = 1.0,
     now: int | None = None,
+    live_agents: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     reg = _load_registry_module()
     ts = int(time.time()) if now is None else int(now)
@@ -147,7 +189,12 @@ def wake_or_autostart(
     primary_title = str(incident_records[0]["title"]) if incident_records else "Maintenance Bridget"
 
     # 1. Mainteneur deja en ligne -> simple reveil par queue (0 demarrage)
-    online, agent_state = is_maintainer_online(bridget_con, maintainer_id)
+    online, agent_state = is_maintainer_online(
+        bridget_con,
+        maintainer_id,
+        live_agents=live_agents,
+        bridget_bin=bridget_bin,
+    )
     if online:
         delivery = send_queue_wake(
             bridget_bin=bridget_bin,
