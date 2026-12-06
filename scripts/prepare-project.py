@@ -20,6 +20,8 @@ import tempfile
 import time
 
 TIMEOUT = 300
+PACK_COMPACT_THRESHOLD = 12
+PACK_COMPACT_TIMEOUT = 120
 MAX_JSON = 16 * 1024 * 1024
 SOURCE_LOCK_WAIT_SECS = 30.0
 
@@ -134,6 +136,59 @@ def git(root, *arguments, check=True, phase="git"):
     if check:
         require(result.returncode == 0, "project_preparation_git_failed")
     return result
+
+def compact_packfiles_if_needed(root, threshold=PACK_COMPACT_THRESHOLD):
+    """Compacte sans perte (`repack -A -d`) si `gc.auto=0` a accumule trop de packs."""
+    if threshold < 2:
+        threshold = 2
+    try:
+        common = git(root, "rev-parse", "--git-common-dir", check=False)
+        if common.returncode != 0:
+            return False
+        raw_dir = common.stdout.decode("utf-8", "replace").strip()
+        if not raw_dir:
+            return False
+        git_dir = Path(raw_dir)
+        if not git_dir.is_absolute():
+            git_dir = (Path(root) / git_dir).resolve()
+        pack_dir = git_dir / "objects" / "pack"
+        if not pack_dir.is_dir() or pack_dir.is_symlink():
+            return False
+        packs = [p for p in pack_dir.iterdir() if p.is_file() and p.name.endswith(".pack")]
+        if len(packs) < threshold:
+            return False
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_TERMINAL_PROMPT="0",
+            GIT_NO_REPLACE_OBJECTS="1",
+            GIT_LFS_SKIP_SMUDGE="1",
+        )
+        res = subprocess.run(
+            [
+                "git",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "core.hooksPath=" + os.devnull,
+                "-C",
+                str(root),
+                "repack",
+                "-A",
+                "-d",
+                "-q",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=PACK_COMPACT_TIMEOUT,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
 
 def machine(registry, request):
     selected = registry.get("machines", {}).get(request["machine_id"], {})
@@ -452,6 +507,7 @@ def remote_receive(request, registry_path, bundle_stream):
                     git(root, "bundle", "verify", str(bundle), phase="bundle_verify")
                     git(root, "fetch", "--no-tags", "--no-write-fetch-head",
                         "--no-recurse-submodules", str(bundle), "refs/heads/source", phase="bundle_import")
+                    compact_packfiles_if_needed(root)
                 else:
                     # Une disparition après inspect ne convertit jamais une lecture
                     # en création de dépôt ou de checkout.
@@ -476,6 +532,7 @@ def remote_receive(request, registry_path, bundle_stream):
                         git(base, "clone", "--bare", str(bundle), str(mirror), phase="bundle_import")
                     else:
                         git(mirror, "fetch", "--no-tags", str(bundle), "refs/heads/source", phase="bundle_import")
+                        compact_packfiles_if_needed(mirror)
                     require(commit_present(mirror, commit), "project_preparation_commit_missing")
                     # Clone dans un dossier temporaire puis publication. Aucune suppression
                     # d'un checkout étranger ou réinitialisation d'un checkout existant.
@@ -727,6 +784,7 @@ def prepare(request):
                     require(root.is_dir(), "project_preparation_destination_missing")
                     git(root, "fetch", "--no-tags", "--no-write-fetch-head",
                         "--no-recurse-submodules", str(source), commit, phase="bundle_import")
+                    compact_packfiles_if_needed(root)
                     require(commit_present(root, commit), "project_preparation_commit_missing")
                     result = remote_inspect(dict(request, project_id=key), target_registry)
                 require(not result["needs_bundle"], "project_preparation_commit_missing")
