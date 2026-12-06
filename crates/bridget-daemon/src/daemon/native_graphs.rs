@@ -3357,6 +3357,38 @@ fn format_admission_refusal_error(
                 facts.push(format!("project_checks={}", items.join(",")));
             }
         }
+        if let Some(targets) = detail.get("probe_targets").and_then(Value::as_array) {
+            let items: Vec<String> = targets
+                .iter()
+                .take(8)
+                .filter_map(|t| {
+                    let machine = t.get("machine_id").and_then(Value::as_str)?;
+                    let reason = t.get("code").and_then(Value::as_str)?;
+                    match t.get("candidates").and_then(Value::as_u64) {
+                        Some(n) => Some(format!("{machine}:{reason}({n})")),
+                        None => Some(format!("{machine}:{reason}")),
+                    }
+                })
+                .collect();
+            if !items.is_empty() {
+                facts.push(format!("probe_targets={}", items.join(",")));
+            }
+        } else if let Some(reasons) = detail.get("reasons").and_then(Value::as_array) {
+            let items: Vec<String> = reasons
+                .iter()
+                .take(8)
+                .filter_map(|r| {
+                    let reason = r.get("code").and_then(Value::as_str)?;
+                    match r.get("candidates").and_then(Value::as_u64) {
+                        Some(n) => Some(format!("{reason}({n})")),
+                        None => Some(reason.to_owned()),
+                    }
+                })
+                .collect();
+            if !items.is_empty() {
+                facts.push(format!("reasons={}", items.join(",")));
+            }
+        }
         if let Some(field) = detail.get("field").and_then(Value::as_str)
             && !field.is_empty()
         {
@@ -3384,7 +3416,9 @@ fn format_admission_refusal_error(
 }
 
 /// Conserve une projection bornée de `result["detail"]` pour `bridget_graph_status`
-/// (`stage`, `project_checks`, `field`, `cause`, `recovery`, `human_action`, etc.).
+/// (`stage`, `project_checks`, `probe_checks`, `probe_targets`, `reasons`, `admission`,
+/// `field`, `cause`, `recovery`, `human_action`, etc.), sans jamais perdre les champs
+/// de diagnostic cités dans le message d'erreur.
 fn extract_admission_error_detail(result: &Value) -> Option<Value> {
     let detail = result.get("detail")?;
     let obj = detail.as_object()?;
@@ -3392,15 +3426,24 @@ fn extract_admission_error_detail(result: &Value) -> Option<Value> {
         return None;
     }
     let serialized = serde_json::to_string(detail).ok()?;
-    if serialized.len() <= 4096 {
+    if serialized.len() <= 12_288 {
         return Some(detail.clone());
     }
     let mut compact = serde_json::Map::new();
     for key in [
         "stage",
+        "probe_stage",
         "scope",
         "context_status",
+        "admission",
         "project_checks",
+        "probe_targets",
+        "probe_checks",
+        "reasons",
+        "constraints",
+        "verification",
+        "worker_reason",
+        "machine_id",
         "field",
         "cause",
         "recovery",
@@ -3408,7 +3451,18 @@ fn extract_admission_error_detail(result: &Value) -> Option<Value> {
         "resets_at",
     ] {
         if let Some(val) = obj.get(key) {
-            compact.insert(key.to_owned(), val.clone());
+            let bounded = match (key, val) {
+                ("probe_checks", Value::Array(items)) if items.len() > 8 => {
+                    Value::Array(items.iter().take(8).cloned().collect())
+                }
+                ("probe_targets" | "reasons" | "project_checks", Value::Array(items))
+                    if items.len() > 16 =>
+                {
+                    Value::Array(items.iter().take(16).cloned().collect())
+                }
+                _ => val.clone(),
+            };
+            compact.insert(key.to_owned(), bounded);
         }
     }
     (!compact.is_empty()).then_some(Value::Object(compact))
@@ -13716,6 +13770,68 @@ mod tests {
         assert_eq!(detail["stage"], "candidate_mapping");
         assert_eq!(detail["project_checks"][0]["machine_id"], "monordinateur");
         assert_eq!(detail["project_checks"][0]["code"], "project_mapping_unknown");
+    }
+
+    #[test]
+    fn spec436_graph_error_detail_preserves_probe_checks_targets_reasons_and_admission() {
+        let large_checks: Vec<Value> = (0..12)
+            .map(|i| {
+                serde_json::json!({
+                    "kind": "candidate",
+                    "code": if i == 0 { "workspace_unavailable" } else { "capability_unavailable" },
+                    "scope": "candidate_subset",
+                    "underlying_cause": "unobserved",
+                    "next_action": format!("Verification detaillee #{i} : {}", "texte diagnostic ".repeat(60)),
+                    "human_action": "Demander un controle cible."
+                })
+            })
+            .collect();
+        let refusal = serde_json::json!({
+            "status": "refused",
+            "code": "routing_candidate_unavailable",
+            "message": "Consultez detail.probe_checks et detail.probe_targets.",
+            "detail": {
+                "scope": "candidate_subset",
+                "cause": "unobserved",
+                "probe_stage": "candidate_probe",
+                "admission": {"state": "not_recorded"},
+                "probe_targets": [
+                    {"machine_id": "monordinateur", "kind": "candidate", "code": "workspace_unavailable", "candidates": 53},
+                    {"machine_id": "monordinateur", "kind": "candidate", "code": "capability_unavailable", "candidates": 2}
+                ],
+                "reasons": [
+                    {"kind": "candidate", "code": "workspace_unavailable", "candidates": 53},
+                    {"kind": "candidate", "code": "capability_unavailable", "candidates": 2}
+                ],
+                "probe_checks": large_checks,
+                "recovery": "Appliquez les verifications de detail.probe_checks.",
+                "human_action": "Verifiez la machine demandee.",
+                "extra_unneeded": "x".repeat(4000)
+            }
+        });
+        assert!(serde_json::to_string(&refusal["detail"]).unwrap().len() > 12_288);
+
+        let detail = extract_admission_error_detail(&refusal).expect("detail compacte attendu");
+        assert_eq!(detail["admission"]["state"], "not_recorded");
+        assert_eq!(detail["probe_stage"], "candidate_probe");
+        assert_eq!(detail["probe_targets"][0]["machine_id"], "monordinateur");
+        assert_eq!(detail["probe_targets"][0]["code"], "workspace_unavailable");
+        assert_eq!(detail["reasons"][0]["code"], "workspace_unavailable");
+        assert_eq!(detail["probe_checks"].as_array().unwrap().len(), 8);
+        assert_eq!(detail["probe_checks"][0]["code"], "workspace_unavailable");
+        assert!(detail.get("extra_unneeded").is_none());
+
+        let formatted = format_admission_refusal_error(
+            None,
+            &refusal,
+            "routing_candidate_unavailable",
+            "",
+            768,
+        );
+        assert!(
+            formatted.contains("probe_targets=monordinateur:workspace_unavailable(53),monordinateur:capability_unavailable(2)"),
+            "{formatted}"
+        );
     }
 
     #[test]
