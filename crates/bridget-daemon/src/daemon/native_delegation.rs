@@ -8579,6 +8579,52 @@ pub(super) fn task_admission_interrupted_before_prepared(
         }))
 }
 
+pub(super) fn is_recoverable_start_error(error: &str) -> bool {
+    start_recovery::recoverable_refusal(error)
+        || error == "remote_start_failed:start_recovery_reservation_expired"
+}
+
+/// Vrai si une tâche de graphe est figée avant toute remise de mission
+/// (`queued`/`starting`, `mission_issued_at.is_none()`) sur un refus certain côté
+/// démarrage ou préparation, sans reprise `start_recovery_v1` en cours.
+/// Exclut volontairement les refus incertains (`remote_release:*`,
+/// `remote_release_unconfirmed`, `WorkerUnavailable`, `StaleConnection`) où le
+/// worker peut déjà exécuter la mission.
+pub(super) fn task_remote_start_stalled(task: &Task) -> bool {
+    if !matches!(task.state.as_str(), "queued" | "starting")
+        || task.mission_issued_at.is_some()
+        || task.result.is_some()
+    {
+        return false;
+    }
+    if task.start_recovery.as_ref().is_some_and(|plan| {
+        plan.in_progress()
+            || plan.phase == crate::delegation::StartRecoveryPhase::Relaunched
+    }) {
+        return false;
+    }
+    let Some(error) = task.error.as_deref() else {
+        return false;
+    };
+    if error.starts_with("remote_start_failed:remote_release:")
+        || error == "remote_start_failed:remote_release_unconfirmed"
+        || matches!(
+            error,
+            "remote_start_failed:remote_start:WorkerUnavailable"
+                | "remote_start_failed:remote_start:StaleConnection"
+        )
+    {
+        return false;
+    }
+    start_recovery::capacity_refusal(error).is_some()
+        || error == "remote_start_failed:start_recovery_reservation_expired"
+        || error.starts_with("remote_start_failed:start_recovery_local_capacity:")
+        || error.starts_with(workspace_preparation::REMOTE_WORKSPACE_PREPARE_PREFIX)
+        || error.starts_with(workspace_preparation::REMOTE_COMMIT_VIEW_PREPARE_PREFIX)
+        || error.starts_with("remote_start_failed:remote_prepare:")
+        || error.starts_with("remote_start_failed:remote_result_slot:")
+}
+
 fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value, String> {
     let phase =
         if matches!(task.state.as_str(), "result_available" | "failed") && !task.delivery_acked {

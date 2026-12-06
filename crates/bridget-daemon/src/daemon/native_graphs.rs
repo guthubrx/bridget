@@ -5595,6 +5595,22 @@ fn sync_map_step_from_tasks(
                 to_cancel.push(task_id);
                 changed = true;
             }
+            "queued" | "starting"
+                if super::native_delegation::task_remote_start_stalled(&task) =>
+            {
+                apply_map_item_failed(
+                    graph,
+                    idx,
+                    item_index,
+                    false,
+                    task.error
+                        .clone()
+                        .or_else(|| Some("remote_start_failed".into())),
+                    now,
+                );
+                to_cancel.push(task_id);
+                changed = true;
+            }
             _ => {}
         }
     }
@@ -5913,6 +5929,25 @@ fn sync_escalation_candidates_from_tasks(
                         finalize_candidates_if_all_failed(step, now);
                         changed = true;
                     }
+                    "queued" | "starting"
+                        if super::native_delegation::task_remote_start_stalled(&task) =>
+                    {
+                        if let Some(cs) = step.convergence_state.as_mut()
+                            && let Some(c) = cs
+                                .escalation_candidates
+                                .iter_mut()
+                                .find(|c| c.candidate_id == cid)
+                        {
+                            c.phase = "failed".into();
+                            c.reason = task
+                                .error
+                                .clone()
+                                .or_else(|| Some("remote_start_failed".into()));
+                        }
+                        to_cancel.push(tid.to_string());
+                        finalize_candidates_if_all_failed(step, now);
+                        changed = true;
+                    }
                     _ => {}
                 }
             }
@@ -5956,6 +5991,25 @@ fn sync_escalation_candidates_from_tasks(
                         {
                             c.phase = "failed".into();
                             c.reason = Some("coordinator_restarted_before_prepared".into());
+                        }
+                        to_cancel.push(tid.to_string());
+                        finalize_candidates_if_all_failed(step, now);
+                        changed = true;
+                    }
+                    "queued" | "starting"
+                        if super::native_delegation::task_remote_start_stalled(&task) =>
+                    {
+                        if let Some(cs) = step.convergence_state.as_mut()
+                            && let Some(c) = cs
+                                .escalation_candidates
+                                .iter_mut()
+                                .find(|c| c.candidate_id == cid)
+                        {
+                            c.phase = "failed".into();
+                            c.reason = task
+                                .error
+                                .clone()
+                                .or_else(|| Some("remote_start_failed".into()));
                         }
                         to_cancel.push(tid.to_string());
                         finalize_candidates_if_all_failed(step, now);
@@ -6073,6 +6127,20 @@ fn sync_steps_from_tasks(
                 to_cancel.push(task_id);
                 changed = true;
             }
+            "queued" | "starting"
+                if super::native_delegation::task_remote_start_stalled(&task) =>
+            {
+                graph.steps[idx].state = "failed".into();
+                graph.steps[idx].finished_at = Some(now);
+                graph.steps[idx].error = task
+                    .error
+                    .clone()
+                    .or_else(|| Some("remote_start_failed".into()));
+                graph.steps[idx].factual_summary =
+                    Some(super::native_delegation::factual_summary(&task, None));
+                to_cancel.push(task_id);
+                changed = true;
+            }
             _ => {}
         }
     }
@@ -6181,6 +6249,24 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         Some(super::native_delegation::factual_summary(&task, None));
                     (true, vec![task_id.to_string()])
                 }
+                "queued" | "starting"
+                    if super::native_delegation::task_remote_start_stalled(&task) =>
+                {
+                    if let Some(iter_rec) = cs.iterations.last_mut() {
+                        iter_rec.finished_at = Some(now);
+                    }
+                    cs.phase = "done".into();
+                    cs.outcome = Some("failed".into());
+                    step.state = "failed".into();
+                    step.finished_at = Some(now);
+                    step.error = task
+                        .error
+                        .clone()
+                        .or_else(|| Some("remote_start_failed".into()));
+                    step.factual_summary =
+                        Some(super::native_delegation::factual_summary(&task, None));
+                    (true, vec![task_id.to_string()])
+                }
                 _ => (false, Vec::new()),
             }
         }
@@ -6230,6 +6316,33 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         step.state = "failed".into();
                         step.finished_at = Some(now);
                         step.error = Some("coordinator_restarted_before_prepared".into());
+                    }
+                    (true, vec![cancel_tid])
+                }
+                "queued" | "starting"
+                    if super::native_delegation::task_remote_start_stalled(&task) =>
+                {
+                    let cancel_tid = task_id.to_string();
+                    if is_transient_verifier_start_failure(task.error.as_deref())
+                        && cs.verifier_start_retries < MAX_VERIFIER_START_RETRIES
+                    {
+                        cs.verifier_start_retries = cs.verifier_start_retries.saturating_add(1);
+                        cs.verifier_retry_after =
+                            Some(now.saturating_add(10 * i64::from(cs.verifier_start_retries)));
+                        cs.verifier_task_id = None;
+                        cs.phase = "pending_verify".into();
+                    } else {
+                        if let Some(iter_rec) = cs.iterations.last_mut() {
+                            iter_rec.finished_at = Some(now);
+                        }
+                        cs.phase = "done".into();
+                        cs.outcome = Some("failed".into());
+                        step.state = "failed".into();
+                        step.finished_at = Some(now);
+                        step.error = task
+                            .error
+                            .clone()
+                            .or_else(|| Some("remote_start_failed".into()));
                     }
                     (true, vec![cancel_tid])
                 }
@@ -6778,8 +6891,47 @@ fn refusal_code(response: &DaemonToWrapper) -> Option<&str> {
 fn is_orthogonal_fallback_refusal(code: &str) -> bool {
     matches!(
         code,
-        "provider_quota_exhausted" | "routing_candidate_unavailable" | "model_unavailable"
-    )
+        "provider_quota_exhausted"
+            | "routing_candidate_unavailable"
+            | "model_unavailable"
+            | "start_recovery_exhausted"
+    ) || code.starts_with("remote_start_failed:remote_start:ResourceLimit")
+}
+
+fn recoverable_start_task(response: &DaemonToWrapper) -> Option<(&str, &str)> {
+    match response {
+        DaemonToWrapper::NativeDelegationResult { result }
+            if result["status"].as_str() == Some("starting") =>
+        {
+            let task_id = result["task_id"].as_str()?;
+            let error = result["error"].as_str()?;
+            super::native_delegation::is_recoverable_start_error(error).then_some((task_id, error))
+        }
+        _ => None,
+    }
+}
+
+fn stalled_start_task(
+    response: &DaemonToWrapper,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Option<(String, String)> {
+    let DaemonToWrapper::NativeDelegationResult { result } = response else {
+        return None;
+    };
+    if !matches!(result["status"].as_str(), Some("queued" | "starting")) {
+        return None;
+    }
+    let task_id = result["task_id"].as_str()?;
+    let st = state.lock().recover_poison();
+    let task = st.delegation_store.get(task_id).ok().flatten()?;
+    if !super::native_delegation::task_remote_start_stalled(&task) {
+        return None;
+    }
+    let error = task
+        .error
+        .or_else(|| result["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "remote_start_failed".into());
+    Some((task_id.to_owned(), error))
 }
 
 fn fallback_request_id(request_id: &str) -> String {
@@ -6795,8 +6947,13 @@ fn fallback_request_id(request_id: &str) -> String {
 /// Admet une délégation de graphe avec :
 /// 1) Rejeu strict borné sur refus transitoire `admission_pending` (jusqu'à 8 essais,
 ///    ~15 s max, hors mutex) pour rejoindre une admission déjà en cours sans créer de doublon ;
-/// 2) Un repli gracieux unique si `auto_orthogonal_fallback` est vrai et que le moteur
-///    orthogonal auto-sélectionné est bloqué par quota ou indisponibilité candidat.
+/// 2) Rejeu strict automatique `start_recovery_v1` (jusqu'à 3 reprises bornées hors mutex)
+///    lorsque `remote_start` échoue avant remise sur un refus de capacité récupérable
+///    (ex. `remote_start_failed:remote_start:ResourceLimit:cause=inbound_queue`), suivi
+///    d'une annulation propre et d'un refus explicite si la tâche reste figée en `starting` ;
+/// 3) Un repli gracieux unique si `auto_orthogonal_fallback` est vrai et que le moteur
+///    orthogonal auto-sélectionné est bloqué par quota, indisponibilité candidat ou
+///    saturation de démarrage.
 #[allow(clippy::too_many_arguments)]
 fn admit_graph_delegation_with_retry(
     conn: &str,
@@ -6810,7 +6967,8 @@ fn admit_graph_delegation_with_retry(
     auto_orthogonal_fallback: bool,
 ) -> (DaemonToWrapper, bool) {
     const PENDING_DELAYS_MS: &[u64] = &[400, 800, 1200, 1600, 2000, 2500, 3000, 3500];
-    let run_with_pending = |del: AutoDelegateV2| -> DaemonToWrapper {
+    const START_RECOVERY_DELAYS_MS: &[u64] = &[1500, 3000, 5000];
+    let call_once_with_pending = |del: &AutoDelegateV2| -> DaemonToWrapper {
         let mut resp = super::native_delegation::handle_with_fact_and_producer_commit_pub(
             conn,
             NativeDelegationRequest::AutoDelegateV2(del.clone()),
@@ -6836,6 +6994,65 @@ fn admit_graph_delegation_with_retry(
                 peer,
                 producer_source,
             );
+        }
+        resp
+    };
+    let cancel_if_stalled = |tid: &str| {
+        let still_stalled = {
+            let st = state.lock().recover_poison();
+            st.delegation_store
+                .get(tid)
+                .ok()
+                .flatten()
+                .is_some_and(|t| super::native_delegation::task_remote_start_stalled(&t))
+        };
+        if still_stalled {
+            let _ = super::native_delegation::handle_with_fact_pub(
+                conn,
+                NativeDelegationRequest::Cancel {
+                    task_id: tid.to_string(),
+                },
+                fact.clone(),
+                thread,
+                permission_proof,
+                state,
+                peer,
+            );
+        }
+    };
+    let run_with_pending = |del: AutoDelegateV2| -> DaemonToWrapper {
+        let mut resp = call_once_with_pending(&del);
+        let mut tracked_task_id: Option<String> = None;
+        if let Some((tid, _)) = recoverable_start_task(&resp) {
+            tracked_task_id = Some(tid.to_owned());
+            for &delay_ms in START_RECOVERY_DELAYS_MS {
+                if recoverable_start_task(&resp).is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                resp = call_once_with_pending(&del);
+                if let Some((next_tid, _)) = recoverable_start_task(&resp) {
+                    tracked_task_id = Some(next_tid.to_owned());
+                }
+            }
+        }
+        if let Some((stalled_tid, err_code)) = stalled_start_task(&resp, state) {
+            cancel_if_stalled(&stalled_tid);
+            return DaemonToWrapper::NativeDelegationResult {
+                result: json!({
+                    "version": 1,
+                    "status": "refused",
+                    "code": err_code,
+                    "scope": "this_task",
+                    "message": format!("Le démarrage distant de l'étape a échoué ({err_code}) malgré les reprises start_recovery_v1."),
+                    "next_action": "Vérifiez la capacité du worker cible puis relancez le graphe avec une nouvelle clé. La tâche bloquée avant démarrage a été annulée proprement.",
+                }),
+            };
+        }
+        if refusal_code(&resp).is_some()
+            && let Some(tid) = tracked_task_id
+        {
+            cancel_if_stalled(&tid);
         }
         resp
     };
@@ -14097,6 +14314,256 @@ mod tests {
         assert!(cancels.contains(&"task-conv-prod".to_string()));
         assert!(cancels.contains(&"task-conv-verif".to_string()));
         assert!(cancels.contains(&"task-simple".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec437_graph_handles_starting_stalled_on_remote_start_resource_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-graph-start-stalled-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = DaemonConfig {
+            db_path: dir.join("bridget.db"),
+            socket_path: dir.join("bridget.sock"),
+            ..DaemonConfig::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let st = DaemonState::new(&config, tx).unwrap();
+
+        let resp_inbound = DaemonToWrapper::NativeDelegationResult {
+            result: serde_json::json!({
+                "status": "starting",
+                "task_id": "task-inbound",
+                "error": "remote_start_failed:remote_start:ResourceLimit:cause=inbound_queue"
+            }),
+        };
+        assert_eq!(
+            recoverable_start_task(&resp_inbound),
+            Some((
+                "task-inbound",
+                "remote_start_failed:remote_start:ResourceLimit:cause=inbound_queue"
+            ))
+        );
+        assert!(is_orthogonal_fallback_refusal(
+            "remote_start_failed:remote_start:ResourceLimit:cause=inbound_queue"
+        ));
+        assert!(is_orthogonal_fallback_refusal("start_recovery_exhausted"));
+
+        let resp_uncertain = DaemonToWrapper::NativeDelegationResult {
+            result: serde_json::json!({
+                "status": "starting",
+                "task_id": "task-uncertain",
+                "error": "remote_start_failed:remote_release_unconfirmed"
+            }),
+        };
+        assert_eq!(recoverable_start_task(&resp_uncertain), None);
+
+        let insert_starting = |task_id: &str, req_id: &str, err: &str, relaunched: bool| {
+            let mut task = crate::delegation::lineage_test_task(
+                task_id,
+                "owner-revue",
+                "inst-owner",
+                "inst-owner",
+                &format!("child-{task_id}"),
+                None,
+                "starting",
+                100,
+            );
+            task.mission_issued_at = None;
+            task.error = Some(err.into());
+            if relaunched {
+                task.start_recovery = Some(crate::delegation::StartRecovery {
+                    phase: crate::delegation::StartRecoveryPhase::Relaunched,
+                    previous: bridget_transport::protocol::WorkerCommandIdentity {
+                        task_id: task_id.into(),
+                        command_id: format!("cmd-{task_id}"),
+                        instance_id: format!("inst-{task_id}"),
+                        generation: 1,
+                    },
+                    previous_issued_at: 100,
+                    previous_deadline_at: 200,
+                    new_command_id: format!("{task_id}-start-1"),
+                    issued_at: 120,
+                    history: Vec::new(),
+                    local_refusals: Vec::new(),
+                });
+            }
+            st.delegation_store.insert(&task, req_id, b"c1").unwrap();
+        };
+
+        let inbound_err = "remote_start_failed:remote_start:ResourceLimit:cause=inbound_queue";
+        insert_starting("t-prod", "r-prod", inbound_err, false);
+        insert_starting("t-verif", "r-verif", inbound_err, false);
+        insert_starting("t-simple", "r-simple", inbound_err, false);
+        insert_starting(
+            "t-uncertain",
+            "r-uncertain",
+            "remote_start_failed:remote_release_unconfirmed",
+            false,
+        );
+        insert_starting("t-relaunched", "r-relaunched", inbound_err, true);
+
+        let make_conv_step = |step_id: &str, phase: &str, ptid: Option<&str>, vtid: Option<&str>| {
+            NativeGraphStepRecord {
+                step_id: step_id.into(),
+                depends_on: Vec::new(),
+                when: GraphStepCondition::AllSucceeded,
+                when_outcomes: Vec::new(),
+                pass_dependency_results: false,
+                delegation: sample_auto(step_id),
+                state: "running".into(),
+                task_id: ptid.map(str::to_string),
+                started_at: Some(100),
+                finished_at: None,
+                result_excerpt: None,
+                factual_summary: None,
+                error: None,
+                error_detail: None,
+                model_tier: None,
+                base_from_step: None,
+                origin_base_commit: None,
+                blackboard_reads: Vec::new(),
+                blackboard_writes: Vec::new(),
+                blackboard_reads_injected: 0,
+                blackboard_writes_applied: 0,
+                convergence: Some(GraphConvergenceLoop {
+                    verify: sample_auto("review"),
+                    max_iterations: 3,
+                    stop_on_stagnation: true,
+                    escalation: None,
+                    gate: None,
+                    different_provider: true,
+                }),
+                convergence_state: Some(NativeGraphConvergenceState {
+                    current_iteration: 2,
+                    max_iterations: 3,
+                    total_max_iterations: 3,
+                    stop_on_stagnation: true,
+                    phase: phase.into(),
+                    escalation_tier: 0,
+                    tier_escalated: false,
+                    escalated_from_reason: None,
+                    producer_task_id: ptid.map(str::to_string),
+                    prior_producer_task_ids: Vec::new(),
+                    producer_expected_round: 1,
+                    verifier_task_id: vtid.map(str::to_string),
+                    last_producer_commit: None,
+                    last_blocking_fingerprint: None,
+                    seen_commits: Vec::new(),
+                    seen_blocking_fingerprints: Vec::new(),
+                    gate_runs: 0,
+                    gate_failures: 0,
+                    gate_saved_verifier_calls: 0,
+                    stagnation_saved_iterations: 0,
+                    metrics_recorded: false,
+                    outcome: None,
+                    iterations: Vec::new(),
+                    escalation_candidates: Vec::new(),
+                    winning_candidate_id: None,
+                    candidates_cancelled: 0,
+                    verifier_retry_after: None,
+                    verifier_start_retries: 0,
+                    gate_retry_after: None,
+                    gate_transient_retries: 0,
+                }),
+                map: None,
+                map_state: None,
+                metrics_recorded: false,
+            }
+        };
+        let make_simple = |step_id: &str, tid: &str| NativeGraphStepRecord {
+            step_id: step_id.into(),
+            depends_on: Vec::new(),
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            delegation: sample_auto(step_id),
+            state: "running".into(),
+            task_id: Some(tid.into()),
+            started_at: Some(100),
+            finished_at: None,
+            result_excerpt: None,
+            factual_summary: None,
+            error: None,
+            error_detail: None,
+            model_tier: None,
+            base_from_step: None,
+            origin_base_commit: None,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            convergence: None,
+            convergence_state: None,
+            map: None,
+            map_state: None,
+            metrics_recorded: false,
+        };
+
+        let mut graph = NativeGraphRecord {
+            graph_id: "graph-stalled-start".into(),
+            owner: "owner-revue".into(),
+            owner_instance: "inst-owner".into(),
+            request_id: "req-graph-stalled".into(),
+            title: None,
+            bridget_build_id: "test-build".into(),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            budget_usage: NativeGraphBudgetUsage::default(),
+            state: "running".into(),
+            topological_order: vec![
+                "s_prod".into(),
+                "s_verif".into(),
+                "s_simple".into(),
+                "s_uncertain".into(),
+                "s_relaunched".into(),
+            ],
+            steps: vec![
+                make_conv_step("s_prod", "producing", Some("t-prod"), None),
+                make_conv_step("s_verif", "verifying", Some("t-done"), Some("t-verif")),
+                make_simple("s_simple", "t-simple"),
+                make_simple("s_uncertain", "t-uncertain"),
+                make_simple("s_relaunched", "t-relaunched"),
+            ],
+            blackboard: Default::default(),
+            attested_permissions: None,
+            parent_thread: None,
+            communication_project: None,
+            notice_sent: false,
+            canonical: Vec::new(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+
+        let (changed, cancels) = sync_steps_from_tasks(&st, &mut graph, 200);
+        assert!(changed);
+        assert_eq!(graph.steps[0].state, "failed");
+        assert_eq!(graph.steps[0].error.as_deref(), Some(inbound_err));
+        assert_eq!(
+            graph.steps[0].convergence_state.as_ref().unwrap().phase,
+            "done"
+        );
+        assert_eq!(graph.steps[1].state, "running");
+        let verif_cs = graph.steps[1].convergence_state.as_ref().unwrap();
+        assert_eq!(verif_cs.phase, "pending_verify");
+        assert_eq!(verif_cs.verifier_start_retries, 1);
+        assert!(verif_cs.verifier_task_id.is_none());
+        assert_eq!(graph.steps[2].state, "failed");
+        assert_eq!(graph.steps[2].error.as_deref(), Some(inbound_err));
+        // Refus incertain et reprise en vol : jamais annulés ni marqués en échec.
+        assert_eq!(graph.steps[3].state, "running");
+        assert_eq!(graph.steps[4].state, "running");
+        assert!(cancels.contains(&"t-prod".to_string()));
+        assert!(cancels.contains(&"t-verif".to_string()));
+        assert!(cancels.contains(&"t-simple".to_string()));
+        assert!(!cancels.contains(&"t-uncertain".to_string()));
+        assert!(!cancels.contains(&"t-relaunched".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
