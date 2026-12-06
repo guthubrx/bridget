@@ -2382,6 +2382,8 @@ fn execute_with_proof(
         ClientError::Technical { code: code @ ("daemon_unreachable" | "outcome_unknown"), message } => {
             let recovery = if let Some((task_id, request_id)) = &continuation {
                 format!("Consultez bridget_task_status avec task_id={task_id}. La continuation request_id={request_id} peut déjà être enregistrée et remise malgré la perte de réponse. Conservez cette tâche, cette clé et l’enveloppe ; ne renvoyez pas la consigne et ne créez pas de remplacement tant que le sort de la ronde reste inconnu. Ce refus concerne la réponse à cet appel, pas un arrêt attesté de la tâche. Les autres travaux autorisés suivent leur propre état. Si le statut reste inaccessible, demandez au responsable Bridget de vérifier le reçu de cette ronde.")
+            } else if commit_file {
+                "Coupure transitoire du démon (par exemple pendant une bascule de version). Attendez quelques secondes puis relancez le même appel bridget_read_commit_file avec le même chemin : cette lecture est idempotente et sans effet sur le dépôt. Si ce second essai réussit, aucun signalement Bridget n'est requis.".into()
             } else {
                 "Attendez le retour du lien, puis consultez bridget_task_status avec le même task_id. Sans task_id, conservez request_id et tous les paramètres pour retrouver le sort de l’admission ; ne créez pas une autre demande tant que ce sort reste inconnu.".into()
             };
