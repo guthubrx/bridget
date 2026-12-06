@@ -22,6 +22,7 @@ function isFiveHourWindow(w) {
 function windowDurationSecs(w, forcedLabel) {
   const key = `${w && w.window || ""} ${w && w.label || ""} ${forcedLabel || ""}`.toLowerCase();
   if (key.includes("5h") || key.includes("five")) return 5 * 3600;
+  if (key.includes("30j") || key.includes("30d") || key.includes("month")) return 30 * 86400;
   if (key.includes("7j") || key.includes("7d") || key.includes("week")) return 7 * 86400;
   return 0;
 }
@@ -581,8 +582,8 @@ function renderSingleProviderCard(group, allProviderIds, colorByKey, now, lang) 
         <span class="utraj-acc-static"><span class="utraj-swatch" style="background:${colorByKey.get(items[0].key) || "var(--accent)"}"></span><span>${esc(items[0].account_label)} (${items[0].used_percent} %)</span></span>
       </div>`;
 
-  // SVG par fournisseur (380x152)
-  const W = 380, H = 152, pL = 34, pR = 12, pT = 14, pB = 24;
+  // SVG par fournisseur (380x158, etiquette Maintenant en haut pour zero chevauchement)
+  const W = 380, H = 158, pL = 34, pR = 12, pT = 18, pB = 22;
   const plotW = W - pL - pR;
   const plotH = H - pT - pB;
   const is24 = trajState.win === "24h";
@@ -732,8 +733,9 @@ function renderSingleProviderCard(group, allProviderIds, colorByKey, now, lang) 
   svg += `<text x="${pL - 6}" y="${yOf(100) + 3}" text-anchor="end" font-size="9.5" font-weight="650" fill="${hasRisk || hasWarn || hasHit ? "var(--err)" : "var(--muted)"}">100%</text>`;
   svg += `<text x="${pL - 6}" y="${yOf(50) + 3}" text-anchor="end" font-size="9.5" fill="var(--muted)">50%</text>`;
   svg += `<text x="${pL - 6}" y="${yOf(0) + 3}" text-anchor="end" font-size="9.5" fill="var(--muted)">0%</text>`;
+  const nowLblX = Math.max(pL + 28, Math.min(endX - 28, nowX));
+  svg += `<text x="${nowLblX.toFixed(1)}" y="11" text-anchor="middle" font-size="9.5" font-weight="650" fill="var(--text)">${lang === "en" ? "Now" : "Maintenant"}</text>`;
   svg += `<text x="${pL}" y="${H - 6}" font-size="9.5" fill="var(--muted)">${esc(leftLbl)}</text>`;
-  svg += `<text x="${nowX.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="9.5" font-weight="650" fill="var(--text)">${lang === "en" ? "Now" : "Maintenant"}</text>`;
   svg += `<text x="${endX}" y="${H - 6}" text-anchor="end" font-size="9.5" fill="var(--muted)">${esc(rightLbl)}</text>`;
   svg += `<line class="utraj-pc-hline" x1="${nowX.toFixed(1)}" y1="${pT}" x2="${nowX.toFixed(1)}" y2="${pT + plotH}" stroke="var(--accent)" stroke-width="1.1" stroke-dasharray="3 3" visibility="hidden"/>`;
   svg += `<rect class="utraj-pc-catch" x="${pL}" y="${pT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair"/>`;
@@ -1026,7 +1028,7 @@ export function renderUsageView(ctx) {
 
     let gauges = `<div class="u-muted">${esc(s.source_label || "-")}</div>`;
     const wins = s.windows || [];
-    if (s.engine === "glm" || s.engine === "cursor") {
+    if ((s.engine === "glm" || s.engine === "cursor") && !wins.length) {
       const stCls = s.logged_in === true ? "u-ok" : (s.logged_in === false ? "u-warn" : "u-muted");
       gauges = `<div class="${stCls}">${esc(s.logged_in === true ? (lang === "en" ? "Connected" : "Connecté") : (s.logged_in === false ? (lang === "en" ? "Not connected" : "Non connecté") : s.source_label))}</div>`;
     } else if (s.source_state === "disconnected" && !wins.length) {
@@ -1087,9 +1089,12 @@ export function renderUsageView(ctx) {
     ["antigravity", "Antigravity", true],
     ["codex", "Codex", true],
     ["claude", "Claude", true],
+    ["cursor", "Cursor", true],
+    ["glm", "GLM (gclaude)", true],
   ];
   for (const [eng, title, canRefresh] of vendorDefs) {
-    if (activeFilter !== "all" && activeFilter !== eng) continue;
+    const isOtherEng = eng === "cursor" || eng === "glm";
+    if (activeFilter !== "all" && activeFilter !== eng && !(activeFilter === "other" && isOtherEng)) continue;
     const list = vendorSubs(subs, eng);
     if (!list.length) continue;
     const policies = (arbitrageData && arbitrageData.policies) || {};
@@ -1108,24 +1113,15 @@ export function renderUsageView(ctx) {
       : "";
     const hasProvChart = groupByEngine.has(eng);
     const provPinHtml = hasProvChart ? renderPinButton(eng, isProviderPinned(eng, allProviderIds), lang, true) : "";
+    const modeCtrls = isOtherEng ? "" : renderVendorModeControls(eng, arbitrageData, list, lang);
     sections.push(`<section class="u-vendor">
       <div class="u-vhead">
         <div class="u-vhead-l"><span class="u-vname">${vendorLogoSvg(eng, 16)}<span>${esc(title)}</span></span><span class="u-vmeta">${meta}</span></div>
-        <div class="u-vhead-r">${provPinHtml}${renderVendorModeControls(eng, arbitrageData, list, lang)}</div>
+        <div class="u-vhead-r">${provPinHtml}${modeCtrls}</div>
       </div>
       ${list.map((s) => renderRow(s, canRefresh, engMode)).join("")}
       ${recNote}
     </section>`);
-  }
-
-  if (activeFilter === "all" || activeFilter === "other") {
-    const others = subs.filter((s) => s.engine === "glm" || s.engine === "cursor");
-    if (others.length) {
-      sections.push(`<section class="u-vendor">
-        <div class="u-vhead"><div class="u-vhead-l"><span class="u-vname">${lang === "en" ? "Other tools" : "Autres outils"}</span><span class="u-vmeta">${others.length}</span></div></div>
-        ${others.map((s) => renderRow(s, false, "auto")).join("")}
-      </section>`);
-    }
   }
 
   const machines = activeFilter === "all" ? (data.machines || []) : [];
