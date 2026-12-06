@@ -12,7 +12,7 @@
 //!   - **Cursor** : signalé honnêtement `not_exposed_by_provider` tant que la CLI ne publie pas de jauge libre.
 //! - Déduplication automatique des comptes partagés entre serveurs (par `accountId` Codex et
 //!   empreinte de pools Antigravity), cache privé `usage-quotas.json` (`0600`, TTL 5 min),
-//!   historique léger `usage-history.jsonl` (`0600`, borné 48h / 512 points) pour la tendance,
+//!   historique léger `usage-history.jsonl` (`0600`, borné 7j / 16 384 points) pour les courbes et projections,
 //!   agrégation de capacité par fournisseur (style CPAMC) et alertes seuil bas (<= 15 %).
 
 use crate::accounts_connect::{ConnectionTarget, load_fleet_connections_with_machines};
@@ -41,9 +41,10 @@ const AGY_PROBE_TIMEOUT_SECS: u64 = 12;
 const CLAUDE_AUTH_PROBE_TIMEOUT_SECS: u64 = 5;
 const CURSOR_PROBE_TIMEOUT_SECS: u64 = 6;
 const PASSIVE_FLUSH_MIN_INTERVAL_SECS: i64 = 10;
-const HISTORY_MIN_INTERVAL_SECS: i64 = 600;
-const HISTORY_MAX_AGE_SECS: i64 = 48 * 3600;
-const HISTORY_MAX_LINES: usize = 512;
+const HISTORY_MIN_INTERVAL_SECS: i64 = 900;
+const HISTORY_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
+const HISTORY_MAX_LINES: usize = 16_384;
+const TRAJECTORY_MAX_POINTS: usize = 96;
 const LOW_QUOTA_ALERT_THRESHOLD_PCT: u8 = 15;
 
 static CACHE_LOCK: Mutex<i64> = Mutex::new(0);
@@ -1331,6 +1332,343 @@ fn compute_delta_1h(
         .min_by_key(|p| (p.ts - target_ts).abs())?;
     let delta = cur_rem as i16 - baseline.remaining_percent as i16;
     if delta == 0 { None } else { Some(delta) }
+}
+
+/// Série historique et projection de trajectoire pour un abonnement / fenêtre (console web).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SubscriptionTrajectory {
+    pub key: String,
+    pub subscription_id: String,
+    pub engine: String,
+    pub account_label: String,
+    pub window: String,
+    pub window_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    pub used_percent: u8,
+    pub remaining_percent: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+    pub window_duration_secs: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_start_at: Option<i64>,
+    /// Couples `[epoch_secs, used_percent]` ordonnés chronologiquement (au plus 96 points).
+    pub points: Vec<(i64, u8)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_recent_pct_per_h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_avg_pct_per_h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sustainable_rate_pct_per_h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accel_ratio: Option<f64>,
+    /// "hit" | "risk" | "warn" | "safe"
+    pub wall_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall_eta_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall_before_reset_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_at_reset_pct: Option<u8>,
+    /// 12 créneaux de 2 h (`%/h`) sur les dernières 24 h (`None` si aucun échantillon sur le créneau).
+    pub vel_24h: Vec<Option<f64>>,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn is_five_hour_window_key(window: &str, label: &str) -> bool {
+    let key = format!("{window} {label}").to_ascii_lowercase();
+    key.contains("5h") || key.contains("five") || key.contains("300m")
+}
+
+fn inferred_window_duration_secs(window: &str, label: &str) -> i64 {
+    let key = format!("{window} {label}").to_ascii_lowercase();
+    if key.contains("5h") || key.contains("five") || key.contains("300m") {
+        5 * 3600
+    } else if key.contains("7j")
+        || key.contains("7d")
+        || key.contains("week")
+        || key.contains("10080m")
+    {
+        7 * 86_400
+    } else {
+        7 * 86_400
+    }
+}
+
+fn downsample_trajectory_points(raw: &[(i64, u8)], max_points: usize) -> Vec<(i64, u8)> {
+    if raw.len() <= max_points || max_points < 2 {
+        return raw.to_vec();
+    }
+    let mut keep = vec![false; raw.len()];
+    keep[0] = true;
+    keep[raw.len() - 1] = true;
+    let mut last_kept_val = raw[0].1;
+    let mut kept_count = 2usize;
+    for i in 1..(raw.len() - 1) {
+        let v = raw[i].1;
+        if v.abs_diff(last_kept_val) >= 2 {
+            keep[i] = true;
+            last_kept_val = v;
+            kept_count += 1;
+        }
+    }
+    if kept_count > max_points {
+        // Repli échantillonnage uniforme en gardant premier et dernier point.
+        let mut out = Vec::with_capacity(max_points);
+        let span = (raw.len() - 1) as f64;
+        for step in 0..max_points {
+            let idx = ((step as f64 / (max_points - 1) as f64) * span).round() as usize;
+            let pt = raw[idx.min(raw.len() - 1)];
+            if out.last().copied() != Some(pt) {
+                out.push(pt);
+            }
+        }
+        return out;
+    }
+    // Compléter avec des ancres régulières si on est bien sous le plafond.
+    let target = max_points.min(raw.len());
+    if kept_count < target {
+        let stride = ((raw.len() - 1) as f64 / (target - 1) as f64).max(1.0);
+        for step in 1..(target - 1) {
+            let idx = ((step as f64) * stride).round() as usize;
+            if idx < raw.len() && !keep[idx] {
+                keep[idx] = true;
+                kept_count += 1;
+                if kept_count >= target {
+                    break;
+                }
+            }
+        }
+    }
+    raw.iter()
+        .enumerate()
+        .filter_map(|(i, pt)| keep[i].then_some(*pt))
+        .collect()
+}
+
+fn build_trajectories(
+    subs: &[SubscriptionQuota],
+    pts: &[HistoryPoint],
+    now: i64,
+) -> Vec<SubscriptionTrajectory> {
+    let mut out = Vec::new();
+    for sub in subs {
+        if !matches!(
+            sub.source_state.as_str(),
+            "live_probe" | "observed" | "stale_reset" | "inactive_cached"
+        ) {
+            continue;
+        }
+        let weekly_windows: Vec<&QuotaWindow> = sub
+            .windows
+            .iter()
+            .filter(|w| !is_five_hour_window_key(&w.window, &w.label) && w.remaining_percent.is_some())
+            .collect();
+        let selected: Vec<&QuotaWindow> = if !weekly_windows.is_empty() {
+            weekly_windows
+        } else {
+            sub.windows
+                .iter()
+                .filter(|w| w.remaining_percent.is_some())
+                .take(1)
+                .collect()
+        };
+
+        for w in selected {
+            let Some(cur_rem) = w.remaining_percent else {
+                continue;
+            };
+            let cur_rem = cur_rem.min(100);
+            let cur_used = 100u8.saturating_sub(cur_rem);
+            let dur_secs = inferred_window_duration_secs(&w.window, &w.label);
+
+            let mut series: Vec<(i64, u8)> = pts
+                .iter()
+                .filter(|p| p.sub_id == sub.id && p.window == w.window && p.ts <= now + 60)
+                .map(|p| (p.ts, 100u8.saturating_sub(p.remaining_percent.min(100))))
+                .collect();
+            series.sort_by_key(|(ts, _)| *ts);
+            series.dedup_by_key(|(ts, _)| *ts);
+            if series.last().is_none_or(|(ts, _)| now > *ts) {
+                series.push((now, cur_used));
+            } else if let Some(last) = series.last_mut() {
+                last.1 = cur_used;
+            }
+
+            // Détection de la dernière réinitialisation (baisse brutale de used_percent >= 15 pts).
+            let mut detected_reset_ts: Option<i64> = None;
+            for pair in series.windows(2) {
+                if pair[0].1 >= pair[1].1.saturating_add(15) {
+                    detected_reset_ts = Some(pair[1].0);
+                }
+            }
+            let nominal_cycle_start = w
+                .resets_at
+                .filter(|r| *r > now && dur_secs > 0)
+                .map(|r| r - dur_secs);
+            let cycle_start_at = match (nominal_cycle_start, detected_reset_ts) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => series.first().map(|(ts, _)| *ts),
+            };
+            let cycle_pts: Vec<(i64, u8)> = series
+                .iter()
+                .copied()
+                .filter(|(ts, _)| cycle_start_at.is_none_or(|cs| *ts >= cs))
+                .collect();
+
+            let hours_to_reset = w
+                .resets_at
+                .filter(|r| *r > now)
+                .map(|r| (r - now) as f64 / 3600.0);
+            let sustainable_rate = hours_to_reset
+                .filter(|h| *h > 0.05)
+                .map(|h| round2(cur_rem as f64 / h));
+
+            // Rythme moyen sur le cycle courant.
+            let rate_avg = if let Some(cs) = nominal_cycle_start.filter(|cs| now - *cs >= 1800) {
+                let elapsed_h = (now - cs) as f64 / 3600.0;
+                Some(round2(cur_used as f64 / elapsed_h))
+            } else if let (Some(first), Some(last)) = (cycle_pts.first(), cycle_pts.last()) {
+                let span_secs = last.0.saturating_sub(first.0);
+                if span_secs >= 1800 {
+                    let du = (last.1 as f64 - first.1 as f64).max(0.0);
+                    Some(round2(du / (span_secs as f64 / 3600.0)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // Rythme récent sur 2 h à 6 h dans le cycle courant (au moins 15 min de recul).
+            let target_recent_ts = now.saturating_sub(2 * 3600);
+            let min_recent_ts = now.saturating_sub(6 * 3600);
+            let ref_pt = cycle_pts
+                .iter()
+                .copied()
+                .filter(|(ts, _)| *ts <= now.saturating_sub(900) && *ts >= min_recent_ts)
+                .min_by_key(|(ts, _)| (*ts - target_recent_ts).abs());
+            let rate_recent = ref_pt.map(|(ts, u)| {
+                let dt_h = (now - ts) as f64 / 3600.0;
+                let du = (cur_used as f64 - u as f64).max(0.0);
+                round2(du / dt_h)
+            });
+
+            let accel_ratio = match (rate_recent, rate_avg) {
+                (Some(rec), Some(avg)) if avg >= 0.05 => Some(round2(rec / avg)),
+                _ => None,
+            };
+
+            // Projection de collision au mur 100 % au rythme récent (ou moyen si pas assez de points récents).
+            let proj_rate = rate_recent.or(rate_avg).unwrap_or(0.0);
+            let mut wall_status = "safe".to_string();
+            let mut wall_eta_at: Option<i64> = None;
+            let mut wall_before_reset_secs: Option<i64> = None;
+            let mut projected_at_reset_pct: Option<u8> = None;
+
+            if cur_rem == 0 || w.status == "rejected" {
+                wall_status = "hit".to_string();
+                projected_at_reset_pct = Some(100);
+            } else {
+                if proj_rate > 0.01 {
+                    let hrs_to_wall = cur_rem as f64 / proj_rate;
+                    if hrs_to_wall <= 30.0 * 24.0 {
+                        let eta = now + (hrs_to_wall * 3600.0).round() as i64;
+                        wall_eta_at = Some(eta);
+                        if let Some(rst) = w.resets_at.filter(|r| *r > now)
+                            && eta < rst
+                        {
+                            let before = rst - eta;
+                            wall_before_reset_secs = Some(before);
+                            wall_status = if before >= 3600 {
+                                "risk".to_string()
+                            } else {
+                                "warn".to_string()
+                            };
+                        }
+                    }
+                }
+                if let Some(hrs) = hours_to_reset {
+                    let avg_for_reset = rate_avg.or(rate_recent).unwrap_or(0.0);
+                    let est = (cur_used as f64 + avg_for_reset * hrs)
+                        .round()
+                        .clamp(cur_used as f64, 100.0) as u8;
+                    projected_at_reset_pct = Some(est);
+                }
+            }
+
+            // Vitesse horaire sur 12 créneaux de 2 h sur les dernières 24 h.
+            let mut vel_24h = Vec::with_capacity(12);
+            let slot_secs = 2 * 3600;
+            let earliest_ts = series.first().map(|(ts, _)| *ts).unwrap_or(now);
+            for slot in 0..12 {
+                let s_end = now - (11 - slot) * slot_secs;
+                let s_start = s_end - slot_secs;
+                if s_end < earliest_ts {
+                    vel_24h.push(None);
+                    continue;
+                }
+                let start_val = series
+                    .iter()
+                    .rev()
+                    .find(|(ts, _)| *ts <= s_start)
+                    .or_else(|| series.iter().find(|(ts, _)| *ts >= s_start && *ts <= s_end));
+                let in_slot: Vec<(i64, u8)> = series
+                    .iter()
+                    .copied()
+                    .filter(|(ts, _)| *ts > s_start && *ts <= s_end)
+                    .collect();
+                let Some(mut prev) = start_val.copied() else {
+                    vel_24h.push(None);
+                    continue;
+                };
+                if in_slot.is_empty() && prev.0 < s_start && s_start < earliest_ts {
+                    vel_24h.push(None);
+                    continue;
+                }
+                let mut pos_delta = 0.0f64;
+                for pt in in_slot {
+                    if pt.1 > prev.1 {
+                        pos_delta += (pt.1 - prev.1) as f64;
+                    }
+                    prev = pt;
+                }
+                vel_24h.push(Some(round2(pos_delta / 2.0)));
+            }
+
+            let points = downsample_trajectory_points(&series, TRAJECTORY_MAX_POINTS);
+            out.push(SubscriptionTrajectory {
+                key: format!("{}|{}", sub.id, w.window),
+                subscription_id: sub.id.clone(),
+                engine: sub.engine.clone(),
+                account_label: sub.account_label.clone(),
+                window: w.window.clone(),
+                window_label: w.label.clone(),
+                pool: w.pool.clone(),
+                used_percent: cur_used,
+                remaining_percent: cur_rem,
+                resets_at: w.resets_at,
+                window_duration_secs: dur_secs,
+                cycle_start_at,
+                points,
+                rate_recent_pct_per_h: rate_recent,
+                rate_avg_pct_per_h: rate_avg,
+                sustainable_rate_pct_per_h: sustainable_rate,
+                accel_ratio,
+                wall_status,
+                wall_eta_at,
+                wall_before_reset_secs,
+                projected_at_reset_pct,
+                vel_24h,
+            });
+        }
+    }
+    out
 }
 
 /// Enregistre passivement un fait `RateLimitFact` reçu par le daemon ou StatusLine dans
@@ -5653,7 +5991,20 @@ pub(crate) fn usage_api_payload_targeted(
     registry_override: Option<&Path>,
 ) -> Result<Value, String> {
     let report = collect_usage_targeted(provider, subscription_id, refresh, registry_override)?;
-    serde_json::to_value(report).map_err(|e| format!("sérialisation usage : {e}"))
+    let pts = history_path()
+        .map(|p| load_history(&p, report.generated_at))
+        .unwrap_or_default();
+    let trajectories = build_trajectories(&report.subscriptions, &pts, report.generated_at);
+    let mut val =
+        serde_json::to_value(report).map_err(|e| format!("sérialisation usage : {e}"))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "trajectories".to_string(),
+            serde_json::to_value(trajectories)
+                .map_err(|e| format!("sérialisation trajectories : {e}"))?,
+        );
+    }
+    Ok(val)
 }
 
 #[cfg(test)]
@@ -7264,6 +7615,160 @@ __BRIDGET_AGY_RC__0
             "une fenêtre five_hour fraîche ne doit jamais lever un blocage seven_day"
         );
 
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn trajectories_compute_acceleration_wall_eta_and_ignore_pre_reset_drop() {
+        let now = 1_796_532_000i64;
+        let reset_at = now + 26 * 3600; // reset dans 26 h
+        let cycle_start = reset_at - 7 * 86_400;
+        let sub_claude = SubscriptionQuota {
+            id: "claude:account:test".into(),
+            engine: "claude".into(),
+            provider_label: "Claude".into(),
+            account_label: "test@example.com".into(),
+            account_email: Some("test@example.com".into()),
+            logged_in: Some(true),
+            machine_id: "monordinateur".into(),
+            machines: vec!["monordinateur".into()],
+            account_id: None,
+            connection_ids: vec![],
+            plan_type: Some("Max".into()),
+            source_state: "observed".into(),
+            source_label: "StatusLine".into(),
+            windows: vec![
+                QuotaWindow {
+                    window: "five_hour".into(),
+                    label: "5h".into(),
+                    pool: None,
+                    used_percent: Some(0),
+                    remaining_percent: Some(100),
+                    resets_at: Some(now + 18_000),
+                    status: "idle".into(),
+                    delta_1h: None,
+                },
+                QuotaWindow {
+                    window: "seven_day".into(),
+                    label: "7j".into(),
+                    pool: None,
+                    used_percent: Some(68),
+                    remaining_percent: Some(32),
+                    resets_at: Some(reset_at),
+                    status: "active".into(),
+                    delta_1h: Some(-4),
+                },
+            ],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: vec![],
+            observed_at: Some(now),
+            detail: None,
+        };
+        let sub_safe = SubscriptionQuota {
+            id: "codex:account:safe".into(),
+            engine: "codex".into(),
+            provider_label: "Codex".into(),
+            account_label: "safe@example.com".into(),
+            account_email: Some("safe@example.com".into()),
+            logged_in: Some(true),
+            machine_id: "monordinateur".into(),
+            machines: vec!["monordinateur".into()],
+            account_id: None,
+            connection_ids: vec![],
+            plan_type: Some("Plus".into()),
+            source_state: "live_probe".into(),
+            source_label: "app-server".into(),
+            windows: vec![QuotaWindow {
+                window: "secondary/10080m".into(),
+                label: "7j".into(),
+                pool: None,
+                used_percent: Some(20),
+                remaining_percent: Some(80),
+                resets_at: Some(now + 100 * 3600),
+                status: "active".into(),
+                delta_1h: None,
+            }],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: vec![],
+            observed_at: Some(now),
+            detail: None,
+        };
+        let pts = vec![
+            // Point avant reset sur claude (ne doit pas casser la pente)
+            HistoryPoint {
+                ts: cycle_start - 3600,
+                sub_id: "claude:account:test".into(),
+                window: "seven_day".into(),
+                remaining_percent: 5,
+            },
+            HistoryPoint {
+                ts: now - 4 * 3600,
+                sub_id: "claude:account:test".into(),
+                window: "seven_day".into(),
+                remaining_percent: 44,
+            },
+            HistoryPoint {
+                ts: now - 2 * 3600,
+                sub_id: "claude:account:test".into(),
+                window: "seven_day".into(),
+                remaining_percent: 40,
+            },
+            HistoryPoint {
+                ts: now - 2 * 3600,
+                sub_id: "codex:account:safe".into(),
+                window: "secondary/10080m".into(),
+                remaining_percent: 81,
+            },
+        ];
+
+        let trajs = build_trajectories(&[sub_claude, sub_safe], &pts, now);
+        assert_eq!(trajs.len(), 2);
+
+        let t_claude = trajs.iter().find(|t| t.engine == "claude").unwrap();
+        assert_eq!(t_claude.wall_status, "risk");
+        assert!(t_claude.rate_recent_pct_per_h.unwrap() >= 3.5);
+        assert!(t_claude.accel_ratio.unwrap() >= 3.0);
+        assert!(t_claude.wall_eta_at.unwrap() < reset_at);
+        assert!(t_claude.wall_before_reset_secs.unwrap() >= 15 * 3600);
+        assert_eq!(t_claude.vel_24h.len(), 12);
+
+        let t_safe = trajs.iter().find(|t| t.engine == "codex").unwrap();
+        assert_eq!(t_safe.wall_status, "safe");
+        assert!(t_safe.projected_at_reset_pct.unwrap() < 90);
+    }
+
+    #[test]
+    fn history_keeps_seven_day_points() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bridget-hist-7d-{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let now = 1_796_532_000i64;
+        let old_6d = HistoryPoint {
+            ts: now - 6 * 86_400,
+            sub_id: "claude:test".into(),
+            window: "seven_day".into(),
+            remaining_percent: 90,
+        };
+        let expired_8d = HistoryPoint {
+            ts: now - 8 * 86_400,
+            sub_id: "claude:test".into(),
+            window: "seven_day".into(),
+            remaining_percent: 100,
+        };
+        let body = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&expired_8d).unwrap(),
+            serde_json::to_string(&old_6d).unwrap()
+        );
+        std::fs::write(&tmp, body).unwrap();
+        let loaded = load_history(&tmp, now);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].ts, old_6d.ts);
         let _ = std::fs::remove_file(&tmp);
     }
 }
