@@ -1855,13 +1855,40 @@ fn identified_workload_requirements(
     };
     let mut required = std::collections::BTreeSet::new();
     let mut writes = false;
-    let mut in_fence = false;
+    // None = hors fence ; Some(true) = fence shell ; Some(false) = fence de donnees/diff/code cite (ignore).
+    let mut fence_is_shell: Option<bool> = None;
+    let mut in_attested_readonly_section = false;
     for line in task.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if fence_is_shell.is_some() {
+                fence_is_shell = None;
+            } else {
+                let lang = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_shell = matches!(
+                    lang.as_str(),
+                    "" | "sh" | "bash" | "zsh" | "shell" | "console"
+                );
+                fence_is_shell = Some(is_shell);
+            }
             continue;
         }
+        if fence_is_shell == Some(false) {
+            continue;
+        }
+        if fence_is_shell.is_none() && trimmed.starts_with("## ") {
+            in_attested_readonly_section = trimmed.starts_with("## Preuve Git et diff attestés par Bridget")
+                || trimmed.starts_with("## Résultats des étapes précédentes")
+                || trimmed.starts_with("## Mémoire partagée");
+        }
+        if in_attested_readonly_section {
+            continue;
+        }
+        let in_fence = fence_is_shell == Some(true);
         let parts: Vec<_> = line.split('`').collect();
         // La prose contenant des backticks n'est pas une commande shell ; une
         // commande citée dans la prose n'est pas non plus un ordre d'exécution.
@@ -20896,6 +20923,35 @@ fn spec331_prose_command_citations_do_not_trigger_command_execution_requirement(
     assert_eq!(
         identified_workload_requirements("$ git status"),
         (vec![T::Git], false)
+    );
+
+    // Non-regression inc-20261206-15a1896a : un bloc ```diff / ```text ou la section
+    // attestee injectee par Bridget dans un verificateur lecture seule ne doit jamais
+    // declencher une exigence d'execution shell (CommandExecutionUnavailable sur discovery).
+    let verifier_with_diff = "\
+## Consigne de vérification (étape `metro`)\n\
+Vérifier les 4 bugs métro.\n\
+\n\
+## Preuve Git et diff attestés par Bridget (vue lecture seule)\n\
+- Porte déterministe (`gate`) : réussie (`node --test tests/metro.test.js`)\n\
+### Diff unifié attesté (`git diff --unified=3`, extrait borné)\n\
+```diff\n\
++- **Tests et lint** : `node --test tests/metro-souterrain.test.js` (`52/52` au vert) ; `npx oxlint` (`0` erreur).\n\
+```\n";
+    assert_eq!(
+        identified_workload_requirements(verifier_with_diff),
+        (vec![], false),
+        "le diff atteste injecte par Bridget ne doit pas exiger Node/Git sur un verificateur lecture seule"
+    );
+
+    // Un bloc ```diff ou ```markdown hors section Bridget ne doit pas etre traite comme du shell,
+    // tandis qu'un bloc ```sh reste reconnu.
+    let fenced_diff = "Observe cet extrait :\n```diff\n+- **Tests** : `cargo test --lib`\n```\n";
+    assert_eq!(identified_workload_requirements(fenced_diff), (vec![], false));
+    let fenced_shell = "Exécute :\n```sh\ncargo test --lib\n```\n";
+    assert_eq!(
+        identified_workload_requirements(fenced_shell),
+        (vec![T::Cargo], true)
     );
 }
 

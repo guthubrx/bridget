@@ -979,7 +979,7 @@ function renderKairnCostsSection(kairnCostsData, lang) {
     const proj = String(it.roadmap_project || "");
     const itemId = String(it.roadmap_item || "");
     const href = baseUrl && proj && itemId
-      ? `${baseUrl}/?project=${encodeURIComponent(proj)}#${encodeURIComponent(itemId)}`
+      ? `${baseUrl}/#${encodeURIComponent(proj)}/graphe/${encodeURIComponent(itemId)}`
       : null;
     const itemCell = href
       ? `<a class="kairn-table-link mono" href="${esc(href)}" target="_blank" rel="noopener noreferrer">↗ ${esc(itemId)}</a>`
