@@ -1498,29 +1498,38 @@ fn build_trajectories(
                 last.1 = cur_used;
             }
 
-            // Détection de la dernière réinitialisation (baisse brutale de used_percent >= 15 pts)
-            // en ignorant les oscillations transitoires de sonde (rebond isolé < 10 min).
+            // Filtrage des oscillations transitoires de sonde (ex. 68 % -> 99 % -> 68 % sur <= 30 min) :
+            // une vraie consommation 7j ne redescend pas de 20 pts sans vraie réinitialisation vers <= 15 %.
             let mut cleaned_series: Vec<(i64, u8)> = Vec::with_capacity(series.len());
-            for i in 0..series.len() {
-                if i > 0 && i + 1 < series.len() {
-                    let prev = series[i - 1];
-                    let cur = series[i];
-                    let next = series[i + 1];
-                    let dt = next.0.saturating_sub(prev.0);
-                    if dt <= 600
-                        && cur.1 >= prev.1.saturating_add(15)
-                        && cur.1 >= next.1.saturating_add(15)
-                    {
+            let mut i = 0usize;
+            while i < series.len() {
+                if let Some(&prev) = cleaned_series.last()
+                    && series[i].1 >= prev.1.saturating_add(20)
+                {
+                    // Chercher un retour au niveau de prev (ou proche) dans les 30 minutes suivant le pic.
+                    let mut j = i + 1;
+                    let mut returned = false;
+                    while j < series.len() && series[j].0.saturating_sub(series[i].0) <= 1800 {
+                        if series[j].1 <= prev.1.saturating_add(8) {
+                            returned = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if returned {
+                        i = j;
                         continue;
                     }
                 }
                 cleaned_series.push(series[i]);
+                i += 1;
             }
             let series = cleaned_series;
 
+            // Détection d'une vraie réinitialisation : chute >= 15 pts qui retombe dans la zone basse (<= 15 % utilisé).
             let mut detected_reset_ts: Option<i64> = None;
             for pair in series.windows(2) {
-                if pair[0].1 >= pair[1].1.saturating_add(15) {
+                if pair[0].1 >= pair[1].1.saturating_add(15) && pair[1].1 <= 15 {
                     detected_reset_ts = Some(pair[1].0);
                 }
             }
@@ -7739,6 +7748,25 @@ __BRIDGET_AGY_RC__0
                 window: "seven_day".into(),
                 remaining_percent: 44,
             },
+            // Oscillation transitoire de sonde (56 % -> 99 % -> 99 % -> 60 %) : doit etre ignoree
+            HistoryPoint {
+                ts: now - 3 * 3600,
+                sub_id: "claude:account:test".into(),
+                window: "seven_day".into(),
+                remaining_percent: 1,
+            },
+            HistoryPoint {
+                ts: now - 3 * 3600 + 120,
+                sub_id: "claude:account:test".into(),
+                window: "seven_day".into(),
+                remaining_percent: 1,
+            },
+            HistoryPoint {
+                ts: now - 3 * 3600 + 240,
+                sub_id: "claude:account:test".into(),
+                window: "seven_day".into(),
+                remaining_percent: 42,
+            },
             HistoryPoint {
                 ts: now - 2 * 3600,
                 sub_id: "claude:account:test".into(),
@@ -7763,8 +7791,9 @@ __BRIDGET_AGY_RC__0
         assert!(t_claude.wall_eta_at.unwrap() < reset_at);
         assert!(t_claude.wall_before_reset_secs.unwrap() >= 15 * 3600);
         assert_eq!(t_claude.vel_24h.len(), 12);
-        // Aucun point anterieur au dernier reset ne doit figurer dans la courbe du cycle courant.
+        // Aucun point anterieur au dernier reset ni pic transitoire 99 % ne doit figurer dans la courbe.
         assert!(t_claude.points.iter().all(|(ts, _)| *ts >= cycle_start));
+        assert!(t_claude.points.iter().all(|(_, u)| *u < 90));
 
         let t_safe = trajs.iter().find(|t| t.engine == "codex").unwrap();
         assert_eq!(t_safe.wall_status, "safe");
