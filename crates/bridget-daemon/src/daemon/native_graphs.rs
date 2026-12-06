@@ -7468,6 +7468,7 @@ fn build_graph_presence_events(
                 task_id: active_step.and_then(|s| s.task_id.clone()),
                 console_url: console_url.clone(),
                 observed_at: now,
+                graph: Some(build_presence_graph_summary(graph)),
             });
         }
     }
@@ -7499,9 +7500,165 @@ fn build_graph_presence_events(
             task_id: step.task_id.clone(),
             console_url: console_url.clone(),
             observed_at: now,
+            graph: Some(build_presence_graph_summary(graph)),
         });
     }
     events
+}
+
+fn humanize_step_id(step_id: &str) -> String {
+    let cleaned = step_id.replace(['-', '_'], " ");
+    let mut chars = cleaned.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Etape".into(),
+    }
+}
+
+fn build_presence_graph_summary(
+    graph: &NativeGraphRecord,
+) -> crate::kairn_bridge::KairnPresenceGraph {
+    let fallback_title = format!(
+        "Graphe {}",
+        graph.graph_id.chars().take(18).collect::<String>()
+    );
+    let title = crate::kairn_bridge::sanitize_kairn_label(
+        graph.title.as_deref().unwrap_or(""),
+        &fallback_title,
+    );
+    let status = match graph.state.as_str() {
+        "pending" => "pending",
+        "running" => "running",
+        "completed" => "completed",
+        "partial_failure" => "partial_failure",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        _ => "running",
+    }
+    .to_string();
+
+    let completed_ids: std::collections::BTreeSet<&str> = graph
+        .steps
+        .iter()
+        .filter(|s| s.state == "completed")
+        .map(|s| s.step_id.as_str())
+        .collect();
+
+    let steps = graph
+        .steps
+        .iter()
+        .take(16)
+        .map(|step| {
+            let fallback_label = humanize_step_id(&step.step_id);
+            let raw_objective = step
+                .delegation
+                .brief
+                .as_ref()
+                .and_then(|b| b.get("objective"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let label = crate::kairn_bridge::sanitize_kairn_label(raw_objective, &fallback_label);
+            let step_status = match step.state.as_str() {
+                "running" if step.convergence_state.is_some() => "converging",
+                "running" | "launching" => "running",
+                "waiting_dependencies" => {
+                    if step
+                        .depends_on
+                        .iter()
+                        .all(|d| completed_ids.contains(d.as_str()))
+                    {
+                        "ready"
+                    } else {
+                        "pending"
+                    }
+                }
+                "completed" => "completed",
+                "failed" => "failed",
+                "cancelled" => "cancelled",
+                s if s.starts_with("skipped") => "skipped",
+                _ => "pending",
+            }
+            .to_string();
+            let phase = if let Some(cs) = step.convergence_state.as_ref() {
+                Some(cs.phase.clone())
+            } else if step.state == "launching" {
+                Some("launching".into())
+            } else {
+                None
+            };
+            let iteration = step
+                .convergence_state
+                .as_ref()
+                .map(|cs| u32::from(cs.current_iteration));
+            let max_iterations = step
+                .convergence_state
+                .as_ref()
+                .map(|cs| u32::from(cs.total_max_iterations.max(cs.max_iterations)));
+            crate::kairn_bridge::KairnPresenceGraphStep {
+                step_id: step.step_id.clone(),
+                label,
+                status: step_status,
+                depends_on: step.depends_on.iter().take(16).cloned().collect(),
+                phase,
+                iteration,
+                max_iterations,
+            }
+        })
+        .collect();
+
+    crate::kairn_bridge::KairnPresenceGraph {
+        title,
+        status,
+        steps,
+    }
+}
+
+/// Pilotage humain local du pont Kairn sur le daemon (Spec 324 Lot 4).
+/// Ne garde jamais le verrou `DaemonState` pendant un appel reseau ou fichier.
+pub(super) fn handle_kairn_bridge(
+    conn: &str,
+    action: bridget_transport::protocol::KairnBridgeAction,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Value {
+    {
+        let st = state.lock().recover_poison();
+        if let Err(refusal) = require_local_control_principal(&st, conn) {
+            return refusal;
+        }
+    }
+    use bridget_transport::protocol::KairnBridgeAction;
+    match action {
+        KairnBridgeAction::Status => json!({
+            "status": "ok",
+            "kairn_bridge": crate::kairn_bridge::bridge_status_nonblocking(),
+        }),
+        KairnBridgeAction::Save { base_url, token } => {
+            match crate::kairn_bridge::save_and_reload(base_url, token) {
+                Ok(bridge) => json!({
+                    "status": "ok",
+                    "kairn_bridge": bridge,
+                }),
+                Err(err) => graph_failure("kairn_bridge_invalid", &err),
+            }
+        }
+        KairnBridgeAction::Test { base_url, token } => {
+            match crate::kairn_bridge::test_connection(base_url, token) {
+                Ok(test) => json!({
+                    "status": "ok",
+                    "test": test,
+                    "kairn_bridge": crate::kairn_bridge::bridge_status_nonblocking(),
+                }),
+                Err(err) => graph_failure("kairn_bridge_invalid", &err),
+            }
+        }
+        KairnBridgeAction::Unlink => match crate::kairn_bridge::unlink_and_reload() {
+            Ok(bridge) => json!({
+                "status": "ok",
+                "kairn_bridge": bridge,
+            }),
+            Err(err) => graph_failure("kairn_bridge_unlink_failed", &err),
+        },
+    }
 }
 
 pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
@@ -15073,11 +15230,31 @@ mod tests {
         assert_eq!(events[1].item_id, "spec323-lot1b-presence-ephemere");
         assert_eq!(events[1].state, "running");
 
+        // Contrat kairn-bridge-v1.1 : mini-graphe compact inclus (0 prompt).
+        let g = events[0]
+            .graph
+            .as_ref()
+            .expect("champ optionnel graph attendu pour un graphe Bridget");
+        assert_eq!(g.title, "Pont Kairn");
+        assert_eq!(g.status, "running");
+        assert_eq!(g.steps.len(), 2);
+        assert_eq!(g.steps[0].step_id, "s1");
+        assert_eq!(g.steps[0].status, "converging");
+        assert_eq!(g.steps[0].phase.as_deref(), Some("verifying"));
+        assert_eq!(g.steps[0].iteration, Some(2));
+        assert_eq!(g.steps[0].max_iterations, Some(4));
+        assert_eq!(g.steps[1].step_id, "s2");
+        assert_eq!(g.steps[1].status, "running");
+
         // Cloture du graphe -> etat "finished" pour toutes les references.
         graph.state = "completed".into();
         let finished_events = build_graph_presence_events(&graph, 200);
         assert_eq!(finished_events.len(), 2);
         assert!(finished_events.iter().all(|e| e.state == "finished"));
+        assert_eq!(
+            finished_events[0].graph.as_ref().map(|g| g.status.as_str()),
+            Some("completed")
+        );
     }
 
     #[test]

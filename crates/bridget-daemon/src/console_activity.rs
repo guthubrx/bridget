@@ -754,6 +754,32 @@ pub(crate) async fn route_api_activity_card(
     }
 }
 
+/// Lit l'etat reel du pont Kairn sur le daemon maitre (repli local si indisponible).
+pub(crate) fn fetch_daemon_kairn_bridge_status(
+    state: &ConsoleState,
+) -> crate::kairn_bridge::KairnBridgeStatus {
+    let backend = resolve_backend(state);
+    let req = NativeDelegationRequest::KairnBridge(
+        bridget_transport::protocol::KairnBridgeAction::Status,
+    );
+    if let Ok(val) = backend.call_native(req)
+        && val.get("status").and_then(Value::as_str) == Some("ok")
+        && let Some(kb) = val.get("kairn_bridge")
+        && let Ok(parsed) = serde_json::from_value::<crate::kairn_bridge::KairnBridgeStatus>(kb.clone())
+    {
+        return parsed;
+    }
+    crate::kairn_bridge::bridge_status_nonblocking()
+}
+
+/// Appelle une operation de pilotage du pont Kairn sur le daemon maitre.
+pub(crate) fn call_daemon_kairn_bridge(
+    state: &ConsoleState,
+    action: bridget_transport::protocol::KairnBridgeAction,
+) -> Result<Value, BackendError> {
+    resolve_backend(state).call_native(NativeDelegationRequest::KairnBridge(action))
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct KairnCostsQuery {
     #[serde(default)]
@@ -779,6 +805,7 @@ pub(crate) async fn route_api_kairn_costs(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let state_for_bridge = state.clone();
     let backend = resolve_backend(&state);
     let req = NativeDelegationRequest::GraphMetrics {
         project,
@@ -787,7 +814,7 @@ pub(crate) async fn route_api_kairn_costs(
     };
     let (bridge, taxo, items, degraded, degraded_reason) =
         match tokio::task::spawn_blocking(move || {
-            let bridge = crate::kairn_bridge::bridge_status_nonblocking();
+            let bridge = fetch_daemon_kairn_bridge_status(&state_for_bridge);
             let taxo = crate::kairn_bridge::taxonomy_snapshot_nonblocking();
             match backend.call_native(req) {
                 Ok(val) if val.get("status").and_then(Value::as_str) == Some("ok") => {
@@ -859,6 +886,7 @@ pub(crate) async fn route_api_usage_analytics(
         90 => 90,
         other => other.clamp(1, 365),
     };
+    let state_for_bridge = state.clone();
     let backend = resolve_backend(&state);
     let req = NativeDelegationRequest::GraphMetrics {
         project: None,
@@ -867,7 +895,7 @@ pub(crate) async fn route_api_usage_analytics(
     };
     let (bridge, analytics, by_roadmap_item, degraded, degraded_reason) =
         match tokio::task::spawn_blocking(move || {
-            let bridge = crate::kairn_bridge::bridge_status_nonblocking();
+            let bridge = fetch_daemon_kairn_bridge_status(&state_for_bridge);
             match backend.call_native(req) {
                 Ok(val) if val.get("status").and_then(Value::as_str) == Some("ok") => {
                     let report = val.get("report").unwrap_or(&val);

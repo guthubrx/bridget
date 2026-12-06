@@ -114,6 +114,21 @@ pub(crate) struct RoutingApplyRequest {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct KairnBridgeSaveRequest {
+    pub base_url: String,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct KairnBridgeTestRequest {
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct SshAddRequest {
     pub alias: String,
     pub hostname: String,
@@ -553,6 +568,7 @@ pub(crate) async fn route_api_settings_get(
     }
     let reg_res = resolve_target_registry(&state);
     let attested = state.attested_default_registry_ref();
+    let state_for_bridge = state.clone();
     let res = tokio::task::spawn_blocking(move || -> Value {
         let auto = crate::automanaged::status_payload();
         let local_m = local_machine_name();
@@ -583,13 +599,15 @@ pub(crate) async fn route_api_settings_get(
             },
             Err(e) => json!({ "error": e, "writable": false }),
         };
+        let kairn_bridge =
+            crate::console_activity::fetch_daemon_kairn_bridge_status(&state_for_bridge);
         json!({
             "local_machine": local_m,
             "bridget_version": env!("CARGO_PKG_VERSION"),
             "bridget_build_id": crate::build_info::BUILD_ID,
             "automanaged": auto,
             "routing": routing,
-            "kairn_bridge": crate::kairn_bridge::bridge_status_nonblocking()
+            "kairn_bridge": kairn_bridge
         })
     })
     .await;
@@ -602,6 +620,108 @@ pub(crate) async fn route_api_settings_get(
             "Refusé : lecture des paramètres interrompue",
         ),
     }
+}
+
+fn dispatch_kairn_bridge_response(
+    res: Result<Result<Value, crate::console_activity::BackendError>, tokio::task::JoinError>,
+    action_label: &str,
+) -> Response {
+    match res {
+        Ok(Ok(val)) if val.get("status").and_then(Value::as_str) == Some("ok") => {
+            json_with_headers(StatusCode::OK, val)
+        }
+        Ok(Ok(val)) => {
+            let code = val
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("kairn_bridge_refused");
+            let msg = val
+                .pointer("/detail/message")
+                .and_then(Value::as_str)
+                .or_else(|| val.get("message").and_then(Value::as_str))
+                .unwrap_or("Operation refusee par le daemon Bridget.");
+            error_response(
+                StatusCode::BAD_REQUEST,
+                code,
+                msg,
+                &format!("{action_label} refusée : {msg}"),
+            )
+        }
+        Ok(Err(err)) => error_response(
+            err.status,
+            err.code,
+            &err.message,
+            &format!("{action_label} impossible : {}", err.message),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "kairn_bridge_interrupted",
+            &e.to_string(),
+            &format!("{action_label} interrompue"),
+        ),
+    }
+}
+
+pub(crate) async fn route_api_settings_kairn_save(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<KairnBridgeSaveRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let state_clone = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::console_activity::call_daemon_kairn_bridge(
+            &state_clone,
+            bridget_transport::protocol::KairnBridgeAction::Save {
+                base_url: req.base_url,
+                token: req.token,
+            },
+        )
+    })
+    .await;
+    dispatch_kairn_bridge_response(res, "Liaison Kairn")
+}
+
+pub(crate) async fn route_api_settings_kairn_test(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<KairnBridgeTestRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let state_clone = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::console_activity::call_daemon_kairn_bridge(
+            &state_clone,
+            bridget_transport::protocol::KairnBridgeAction::Test {
+                base_url: req.base_url,
+                token: req.token,
+            },
+        )
+    })
+    .await;
+    dispatch_kairn_bridge_response(res, "Test Kairn")
+}
+
+pub(crate) async fn route_api_settings_kairn_unlink(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let state_clone = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::console_activity::call_daemon_kairn_bridge(
+            &state_clone,
+            bridget_transport::protocol::KairnBridgeAction::Unlink,
+        )
+    })
+    .await;
+    dispatch_kairn_bridge_response(res, "Déliaison Kairn")
 }
 
 pub(crate) async fn route_api_settings_automanaged(

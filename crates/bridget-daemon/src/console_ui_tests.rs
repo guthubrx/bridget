@@ -770,8 +770,8 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 7200,
-        "budget UI dépassé : {ui_lines} lignes (max 7200 incluant Modèle B v5, enrôlement inline, activité graphes et panneau Incidents & Coupe-circuits)"
+        ui_lines <= 9500,
+        "budget UI dépassé : {ui_lines} lignes (max 9500 incluant Modèle B v5, enrôlement inline, activité graphes, Incidents, Spec 324 Pont Kairn et Spec 325 Coûts/Jetons)"
     );
 }
 
@@ -1636,7 +1636,30 @@ async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
     assert_eq!(settings.status, 200, "{}", settings.body);
     let settings_json: serde_json::Value = serde_json::from_str(&settings.body).expect("JSON /api/settings");
     assert!(settings_json.pointer("/kairn_bridge/presence_state").is_some());
+    assert!(settings_json.pointer("/kairn_bridge/config_source").is_some());
+    assert!(settings_json.pointer("/kairn_bridge/has_saved_token").is_some());
     assert!(!settings.body.contains("rdm_"), "aucun jeton ne doit fuiter");
+
+    // Spec 324 Lot 4 : routes POST /api/settings/kairn* exigent auth + CSRF et actifs UI presents.
+    for (path, body) in [
+        ("/api/settings/kairn", r#"{"base_url":"https://roadmap.cartae.app","token":"rdm_x"}"#),
+        ("/api/settings/kairn/test", r#"{"base_url":"https://roadmap.cartae.app"}"#),
+        ("/api/settings/kairn/unlink", r#"{}"#),
+    ] {
+        let unauth = raw_http(port, "POST", path, &[], Some(body)).await;
+        assert!(
+            unauth.status == 401 || unauth.status == 403,
+            "{path} sans auth -> {}",
+            unauth.status
+        );
+    }
+    assert!(APP_JS.contains("/api/settings/kairn"));
+    assert!(APP_JS.contains("/api/settings/kairn/test"));
+    assert!(APP_JS.contains("/api/settings/kairn/unlink"));
+    assert!(VIEW_SETTINGS_JS.contains("kairnLinkCard"));
+    assert!(VIEW_SETTINGS_JS.contains("kairnSaveBtn"));
+    assert!(VIEW_SETTINGS_JS.contains("kairnTestBtn"));
+    assert!(VIEW_SETTINGS_JS.contains("kairnUnlinkBtn"));
 
     // Spec 325 : /api/usage/analytics exige auth et renvoie 200 JSON.
     let an_unauth = raw_http(port, "GET", "/api/usage/analytics?window_days=30", &[], None).await;

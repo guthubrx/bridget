@@ -9945,6 +9945,10 @@ fn handle_with_fact_inner(
             let result = super::native_graphs::handle_activity_graph_cancel(conn, &graph_id, state);
             DaemonToWrapper::NativeDelegationResult { result }
         }
+        NativeDelegationRequest::KairnBridge(action) => {
+            let result = super::native_graphs::handle_kairn_bridge(conn, action, state);
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
         other => {
             let request = other;
             return handle_with_fact_inner_core(
@@ -14448,7 +14452,8 @@ fn handle_locked_with_remote_proof(
         | NativeDelegationRequest::GraphMetricsPolicy { .. }
         | NativeDelegationRequest::ActivityList { .. }
         | NativeDelegationRequest::ActivityDetail { .. }
-        | NativeDelegationRequest::ActivityGraphCancel { .. } => {
+        | NativeDelegationRequest::ActivityGraphCancel { .. }
+        | NativeDelegationRequest::KairnBridge(_) => {
             unreachable!()
         }
     }
@@ -17932,6 +17937,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         task_id: Some(task.task_id.clone()),
                         console_url: None,
                         observed_at: now,
+                        graph: None,
                     })
                 })
                 .collect()
@@ -17967,6 +17973,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         task_id: Some(tid),
                         console_url: None,
                         observed_at: now,
+                        graph: None,
                     });
                 }
             }

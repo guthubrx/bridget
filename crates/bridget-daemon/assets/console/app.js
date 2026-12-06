@@ -64,6 +64,7 @@ let state = {
   machinesData: null,
   incidentsData: null,
   settingsData: null,
+  kairnTestResult: null,
   maintenanceData: null,
   updatesData: null,
   usageData: null,
@@ -1486,6 +1487,73 @@ async function handleSyncFleet() {
   } catch (e) { showFeedback("err", "✕", e.message); }
 }
 
+async function handleSaveKairn(payload) {
+  state.kairnTestResult = null;
+  try {
+    const res = await apiRequest("/api/settings/kairn", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (res && res.kairn_bridge && state.settingsData) {
+      state.settingsData.kairn_bridge = res.kairn_bridge;
+    }
+    showFeedback("ok", "✓", "Liaison Kairn enregistrée en 0600 et rechargée à chaud sur le serveur Bridget.");
+    await Promise.all([loadSettings(), loadStatus()]);
+  } catch (e) {
+    showFeedback("err", "✕", e.message);
+  }
+}
+
+async function handleTestKairn(payload) {
+  state.kairnTestResult = null;
+  showFeedback("warn", "⏳", "Test de connexion vers Kairn en cours…");
+  try {
+    const res = await apiRequest("/api/settings/kairn/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const t = (res && res.test) || { ok: false, message: "Réponse de test absente." };
+    state.kairnTestResult = t;
+    showFeedback(t.ok ? "ok" : "err", t.ok ? "✓" : "✕", t.message);
+    render();
+  } catch (e) {
+    state.kairnTestResult = { ok: false, message: e.message };
+    showFeedback("err", "✕", e.message);
+    render();
+  }
+}
+
+function handleUnlinkKairn() {
+  openModal(
+    "Délier Kairn",
+    "<p>Supprimer le jeton API Kairn enregistré sur le serveur Bridget et arrêter l'envoi de présence ?</p><p>Bridget continuera de fonctionner normalement en mode autonome.</p>",
+    [
+      { label: "Annuler", onClick: () => closeModal() },
+      {
+        label: "Délier",
+        primary: true,
+        onClick: async () => {
+          closeModal();
+          state.kairnTestResult = null;
+          try {
+            const res = await apiRequest("/api/settings/kairn/unlink", {
+              method: "POST",
+              body: JSON.stringify({}),
+            });
+            if (res && res.kairn_bridge && state.settingsData) {
+              state.settingsData.kairn_bridge = res.kairn_bridge;
+            }
+            showFeedback("ok", "✓", "Liaison Kairn supprimée et pont désactivé à chaud.");
+            await Promise.all([loadSettings(), loadStatus()]);
+          } catch (e) {
+            showFeedback("err", "✕", e.message);
+          }
+        },
+      },
+    ],
+  );
+}
+
 async function handleRoutingPreview(mutation) {
   try {
     const preview = await apiRequest("/api/settings/routing/preview", {
@@ -2056,6 +2124,10 @@ function render() {
       onUpdatesHostMode: handleUpdatesHostMode,
       onUpdatesCheck: handleUpdatesCheck,
       onUpdatesInstall: handleUpdatesInstall,
+      kairnTestResult: state.kairnTestResult,
+      onSaveKairn: handleSaveKairn,
+      onTestKairn: handleTestKairn,
+      onUnlinkKairn: handleUnlinkKairn,
     });
     return;
   }
