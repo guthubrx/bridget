@@ -209,22 +209,27 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
                 && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile
         })
         .collect();
-    if matched.is_empty()
-        && let Some(slot_key) = isolated_account_slot_key(connection_id, machine_id)
-    {
-        matched = cache
-            .entries
-            .values()
-            .filter(|entry| {
-                entry.engine.to_ascii_lowercase() == target_engine
-                    && entry
-                        .connection_id
-                        .as_deref()
-                        .and_then(|cid| isolated_account_slot_key(cid, &entry.machine_id))
-                        .as_deref()
-                        == Some(slot_key.as_str())
-            })
-            .collect();
+    // Pour un compte isole multi-machines (`account-antigravity-gmail-monordinateur` vs
+    // `account-antigravity-gmail-cartae`), fusionner toujours les entrees du meme slot
+    // afin qu'une sonde `antigravity_cli_usage` fraiche sur le maitre prime sur une
+    // vieille entree locale `unknown` (et partage aussi l'etat des pools 3p/gemini).
+    if let Some(slot_key) = isolated_account_slot_key(connection_id, machine_id) {
+        for entry in cache.entries.values() {
+            let same_slot = entry.engine.to_ascii_lowercase() == target_engine
+                && entry
+                    .connection_id
+                    .as_deref()
+                    .and_then(|cid| isolated_account_slot_key(cid, &entry.machine_id))
+                    .as_deref()
+                    == Some(slot_key.as_str());
+            if same_slot
+                && !matched
+                    .iter()
+                    .any(|existing| std::ptr::eq(*existing, entry))
+            {
+                matched.push(entry);
+            }
+        }
     }
     if matched.is_empty() {
         return None;
@@ -351,7 +356,7 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
         let is_exhausted = matches!(win.status.as_str(), "rejected" | "rate_limit_reached")
             || win.used_percent.is_some_and(|p| p >= 100);
         if is_exhausted
-            && is_weekly_window_key(wkey)
+            && (*wkey == "unknown" || is_weekly_window_key(wkey))
             && newest_weekly_recovery_at.is_some_and(|rec_at| rec_at > win.observed_at)
         {
             continue;
@@ -7698,7 +7703,72 @@ mod tests {
             now,
         )
         .expect("heritage cross-machine gemini attendu");
-        assert!(!mon_gmail_gem.launch_blocked, "Gemini disponible sur gmail-cartae doit rester ouvert sur gmail-monordinateur");
+        assert!(
+            !mon_gmail_gem.launch_blocked,
+            "Gemini disponible sur gmail-cartae doit rester ouvert sur gmail-monordinateur"
+        );
+
+        // 1 ter. Cas reel observe sur cartae : une vieille entree passive `unknown` (100 %)
+        // sur `account-antigravity-gmail-monordinateur` ne doit PAS bloquer Gemini quand la
+        // sonde fraiche de `account-antigravity-gmail-cartae` confirme Gemini a 64 % et 3p a 100 %.
+        cache.entries.insert(
+            "antigravity:monordinateur:default".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "monordinateur".into(),
+                agent_type: "account-antigravity-gmail-monordinateur".into(),
+                connection_id: Some("account-antigravity-gmail-monordinateur".into()),
+                profile_dir: None,
+                account_id: None,
+                account_email: None,
+                logged_in: None,
+                plan_type: None,
+                source: "claude-stream-json".into(),
+                windows: BTreeMap::from([(
+                    "unknown".into(),
+                    CachedWindow {
+                        window: "unknown".into(),
+                        pool: None,
+                        used_percent: Some(100),
+                        resets_at: None,
+                        status: "rate_limit_reached".into(),
+                        observed_at: now - 300,
+                    },
+                )]),
+                credits_balance: None,
+                credits_unlimited: false,
+                manual_resets_available: None,
+                manual_reset_expirations: Vec::new(),
+                auth_checked_at: None,
+                observed_at: now - 300,
+            },
+        );
+        save_cache_to(&path, &cache).unwrap();
+        let mon_gmail_gem_after_stale = routing_quota_from_cache_for_model_at(
+            &path,
+            "account-antigravity-gmail-monordinateur",
+            "antigravity",
+            "monordinateur",
+            Some("/Users/moi/.cache/bridget-core/provider-accounts/antigravity-gmail-monordinateur/antigravity"),
+            Some("gemini-4-neon-high"),
+            now,
+        )
+        .expect("sonde fraiche gmail-cartae doit debloquer Gemini sur gmail-monordinateur");
+        assert!(
+            !mon_gmail_gem_after_stale.launch_blocked,
+            "une vieille entree unknown ne doit pas masquer la sonde fraiche Gemini (64 %)"
+        );
+        let mon_gmail_3p_after_stale = routing_quota_from_cache_for_model_at(
+            &path,
+            "account-antigravity-gmail-monordinateur",
+            "antigravity",
+            "monordinateur",
+            Some("/Users/moi/.cache/bridget-core/provider-accounts/antigravity-gmail-monordinateur/antigravity"),
+            Some("claude-sonnet-5-5-high"),
+            now,
+        )
+        .expect("3p doit rester bloque");
+        assert!(mon_gmail_3p_after_stale.launch_blocked);
 
         let gmail_3p = routing_quota_from_cache_for_model_at(
             &path,
