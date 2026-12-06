@@ -297,6 +297,147 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(anomalies[0]["key"], "stuck_dispatching:agent-idle")
             con.close()
 
+    def test_native_graph_notice_and_continuation_round_use_real_enqueue_time(self) -> None:
+        now = 1_796_530_890
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "bridget.db"
+            con = create_fixture_db(db)
+            con.row_factory = sqlite3.Row
+            con.executescript(
+                """
+                CREATE TABLE native_delegation_graphs (
+                    graph_id TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    owner_instance TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    canonical BLOB NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE ledger (
+                    id TEXT NOT NULL,
+                    ts INTEGER NOT NULL,
+                    sender TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    conversation_key TEXT NOT NULL
+                );
+                """
+            )
+            con.execute(
+                "INSERT INTO agent_tracking VALUES ('agent-parix', ?)",
+                (json.dumps({"display_name": "Parix", "state": "connected"}),),
+            )
+            # 1) Graphe cree il y a 5 h 17 (inc-20261206-11ca02f3), termine il y a 34 s : PAS bloque
+            con.execute(
+                "INSERT INTO native_delegation_graphs VALUES (?, 'agent-parix', 'inst-1', 'req-g', 'partial_failure', ?, ?, ?, ?)",
+                (
+                    "graph-e6184c75",
+                    b"{}",
+                    json.dumps({"state": "partial_failure", "created_at": now - 19079, "updated_at": now - 34}),
+                    now - 19079,
+                    now - 34,
+                ),
+            )
+            con.execute(
+                "INSERT INTO idempotency_records VALUES ('sc', 'send', ?, ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
+                ("native-graph-failure-graph-e6184c75", b"x", now - 19079, now + 600000),
+            )
+            con.execute(
+                "INSERT INTO send_deliveries (delivery_id, issuer_scope, operation_kind, idempotency_key, "
+                "recipient_instance_id, delivery_generation, phase, expires_at, message_bytes, recipient_agent) "
+                "VALUES ('del-graph-fresh', 'sc', 'send', ?, 'ri1', 1, 'dispatching', ?, ?, 'agent-parix')",
+                ("native-graph-failure-graph-e6184c75", now + 600000, b"{}"),
+            )
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, 'agent-parix', 'agent-parix', 'fin graphe', 'k')",
+                ("native-graph-failure-graph-e6184c75", now - 34),
+            )
+            # 2) Ronde de continuation -r2 d'une tache creee il y a 2 h, terminee il y a 20 s : PAS bloquee
+            con.execute(
+                "INSERT INTO native_delegations VALUES (?, 'inst-1', 'req-r2', ?, ?, '3c153a5846da')",
+                (
+                    "537a9ae1-766a-445e-b7b4-4921abb7bd0d",
+                    b"{}",
+                    json.dumps({"state": "result_available", "created_at": now - 7200, "completed_at": now - 20, "updated_at": now - 20}),
+                ),
+            )
+            con.execute(
+                "INSERT INTO idempotency_records VALUES ('sc', 'send', ?, ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
+                ("native-result-537a9ae1-766a-445e-b7b4-4921abb7bd0d-r2", b"x", now - 7200, now + 600000),
+            )
+            con.execute(
+                "INSERT INTO send_deliveries (delivery_id, issuer_scope, operation_kind, idempotency_key, "
+                "recipient_instance_id, delivery_generation, phase, expires_at, message_bytes, recipient_agent) "
+                "VALUES ('del-r2-fresh', 'sc', 'send', ?, 'ri1', 1, 'dispatching', ?, ?, 'agent-parix')",
+                ("native-result-537a9ae1-766a-445e-b7b4-4921abb7bd0d-r2", now + 600000, b"{}"),
+            )
+            con.commit()
+
+            # A now : aucun faux positif
+            self.assertEqual(sentinel.detect_stuck_dispatching(con, now=now), [])
+
+            # 16 min apres leur vraie mise en file : bien detectes avec l'age reel (~16 min, pas 317 min)
+            anomalies = sentinel.detect_stuck_dispatching(con, now=now + 960)
+            self.assertEqual(len(anomalies), 1)
+            self.assertIn("age max 16 min", anomalies[0]["summary"])
+            con.close()
+
+    def test_long_running_graph_over_24h_still_detected_if_truly_stuck(self) -> None:
+        now = 1_796_530_890
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "bridget.db"
+            con = create_fixture_db(db)
+            con.row_factory = sqlite3.Row
+            con.executescript(
+                """
+                CREATE TABLE native_delegation_graphs (
+                    graph_id TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    owner_instance TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    canonical BLOB NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+            con.execute(
+                "INSERT INTO agent_tracking VALUES ('agent-long', ?)",
+                (json.dumps({"display_name": "LongGraph", "state": "connected"}),),
+            )
+            # Graphe cree il y a 30 h (> 24 h), termine il y a 20 min et vraiment bloque en dispatching
+            con.execute(
+                "INSERT INTO native_delegation_graphs VALUES (?, 'agent-long', 'inst-1', 'req-lg', 'completed', ?, ?, ?, ?)",
+                (
+                    "graph-long-30h",
+                    b"{}",
+                    json.dumps({"state": "completed", "created_at": now - 30 * 3600, "updated_at": now - 1200}),
+                    now - 30 * 3600,
+                    now - 1200,
+                ),
+            )
+            con.execute(
+                "INSERT INTO idempotency_records VALUES ('sc', 'send', ?, ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
+                ("native-graph-result-graph-long-30h", b"x", now - 30 * 3600, now + 600000),
+            )
+            con.execute(
+                "INSERT INTO send_deliveries (delivery_id, issuer_scope, operation_kind, idempotency_key, "
+                "recipient_instance_id, delivery_generation, phase, expires_at, message_bytes, recipient_agent) "
+                "VALUES ('del-graph-stuck', 'sc', 'send', ?, 'ri1', 1, 'dispatching', ?, ?, 'agent-long')",
+                ("native-graph-result-graph-long-30h", now + 600000, b"{}"),
+            )
+            con.commit()
+
+            anomalies = sentinel.detect_stuck_dispatching(con, now=now)
+            self.assertEqual(len(anomalies), 1)
+            self.assertIn("age max 20 min", anomalies[0]["summary"])
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()
