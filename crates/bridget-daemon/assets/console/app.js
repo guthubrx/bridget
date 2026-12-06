@@ -24,6 +24,8 @@ function saveBrowserUiPrefs() {
     localStorage.setItem(UI_PREFS_KEY, JSON.stringify({
       activeView: state.activeView,
       usageFilter: state.usageFilter,
+      usageTab: state.usageTab,
+      usageAnalyticsWindow: state.usageAnalyticsWindow,
       activityMulti: state.activityMulti,
       activityKind: state.activityKind,
       activityState: state.activityState,
@@ -71,6 +73,24 @@ let state = {
     if (typeof savedPrefs.usageFilter === "string" && savedPrefs.usageFilter) return savedPrefs.usageFilter;
     try { return localStorage.getItem("bridget_usage_filter") || "all"; } catch { return "all"; }
   })(),
+  usageTab: (() => {
+    const urlTab = initialUrlParams.get("tab");
+    if (["cost", "tokens", "limits"].includes(urlTab)) return urlTab;
+    if (["cost", "tokens", "limits"].includes(savedPrefs.usageTab)) return savedPrefs.usageTab;
+    return "limits";
+  })(),
+  usageAnalyticsWindow: (() => {
+    const urlWin = Number(initialUrlParams.get("window"));
+    if ([1, 7, 30, 90].includes(urlWin)) return urlWin;
+    const savedWin = Number(savedPrefs.usageAnalyticsWindow);
+    return [1, 7, 30, 90].includes(savedWin) ? savedWin : 30;
+  })(),
+  usageAnalyticsMachine: "all",
+  usageAnalyticsProvider: "all",
+  usageAnalyticsBreakdown: "model",
+  usageAnalyticsData: null,
+  usageAnalyticsLoading: false,
+  usageAnalyticsLoadedWindow: null,
   usageRefreshing: false,
   usageRefreshingId: null,
   activeView: "fleet",
@@ -1726,6 +1746,9 @@ function selectView(rawView, opts = {}) {
   if (view === "energy") {
     if (!state.usageData) loadUsage(false);
     if (!state.arbitrageData) loadArbitrage(true);
+    if ((state.usageTab === "cost" || state.usageTab === "tokens") && (!state.usageAnalyticsData || state.usageAnalyticsLoadedWindow !== state.usageAnalyticsWindow)) {
+      loadUsageAnalytics(state.usageAnalyticsWindow, false);
+    }
   }
   if (view === "actions") {
     loadSnoozes();
@@ -1937,9 +1960,38 @@ function render() {
       arbitrageData: state.arbitrageData,
       statusData: state.data,
       filter: state.usageFilter,
+      usageTab: state.usageTab,
+      analyticsData: state.usageAnalyticsData,
+      analyticsLoading: state.usageAnalyticsLoading,
+      analyticsLoadedWindow: state.usageAnalyticsLoadedWindow,
+      analyticsWindow: state.usageAnalyticsWindow,
+      analyticsMachine: state.usageAnalyticsMachine,
+      analyticsProvider: state.usageAnalyticsProvider,
+      analyticsBreakdown: state.usageAnalyticsBreakdown,
       refreshing: state.usageRefreshing,
       refreshingId: state.usageRefreshingId,
       lang: state.lang,
+      onUsageTab: (tab) => {
+        if (!["cost", "tokens", "limits"].includes(tab)) return;
+        state.usageTab = tab;
+        saveBrowserUiPrefs();
+        if ((tab === "cost" || tab === "tokens") && (!state.usageAnalyticsData || state.usageAnalyticsLoadedWindow !== state.usageAnalyticsWindow)) {
+          loadUsageAnalytics(state.usageAnalyticsWindow, false);
+        }
+        render();
+      },
+      onAnalyticsWindow: (days) => {
+        const w = [1, 7, 30, 90].includes(Number(days)) ? Number(days) : 30;
+        if (w === state.usageAnalyticsWindow && state.usageAnalyticsData && state.usageAnalyticsLoadedWindow === w) return;
+        state.usageAnalyticsWindow = w;
+        saveBrowserUiPrefs();
+        loadUsageAnalytics(w, true);
+        render();
+      },
+      onAnalyticsMachine: (m) => { state.usageAnalyticsMachine = m || "all"; render(); },
+      onAnalyticsProvider: (p) => { state.usageAnalyticsProvider = p || "all"; render(); },
+      onAnalyticsBreakdown: (b) => { state.usageAnalyticsBreakdown = b || "model"; render(); },
+      onAnalyticsRetry: () => loadUsageAnalytics(state.usageAnalyticsWindow, true),
       onFilter: (f) => { state.usageFilter = f || "all"; saveBrowserUiPrefs(); updateBreadcrumbs(); render(); },
       onRefresh: (force, subId) => loadUsage(Boolean(force), false, subId || null),
       onManageAccount: handleManageUsageAccount,
@@ -2057,6 +2109,38 @@ async function handleIncidentAction(incidentId, action) {
     await loadIncidents();
   } catch (err) {
     showToast(err.message || "Action incident refusée.", "err");
+  }
+}
+
+let usageAnalyticsReqSeq = 0;
+
+async function loadUsageAnalytics(windowDays = state.usageAnalyticsWindow, force = false) {
+  const w = [1, 7, 30, 90].includes(Number(windowDays)) ? Number(windowDays) : 30;
+  if (!force && state.usageAnalyticsData && state.usageAnalyticsLoadedWindow === w) return;
+  usageAnalyticsReqSeq += 1;
+  const seq = usageAnalyticsReqSeq;
+  state.usageAnalyticsLoading = true;
+  if (state.activeView === "energy" && (state.usageTab === "cost" || state.usageTab === "tokens")) render();
+  try {
+    const res = await apiRequest(`/api/usage/analytics?window_days=${w}`);
+    if (seq !== usageAnalyticsReqSeq) return;
+    state.usageAnalyticsData = res;
+    state.usageAnalyticsLoadedWindow = w;
+  } catch (e) {
+    if (seq !== usageAnalyticsReqSeq) return;
+    state.usageAnalyticsData = {
+      degraded: true,
+      degraded_reason: e.message || "erreur réseau",
+      kairn_configured: false,
+      base_url: "",
+      analytics: null,
+      by_roadmap_item: [],
+    };
+  } finally {
+    if (seq === usageAnalyticsReqSeq) {
+      state.usageAnalyticsLoading = false;
+      if (state.activeView === "energy" && (state.usageTab === "cost" || state.usageTab === "tokens")) render();
+    }
   }
 }
 
@@ -2903,7 +2987,11 @@ function handleCancelActivity(kind, id, title, activeStepsCount) {
 
 function refreshCurrentView() {
   if (state.activeView === "activity") return loadActivity(false);
-  if (state.activeView === "energy") { loadArbitrage(true); return loadUsage(true); }
+  if (state.activeView === "energy") {
+    loadArbitrage(true);
+    if (state.usageTab === "cost" || state.usageTab === "tokens") loadUsageAnalytics(state.usageAnalyticsWindow, true);
+    return loadUsage(true);
+  }
   if (state.activeView === "fleet") { loadTailscalePeers(); return loadMachines(true); }
   if (state.activeView === "settings") return loadSettings();
   loadSnoozes();

@@ -834,3 +834,87 @@ pub(crate) async fn route_api_kairn_costs(
         }),
     )
 }
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UsageAnalyticsQuery {
+    #[serde(default)]
+    window_days: Option<u32>,
+}
+
+/// Route console `GET /api/usage/analytics` (Spec 325) : couts, jetons, economies de cache
+/// et series journalieres agreges depuis `usage_samples` sur le maitre.
+pub(crate) async fn route_api_usage_analytics(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Query(query): Query<UsageAnalyticsQuery>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let window = match query.window_days.unwrap_or(30) {
+        1 => 1,
+        7 => 7,
+        30 => 30,
+        90 => 90,
+        other => other.clamp(1, 365),
+    };
+    let backend = resolve_backend(&state);
+    let req = NativeDelegationRequest::GraphMetrics {
+        project: None,
+        window_days: Some(window),
+        compare: None,
+    };
+    let (bridge, analytics, by_roadmap_item, degraded, degraded_reason) =
+        match tokio::task::spawn_blocking(move || {
+            let bridge = crate::kairn_bridge::bridge_status_nonblocking();
+            match backend.call_native(req) {
+                Ok(val) if val.get("status").and_then(Value::as_str) == Some("ok") => {
+                    let analytics = val.get("usage_analytics").cloned().unwrap_or(Value::Null);
+                    let roadmap_items = val
+                        .get("by_roadmap_item")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    (bridge, analytics, roadmap_items, false, None)
+                }
+                Ok(val) => (
+                    bridge,
+                    Value::Null,
+                    Vec::new(),
+                    true,
+                    val.get("error").and_then(Value::as_str).map(str::to_string),
+                ),
+                Err(err) => (
+                    bridge,
+                    Value::Null,
+                    Vec::new(),
+                    true,
+                    Some(err.code.to_string()),
+                ),
+            }
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => (
+                crate::kairn_bridge::bridge_status_nonblocking(),
+                Value::Null,
+                Vec::new(),
+                true,
+                Some("usage_analytics_join_error".into()),
+            ),
+        };
+    json_with_headers(
+        StatusCode::OK,
+        json!({
+            "version": 1,
+            "window_days": window,
+            "degraded": degraded,
+            "degraded_reason": degraded_reason,
+            "kairn_configured": bridge.configured,
+            "base_url": bridge.base_url,
+            "analytics": analytics,
+            "by_roadmap_item": by_roadmap_item,
+        }),
+    )
+}
