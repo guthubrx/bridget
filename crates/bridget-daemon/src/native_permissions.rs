@@ -7,6 +7,13 @@ use std::path::{Path, PathBuf};
 
 /// Outils de lecture seule exposés à Claude en posture `discovery`.
 const CLAUDE_DISCOVERY_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
+/// Outils MCP Bridget strictement lecture seule autorisés sous `--permission-mode dontAsk`
+/// pour qu'un vérificateur en posture `discovery` (y compris `commit_view`) puisse lire
+/// les fichiers omis de sa propre vue de commit et les artefacts publiés cités.
+const CLAUDE_DISCOVERY_READ_MCP_TOOLS: [&str; 2] = [
+    "mcp__bridget__bridget_read_commit_file",
+    "mcp__bridget__bridget_read_artifact",
+];
 
 /// Outils d'écriture, d'exécution et réseau toujours interdits à Claude en
 /// posture `discovery`.
@@ -36,23 +43,27 @@ pub(crate) fn claude_is_readonly_policy(policy: &Value) -> bool {
 fn claude_allowed_tools_for_discovery_only(policy: &Value) -> bool {
     policy["allowed_tools"].as_array().is_none_or(|rules| {
         rules.iter().all(|rule| {
-            rule.as_str()
-                .is_some_and(|name| CLAUDE_DISCOVERY_READ_TOOLS.contains(&name))
+            rule.as_str().is_some_and(|name| {
+                CLAUDE_DISCOVERY_READ_TOOLS.contains(&name)
+                    || CLAUDE_DISCOVERY_READ_MCP_TOOLS.contains(&name)
+            })
         })
     })
 }
 
 /// Autorise explicitement les seuls outils de lecture présents dans
-/// `policy["tools"]` (et absents de `disallowed_tools`) pour le mode
-/// `--permission-mode dontAsk`, afin que Claude puisse lire les fichiers hors
-/// `cwd` (rapports cités, vues) sans invite humaine et sans activer le mode
+/// `policy["tools"]` ainsi que les outils MCP Bridget strictement lecture seule
+/// (`bridget_read_commit_file`, `bridget_read_artifact`, absents de
+/// `disallowed_tools`) pour le mode `--permission-mode dontAsk`, afin que Claude
+/// ou GLM puisse lire les fichiers hors `cwd`, les fichiers omis de sa vue de
+/// commit et les artefacts cités sans invite humaine et sans activer le mode
 /// plan interactif (`~/.claude/plans` / `ExitPlanMode`).
 fn grant_claude_discovery_read_allowed_tools(policy: &mut Value) {
     let Some(tools) = policy["tools"].as_array() else {
         return;
     };
     let disallowed = policy["disallowed_tools"].as_array();
-    let read_allowed: Vec<Value> = tools
+    let mut read_allowed: Vec<Value> = tools
         .iter()
         .filter(|tool| {
             tool.as_str()
@@ -63,6 +74,12 @@ fn grant_claude_discovery_read_allowed_tools(policy: &mut Value) {
         .collect();
     if read_allowed.is_empty() {
         return;
+    }
+    for mcp_tool in CLAUDE_DISCOVERY_READ_MCP_TOOLS {
+        let val = json!(mcp_tool);
+        if disallowed.is_none_or(|denied| !denied.contains(&val)) {
+            read_allowed.push(val);
+        }
     }
     let Some(obj) = policy.as_object_mut() else {
         return;

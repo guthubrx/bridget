@@ -2045,7 +2045,16 @@ fn native171_remote_uses_destination_configuration_without_cloning_origin() {
     assert_eq!(posture, SpawnPosture::Discovery);
     assert_eq!(readonly["permission_mode"], "dontAsk");
     assert_eq!(readonly["tools"], json!(["Read", "Glob", "Grep"]));
-    assert_eq!(readonly["allowed_tools"], json!(["Read", "Glob", "Grep"]));
+    assert_eq!(
+        readonly["allowed_tools"],
+        json!([
+            "Read",
+            "Glob",
+            "Grep",
+            "mcp__bridget__bridget_read_commit_file",
+            "mcp__bridget__bridget_read_artifact"
+        ])
+    );
     assert!(
         readonly["disallowed_tools"]
             .as_array()
@@ -2523,7 +2532,16 @@ fn acp_permissions_bidirectional_translation_and_arguments_preserve_ceiling() {
     assert_eq!(posture, SpawnPosture::Discovery);
     assert_eq!(claude_pol["permission_mode"], "dontAsk");
     assert_eq!(claude_pol["tools"], json!(["Read", "Glob", "Grep"]));
-    assert_eq!(claude_pol["allowed_tools"], json!(["Read", "Glob", "Grep"]));
+    assert_eq!(
+        claude_pol["allowed_tools"],
+        json!([
+            "Read",
+            "Glob",
+            "Grep",
+            "mcp__bridget__bridget_read_commit_file",
+            "mcp__bridget__bridget_read_artifact"
+        ])
+    );
 
     let (acp_pol, posture) = project_remote_permissions(
         &parent_full,
@@ -2742,7 +2760,16 @@ fn claude_discovery_uses_dontask_with_read_allowed_tools_and_blocks_escalation()
     assert_eq!(posture, SpawnPosture::Discovery);
     assert_eq!(policy["permission_mode"], "dontAsk");
     assert_eq!(policy["tools"], json!(["Read", "Glob", "Grep"]));
-    assert_eq!(policy["allowed_tools"], json!(["Read", "Glob", "Grep"]));
+    assert_eq!(
+        policy["allowed_tools"],
+        json!([
+            "Read",
+            "Glob",
+            "Grep",
+            "mcp__bridget__bridget_read_commit_file",
+            "mcp__bridget__bridget_read_artifact"
+        ])
+    );
     assert!(claude_is_readonly_policy(&policy));
     assert!(!permits_command_execution(&policy, false));
     assert!(!permits_command_execution(&policy, true));
@@ -2752,7 +2779,12 @@ fn claude_discovery_uses_dontask_with_read_allowed_tools_and_blocks_escalation()
     assert!(args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
     assert!(!args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
     assert!(args.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
-    assert!(args.windows(2).any(|w| w == ["--allowedTools", "Read,Glob,Grep"]));
+    assert!(args.windows(2).any(|w| {
+        w == [
+            "--allowedTools",
+            "Read,Glob,Grep,mcp__bridget__bridget_read_commit_file,mcp__bridget__bridget_read_artifact",
+        ]
+    }));
     assert!(
         args.windows(2)
             .any(|w| w == ["--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"])
@@ -2801,7 +2833,16 @@ fn claude_discovery_uses_dontask_with_read_allowed_tools_and_blocks_escalation()
     assert_eq!(claude_posture, SpawnPosture::Discovery);
     assert_eq!(to_claude["permission_mode"], "dontAsk");
     assert_eq!(to_claude["tools"], json!(["Read", "Glob", "Grep"]));
-    assert_eq!(to_claude["allowed_tools"], json!(["Read", "Glob", "Grep"]));
+    assert_eq!(
+        to_claude["allowed_tools"],
+        json!([
+            "Read",
+            "Glob",
+            "Grep",
+            "mcp__bridget__bridget_read_commit_file",
+            "mcp__bridget__bridget_read_artifact"
+        ])
+    );
 
     assert_eq!(
         project_remote_permissions(
