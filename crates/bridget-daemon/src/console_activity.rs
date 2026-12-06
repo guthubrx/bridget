@@ -791,7 +791,8 @@ pub(crate) async fn route_api_kairn_costs(
             let taxo = crate::kairn_bridge::taxonomy_snapshot_nonblocking();
             match backend.call_native(req) {
                 Ok(val) if val.get("status").and_then(Value::as_str) == Some("ok") => {
-                    let items = val
+                    let report = val.get("report").unwrap_or(&val);
+                    let items = report
                         .get("by_roadmap_item")
                         .and_then(Value::as_array)
                         .cloned()
@@ -869,8 +870,12 @@ pub(crate) async fn route_api_usage_analytics(
             let bridge = crate::kairn_bridge::bridge_status_nonblocking();
             match backend.call_native(req) {
                 Ok(val) if val.get("status").and_then(Value::as_str) == Some("ok") => {
-                    let analytics = val.get("usage_analytics").cloned().unwrap_or(Value::Null);
-                    let roadmap_items = val
+                    let report = val.get("report").unwrap_or(&val);
+                    let analytics = report
+                        .get("usage_analytics")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let roadmap_items = report
                         .get("by_roadmap_item")
                         .and_then(Value::as_array)
                         .cloned()
