@@ -1413,6 +1413,26 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
                 "steps[{idx}] : convergence.gate est interdit sur une étape en posture 'discovery'. {GRAPH_LOCAL_REFUSAL_FOOTER}"
             )));
         }
+        if base_from_step.is_none()
+            && delegation.expected_base_commit.is_none()
+            && matches!(
+                delegation.workspace,
+                Some(WorkspaceRequest::Worktree { .. } | WorkspaceRequest::CommitView {})
+            )
+        {
+            let hint = if let Some(first_dep) = depends_on.first() {
+                format!(
+                    " Ajoutez steps[{idx}].base_from_step='{first_dep}' (pour hériter du commit de l'étape amont) ou steps[{idx}].delegation.expected_base_commit (SHA Git complet de 40 hex)."
+                )
+            } else {
+                format!(
+                    " Ajoutez steps[{idx}].delegation.expected_base_commit (SHA Git complet de 40 hex)."
+                )
+            };
+            return Err(ClientError::InvalidParams(format!(
+                "steps[{idx}] ('{step_id}') : workspace='worktree' ou 'commit_view' exige steps[{idx}].delegation.expected_base_commit ou steps[{idx}].base_from_step.{hint} {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            )));
+        }
         steps.push(DelegateGraphStep {
             step_id,
             depends_on,
@@ -2478,16 +2498,32 @@ fn execute_with_proof(
     match response {
         DaemonToWrapper::NativeDelegationResult { mut result } if result["status"] == "refused" => {
             admission_refusal_context232(&mut result, admission_key232.as_deref());
+            let code_str = result["code"].as_str().unwrap_or("refused");
+            let formatted_msg = match result.get("detail").filter(|value| !value.is_null()) {
+                Some(detail) => format!("{code_str} {detail}"),
+                None => match result
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(msg) => {
+                        let next = result
+                            .get("next_action")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match next {
+                            Some(na) => format!("{code_str} : {msg} ({na})"),
+                            None => format!("{code_str} : {msg}"),
+                        }
+                    }
+                    None => code_str.to_string(),
+                },
+            };
             Err(ClientError::Technical {
                 code: "native_delegation_refused",
-                message: match result.get("detail").filter(|value| !value.is_null()) {
-                    Some(detail) => format!(
-                        "{} {}",
-                        result["code"].as_str().unwrap_or("refused"),
-                        detail
-                    ),
-                    None => result["code"].as_str().unwrap_or("refused").to_string(),
-                },
+                message: formatted_msg,
             })
         }
         DaemonToWrapper::NativeDelegationResult { mut result } => {
@@ -4105,5 +4141,89 @@ mod workspace_text321_tests {
             msg_bad_id.contains("roadmap_ref.item_id"),
             "message inattendu : {msg_bad_id}"
         );
+    }
+
+    #[test]
+    fn inc_20261206_delegate_graph_worktree_without_base_commit_names_missing_fields() {
+        let identity = ResolvedIdentity {
+            name: "owner".into(),
+            instance_id: "instance".into(),
+            delegated_origin: None,
+        };
+        let never_touched = Path::new("/missing-never-touched.sock");
+
+        // Cas reel de l'incident inc-20261206-eb4d1f57 : etape 2 avec depends_on et
+        // workspace=worktree sans base_from_step ni expected_base_commit.
+        let Err(ClientError::InvalidParams(msg)) = execute_with_proof(
+            &identity,
+            "bridget_delegate_graph",
+            &json!({
+                "request_id": "g-inc-eb4d1f57",
+                "steps": [
+                    {
+                        "step_id": "etape-1",
+                        "delegation": {
+                            "task": "produire le commit",
+                            "cwd": "/tmp",
+                            "workspace": { "strategy": "shared" }
+                        }
+                    },
+                    {
+                        "step_id": "etape-2",
+                        "depends_on": ["etape-1"],
+                        "delegation": {
+                            "task": "valider en worktree",
+                            "cwd": "/tmp",
+                            "workspace": { "strategy": "worktree" }
+                        }
+                    }
+                ]
+            }),
+            never_touched,
+            None,
+        ) else {
+            panic!("InvalidParams local attendu pour worktree sans expected_base_commit ni base_from_step");
+        };
+        assert_ne!(msg.trim(), "graph_invalid");
+        for expected in [
+            "steps[1]",
+            "etape-2",
+            "expected_base_commit",
+            "base_from_step",
+            "etape-1",
+            "request_id",
+        ] {
+            assert!(
+                msg.contains(expected),
+                "element manquant ({expected}) dans le refus : {msg}"
+            );
+        }
+
+        // Avec base_from_step renseigne, la pre-validation locale accepte le graphe.
+        let parsed = parse_delegate_graph(&json!({
+            "request_id": "g-inc-eb4d1f57-ok",
+            "steps": [
+                {
+                    "step_id": "etape-1",
+                    "delegation": {
+                        "task": "produire le commit",
+                        "cwd": "/tmp",
+                        "workspace": { "strategy": "shared" }
+                    }
+                },
+                {
+                    "step_id": "etape-2",
+                    "depends_on": ["etape-1"],
+                    "base_from_step": "etape-1",
+                    "delegation": {
+                        "task": "valider en worktree",
+                        "cwd": "/tmp",
+                        "workspace": { "strategy": "worktree" }
+                    }
+                }
+            ]
+        }))
+        .expect("base_from_step doit satisfaire la pre-validation worktree");
+        assert_eq!(parsed.steps[1].base_from_step.as_deref(), Some("etape-1"));
     }
 }
