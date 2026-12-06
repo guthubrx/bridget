@@ -1596,5 +1596,46 @@ async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
         "statut kairn_taxonomy inattendu : {}",
         status.body
     );
+    assert!(
+        parsed.pointer("/kairn_bridge/presence_state").and_then(|v| v.as_str()).is_some(),
+        "kairn_bridge manquant dans /api/status : {}",
+        status.body
+    );
+
+    // Spec 324 : /api/kairn/costs exige l'authentification privee et renvoie 200 avec session.
+    let costs_unauth = raw_http(port, "GET", "/api/kairn/costs", &[], None).await;
+    assert!(
+        costs_unauth.status == 401 || costs_unauth.status == 403,
+        "/api/kairn/costs sans auth -> {}",
+        costs_unauth.status
+    );
+    let costs = raw_http(
+        port,
+        "GET",
+        "/api/kairn/costs?window_days=30",
+        &[("Cookie", cookie.as_str()), ("x-bridget-token", token.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(costs.status, 200, "{}", costs.body);
+    let costs_json: serde_json::Value = serde_json::from_str(&costs.body).expect("JSON /api/kairn/costs");
+    assert_eq!(costs_json["window_days"], 30);
+    assert!(costs_json["items"].is_array());
+    assert!(costs_json.pointer("/bridge/presence_state").is_some());
+    assert!(!costs.body.contains("rdm_"), "aucun jeton ne doit fuiter");
+
+    // Spec 324 : /api/settings expose kairn_bridge sans jeton.
+    let settings = raw_http(
+        port,
+        "GET",
+        "/api/settings",
+        &[("Cookie", cookie.as_str()), ("x-bridget-token", token.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(settings.status, 200, "{}", settings.body);
+    let settings_json: serde_json::Value = serde_json::from_str(&settings.body).expect("JSON /api/settings");
+    assert!(settings_json.pointer("/kairn_bridge/presence_state").is_some());
+    assert!(!settings.body.contains("rdm_"), "aucun jeton ne doit fuiter");
     let _ = fs::remove_dir_all(&dir);
 }

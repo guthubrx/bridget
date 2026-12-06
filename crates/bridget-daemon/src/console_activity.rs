@@ -753,3 +753,84 @@ pub(crate) async fn route_api_activity_card(
         ),
     }
 }
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct KairnCostsQuery {
+    #[serde(default)]
+    window_days: Option<u32>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+/// Route console `GET /api/kairn/costs` (Spec 324) : couts reels Bridget agreges par lot Kairn.
+/// Ne bloque jamais si Kairn est absent ou hors ligne ; repli propre `items: []` si le daemon ne repond pas.
+pub(crate) async fn route_api_kairn_costs(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Query(query): Query<KairnCostsQuery>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let window = query.window_days.unwrap_or(90).clamp(1, 365);
+    let project = query
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let backend = resolve_backend(&state);
+    let req = NativeDelegationRequest::GraphMetrics {
+        project,
+        window_days: Some(window),
+        compare: None,
+    };
+    let (bridge, taxo, items, degraded, degraded_reason) =
+        match tokio::task::spawn_blocking(move || {
+            let bridge = crate::kairn_bridge::bridge_status_nonblocking();
+            let taxo = crate::kairn_bridge::taxonomy_snapshot_nonblocking();
+            match backend.call_native(req) {
+                Ok(val) if val.get("status").and_then(Value::as_str) == Some("ok") => {
+                    let items = val
+                        .get("by_roadmap_item")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    (bridge, taxo, items, false, None)
+                }
+                Ok(val) => (
+                    bridge,
+                    taxo,
+                    Vec::new(),
+                    true,
+                    val.get("error").and_then(Value::as_str).map(str::to_string),
+                ),
+                Err(err) => (bridge, taxo, Vec::new(), true, Some(err.code.to_string())),
+            }
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => (
+                crate::kairn_bridge::bridge_status_nonblocking(),
+                crate::kairn_bridge::taxonomy_snapshot_nonblocking(),
+                Vec::new(),
+                true,
+                Some("kairn_costs_join_error".into()),
+            ),
+        };
+    json_with_headers(
+        StatusCode::OK,
+        json!({
+            "version": 1,
+            "kairn_configured": bridge.configured,
+            "base_url": bridge.base_url,
+            "window_days": window,
+            "degraded": degraded,
+            "degraded_reason": degraded_reason,
+            "bridge": bridge,
+            "taxonomy": taxo,
+            "items": items,
+        }),
+    )
+}

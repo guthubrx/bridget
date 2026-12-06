@@ -324,7 +324,61 @@ export function renderSettingsView(ctx) {
     </section>`;
   }
 
-  root.innerHTML = appearanceHtml + fleetUpdatesHtml + autoHtml + maintHtml + routingHtml + macHelpHtml;
+  let kairnHtml = "";
+  const kb = data.kairn_bridge;
+  if (kb && typeof kb === "object") {
+    const isCfg = Boolean(kb.configured);
+    const pState = kb.presence_state || "disabled";
+    const pillCls = !isCfg ? "muted" : (pState === "circuit_open" ? "warn" : "ok");
+    const pillTxt = !isCfg ? "○ Désactivé" : (pState === "circuit_open" ? "▲ Pause coupe-circuit" : "● Actif");
+    const taxoMap = {
+      ready: `Prête (${Number(kb.taxonomy_families_count || 0)} familles)`,
+      stale: `Cache conservé (${Number(kb.taxonomy_families_count || 0)} familles)`,
+      unavailable: "En attente de premier chargement",
+      disabled: "Désactivée",
+    };
+    const taxoLabel = taxoMap[kb.taxonomy_status] || String(kb.taxonomy_status || "Désactivée");
+    const sent = Number(kb.presence_sent_count || 0);
+    const errs = Number(kb.presence_error_count || 0);
+    const detailRows = isCfg
+      ? `<div class="settings-list">
+          <div class="setting-row">
+            <div><div class="row-label">Serveur Kairn</div><div class="row-sub">Lecture seule taxonomie et présence éphémère sortante (jamais de modification métier).</div></div>
+            <div class="mono row-detail">${esc(kb.base_url || "")}</div>
+          </div>
+          <div class="setting-row">
+            <div><div class="row-label">Cache taxonomie canonique</div><div class="row-sub">Dernière synchro : ${esc(formatTs(kb.taxonomy_fetched_at))}</div></div>
+            <div class="row-detail">${esc(taxoLabel)}</div>
+          </div>
+          <div class="setting-row">
+            <div><div class="row-label">Signaux de présence sortants</div><div class="row-sub">Émis en arrière-plan pour les graphes et tâches portant un <code>roadmap_ref</code>.</div></div>
+            <div class="row-detail mono">${sent} envoyé(s)${errs > 0 ? ` · ${errs} erreur(s)` : ""}</div>
+          </div>
+        </div>`
+      : `<div class="settings-list">
+          <div class="setting-row">
+            <div><div class="row-label">Mode autonome</div><div class="row-sub">Bridget fonctionne sans Kairn. Le pont s'active automatiquement si <code>~/.config/roadmap/client.json</code> ou <code>ROADMAP_URL</code> + <code>ROADMAP_TOKEN</code> est présent.</div></div>
+            <div class="row-detail">Optionnel</div>
+          </div>
+        </div>`;
+    kairnHtml = isCfg
+      ? `<section class="settings-card">
+          <div class="machine-head">
+            <div class="machine-title">
+              <h2>Pont Kairn (couplage lâche)</h2>
+              <span class="machine-meta">Lecture seule · opt-in local</span>
+            </div>
+            <div class="badges"><span class="status-pill ${pillCls}"><span>${esc(pillTxt)}</span></span></div>
+          </div>
+          ${detailRows}
+        </section>`
+      : `<details class="arb-tiers kairn-settings-optin">
+          <summary><span>Pont Kairn (couplage lâche · optionnel)</span><span class="row-sub">Désactivé (mode autonome)</span></summary>
+          ${detailRows}
+        </details>`;
+  }
+
+  root.innerHTML = appearanceHtml + fleetUpdatesHtml + autoHtml + kairnHtml + maintHtml + routingHtml + macHelpHtml;
   bindTheme();
 
   const saveDiskBtn = document.getElementById("saveDiskMaintBtn");

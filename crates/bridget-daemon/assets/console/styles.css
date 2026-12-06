@@ -865,3 +865,20 @@ html[data-embed="drawer"] .s2a-pop-grid { grid-template-columns: 1fr; }
   display: flex;
   margin-top: 3px;
 }
+.act-kairn-filter {
+  margin-top: 6px;
+}
+.act-kairn-filter .act-select {
+  width: 100%;
+}
+.kairn-costs-empty {
+  padding: 10px 14px;
+  margin: 0;
+}
+.kairn-table-link {
+  color: var(--accent, inherit);
+  text-decoration: none;
+}
+.kairn-table-link:hover {
+  text-decoration: underline;
+}

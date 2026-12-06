@@ -1336,6 +1336,114 @@ fn pct_delta(before: i64, after: i64) -> Option<i64> {
     }
 }
 
+fn query_roadmap_item_costs(
+    conn: &Connection,
+    proj_filter: &str,
+    since_ts: i64,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    #[derive(Default)]
+    struct Bucket {
+        steps: i64,
+        approved: i64,
+        escalated: i64,
+        iterations: i64,
+        duration_secs: i64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_creation_tokens: u64,
+        cache_read_tokens: u64,
+        estimated_usd: f64,
+        last_finished_at: i64,
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT roadmap_project, roadmap_item, producer_model, outcome,
+                    iterations_used, duration_secs,
+                    input_tokens, output_tokens,
+                    cache_creation_input_tokens, cache_read_input_tokens,
+                    tier_escalated, finished_at
+             FROM convergence_metrics_raw
+             WHERE roadmap_item != ''
+               AND finished_at >= ?1
+               AND (?2 = '' OR project = ?2 OR roadmap_project = ?2)",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut buckets: std::collections::BTreeMap<(String, String), Bucket> =
+        std::collections::BTreeMap::new();
+    let mut rows = stmt
+        .query(params![since_ts, proj_filter])
+        .map_err(|e| e.to_string())?;
+    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+        let rproj: String = r.get(0).unwrap_or_default();
+        let ritem: String = r.get(1).unwrap_or_default();
+        let model: String = r.get(2).unwrap_or_default();
+        let outcome: String = r.get(3).unwrap_or_default();
+        let iters: i64 = r.get(4).unwrap_or(0);
+        let dur: i64 = r.get(5).unwrap_or(0);
+        let inp: u64 = r.get::<_, i64>(6).unwrap_or(0).max(0) as u64;
+        let out: u64 = r.get::<_, i64>(7).unwrap_or(0).max(0) as u64;
+        let cc: u64 = r.get::<_, i64>(8).unwrap_or(0).max(0) as u64;
+        let cr: u64 = r.get::<_, i64>(9).unwrap_or(0).max(0) as u64;
+        let esc: i64 = r.get(10).unwrap_or(0);
+        let fin: i64 = r.get(11).unwrap_or(0);
+        let b = buckets.entry((rproj, ritem)).or_default();
+        b.steps += 1;
+        if matches!(outcome.as_str(), "approved" | "completed") {
+            b.approved += 1;
+        }
+        if esc > 0 {
+            b.escalated += 1;
+        }
+        b.iterations += iters;
+        b.duration_secs += dur;
+        b.input_tokens = b.input_tokens.saturating_add(inp);
+        b.output_tokens = b.output_tokens.saturating_add(out);
+        b.cache_creation_tokens = b.cache_creation_tokens.saturating_add(cc);
+        b.cache_read_tokens = b.cache_read_tokens.saturating_add(cr);
+        b.estimated_usd += estimate_tokens_cost_usd(&model, inp, out, cc, cr);
+        if fin > b.last_finished_at {
+            b.last_finished_at = fin;
+        }
+    }
+    let mut entries: Vec<((String, String), Bucket)> = buckets.into_iter().collect();
+    entries.sort_by(|a, b| {
+        b.1.estimated_usd
+            .total_cmp(&a.1.estimated_usd)
+            .then_with(|| b.1.last_finished_at.cmp(&a.1.last_finished_at))
+    });
+    entries.truncate(limit);
+    Ok(entries
+        .into_iter()
+        .map(|((rproj, ritem), b)| {
+            let facturable = b
+                .input_tokens
+                .saturating_add(b.output_tokens)
+                .saturating_add(b.cache_creation_tokens);
+            let total_tokens = facturable.saturating_add(b.cache_read_tokens);
+            let usd = (b.estimated_usd * 10_000.0).round() / 10_000.0;
+            json!({
+                "roadmap_project": rproj,
+                "roadmap_item": ritem,
+                "steps": b.steps,
+                "approved_steps": b.approved,
+                "approval_rate_pct": if b.steps > 0 { (b.approved * 100) / b.steps } else { 0 },
+                "escalated_steps": b.escalated,
+                "iterations": b.iterations,
+                "duration_secs": b.duration_secs,
+                "input_tokens": b.input_tokens,
+                "output_tokens": b.output_tokens,
+                "cache_creation_input_tokens": b.cache_creation_tokens,
+                "cache_read_input_tokens": b.cache_read_tokens,
+                "facturable_tokens": facturable,
+                "total_tokens": total_tokens,
+                "estimated_api_equiv_usd": usd,
+                "last_finished_at": b.last_finished_at,
+            })
+        })
+        .collect())
+}
+
 /// Agrège `raw` + `daily` + `monthly` + `graph_build_metrics` sur la fenêtre demandée (`window_days`, défaut 90 j).
 pub fn query_metrics_report(
     conn: &Connection,
@@ -1613,6 +1721,7 @@ pub fn query_metrics_report(
     };
     let fleet_tasks_by_build: Vec<Value> =
         fleet_builds.iter().map(FleetBuildAgg::to_json).collect();
+    let by_roadmap_item = query_roadmap_item_costs(conn, proj_filter, since_ts, 64)?;
 
     Ok(json!({
         "version": 1,
@@ -1636,6 +1745,7 @@ pub fn query_metrics_report(
         "by_model_pair": pairs,
         "by_build": by_build,
         "by_tier": by_tier,
+        "by_roadmap_item": by_roadmap_item,
         "comparison": comparison,
         "build_history": build_history,
         "fleet_tasks_by_build": fleet_tasks_by_build,
@@ -2020,5 +2130,25 @@ mod tests {
             .unwrap();
         assert_eq!(proj, "bridget");
         assert_eq!(item, "BR-C6-PONT-KAIRN");
+
+        // Spec 324 : verifier l'agregation by_roadmap_item dans query_metrics_report.
+        let mut row2 = sample_raw("g-spec323-2", "s2", 1_796_500_120, 60);
+        row2.roadmap_project = "bridget".into();
+        row2.roadmap_item = "BR-C6-PONT-KAIRN".into();
+        row2.input_tokens = 100_000;
+        row2.output_tokens = 20_000;
+        row2.producer_model = "claude-sonnet-4-6".into();
+        insert_raw_in_tx(&conn, &row2).unwrap();
+
+        let report =
+            query_metrics_report(&conn, None, Some(30), None, 1_796_500_200).unwrap();
+        let items = report["by_roadmap_item"].as_array().expect("by_roadmap_item");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["roadmap_project"], "bridget");
+        assert_eq!(items[0]["roadmap_item"], "BR-C6-PONT-KAIRN");
+        assert_eq!(items[0]["steps"], 2);
+        assert_eq!(items[0]["duration_secs"], 102);
+        assert!(items[0]["facturable_tokens"].as_u64().unwrap() >= 120_000);
+        assert!(items[0]["estimated_api_equiv_usd"].as_f64().unwrap() > 0.0);
     }
 }

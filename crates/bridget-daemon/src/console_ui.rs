@@ -273,6 +273,7 @@ struct ConsoleStatusResponse {
     connections: Vec<EnrichedConnection>,
     kairn_configured: bool,
     kairn_taxonomy: crate::kairn_bridge::KairnTaxonomySnapshot,
+    kairn_bridge: crate::kairn_bridge::KairnBridgeStatus,
 }
 
 fn state_dir() -> Result<PathBuf, String> {
@@ -1021,6 +1022,7 @@ async fn route_api_status(State(state): State<ConsoleState>, headers: HeaderMap)
             connections,
             kairn_configured: crate::kairn_bridge::is_kairn_configured(),
             kairn_taxonomy: crate::kairn_bridge::taxonomy_snapshot_nonblocking(),
+            kairn_bridge: crate::kairn_bridge::bridge_status_nonblocking(),
         })
     })
     .await;
@@ -1366,6 +1368,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route(
             "/api/activity/cancel",
             post(crate::console_activity::route_api_activity_cancel),
+        )
+        .route(
+            "/api/kairn/costs",
+            get(crate::console_activity::route_api_kairn_costs),
         )
         .route("/api/usage", get(crate::console_admin::route_api_usage_get))
         .route(
