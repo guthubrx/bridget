@@ -2315,6 +2315,10 @@ fn deliver_frozen_wake(
             Some("dispatching") if now < wake.grace_until => {
                 return Ok(WakePhase::DispatchingAgent);
             }
+            Some("dispatching") => {
+                let _ = st.idempotency.mark_send_key_dispatching_indeterminate(&key);
+                return Ok(WakePhase::OutcomeUnknown);
+            }
             Some(_) => return Ok(WakePhase::OutcomeUnknown),
             None => {}
         }
@@ -2720,6 +2724,10 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                     Ok(None) => Some(WakePhase::OwnerUnavailable),
                     Ok(Some(p)) if p == "acked" => Some(WakePhase::Confirmed),
                     Ok(Some(p)) if p == "dispatching" && now < wake.grace_until => None,
+                    Ok(Some(p)) if p == "dispatching" => {
+                        let _ = st.idempotency.mark_send_key_dispatching_indeterminate(&key);
+                        Some(WakePhase::OutcomeUnknown)
+                    }
                     Ok(Some(_)) => Some(WakePhase::OutcomeUnknown),
                     Err(_) => continue,
                 }
@@ -6274,6 +6282,15 @@ fn schedule_idempotent_delivery_recovery(
     conn_id: &str,
     instance_id: &str,
 ) {
+    schedule_idempotent_delivery_recovery_inner(state, conn_id, instance_id, true);
+}
+
+fn schedule_idempotent_delivery_recovery_inner(
+    state: &mut DaemonState,
+    conn_id: &str,
+    instance_id: &str,
+    settle_in_flight_wakes: bool,
+) {
     let deliveries = match state
         .idempotency
         .dispatching_deliveries_for_instance(instance_id, unix_now_secs())
@@ -6286,11 +6303,22 @@ fn schedule_idempotent_delivery_recovery(
     };
     let mut controls = Vec::new();
     for delivery in deliveries {
-        if !matches!(
-            state.idempotency.is_wake_delivery(&delivery.delivery_id),
-            Ok(false)
-        ) {
-            continue;
+        match state.idempotency.is_wake_delivery(&delivery.delivery_id) {
+            Ok(false) => {}
+            Ok(true) => {
+                // Un réveil encore `dispatching` lors d'une reconnexion appartenait à la
+                // connexion précédente (coupée) et n'est jamais rejoué : le basculer en
+                // `indeterminate` évite de le laisser bloqué 7 jours dans `send_deliveries`.
+                if settle_in_flight_wakes {
+                    let _ = state.idempotency.mark_delivery_indeterminate(
+                        &delivery.delivery_id,
+                        &delivery.recipient_instance_id,
+                        delivery.delivery_generation,
+                    );
+                }
+                continue;
+            }
+            Err(_) => continue,
         }
         // Une remise native incertaine n'est jamais une autorisation de
         // réexécuter sa mission, même sur la même instance reconnectée.
@@ -6411,7 +6439,7 @@ fn schedule_execution_recovery(
             now,
         ) {
             Ok(migrated) => {
-                schedule_idempotent_delivery_recovery(state, conn_id, instance_id);
+                schedule_idempotent_delivery_recovery_inner(state, conn_id, instance_id, false);
                 if !native_resume || migrated == 0 {
                     return;
                 }

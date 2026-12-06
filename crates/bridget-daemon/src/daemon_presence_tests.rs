@@ -25800,3 +25800,58 @@ fn spec295_update_status_names_blockers_without_mutation_or_business_content() {
     drop(state);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn inc20261206_wake_dispatching_settled_on_reconnect_without_replay() {
+    let (mut st, config) = state_with_registered_agent("inc20261206_wake_reconnect");
+    let now = unix_now_secs();
+    let key = IdempotencyKey::new(
+        crate::wake_schedules::SCHEDULED_WAKE_SCOPE,
+        OperationKind::Send,
+        "wake:sched-1:1796538630",
+    )
+    .unwrap();
+    let msg = bridget_core::BridgetMessage::new("bridget", "agent-parix", "ronde");
+    let bytes = serde_json::to_vec(&msg).unwrap();
+    st.idempotency
+        .reserve(&key, &bytes, now, 7 * 86_400, now, 300)
+        .unwrap();
+    st.idempotency
+        .begin_send_delivery(
+            &key,
+            &crate::idempotency::SendDelivery {
+                delivery_id: "deliv-wake-reconnect".into(),
+                recipient_instance_id: "inst-parix".into(),
+                delivery_generation: 1,
+                expires_at: now + 7 * 86_400,
+                message_bytes: bytes,
+            },
+        )
+        .unwrap();
+
+    // Cas 1 : reprise liée d'exécution (settle_wakes = false) ne clôture pas un réveil vivant.
+    schedule_idempotent_delivery_recovery_inner(&mut st, "conn-1", "inst-parix", false);
+    assert_eq!(
+        st.idempotency
+            .send_delivery_phase(&key)
+            .unwrap()
+            .as_deref(),
+        Some("dispatching")
+    );
+    assert!(!st.pending_post_response_controls.contains_key("conn-1"));
+
+    // Cas 2 : reconnexion (Register -> schedule_idempotent_delivery_recovery) clôture le
+    // réveil en vol de l'ancienne connexion en `indeterminate` sans jamais le rejouer.
+    schedule_idempotent_delivery_recovery(&mut st, "conn-1", "inst-parix");
+    assert_eq!(
+        st.idempotency
+            .send_delivery_phase(&key)
+            .unwrap()
+            .as_deref(),
+        Some("indeterminate")
+    );
+    assert!(!st.pending_post_response_controls.contains_key("conn-1"));
+
+    drop(st);
+    let _ = std::fs::remove_file(&config.db_path);
+}

@@ -1327,6 +1327,28 @@ impl IdempotencyStore {
         }
     }
 
+    /// Clôture en `indeterminate` toute remise encore `dispatching` pour une clé
+    /// d'envoi déjà jugée `OutcomeUnknown` (ex. réveil dont la fenêtre de grâce
+    /// `grace_until` a expiré), au lieu de la laisser en `dispatching` jusqu'à
+    /// `expires_at` (7 jours).
+    pub fn mark_send_key_dispatching_indeterminate(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<usize, IdempotencyError> {
+        self.conn
+            .execute(
+                "UPDATE send_deliveries SET phase = 'indeterminate', turn_gate = 0
+                 WHERE issuer_scope = ?1 AND operation_kind = ?2
+                   AND idempotency_key = ?3 AND phase = 'dispatching'",
+                params![
+                    key.issuer_scope,
+                    key.operation_kind.as_str(),
+                    key.idempotency_key
+                ],
+            )
+            .map_err(Into::into)
+    }
+
     /// Session 116 : une remise encore `dispatching` après l'expiration de sa
     /// saga ne sera plus jamais accusée — son destinataire a disparu sans que
     /// sa présence soit purgée. Son sort reste inconnu : `indeterminate` le dit,
@@ -2074,4 +2096,72 @@ fn held159_acked_at_premier_ack_et_rejeu() {
         )
         .unwrap();
     assert_eq!(replay, first, "le rejeu conserve la première date");
+}
+
+#[cfg(test)]
+#[test]
+fn inc20261206_mark_send_key_dispatching_indeterminate_closes_only_dispatching() {
+    let mut store = IdempotencyStore::open_in_memory().unwrap();
+    let now = 100_000;
+    let key_disp = IdempotencyKey::new(
+        crate::wake_schedules::SCHEDULED_WAKE_SCOPE,
+        OperationKind::Send,
+        "wake:inc-test:1",
+    )
+    .unwrap();
+    let key_ack = IdempotencyKey::new(
+        crate::wake_schedules::SCHEDULED_WAKE_SCOPE,
+        OperationKind::Send,
+        "wake:inc-test:2",
+    )
+    .unwrap();
+    let msg_bytes =
+        serde_json::to_vec(&bridget_core::BridgetMessage::new("bridget", "agent-w", "reveil"))
+            .unwrap();
+    for (k, did) in [(&key_disp, "deliv-wake-disp"), (&key_ack, "deliv-wake-ack")] {
+        store.reserve(k, &msg_bytes, now, 86_400, now, 300).unwrap();
+        store
+            .begin_send_delivery(
+                k,
+                &SendDelivery {
+                    delivery_id: did.into(),
+                    recipient_instance_id: "inst-wake".into(),
+                    delivery_generation: 1,
+                    expires_at: now + 86_400,
+                    message_bytes: msg_bytes.clone(),
+                },
+            )
+            .unwrap();
+    }
+    store
+        .conn
+        .execute(
+            "UPDATE send_deliveries SET turn_gate=1 WHERE delivery_id='deliv-wake-ack'",
+            [],
+        )
+        .unwrap();
+    store
+        .acknowledge_send_delivery_at("deliv-wake-ack", "inst-wake", 1, now)
+        .unwrap();
+
+    assert_eq!(
+        store
+            .mark_send_key_dispatching_indeterminate(&key_disp)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.send_delivery_phase(&key_disp).unwrap().as_deref(),
+        Some("indeterminate")
+    );
+    assert_eq!(
+        store
+            .mark_send_key_dispatching_indeterminate(&key_ack)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store.send_delivery_phase(&key_ack).unwrap().as_deref(),
+        Some("acked")
+    );
 }
