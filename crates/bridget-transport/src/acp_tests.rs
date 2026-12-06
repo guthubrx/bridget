@@ -2507,3 +2507,140 @@ fn spec404_acp_usage_event_parses_camel_and_snake_case_and_emits_on_prompt_resul
         })
     ));
 }
+
+#[test]
+fn spec434_prompt_poll_wait_never_double_subtracts_elapsed_from_deadline_at() {
+    let poll_interval = Duration::from_millis(20);
+    // Tour de 3600 s demarre a t = 1000 s (deadline = 4600 s).
+    // A t = 3100 s (35 min ecoulees > 25 min restantes), l'ancien code calculait
+    // (4600 - 3100).saturating_sub(2100) == 0 -> boucle serree 100 % CPU.
+    let wait = prompt_poll_wait(
+        Some(4600),
+        None,
+        Duration::from_secs(3100),
+        Duration::from_secs(2100),
+        poll_interval,
+    );
+    assert_eq!(wait, Some(poll_interval));
+
+    // Fin de fenetre sub-seconde (100 us avant deadline) : plancher anti-spin 1 ms.
+    let subsec = prompt_poll_wait(
+        Some(1000),
+        None,
+        Duration::from_secs(999) + Duration::from_micros(999_900),
+        Duration::from_secs(500),
+        poll_interval,
+    );
+    assert_eq!(subsec, Some(Duration::from_millis(1)));
+
+    // Echeance absolue atteinte -> None.
+    assert_eq!(
+        prompt_poll_wait(
+            Some(1000),
+            None,
+            Duration::from_secs(1000),
+            Duration::from_secs(10),
+            poll_interval,
+        ),
+        None
+    );
+
+    // Echeance relative atteinte -> None.
+    assert_eq!(
+        prompt_poll_wait(
+            None,
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(500),
+            Duration::from_secs(60),
+            poll_interval,
+        ),
+        None
+    );
+
+    // Si deadline_at et timeout sont tous deux presents, la plus proche borne gagne.
+    assert_eq!(
+        prompt_poll_wait(
+            Some(2000),
+            Some(Duration::from_secs(10)),
+            Duration::from_secs(1000),
+            Duration::from_secs(10),
+            poll_interval,
+        ),
+        None
+    );
+}
+
+#[test]
+fn spec434_acp_prompt_does_not_busy_spin_in_second_half_of_deadline_window() {
+    use std::sync::atomic::AtomicUsize;
+
+    let script = r#"
+read initialize
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read session
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-434"}}'
+read prompt
+sleep 1.4
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-434","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reponse apres la moitie de la fenetre"}}}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+while read remaining; do :; done
+"#;
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock_calls_ref = Arc::clone(&clock_calls);
+    let clock = Arc::new(move || {
+        clock_calls_ref.fetch_add(1, Ordering::Relaxed);
+        SystemTime::now()
+    });
+    let mut transport = AcpTransport::spawn_with_clock_and_cancel_grace(
+        AcpOptions {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            queue_capacity: 2,
+            permissions: "allow".into(),
+            notify_timeout_secs: 60,
+            provider_observation: None,
+        },
+        clock,
+        CANCEL_GRACE,
+        Duration::from_millis(20),
+        None,
+    )
+    .unwrap();
+
+    // Fenetre deadline_at = now + 2 s : le script dort 1,4 s, donc les derniers
+    // ~400 ms se deroulent dans la seconde moitie de la fenetre (elapsed > remaining).
+    let now_secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut msg = message("msg-434-no-spin");
+    msg.deadline_at = Some(now_secs + 2);
+    transport.deliver(&msg).unwrap();
+
+    let wait_until = Instant::now() + Duration::from_secs(5);
+    let mut finished = None;
+    while Instant::now() < wait_until && finished.is_none() {
+        for event in transport.drain_events() {
+            if let AcpEvent::TurnFinished {
+                message, response, ..
+            } = event
+            {
+                finished = Some((message.id, response));
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    transport.shutdown();
+
+    let (message_id, response) = finished.expect("TurnFinished attendu");
+    assert_eq!(message_id, "msg-434-no-spin");
+    assert_eq!(response, "Reponse apres la moitie de la fenetre");
+    let calls = clock_calls.load(Ordering::Relaxed);
+    // Avec poll_interval=20 ms sur ~1,4 s, on attend ~70 iterations (<< 300).
+    // Avant le correctif, les 400 ms de la seconde moitie faisaient > 100 000 iterations.
+    assert!(
+        calls < 300,
+        "boucle serree detectee dans la seconde moitie de deadline_at : {calls} appels horloge"
+    );
+}

@@ -1705,6 +1705,46 @@ struct PromptRequestArgs<'a> {
     pub poll_interval: Duration,
 }
 
+/// Calcule le délai d'attente avant le prochain contrôle d'annulation/échéance.
+/// Retourne `None` dès que l'échéance absolue (`deadline_at`) ou relative (`timeout`)
+/// est atteinte ; sinon retourne toujours une durée bornée par `poll_interval` sans
+/// jamais soustraire `elapsed` une seconde fois à `deadline_at`, ni tomber à zéro.
+fn prompt_poll_wait(
+    deadline_at: Option<u64>,
+    timeout: Option<Duration>,
+    now_since_epoch: Duration,
+    elapsed: Duration,
+    poll_interval: Duration,
+) -> Option<Duration> {
+    let remaining_deadline = match deadline_at {
+        Some(deadline) => {
+            let deadline_dur = Duration::from_secs(deadline);
+            if now_since_epoch >= deadline_dur {
+                return None;
+            }
+            Some(deadline_dur.saturating_sub(now_since_epoch))
+        }
+        None => None,
+    };
+    let remaining_timeout = match timeout {
+        Some(limit) => {
+            if elapsed >= limit {
+                return None;
+            }
+            Some(limit.saturating_sub(elapsed))
+        }
+        None => None,
+    };
+    let remaining = match (remaining_deadline, remaining_timeout) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => CANCEL_POLL,
+    };
+    let min_sleep = Duration::from_millis(1).min(poll_interval);
+    Some(remaining.min(poll_interval).max(min_sleep))
+}
+
 fn prompt_request(args: PromptRequestArgs<'_>) -> Result<Value, TransportError> {
     let PromptRequestArgs {
         writer,
@@ -1757,12 +1797,17 @@ fn prompt_request(args: PromptRequestArgs<'_>) -> Result<Value, TransportError> 
     events.lock().recover_poison().push_back(dispatched);
     let started = std::time::Instant::now();
     loop {
-        let timed_out = deadline_at.is_some_and(|deadline| {
-            (clock)()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|now| now.as_secs() >= deadline)
-                .unwrap_or(false)
-        }) || timeout.is_some_and(|timeout| started.elapsed() >= timeout);
+        let now_since_epoch = (clock)()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let next_poll = prompt_poll_wait(
+            deadline_at,
+            timeout,
+            now_since_epoch,
+            started.elapsed(),
+            poll_interval,
+        );
+        let timed_out = next_poll.is_none();
         let cancellation_reason = cancellation.try_recv().ok().or_else(|| {
             timed_out.then(|| {
                 if frame_observed.load(Ordering::SeqCst) {
@@ -1793,18 +1838,7 @@ fn prompt_request(args: PromptRequestArgs<'_>) -> Result<Value, TransportError> 
             }
             return Err(TransportError::DeliveryFailed(reason));
         }
-        let remaining = deadline_at
-            .map(|deadline| {
-                let now = (clock)()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                Duration::from_secs(deadline.saturating_sub(now))
-            })
-            .or(timeout)
-            .map(|timeout| timeout.saturating_sub(started.elapsed()))
-            .unwrap_or(CANCEL_POLL);
-        let poll = remaining.min(poll_interval);
+        let poll = next_poll.expect("échéance déjà traitée");
         match receiver.recv_timeout(poll) {
             Ok(result) => {
                 completions.lock().recover_poison().remove(&key);
