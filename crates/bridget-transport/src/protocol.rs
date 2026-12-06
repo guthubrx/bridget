@@ -2085,6 +2085,46 @@ pub enum NativeDelegationRequest {
     ActivityGraphCancel {
         graph_id: String,
     },
+    /// Pilotage humain local du pont Kairn (etat, liaison 0600, test, deliaison ; Spec 324 Lot 4).
+    KairnBridge(KairnBridgeAction),
+}
+
+/// Operation de pilotage du pont Kairn (jeton masque en Debug).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum KairnBridgeAction {
+    Status,
+    Save {
+        base_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    Test {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    Unlink,
+}
+
+impl std::fmt::Debug for KairnBridgeAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status => f.write_str("KairnBridgeAction::Status"),
+            Self::Save { base_url, token } => f
+                .debug_struct("KairnBridgeAction::Save")
+                .field("base_url", base_url)
+                .field("token", &token.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Test { base_url, token } => f
+                .debug_struct("KairnBridgeAction::Test")
+                .field("base_url", base_url)
+                .field("token", &token.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Unlink => f.write_str("KairnBridgeAction::Unlink"),
+        }
+    }
 }
 
 /// Politique paramétrable de rétention et d'auto-agrégation multi-paliers façon Time Machine.

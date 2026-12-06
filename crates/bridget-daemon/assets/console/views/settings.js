@@ -32,6 +32,10 @@ export function renderSettingsView(ctx) {
     onUpdatesHostMode,
     onUpdatesCheck,
     onUpdatesInstall,
+    kairnTestResult,
+    onSaveKairn,
+    onTestKairn,
+    onUnlinkKairn,
   } = ctx;
   const root = document.getElementById("accountsRoot");
   const banner = document.getElementById("alertBanner");
@@ -325,12 +329,20 @@ export function renderSettingsView(ctx) {
   }
 
   let kairnHtml = "";
-  const kb = data.kairn_bridge;
-  if (kb && typeof kb === "object") {
+  const kb = data.kairn_bridge || { configured: false, presence_state: "disabled", taxonomy_status: "disabled" };
+  {
     const isCfg = Boolean(kb.configured);
     const pState = kb.presence_state || "disabled";
     const pillCls = !isCfg ? "muted" : (pState === "circuit_open" ? "warn" : "ok");
-    const pillTxt = !isCfg ? "○ Désactivé" : (pState === "circuit_open" ? "▲ Pause coupe-circuit" : "● Actif");
+    const pillTxt = !isCfg ? "○ Non relié" : (pState === "circuit_open" ? "▲ Pause coupe-circuit" : "● Relié");
+    const srcLabels = {
+      saved_config: "Enregistré sur le serveur Bridget (0600)",
+      env: "Configuré par variable d'environnement",
+      client_json: "Configuré via client.json",
+      unlinked: "Délié depuis la console",
+      none: "Facultatif · activable sans SSH",
+    };
+    const srcLabel = srcLabels[kb.config_source] || (isCfg ? "Pont actif" : "Facultatif · activable sans SSH");
     const taxoMap = {
       ready: `Prête (${Number(kb.taxonomy_families_count || 0)} familles)`,
       stale: `Cache conservé (${Number(kb.taxonomy_families_count || 0)} familles)`,
@@ -340,42 +352,63 @@ export function renderSettingsView(ctx) {
     const taxoLabel = taxoMap[kb.taxonomy_status] || String(kb.taxonomy_status || "Désactivée");
     const sent = Number(kb.presence_sent_count || 0);
     const errs = Number(kb.presence_error_count || 0);
-    const detailRows = isCfg
+    const lastSentTxt = kb.presence_last_sent_at ? formatTs(kb.presence_last_sent_at) : "Aucun envoi pour l'instant";
+    const lastErrHtml = kb.presence_last_error
+      ? `<div class="kairn-err-text">Dernière erreur (${esc(formatTs(kb.presence_last_error_at))}) : ${esc(kb.presence_last_error)}</div>`
+      : "";
+    const safeUrl = (kb.base_url && /^https?:\/\//i.test(kb.base_url)) ? kb.base_url : "";
+    const statusRowsHtml = isCfg
       ? `<div class="settings-list">
           <div class="setting-row">
-            <div><div class="row-label">Serveur Kairn</div><div class="row-sub">Lecture seule taxonomie et présence éphémère sortante (jamais de modification métier).</div></div>
-            <div class="mono row-detail">${esc(kb.base_url || "")}</div>
+            <div><div class="row-label">Serveur Kairn</div><div class="row-sub">Jeton API enregistré sur le serveur (jamais réaffiché en clair).</div></div>
+            <div class="row-detail mono">${safeUrl ? `<a class="kairn-link-url" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(safeUrl)}</a>` : esc(kb.base_url || "")}</div>
           </div>
           <div class="setting-row">
-            <div><div class="row-label">Cache taxonomie canonique</div><div class="row-sub">Dernière synchro : ${esc(formatTs(kb.taxonomy_fetched_at))}</div></div>
+            <div><div class="row-label">Présence et mini-graphe sortants</div><div class="row-sub">Dernier envoi réussi : ${esc(lastSentTxt)}</div>${lastErrHtml}</div>
+            <div class="row-detail mono">${sent > 0 ? `${sent} envoyé(s)` : "Prêt"}${errs > 0 ? ` · ${errs} erreur(s)` : ""}</div>
+          </div>
+          <div class="setting-row">
+            <div><div class="row-label">Taxonomie canonique</div><div class="row-sub">Dernière synchro : ${esc(formatTs(kb.taxonomy_fetched_at))}</div></div>
             <div class="row-detail">${esc(taxoLabel)}</div>
           </div>
-          <div class="setting-row">
-            <div><div class="row-label">Signaux de présence sortants</div><div class="row-sub">Émis en arrière-plan pour les graphes et tâches portant un <code>roadmap_ref</code>.</div></div>
-            <div class="row-detail mono">${sent} envoyé(s)${errs > 0 ? ` · ${errs} erreur(s)` : ""}</div>
-          </div>
         </div>`
-      : `<div class="settings-list">
-          <div class="setting-row">
-            <div><div class="row-label">Mode autonome</div><div class="row-sub">Bridget fonctionne sans Kairn. Le pont s'active automatiquement si <code>~/.config/roadmap/client.json</code> ou <code>ROADMAP_URL</code> + <code>ROADMAP_TOKEN</code> est présent.</div></div>
-            <div class="row-detail">Optionnel</div>
-          </div>
-        </div>`;
-    kairnHtml = isCfg
-      ? `<section class="settings-card">
-          <div class="machine-head">
-            <div class="machine-title">
-              <h2>Pont Kairn (couplage lâche)</h2>
-              <span class="machine-meta">Lecture seule · opt-in local</span>
-            </div>
-            <div class="badges"><span class="status-pill ${pillCls}"><span>${esc(pillTxt)}</span></span></div>
-          </div>
-          ${detailRows}
-        </section>`
-      : `<details class="arb-tiers kairn-settings-optin">
-          <summary><span>Pont Kairn (couplage lâche · optionnel)</span><span class="row-sub">Désactivé (mode autonome)</span></summary>
-          ${detailRows}
-        </details>`;
+      : "";
+    const testBannerHtml = kairnTestResult && kairnTestResult.message
+      ? `<div class="kairn-test-banner ${kairnTestResult.ok ? "ok" : "err"}" role="status">${kairnTestResult.ok ? "✓ " : "✕ "}${esc(kairnTestResult.message)}</div>`
+      : "";
+    const defaultUrl = kb.base_url || "https://roadmap.cartae.app";
+    const tokenPlaceholder = isCfg ? "Laisser vide pour conserver le jeton enregistré" : "rdm_...";
+    kairnHtml = `<section class="settings-card" id="kairnLinkCard">
+      <div class="machine-head">
+        <div class="machine-title">
+          <h2>Relier à Kairn</h2>
+          <span class="machine-meta">${esc(srcLabel)}</span>
+        </div>
+        <div class="badges"><span class="status-pill ${pillCls}"><span>${esc(pillTxt)}</span></span></div>
+      </div>
+      <p class="kairn-help">
+        Affiche l'activité et le mini-graphe Bridget en direct sur vos fiches Kairn. Créez un jeton d'API (<code>rdm_...</code>) dans Kairn (Paramètres -&gt; Bridget) puis enregistrez-le ici : le pont se recharge à chaud sans SSH.
+      </p>
+      ${statusRowsHtml}
+      <div class="kairn-link-form">
+        <div class="kairn-field">
+          <label for="kairnUrlInput">Adresse Kairn</label>
+          <input id="kairnUrlInput" class="kairn-input mono" type="url" value="${esc(defaultUrl)}" placeholder="https://roadmap.cartae.app" autocomplete="off" />
+        </div>
+        <div class="kairn-field">
+          <label for="kairnTokenInput">Jeton API Kairn</label>
+          <input id="kairnTokenInput" class="kairn-input mono" type="password" value="" placeholder="${esc(tokenPlaceholder)}" autocomplete="new-password" />
+        </div>
+      </div>
+      ${testBannerHtml}
+      <div class="settings-foot kairn-foot">
+        ${isCfg ? `<button class="btn danger" type="button" id="kairnUnlinkBtn">Délier</button>` : `<span></span>`}
+        <div class="kairn-foot-right">
+          <button class="btn" type="button" id="kairnTestBtn">Tester la connexion</button>
+          <button class="btn" type="button" id="kairnSaveBtn">${isCfg ? "Mettre à jour la liaison" : "Relier à Kairn"}</button>
+        </div>
+      </div>
+    </section>`;
   }
 
   root.innerHTML = appearanceHtml + fleetUpdatesHtml + autoHtml + kairnHtml + maintHtml + routingHtml + macHelpHtml;
@@ -418,6 +451,27 @@ export function renderSettingsView(ctx) {
     });
   };
   document.getElementById("syncFleetBtn").onclick = () => onSyncFleet();
+
+  const kairnSaveBtn = document.getElementById("kairnSaveBtn");
+  if (kairnSaveBtn && onSaveKairn) {
+    kairnSaveBtn.onclick = () => {
+      const base_url = (document.getElementById("kairnUrlInput").value || "").trim();
+      const rawTok = (document.getElementById("kairnTokenInput").value || "").trim();
+      onSaveKairn({ base_url, token: rawTok || null });
+    };
+  }
+  const kairnTestBtn = document.getElementById("kairnTestBtn");
+  if (kairnTestBtn && onTestKairn) {
+    kairnTestBtn.onclick = () => {
+      const base_url = (document.getElementById("kairnUrlInput").value || "").trim();
+      const rawTok = (document.getElementById("kairnTokenInput").value || "").trim();
+      onTestKairn({ base_url: base_url || null, token: rawTok || null });
+    };
+  }
+  const kairnUnlinkBtn = document.getElementById("kairnUnlinkBtn");
+  if (kairnUnlinkBtn && onUnlinkKairn) {
+    kairnUnlinkBtn.onclick = () => onUnlinkKairn();
+  }
 
   const globalBtn = document.getElementById("toggleGlobalRouting");
   if (globalBtn && rp) {

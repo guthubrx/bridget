@@ -997,6 +997,7 @@ async fn route_api_status(State(state): State<ConsoleState>, headers: HeaderMap)
     }
     let registry = state.registry_override.clone();
     let attested = state.attested_default_registry.clone();
+    let state_for_bridge = state.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<ConsoleStatusResponse, String> {
         let fleet: FleetAuthStatus = collect_fleet_status(registry.as_deref())?;
         let known_machines = if fleet.known_machines.is_empty() {
@@ -1025,15 +1026,17 @@ async fn route_api_status(State(state): State<ConsoleState>, headers: HeaderMap)
                 }
             })
             .collect();
+        let kairn_bridge =
+            crate::console_activity::fetch_daemon_kairn_bridge_status(&state_for_bridge);
         Ok(ConsoleStatusResponse {
             local_machine: fleet.local_machine,
             checked_at: fleet.checked_at,
             machines: fleet.machines,
             known_machines,
             connections,
-            kairn_configured: crate::kairn_bridge::is_kairn_configured(),
+            kairn_configured: kairn_bridge.configured,
             kairn_taxonomy: crate::kairn_bridge::taxonomy_snapshot_nonblocking(),
-            kairn_bridge: crate::kairn_bridge::bridge_status_nonblocking(),
+            kairn_bridge,
         })
     })
     .await;
@@ -1485,6 +1488,18 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route(
             "/api/settings/routing/apply",
             post(crate::console_admin::route_api_routing_apply),
+        )
+        .route(
+            "/api/settings/kairn",
+            post(crate::console_admin::route_api_settings_kairn_save),
+        )
+        .route(
+            "/api/settings/kairn/test",
+            post(crate::console_admin::route_api_settings_kairn_test),
+        )
+        .route(
+            "/api/settings/kairn/unlink",
+            post(crate::console_admin::route_api_settings_kairn_unlink),
         )
         .route(
             "/api/machines",
