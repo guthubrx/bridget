@@ -143,6 +143,60 @@ class PostDeliveryTests(unittest.TestCase):
         )
         self.assertIsNotNone(empty["reminder"])
 
+    def test_compact_project_packs_repacks_when_threshold_reached_losslessly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "source"
+            src.mkdir()
+            _git(src, "init", "-b", "main")
+            (src / "blob.bin").write_bytes(b"ABCD" * 4096)
+            _git(src, "add", "blob.bin")
+            _git(src, "commit", "-m", "initial")
+
+            projects_dir = base / "bridget-projects"
+            repo = projects_dir / "auto-demo" / "repository"
+            repo.parent.mkdir(parents=True)
+            _git(projects_dir / "auto-demo", "clone", str(src), str(repo))
+
+            detached_sha = None
+            for idx in range(4):
+                (src / "step.txt").write_text(f"step-{idx}\n", encoding="utf-8")
+                _git(src, "add", "step.txt")
+                _git(src, "commit", "-m", f"step {idx}")
+                bundle = base / f"step-{idx}.bundle"
+                _git(src, "bundle", "create", str(bundle), "HEAD")
+                _git(
+                    repo,
+                    "-c",
+                    "gc.auto=0",
+                    "-c",
+                    "maintenance.auto=false",
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    str(bundle),
+                    "HEAD",
+                )
+                if idx == 1:
+                    detached_sha = _git(src, "rev-parse", "HEAD")
+
+            pack_dir = repo / ".git" / "objects" / "pack"
+            packs_before = list(pack_dir.glob("*.pack"))
+            self.assertGreaterEqual(len(packs_before), 4)
+
+            dry = post_delivery.compact_project_packs_in_dir(projects_dir, threshold=4, dry_run=True)
+            self.assertEqual(len(dry["compacted"]), 1)
+            self.assertEqual(dry["compacted"][0]["status"], "dry_run")
+            self.assertEqual(len(list(pack_dir.glob("*.pack"))), len(packs_before))
+
+            res = post_delivery.compact_project_packs_in_dir(projects_dir, threshold=4, dry_run=False)
+            self.assertEqual(len(res["compacted"]), 1)
+            self.assertEqual(res["compacted"][0]["status"], "compacted")
+            self.assertLessEqual(res["compacted"][0]["packs_after"], 1)
+            # Commit non reference toujours intact (repack -A -d sans perte).
+            assert detached_sha is not None
+            self.assertEqual(_git(repo, "cat-file", "-t", detached_sha), "commit")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@ from typing import Any
 
 
 DEFAULT_KEEP_DB_BACKUPS = 3
+DEFAULT_PACK_COMPACT_THRESHOLD = 12
 DEFAULT_MASTER = "cartae"
 DEFAULT_MASTER_REPO = "/home/moi/10.Scripts/64.bridget"
 
@@ -380,6 +381,142 @@ print(json.dumps({{"kept": [p.name for p in kept], "removed": removed, "freed_by
     return data
 
 
+def compact_project_packs_in_dir(
+    projects_dir: Path,
+    threshold: int = DEFAULT_PACK_COMPACT_THRESHOLD,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Compacte sans perte (`git repack -A -d -q`) les dépôts gérés qui dépassent `threshold` packs."""
+    threshold = max(2, threshold)
+    compacted: list[dict[str, Any]] = []
+    freed = 0
+    if not projects_dir.is_dir():
+        return {"compacted": [], "freed_bytes": 0, "freed_human": format_bytes(0)}
+    for project in sorted(projects_dir.iterdir()):
+        if not project.is_dir() or project.is_symlink():
+            continue
+        for rel_repo, rel_pack in (
+            (Path("repository"), Path("repository/.git/objects/pack")),
+            (Path("mirror.git"), Path("mirror.git/objects/pack")),
+        ):
+            repo_dir = project / rel_repo
+            pack_dir = project / rel_pack
+            if not repo_dir.is_dir() or repo_dir.is_symlink() or not pack_dir.is_dir() or pack_dir.is_symlink():
+                continue
+            packs = [p for p in pack_dir.iterdir() if p.is_file() and p.name.endswith(".pack")]
+            if len(packs) < threshold:
+                continue
+            before = dir_size_bytes(pack_dir)
+            entry: dict[str, Any] = {
+                "repo": str(repo_dir),
+                "packs_before": len(packs),
+                "bytes_before": before,
+            }
+            if dry_run:
+                entry["status"] = "dry_run"
+                compacted.append(entry)
+                continue
+            res = run_cmd(
+                [
+                    "git",
+                    "-c",
+                    "gc.auto=0",
+                    "-c",
+                    "maintenance.auto=false",
+                    "-C",
+                    str(repo_dir),
+                    "repack",
+                    "-A",
+                    "-d",
+                    "-q",
+                ],
+                timeout=120,
+            )
+            after = dir_size_bytes(pack_dir)
+            packs_after = len([p for p in pack_dir.iterdir() if p.is_file() and p.name.endswith(".pack")])
+            delta = max(0, before - after)
+            entry["status"] = "compacted" if res.returncode == 0 else "error"
+            entry["packs_after"] = packs_after
+            entry["bytes_after"] = after
+            entry["freed_bytes"] = delta
+            if res.returncode != 0:
+                entry["error"] = (res.stderr or res.stdout).strip()
+            freed += delta
+            compacted.append(entry)
+    return {
+        "compacted": compacted,
+        "freed_bytes": freed,
+        "freed_human": format_bytes(freed),
+    }
+
+
+def compact_master_project_packs(
+    master_ssh: str,
+    *,
+    threshold: int = DEFAULT_PACK_COMPACT_THRESHOLD,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    threshold = max(2, threshold)
+    py_script = f"""
+import json, subprocess
+from pathlib import Path
+projects_dir = Path.home() / ".local" / "share" / "bridget-projects"
+threshold = {threshold}
+dry_run = {bool(dry_run)!r}
+compacted = []
+freed = 0
+def pack_bytes(d):
+    return sum(p.stat().st_size for p in d.iterdir() if p.is_file())
+if projects_dir.is_dir():
+    for project in sorted(projects_dir.iterdir()):
+        if not project.is_dir() or project.is_symlink():
+            continue
+        for rel_repo, rel_pack in (("repository", "repository/.git/objects/pack"), ("mirror.git", "mirror.git/objects/pack")):
+            repo_dir = project / rel_repo
+            pack_dir = project / rel_pack
+            if not repo_dir.is_dir() or repo_dir.is_symlink() or not pack_dir.is_dir() or pack_dir.is_symlink():
+                continue
+            packs = [p for p in pack_dir.iterdir() if p.is_file() and p.name.endswith(".pack")]
+            if len(packs) < threshold:
+                continue
+            before = pack_bytes(pack_dir)
+            entry = {{"repo": str(repo_dir), "packs_before": len(packs), "bytes_before": before}}
+            if dry_run:
+                entry["status"] = "dry_run"
+                compacted.append(entry)
+                continue
+            res = subprocess.run(
+                ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", str(repo_dir), "repack", "-A", "-d", "-q"],
+                capture_output=True, text=True, timeout=120
+            )
+            after = pack_bytes(pack_dir)
+            packs_after = len([p for p in pack_dir.iterdir() if p.is_file() and p.name.endswith(".pack")])
+            delta = max(0, before - after)
+            entry["status"] = "compacted" if res.returncode == 0 else "error"
+            entry["packs_after"] = packs_after
+            entry["bytes_after"] = after
+            entry["freed_bytes"] = delta
+            freed += delta
+            compacted.append(entry)
+print(json.dumps({{"compacted": compacted, "freed_bytes": freed}}))
+"""
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", master_ssh, "python3", "-"],
+        input=py_script,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if res.returncode != 0:
+        return {"host": master_ssh, "status": "error", "error": (res.stderr or res.stdout).strip(), "freed_bytes": 0}
+    data = json.loads(res.stdout.strip())
+    data["host"] = master_ssh
+    data["status"] = "dry_run" if dry_run else "ok"
+    data["freed_human"] = format_bytes(int(data.get("freed_bytes", 0)))
+    return data
+
+
 def clean_local_reproducible_caches(
     repo_root: Path,
     *,
@@ -558,6 +695,11 @@ def run_post_delivery(
         if master_ssh
         else None
     )
+    master_project_packs = (
+        compact_master_project_packs(master_ssh, dry_run=dry_run)
+        if master_ssh
+        else None
+    )
     notifications = send_notifications(
         waiting_agents=waiting_agents or [],
         info_agents=info_agents or [],
@@ -566,8 +708,10 @@ def run_post_delivery(
         no_notify_needed=no_notify_needed,
         dry_run=dry_run,
     )
-    total_freed = int(local_cleanup.get("freed_bytes", 0)) + int(
-        (master_backups or {}).get("freed_bytes", 0)
+    total_freed = (
+        int(local_cleanup.get("freed_bytes", 0))
+        + int((master_backups or {}).get("freed_bytes", 0))
+        + int((master_project_packs or {}).get("freed_bytes", 0))
     )
     return {
         "build_name": build_name,
@@ -576,6 +720,7 @@ def run_post_delivery(
         "git_master": master_git,
         "cleanup_local": local_cleanup,
         "cleanup_master_db_backups": master_backups,
+        "cleanup_master_project_packs": master_project_packs,
         "total_freed_bytes": total_freed,
         "total_freed_human": format_bytes(total_freed),
         "notifications": notifications,
