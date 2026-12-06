@@ -4290,6 +4290,11 @@ fn admit_auto_routing_with_producer(
     if request.request_id.is_empty() || request.request_id.len() > 128 {
         return Err("auto_admission_invalid:request_id_invalid".into());
     }
+    if let Some(ref rref) = request.roadmap_ref
+        && rref.validate().is_err()
+    {
+        return Err("auto_admission_invalid:roadmap_ref_invalid".into());
+    }
     if canonical.len() > crate::delegation::MAX_AUTO_ADMISSION_CANONICAL_BYTES {
         return Err("auto_admission_invalid:canonical_too_large".into());
     }
@@ -7812,6 +7817,9 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         "mailbox":mailbox});
     if let Some(warned_at) = task.pre_timeout_warned_at {
         view["pre_timeout_warned_at"] = json!(warned_at);
+    }
+    if let Some(ref rref) = task.roadmap_ref {
+        view["roadmap_ref"] = json!(rref);
     }
     let brief_ref_warnings =
         cross_host_brief_file_warnings(brief, task.remote_placement.as_ref());
@@ -13669,11 +13677,12 @@ fn admit_delegate(
             }
             None => (owner.clone(), None),
         };
-        let service_tier = auto_receipt
+        let auto_v2 = auto_receipt
             .filter(|receipt| receipt.metadata_version == 2)
             .map(recovered_routing_request)
-            .transpose()?
-            .and_then(|auto| auto.service_tier);
+            .transpose()?;
+        let service_tier = auto_v2.as_ref().and_then(|auto| auto.service_tier.clone());
+        let roadmap_ref = auto_v2.and_then(|auto| auto.roadmap_ref);
         // Une preuve fraîche, déjà vérifiée par le port natif, autorise cette
         // mission seulement. Le marqueur ne provient jamais du canon appelant.
         let admission_authority_version = attested
@@ -13686,6 +13695,7 @@ fn admit_delegate(
             .map(|_| 1);
         let record = Task {
             service_tier,
+            roadmap_ref,
             admission_authority_version,
             remote_prepared: false,
             commit_view_prepare: None,
@@ -17765,6 +17775,95 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     super::native_child_requests::tick(state);
     // Avancement autonome des graphes de missions (DAG) sans ronde de garde.
     super::native_graphs::tick(state);
+    if crate::kairn_bridge::is_kairn_configured() {
+        static ACTIVE_STANDALONE_PRESENCE: std::sync::LazyLock<
+            Mutex<std::collections::HashMap<String, (String, String, String)>>,
+        > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+        let now = unix_timestamp();
+        let mut current_ids = std::collections::HashSet::<String>::new();
+        let mut task_presence: Vec<crate::kairn_bridge::KairnPresenceEvent> = {
+            let st = state.lock().recover_poison();
+            st.delegation_store
+                .pending()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|task| {
+                    let rref = task.roadmap_ref.as_ref()?;
+                    // Les sous-taches d'un graphe sont emises par native_graphs::tick (avec graph_id + convergence).
+                    if st
+                        .delegation_store
+                        .task_graph_link(&task.task_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    let state_str = if task.terminal() {
+                        "finished"
+                    } else if matches!(task.state.as_str(), "queued" | "starting") {
+                        "starting"
+                    } else {
+                        "running"
+                    };
+                    if !task.terminal() {
+                        current_ids.insert(task.task_id.clone());
+                    }
+                    Some(crate::kairn_bridge::KairnPresenceEvent {
+                        project_id: rref.project_id.clone(),
+                        item_id: rref.item_id.clone(),
+                        state: state_str.into(),
+                        phase: Some(task.state.clone()),
+                        iteration: Some(task.round_no()),
+                        max_iterations: Some(crate::delegation::MAX_TASK_ROUNDS),
+                        agent_id: task.owner.clone(),
+                        graph_id: None,
+                        task_id: Some(task.task_id.clone()),
+                        console_url: None,
+                        observed_at: now,
+                    })
+                })
+                .collect()
+        };
+        {
+            let mut tracked = ACTIVE_STANDALONE_PRESENCE.lock().recover_poison();
+            for ev in &task_presence {
+                if ev.state != "finished"
+                    && let Some(ref tid) = ev.task_id
+                {
+                    tracked.insert(
+                        tid.clone(),
+                        (ev.project_id.clone(), ev.item_id.clone(), ev.agent_id.clone()),
+                    );
+                }
+            }
+            let finished_ids: Vec<String> = tracked
+                .keys()
+                .filter(|tid| !current_ids.contains(*tid))
+                .cloned()
+                .collect();
+            for tid in finished_ids {
+                if let Some((project_id, item_id, agent_id)) = tracked.remove(&tid) {
+                    task_presence.push(crate::kairn_bridge::KairnPresenceEvent {
+                        project_id,
+                        item_id,
+                        state: "finished".into(),
+                        phase: None,
+                        iteration: None,
+                        max_iterations: None,
+                        agent_id,
+                        graph_id: None,
+                        task_id: Some(tid),
+                        console_url: None,
+                        observed_at: now,
+                    });
+                }
+            }
+        }
+        for ev in task_presence {
+            crate::kairn_bridge::emit_presence(ev);
+        }
+    }
     let mut controls = Vec::new();
     let mut cancellations = Vec::new();
     let mut cleanups = Vec::new();

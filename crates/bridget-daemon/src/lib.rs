@@ -41,6 +41,7 @@ pub mod host_resources;
 pub mod human_inbox;
 pub mod idempotency;
 pub mod identity_migration;
+pub(crate) mod kairn_bridge;
 pub mod ledger;
 pub mod lifecycle;
 pub mod managed_process;

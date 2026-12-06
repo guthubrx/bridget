@@ -841,3 +841,27 @@ html[data-embed="drawer"] .main-inner { padding: 8px 10px 14px; max-width: none;
 html[data-embed="drawer"] .b3-grid { grid-template-columns: 1fr; gap: 10px; }
 html[data-embed="drawer"] .b3-rail { max-height: 44vh; }
 html[data-embed="drawer"] .s2a-pop-grid { grid-template-columns: 1fr; }
+
+/* Pont Kairn (Spec 323) : badge et lien sobre */
+.kairn-ref-link {
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.kairn-ref-badge {
+  font-size: 11px;
+  background: var(--surface-alt, rgba(128, 128, 128, 0.12));
+  color: var(--text-muted, inherit);
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+  border-radius: 4px;
+  padding: 2px 6px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.act-kairn-row {
+  display: flex;
+  margin-top: 3px;
+}

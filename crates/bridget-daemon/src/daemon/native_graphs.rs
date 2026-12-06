@@ -2456,6 +2456,9 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
     if let Some(ref receipt) = graph.handoff_receipt {
         view["handoff_receipt"] = json!(receipt);
     }
+    if let Some(ref rref) = graph.roadmap_ref {
+        view["roadmap_ref"] = json!(rref);
+    }
     view
 }
 
@@ -2860,11 +2863,33 @@ pub(super) fn handle_submit(
             }
         }
 
+        if let Some(ref rref) = request.roadmap_ref
+            && let Err(msg) = rref.validate()
+        {
+            return graph_failure("invalid_roadmap_ref", msg);
+        }
+        for s in &request.steps {
+            if let Some(ref rref) = s.roadmap_ref
+                && let Err(msg) = rref.validate()
+            {
+                return graph_failure("invalid_roadmap_ref", msg);
+            }
+            if let Some(ref rref) = s.delegation.roadmap_ref
+                && let Err(msg) = rref.validate()
+            {
+                return graph_failure("invalid_roadmap_ref", msg);
+            }
+        }
+
         let steps: Vec<NativeGraphStepRecord> = request
             .steps
             .iter()
             .map(|s| {
                 let mut delegation = s.delegation.clone();
+                if delegation.roadmap_ref.is_none() {
+                    delegation.roadmap_ref =
+                        s.roadmap_ref.clone().or_else(|| request.roadmap_ref.clone());
+                }
                 pin_worktree_base_ref(&mut delegation);
                 delegation.request_id = if s.convergence.is_some() {
                     convergence_step_request_id(&request.request_id, &s.step_id, 0, 1, "produce")
@@ -2968,6 +2993,7 @@ pub(super) fn handle_submit(
             owner_instance: instance,
             request_id: request.request_id.clone(),
             title: request.title.clone(),
+            roadmap_ref: request.roadmap_ref.clone(),
             bridget_build_id: crate::build_info::BUILD_ID.to_string(),
             on_failure: request.on_failure,
             notify_policy: request.notify_policy,
@@ -3820,6 +3846,17 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
             let iterations_used = (cs.iterations.len() as u32)
                 .max(u32::from(cs.current_iteration))
                 .min(u32::from(MAX_TOTAL_CONVERGENCE_ITERATIONS));
+            let effective_roadmap = step
+                .delegation
+                .roadmap_ref
+                .as_ref()
+                .or(graph.roadmap_ref.as_ref());
+            let roadmap_project = effective_roadmap
+                .map(|r| r.project_id.clone())
+                .unwrap_or_default();
+            let roadmap_item = effective_roadmap
+                .map(|r| r.item_id.clone())
+                .unwrap_or_default();
             let gate_configured = step.convergence.as_ref().is_some_and(|c| c.gate.is_some());
             rows.push(ConvergenceMetricRawRow {
                 graph_id: graph.graph_id.clone(),
@@ -3849,11 +3886,24 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
                 cache_read_input_tokens: usage.cache_read_input_tokens,
                 blackboard_reads: step.blackboard_reads_injected,
                 blackboard_writes: step.blackboard_writes_applied,
+                roadmap_project,
+                roadmap_item,
                 finished_at: finished,
             });
             cs.metrics_recorded = true;
             step.metrics_recorded = true;
         } else {
+            let effective_roadmap = step
+                .delegation
+                .roadmap_ref
+                .as_ref()
+                .or(graph.roadmap_ref.as_ref());
+            let roadmap_project = effective_roadmap
+                .map(|r| r.project_id.clone())
+                .unwrap_or_default();
+            let roadmap_item = effective_roadmap
+                .map(|r| r.item_id.clone())
+                .unwrap_or_default();
             let outcome = if step
                 .error
                 .as_deref()
@@ -3891,6 +3941,8 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
                 cache_read_input_tokens: usage.cache_read_input_tokens,
                 blackboard_reads: step.blackboard_reads_injected,
                 blackboard_writes: step.blackboard_writes_applied,
+                roadmap_project,
+                roadmap_item,
                 finished_at: finished,
             });
             step.metrics_recorded = true;
@@ -4075,6 +4127,11 @@ pub(super) fn handle_cancel(
         let st = state.lock().recover_poison();
         persist_graph_with_pending_metrics(&st, &mut graph, done_at);
     }
+    if crate::kairn_bridge::is_kairn_configured() {
+        for ev in build_graph_presence_events(&graph, done_at) {
+            crate::kairn_bridge::emit_presence(ev);
+        }
+    }
     graph_view(&graph)
 }
 
@@ -4111,6 +4168,11 @@ pub(super) fn handle_activity_graph_cancel(
     {
         let st = state.lock().recover_poison();
         persist_graph_with_pending_metrics(&st, &mut graph, done_at);
+    }
+    if crate::kairn_bridge::is_kairn_configured() {
+        for ev in build_graph_presence_events(&graph, done_at) {
+            crate::kairn_bridge::emit_presence(ev);
+        }
     }
     let mut view = graph_view(&graph);
     if let Some(obj) = view.as_object_mut() {
@@ -4389,7 +4451,8 @@ fn graph_summary_item(graph: &NativeGraphRecord) -> Value {
             "fallback_recovered": fallback_recovered,
             "tier_escalated": tier_escalated,
             "has_budget": graph.budget.is_some(),
-        }
+        },
+        "roadmap_ref": graph.roadmap_ref,
     })
 }
 
@@ -4429,7 +4492,8 @@ fn task_summary_item(task: &crate::delegation::Task) -> Value {
             "fallback_recovered": false,
             "tier_escalated": false,
             "has_budget": false,
-        }
+        },
+        "roadmap_ref": task.roadmap_ref,
     })
 }
 
@@ -5231,6 +5295,7 @@ pub(super) fn handle_activity_detail(
                     "map": step.map_state,
                     "exit_conditions": exit_conditions,
                     "usage": step_usage,
+                    "roadmap_ref": step.delegation.roadmap_ref.as_ref().or(graph.roadmap_ref.as_ref()),
                     "started_at": step.started_at,
                     "finished_at": step.finished_at,
                 }));
@@ -5337,6 +5402,7 @@ pub(super) fn handle_activity_detail(
                     "owner": task.owner,
                     "parent_task_id": task.parent_task_id,
                     "graph_link": graph_link,
+                    "roadmap_ref": task.roadmap_ref,
                     "engine": engine,
                     "model": model,
                     "service_tier": task.service_tier,
@@ -7224,10 +7290,96 @@ enum GraphLaunchJob {
 
 /// Appelé à chaque cadence du daemon (`native_delegation::tick`).
 /// Coût quasi nul quand aucun graphe n'est actif.
+fn build_graph_presence_events(
+    graph: &NativeGraphRecord,
+    now: i64,
+) -> Vec<crate::kairn_bridge::KairnPresenceEvent> {
+    let mut events = Vec::new();
+    let mut seen_keys = std::collections::BTreeSet::<(String, String)>::new();
+    let console_url = Some(graph_console_url(&graph.graph_id));
+    let active_step = graph
+        .steps
+        .iter()
+        .find(|s| matches!(s.state.as_str(), "running" | "launching"));
+
+    let derive_state = |step: Option<&NativeGraphStepRecord>| -> (String, Option<String>, Option<u32>, Option<u32>) {
+        if graph.state != "running" {
+            return ("finished".into(), None, None, None);
+        }
+        if let Some(s) = step {
+            if let Some(cs) = s.convergence_state.as_ref() {
+                return (
+                    "converging".into(),
+                    Some(cs.phase.clone()),
+                    Some(u32::from(cs.current_iteration)),
+                    Some(u32::from(cs.total_max_iterations.max(cs.max_iterations))),
+                );
+            }
+            if s.state == "launching" {
+                return ("starting".into(), Some("launching".into()), None, None);
+            }
+            return ("running".into(), Some(s.step_id.clone()), None, None);
+        }
+        ("running".into(), None, None, None)
+    };
+
+    if let Some(ref rref) = graph.roadmap_ref {
+        let key = (rref.project_id.clone(), rref.item_id.clone());
+        if seen_keys.insert(key) {
+            let (state, phase, iteration, max_iterations) = derive_state(active_step);
+            events.push(crate::kairn_bridge::KairnPresenceEvent {
+                project_id: rref.project_id.clone(),
+                item_id: rref.item_id.clone(),
+                state,
+                phase,
+                iteration,
+                max_iterations,
+                agent_id: graph.owner.clone(),
+                graph_id: Some(graph.graph_id.clone()),
+                task_id: active_step.and_then(|s| s.task_id.clone()),
+                console_url: console_url.clone(),
+                observed_at: now,
+            });
+        }
+    }
+
+    for step in &graph.steps {
+        let Some(ref rref) = step.delegation.roadmap_ref else {
+            continue;
+        };
+        let key = (rref.project_id.clone(), rref.item_id.clone());
+        if !seen_keys.insert(key) {
+            continue;
+        }
+        let step_state = if graph.state != "running" || step_is_terminal(&step.state) {
+            ("finished".into(), None, None, None)
+        } else if matches!(step.state.as_str(), "running" | "launching") {
+            derive_state(Some(step))
+        } else {
+            continue;
+        };
+        events.push(crate::kairn_bridge::KairnPresenceEvent {
+            project_id: rref.project_id.clone(),
+            item_id: rref.item_id.clone(),
+            state: step_state.0,
+            phase: step_state.1,
+            iteration: step_state.2,
+            max_iterations: step_state.3,
+            agent_id: graph.owner.clone(),
+            graph_id: Some(graph.graph_id.clone()),
+            task_id: step.task_id.clone(),
+            console_url: console_url.clone(),
+            observed_at: now,
+        });
+    }
+    events
+}
+
 pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     let mut launches: Vec<GraphLaunchJob> = Vec::new();
     let mut cancellations: Vec<(NativeGraphRecord, String)> = Vec::new();
     let mut controls = Vec::new();
+    let mut presence_events = Vec::new();
 
     {
         let mut st = state.lock().recover_poison();
@@ -8519,7 +8671,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 graph.updated_at = now;
                 persist_graph_with_pending_metrics(&st, &mut graph, now);
             }
+            if crate::kairn_bridge::is_kairn_configured() {
+                presence_events.extend(build_graph_presence_events(&graph, now));
+            }
         }
+    }
+
+    for ev in presence_events {
+        crate::kairn_bridge::emit_presence(ev);
     }
 
     if !controls.is_empty() {
@@ -9744,6 +9903,7 @@ mod tests {
             child_requests: None,
             urgent: None,
             deliverable: None,
+            roadmap_ref: None,
             quota_fallback_authorized: None,
             resume_on_limit: None,
             agent_type: None,
@@ -9761,6 +9921,7 @@ mod tests {
             model_tier: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
+            roadmap_ref: None,
             delegation: sample_auto(task),
             convergence: None,
             map: None,
@@ -9772,6 +9933,7 @@ mod tests {
         let req = DelegateGraphRequest {
             request_id: "dag-1".into(),
             title: Some("Build puis tests parallèles puis synthèse".into()),
+            roadmap_ref: None,
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
@@ -9795,6 +9957,7 @@ mod tests {
             owner_instance: "inst-1".into(),
             request_id: "dag-1".into(),
             title: req.title.clone(),
+            roadmap_ref: None,
             bridget_build_id: String::new(),
             on_failure: req.on_failure,
             notify_policy: req.notify_policy,
@@ -9870,6 +10033,7 @@ mod tests {
         let cycle = DelegateGraphRequest {
             request_id: "dag-cycle".into(),
             title: None,
+            roadmap_ref: None,
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
@@ -9885,6 +10049,7 @@ mod tests {
         let unknown = DelegateGraphRequest {
             request_id: "dag-unknown".into(),
             title: None,
+            roadmap_ref: None,
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
@@ -9903,6 +10068,7 @@ mod tests {
             owner_instance: "inst-1".into(),
             request_id: "req-fail".into(),
             title: None,
+            roadmap_ref: None,
             bridget_build_id: String::new(),
             on_failure: policy,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -10067,6 +10233,7 @@ mod tests {
             owner_instance: "inst-a".into(),
             request_id: "req-sql-1".into(),
             title: Some("Pipeline".into()),
+            roadmap_ref: None,
             bridget_build_id: String::new(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -10119,6 +10286,7 @@ mod tests {
         let req = DelegateGraphRequest {
             request_id: "conv-bad-min".into(),
             title: None,
+            roadmap_ref: None,
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
@@ -10447,6 +10615,7 @@ mod tests {
             communication_project: None,
             attested_permissions: None,
             title: Some("A->B(conv)->D".into()),
+            roadmap_ref: None,
             bridget_build_id: String::new(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -10806,6 +10975,7 @@ mod tests {
         let bad_cancel_req = DelegateGraphRequest {
             request_id: "r-fb-cancel".into(),
             title: None,
+            roadmap_ref: None,
             on_failure: GraphFailurePolicy::CancelGraph,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
@@ -10821,6 +10991,7 @@ mod tests {
         let bad_cancelled_req = DelegateGraphRequest {
             request_id: "r-fb-cancelled".into(),
             title: None,
+            roadmap_ref: None,
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
@@ -10845,6 +11016,7 @@ mod tests {
             }),
             attested_permissions: None,
             title: None,
+            roadmap_ref: None,
             bridget_build_id: String::new(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -11129,6 +11301,7 @@ mod tests {
             owner_instance: "i".into(),
             request_id: "r-budget".into(),
             title: None,
+            roadmap_ref: None,
             bridget_build_id: "build316".into(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -11271,6 +11444,7 @@ mod tests {
         let req_both = DelegateGraphRequest {
             request_id: "map-conv-conflict".into(),
             title: None,
+            roadmap_ref: None,
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
@@ -11294,6 +11468,7 @@ mod tests {
             validate_and_order_graph(&DelegateGraphRequest {
                 request_id: "map-min".into(),
                 title: None,
+                roadmap_ref: None,
                 on_failure: GraphFailurePolicy::StopDependents,
                 notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
                 budget: None,
@@ -11351,6 +11526,7 @@ mod tests {
             owner_instance: "i".into(),
             request_id: "r-map".into(),
             title: None,
+            roadmap_ref: None,
             bridget_build_id: "build317".into(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -11500,6 +11676,7 @@ mod tests {
             validate_and_order_graph(&DelegateGraphRequest {
                 request_id: "map-shared-bad".into(),
                 title: None,
+                roadmap_ref: None,
                 on_failure: GraphFailurePolicy::StopDependents,
                 notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
                 budget: None,
@@ -11763,6 +11940,7 @@ mod tests {
             owner_instance: "instance-1".into(),
             request_id: "req-g1".into(),
             title: Some("Graphe actif <script>x</script>".into()),
+            roadmap_ref: None,
             bridget_build_id: "build-test".into(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -12328,6 +12506,7 @@ mod tests {
         let mk_req = |rid: &str, step| DelegateGraphRequest {
             request_id: rid.into(),
             title: None,
+            roadmap_ref: None,
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
@@ -12722,6 +12901,7 @@ mod tests {
             owner_instance: "inst-1".into(),
             request_id: "req-h1".into(),
             title: Some("Lot 2D".into()),
+            roadmap_ref: None,
             bridget_build_id: "test-build".into(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -12847,6 +13027,7 @@ mod tests {
         let req = DelegateGraphRequest {
             request_id: "g-chain-ok".into(),
             title: Some("Chaînage A -> B -> C".into()),
+            roadmap_ref: None,
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
             budget: None,
@@ -13493,6 +13674,7 @@ mod tests {
             owner_instance: "inst-1".to_string(),
             request_id: format!("req-{gid}"),
             title: Some(title.to_string()),
+            roadmap_ref: None,
             bridget_build_id: "test".to_string(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -13650,6 +13832,7 @@ mod tests {
             owner_instance: "inst-parix".into(),
             request_id: "graph-cite-agents-cycle2".into(),
             title: None,
+            roadmap_ref: None,
             bridget_build_id: String::new(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -14224,6 +14407,7 @@ mod tests {
             owner_instance: "inst-owner".into(),
             request_id: "req-graph-restart".into(),
             title: None,
+            roadmap_ref: None,
             bridget_build_id: "test-build".into(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -14509,6 +14693,7 @@ mod tests {
             owner_instance: "inst-owner".into(),
             request_id: "req-graph-stalled".into(),
             title: None,
+            roadmap_ref: None,
             bridget_build_id: "test-build".into(),
             on_failure: GraphFailurePolicy::StopDependents,
             notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
@@ -14566,5 +14751,158 @@ mod tests {
         assert!(!cancels.contains(&"t-relaunched".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec323_roadmap_ref_graph_view_and_presence_events() {
+        let graph_ref = bridget_transport::protocol::RoadmapRef {
+            project_id: "bridget".into(),
+            item_id: "BR-C6-PONT-KAIRN".into(),
+            url: Some("https://roadmap.cartae.app/?project=bridget#BR-C6-PONT-KAIRN".into()),
+        };
+        let step_ref = bridget_transport::protocol::RoadmapRef {
+            project_id: "bridget".into(),
+            item_id: "spec323-lot1b-presence-ephemere".into(),
+            url: None,
+        };
+        let mut step1_del = sample_auto("lot1a");
+        step1_del.roadmap_ref = Some(graph_ref.clone());
+        let mut step2_del = sample_auto("lot1b");
+        step2_del.roadmap_ref = Some(step_ref.clone());
+
+        let mut graph = NativeGraphRecord {
+            graph_id: "graph-spec323-presence".into(),
+            owner: "owner-1".into(),
+            owner_instance: "inst-1".into(),
+            request_id: "req-spec323-presence".into(),
+            title: Some("Pont Kairn".into()),
+            roadmap_ref: Some(graph_ref.clone()),
+            bridget_build_id: "test-build".into(),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            budget_usage: NativeGraphBudgetUsage::default(),
+            state: "running".into(),
+            topological_order: vec!["s1".into(), "s2".into()],
+            steps: vec![
+                NativeGraphStepRecord {
+                    step_id: "s1".into(),
+                    depends_on: vec![],
+                    base_from_step: None,
+                    origin_base_commit: None,
+                    pass_dependency_results: true,
+                    when: GraphStepCondition::AllSucceeded,
+                    when_outcomes: Vec::new(),
+                    model_tier: None,
+                    blackboard_reads: Vec::new(),
+                    blackboard_writes: Vec::new(),
+                    blackboard_reads_injected: 0,
+                    blackboard_writes_applied: 0,
+                    metrics_recorded: false,
+                    delegation: step1_del,
+                    convergence: None,
+                    convergence_state: Some(NativeGraphConvergenceState {
+                        current_iteration: 2,
+                        max_iterations: 3,
+                        total_max_iterations: 4,
+                        stop_on_stagnation: true,
+                        phase: "verifying".into(),
+                        escalation_tier: 0,
+                        tier_escalated: false,
+                        escalated_from_reason: None,
+                        producer_task_id: Some("t-prod".into()),
+                        prior_producer_task_ids: Vec::new(),
+                        producer_expected_round: 2,
+                        verifier_task_id: Some("t-verif".into()),
+                        last_producer_commit: None,
+                        last_blocking_fingerprint: None,
+                        seen_commits: Vec::new(),
+                        seen_blocking_fingerprints: Vec::new(),
+                        gate_runs: 0,
+                        gate_failures: 0,
+                        gate_saved_verifier_calls: 0,
+                        stagnation_saved_iterations: 0,
+                        metrics_recorded: false,
+                        outcome: None,
+                        iterations: Vec::new(),
+                        escalation_candidates: Vec::new(),
+                        winning_candidate_id: None,
+                        candidates_cancelled: 0,
+                        verifier_retry_after: None,
+                        verifier_start_retries: 0,
+                        gate_retry_after: None,
+                        gate_transient_retries: 0,
+                    }),
+                    map: None,
+                    map_state: None,
+                    state: "running".into(),
+                    task_id: Some("t-prod".into()),
+                    error: None,
+                    error_detail: None,
+                    result_excerpt: None,
+                    factual_summary: None,
+                    started_at: Some(100),
+                    finished_at: None,
+                },
+                NativeGraphStepRecord {
+                    step_id: "s2".into(),
+                    depends_on: vec![],
+                    base_from_step: None,
+                    origin_base_commit: None,
+                    pass_dependency_results: true,
+                    when: GraphStepCondition::AllSucceeded,
+                    when_outcomes: Vec::new(),
+                    model_tier: None,
+                    blackboard_reads: Vec::new(),
+                    blackboard_writes: Vec::new(),
+                    blackboard_reads_injected: 0,
+                    blackboard_writes_applied: 0,
+                    metrics_recorded: false,
+                    delegation: step2_del,
+                    convergence: None,
+                    convergence_state: None,
+                    map: None,
+                    map_state: None,
+                    state: "running".into(),
+                    task_id: Some("t-s2".into()),
+                    error: None,
+                    error_detail: None,
+                    result_excerpt: None,
+                    factual_summary: None,
+                    started_at: Some(105),
+                    finished_at: None,
+                },
+            ],
+            blackboard: Default::default(),
+            attested_permissions: None,
+            parent_thread: None,
+            communication_project: None,
+            notice_sent: false,
+            canonical: Vec::new(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
+            created_at: 100,
+            updated_at: 110,
+        };
+
+        let view = graph_view(&graph);
+        assert_eq!(view["roadmap_ref"]["project_id"], "bridget");
+        assert_eq!(view["roadmap_ref"]["item_id"], "BR-C6-PONT-KAIRN");
+
+        let events = build_graph_presence_events(&graph, 120);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].item_id, "BR-C6-PONT-KAIRN");
+        assert_eq!(events[0].state, "converging");
+        assert_eq!(events[0].phase.as_deref(), Some("verifying"));
+        assert_eq!(events[0].iteration, Some(2));
+        assert_eq!(events[0].max_iterations, Some(4));
+        assert_eq!(events[1].item_id, "spec323-lot1b-presence-ephemere");
+        assert_eq!(events[1].state, "running");
+
+        // Cloture du graphe -> etat "finished" pour toutes les references.
+        graph.state = "completed".into();
+        let finished_events = build_graph_presence_events(&graph, 200);
+        assert_eq!(finished_events.len(), 2);
+        assert!(finished_events.iter().all(|e| e.state == "finished"));
     }
 }

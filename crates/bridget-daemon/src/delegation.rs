@@ -1087,6 +1087,9 @@ pub(crate) struct Task {
     /// Choix explicite figé par AutoV2 ; aucun défaut déduit du catalogue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Reference Kairn optionnelle attachee a cette mission (Spec 323).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap_ref: Option<bridget_transport::protocol::RoadmapRef>,
     #[serde(default)]
     pub substitution: Option<Substitution>,
     #[serde(default)]
@@ -3859,6 +3862,9 @@ pub struct NativeGraphRecord {
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Reference Kairn optionnelle portee par ce graphe (Spec 323).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap_ref: Option<bridget_transport::protocol::RoadmapRef>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bridget_build_id: String,
     pub on_failure: bridget_transport::protocol::GraphFailurePolicy,

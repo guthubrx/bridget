@@ -309,6 +309,34 @@ function renderReplayBar(graph, replay, replaySnap) {
   return `<div class="replay-bar"><div class="replay-controls">${tl.length ? `<button class="btn subtle${!enabled ? " active-pill" : ""}" type="button" id="actLiveBtn">En direct</button><button class="btn subtle${enabled ? " active-pill" : ""}" type="button" id="actReplayBtn">Replay</button>` : ""}${ctrls}<span style="flex:1"></span><button class="btn subtle hidden" type="button" id="actZoomBtn" title="Basculer entre ajustement automatique et taille réelle"></button>${renderLegendPopover()}</div>${enabled && ev ? `<div class="replay-caption"><span class="act-badge act-st-muted">Chronologie</span><span class="mono">${esc(fmtTime(ev.ts))}</span><span>${esc(ev.label)}</span>${ev.estimated ? `<span class="act-badge act-st-warn">estimé</span>` : ""}</div>` : ""}</div>`;
 }
 
+function safeKairnUrl(url) {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 512 || /\s/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return null;
+    if (parsed.protocol === "https:") return trimmed;
+    if (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")) {
+      return trimmed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function roadmapRefBadge(ref, linkable = true) {
+  if (!ref || !ref.item_id) return "";
+  const label = `Kairn · ${ref.item_id}`;
+  const title = `Lot Kairn (${ref.project_id || "?"} / ${ref.item_id})`;
+  const safeUrl = linkable ? safeKairnUrl(ref.url) : null;
+  if (safeUrl) {
+    return `<a class="btn subtle kairn-ref-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(title)}">↗ ${esc(label)}</a>`;
+  }
+  return `<span class="act-badge kairn-ref-badge" title="${esc(title)}">${esc(label)}</span>`;
+}
+
 function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
   if (!step) return "";
   const ec = step.exit_conditions || {}, convCfg = ec.convergence, cs = step.convergence, ms = step.map, usage = step.usage || {};
@@ -323,6 +351,7 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
     <div class="insp-kv"><span class="row-sub">Temps / Tokens / Coût</span><strong class="mono">${esc(durTxt)}${usage.total_tokens ? ` · ${esc(fmtTokens(usage.total_tokens))}` : ""}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}</strong></div>
     ${convCfg ? `<div class="insp-kv"><span class="row-sub">Convergence</span><span>${esc(outcomeLabelFr(convCfg.actual_outcome))} · max ${esc(convCfg.total_max_iterations)} it.</span></div>` : ""}
     ${convCfg && convCfg.gate_argv && convCfg.gate_argv.length ? `<div class="insp-kv"><span class="row-sub">Gate</span><code class="wrap-code">${esc(convCfg.gate_argv.join(" "))}</code></div>` : ""}
+    ${step.roadmap_ref ? `<div class="insp-kv"><span class="row-sub">Roadmap Kairn</span>${roadmapRefBadge(step.roadmap_ref, true)}</div>` : ""}
   </div>`;
   let iterHtml = "";
   if (cs && cs.iterations && cs.iterations.length) {
@@ -386,7 +415,7 @@ function renderTaskDetail(task, nowTs, railOpen, embedMode) {
     ? `<button class="btn subtle" type="button" id="actRefreshInlineBtn" title="Actualiser">↻</button><a class="btn subtle" href="${esc(fullUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir dans la console Bridget plein écran">↗ Console</a>`
     : "";
   return `<div class="b3-unified">
-    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span></div><div class="row-sub mono">${esc(task.task_id)}${task.project ? ` · ${esc(shortProj(task.project))}` : ""}</div></div></div><div class="act-detail-actions"><span class="mono row-sub">${esc(durTxt)}</span>${drawerBtns}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
+    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span></div><div class="row-sub mono">${esc(task.task_id)}${task.project ? ` · ${esc(shortProj(task.project))}` : ""}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(task.roadmap_ref, true)}<span class="mono row-sub">${esc(durTxt)}</span>${drawerBtns}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
     <div class="task-body">
       <div class="task-info-note"><span><strong>Tâche unitaire</strong> (1 seul agent, sans graphe multi-étapes ni sous-étapes).</span><button class="btn subtle" type="button" id="actQuickMultiBtn">Filtrer sur les graphes multi-nœuds →</button></div>
       <div class="phase-strip">${phaseSteps}</div>
@@ -492,9 +521,11 @@ export function renderActivityView(ctx) {
         : `<div class="act-metrics-line mono"><span>${esc((it.progress && it.progress.phase_label) || it.state)} · ${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span><span>${esc(whenTxt)}</span></div>`;
       const pName = shortProj(it.project);
       const metaTag = it.kind === "graph" ? `${(it.progress && it.progress.total) || 1} étapes${pName ? ` · ${pName}` : ""}` : `Unitaire${pName ? ` · ${pName}` : ""}`;
+      const kairnPill = it.roadmap_ref ? `<div class="act-kairn-row">${roadmapRefBadge(it.roadmap_ref, false)}</div>` : "";
       return `<button class="act-item${sel ? " selected" : ""}" type="button" data-act-kind="${esc(it.kind)}" data-act-id="${esc(it.id)}">
         <div class="act-item-top"><span class="row-sub mono act-meta-trunc" title="${esc(it.project || "")}">${esc(metaTag)}</span>${stateBadge(it.state)}</div>
         <div class="act-item-title">${esc(it.title)}</div>
+        ${kairnPill}
         ${progHtml}
       </button>`;
     }).join("") || `<div class="empty-card">Aucune mission pour ces filtres.</div>`}</div>
@@ -528,7 +559,7 @@ export function renderActivityView(ctx) {
       : "";
 
     centerHtml = `<section class="b3-unified">
-      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : (ctx.embedMode === "drawer" ? "⇥ Liste" : "⇥ Liste & recherche")}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong><div class="row-sub mono">${esc(g.graph_id)}${g.project ? ` · ${esc(shortProj(g.project))}` : ""}</div></div></div><div class="act-detail-actions"><span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${drawerBtns}${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
+      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : (ctx.embedMode === "drawer" ? "⇥ Liste" : "⇥ Liste & recherche")}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong><div class="row-sub mono">${esc(g.graph_id)}${g.project ? ` · ${esc(shortProj(g.project))}` : ""}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(g.roadmap_ref, true)}<span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${drawerBtns}${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
       <div class="s2a-canvas">${renderReplayBar(g, ctx.replay, replaySnap)}${graphHtml}${detailCard}</div>
     </section>`;
   } else if (det && det.kind === "task" && det.task) {

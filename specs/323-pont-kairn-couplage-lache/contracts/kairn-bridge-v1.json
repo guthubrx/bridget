@@ -1,0 +1,58 @@
+{
+  "contract": "bridget-kairn-bridge-v1",
+  "version": 1,
+  "roadmap_ref": {
+    "description": "Reference Kairn optionnelle attachee a bridget_auto_delegate ou bridget_delegate_graph.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["project_id", "item_id"],
+    "properties": {
+      "project_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9._-]+$"
+      },
+      "item_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9._-]+$"
+      },
+      "url": {
+        "type": "string",
+        "maxLength": 512,
+        "description": "URL https:// (ou http://127.0.0.1 / http://localhost en test), sans espace ni controle."
+      }
+    }
+  },
+  "presence_push": {
+    "method": "POST",
+    "path": "/api/presence",
+    "auth": "Authorization: Bearer <rdm_...>",
+    "timeout_secs": 2,
+    "ttl_secs_kairn_ram": 300,
+    "states": ["starting", "running", "converging", "idle", "finished"],
+    "payload_example": {
+      "project_id": "bridget",
+      "item_id": "spec323-lot1a-roadmap-ref-liens",
+      "state": "converging",
+      "phase": "producing",
+      "iteration": 1,
+      "max_iterations": 3,
+      "agent_id": "bc833746-3f24-41cd-bc64-46d60f4c0769",
+      "graph_id": "graph-example",
+      "task_id": "task-example",
+      "console_url": "http://127.0.0.1:4771/?view=activity&graph=graph-example",
+      "observed_at": 1796572800
+    }
+  },
+  "taxonomy_pull": {
+    "method": "GET",
+    "path": "/api/taxonomy/global",
+    "auth": "Authorization: Bearer <rdm_...>",
+    "timeout_secs": 2,
+    "cache_ttl_secs": 900,
+    "read_only": true
+  }
+}
