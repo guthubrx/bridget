@@ -9,7 +9,10 @@
 //!     sur 5h et 7j).
 //!   - **Claude (Anthropic)** : capture passive via StatusLine officiel (`bridget hook claude-statusline`,
 //!     y compris sur sessions interactives) et `rate_limit_event` (`stream-json`).
-//!   - **Cursor** : signalé honnêtement `not_exposed_by_provider` tant que la CLI ne publie pas de jauge libre.
+//!   - **Cursor** : sonde légère (0 jeton) via l'API `DashboardService/GetCurrentPeriodUsage`
+//!     avec le jeton local (`~/.config/cursor/auth.json` ou trousseau macOS), repli auth CLI.
+//!   - **GLM (gclaude / Z.ai)** : sonde légère (0 jeton) via `/api/monitor/usage/quota/limit`
+//!     avec `ZAI_API_KEY` (env, `~/.config/bridget/zai.key` ou trousseau macOS), repli présence profil.
 //! - Déduplication automatique des comptes partagés entre serveurs (par `accountId` Codex et
 //!   empreinte de pools Antigravity), cache privé `usage-quotas.json` (`0600`, TTL 5 min),
 //!   historique léger `usage-history.jsonl` (`0600`, borné 7j / 16 384 points) pour les courbes et projections,
@@ -1137,6 +1140,12 @@ pub(crate) fn format_window_label(window: &str) -> String {
     {
         return "7j".to_string();
     }
+    if lower == "monthly" || lower == "billing_cycle" {
+        return "30j".to_string();
+    }
+    if lower == "mcp_monthly" {
+        return "MCP · 30j".to_string();
+    }
     if let Some(tail) = window.rsplit('/').next()
         && let Some(mins_str) = tail.strip_suffix('m').or_else(|| tail.strip_suffix('M'))
         && let Ok(mins) = mins_str.parse::<i64>()
@@ -1387,6 +1396,13 @@ fn inferred_window_duration_secs(window: &str, label: &str) -> i64 {
     let key = format!("{window} {label}").to_ascii_lowercase();
     if key.contains("5h") || key.contains("five") || key.contains("300m") {
         5 * 3600
+    } else if key.contains("monthly")
+        || key.contains("30j")
+        || key.contains("30d")
+        || key.contains("mensuel")
+        || key.contains("billing_cycle")
+    {
+        30 * 86_400
     } else if key.contains("7j")
         || key.contains("7d")
         || key.contains("week")
@@ -1462,13 +1478,20 @@ fn build_trajectories(
         ) {
             continue;
         }
-        let weekly_windows: Vec<&QuotaWindow> = sub
+        let primary_candidates: Vec<&QuotaWindow> = sub
             .windows
             .iter()
-            .filter(|w| !is_five_hour_window_key(&w.window, &w.label) && w.remaining_percent.is_some())
+            .filter(|w| !w.window.contains("mcp") && w.remaining_percent.is_some())
+            .collect();
+        let weekly_windows: Vec<&QuotaWindow> = primary_candidates
+            .iter()
+            .copied()
+            .filter(|w| !is_five_hour_window_key(&w.window, &w.label))
             .collect();
         let selected: Vec<&QuotaWindow> = if !weekly_windows.is_empty() {
             weekly_windows
+        } else if !primary_candidates.is_empty() {
+            primary_candidates.into_iter().take(1).collect()
         } else {
             sub.windows
                 .iter()
@@ -2943,6 +2966,358 @@ fn probe_glm_auth(
     Ok(trimmed == "OK")
 }
 
+#[derive(Debug, Clone, Default)]
+struct CursorProbeResult {
+    logged_in: bool,
+    account_email: Option<String>,
+    plan_type: Option<String>,
+    windows: Vec<CachedWindow>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GlmProbeResult {
+    logged_in: bool,
+    plan_type: Option<String>,
+    windows: Vec<CachedWindow>,
+}
+
+fn parse_epoch_ms_value(val: Option<&Value>) -> Option<i64> {
+    let raw = match val? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    if raw <= 0 {
+        return None;
+    }
+    Some(if raw > 100_000_000_000 { raw / 1000 } else { raw })
+}
+
+fn parse_cursor_usage_response(val: &Value, now: i64) -> Option<CursorProbeResult> {
+    let plan = val.get("planUsage").and_then(Value::as_object)?;
+    let used_f = plan
+        .get("totalPercentUsed")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            let lim = plan.get("limit").and_then(Value::as_f64)?;
+            let rem = plan.get("remaining").and_then(Value::as_f64)?;
+            if lim > 0.0 {
+                Some(((lim - rem) / lim) * 100.0)
+            } else {
+                None
+            }
+        })?;
+    let used = used_f.round().clamp(0.0, 100.0) as u8;
+    let resets_at = parse_epoch_ms_value(val.get("billingCycleEnd"));
+    let status = if used >= 100 { "rejected" } else { "allowed" }.to_string();
+    let window = CachedWindow {
+        window: "monthly".to_string(),
+        pool: None,
+        used_percent: Some(used),
+        resets_at,
+        status,
+        observed_at: now,
+    };
+    Some(CursorProbeResult {
+        logged_in: true,
+        account_email: None,
+        plan_type: None,
+        windows: vec![window],
+    })
+}
+
+fn read_local_cursor_access_token(profile_dir: Option<&str>) -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = profile_dir.filter(|s| !s.trim().is_empty()) {
+        candidates.push(PathBuf::from(dir).join("auth.json"));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(&home).join(".config/cursor/auth.json"));
+        candidates.push(PathBuf::from(&home).join(".cursor/auth.json"));
+    }
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(tok) = val
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(tok.to_string());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "cursor-access-token",
+                "-w",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn probe_cursor_quota(
+    command: &str,
+    profile_dir: Option<&str>,
+    is_local: bool,
+    machine_id: &str,
+    now: i64,
+) -> Result<CursorProbeResult, String> {
+    let api_json: Option<String> = if is_local {
+        read_local_cursor_access_token(profile_dir).and_then(|token| {
+            let resp = minreq::post(
+                "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+            )
+            .with_header("Authorization", format!("Bearer {token}"))
+            .with_header("Content-Type", "application/json")
+            .with_header("Connect-Protocol-Version", "1")
+            .with_header("User-Agent", "bridget-usage/1.0")
+            .with_body("{}")
+            .with_timeout(8)
+            .send()
+            .ok()?;
+            if resp.status_code != 200 {
+                return None;
+            }
+            resp.as_str().ok().map(str::to_string)
+        })
+    } else {
+        let dir_lit = profile_dir
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|d| serde_json::to_string(d).ok())
+            .unwrap_or_else(|| "None".to_string());
+        let py = format!(
+            "import json,subprocess,urllib.request\n\
+from pathlib import Path\n\
+cands=[]\n\
+d={dir_lit}\n\
+if d: cands.append(Path(d)/'auth.json')\n\
+cands+=[Path.home()/'.config/cursor/auth.json',Path.home()/'.cursor/auth.json']\n\
+tok=''\n\
+for p in cands:\n\
+  if p.is_file():\n\
+    try:\n\
+      tok=(json.loads(p.read_text()).get('accessToken') or '').strip()\n\
+      if tok: break\n\
+    except Exception: pass\n\
+if not tok:\n\
+  try:\n\
+    tok=subprocess.check_output(['security','find-generic-password','-s','cursor-access-token','-w'],stderr=subprocess.DEVNULL,text=True).strip()\n\
+  except Exception: pass\n\
+if tok:\n\
+  req=urllib.request.Request('https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage',data=b'{{}}',headers={{'Authorization':'Bearer '+tok,'Content-Type':'application/json','Connect-Protocol-Version':'1','User-Agent':'bridget-usage/1.0'}},method='POST')\n\
+  with urllib.request.urlopen(req,timeout=8) as r: print(r.read().decode())\n"
+        );
+        let remote_cmd = format!("python3 -c {} 2>/dev/null || true", shell_single_quote(&py));
+        Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=4",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                machine_id,
+                &remote_cmd,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .and_then(|c| run_command_with_timeout(c, CURSOR_PROBE_TIMEOUT_SECS).ok())
+            .filter(|s| !s.trim().is_empty())
+    };
+
+    if let Some(raw) = api_json
+        && let Ok(val) = serde_json::from_str::<Value>(raw.trim())
+        && let Some(parsed) = parse_cursor_usage_response(&val, now)
+    {
+        return Ok(parsed);
+    }
+
+    let logged_in = probe_cursor_auth(command, profile_dir, is_local, machine_id)?;
+    Ok(CursorProbeResult {
+        logged_in,
+        ..CursorProbeResult::default()
+    })
+}
+
+fn parse_glm_usage_response(val: &Value, now: i64) -> Option<GlmProbeResult> {
+    let data = val.get("data").and_then(Value::as_object)?;
+    let limits = data.get("limits").and_then(Value::as_array)?;
+    let mut windows = Vec::new();
+    for item in limits {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let ltype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let unit = obj.get("unit").and_then(Value::as_i64).unwrap_or(0);
+        let number = obj.get("number").and_then(Value::as_i64).unwrap_or(0);
+        let Some(pct_f) = obj.get("percentage").and_then(Value::as_f64) else {
+            continue;
+        };
+        let used = pct_f.round().clamp(0.0, 100.0) as u8;
+        let resets_at = parse_epoch_ms_value(obj.get("nextResetTime"));
+        let win_key = match ltype {
+            "TOKENS_LIMIT" => {
+                if unit == 3 && number == 5 {
+                    "five_hour".to_string()
+                } else if unit == 6 || number == 7 {
+                    "weekly".to_string()
+                } else if unit == 3 && number > 0 {
+                    format!("primary/{}m", number * 60)
+                } else {
+                    "tokens".to_string()
+                }
+            }
+            "TIME_LIMIT" => "mcp_monthly".to_string(),
+            _ => continue,
+        };
+        let status = if used >= 100 { "rejected" } else { "allowed" }.to_string();
+        windows.push(CachedWindow {
+            window: win_key,
+            pool: None,
+            used_percent: Some(used),
+            resets_at,
+            status,
+            observed_at: now,
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let plan_type = data
+        .get("level")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(format_plan_type);
+    Some(GlmProbeResult {
+        logged_in: true,
+        plan_type,
+        windows,
+    })
+}
+
+fn read_local_zai_api_key() -> Option<String> {
+    if let Ok(key) = std::env::var("ZAI_API_KEY") {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let key_path = PathBuf::from(&home).join(".config/bridget/zai.key");
+        if let Ok(raw) = std::fs::read_to_string(key_path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("security")
+            .args(["find-generic-password", "-s", "ZAI_API_KEY", "-w"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !key.is_empty() {
+                return Some(key);
+            }
+        }
+    }
+    None
+}
+
+fn probe_glm_quota(
+    profile_dir: Option<&str>,
+    is_local: bool,
+    machine_id: &str,
+    now: i64,
+) -> Result<GlmProbeResult, String> {
+    let api_json: Option<String> = if is_local {
+        read_local_zai_api_key().and_then(|key| {
+            let resp = minreq::get("https://api.z.ai/api/monitor/usage/quota/limit")
+                .with_header("Authorization", format!("Bearer {key}"))
+                .with_header("Accept", "application/json")
+                .with_header("User-Agent", "bridget-usage/1.0")
+                .with_timeout(8)
+                .send()
+                .ok()?;
+            if resp.status_code != 200 {
+                return None;
+            }
+            resp.as_str().ok().map(str::to_string)
+        })
+    } else {
+        let py = "import os,subprocess,urllib.request\n\
+from pathlib import Path\n\
+key=os.environ.get('ZAI_API_KEY','').strip()\n\
+p=Path.home()/'.config/bridget/zai.key'\n\
+if not key and p.is_file():\n\
+  try: key=p.read_text().strip()\n\
+  except Exception: pass\n\
+if not key:\n\
+  try:\n\
+    key=subprocess.check_output(['security','find-generic-password','-s','ZAI_API_KEY','-w'],stderr=subprocess.DEVNULL,text=True).strip()\n\
+  except Exception: pass\n\
+if key:\n\
+  req=urllib.request.Request('https://api.z.ai/api/monitor/usage/quota/limit',headers={'Authorization':'Bearer '+key,'Accept':'application/json','User-Agent':'bridget-usage/1.0'})\n\
+  with urllib.request.urlopen(req,timeout=8) as r: print(r.read().decode())\n";
+        let remote_cmd = format!("python3 -c {} 2>/dev/null || true", shell_single_quote(py));
+        Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=4",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                machine_id,
+                &remote_cmd,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .and_then(|c| run_command_with_timeout(c, CLAUDE_AUTH_PROBE_TIMEOUT_SECS).ok())
+            .filter(|s| !s.trim().is_empty())
+    };
+
+    if let Some(raw) = api_json
+        && let Ok(val) = serde_json::from_str::<Value>(raw.trim())
+        && let Some(parsed) = parse_glm_usage_response(&val, now)
+    {
+        return Ok(parsed);
+    }
+
+    let logged_in = probe_glm_auth(profile_dir, is_local, machine_id)?;
+    Ok(GlmProbeResult {
+        logged_in,
+        ..GlmProbeResult::default()
+    })
+}
+
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -3455,12 +3830,22 @@ fn deduplicate_shared_accounts(
                     existing.source_label = "Connecté (via StatusLine)".to_string();
                 }
             } else if sub.engine == "cursor" {
-                if existing.logged_in == Some(true) {
+                merge_quota_windows(&mut existing.windows, sub.windows, "cursor");
+                existing.observed_at = existing.observed_at.max(sub.observed_at);
+                if sub.source_state == "live_probe" || existing.source_state == "live_probe" {
+                    existing.source_state = "live_probe".to_string();
+                    existing.source_label = "Sonde Cursor (0 jeton)".to_string();
+                } else if existing.logged_in == Some(true) {
                     existing.source_state = "connected_no_quota".to_string();
                     existing.source_label = "Connecté".to_string();
                 }
             } else if sub.engine == "glm" {
-                if existing.logged_in == Some(true) {
+                merge_quota_windows(&mut existing.windows, sub.windows, "glm");
+                existing.observed_at = existing.observed_at.max(sub.observed_at);
+                if sub.source_state == "live_probe" || existing.source_state == "live_probe" {
+                    existing.source_state = "live_probe".to_string();
+                    existing.source_label = "Sonde Z.ai GLM (0 jeton)".to_string();
+                } else if existing.logged_in == Some(true) {
                     existing.source_state = "connected_no_quota".to_string();
                     existing.source_label = "Connecté".to_string();
                 }
@@ -3663,13 +4048,24 @@ fn build_machine_matrix(
                 };
                 Some(cell)
             }
-            None if glm_present => for_m("glm").map(|g| MachineCell {
-                status: "connected".to_string(),
-                account: Some("GLM (gclaude)".to_string()),
-                summary: Some("Connecté".to_string()),
-                extra: None,
-                tone: "ok".to_string(),
-                connection_id: g.connection_ids.first().cloned(),
+            None if glm_present => for_m("glm").map(|g| {
+                let primary = g
+                    .windows
+                    .iter()
+                    .find(|w| !w.window.contains("mcp") && w.remaining_percent.is_some())
+                    .or_else(|| g.windows.iter().find(|w| w.remaining_percent.is_some()));
+                let rem = primary.and_then(|w| w.remaining_percent);
+                MachineCell {
+                    status: "connected".to_string(),
+                    account: Some("GLM (gclaude)".to_string()),
+                    summary: Some(
+                        rem.map(|r| format!("{r} %"))
+                            .unwrap_or_else(|| "Connecté".to_string()),
+                    ),
+                    extra: None,
+                    tone: rem.map(tone_for_remaining).unwrap_or_else(|| "ok".to_string()),
+                    connection_id: g.connection_ids.first().cloned(),
+                }
             }),
             None => None,
         };
@@ -3736,13 +4132,24 @@ fn build_machine_matrix(
 
         let cursor = for_m("cursor").map(|s| {
             let cid = s.connection_ids.first().cloned();
-            if s.logged_in == Some(true) {
+            if s.logged_in == Some(true) || s.source_state == "live_probe" {
+                let rem = s
+                    .windows
+                    .iter()
+                    .find(|w| w.remaining_percent.is_some())
+                    .and_then(|w| w.remaining_percent);
                 MachineCell {
                     status: "connected".to_string(),
-                    account: Some("Connecté".to_string()),
-                    summary: None,
+                    account: s
+                        .account_email
+                        .clone()
+                        .or_else(|| Some("Cursor".to_string())),
+                    summary: Some(
+                        rem.map(|r| format!("{r} %"))
+                            .unwrap_or_else(|| "Connecté".to_string()),
+                    ),
                     extra: None,
-                    tone: "ok".to_string(),
+                    tone: rem.map(tone_for_remaining).unwrap_or_else(|| "ok".to_string()),
                     connection_id: cid,
                 }
             } else if !online || s.source_state == "unavailable" {
@@ -3933,6 +4340,94 @@ fn build_provider_totals(subs: &[SubscriptionQuota]) -> Vec<ProviderTotal> {
             window_label: "Limite 7j".to_string(),
             remaining_sum: sum,
             capacity_max: (claude_pct.len() as u32) * 100,
+            next_reset_at: next_reset,
+            segments,
+        });
+    }
+
+    // 4. Cursor : fenêtre mensuelle (30j) si sonde active.
+    let cursor_live: Vec<_> = subs
+        .iter()
+        .filter(|s| {
+            s.engine == "cursor"
+                && s.source_state == "live_probe"
+                && s.windows.iter().any(|w| w.remaining_percent.is_some())
+        })
+        .collect();
+    if !cursor_live.is_empty() {
+        let mut sum = 0u32;
+        let mut next_reset: Option<i64> = None;
+        let mut segments = Vec::new();
+        for s in &cursor_live {
+            let primary = s.windows.iter().find(|w| w.remaining_percent.is_some());
+            let rem = primary.and_then(|w| w.remaining_percent).unwrap_or(0);
+            sum += rem as u32;
+            if let Some(rst) = primary.and_then(|w| w.resets_at) {
+                next_reset = Some(next_reset.map_or(rst, |cur| cur.min(rst)));
+            }
+            segments.push(ProviderSegment {
+                label: s.account_label.clone(),
+                remaining_percent: Some(rem),
+                tone: tone_for_remaining(rem),
+            });
+        }
+        totals.push(ProviderTotal {
+            key: "cursor".to_string(),
+            engine: "cursor".to_string(),
+            label: "Cursor".to_string(),
+            credentials_count: cursor_live.len(),
+            window_label: "Limite 30j".to_string(),
+            remaining_sum: sum,
+            capacity_max: (cursor_live.len() as u32) * 100,
+            next_reset_at: next_reset,
+            segments,
+        });
+    }
+
+    // 5. GLM (Z.ai) : fenêtre tokens principale (5h ou 7j) si sonde active.
+    let glm_live: Vec<_> = subs
+        .iter()
+        .filter(|s| {
+            s.engine == "glm"
+                && s.source_state == "live_probe"
+                && s.windows.iter().any(|w| w.remaining_percent.is_some())
+        })
+        .collect();
+    if !glm_live.is_empty() {
+        let mut sum = 0u32;
+        let mut next_reset: Option<i64> = None;
+        let mut segments = Vec::new();
+        let mut win_lbl = "Limite 5h".to_string();
+        for s in &glm_live {
+            let primary = s
+                .windows
+                .iter()
+                .find(|w| !w.window.contains("mcp") && w.remaining_percent.is_some())
+                .or_else(|| s.windows.iter().find(|w| w.remaining_percent.is_some()));
+            if let Some(p) = primary
+                && !p.label.is_empty()
+            {
+                win_lbl = format!("Limite {}", p.label);
+            }
+            let rem = primary.and_then(|w| w.remaining_percent).unwrap_or(0);
+            sum += rem as u32;
+            if let Some(rst) = primary.and_then(|w| w.resets_at) {
+                next_reset = Some(next_reset.map_or(rst, |cur| cur.min(rst)));
+            }
+            segments.push(ProviderSegment {
+                label: s.account_label.clone(),
+                remaining_percent: Some(rem),
+                tone: tone_for_remaining(rem),
+            });
+        }
+        totals.push(ProviderTotal {
+            key: "glm".to_string(),
+            engine: "glm".to_string(),
+            label: "GLM (gclaude)".to_string(),
+            credentials_count: glm_live.len(),
+            window_label: win_lbl,
+            remaining_sum: sum,
+            capacity_max: (glm_live.len() as u32) * 100,
             next_reset_at: next_reset,
             segments,
         });
@@ -4188,6 +4683,7 @@ pub(crate) fn collect_usage_targeted(
             let fresh = cached_entry.is_some_and(|e| {
                 !targeted
                     && e.logged_in.is_some()
+                    && (!e.windows.is_empty() || e.source == "cursor_quota_probe")
                     && e.auth_checked_at
                         .is_some_and(|ts| now.saturating_sub(ts) <= USAGE_CACHE_TTL_SECS as i64)
             });
@@ -4204,6 +4700,7 @@ pub(crate) fn collect_usage_targeted(
             let fresh = cached_entry.is_some_and(|e| {
                 !targeted
                     && e.logged_in.is_some()
+                    && (!e.windows.is_empty() || e.source == "glm_quota_probe")
                     && e.auth_checked_at
                         .is_some_and(|ts| now.saturating_sub(ts) <= USAGE_CACHE_TTL_SECS as i64)
             });
@@ -4249,7 +4746,7 @@ pub(crate) fn collect_usage_targeted(
         .into_iter()
         .map(|(gid, cmd, prof, is_local, mid)| {
             std::thread::spawn(move || {
-                let res = probe_cursor_auth(&cmd, prof.as_deref(), is_local, &mid);
+                let res = probe_cursor_quota(&cmd, prof.as_deref(), is_local, &mid, now);
                 (gid, mid, res)
             })
         })
@@ -4258,7 +4755,7 @@ pub(crate) fn collect_usage_targeted(
         .into_iter()
         .map(|(gid, prof, is_local, mid)| {
             std::thread::spawn(move || {
-                let res = probe_glm_auth(prof.as_deref(), is_local, &mid);
+                let res = probe_glm_quota(prof.as_deref(), is_local, &mid, now);
                 (gid, mid, res)
             })
         })
@@ -4433,7 +4930,7 @@ pub(crate) fn collect_usage_targeted(
             cache_dirty = true;
         }
     }
-    let mut cursor_results: BTreeMap<String, Result<bool, String>> = BTreeMap::new();
+    let mut cursor_results: BTreeMap<String, Result<CursorProbeResult, String>> = BTreeMap::new();
     for h in cursor_handles {
         if let Ok((gid, mid, res)) = h.join() {
             if res.is_ok() {
@@ -4444,7 +4941,7 @@ pub(crate) fn collect_usage_targeted(
             cursor_results.insert(gid, res);
         }
     }
-    let mut glm_results: BTreeMap<String, Result<bool, String>> = BTreeMap::new();
+    let mut glm_results: BTreeMap<String, Result<GlmProbeResult, String>> = BTreeMap::new();
     for h in glm_handles {
         if let Ok((gid, mid, res)) = h.join() {
             if res.is_ok() {
@@ -4887,7 +5384,7 @@ pub(crate) fn collect_usage_targeted(
                 let mut probe_err: Option<String> = None;
                 if let Some(res) = glm_results.remove(&group.id) {
                     match res {
-                        Ok(ok) => {
+                        Ok(pr) => {
                             let entry = cache.entries.entry(ckey.clone()).or_insert_with(|| {
                                 CachedQuotaEntry {
                                     engine: "glm".to_string(),
@@ -4899,12 +5396,23 @@ pub(crate) fn collect_usage_targeted(
                                         .unwrap_or_default(),
                                     connection_id: group.connection_ids.first().cloned(),
                                     profile_dir: group.profile_dir.clone(),
-                                    source: "glm_auth_probe".to_string(),
+                                    source: "glm_quota_probe".to_string(),
                                     observed_at: now,
                                     ..CachedQuotaEntry::default()
                                 }
                             });
-                            entry.logged_in = Some(ok);
+                            entry.logged_in = Some(pr.logged_in);
+                            entry.source = "glm_quota_probe".to_string();
+                            if pr.plan_type.is_some() {
+                                entry.plan_type = pr.plan_type;
+                            }
+                            if !pr.windows.is_empty() {
+                                let mut map = BTreeMap::new();
+                                for w in pr.windows {
+                                    map.insert(w.window.clone(), w);
+                                }
+                                entry.windows = map;
+                            }
                             entry.auth_checked_at = Some(now);
                             entry.observed_at = now;
                             cache_dirty = true;
@@ -4912,11 +5420,23 @@ pub(crate) fn collect_usage_targeted(
                         Err(e) => probe_err = Some(e),
                     }
                 }
-                let logged_in = cache.entries.get(&ckey).and_then(|e| e.logged_in);
-                let (source_state, source_label) = match logged_in {
-                    Some(true) => ("connected_no_quota".to_string(), "Connecté".to_string()),
-                    Some(false) => ("disconnected".to_string(), "Non connecté".to_string()),
-                    None => ("unavailable".to_string(), "Hors ligne".to_string()),
+                let cached = cache.entries.get(&ckey);
+                let logged_in = cached.and_then(|e| e.logged_in);
+                let plan_type = cached.and_then(|e| e.plan_type.clone());
+                let (windows, any_live) = cached
+                    .map(|e| materialize_windows(&e.windows, now))
+                    .unwrap_or_else(|| (Vec::new(), false));
+                let (source_state, source_label) = if any_live {
+                    (
+                        "live_probe".to_string(),
+                        "Sonde Z.ai GLM (0 jeton)".to_string(),
+                    )
+                } else {
+                    match logged_in {
+                        Some(true) => ("connected_no_quota".to_string(), "Connecté".to_string()),
+                        Some(false) => ("disconnected".to_string(), "Non connecté".to_string()),
+                        None => ("unavailable".to_string(), "Hors ligne".to_string()),
+                    }
                 };
                 raw_subscriptions.push(SubscriptionQuota {
                     id: group.id,
@@ -4924,20 +5444,20 @@ pub(crate) fn collect_usage_targeted(
                     provider_label: provider_display_name("glm").to_string(),
                     account_label: "GLM (gclaude)".to_string(),
                     account_email: None,
-                    logged_in,
+                    logged_in: if any_live { Some(true) } else { logged_in },
                     machine_id: group.machine_id.clone(),
                     machines: vec![group.machine_id],
                     account_id: None,
                     connection_ids: group.connection_ids,
-                    plan_type: None,
+                    plan_type,
                     source_state,
                     source_label,
-                    windows: Vec::new(),
+                    windows,
                     credits_balance: None,
                     credits_unlimited: false,
                     manual_resets_available: None,
                     manual_reset_expirations: Vec::new(),
-                    observed_at: cache.entries.get(&ckey).map(|e| e.observed_at),
+                    observed_at: cached.map(|e| e.observed_at),
                     detail: probe_err,
                 });
             }
@@ -4945,7 +5465,7 @@ pub(crate) fn collect_usage_targeted(
                 let mut probe_err: Option<String> = None;
                 if let Some(res) = cursor_results.remove(&group.id) {
                     match res {
-                        Ok(ok) => {
+                        Ok(pr) => {
                             let entry = cache.entries.entry(ckey.clone()).or_insert_with(|| {
                                 CachedQuotaEntry {
                                     engine: "cursor".to_string(),
@@ -4957,12 +5477,26 @@ pub(crate) fn collect_usage_targeted(
                                         .unwrap_or_default(),
                                     connection_id: group.connection_ids.first().cloned(),
                                     profile_dir: group.profile_dir.clone(),
-                                    source: "cursor_auth_probe".to_string(),
+                                    source: "cursor_quota_probe".to_string(),
                                     observed_at: now,
                                     ..CachedQuotaEntry::default()
                                 }
                             });
-                            entry.logged_in = Some(ok);
+                            entry.logged_in = Some(pr.logged_in);
+                            entry.source = "cursor_quota_probe".to_string();
+                            if pr.account_email.is_some() {
+                                entry.account_email = pr.account_email;
+                            }
+                            if pr.plan_type.is_some() {
+                                entry.plan_type = pr.plan_type;
+                            }
+                            if !pr.windows.is_empty() {
+                                let mut map = BTreeMap::new();
+                                for w in pr.windows {
+                                    map.insert(w.window.clone(), w);
+                                }
+                                entry.windows = map;
+                            }
                             entry.auth_checked_at = Some(now);
                             entry.observed_at = now;
                             cache_dirty = true;
@@ -4970,35 +5504,50 @@ pub(crate) fn collect_usage_targeted(
                         Err(e) => probe_err = Some(e),
                     }
                 }
-                let logged_in = cache.entries.get(&ckey).and_then(|e| e.logged_in);
-                let (source_state, source_label) = match logged_in {
-                    Some(true) => ("connected_no_quota".to_string(), "Connecté".to_string()),
-                    Some(false) => (
-                        "not_exposed_by_provider".to_string(),
-                        "Non connecté".to_string(),
-                    ),
-                    None => ("unavailable".to_string(), "Hors ligne".to_string()),
+                let cached = cache.entries.get(&ckey);
+                let logged_in = cached.and_then(|e| e.logged_in);
+                let account_email = cached.and_then(|e| e.account_email.clone());
+                let plan_type = cached.and_then(|e| e.plan_type.clone());
+                let (windows, any_live) = cached
+                    .map(|e| materialize_windows(&e.windows, now))
+                    .unwrap_or_else(|| (Vec::new(), false));
+                let (source_state, source_label) = if any_live {
+                    (
+                        "live_probe".to_string(),
+                        "Sonde Cursor (0 jeton)".to_string(),
+                    )
+                } else {
+                    match logged_in {
+                        Some(true) => ("connected_no_quota".to_string(), "Connecté".to_string()),
+                        Some(false) => (
+                            "not_exposed_by_provider".to_string(),
+                            "Non connecté".to_string(),
+                        ),
+                        None => ("unavailable".to_string(), "Hors ligne".to_string()),
+                    }
                 };
                 raw_subscriptions.push(SubscriptionQuota {
                     id: group.id,
                     engine: "cursor".to_string(),
                     provider_label: provider_display_name("cursor").to_string(),
-                    account_label: "Cursor".to_string(),
-                    account_email: None,
-                    logged_in,
+                    account_label: account_email
+                        .clone()
+                        .unwrap_or_else(|| "Cursor".to_string()),
+                    account_email,
+                    logged_in: if any_live { Some(true) } else { logged_in },
                     machine_id: group.machine_id.clone(),
                     machines: vec![group.machine_id],
                     account_id: None,
                     connection_ids: group.connection_ids,
-                    plan_type: None,
+                    plan_type,
                     source_state,
                     source_label,
-                    windows: Vec::new(),
+                    windows,
                     credits_balance: None,
                     credits_unlimited: false,
                     manual_resets_available: None,
                     manual_reset_expirations: Vec::new(),
-                    observed_at: cache.entries.get(&ckey).map(|e| e.observed_at),
+                    observed_at: cached.map(|e| e.observed_at),
                     detail: probe_err,
                 });
             }
@@ -7829,5 +8378,95 @@ __BRIDGET_AGY_RC__0
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].ts, old_6d.ts);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parse_cursor_and_glm_live_quotas() {
+        let now = 1_796_537_000i64;
+        let cursor_json: Value = serde_json::json!({
+            "billingCycleStart": "1796047813000",
+            "billingCycleEnd": "1798639813000",
+            "planUsage": {
+                "remaining": 1500,
+                "limit": 2000,
+                "autoPercentUsed": 10,
+                "apiPercentUsed": 15,
+                "totalPercentUsed": 25
+            }
+        });
+        let cur = parse_cursor_usage_response(&cursor_json, now).expect("cursor parsed");
+        assert!(cur.logged_in);
+        assert_eq!(cur.windows.len(), 1);
+        assert_eq!(cur.windows[0].window, "monthly");
+        assert_eq!(cur.windows[0].used_percent, Some(25));
+        assert_eq!(cur.windows[0].resets_at, Some(1_798_639_813));
+
+        let glm_json: Value = serde_json::json!({
+            "code": 200,
+            "data": {
+                "level": "max",
+                "limits": [
+                    {
+                        "type": "TIME_LIMIT",
+                        "unit": 5,
+                        "number": 1,
+                        "percentage": 1,
+                        "nextResetTime": 1798183276984i64
+                    },
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "unit": 3,
+                        "number": 5,
+                        "percentage": 12,
+                        "nextResetTime": 1796555165416i64
+                    }
+                ]
+            },
+            "success": true
+        });
+        let glm = parse_glm_usage_response(&glm_json, now).expect("glm parsed");
+        assert!(glm.logged_in);
+        assert_eq!(glm.plan_type.as_deref(), Some("Max"));
+        assert_eq!(glm.windows.len(), 2);
+        let tok_win = glm.windows.iter().find(|w| w.window == "five_hour").unwrap();
+        assert_eq!(tok_win.used_percent, Some(12));
+        assert_eq!(tok_win.resets_at, Some(1_796_555_165));
+        let mcp_win = glm.windows.iter().find(|w| w.window == "mcp_monthly").unwrap();
+        assert_eq!(mcp_win.used_percent, Some(1));
+
+        // Vérifier que build_trajectories choisit la fenêtre tokens (five_hour) et non mcp_monthly pour GLM.
+        let (mat_wins, _) = materialize_windows(
+            &glm.windows
+                .into_iter()
+                .map(|w| (w.window.clone(), w))
+                .collect(),
+            now,
+        );
+        let glm_sub = SubscriptionQuota {
+            id: "glm:account:glm".into(),
+            engine: "glm".into(),
+            provider_label: "GLM (gclaude)".into(),
+            account_label: "GLM (gclaude)".into(),
+            account_email: None,
+            logged_in: Some(true),
+            machine_id: "cartae".into(),
+            machines: vec!["cartae".into()],
+            account_id: None,
+            connection_ids: vec![],
+            plan_type: Some("Max".into()),
+            source_state: "live_probe".into(),
+            source_label: "Sonde Z.ai GLM (0 jeton)".into(),
+            windows: mat_wins,
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: vec![],
+            observed_at: Some(now),
+            detail: None,
+        };
+        let trajs = build_trajectories(&[glm_sub], &[], now);
+        assert_eq!(trajs.len(), 1);
+        assert_eq!(trajs[0].window, "five_hour");
+        assert_eq!(trajs[0].used_percent, 12);
     }
 }
