@@ -586,21 +586,51 @@ function renderSingleProviderCard(group, allProviderIds, colorByKey, now, lang) 
   const plotW = W - pL - pR;
   const plotH = H - pT - pB;
   const is24 = trajState.win === "24h";
-  const pastSecs = is24 ? 24 * 3600 : 7 * 86400;
-  const pastStart = now - pastSecs;
+  let pastSecs = is24 ? 24 * 3600 : 7 * 86400;
+  let pastStart = now - pastSecs;
+  let horizonHours = is24 ? 12 : 36;
+  let rightIsReset = false;
+  let isShortCycle = false;
+  let nowFrac = 0.62;
 
-  let horizonHours = 36;
-  if (single && single.resets_at && single.resets_at > now) {
-    horizonHours = Math.max(12, Math.min(96, Math.ceil((single.resets_at - now) / 3600)));
+  const hasValidCycle = Boolean(
+    single && single.cycle_start_at && single.resets_at
+    && single.resets_at > now && single.cycle_start_at < now
+  );
+  if (hasValidCycle) {
+    const cycleDur = single.resets_at - single.cycle_start_at;
+    const hrsToReset = (single.resets_at - now) / 3600;
+    isShortCycle = cycleDur <= 24 * 3600;
+    if (!is24 && cycleDur <= 8 * 86400) {
+      // Cycle complet (ex. 7j ou 5h) : axe X exactement cale de cycle_start_at a resets_at.
+      pastStart = single.cycle_start_at;
+      pastSecs = Math.max(60, now - pastStart);
+      horizonHours = Math.max(0.25, hrsToReset);
+      rightIsReset = true;
+      nowFrac = Math.max(0.14, Math.min(0.86, (now - pastStart) / cycleDur));
+    } else if (is24 && isShortCycle) {
+      pastStart = single.cycle_start_at;
+      pastSecs = Math.max(60, now - pastStart);
+      horizonHours = Math.max(0.25, hrsToReset);
+      rightIsReset = true;
+      nowFrac = Math.max(0.14, Math.min(0.86, (now - pastStart) / cycleDur));
+    } else {
+      // Cycle long (ex. Cursor 30j) ou fenetre 24h sur cycle 7j : bornes honnetes sans decalage.
+      const maxPast = is24 ? 24 * 3600 : 7 * 86400;
+      pastStart = Math.max(single.cycle_start_at, now - maxPast);
+      pastSecs = Math.max(60, now - pastStart);
+      const maxFutH = is24 ? 24 : 168;
+      horizonHours = Math.max(1, Math.min(maxFutH, hrsToReset));
+      rightIsReset = hrsToReset <= maxFutH + 0.5;
+      nowFrac = Math.max(0.32, Math.min(0.68, pastSecs / (pastSecs + horizonHours * 3600)));
+    }
   } else {
     const resets = activeList.filter((t) => t.resets_at && t.resets_at > now).map((t) => (t.resets_at - now) / 3600);
-    if (resets.length) horizonHours = Math.max(12, Math.min(72, Math.ceil(Math.min(...resets))));
-  }
-
-  let nowFrac = 0.66;
-  if (!is24 && single && single.cycle_start_at && single.resets_at && single.resets_at > single.cycle_start_at) {
-    const elap = (now - single.cycle_start_at) / (single.resets_at - single.cycle_start_at);
-    nowFrac = Math.max(0.46, Math.min(0.68, elap));
+    if (resets.length) {
+      const capH = is24 ? 24 : 72;
+      horizonHours = Math.max(6, Math.min(capH, Math.ceil(Math.min(...resets))));
+    }
+    nowFrac = Math.max(0.45, Math.min(0.68, pastSecs / (pastSecs + horizonHours * 3600)));
   }
   const nowX = pL + plotW * nowFrac;
   const futW = pL + plotW - nowX;
@@ -690,8 +720,15 @@ function renderSingleProviderCard(group, allProviderIds, colorByKey, now, lang) 
     svg += `<circle cx="${nowX.toFixed(1)}" cy="${curY.toFixed(1)}" r="3.5" fill="${col}" stroke="var(--surface)" stroke-width="1.5"/>`;
   });
 
-  const leftLbl = is24 ? "-24 h" : (single && single.cycle_start_at ? fmtDayLabel(Math.max(pastStart, single.cycle_start_at), false, lang) : (lang === "en" ? "-7 days" : "-7 jours"));
-  const rightLbl = single && single.resets_at ? `Reset ${fmtDayLabel(single.resets_at, false, lang)}` : `+${horizonHours}h`;
+  const fmtAxisTime = (ts) => new Date(ts * 1000).toLocaleTimeString(lang === "en" ? "en-GB" : "fr-FR", { hour: "2-digit", minute: "2-digit" });
+  const leftLbl = isShortCycle
+    ? fmtAxisTime(pastStart)
+    : (is24 ? "-24 h" : fmtDayLabel(pastStart, false, lang));
+  const rightLbl = rightIsReset && single && single.resets_at
+    ? `Reset ${isShortCycle ? fmtAxisTime(single.resets_at) : fmtDayLabel(single.resets_at, false, lang)}`
+    : (horizonHours >= 48 && Math.round(horizonHours) % 24 === 0
+      ? `+${Math.round(horizonHours / 24)}${lang === "en" ? "d" : "j"}`
+      : `+${Math.round(horizonHours)}h`);
   svg += `<text x="${pL - 6}" y="${yOf(100) + 3}" text-anchor="end" font-size="9.5" font-weight="650" fill="${hasRisk || hasWarn || hasHit ? "var(--err)" : "var(--muted)"}">100%</text>`;
   svg += `<text x="${pL - 6}" y="${yOf(50) + 3}" text-anchor="end" font-size="9.5" fill="var(--muted)">50%</text>`;
   svg += `<text x="${pL - 6}" y="${yOf(0) + 3}" text-anchor="end" font-size="9.5" fill="var(--muted)">0%</text>`;
@@ -806,7 +843,14 @@ function renderTrajectorySection(groups, allProviderIds, colorByKey, now, lang, 
     </div>`;
   } else {
     const colCls = displayedGroups.length === 1 ? "cols-1" : ((displayedGroups.length === 2 || displayedGroups.length === 4) ? "cols-2" : "");
-    bodyHtml = `<div class="utraj-prov-grid ${colCls}">${displayedGroups.map((g) => renderSingleProviderCard(g, allProviderIds, colorByKey, now, lang)).join("")}</div>`;
+    const legendHtml = `<div class="utraj-legend" aria-label="${lang === "en" ? "Chart legend" : "Légende des courbes"}">
+      <span class="utraj-leg-item"><span class="utraj-leg-line solid"></span>${lang === "en" ? "Measured" : "Mesuré"}</span>
+      <span class="utraj-leg-item"><span class="utraj-leg-line dashed"></span>${lang === "en" ? "2h pace" : "Rythme 2 h"}</span>
+      <span class="utraj-leg-item"><span class="utraj-leg-line dotted"></span>${lang === "en" ? "Cycle average" : "Moyenne cycle"}</span>
+      <span class="utraj-leg-item"><span class="utraj-leg-line ideal"></span>${lang === "en" ? "Ideal pace" : "Rythme idéal"}</span>
+      <span class="utraj-leg-item"><span class="utraj-leg-dot"></span>${lang === "en" ? "100 % wall" : "Mur 100 %"}</span>
+    </div>`;
+    bodyHtml = `<div class="utraj-prov-grid ${colCls}">${displayedGroups.map((g) => renderSingleProviderCard(g, allProviderIds, colorByKey, now, lang)).join("")}</div>${legendHtml}`;
   }
 
   return `<section class="utraj-card" id="usageTrajCard">${headerHtml}${bodyHtml}</section>`;
