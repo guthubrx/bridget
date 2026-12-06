@@ -2305,6 +2305,16 @@ pub(crate) fn ready_waiting_steps(graph: &NativeGraphRecord) -> Vec<String> {
 }
 
 pub(crate) fn graph_console_url(graph_id: &str) -> String {
+    if let Ok(raw) = std::env::var("BRIDGET_CONSOLE_PUBLIC_URL") {
+        let base = raw.trim().trim_end_matches('/');
+        if base.starts_with("https://")
+            && !base.contains('?')
+            && !base.contains('#')
+            && base.bytes().all(|b| b > 0x20 && b != 0x7f)
+        {
+            return format!("{base}/?view=activity&graph={graph_id}");
+        }
+    }
     let port = std::env::var("BRIDGET_CONSOLE_PORT")
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())

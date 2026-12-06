@@ -1678,3 +1678,142 @@ async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
     assert!(an_json["by_roadmap_item"].is_array());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn spec450_trusted_sso_origin_rehydrates_session_and_rejects_unauthenticated() {
+    let dir = std::env::temp_dir().join(format!("bridget-sso-ui-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let reg = dir.join("agents.json");
+    fs::write(&reg, r#"{"agents":{},"routing_policy":{"version":2,"revision":1,"enabled":true,"connections":[],"model_catalog":{},"machine_policies":{}}}"#).unwrap();
+
+    // 1) Sans --trusted-sso-origin (mode local par defaut), les en-tetes X-Authenticated-* sont ignores.
+    let listener_local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_local = listener_local.local_addr().unwrap().port();
+    let state_local = new_console_state(
+        port_local,
+        "launch-local".into(),
+        Some(reg.clone()),
+        Some(reg.clone()),
+        dir.join("prefs-local.json"),
+        Duration::from_secs(300),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener_local, build_console_router(state_local)).await;
+    });
+    let spoof = raw_http(
+        port_local,
+        "GET",
+        "/api/session",
+        &[
+            ("x-authenticated-user", "francois"),
+            ("x-authenticated-sub", "sub-1"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(spoof.status, 401, "sans trusted_sso_origin, SSO doit etre refuse");
+
+    // 2) Avec --trusted-sso-origin https://bridget.cartae.app, un client SSO authentifie
+    //    recupere son client_token et peut executer une mutation avec Origin=https://bridget.cartae.app.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_sso = listener.local_addr().unwrap().port();
+    let state = new_console_state(
+        port_sso,
+        "launch-sso".into(),
+        Some(reg.clone()),
+        Some(reg.clone()),
+        dir.join("prefs-sso.json"),
+        Duration::from_secs(300),
+    )
+    .with_trusted_sso_origin("https://bridget.cartae.app");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_console_router(state)).await;
+    });
+
+    let unauth = raw_http(port_sso, "GET", "/api/session", &[], None).await;
+    assert_eq!(unauth.status, 401, "sans en-tetes SSO ni cookie -> 401");
+
+    let sso_sess = raw_http(
+        port_sso,
+        "GET",
+        "/api/session",
+        &[
+            ("x-authenticated-user", "francois"),
+            ("x-authenticated-sub", "sub-francois"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sso_sess.status, 200, "{}", sso_sess.body);
+    let sess_json: Value = serde_json::from_str(&sso_sess.body).unwrap();
+    let ctok = sess_json["client_token"].as_str().unwrap().to_string();
+
+    // Sans x-bridget-token -> 401 meme avec SSO.
+    let no_tok = raw_http(
+        port_sso,
+        "GET",
+        "/api/settings",
+        &[
+            ("x-authenticated-user", "francois"),
+            ("x-authenticated-sub", "sub-francois"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_tok.status, 401);
+
+    // Avec SSO + x-bridget-token -> 200 OK.
+    let ok_get = raw_http(
+        port_sso,
+        "GET",
+        "/api/settings",
+        &[
+            ("x-authenticated-user", "francois"),
+            ("x-authenticated-sub", "sub-francois"),
+            ("x-bridget-token", ctok.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(ok_get.status, 200, "{}", ok_get.body);
+
+    // Mutation avec Origin etranger -> 403 ; avec Origin https://bridget.cartae.app -> 200.
+    let bad_orig = raw_http(
+        port_sso,
+        "POST",
+        "/api/ui-prefs",
+        &[
+            ("x-authenticated-user", "francois"),
+            ("x-authenticated-sub", "sub-francois"),
+            ("x-bridget-token", ctok.as_str()),
+            ("origin", "https://evil.example"),
+        ],
+        Some(r#"{"theme":"dark"}"#),
+    )
+    .await;
+    assert_eq!(bad_orig.status, 403);
+
+    let ok_orig = raw_http(
+        port_sso,
+        "POST",
+        "/api/ui-prefs",
+        &[
+            ("x-authenticated-user", "francois"),
+            ("x-authenticated-sub", "sub-francois"),
+            ("x-bridget-token", ctok.as_str()),
+            ("origin", "https://bridget.cartae.app"),
+        ],
+        Some(r#"{"theme":"dark"}"#),
+    )
+    .await;
+    assert_eq!(ok_orig.status, 200, "{}", ok_orig.body);
+
+    let _ = fs::remove_dir_all(&dir);
+}

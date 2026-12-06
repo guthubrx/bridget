@@ -86,6 +86,7 @@ struct BoundPreview {
 pub(crate) struct ConsoleState {
     expected_host: String,
     expected_origin: String,
+    trusted_sso_origin: Option<String>,
     cookie_name: String,
     launch_token: Arc<Mutex<Option<String>>>,
     session_id: String,
@@ -111,6 +112,11 @@ impl ConsoleState {
         &self,
     ) -> Option<Arc<dyn crate::console_activity::ActivityBackend>> {
         self.activity_override.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn with_trusted_sso_origin(mut self, origin: impl Into<String>) -> Self {
+        self.trusted_sso_origin = Some(origin.into());
+        self
     }
     #[cfg(test)]
     pub(crate) fn with_activity_backend(
@@ -397,15 +403,52 @@ fn consume_pairing_token_file(path: &Path, expected_port: u16, provided: &str) -
     }
 }
 
+fn validate_trusted_sso_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let Some(authority) = trimmed.strip_prefix("https://") else {
+        return Err("--trusted-sso-origin doit commencer par https://".to_string());
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+        || !trimmed.bytes().all(|b| b > 0x20 && b != 0x7f)
+    {
+        return Err("--trusted-sso-origin invalide (origine HTTPS pure attendue, ex. https://bridget.cartae.app)".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_sso_authenticated(headers: &HeaderMap, state: &ConsoleState) -> bool {
+    if state.trusted_sso_origin.is_none() {
+        return false;
+    }
+    let has_user = headers
+        .get("x-authenticated-user")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_sub = headers
+        .get("x-authenticated-sub")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    has_user && has_sub
+}
+
 fn session_cookie_header(state: &ConsoleState) -> Option<HeaderValue> {
+    let secure = if state.trusted_sso_origin.is_some() {
+        "; Secure"
+    } else {
+        ""
+    };
     let raw = if state.persistent {
         format!(
-            "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+            "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure}",
             state.cookie_name, state.session_id, PERSISTENT_COOKIE_MAX_AGE_SECS
         )
     } else {
         format!(
-            "{}={}; HttpOnly; SameSite=Strict; Path=/",
+            "{}={}; HttpOnly; SameSite=Strict; Path=/{secure}",
             state.cookie_name, state.session_id
         )
     };
@@ -680,7 +723,10 @@ pub(crate) fn check_private_auth(
         let origin_ok = headers
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|o| o == state.expected_origin);
+            .is_some_and(|o| {
+                o == state.expected_origin
+                    || state.trusted_sso_origin.as_deref() == Some(o)
+            });
         if !origin_ok {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -698,7 +744,8 @@ pub(crate) fn check_private_auth(
     }
     let cookie_ok =
         extract_cookie(headers, &state.cookie_name).is_some_and(|val| val == state.session_id);
-    if !cookie_ok {
+    let sso_ok = is_sso_authenticated(headers, state);
+    if !cookie_ok && !sso_ok {
         return Err((
             StatusCode::UNAUTHORIZED,
             "session_required",
@@ -845,7 +892,8 @@ async fn route_api_session(State(state): State<ConsoleState>, headers: HeaderMap
     }
     let cookie_ok =
         extract_cookie(&headers, &state.cookie_name).is_some_and(|val| val == state.session_id);
-    if !cookie_ok {
+    let sso_ok = is_sso_authenticated(&headers, &state);
+    if !cookie_ok && !sso_ok {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "session_required",
@@ -854,7 +902,7 @@ async fn route_api_session(State(state): State<ConsoleState>, headers: HeaderMap
         );
     }
     let mut resp_headers = security_headers();
-    if state.persistent
+    if (state.persistent || sso_ok)
         && let Some(cookie) = session_cookie_header(&state)
     {
         resp_headers.insert(header::SET_COOKIE, cookie);
@@ -1606,6 +1654,7 @@ pub(crate) fn new_console_state(
     ConsoleState {
         expected_host: format!("127.0.0.1:{port}"),
         expected_origin: format!("http://127.0.0.1:{port}"),
+        trusted_sso_origin: None,
         cookie_name: format!("bridget_console_sid_{port}"),
         launch_token: Arc::new(Mutex::new(Some(launch_token))),
         session_id: uuid::Uuid::new_v4().simple().to_string(),
@@ -1630,6 +1679,10 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
     let mut persistent = false;
     let mut rotate_session = false;
     let mut registry: Option<PathBuf> = None;
+    let mut trusted_sso_origin: Option<String> = std::env::var("BRIDGET_CONSOLE_TRUSTED_SSO_ORIGIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut initial_view: Option<String> = None;
     let mut initial_graph: Option<String> = None;
     let mut initial_task: Option<String> = None;
@@ -1667,6 +1720,13 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
                 registry = Some(PathBuf::from(
                     args.get(i + 1).ok_or("--registry exige un chemin")?,
                 ));
+                i += 2;
+            }
+            "--trusted-sso-origin" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--trusted-sso-origin exige une origine HTTPS")?;
+                trusted_sso_origin = Some(validate_trusted_sso_origin(raw)?);
                 i += 2;
             }
             "--view" => {
@@ -1790,6 +1850,10 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
             .await
             .map_err(|e| format!("ecoute locale impossible : {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let validated_sso = match trusted_sso_origin {
+            Some(raw) => Some(validate_trusted_sso_origin(&raw)?),
+            None => None,
+        };
         let mut state = new_console_state(
             addr.port(),
             launch_token.clone(),
@@ -1798,6 +1862,7 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
             prefs_path,
             SESSION_TTL,
         );
+        state.trusted_sso_origin = validated_sso;
         if let Some(saved) = persistent_session {
             state.session_id = saved.session_id;
             state.client_token = saved.client_token;
