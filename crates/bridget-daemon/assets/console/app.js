@@ -144,6 +144,9 @@ function applyTheme(pref) {
       ? (resolved === "dark" ? "Système · Sombre actif" : "Système · Clair actif")
       : "";
   }
+  if (state.activeView === "energy" && state.usageData && typeof render === "function") {
+    render();
+  }
 }
 
 async function setThemePref(value) {

@@ -190,6 +190,613 @@ function renderMachineCell(machineId, engine, cell, lang) {
   return `<td${clickAttr}><div class="u-cell"><div class="u-cline"><span class="dot ${dotCls}"></span>${line}</div>${subHtml}</div></td>`;
 }
 
+const trajState = {
+  win: "7j",
+  focusKey: "all",
+  showIdeal: true,
+  collapsed: (() => {
+    try { return localStorage.getItem("bridget_usage_traj_collapsed") === "1"; } catch { return false; }
+  })(),
+};
+
+function isLightTheme() {
+  return document.documentElement.getAttribute("data-theme") === "light";
+}
+
+function fmtRate(v, lang) {
+  const s = (Math.round((v || 0) * 10) / 10).toFixed(1);
+  return lang === "en" ? s : s.replace(".", ",");
+}
+
+function fmtShortTime(epochSecs, lang) {
+  try {
+    return new Date(epochSecs * 1000).toLocaleString(lang === "en" ? "en-US" : "fr-FR", {
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function fmtDayLabel(epochSecs, is24, lang) {
+  try {
+    const d = new Date(epochSecs * 1000);
+    if (is24) {
+      return d.toLocaleTimeString(lang === "en" ? "en-US" : "fr-FR", { hour: "2-digit", minute: "2-digit" });
+    }
+    return d.toLocaleDateString(lang === "en" ? "en-US" : "fr-FR", { weekday: "short", day: "numeric" });
+  } catch {
+    return "";
+  }
+}
+
+function trajColor(t, idx, light) {
+  const darkPal = {
+    claude: ["#d88d73", "#e2a78e"],
+    codex_hit: ["#d87878", "#e49393"],
+    codex: ["#59ad8a", "#7aa2d4", "#64b5b0"],
+    ag_3p: ["#6c9be8", "#9c7ee8", "#80a8ee"],
+    ag_gem: ["#d4ad5a", "#64b5b0", "#c9964e"],
+    other: ["#9aa3b2", "#7aa2d4"],
+  };
+  const lightPal = {
+    claude: ["#b65e40", "#9c4d32"],
+    codex_hit: ["#a83c3c", "#8f2e2e"],
+    codex: ["#267355", "#426da6", "#257d78"],
+    ag_3p: ["#3655b3", "#6d48b8", "#2d68a8"],
+    ag_gem: ["#9f6d14", "#257d78", "#8f5f12"],
+    other: ["#5b6575", "#426da6"],
+  };
+  const pal = light ? lightPal : darkPal;
+  if (t.engine === "claude") return pal.claude[idx % pal.claude.length];
+  if (t.engine === "codex") {
+    if (t.wall_status === "hit") return pal.codex_hit[idx % pal.codex_hit.length];
+    return pal.codex[idx % pal.codex.length];
+  }
+  if (t.engine === "antigravity") {
+    const wKey = `${t.window || ""} ${t.pool || ""} ${t.window_label || ""}`.toLowerCase();
+    if (wKey.includes("gemini")) return pal.ag_gem[idx % pal.ag_gem.length];
+    return pal.ag_3p[idx % pal.ag_3p.length];
+  }
+  return pal.other[idx % pal.other.length];
+}
+
+function shortAccountHandle(label) {
+  const s = String(label || "").trim();
+  const at = s.indexOf("@");
+  if (at > 0 && s.length > 22) {
+    return `${s.slice(0, Math.min(at, 12))}@${s.slice(at + 1, at + 7)}`;
+  }
+  return s.length > 24 ? `${s.slice(0, 22)}...` : s;
+}
+
+function trajDisplayName(t) {
+  const eng = t.engine === "antigravity"
+    ? (String(t.window || "").toLowerCase().includes("gemini") ? "Gemini" : "AG Claude/GPT")
+    : (t.engine === "claude" ? "Claude" : (t.engine === "codex" ? "Codex" : t.engine));
+  return `${eng} · ${shortAccountHandle(t.account_label)}`;
+}
+
+function trajPoolTag(t) {
+  if (t.engine !== "antigravity") return "";
+  const w = `${t.window || ""} ${t.window_label || ""}`.toLowerCase();
+  if (w.includes("gemini")) return "Gemini";
+  if (w.includes("3p") || w.includes("claude") || w.includes("gpt")) return "Claude/GPT";
+  return t.window_label || "";
+}
+
+function formatAccelBadge(t, lang) {
+  if (t.wall_status === "hit") {
+    return { text: lang === "en" ? "Wall hit" : "Mur atteint", tone: "err" };
+  }
+  if (typeof t.accel_ratio === "number") {
+    if (t.accel_ratio >= 1.35) {
+      const r = fmtRate(t.accel_ratio, lang);
+      return { text: `↗ x${r}`, tone: t.wall_status === "risk" ? "err" : "warn" };
+    }
+    if (t.accel_ratio <= 0.75) {
+      const pct = Math.max(1, Math.min(99, Math.round((1 - t.accel_ratio) * 100)));
+      return { text: `↘ -${pct} %`, tone: "ok" };
+    }
+    return { text: lang === "en" ? "→ steady" : "→ stable", tone: t.wall_status === "risk" ? "warn" : "ok" };
+  }
+  if (typeof t.rate_recent_pct_per_h === "number") {
+    if (t.rate_recent_pct_per_h >= 0.1) {
+      const tone = t.wall_status === "risk" ? "err" : (t.wall_status === "warn" ? "warn" : "ok");
+      return { text: `${fmtRate(t.rate_recent_pct_per_h, lang)} %/h`, tone };
+    }
+    return { text: lang === "en" ? "→ calm" : "→ calme", tone: "ok" };
+  }
+  return { text: lang === "en" ? "Collecting" : "En collecte", tone: "muted" };
+}
+
+function formatWallLine(t, now, lang) {
+  if (t.wall_status === "hit") {
+    if (t.resets_at && t.resets_at > now) {
+      return `${lang === "en" ? "Reset" : "Reset"} ${fmtShortTime(t.resets_at, lang)}`;
+    }
+    return lang === "en" ? "100 % reached" : "Plafond 100 %";
+  }
+  if ((t.wall_status === "risk" || t.wall_status === "warn") && t.wall_eta_at) {
+    const before = t.wall_before_reset_secs ? ` (-${formatDurShort(t.wall_before_reset_secs)})` : "";
+    return `${lang === "en" ? "Wall" : "Mur"} ${fmtShortTime(t.wall_eta_at, lang)}${before}`;
+  }
+  if (typeof t.projected_at_reset_pct === "number") {
+    return lang === "en"
+      ? `Safe · ~${t.projected_at_reset_pct} % at reset`
+      : `Sûr · ~${t.projected_at_reset_pct} % au reset`;
+  }
+  return `${t.used_percent} % ${lang === "en" ? "used" : "utilisé"}`;
+}
+
+function renderInlineSparklineSvg(t, color, now) {
+  const W = 112, H = 28, padX = 3, padY = 4;
+  const nowX = 78;
+  const yOf = (p) => padY + (H - padY * 2) * (1 - Math.max(0, Math.min(100, p)) / 100);
+  const dur = t.window_duration_secs || (7 * 86400);
+  const pastStart = now - dur;
+  const pts = (t.points || []).filter((p) => p[0] >= pastStart && p[0] <= now + 60);
+  const mapped = pts.map(([ts, u]) => {
+    const frac = Math.max(0, Math.min(1, (ts - pastStart) / dur));
+    return [padX + frac * (nowX - padX), yOf(u)];
+  });
+  const curY = yOf(t.used_percent);
+  if (!mapped.length) mapped.push([nowX, curY]);
+  const d = mapped.length >= 2
+    ? mapped.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ")
+    : "";
+  // Pont discret entre debut de cycle et premier point reel si historique partiel
+  let bridge = "";
+  if (t.cycle_start_at && pts.length && pts[0][0] > t.cycle_start_at + 3600) {
+    const bx = padX + Math.max(0, Math.min(1, (t.cycle_start_at - pastStart) / dur)) * (nowX - padX);
+    bridge = `<line x1="${bx.toFixed(1)}" y1="${yOf(0).toFixed(1)}" x2="${mapped[0][0].toFixed(1)}" y2="${mapped[0][1].toFixed(1)}" stroke="${color}" stroke-width="1.2" stroke-dasharray="2 2" opacity="0.35"/>`;
+  }
+  // Projection jusqu'au bord droit
+  let endX = W - padX;
+  let endY = curY;
+  let hitDot = "";
+  if (t.wall_status === "hit") {
+    endY = yOf(100);
+    hitDot = `<circle cx="${nowX}" cy="${yOf(100)}" r="2.8" fill="var(--err-solid)"/>`;
+  } else if ((t.wall_status === "risk" || t.wall_status === "warn") && t.wall_eta_at) {
+    const hWall = Math.max(0.5, (t.wall_eta_at - now) / 3600);
+    const hMax = Math.max(24, t.resets_at ? Math.min(72, (t.resets_at - now) / 3600) : 48);
+    endX = nowX + Math.max(0.18, Math.min(1, hWall / hMax)) * (W - padX - nowX);
+    endY = yOf(100);
+    hitDot = `<circle cx="${endX.toFixed(1)}" cy="${yOf(100).toFixed(1)}" r="2.8" fill="${t.wall_status === "risk" ? "var(--err-solid)" : "var(--warn-solid)"}"/>`;
+  } else if (typeof t.projected_at_reset_pct === "number") {
+    endY = yOf(t.projected_at_reset_pct);
+  }
+  return `<svg class="u-spark-svg" viewBox="0 0 ${W} ${H}" aria-hidden="true">
+    <line x1="${padX}" y1="${yOf(100)}" x2="${W - padX}" y2="${yOf(100)}" stroke="${t.wall_status === "safe" ? "var(--grid-line)" : "var(--err-border)"}" stroke-dasharray="3 2"/>
+    <line x1="${nowX}" y1="${padY}" x2="${nowX}" y2="${H - padY}" stroke="var(--grid-line)"/>
+    ${bridge}
+    ${d ? `<path d="${d}" fill="none" stroke="${color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
+    <line x1="${nowX}" y1="${curY.toFixed(1)}" x2="${endX.toFixed(1)}" y2="${endY.toFixed(1)}" stroke="${color}" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.85"/>
+    <circle cx="${nowX}" cy="${curY.toFixed(1)}" r="2.4" fill="${color}"/>
+    ${hitDot}
+  </svg>`;
+}
+
+function renderVelocityMiniBars(t, lang) {
+  const slots = t.vel_24h || [];
+  const W = 280, H = 42, pL = 4, pR = 4, pT = 5, pB = 4;
+  const sus = typeof t.sustainable_rate_pct_per_h === "number" ? t.sustainable_rate_pct_per_h : 0;
+  const vals = slots.map((v) => (typeof v === "number" ? v : 0));
+  const maxV = Math.max(sus * 1.35, ...vals, 0.5);
+  const yV = (v) => pT + (H - pT - pB) * (1 - Math.min(maxV, v) / maxV);
+  const bw = (W - pL - pR) / Math.max(1, slots.length);
+  const bars = slots.map((v, i) => {
+    const x = pL + i * bw + 2;
+    const w = Math.max(4, bw - 4);
+    if (v === null || v === undefined) {
+      return `<rect x="${x.toFixed(1)}" y="${(H - pB - 2).toFixed(1)}" width="${w.toFixed(1)}" height="2" rx="1" fill="var(--border)"/>`;
+    }
+    const y = yV(v);
+    const h = Math.max(2, H - pB - y);
+    const fill = sus > 0 && v > sus * 1.4
+      ? "var(--err-solid)"
+      : (sus > 0 && v > sus ? "var(--warn-solid)" : "var(--ok-solid)");
+    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${fill}" opacity="0.9"/>`;
+  }).join("");
+  const susLine = sus > 0
+    ? `<line x1="${pL}" y1="${yV(sus).toFixed(1)}" x2="${W - pR}" y2="${yV(sus).toFixed(1)}" stroke="var(--warn)" stroke-width="1.3" stroke-dasharray="4 3"/>`
+    : "";
+  const susTxt = sus > 0
+    ? `${lang === "en" ? "Max safe" : "Seuil max"} : ${fmtRate(sus, lang)} %/h`
+    : (lang === "en" ? "24h burn rate (%/h)" : "Vitesse 24 h (%/h)");
+  return `<div class="utraj-vel-wrap">
+    <div class="utraj-vel-head"><span>${lang === "en" ? "24h velocity (2h slots)" : "Vitesse 24 h (créneaux de 2 h)"}</span><span>${esc(susTxt)}</span></div>
+    <svg class="utraj-vel-svg" viewBox="0 0 ${W} ${H}" aria-hidden="true">${bars}${susLine}</svg>
+  </div>`;
+}
+
+function buildTrajectorySvgHtml(trajs, colorByKey, now, lang) {
+  const W = 980, H = 286;
+  const padL = 52, padR = 22, padT = 22, padB = 30;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const is24 = trajState.win === "24h";
+  const pastSecs = is24 ? 24 * 3600 : 7 * 86400;
+  const pastStart = now - pastSecs;
+
+  const focusId = trajState.focusKey;
+  const focusedTraj = focusId !== "all" ? trajs.find((t) => t.key === focusId) : null;
+
+  // Horizon futur adaptatif : 26 h par defaut, ajuste au reset du compte focalise (12 h .. 72 h)
+  let horizonHours = 26;
+  if (focusedTraj && focusedTraj.resets_at && focusedTraj.resets_at > now) {
+    const hRst = (focusedTraj.resets_at - now) / 3600;
+    horizonHours = Math.max(12, Math.min(72, Math.ceil(hRst)));
+  } else {
+    const riskResets = trajs
+      .filter((t) => (t.wall_status === "risk" || t.wall_status === "warn") && t.resets_at && t.resets_at > now)
+      .map((t) => (t.resets_at - now) / 3600);
+    if (riskResets.length) {
+      horizonHours = Math.max(12, Math.min(48, Math.ceil(Math.max(...riskResets))));
+    }
+  }
+
+  const nowX = padL + plotW * 0.72;
+  const futureW = padL + plotW - nowX;
+  const yOf = (pct) => padT + plotH * (1 - Math.max(0, Math.min(100, pct)) / 100);
+  const xPastTs = (ts) => padL + Math.max(0, Math.min(1, (ts - pastStart) / pastSecs)) * (nowX - padL);
+  const xFutHrs = (hrs) => nowX + Math.max(0, Math.min(1, hrs / horizonHours)) * futureW;
+
+  let out = `<defs>
+    <pattern id="utrajWallHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="var(--err)" stroke-opacity="0.32" stroke-width="3"/>
+    </pattern>
+  </defs>`;
+  out += `<rect x="${nowX}" y="${padT}" width="${futureW}" height="${plotH}" fill="var(--future-shade)"/>`;
+  out += `<rect x="${padL}" y="${yOf(100)}" width="${plotW}" height="${yOf(92) - yOf(100)}" fill="var(--wall-band)"/>`;
+
+  [0, 25, 50, 75, 100].forEach((p) => {
+    const y = yOf(p);
+    const isWall = p === 100;
+    out += `<line x1="${padL}" y1="${y}" x2="${padL + plotW}" y2="${y}" stroke="${isWall ? "var(--err-solid)" : "var(--grid-line)"}" stroke-width="${isWall ? 1.5 : 1}" ${isWall ? 'stroke-dasharray="6 4"' : ""}/>`;
+    out += `<text x="${padL - 9}" y="${y + 4}" text-anchor="end" font-size="11" font-weight="${isWall ? 700 : 500}" fill="${isWall ? "var(--err)" : "var(--muted)"}">${p} %</text>`;
+  });
+  out += `<text x="${padL + 8}" y="${yOf(100) + 14}" font-size="10.5" font-weight="700" fill="var(--err)">${lang === "en" ? "100 % WALL (blocked until reset)" : "MUR 100 % (blocage jusqu'au reset)"}</text>`;
+
+  // Graduations X reelles
+  const pastTicks = is24 ? 4 : 6;
+  for (let i = 0; i < pastTicks; i++) {
+    const ts = pastStart + Math.round((pastSecs * i) / pastTicks);
+    const x = xPastTs(ts);
+    out += `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--grid-line)"/>`;
+    out += `<text x="${x.toFixed(1)}" y="${H - 9}" text-anchor="middle" font-size="10.5" fill="var(--muted)">${esc(fmtDayLabel(ts, is24, lang))}</text>`;
+  }
+  out += `<line x1="${nowX.toFixed(1)}" y1="${padT - 4}" x2="${nowX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--text)" stroke-width="1.3" opacity="0.8"/>`;
+  out += `<text x="${nowX.toFixed(1)}" y="${H - 9}" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text)">${lang === "en" ? "Now" : "Maintenant"}</text>`;
+
+  const midFutTs = now + Math.round((horizonHours * 0.5) * 3600);
+  const endFutTs = now + Math.round(horizonHours * 3600);
+  const midFutX = xFutHrs(horizonHours * 0.5);
+  const endFutX = xFutHrs(horizonHours);
+  out += `<line x1="${midFutX.toFixed(1)}" y1="${padT}" x2="${midFutX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--grid-line)"/>`;
+  out += `<text x="${midFutX.toFixed(1)}" y="${H - 9}" text-anchor="middle" font-size="10.5" fill="var(--muted)">${esc(fmtShortTime(midFutTs, lang))}</text>`;
+  out += `<line x1="${endFutX.toFixed(1)}" y1="${padT}" x2="${endFutX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--grid-line)"/>`;
+  out += `<text x="${endFutX.toFixed(1)}" y="${H - 9}" text-anchor="end" font-size="10.5" fill="var(--muted)">+${horizonHours}h</text>`;
+
+  // Diagonale de rythme ideal
+  if (trajState.showIdeal) {
+    let x0 = padL, y0 = yOf(0), x1 = endFutX, y1 = yOf(100);
+    if (focusedTraj && focusedTraj.cycle_start_at && focusedTraj.resets_at && focusedTraj.resets_at > focusedTraj.cycle_start_at) {
+      const cs = focusedTraj.cycle_start_at;
+      const rst = focusedTraj.resets_at;
+      const dur = rst - cs;
+      if (cs < pastStart) {
+        const pctAtStart = ((pastStart - cs) / dur) * 100;
+        x0 = padL;
+        y0 = yOf(pctAtStart);
+      } else {
+        x0 = xPastTs(cs);
+        y0 = yOf(0);
+      }
+      const hrsToRst = (rst - now) / 3600;
+      if (hrsToRst <= horizonHours) {
+        x1 = xFutHrs(hrsToRst);
+        y1 = yOf(100);
+      } else {
+        const pctAtEnd = ((now + horizonHours * 3600 - cs) / dur) * 100;
+        x1 = endFutX;
+        y1 = yOf(pctAtEnd);
+      }
+    }
+    out += `<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}" stroke="var(--muted)" stroke-width="1.25" stroke-dasharray="4 5" opacity="0.72"/>`;
+    out += `<text x="${((x0 + x1) * 0.44).toFixed(1)}" y="${((y0 + y1) * 0.5 - 6).toFixed(1)}" font-size="10.5" fill="var(--muted)">${lang === "en" ? "Ideal linear pace" : "Rythme linéaire idéal"}</text>`;
+  }
+
+  // Trier pour dessiner le compte focalise ou le plus critique au premier plan
+  const priority = (t) => (t.key === focusId ? 10 : (t.wall_status === "risk" ? 4 : (t.wall_status === "warn" ? 3 : (t.wall_status === "hit" ? 2 : 1))));
+  const ordered = [...trajs].sort((a, b) => priority(a) - priority(b));
+  const topRisk = [...trajs]
+    .filter((t) => t.wall_status === "risk" || t.wall_status === "warn")
+    .sort((a, b) => (a.wall_eta_at || 9e15) - (b.wall_eta_at || 9e15))[0] || null;
+  let wallBadgeDrawn = false;
+
+  ordered.forEach((t) => {
+    const col = colorByKey.get(t.key) || "var(--accent)";
+    const isFocus = focusId === t.key;
+    const isDim = focusId !== "all" && !isFocus;
+    const opacity = isDim ? 0.16 : 1;
+    const strokeW = isFocus ? 3.1 : (t.wall_status === "risk" ? 2.6 : 2.0);
+
+    const visiblePts = (t.points || []).filter(([ts]) => ts >= pastStart && ts <= now + 60);
+    const mapped = visiblePts.map(([ts, u]) => [xPastTs(ts), yOf(u)]);
+    if (!mapped.length) mapped.push([nowX, yOf(t.used_percent)]);
+
+    // Pont discret si historique ne remonte pas au debut du cycle
+    if (!isDim && t.cycle_start_at && visiblePts.length && visiblePts[0][0] > Math.max(pastStart, t.cycle_start_at) + 3600) {
+      const bx = xPastTs(Math.max(pastStart, t.cycle_start_at));
+      const by = t.cycle_start_at >= pastStart ? yOf(0) : yOf(Math.max(0, t.used_percent * 0.25));
+      out += `<line x1="${bx.toFixed(1)}" y1="${by.toFixed(1)}" x2="${mapped[0][0].toFixed(1)}" y2="${mapped[0][1].toFixed(1)}" stroke="${col}" stroke-width="1.3" stroke-dasharray="2 4" opacity="0.38"/>`;
+    }
+
+    if (mapped.length >= 2) {
+      const d = mapped.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+      if (!isDim && (isFocus || (focusId === "all" && topRisk && topRisk.key === t.key))) {
+        const firstX = mapped[0][0];
+        const lastX = mapped[mapped.length - 1][0];
+        out += `<path d="${d} L${lastX.toFixed(1)},${yOf(0).toFixed(1)} L${firstX.toFixed(1)},${yOf(0).toFixed(1)} Z" fill="${col}" fill-opacity="0.09"/>`;
+      }
+      out += `<path d="${d}" fill="none" stroke="${col}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round" opacity="${opacity}"/>`;
+      // Halo d'acceleration si rythme recent > seuil soutenable
+      if (!isDim && typeof t.rate_recent_pct_per_h === "number" && typeof t.sustainable_rate_pct_per_h === "number" && t.rate_recent_pct_per_h > t.sustainable_rate_pct_per_h && t.wall_status !== "hit") {
+        const tail = mapped.slice(-Math.min(4, mapped.length));
+        const tailD = tail.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+        out += `<path d="${tailD}" fill="none" stroke="${col}" stroke-width="${strokeW + 3.2}" stroke-linecap="round" opacity="0.26"/>`;
+      }
+    }
+
+    // Projection future apres Maintenant
+    const showProj = !isDim && (isFocus || focusId === "all");
+    if (showProj) {
+      const curU = t.used_percent;
+      const rFast = typeof t.rate_recent_pct_per_h === "number" ? t.rate_recent_pct_per_h : (t.rate_avg_pct_per_h || 0);
+      const rSlow = typeof t.rate_avg_pct_per_h === "number" ? t.rate_avg_pct_per_h : rFast;
+
+      const projEnd = (rate) => {
+        if (curU >= 100) return [xFutHrs(horizonHours), yOf(100)];
+        if (rate <= 0.005) return [xFutHrs(horizonHours), yOf(curU)];
+        const hrsTo100 = (100 - curU) / rate;
+        if (hrsTo100 <= horizonHours) return [xFutHrs(hrsTo100), yOf(100)];
+        return [xFutHrs(horizonHours), yOf(curU + rate * horizonHours)];
+      };
+
+      const pFast = projEnd(rFast);
+      const pSlow = projEnd(rSlow);
+
+      // Cone entre rythme recent et rythme moyen (pour le compte focalise ou le premier a risque)
+      if (isFocus || (topRisk && topRisk.key === t.key)) {
+        const coneD = `M${nowX.toFixed(1)},${yOf(curU).toFixed(1)} L${pFast[0].toFixed(1)},${pFast[1].toFixed(1)} L${pSlow[0].toFixed(1)},${pSlow[1].toFixed(1)} Z`;
+        out += `<path d="${coneD}" fill="${col}" fill-opacity="0.14"/>`;
+        out += `<line x1="${nowX.toFixed(1)}" y1="${yOf(curU).toFixed(1)}" x2="${pSlow[0].toFixed(1)}" y2="${pSlow[1].toFixed(1)}" stroke="${col}" stroke-width="1.35" stroke-dasharray="2 4" opacity="0.65"/>`;
+      }
+      out += `<line x1="${nowX.toFixed(1)}" y1="${yOf(curU).toFixed(1)}" x2="${pFast[0].toFixed(1)}" y2="${pFast[1].toFixed(1)}" stroke="${col}" stroke-width="${isFocus ? 2.4 : 1.9}" stroke-dasharray="6 4" opacity="${isDim ? 0.16 : 0.92}"/>`;
+
+      // Marqueur de collision au mur 100 %
+      if ((t.wall_status === "risk" || t.wall_status === "warn") && t.wall_eta_at) {
+        const hrsWall = (t.wall_eta_at - now) / 3600;
+        if (hrsWall > 0 && hrsWall <= horizonHours) {
+          const hitX = xFutHrs(hrsWall);
+          const rstHrs = t.resets_at && t.resets_at > now ? Math.min(horizonHours, (t.resets_at - now) / 3600) : horizonHours;
+          const rstX = xFutHrs(rstHrs);
+          if (rstX > hitX + 4 && (isFocus || !wallBadgeDrawn)) {
+            out += `<rect x="${hitX.toFixed(1)}" y="${yOf(100)}" width="${(rstX - hitX).toFixed(1)}" height="12" fill="url(#utrajWallHatch)" stroke="var(--err-border)"/>`;
+          }
+          out += `<line x1="${hitX.toFixed(1)}" y1="${yOf(100)}" x2="${hitX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--err)" stroke-width="1.1" stroke-dasharray="3 3" opacity="0.7"/>`;
+          out += `<circle cx="${hitX.toFixed(1)}" cy="${yOf(100)}" r="4.6" fill="${t.wall_status === "risk" ? "var(--err-solid)" : "var(--warn-solid)"}" stroke="var(--surface)" stroke-width="1.8"/>`;
+
+          if (isFocus || !wallBadgeDrawn) {
+            wallBadgeDrawn = true;
+            const bTitle = `${trajDisplayName(t)} : ${lang === "en" ? "Wall" : "Mur"} ${fmtShortTime(t.wall_eta_at, lang)}`;
+            const bSub = t.wall_before_reset_secs
+              ? `${formatDurShort(t.wall_before_reset_secs)} ${lang === "en" ? "before reset" : "avant reset"}`
+              : "";
+            const badgeW = Math.min(248, Math.max(175, bTitle.length * 6.4 + 20));
+            const badgeX = Math.min(W - badgeW - 14, Math.max(nowX + 6, hitX - 24));
+            const badgeY = yOf(100) + 20;
+            out += `<rect x="${badgeX.toFixed(1)}" y="${badgeY}" width="${badgeW.toFixed(1)}" height="${bSub ? 36 : 22}" rx="6" fill="var(--err-bg)" stroke="var(--err-border)"/>`;
+            out += `<text x="${(badgeX + 9).toFixed(1)}" y="${badgeY + 14}" font-size="10.5" font-weight="700" fill="var(--err)">${esc(bTitle)}</text>`;
+            if (bSub) {
+              out += `<text x="${(badgeX + 9).toFixed(1)}" y="${badgeY + 28}" font-size="10" fill="var(--text-2)">${esc(bSub)}</text>`;
+            }
+          }
+        }
+      }
+    }
+
+    const lastPt = mapped[mapped.length - 1];
+    out += `<circle cx="${lastPt[0].toFixed(1)}" cy="${lastPt[1].toFixed(1)}" r="${isFocus ? 4.8 : 3.8}" fill="${col}" stroke="var(--surface)" stroke-width="1.8" opacity="${opacity}"/>`;
+  });
+
+  out += `<line id="usageTrajHoverLine" x1="${nowX.toFixed(1)}" y1="${padT}" x2="${nowX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="3 3" visibility="hidden"/>`;
+  out += `<rect id="usageTrajHoverCatch" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair"/>`;
+
+  return {
+    svgInner: out,
+    meta: { W, H, padL, padR, padT, padB, plotW, plotH, nowX, futureW, pastStart, pastSecs, horizonHours },
+  };
+}
+
+function renderTrajectoryCard(trajs, colorByKey, now, lang) {
+  if (!trajs.length) return "";
+  const focusId = trajState.focusKey;
+  const focused = focusId !== "all" ? trajs.find((t) => t.key === focusId) : null;
+  const urgentCount = trajs.filter((t) => t.wall_status === "risk" || t.wall_status === "warn").length;
+  const hitCount = trajs.filter((t) => t.wall_status === "hit").length;
+
+  let badgeHtml = `<span class="pill ok">${lang === "en" ? "No wall projected" : "Aucun mur prévu"}</span>`;
+  if (urgentCount > 0) {
+    badgeHtml = `<span class="pill err">${urgentCount} ${lang === "en" ? (urgentCount > 1 ? "walls before reset" : "wall before reset") : (urgentCount > 1 ? "murs avant reset" : "mur avant reset")}</span>`;
+  } else if (hitCount > 0) {
+    badgeHtml = `<span class="pill warn">${hitCount} ${lang === "en" ? "at 100 % wall" : "au mur 100 %"}</span>`;
+  }
+
+  // Etendue reelle d'historique collecte
+  let oldestTs = now;
+  for (const t of trajs) {
+    if (t.points && t.points.length && t.points[0][0] < oldestTs) oldestTs = t.points[0][0];
+  }
+  const histSpanSecs = Math.max(0, now - oldestTs);
+  const histNote = histSpanSecs < 1800
+    ? (lang === "en" ? "Live history starting (samples every 15 min up to 7d)" : "Historique en démarrage (mesures toutes les 15 min jusqu'à 7 j)")
+    : `${lang === "en" ? "Measured history" : "Historique mesuré"} : ${formatDurShort(histSpanSecs)}`;
+
+  const headerHtml = `<div class="utraj-head">
+    <div class="utraj-head-l">
+      <h3 class="utraj-title">${lang === "en" ? "Usage trajectory & wall risk" : "Trajectoire de consommation et risque de mur"}</h3>
+      ${badgeHtml}
+    </div>
+    <div class="utraj-ctrl" role="toolbar" aria-label="${lang === "en" ? "Chart controls" : "Contrôles de la courbe"}">
+      <button class="utraj-btn${trajState.win === "7j" ? " active" : ""}" type="button" data-traj-win="7j">${lang === "en" ? "7 days" : "7 jours"}</button>
+      <button class="utraj-btn${trajState.win === "24h" ? " active" : ""}" type="button" data-traj-win="24h">${lang === "en" ? "24 hours" : "24 heures"}</button>
+      <button class="utraj-btn${trajState.showIdeal ? " active" : ""}" type="button" id="trajIdealBtn" aria-pressed="${trajState.showIdeal ? "true" : "false"}">${lang === "en" ? "Ideal pace" : "Rythme idéal"}</button>
+      <button class="utraj-btn" type="button" id="trajCollapseBtn" aria-expanded="${trajState.collapsed ? "false" : "true"}">${trajState.collapsed ? (lang === "en" ? "Expand ▾" : "Déplier ▾") : (lang === "en" ? "Fold ▾" : "Replier ▾")}</button>
+    </div>
+  </div>`;
+
+  if (trajState.collapsed) {
+    return `<section class="utraj-card" id="usageTrajCard">${headerHtml}</section>`;
+  }
+
+  const pillsHtml = `<div class="utraj-filters">
+    <div class="utraj-ctrl" role="toolbar" aria-label="${lang === "en" ? "Account series" : "Courbes d'abonnements"}">
+      <button class="utraj-btn${focusId === "all" ? " active" : ""}" type="button" data-traj-focus="all">${lang === "en" ? "All tracked" : "Tous suivis"}</button>
+      ${trajs.map((t) => {
+        const col = colorByKey.get(t.key) || "var(--accent)";
+        return `<button class="utraj-btn${focusId === t.key ? " active" : ""}" type="button" data-traj-focus="${esc(t.key)}"><span class="utraj-swatch" style="background:${col}"></span><span>${esc(trajDisplayName(t))} (${t.used_percent} %)</span></button>`;
+      }).join("")}
+    </div>
+    <span class="utraj-note">${esc(histNote)}</span>
+  </div>`;
+
+  const built = buildTrajectorySvgHtml(trajs, colorByKey, now, lang);
+
+  // Bandeau de synthese compact (1 ligne en mode global, ou focus + vitesse 24h en mode compte selectionne)
+  let footerHtml = "";
+  if (focused) {
+    const accel = formatAccelBadge(focused, lang);
+    const wall = formatWallLine(focused, now, lang);
+    const rateTxt = typeof focused.rate_recent_pct_per_h === "number"
+      ? `${lang === "en" ? "Recent" : "Récent"} : ${fmtRate(focused.rate_recent_pct_per_h, lang)} %/h`
+      : (lang === "en" ? "Waiting for more samples" : "En attente de points récents");
+    const avgTxt = typeof focused.rate_avg_pct_per_h === "number"
+      ? ` · ${lang === "en" ? "7d avg" : "Moyenne"} : ${fmtRate(focused.rate_avg_pct_per_h, lang)} %/h`
+      : "";
+    footerHtml = `<div class="utraj-focus-bar">
+      <div>
+        <div style="font-weight:650">${esc(trajDisplayName(focused))} · <span class="u-${accel.tone}">${esc(accel.text)}</span></div>
+        <div style="color:var(--muted);margin-top:2px">${esc(wall)} · ${esc(rateTxt)}${esc(avgTxt)}</div>
+      </div>
+      ${renderVelocityMiniBars(focused, lang)}
+      <button class="utraj-btn" type="button" id="trajClearFocusBtn">${lang === "en" ? "Show all" : "Tout voir"}</button>
+    </div>`;
+  } else {
+    const nextWall = [...trajs]
+      .filter((t) => (t.wall_status === "risk" || t.wall_status === "warn") && t.wall_eta_at)
+      .sort((a, b) => a.wall_eta_at - b.wall_eta_at)[0];
+    const fastest = [...trajs]
+      .filter((t) => typeof t.accel_ratio === "number" && t.accel_ratio >= 1.2)
+      .sort((a, b) => b.accel_ratio - a.accel_ratio)[0];
+    const wallSummary = nextWall
+      ? `<span class="utraj-sum-item"><strong class="u-err">${lang === "en" ? "Next wall" : "Prochain mur"} :</strong> ${esc(trajDisplayName(nextWall))} (${esc(formatWallLine(nextWall, now, lang))})</span>`
+      : `<span class="utraj-sum-item"><strong class="u-ok">${lang === "en" ? "Wall risk" : "Risque mur"} :</strong> ${lang === "en" ? "none before next reset" : "aucun mur prévu avant reset"}</span>`;
+    const accelSummary = fastest
+      ? `<span class="utraj-sum-item"><strong class="u-warn">${lang === "en" ? "Fastest acceleration" : "Accélération"} :</strong> ${esc(trajDisplayName(fastest))} (x${fmtRate(fastest.accel_ratio, lang)})</span>`
+      : `<span class="utraj-sum-item"><span class="u-muted">${lang === "en" ? "Click any curve or inline sparkline to inspect 24h velocity." : "Cliquez sur une micro-courbe ci-dessous pour isoler sa trajectoire et sa vitesse 24 h."}</span></span>`;
+    footerHtml = `<div class="utraj-summary"><div class="utraj-summary-items">${wallSummary}${accelSummary}</div></div>`;
+  }
+
+  return `<section class="utraj-card" id="usageTrajCard" data-traj-meta='${esc(JSON.stringify(built.meta))}'>
+    ${headerHtml}
+    ${pillsHtml}
+    <div class="utraj-stage" id="usageTrajStage">
+      <svg class="utraj-svg" id="usageTrajSvg" viewBox="0 0 980 286" role="img" aria-label="${lang === "en" ? "Cumulative usage curve and wall projection" : "Courbe cumulée de consommation et projection vers le mur 100 %"}">${built.svgInner}</svg>
+      <div class="utraj-tt" id="usageTrajTt"></div>
+    </div>
+    ${footerHtml}
+  </section>`;
+}
+
+function wireTrajectoryHover(trajs, colorByKey, now, lang) {
+  const card = document.getElementById("usageTrajCard");
+  const svg = document.getElementById("usageTrajSvg");
+  const catchRect = document.getElementById("usageTrajHoverCatch");
+  const hoverLine = document.getElementById("usageTrajHoverLine");
+  const tt = document.getElementById("usageTrajTt");
+  const stage = document.getElementById("usageTrajStage");
+  if (!card || !svg || !catchRect || !hoverLine || !tt || !stage) return;
+
+  let meta;
+  try { meta = JSON.parse(card.getAttribute("data-traj-meta") || "{}"); } catch { return; }
+  const { W, padL, plotW, nowX, futureW, pastStart, pastSecs, horizonHours } = meta;
+  const focusId = trajState.focusKey;
+
+  catchRect.onmousemove = (e) => {
+    const rect = svg.getBoundingClientRect();
+    const sx = ((e.clientX - rect.left) / rect.width) * W;
+    const clampedX = Math.max(padL, Math.min(padL + plotW, sx));
+    hoverLine.setAttribute("x1", clampedX.toFixed(1));
+    hoverLine.setAttribute("x2", clampedX.toFixed(1));
+    hoverLine.setAttribute("visibility", "visible");
+
+    const inFuture = clampedX > nowX;
+    let headL = "";
+    const headR = inFuture ? (lang === "en" ? "Projection" : "Projection") : (lang === "en" ? "Measured" : "Mesuré");
+    const rows = [];
+
+    if (!inFuture) {
+      const frac = Math.max(0, Math.min(1, (clampedX - padL) / (nowX - padL)));
+      const targetTs = Math.round(pastStart + frac * pastSecs);
+      headL = formatDateTime(targetTs, lang);
+      for (const t of trajs) {
+        if (focusId !== "all" && focusId !== t.key) continue;
+        const pts = t.points || [];
+        if (!pts.length) continue;
+        let best = pts[0];
+        let bestDist = Math.abs(pts[0][0] - targetTs);
+        for (const p of pts) {
+          const d = Math.abs(p[0] - targetTs);
+          if (d < bestDist) { best = p; bestDist = d; }
+        }
+        const valTxt = bestDist > pastSecs * 0.25 && targetTs < pts[0][0]
+          ? "-"
+          : `${best[1]} %`;
+        const col = colorByKey.get(t.key) || "var(--accent)";
+        rows.push(`<div class="utraj-tt-row"><span class="utraj-tt-name"><span class="utraj-swatch" style="background:${col}"></span>${esc(trajDisplayName(t))}</span><span class="utraj-tt-val">${valTxt}</span></div>`);
+      }
+    } else {
+      const hrsAhead = ((clampedX - nowX) / futureW) * horizonHours;
+      headL = `+${fmtRate(hrsAhead, lang)} h (${fmtShortTime(now + Math.round(hrsAhead * 3600), lang)})`;
+      for (const t of trajs) {
+        if (focusId !== "all" && focusId !== t.key) continue;
+        const rate = typeof t.rate_recent_pct_per_h === "number" ? t.rate_recent_pct_per_h : (t.rate_avg_pct_per_h || 0);
+        const est = Math.min(100, Math.round(t.used_percent + rate * hrsAhead));
+        const lbl = est >= 100 ? (lang === "en" ? "100 % (Wall)" : "100 % (Mur)") : `${est} %`;
+        const col = colorByKey.get(t.key) || "var(--accent)";
+        rows.push(`<div class="utraj-tt-row"><span class="utraj-tt-name"><span class="utraj-swatch" style="background:${col}"></span>${esc(trajDisplayName(t))}</span><span class="utraj-tt-val">${lbl}</span></div>`);
+      }
+    }
+
+    tt.innerHTML = `<div class="utraj-tt-head"><span>${esc(headL)}</span><span style="color:var(--muted);font-weight:500">${esc(headR)}</span></div>${rows.join("")}`;
+    tt.classList.add("visible");
+    const stRect = stage.getBoundingClientRect();
+    const leftPx = Math.min(stRect.width - 235, Math.max(10, e.clientX - stRect.left + 14));
+    const topPx = Math.max(8, Math.min(stRect.height - 120, e.clientY - stRect.top - 10));
+    tt.style.left = `${leftPx}px`;
+    tt.style.top = `${topPx}px`;
+  };
+  catchRect.onmouseleave = () => {
+    hoverLine.setAttribute("visibility", "hidden");
+    tt.classList.remove("visible");
+  };
+}
+
 export function renderUsageView(ctx) {
   const {
     data, arbitrageData, statusData, filter, refreshing, refreshingId, lang,
@@ -210,6 +817,26 @@ export function renderUsageView(ctx) {
   const subs = data.subscriptions || [];
   const activeFilter = filter || "all";
   const subById = new Map(subs.map((s) => [s.id, s]));
+  const light = isLightTheme();
+  const allTrajs = Array.isArray(data.trajectories) ? data.trajectories : [];
+  const visibleTrajs = allTrajs.filter((t) => activeFilter === "all" || (activeFilter === "other" ? (t.engine === "cursor" || t.engine === "glm") : t.engine === activeFilter));
+  if (trajState.focusKey !== "all" && !visibleTrajs.some((t) => t.key === trajState.focusKey)) {
+    trajState.focusKey = "all";
+  }
+  const colorByKey = new Map();
+  const engCounters = {};
+  visibleTrajs.forEach((t) => {
+    const bucket = `${t.engine}:${trajPoolTag(t)}`;
+    const idx = engCounters[bucket] || 0;
+    engCounters[bucket] = idx + 1;
+    colorByKey.set(t.key, trajColor(t, idx, light));
+  });
+  const trajsBySub = new Map();
+  for (const t of visibleTrajs) {
+    const arr = trajsBySub.get(t.subscription_id) || [];
+    arr.push(t);
+    trajsBySub.set(t.subscription_id, arr);
+  }
 
   const filters = [
     ["all", lang === "en" ? "All" : "Tous"],
@@ -301,12 +928,31 @@ export function renderUsageView(ctx) {
       : (lang === "en" ? "Switch OAuth account on one or all machines" : "Changer le compte connecté sur une ou plusieurs machines d'un coup");
     const manageBtn = `<button class="u-btn${s.logged_in === false ? " warn-b" : ""}" type="button" title="${esc(manageTitle)}" data-manage-sub="${esc(s.id)}">${s.logged_in === false ? (lang === "en" ? "Sign in" : "Connecter") : (lang === "en" ? "Switch" : "Changer")}</button>`;
 
-    return `<div class="u-row${isActive ? " is-active" : ""}">
+    const subTrajs = trajsBySub.get(s.id) || [];
+    const sparkHtml = subTrajs.length
+      ? `<div class="u-spark-col" role="listbox" aria-label="${lang === "en" ? "Usage trajectory" : "Trajectoire"}">${subTrajs.map((t) => {
+          const col = colorByKey.get(t.key) || "var(--accent)";
+          const accel = formatAccelBadge(t, lang);
+          const wallLine = formatWallLine(t, now, lang);
+          const poolTag = subTrajs.length > 1 ? trajPoolTag(t) : "";
+          const isFoc = trajState.focusKey === t.key;
+          return `<div class="u-spark-item${isFoc ? " is-focused" : ""}" role="option" aria-selected="${isFoc ? "true" : "false"}" tabindex="0" data-spark-key="${esc(t.key)}" title="${lang === "en" ? "Click to focus on trajectory chart" : "Cliquer pour isoler sur la courbe du haut"}">
+            ${renderInlineSparklineSvg(t, col, now)}
+            <div class="u-spark-meta">
+              <div class="u-spark-l1">${poolTag ? `<span class="u-muted">${esc(poolTag)} · </span>` : ""}<span class="u-${accel.tone}">${esc(accel.text)}</span></div>
+              <div class="u-spark-l2">${esc(wallLine)}</div>
+            </div>
+          </div>`;
+        }).join("")}</div>`
+      : "";
+
+    return `<div class="u-row${isActive ? " is-active" : ""}${subTrajs.length ? " has-spark" : ""}">
       <div class="u-who">
         <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span class="u-email">${esc(s.account_label)}</span>${badge}${renderPlanBtn(s)}</div>
         ${chips}
       </div>
       ${gauges}
+      ${sparkHtml}
       ${renderResets(s)}
       <div class="u-acts">${pinBtn}${refBtn}${manageBtn}</div>
     </div>`;
@@ -401,7 +1047,73 @@ export function renderUsageView(ctx) {
     </details>`);
   }
 
-  root.innerHTML = renderHeadroomCard(data, lang, refreshing) + toolbar + paceLegend + `<div class="u-wrap">${sections.length ? sections.join("") : `<div class="empty-box">${lang === "en" ? "No subscriptions for this filter." : "Aucun abonnement pour ce filtre."}</div>`}</div>`;
+  const trajSection = renderTrajectoryCard(visibleTrajs, colorByKey, now, lang);
+  root.innerHTML = renderHeadroomCard(data, lang, refreshing) + trajSection + toolbar + paceLegend + `<div class="u-wrap">${sections.length ? sections.join("") : `<div class="empty-box">${lang === "en" ? "No subscriptions for this filter." : "Aucun abonnement pour ce filtre."}</div>`}</div>`;
+
+  const wireTrajControls = () => {
+    wireTrajectoryHover(visibleTrajs, colorByKey, now, lang);
+    for (const wb of root.querySelectorAll("[data-traj-win]")) {
+      wb.onclick = () => {
+        trajState.win = wb.getAttribute("data-traj-win") === "24h" ? "24h" : "7j";
+        renderUsageView(ctx);
+      };
+    }
+    const idealBtn = document.getElementById("trajIdealBtn");
+    if (idealBtn) {
+      idealBtn.onclick = () => {
+        trajState.showIdeal = !trajState.showIdeal;
+        renderUsageView(ctx);
+      };
+    }
+    const colBtn = document.getElementById("trajCollapseBtn");
+    if (colBtn) {
+      colBtn.onclick = () => {
+        trajState.collapsed = !trajState.collapsed;
+        try { localStorage.setItem("bridget_usage_traj_collapsed", trajState.collapsed ? "1" : "0"); } catch {}
+        renderUsageView(ctx);
+      };
+    }
+    for (const fb of root.querySelectorAll("[data-traj-focus]")) {
+      fb.onclick = () => {
+        const k = fb.getAttribute("data-traj-focus") || "all";
+        trajState.focusKey = trajState.focusKey === k && k !== "all" ? "all" : k;
+        renderUsageView(ctx);
+      };
+    }
+    const clearBtn = document.getElementById("trajClearFocusBtn");
+    if (clearBtn) {
+      clearBtn.onclick = () => {
+        trajState.focusKey = "all";
+        renderUsageView(ctx);
+      };
+    }
+    for (const sp of root.querySelectorAll("[data-spark-key]")) {
+      const pick = () => {
+        const k = sp.getAttribute("data-spark-key") || "all";
+        trajState.focusKey = trajState.focusKey === k ? "all" : k;
+        if (trajState.focusKey !== "all" && trajState.collapsed) {
+          trajState.collapsed = false;
+          try { localStorage.setItem("bridget_usage_traj_collapsed", "0"); } catch {}
+        }
+        renderUsageView(ctx);
+        const card = document.getElementById("usageTrajCard");
+        if (card && trajState.focusKey !== "all") {
+          const r = card.getBoundingClientRect();
+          if (r.top < 48 || r.bottom > window.innerHeight) {
+            card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+        }
+      };
+      sp.onclick = pick;
+      sp.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          pick();
+        }
+      };
+    }
+  };
+  wireTrajControls();
 
   const savePol = () => {
     if (!onSaveHeadroomPolicy) return;
