@@ -2813,7 +2813,24 @@ fn observe_routing_candidates_for_project(
             .filter_map(|fact| serde_json::from_str::<Value>(&fact.summary).ok())
             .find(|quota| quota["launch_blocked"] == true)
         {
-            provider_quota_exhausted_refusal(&quota, &plan.decision_notes)
+            let now_ref = unix_timestamp();
+            let alternatives = {
+                let st = state.lock().recover_poison();
+                suggest_available_quota_alternatives(
+                    &st.registry,
+                    &st.provider_limits,
+                    request.engine.as_deref(),
+                    request.model.as_deref(),
+                    now_ref,
+                )
+            };
+            provider_quota_exhausted_refusal_with_alternatives(
+                &quota,
+                &plan.decision_notes,
+                request.engine.as_deref(),
+                request.model.as_deref(),
+                &alternatives,
+            )
         } else {
             "routing_candidate_unavailable".into()
         });
@@ -2823,7 +2840,201 @@ fn observe_routing_candidates_for_project(
     score_routing_candidates_with_yield(request, plan, &host, now, yield_ctx.as_ref())
 }
 
+fn suggest_available_quota_alternatives(
+    registry: &crate::registry::AgentRegistry,
+    limits: &crate::provider_limits::ProviderLimits,
+    excluded_engine: Option<&str>,
+    excluded_model: Option<&str>,
+    now: i64,
+) -> Vec<Value> {
+    let Some(policy) = registry.routing_policy() else {
+        return Vec::new();
+    };
+    let Some(cache_path) = usage_cache_path_for_registry(registry) else {
+        return Vec::new();
+    };
+    if !cache_path.exists() {
+        return Vec::new();
+    }
+    let arb_path = crate::account_yield::arbitrage_path_for_registry(registry.source());
+    let arb_file = crate::account_yield::load_arbitrage_file(&arb_path);
+    let excl_eng = excluded_engine.map(|e| e.trim().to_ascii_lowercase());
+    let excl_mod = excluded_model.map(|m| m.trim().to_ascii_lowercase());
+    let excl_pool = excl_mod.as_deref().map(|m| {
+        let eng_hint = excl_eng.as_deref().unwrap_or("");
+        crate::account_yield::pool_for_model(eng_hint, Some(m))
+    });
+
+    // Grouper les connexions actives et non bloquees par (engine, pool).
+    let mut by_eng_pool: BTreeMap<
+        (String, &'static str),
+        (
+            Vec<(String, String, Option<String>)>,
+            Vec<String>,
+        ),
+    > = BTreeMap::new();
+
+    for conn in &policy.connections {
+        if !conn.enabled {
+            continue;
+        }
+        if policy
+            .machine_policies
+            .get(&conn.machine_id)
+            .is_some_and(|mp| !mp.enabled)
+        {
+            continue;
+        }
+        let eng = conn.engine.to_ascii_lowercase();
+        if let Some(ref ee) = excl_eng
+            && excl_mod.is_none()
+            && *ee == eng
+        {
+            continue;
+        }
+        if limits
+            .quota(&conn.agent_type, now)
+            .is_some_and(|q| q.launch_blocked)
+        {
+            continue;
+        }
+        let profile_dir = registry.get(&conn.agent_type).ok().and_then(|def| {
+            match eng.as_str() {
+                "codex" => def.codex_home.as_deref(),
+                "claude" => def.claude_config_dir.as_deref(),
+                "antigravity" => def.antigravity_home.as_deref(),
+                _ => None,
+            }
+            .map(str::to_string)
+        });
+        let Some(models) = policy.model_catalog.get(&conn.connection_id) else {
+            continue;
+        };
+        for m in models {
+            let model_lc = m.model.to_ascii_lowercase();
+            let pool = crate::account_yield::pool_for_model(&eng, Some(m.model.as_str()));
+            if let Some(ref em) = excl_mod {
+                if model_lc == *em {
+                    continue;
+                }
+                if excl_eng.as_deref() == Some(eng.as_str()) && excl_pool == Some(pool) {
+                    continue;
+                }
+            }
+            let cached = crate::usage_quotas::routing_quota_from_cache_for_model_at(
+                &cache_path,
+                &conn.connection_id,
+                &eng,
+                &conn.machine_id,
+                profile_dir.as_deref(),
+                Some(m.model.as_str()),
+                now,
+            );
+            if cached.as_ref().is_some_and(|q| q.launch_blocked) {
+                continue;
+            }
+            let entry = by_eng_pool.entry((eng.clone(), pool)).or_default();
+            if !entry.0.iter().any(|(cid, _, _)| cid == &conn.connection_id) {
+                entry.0.push((
+                    conn.connection_id.clone(),
+                    conn.machine_id.clone(),
+                    profile_dir.clone(),
+                ));
+            }
+            if !entry.1.contains(&m.model) {
+                entry.1.push(m.model.clone());
+            }
+        }
+    }
+
+    let mut ranked: Vec<(u16, Value)> = Vec::new();
+    for ((eng, pool), (conns, mut models)) in by_eng_pool {
+        if conns.is_empty() || models.is_empty() {
+            continue;
+        }
+        // Choisir un modele representatif du meilleur palier qualite pour ce (engine, pool).
+        models.sort_by_key(|m| {
+            let (tier, _) = arb_file.effective_tier(m);
+            (tier, m.clone())
+        });
+        let best_model = models[0].clone();
+        let yield_res = crate::account_yield::routing_yield_for_connections(
+            &cache_path,
+            &arb_path,
+            &eng,
+            &[pool],
+            &conns,
+            now,
+        );
+        let best_choice = yield_res
+            .top_choices
+            .into_iter()
+            .find(|(p, _)| p == pool)
+            .map(|(_, ch)| ch);
+        let (score, account_label, reason) = if let Some(ch) = best_choice {
+            (ch.score, ch.account_key, ch.reason)
+        } else {
+            let max_score = yield_res
+                .yield_scores
+                .iter()
+                .filter(|((p, _), _)| p == pool)
+                .map(|(_, s)| *s)
+                .max()
+                .unwrap_or(50);
+            (
+                max_score,
+                conns[0].0.clone(),
+                "Disponible selon le cache courant".to_string(),
+            )
+        };
+        if score == 0 {
+            continue;
+        }
+        ranked.push((
+            score,
+            json!({
+                "engine": eng,
+                "model": best_model,
+                "pool": pool,
+                "account": account_label,
+                "score": score,
+                "reason": reason,
+            }),
+        ));
+    }
+    ranked.sort_by(|(sa, va), (sb, vb)| {
+        sb.cmp(sa)
+            .then_with(|| va["engine"].as_str().cmp(&vb["engine"].as_str()))
+            .then_with(|| va["model"].as_str().cmp(&vb["model"].as_str()))
+    });
+    ranked.into_iter().take(3).map(|(_, v)| v).collect()
+}
+
+fn format_alternatives_summary(alternatives: &[Value]) -> String {
+    alternatives
+        .iter()
+        .enumerate()
+        .map(|(idx, alt)| {
+            let eng = alt["engine"].as_str().unwrap_or("?");
+            let model = alt["model"].as_str().unwrap_or("?");
+            let reason = alt["reason"].as_str().unwrap_or("disponible");
+            format!("{}) {eng}/{model} ({reason})", idx + 1)
+        })
+        .collect::<Vec<_>>()
+        .join(" ; ")
+}
+
 fn provider_quota_exhausted_refusal(quota: &Value, decision_notes: &[String]) -> String {
+    provider_quota_exhausted_refusal_with_alternatives(quota, decision_notes, None, None, &[])
+}
+
+fn provider_quota_exhausted_refusal_with_alternatives(
+    quota: &Value,
+    decision_notes: &[String],
+    requested_engine: Option<&str>,
+    requested_model: Option<&str>,
+    alternatives: &[Value],
+) -> String {
     let worker_rejected: Vec<Value> = decision_notes
         .iter()
         .filter_map(|note| serde_json::from_str::<Value>(note).ok())
@@ -2840,14 +3051,38 @@ fn provider_quota_exhausted_refusal(quota: &Value, decision_notes: &[String]) ->
             })
         })
         .collect();
-    let message = if worker_rejected.is_empty() {
-        "Le quota d’une connexion compatible est épuisé ; aucune autre cible n’est disponible."
-    } else {
-        "Le quota d’une connexion compatible est épuisé et au moins une autre connexion déclarée sur le maître a été écartée par le worker cible (capability_unavailable : vérifier la synchronisation du registre --registry-file du worker)."
+    let target_label = match (requested_engine, requested_model) {
+        (Some(e), Some(m)) => format!("{e}/{m}"),
+        (Some(e), None) => e.to_string(),
+        (None, Some(m)) => m.to_string(),
+        (None, None) => "la cible demandée".to_string(),
     };
+    let mut message = if !worker_rejected.is_empty() {
+        "Le quota d’une connexion compatible est épuisé et au moins une autre connexion déclarée sur le maître a été écartée par le worker cible (capability_unavailable : vérifier la synchronisation du registre --registry-file du worker).".to_string()
+    } else if !alternatives.is_empty() {
+        format!(
+            "Plus de tokens disponibles sur {target_label} (aucune substitution silencieuse). Propositions disponibles maintenant (Zéro gâchis) : {}. Relancez avec une nouvelle request_id en choisissant l'une de ces cibles, ou laissez engine et model vides pour l'arbitrage automatique Zéro gâchis.",
+            format_alternatives_summary(alternatives)
+        )
+    } else {
+        "Le quota d’une connexion compatible est épuisé ; aucune autre cible n’est disponible.".to_string()
+    };
+    if !worker_rejected.is_empty() && !alternatives.is_empty() {
+        message.push_str(&format!(
+            " Propositions disponibles maintenant (Zéro gâchis) : {}.",
+            format_alternatives_summary(alternatives)
+        ));
+    }
     let mut detail = json!({"resets_at": quota["resets_at"]});
     if !worker_rejected.is_empty() {
         detail["worker_rejected_candidates"] = json!(worker_rejected);
+    }
+    if !alternatives.is_empty() {
+        detail["exhausted_target"] = json!({
+            "engine": requested_engine,
+            "model": requested_model,
+        });
+        detail["alternatives"] = json!(alternatives);
     }
     format!(
         "provider_quota_exhausted:{}",
@@ -2903,10 +3138,11 @@ fn build_routing_yield_context(
     let mut yield_scores = HashMap::new();
     let mut top_choices = Vec::new();
     let mut tier_ranks = HashMap::new();
-    let cross_provider_enabled = request.engine.is_none();
+    let mut cross_provider_enabled = request.engine.is_none();
 
     // Lot 2 : Arbitrage « Zéro gâchis » par `(engine, pool)` (ex. `gemini` et `3p` séparés sur Antigravity)
-    // + scores inter-fournisseurs quand le moteur est libre.
+    // + scores inter-fournisseurs quand le moteur est libre, ET comparaison entre pools d'un même moteur
+    // lorsque le modèle est laissé libre (ex. Antigravity `gemini` vs `3p`).
     if let Some(cache_path) = usage_cache_path.as_deref() {
         let mut by_engine: HashMap<String, Vec<(String, String, Option<String>)>> = HashMap::new();
         let mut pools_by_engine: HashMap<String, Vec<&'static str>> = HashMap::new();
@@ -2926,15 +3162,24 @@ fn build_routing_yield_context(
                 pentry.push(pool);
             }
         }
+        let has_multi_pool_free_model =
+            request.model.is_none() && pools_by_engine.values().any(|ps| ps.len() >= 2);
+        if has_multi_pool_free_model {
+            cross_provider_enabled = true;
+        }
         let distinct_engines = by_engine.len();
         for (eng, conns) in by_engine {
-            if conns.len() < 2 && (!cross_provider_enabled || distinct_engines < 2) {
-                continue;
-            }
             let pools = pools_by_engine
                 .get(&eng)
                 .map(Vec::as_slice)
                 .unwrap_or(&["default"]);
+            let multi_pool_free_model = request.model.is_none() && pools.len() >= 2;
+            if conns.len() < 2
+                && (!cross_provider_enabled || distinct_engines < 2)
+                && !multi_pool_free_model
+            {
+                continue;
+            }
             let res = crate::account_yield::routing_yield_for_connections(
                 cache_path,
                 &arb_path,
@@ -13050,12 +13295,27 @@ fn target_resolver_in_catalogue171<'a>(
             .or_else(|| limits.quota(agent_type, unix_timestamp()))
             && quota.launch_blocked
         {
-            return Err(format!(
-                "provider_quota_exhausted:{}",
-                json!({
-                    "message":"Le quota du fournisseur est épuisé.",
-                    "detail":{"resets_at":quota.resets_at},
-                })
+            let now_q = unix_timestamp();
+            let eng_opt = match target.protocol.as_str() {
+                "claude_stream_json" => Some("claude"),
+                "codex_app_server" => Some("codex"),
+                "acp" => Some("antigravity"),
+                _ => None,
+            };
+            let alternatives = suggest_available_quota_alternatives(
+                registry,
+                limits,
+                eng_opt,
+                Some(model),
+                now_q,
+            );
+            let quota_json = json!({"launch_blocked": true, "resets_at": quota.resets_at});
+            return Err(provider_quota_exhausted_refusal_with_alternatives(
+                &quota_json,
+                &[],
+                eng_opt,
+                Some(model),
+                &alternatives,
             ));
         }
         Ok((scoped, snapshot, effective))
@@ -15964,13 +16224,58 @@ fn fail_quota_task(
     }
     reconcile_quota_relaunch(st, task, error, now)?;
     close_lost_execution(st, task, error)?;
+    persist_usage_limit_exhaustion(st, task, error, now);
+    let enriched_error = {
+        let eng_opt = match task.definition.protocol.as_str() {
+            "claude_stream_json" => Some("claude"),
+            "codex_app_server" => Some("codex"),
+            "acp" => Some("antigravity"),
+            _ => None,
+        };
+        let mod_opt = match &task.request {
+            NativeDelegationRequest::Delegate { model, .. } => Some(model.as_str()),
+            _ => None,
+        };
+        let alternatives = suggest_available_quota_alternatives(
+            &st.registry,
+            &st.provider_limits,
+            eng_opt,
+            mod_opt,
+            now,
+        );
+        if alternatives.is_empty() {
+            error.chars().take(1024).collect::<String>()
+        } else {
+            let mut obj = serde_json::from_str::<Value>(error)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({"code": error}));
+            if let Some(map) = obj.as_object_mut() {
+                map.entry("code").or_insert_with(|| json!("usage_limit"));
+                let target_lbl = match (eng_opt, mod_opt) {
+                    (Some(e), Some(m)) => format!("{e}/{m}"),
+                    (Some(e), None) => e.to_string(),
+                    (None, Some(m)) => m.to_string(),
+                    (None, None) => "la cible active".to_string(),
+                };
+                map.insert(
+                    "message".into(),
+                    json!(format!(
+                        "Plus de tokens sur {target_lbl} (aucune substitution silencieuse). Propositions disponibles maintenant (Zéro gâchis) : {}.",
+                        format_alternatives_summary(&alternatives)
+                    )),
+                );
+                map.insert("alternatives".into(), json!(alternatives));
+            }
+            obj.to_string().chars().take(1024).collect::<String>()
+        }
+    };
     task.quota_hold = None;
     task.state = "failed".into();
-    task.error = Some(error.chars().take(1024).collect());
+    task.error = Some(enriched_error);
     st.delegation_store.save(task)?;
     st.pending_replies
         .retain(|pending| pending.msg_id != task.mission);
-    persist_usage_limit_exhaustion(st, task, error, now);
     Ok(())
 }
 
