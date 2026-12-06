@@ -574,14 +574,19 @@ function renderBreakdownTable(agg, kairnItems, baseUrl, breakdownTab, mode, lang
     colTitle = lang === "en" ? "Kairn item" : "Lot Kairn";
     const items = kairnItems.list || [];
     rows = items.map((it) => {
-      const tokens = (Number(it.tokens_in) || 0) + (Number(it.tokens_out) || 0) + (Number(it.cache_read_tokens) || 0);
-      const usd = Number(it.cost_usd) || 0;
+      const tokens = Number(it.total_tokens)
+        || ((Number(it.input_tokens ?? it.tokens_in) || 0)
+          + (Number(it.output_tokens ?? it.tokens_out) || 0)
+          + (Number(it.cache_creation_tokens) || 0)
+          + (Number(it.cache_read_tokens) || 0));
+      const usd = Number(it.estimated_api_equiv_usd ?? it.cost_usd) || 0;
       const proj = it.roadmap_project || "";
-      const itemId = it.roadmap_item_id || "";
+      const itemId = it.roadmap_item || it.roadmap_item_id || "";
+      const steps = Number(it.steps ?? it.tasks) || 0;
       return {
         key: `${proj}:${itemId}`,
         label: itemId || "-",
-        sub: proj ? `${proj} · ${Number(it.tasks) || 0} tâche${(Number(it.tasks) || 0) > 1 ? "s" : ""}` : "",
+        sub: proj ? `${proj} · ${steps} étape${steps > 1 ? "s" : ""}` : "",
         url: kairnItemUrl(baseUrl, proj, itemId),
         provider: "other",
         total_usd: usd,
