@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -262,32 +263,81 @@ def detect_prepare_failures(
 def _native_delivery_enqueued_at(
     con: sqlite3.Connection,
     idempotency_key: str,
+    recipient_agent: str,
     issued_at: int,
     has_delegations: bool,
+    has_graphs: bool,
+    has_ledger: bool,
 ) -> int:
-    """Pour native-result-* / native-failure-*, issued_at est la creation de la tache, pas sa fin."""
-    if not has_delegations:
-        return issued_at
-    task_id = None
-    for prefix in ("native-result-", "native-failure-"):
-        if idempotency_key.startswith(prefix):
-            task_id = idempotency_key[len(prefix) :].strip()
-            break
-    if not task_id:
-        return issued_at
-    row = con.execute(
-        "SELECT payload FROM native_delegations WHERE task_id = ? LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if not row or not row["payload"]:
-        return issued_at
-    try:
-        payload = json.loads(row["payload"])
-    except (TypeError, json.JSONDecodeError):
-        return issued_at
-    completed_at = int(payload.get("completed_at") or 0)
-    updated_at = int(payload.get("updated_at") or 0)
-    return max(issued_at, completed_at, updated_at)
+    """Calcule la vraie date de mise en file d'une livraison native.
+
+    Pour les avis de fin de tache (`native-result-*`, `native-failure-*`,
+    y compris les rondes `-r2`, `-r3`...) et les avis de fin de graphe
+    (`native-graph-result-*`, `native-graph-failure-*`), `idempotency_records.issued_at`
+    porte la date de creation de la tache ou du graphe (parfois plusieurs heures
+    plus tot), pas la date d'envoi de l'avis. On croise donc `ledger.ts`
+    (horodatage reel d'ecriture du message), `native_delegation_graphs.updated_at`
+    et `native_delegations.payload` (`completed_at`/`updated_at`).
+    """
+    best = issued_at
+
+    if has_ledger and idempotency_key and recipient_agent:
+        row = con.execute(
+            "SELECT MAX(ts) AS ts FROM ledger WHERE id = ? AND target = ?",
+            (idempotency_key, recipient_agent),
+        ).fetchone()
+        if row and row["ts"]:
+            best = max(best, int(row["ts"]))
+
+    if has_graphs:
+        graph_id = None
+        for prefix in ("native-graph-result-", "native-graph-failure-"):
+            if idempotency_key.startswith(prefix):
+                graph_id = idempotency_key[len(prefix) :].strip()
+                break
+        if graph_id:
+            row = con.execute(
+                "SELECT updated_at, payload FROM native_delegation_graphs WHERE graph_id = ? LIMIT 1",
+                (graph_id,),
+            ).fetchone()
+            if row:
+                if row["updated_at"]:
+                    best = max(best, int(row["updated_at"]))
+                if row["payload"]:
+                    try:
+                        payload = json.loads(row["payload"])
+                        best = max(
+                            best,
+                            int(payload.get("completed_at") or 0),
+                            int(payload.get("updated_at") or 0),
+                        )
+                    except (TypeError, json.JSONDecodeError):
+                        pass
+
+    if has_delegations:
+        task_id = None
+        for prefix in ("native-result-", "native-failure-"):
+            if idempotency_key.startswith(prefix):
+                raw = idempotency_key[len(prefix) :].strip()
+                task_id = re.sub(r"-r\d+$", "", raw)
+                break
+        if task_id:
+            row = con.execute(
+                "SELECT payload FROM native_delegations WHERE task_id = ? LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if row and row["payload"]:
+                try:
+                    payload = json.loads(row["payload"])
+                    best = max(
+                        best,
+                        int(payload.get("completed_at") or 0),
+                        int(payload.get("updated_at") or 0),
+                    )
+                except (TypeError, json.JSONDecodeError):
+                    pass
+
+    return best
 
 
 def detect_stuck_dispatching(
@@ -305,6 +355,8 @@ def detect_stuck_dispatching(
         return []
 
     has_delegations = table_exists(con, "native_delegations")
+    has_graphs = table_exists(con, "native_delegation_graphs")
+    has_ledger = table_exists(con, "ledger")
     cutoff = now - stuck_secs
     oldest = now - max_age_secs
     rows = con.execute(
@@ -326,10 +378,9 @@ def detect_stuck_dispatching(
         WHERE d.phase = 'dispatching'
           AND d.expires_at > ?
           AND i.issued_at <= ?
-          AND i.issued_at >= ?
         ORDER BY i.issued_at ASC
         """,
-        (now, cutoff, oldest),
+        (now, cutoff),
     ).fetchall()
 
     grouped: dict[str, dict[str, Any]] = {}
@@ -337,8 +388,11 @@ def detect_stuck_dispatching(
         enqueued_at = _native_delivery_enqueued_at(
             con,
             str(row["idempotency_key"] or ""),
+            str(row["recipient_agent"] or ""),
             int(row["issued_at"]),
             has_delegations,
+            has_graphs,
+            has_ledger,
         )
         if enqueued_at > cutoff or enqueued_at < oldest:
             continue
