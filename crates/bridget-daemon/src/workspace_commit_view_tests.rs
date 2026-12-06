@@ -2382,6 +2382,10 @@ fn spec331_commit_view_omits_submodule_gitlinks_and_classifies_object_type_failu
         ExportFailure::UnsupportedPath
     );
     assert_eq!(
+        job::failure("workspace_commit_view_unavailable:cause=path_not_in_commit"),
+        ExportFailure::UnsupportedPath
+    );
+    assert_eq!(
         job::failure("workspace_commit_view_unavailable:cause=tree_unavailable"),
         ExportFailure::SourceUnavailable
     );

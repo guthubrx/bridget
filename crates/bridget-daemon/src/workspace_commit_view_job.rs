@@ -42,6 +42,7 @@ pub(crate) fn failure(error: &str) -> ExportFailure {
         Some("link_cycle" | "link_depth_limit") => ExportFailure::LinkCycle,
         Some(
             "path_unsupported"
+            | "path_not_in_commit"
             | "link_unsupported"
             | "object_type_unsupported"
             | "cwd_not_in_commit",

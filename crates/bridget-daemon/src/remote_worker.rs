@@ -7637,6 +7637,15 @@ impl WorkerRuntime {
             ));
         }
         let (anchor, _) = self.store.active_view_execution(execution).map_err(plain)?;
+        if !anchor
+            .manifest_entry_mode(path)
+            .is_some_and(|mode| mode != "120000" && mode != "160000")
+        {
+            return Err((
+                WorkerRefusal::WorkspacePrepareFailed,
+                Some(crate::workspace_git::ExportFailure::UnsupportedPath),
+            ));
+        }
         let key = format!("file-{}", marker_key(&anchor.binding.command));
         if !self.view_writer_available(&anchor.binding, &key)? {
             return Err((

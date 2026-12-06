@@ -371,6 +371,7 @@ fn spec221_c19_file_worker_refusals_keep_observed_code_and_specific_next_action(
         (CommandMismatch, "génération"),
         (ResourceLimit, "borne"),
         (StoreUnavailable, "store"),
+        (InvalidEnvelope, "format relatif"),
     ] {
         let refused = commit_file_worker_refusal(reason, &task);
         assert_eq!(refused["detail"]["cause"], json!(reason));
@@ -415,6 +416,104 @@ fn spec221_c19_preparation_capacity_never_recommends_replaying_a_file_read() {
             .contains("ne relance pas la préparation")
     );
     drop(state);
+    super::tests::cleanup(&config);
+}
+
+#[test]
+fn spec221_c19_unsupported_path_materialization_refusal_explains_missing_commit_file() {
+    use bridget_transport::protocol::*;
+    use std::io::{BufRead, Read};
+    let (mut state, config, task, result) = c19_master_file_fixture();
+    let raw = json!({"agents":{"native-test":{"command":"/bin/sh","args":["app-server"],
+            "protocol":"codex_app_server","forbidden_env":[]}},
+            "machines":{"cartae":{"enabled":true,"worker_id":result.worker.worker_id,
+                "provisioning_revision":result.worker.provisioning_revision,"credential_fingerprint":"a".repeat(64),
+                "allowed_agent_types":["native-test"],"mappings":{}}}});
+    state.registry =
+        AgentRegistry::from_json(&raw.to_string(), state.registry.source().to_path_buf()).unwrap();
+    let (socket, peer) = UnixStream::pair().unwrap();
+    state.connections.insert(
+        "file-worker".into(),
+        Arc::new(Mutex::new(BufWriter::new(socket))),
+    );
+    state.remote_workers.insert(
+        "cartae".into(),
+        RemoteWorkerConnection {
+            identity: result.worker.clone(),
+            conn_id: "file-worker".into(),
+            epoch: "epoch-unsupported".into(),
+            capabilities: vec![WorkerCapability::WorkspaceViewV1],
+            catalogues: HashMap::new(),
+            catalogue_refresh_id: "epoch-unsupported".into(),
+            catalogue_refresh_at: None,
+            contact: WorkerContactState::Connected,
+            last_contact: Instant::now(),
+            last_contact_at: unix_timestamp(),
+        },
+    );
+    let shared = Arc::new(Mutex::new(state));
+    peer.set_nonblocking(false).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let incoming = Arc::clone(&shared);
+    let execution = result.identity.clone();
+    let responder = std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let DaemonToWrapper::WorkerRequest { request } = serde_json::from_str(&line).unwrap()
+        else {
+            panic!("demande worker attendue");
+        };
+        assert_eq!(
+            request.request,
+            WorkerRequestOperation::ReadCommitViewFile {
+                execution: execution.clone(),
+                path: "src/moteur/vue.js".into(),
+            }
+        );
+        let response = WorkerResponse {
+            version: request.version,
+            correlation_id: request.correlation_id,
+            connection_epoch: request.connection_epoch,
+            worker: request.worker,
+            command: request.command,
+            response: WorkerResponseOperation::CommitViewFile {
+                execution,
+                path: "src/moteur/vue.js".into(),
+                available: false,
+                reason: Some(WorkerRefusal::WorkspacePrepareFailed),
+                failure: Some(CommitViewFailure::UnsupportedPath),
+            },
+        };
+        response.validate().unwrap();
+        assert!(
+            super::super::handle_worker_message(
+                &incoming,
+                "file-worker",
+                WrapperToDaemon::WorkerResponse { response }
+            )
+            .is_none()
+        );
+        let _ = reader.into_inner().read(&mut [0u8; 1]);
+    });
+    let refused = read_commit_file(
+        "conn-1",
+        Some(&task.task_id),
+        "src/moteur/vue.js",
+        None,
+        &shared,
+    );
+    assert_eq!(refused["status"], "refused");
+    assert_eq!(refused["code"], "commit_file_materialization_refused");
+    assert_eq!(refused["detail"]["cause"], "unsupported_path");
+    assert_eq!(refused["detail"]["cause_kind"], "commit_view");
+    assert_eq!(refused["detail"]["worker_reason"], "workspace_prepare_failed");
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("absent du commit"));
+    assert!(message.contains("omitted_at_export"));
+    assert!(message.contains("aucun incident Bridget"));
+    responder.join().unwrap();
+    drop(shared);
     super::tests::cleanup(&config);
 }
 
