@@ -1214,6 +1214,50 @@ fn resolve_graph_producer_commit_source_with_origin(
     })
 }
 
+/// Résout la source distante du dernier commit producteur d'une étape de
+/// convergence, y compris après escalade vers un palier supérieur (moment où
+/// `cs.producer_task_id` a été vidé et transféré dans `cs.prior_producer_task_ids`).
+fn resolve_convergence_producer_commit_source(
+    store: &crate::delegation::DelegationStore,
+    graph_owner: &str,
+    step_initial_delegation: &AutoDelegateV2,
+    origin_base_override: Option<&str>,
+    cs: &NativeGraphConvergenceState,
+    commit_override: Option<&str>,
+    target_delegation: &mut AutoDelegateV2,
+) -> Option<super::native_delegation::GraphProducerCommitSource> {
+    let commit = commit_override.or(cs.last_producer_commit.as_deref())?;
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let candidates = cs
+        .producer_task_id
+        .as_deref()
+        .into_iter()
+        .chain(cs.prior_producer_task_ids.iter().rev().map(String::as_str))
+        .chain(
+            cs.iterations
+                .iter()
+                .rev()
+                .filter_map(|it| it.producer_task_id.as_deref()),
+        );
+    for ptid in candidates {
+        if !seen.insert(ptid) {
+            continue;
+        }
+        if let Some(src) = resolve_graph_producer_commit_source_with_origin(
+            store,
+            graph_owner,
+            step_initial_delegation,
+            origin_base_override,
+            Some(ptid),
+            Some(commit),
+            target_delegation,
+        ) {
+            return Some(src);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 fn resolve_graph_producer_commit_source(
     store: &crate::delegation::DelegationStore,
@@ -1346,7 +1390,20 @@ fn resolve_step_base_from_parent(
         parent_task_id,
         Some(&parent_commit),
         target_delegation,
-    );
+    )
+    .or_else(|| {
+        parent.convergence_state.as_ref().and_then(|cs| {
+            resolve_convergence_producer_commit_source(
+                store,
+                graph_owner,
+                &parent.delegation,
+                root_origin.as_deref(),
+                cs,
+                Some(&parent_commit),
+                target_delegation,
+            )
+        })
+    });
     Ok((parent_commit, root_origin, producer_source))
 }
 
@@ -7256,13 +7313,13 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             cs.last_producer_commit.as_deref(),
                             &mut verify_del,
                         );
-                        let producer_source = resolve_graph_producer_commit_source_with_origin(
+                        let producer_source = resolve_convergence_producer_commit_source(
                             &st.delegation_store,
                             &graph.owner,
                             &graph.steps[idx].delegation,
                             graph.steps[idx].origin_base_commit.as_deref(),
-                            cs.producer_task_id.as_deref(),
-                            cs.last_producer_commit.as_deref(),
+                            &cs,
+                            None,
                             &mut verify_del,
                         );
                         // Vérificateur orthogonal (`different_provider: true`) : préférer un moteur
@@ -7466,13 +7523,13 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             &mut fallback_del,
                             cs.last_producer_commit.as_deref(),
                         );
-                        let producer_source = resolve_graph_producer_commit_source_with_origin(
+                        let producer_source = resolve_convergence_producer_commit_source(
                             &st.delegation_store,
                             &graph.owner,
                             &graph.steps[idx].delegation,
                             graph.steps[idx].origin_base_commit.as_deref(),
-                            cs.producer_task_id.as_deref(),
-                            cs.last_producer_commit.as_deref(),
+                            &cs,
+                            None,
                             &mut fallback_del,
                         );
                         fallback_del.task = build_producer_revision_task(
@@ -7721,13 +7778,13 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         &mut cand_del,
                                         cs.last_producer_commit.as_deref(),
                                     );
-                                    let producer_source = resolve_graph_producer_commit_source_with_origin(
+                                    let producer_source = resolve_convergence_producer_commit_source(
                                         &st.delegation_store,
                                         &graph.owner,
                                         &graph.steps[idx].delegation,
                                         graph.steps[idx].origin_base_commit.as_deref(),
-                                        cs.producer_task_id.as_deref(),
-                                        cs.last_producer_commit.as_deref(),
+                                        &cs,
+                                        None,
                                         &mut cand_del,
                                     );
                                     cand_del.request_id = convergence_step_request_id(
@@ -11812,6 +11869,68 @@ mod tests {
                 branch: None,
             })
         );
+
+        // 6) Escalade palier 1 (`produce-new` / Best-of-N) : `cs.producer_task_id` a été vidé
+        // et la tâche productrice archivée dans `cs.prior_producer_task_ids` ; la source distante
+        // doit être retrouvée, épingler `cartae` et substituer `origin_base_commit` à la validation.
+        let cs_escalated = NativeGraphConvergenceState {
+            current_iteration: 4,
+            max_iterations: 4,
+            total_max_iterations: 4,
+            stop_on_stagnation: true,
+            phase: "pending_produce".into(),
+            escalation_tier: 1,
+            tier_escalated: true,
+            escalated_from_reason: Some("max_iterations_reached".into()),
+            producer_task_id: None,
+            prior_producer_task_ids: vec![producer.task_id.clone()],
+            producer_expected_round: 3,
+            verifier_task_id: None,
+            last_producer_commit: Some(sha_prod.into()),
+            last_blocking_fingerprint: None,
+            seen_commits: vec![sha_prod.into()],
+            seen_blocking_fingerprints: Vec::new(),
+            gate_runs: 3,
+            gate_failures: 3,
+            gate_saved_verifier_calls: 3,
+            stagnation_saved_iterations: 0,
+            metrics_recorded: false,
+            outcome: None,
+            iterations: Vec::new(),
+            escalation_candidates: Vec::new(),
+            winning_candidate_id: None,
+            candidates_cancelled: 0,
+            verifier_retry_after: None,
+            verifier_start_retries: 0,
+            gate_retry_after: None,
+            gate_transient_retries: 0,
+        };
+        let mut esc_auto = sample_auto("esc-t1");
+        esc_auto.cwd = step_initial.cwd.clone();
+        esc_auto.machine_id = None;
+        esc_auto.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(sha_prod.into()),
+            branch: None,
+        });
+        apply_commit_to_delegation(&mut esc_auto, cs_escalated.last_producer_commit.as_deref());
+        let src_esc = resolve_convergence_producer_commit_source(
+            &store,
+            "multiverse",
+            &step_initial,
+            Some(sha_origin),
+            &cs_escalated,
+            None,
+            &mut esc_auto,
+        )
+        .expect("source distante retrouvée via prior_producer_task_ids");
+        assert_eq!(esc_auto.machine_id.as_deref(), Some("cartae"));
+        assert_eq!(src_esc.machine_id, "cartae");
+        assert_eq!(src_esc.origin_base_commit.as_deref(), Some(sha_origin));
+        assert_eq!(src_esc.produced_commit, sha_prod);
+        let val_esc =
+            super::native_delegation::routing_source_base_for_validation(&esc_auto, Some(&src_esc))
+                .unwrap();
+        assert_eq!(val_esc.expected_base_commit.as_deref(), Some(sha_origin));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
