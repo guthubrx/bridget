@@ -465,7 +465,7 @@ function renderDailyChart(days, providerList, byDayProvider, mode, lang, light) 
   const xAt = (idx) => (days.length <= 1 ? padL + plotW / 2 : padL + (idx / (days.length - 1)) * plotW);
   const yAt = (val) => baseY - (Math.max(0, val) / niceMax) * plotH;
 
-  const yTicks = [0, 0.333, 0.666, 1].map((f) => {
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => {
     const val = niceMax * f;
     const y = yAt(val);
     const lbl = mode === "cost" ? formatAxisUsd(val) : (val === 0 ? "0" : formatTokensCompact(val));
@@ -542,12 +542,12 @@ function renderBreakdownTable(agg, kairnItems, baseUrl, breakdownTab, mode, lang
   const activeTab = (breakdownTab === "kairn" && !showKairn) ? "model" : breakdownTab;
 
   const tabs = [
-    ["model", lang === "en" ? "Model" : "Modèle"],
-    ["day", lang === "en" ? "Day" : "Jour"],
-    ["project", lang === "en" ? "Project" : "Projet"],
+    ["model", lang === "en" ? "Models" : "Modèles"],
+    ["day", lang === "en" ? "Days" : "Jours"],
+    ["project", lang === "en" ? "Projects" : "Projets"],
   ];
   if (showKairn) {
-    tabs.push(["kairn", lang === "en" ? "Kairn item" : "Lot Kairn"]);
+    tabs.push(["kairn", lang === "en" ? "Kairn items" : "Lots Kairn"]);
   }
 
   let rows = [];
@@ -795,13 +795,13 @@ export function renderUsageAnalyticsPanel({
         : `${share} · ${p.priced ? formatUsd(p.total_usd, lang) : (lang === "en" ? "Unpriced" : "Tarif inconnu")}`;
       const isSelected = providerFilter === p.provider;
       const sessLabel = `${formatInt(p.sessions, lang)} ${p.sessions > 1 ? "sessions" : "session"}`;
-      return `<button type="button" class="ua-prov-row${isSelected ? " active" : ""}" data-ua-pick-provider="${esc(p.provider)}">
+      return `<div class="ua-prov-row${isSelected ? " active" : ""}" role="option" tabindex="0" aria-selected="${isSelected ? "true" : "false"}" data-ua-pick-provider="${esc(p.provider)}">
         <div class="ua-prov-top">
           <span class="ua-prov-id">${svgDot(col, 8)}${vendorLogoSvg(p.provider, 15)}<span class="ua-prov-name">${esc(providerLabel(p.provider, lang))}</span><span class="ua-prov-sess">· ${esc(sessLabel)}</span></span>
           <span class="ua-prov-val mono">${esc(primary)}</span>
         </div>
         <div class="ua-prov-sub">${esc(secondary)}</div>
-      </button>`;
+      </div>`;
     }).join("")
     : `<div class="ua-muted-box">${lang === "en" ? "No provider activity in this window." : "Aucune activité fournisseur sur cette fenêtre."}</div>`;
 
@@ -936,7 +936,7 @@ export function renderUsageAnalyticsPanel({
         <div class="ua-hero-num mono">${esc(heroValue)}</div>
         <div class="ua-hero-sub">${heroSub}</div>
         ${unpricedNote}
-        <div class="ua-prov-list">${provRowsHtml}</div>
+        <div class="ua-prov-list" role="listbox" aria-label="${lang === "en" ? "Providers" : "Fournisseurs"}">${provRowsHtml}</div>
       </div>
       <div class="ua-hero-right">${chartHtml}</div>
     </section>
@@ -997,10 +997,17 @@ export function wireUsageAnalyticsHandlers(root, ctx) {
     };
   }
   for (const row of root.querySelectorAll("[data-ua-pick-provider]")) {
-    row.onclick = () => {
+    const activate = () => {
       const prov = row.getAttribute("data-ua-pick-provider");
       if (!prov || typeof ctx.onAnalyticsProvider !== "function") return;
       ctx.onAnalyticsProvider(ctx.providerFilter === prov ? "all" : prov);
+    };
+    row.onclick = activate;
+    row.onkeydown = (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        activate();
+      }
     };
   }
 

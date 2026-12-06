@@ -1235,6 +1235,8 @@ html[data-embed="drawer"] .s2a-pop-grid { grid-template-columns: 1fr; }
   color: var(--muted);
   font-size: 12px;
 }
+.ua-table th.ua-num,
+.ua-table td.ua-num,
 .ua-num {
   text-align: right;
   white-space: nowrap;
