@@ -3758,6 +3758,10 @@ pub struct NativeGraphConvergenceState {
     /// Horodatage UNIX minimal avant la prochaine tentative du vérificateur (backoff court).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_retry_after: Option<i64>,
+    /// Familles moteurs ayant déjà échoué sur épuisement de quota (`usage_limit`) pendant cette itération
+    /// de vérification, afin de basculer automatiquement vers un autre fournisseur sain (incident 2026-12-06).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifier_exhausted_families: Vec<String>,
     /// Nombre de relances transitoires de la porte déterministe sur worker momentanément indisponible.
     #[serde(default)]
     pub gate_transient_retries: u8,
