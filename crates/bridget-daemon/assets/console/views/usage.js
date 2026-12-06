@@ -1,4 +1,10 @@
 import { vendorLogoSvg } from "../logos.js";
+import {
+  renderUsageAnalyticsPanel,
+  renderUsageModeBar,
+  wireUsageAnalyticsHandlers,
+  wireUsageModeBarHandlers,
+} from "./usage_analytics.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -1008,6 +1014,9 @@ function renderKairnCostsSection(kairnCostsData, lang) {
 export function renderUsageView(ctx) {
   const {
     data, kairnCostsData, arbitrageData, statusData, filter, refreshing, refreshingId, lang,
+    usageTab, analyticsData, analyticsLoading, analyticsLoadedWindow, analyticsWindow, analyticsMachine,
+    analyticsProvider, analyticsBreakdown,
+    onUsageTab, onAnalyticsWindow, onAnalyticsMachine, onAnalyticsProvider, onAnalyticsBreakdown, onAnalyticsRetry,
     onFilter, onRefresh, onManageAccount, onManageCell, onEditProfile,
     onModelTierChange, onTriggerReset, onAccountsSwitch, onPrepareFleet,
     onSaveHeadroomPolicy, onSimulateSteer,
@@ -1016,8 +1025,47 @@ export function renderUsageView(ctx) {
   const banner = document.getElementById("alertBanner");
   if (banner) banner.classList.add("hidden");
 
+  const activeTab = (usageTab === "cost" || usageTab === "tokens") ? usageTab : "limits";
+  if (activeTab === "cost" || activeTab === "tokens") {
+    root.innerHTML = renderUsageAnalyticsPanel({
+      analyticsData,
+      analyticsLoading,
+      analyticsLoadedWindow,
+      usageData: data,
+      arbitrageData,
+      mode: activeTab,
+      windowDays: analyticsWindow || 30,
+      machineFilter: analyticsMachine || "all",
+      providerFilter: analyticsProvider || "all",
+      breakdownTab: analyticsBreakdown || "model",
+      lang,
+    });
+    wireUsageAnalyticsHandlers(root, {
+      providerFilter: analyticsProvider || "all",
+      onUsageTab,
+      onAnalyticsWindow,
+      onAnalyticsMachine,
+      onAnalyticsProvider,
+      onAnalyticsBreakdown,
+      onAnalyticsRetry,
+    });
+    return;
+  }
+
+  const limitsModeBar = renderUsageModeBar({
+    mode: "limits",
+    windowDays: analyticsWindow || 30,
+    machineFilter: "all",
+    providerFilter: "all",
+    machines: [],
+    providers: [],
+    lang,
+    showAnalyticsFilters: false,
+  });
+
   if (!data) {
-    root.innerHTML = `<div class="empty-box">${lang === "en" ? "Reading live subscriptions, quotas and routing arbitrage..." : "Lecture des abonnements, quotas et arbitrages en cours..."}</div>`;
+    root.innerHTML = `${limitsModeBar}<div class="empty-box">${lang === "en" ? "Reading live subscriptions, quotas and routing arbitrage..." : "Lecture des abonnements, quotas et arbitrages en cours..."}</div>`;
+    wireUsageModeBarHandlers(root, { onUsageTab });
     return;
   }
 
@@ -1256,7 +1304,8 @@ export function renderUsageView(ctx) {
   if (kairnSection) sections.push(kairnSection);
 
   const trajSection = renderTrajectorySection(providerGroups, allProviderIds, colorByKey, now, lang, activeFilter);
-  root.innerHTML = renderHeadroomCard(data, lang, refreshing) + trajSection + toolbar + paceLegend + `<div class="u-wrap">${sections.length ? sections.join("") : `<div class="empty-box">${lang === "en" ? "No subscriptions for this filter." : "Aucun abonnement pour ce filtre."}</div>`}</div>`;
+  root.innerHTML = limitsModeBar + renderHeadroomCard(data, lang, refreshing) + trajSection + toolbar + paceLegend + `<div class="u-wrap">${sections.length ? sections.join("") : `<div class="empty-box">${lang === "en" ? "No subscriptions for this filter." : "Aucun abonnement pour ce filtre."}</div>`}</div>`;
+  wireUsageModeBarHandlers(root, { onUsageTab });
 
   const wireTrajControls = () => {
     wireProviderTrajectoriesHover(providerGroups, colorByKey, now, lang);

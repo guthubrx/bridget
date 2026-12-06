@@ -1637,5 +1637,21 @@ async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
     let settings_json: serde_json::Value = serde_json::from_str(&settings.body).expect("JSON /api/settings");
     assert!(settings_json.pointer("/kairn_bridge/presence_state").is_some());
     assert!(!settings.body.contains("rdm_"), "aucun jeton ne doit fuiter");
+
+    // Spec 325 : /api/usage/analytics exige auth et renvoie 200 JSON.
+    let an_unauth = raw_http(port, "GET", "/api/usage/analytics?window_days=30", &[], None).await;
+    assert!(an_unauth.status == 401 || an_unauth.status == 403);
+    let an = raw_http(
+        port,
+        "GET",
+        "/api/usage/analytics?window_days=30",
+        &[("Cookie", cookie.as_str()), ("x-bridget-token", token.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(an.status, 200, "{}", an.body);
+    let an_json: serde_json::Value = serde_json::from_str(&an.body).expect("JSON /api/usage/analytics");
+    assert_eq!(an_json["window_days"], 30);
+    assert!(an_json["by_roadmap_item"].is_array());
     let _ = fs::remove_dir_all(&dir);
 }

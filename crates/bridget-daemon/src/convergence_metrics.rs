@@ -234,6 +234,95 @@ pub fn record_build_seen(
 
 /// Estimation indicative du coût équivalent API public en USD (référence par million de jetons,
 /// distincte d'une facturation forfaitaire d'abonnement).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokenCostBreakdown {
+    pub priced: bool,
+    pub input_usd: f64,
+    pub output_usd: f64,
+    pub cache_write_usd: f64,
+    pub cache_read_usd: f64,
+    pub total_usd: f64,
+    pub cache_savings_usd: f64,
+    pub fast_premium_usd: f64,
+}
+
+fn round_usd4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+/// Facteur indicatif applique aux appels en mode rapide (`service_tier = fast | priority`),
+/// aligne sur la majoration x2 des paliers Priority/Fast publics.
+const FAST_TIER_MULTIPLIER: f64 = 2.0;
+
+pub fn estimate_tokens_cost_breakdown(
+    model: &str,
+    service_tier: Option<&str>,
+    input: u64,
+    output: u64,
+    cache_write: u64,
+    cache_read: u64,
+) -> TokenCostBreakdown {
+    let lower = model.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has = |needle: &str| tokens.contains(&needle);
+    if has("glm") || has("gclaude") {
+        return TokenCostBreakdown {
+            priced: false,
+            ..Default::default()
+        };
+    }
+    // Grille indicative publique API (USD / 1M jetons : entree, sortie, ecriture cache, lecture cache).
+    // Seules les familles connues recoivent une estimation ; tout modele non reconnu renvoie `priced: false`.
+    let rates = if has("opus") {
+        Some((5.0, 25.0, 6.25, 0.50))
+    } else if has("haiku") {
+        Some((1.0, 5.0, 1.25, 0.10))
+    } else if has("sonnet") || has("claude") || has("fable") {
+        Some((3.0, 15.0, 3.75, 0.30))
+    } else if has("mini") || has("nano") {
+        Some((0.25, 2.0, 0.25, 0.025))
+    } else if has("flash") || has("light") {
+        Some((0.30, 2.50, 0.30, 0.03))
+    } else if has("frontier") || has("astra") {
+        Some((5.0, 25.0, 6.25, 0.50))
+    } else if has("gemini") || has("neon") || has("carbon") || has("hydrogen") {
+        Some((1.25, 10.0, 1.25, 0.125))
+    } else if has("gpt") || has("codex") || has("sol") || has("o3") || has("o4") {
+        Some((2.50, 10.0, 2.50, 0.25))
+    } else {
+        None
+    };
+    let Some((in_rate, out_rate, cw_rate, cr_rate)) = rates else {
+        return TokenCostBreakdown {
+            priced: false,
+            ..Default::default()
+        };
+    };
+    let is_fast = service_tier
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "fast" | "priority"))
+        .unwrap_or(false);
+    let mult = if is_fast { FAST_TIER_MULTIPLIER } else { 1.0 };
+    let base_in = (input as f64 * in_rate) / 1_000_000.0;
+    let base_out = (output as f64 * out_rate) / 1_000_000.0;
+    let base_cw = (cache_write as f64 * cw_rate) / 1_000_000.0;
+    let base_cr = (cache_read as f64 * cr_rate) / 1_000_000.0;
+    let base_tot = base_in + base_out + base_cw + base_cr;
+    let savings = (cache_read as f64 * (in_rate - cr_rate).max(0.0) * mult) / 1_000_000.0;
+    TokenCostBreakdown {
+        priced: true,
+        input_usd: base_in * mult,
+        output_usd: base_out * mult,
+        cache_write_usd: base_cw * mult,
+        cache_read_usd: base_cr * mult,
+        total_usd: base_tot * mult,
+        cache_savings_usd: savings,
+        fast_premium_usd: if is_fast { base_tot } else { 0.0 },
+    }
+}
+
 pub fn estimate_tokens_cost_usd(
     model: &str,
     input: u64,
@@ -241,34 +330,7 @@ pub fn estimate_tokens_cost_usd(
     cache_write: u64,
     cache_read: u64,
 ) -> f64 {
-    let lower = model.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
-    let has = |needle: &str| tokens.contains(&needle);
-    let (in_rate, out_rate, cw_rate, cr_rate) = if has("opus") {
-        (5.0, 25.0, 6.25, 0.50)
-    } else if has("haiku") {
-        (1.0, 5.0, 1.25, 0.10)
-    } else if has("sonnet") || has("claude") {
-        (3.0, 15.0, 3.75, 0.30)
-    } else if has("mini") || has("nano") {
-        (0.25, 2.0, 0.25, 0.025)
-    } else if has("flash") || has("light") {
-        (0.30, 2.50, 0.30, 0.03)
-    } else if has("frontier") {
-        (5.0, 25.0, 6.25, 0.50)
-    } else {
-        // Référence standard (Codex / GPT-5 / Gemini Pro / défaut).
-        (2.50, 10.0, 2.50, 0.25)
-    };
-    let usd = (input as f64 * in_rate
-        + output as f64 * out_rate
-        + cache_write as f64 * cw_rate
-        + cache_read as f64 * cr_rate)
-        / 1_000_000.0;
-    (usd * 10_000.0).round() / 10_000.0
+    round_usd4(estimate_tokens_cost_breakdown(model, None, input, output, cache_write, cache_read).total_usd)
 }
 
 fn ensure_raw_columns(conn: &Connection) -> rusqlite::Result<()> {
@@ -1336,6 +1398,385 @@ fn pct_delta(before: i64, after: i64) -> Option<i64> {
     }
 }
 
+fn infer_provider_and_machine(
+    provider_kind: &str,
+    source: &str,
+    model: &str,
+    delegation_machine: Option<&str>,
+) -> (String, String) {
+    let pk = provider_kind.to_ascii_lowercase();
+    let src = source.to_ascii_lowercase();
+    let mdl = model.to_ascii_lowercase();
+    let provider = if pk.contains("glm") || mdl.contains("glm") || pk.contains("gclaude") {
+        "glm"
+    } else if pk.contains("cursor") {
+        "cursor"
+    } else if pk.contains("antigravity") || src == "acp" {
+        "antigravity"
+    } else if pk.contains("codex") || src.contains("codex") || mdl.starts_with("gpt-") {
+        "codex"
+    } else if pk.contains("claude")
+        || src.contains("claude")
+        || mdl.contains("claude")
+        || mdl.contains("sonnet")
+        || mdl.contains("opus")
+        || mdl.contains("haiku")
+    {
+        "claude"
+    } else {
+        "other"
+    };
+    let pk_tokens: Vec<&str> = pk
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_pk_tok = |needle: &str| pk_tokens.contains(&needle);
+    let machine = if let Some(m) = delegation_machine.filter(|s| !s.trim().is_empty()) {
+        m.trim().to_string()
+    } else if has_pk_tok("monordinateur") || pk.ends_with("-mac") {
+        "monordinateur".into()
+    } else if pk.contains("macbook-m1") {
+        "macbook-m1".into()
+    } else if has_pk_tok("cartae") {
+        "cartae".into()
+    } else if has_pk_tok("ines") {
+        "ines".into()
+    } else {
+        "flotte".into()
+    };
+    (provider.into(), machine)
+}
+
+fn short_project_name(cwd: &str) -> String {
+    let trimmed = cwd.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if let Some(pos) = parts
+        .iter()
+        .position(|p| *p == ".worktrees" || *p == ".bridget-commit-views")
+        && pos > 0
+    {
+        return parts[pos - 1].to_string();
+    }
+    parts.last().copied().unwrap_or("").to_string()
+}
+
+/// Agrege `usage_samples` (enrichi par `native_delegations`) en buckets compacts
+/// `(day_utc, provider, machine, model, project, speed)` pour le poste Couts/Jetons (Spec 325).
+pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> Result<Value, String> {
+    let window = window_days.clamp(1, 365);
+    let since_ts = now.saturating_sub(i64::from(window) * 86_400);
+    if !table_exists(conn, "usage_samples") {
+        return Ok(json!({
+            "window_days": window,
+            "since_ts": since_ts,
+            "now": now,
+            "samples_count": 0,
+            "sessions_count": 0,
+            "sessions_by_provider": {},
+            "sessions_by_machine": {},
+            "sessions_by_machine_provider": {},
+            "totals": {
+                "processed_tokens": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_creation_tokens": 0,
+                "cache_read_tokens": 0,
+                "unpriced_tokens": 0,
+                "total_usd": 0.0,
+                "cache_savings_usd": 0.0,
+                "input_usd": 0.0,
+                "output_usd": 0.0,
+                "cache_write_usd": 0.0,
+                "cache_read_usd": 0.0,
+                "standard_usd": 0.0,
+                "fast_usd": 0.0,
+                "fast_premium_usd": 0.0
+            },
+            "buckets": []
+        }));
+    }
+
+    // 1) Enrichissement en une passe depuis native_delegations (child -> machine, project, service_tier).
+    let mut del_meta: std::collections::HashMap<String, (String, String, Option<String>)> =
+        std::collections::HashMap::new();
+    if table_exists(conn, "native_delegations")
+        && let Ok(mut dstmt) = conn.prepare(
+            "SELECT COALESCE(json_extract(payload, '$.child'), ''),
+                    COALESCE(json_extract(payload, '$.remote_placement.machine_id'), ''),
+                    COALESCE(json_extract(payload, '$.cwd'), ''),
+                    json_extract(payload, '$.service_tier')
+             FROM native_delegations
+             WHERE COALESCE(json_extract(payload, '$.child'), '') != ''
+             ORDER BY rowid ASC",
+        )
+        && let Ok(rows) = dstmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+    {
+        for (child, machine, cwd, tier) in rows.flatten() {
+            let proj = short_project_name(&cwd);
+            del_meta.insert(child, (machine, proj, tier));
+        }
+    }
+
+    #[derive(Default)]
+    struct BucketAcc {
+        samples: u64,
+        agents: std::collections::BTreeSet<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_creation_tokens: u64,
+        cache_read_tokens: u64,
+        priced: bool,
+        input_usd: f64,
+        output_usd: f64,
+        cache_write_usd: f64,
+        cache_read_usd: f64,
+        total_usd: f64,
+        cache_savings_usd: f64,
+        fast_premium_usd: f64,
+    }
+
+    let mut buckets: std::collections::BTreeMap<
+        (String, String, String, String, String, String),
+        BucketAcc,
+    > = std::collections::BTreeMap::new();
+    let mut all_agents = std::collections::BTreeSet::<String>::new();
+    let mut agents_by_provider: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let mut agents_by_machine: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let mut agents_by_mp: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let mut samples_count: u64 = 0;
+
+    let mut tot_in: u64 = 0;
+    let mut tot_out: u64 = 0;
+    let mut tot_cw: u64 = 0;
+    let mut tot_cr: u64 = 0;
+    let mut tot_unpriced: u64 = 0;
+    let mut tot_usd: f64 = 0.0;
+    let mut tot_savings: f64 = 0.0;
+    let mut tot_in_usd: f64 = 0.0;
+    let mut tot_out_usd: f64 = 0.0;
+    let mut tot_cw_usd: f64 = 0.0;
+    let mut tot_cr_usd: f64 = 0.0;
+    let mut tot_std_usd: f64 = 0.0;
+    let mut tot_fast_usd: f64 = 0.0;
+    let mut tot_fast_prem: f64 = 0.0;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT agent, observed_at, input_tokens, output_tokens,
+                    cache_creation_input_tokens, cache_read_input_tokens,
+                    COALESCE(source, ''), COALESCE(provider_kind, ''), COALESCE(model, '')
+             FROM usage_samples
+             WHERE observed_at >= ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query(params![since_ts]).map_err(|e| e.to_string())?;
+    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+        let agent: String = r.get(0).unwrap_or_default();
+        let obs: i64 = r.get(1).unwrap_or(0);
+        let inp: u64 = r.get::<_, i64>(2).unwrap_or(0).max(0) as u64;
+        let out: u64 = r.get::<_, i64>(3).unwrap_or(0).max(0) as u64;
+        let cw: u64 = r.get::<_, i64>(4).unwrap_or(0).max(0) as u64;
+        let cr: u64 = r.get::<_, i64>(5).unwrap_or(0).max(0) as u64;
+        let source: String = r.get(6).unwrap_or_default();
+        let pk: String = r.get(7).unwrap_or_default();
+        let raw_model: String = r.get(8).unwrap_or_default();
+
+        let model = if raw_model.trim().is_empty() {
+            if !pk.trim().is_empty() {
+                pk.trim().to_string()
+            } else if !source.trim().is_empty() {
+                source.trim().to_string()
+            } else {
+                "inconnu".into()
+            }
+        } else {
+            raw_model.trim().to_string()
+        };
+        let meta = del_meta.get(&agent);
+        let del_machine = meta.map(|m| m.0.as_str()).filter(|s| !s.is_empty());
+        let project = meta
+            .map(|m| m.1.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "hors-projet".into());
+        let tier = meta.and_then(|m| m.2.as_deref());
+        let speed = if tier
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "fast" | "priority"))
+            .unwrap_or(false)
+        {
+            "fast".to_string()
+        } else {
+            "standard".to_string()
+        };
+        let (provider, machine) = infer_provider_and_machine(&pk, &source, &model, del_machine);
+        let (day_utc, _) = unix_to_utc_day_month(obs);
+        let cb = estimate_tokens_cost_breakdown(&model, tier, inp, out, cw, cr);
+
+        samples_count += 1;
+        if !agent.is_empty() {
+            all_agents.insert(agent.clone());
+            agents_by_provider
+                .entry(provider.clone())
+                .or_default()
+                .insert(agent.clone());
+            agents_by_machine
+                .entry(machine.clone())
+                .or_default()
+                .insert(agent.clone());
+            agents_by_mp
+                .entry(format!("{machine}|{provider}"))
+                .or_default()
+                .insert(agent.clone());
+        }
+        tot_in = tot_in.saturating_add(inp);
+        tot_out = tot_out.saturating_add(out);
+        tot_cw = tot_cw.saturating_add(cw);
+        tot_cr = tot_cr.saturating_add(cr);
+        if !cb.priced {
+            tot_unpriced = tot_unpriced
+                .saturating_add(inp)
+                .saturating_add(out)
+                .saturating_add(cw)
+                .saturating_add(cr);
+        }
+
+        let b = buckets
+            .entry((day_utc, provider, machine, model, project, speed))
+            .or_default();
+        b.samples += 1;
+        if !agent.is_empty() {
+            b.agents.insert(agent);
+        }
+        b.input_tokens = b.input_tokens.saturating_add(inp);
+        b.output_tokens = b.output_tokens.saturating_add(out);
+        b.cache_creation_tokens = b.cache_creation_tokens.saturating_add(cw);
+        b.cache_read_tokens = b.cache_read_tokens.saturating_add(cr);
+        b.priced |= cb.priced;
+        b.input_usd += cb.input_usd;
+        b.output_usd += cb.output_usd;
+        b.cache_write_usd += cb.cache_write_usd;
+        b.cache_read_usd += cb.cache_read_usd;
+        b.total_usd += cb.total_usd;
+        b.cache_savings_usd += cb.cache_savings_usd;
+        b.fast_premium_usd += cb.fast_premium_usd;
+    }
+
+    // Conservation stricte : les totaux USD sont calcules a partir des buckets arrondis.
+    let bucket_list: Vec<Value> = buckets
+        .into_iter()
+        .map(|((day_utc, provider, machine, model, project, speed), b)| {
+            let processed = b
+                .input_tokens
+                .saturating_add(b.output_tokens)
+                .saturating_add(b.cache_creation_tokens)
+                .saturating_add(b.cache_read_tokens);
+            let r_in = if b.priced { round_usd4(b.input_usd) } else { 0.0 };
+            let r_out = if b.priced { round_usd4(b.output_usd) } else { 0.0 };
+            let r_cw = if b.priced { round_usd4(b.cache_write_usd) } else { 0.0 };
+            let r_cr = if b.priced { round_usd4(b.cache_read_usd) } else { 0.0 };
+            let r_tot = if b.priced { round_usd4(b.total_usd) } else { 0.0 };
+            let r_sav = if b.priced { round_usd4(b.cache_savings_usd) } else { 0.0 };
+            let r_prem = if b.priced { round_usd4(b.fast_premium_usd) } else { 0.0 };
+            if b.priced {
+                tot_in_usd += r_in;
+                tot_out_usd += r_out;
+                tot_cw_usd += r_cw;
+                tot_cr_usd += r_cr;
+                tot_usd += r_tot;
+                tot_savings += r_sav;
+                if speed == "fast" {
+                    tot_fast_usd += r_tot;
+                    tot_fast_prem += r_prem;
+                } else {
+                    tot_std_usd += r_tot;
+                }
+            }
+            json!({
+                "day_utc": day_utc,
+                "provider": provider,
+                "machine": machine,
+                "model": model,
+                "project": project,
+                "speed": speed,
+                "samples": b.samples,
+                "sessions": b.agents.len(),
+                "processed_tokens": processed,
+                "input_tokens": b.input_tokens,
+                "output_tokens": b.output_tokens,
+                "cache_creation_tokens": b.cache_creation_tokens,
+                "cache_read_tokens": b.cache_read_tokens,
+                "priced": b.priced,
+                "input_usd": r_in,
+                "output_usd": r_out,
+                "cache_write_usd": r_cw,
+                "cache_read_usd": r_cr,
+                "total_usd": r_tot,
+                "cache_savings_usd": r_sav,
+                "fast_premium_usd": r_prem,
+            })
+        })
+        .collect();
+
+    let sessions_by_provider: serde_json::Map<String, Value> = agents_by_provider
+        .into_iter()
+        .map(|(k, v)| (k, json!(v.len())))
+        .collect();
+    let sessions_by_machine: serde_json::Map<String, Value> = agents_by_machine
+        .into_iter()
+        .map(|(k, v)| (k, json!(v.len())))
+        .collect();
+    let sessions_by_machine_provider: serde_json::Map<String, Value> = agents_by_mp
+        .into_iter()
+        .map(|(k, v)| (k, json!(v.len())))
+        .collect();
+
+    let processed_total = tot_in
+        .saturating_add(tot_out)
+        .saturating_add(tot_cw)
+        .saturating_add(tot_cr);
+
+    Ok(json!({
+        "window_days": window,
+        "since_ts": since_ts,
+        "now": now,
+        "samples_count": samples_count,
+        "sessions_count": all_agents.len(),
+        "sessions_by_provider": sessions_by_provider,
+        "sessions_by_machine": sessions_by_machine,
+        "sessions_by_machine_provider": sessions_by_machine_provider,
+        "totals": {
+            "processed_tokens": processed_total,
+            "input_tokens": tot_in,
+            "output_tokens": tot_out,
+            "cache_creation_tokens": tot_cw,
+            "cache_read_tokens": tot_cr,
+            "unpriced_tokens": tot_unpriced,
+            "total_usd": round_usd4(tot_usd),
+            "cache_savings_usd": round_usd4(tot_savings),
+            "input_usd": round_usd4(tot_in_usd),
+            "output_usd": round_usd4(tot_out_usd),
+            "cache_write_usd": round_usd4(tot_cw_usd),
+            "cache_read_usd": round_usd4(tot_cr_usd),
+            "standard_usd": round_usd4(tot_std_usd),
+            "fast_usd": round_usd4(tot_fast_usd),
+            "fast_premium_usd": round_usd4(tot_fast_prem),
+        },
+        "buckets": bucket_list,
+    }))
+}
+
 fn query_roadmap_item_costs(
     conn: &Connection,
     proj_filter: &str,
@@ -1722,6 +2163,11 @@ pub fn query_metrics_report(
     let fleet_tasks_by_build: Vec<Value> =
         fleet_builds.iter().map(FleetBuildAgg::to_json).collect();
     let by_roadmap_item = query_roadmap_item_costs(conn, proj_filter, since_ts, 64)?;
+    let usage_analytics = if compare.is_none() && proj_filter.is_empty() {
+        query_usage_analytics(conn, window, now)?
+    } else {
+        Value::Null
+    };
 
     Ok(json!({
         "version": 1,
@@ -1746,6 +2192,7 @@ pub fn query_metrics_report(
         "by_build": by_build,
         "by_tier": by_tier,
         "by_roadmap_item": by_roadmap_item,
+        "usage_analytics": usage_analytics,
         "comparison": comparison,
         "build_history": build_history,
         "fleet_tasks_by_build": fleet_tasks_by_build,
@@ -2150,5 +2597,77 @@ mod tests {
         assert_eq!(items[0]["duration_secs"], 102);
         assert!(items[0]["facturable_tokens"].as_u64().unwrap() >= 120_000);
         assert!(items[0]["estimated_api_equiv_usd"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn spec325_usage_analytics_conserves_sums_cache_savings_and_unpriced_glm() {
+        let conn = mem_conn();
+        conn.execute_batch(
+            "CREATE TABLE usage_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent TEXT NOT NULL,
+                observed_at INTEGER NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                cache_creation_input_tokens INTEGER NOT NULL,
+                cache_read_input_tokens INTEGER NOT NULL,
+                source TEXT,
+                provider_kind TEXT,
+                model TEXT
+            );
+            CREATE TABLE native_delegations (
+                task_id TEXT PRIMARY KEY,
+                owner_instance TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                canonical BLOB NOT NULL,
+                payload TEXT NOT NULL,
+                bridget_build_id TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        let now = 1_796_578_000_i64;
+        conn.execute(
+            "INSERT INTO native_delegations VALUES ('t1','o','r1',X'01',?1,'b1')",
+            params![json!({
+                "child": "agent-opus",
+                "cwd": "/Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/abc",
+                "service_tier": "fast",
+                "remote_placement": {"machine_id": "cartae"}
+            }).to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO usage_samples (agent, observed_at, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, source, provider_kind, model)
+             VALUES ('agent-opus', ?1, 100000, 20000, 50000, 1000000, 'claude-stream-json', 'claude-cartae', 'claude-opus-5-5'),
+                    ('agent-glm',  ?2, 200000, 30000, 0, 500000, 'claude-stream-json', 'glm-mac', 'glm-5.4'),
+                    ('agent-agy',  ?3, 0, 40000, 0, 2000000, 'acp', 'account-antigravity-gmail-monordinateur', 'gemini-4-neon-high')",
+            params![now - 3600, now - 7200, now - 86_400 * 2],
+        ).unwrap();
+
+        let analytics = query_usage_analytics(&conn, 30, now).unwrap();
+        assert_eq!(analytics["samples_count"], 3);
+        assert_eq!(analytics["sessions_count"], 3);
+        let buckets = analytics["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 3);
+
+        // Conservation stricte : somme des buckets == totals.
+        let sum_tokens: u64 = buckets.iter().map(|b| b["processed_tokens"].as_u64().unwrap()).sum();
+        assert_eq!(sum_tokens, analytics["totals"]["processed_tokens"].as_u64().unwrap());
+        let sum_usd: f64 = buckets.iter().map(|b| b["total_usd"].as_f64().unwrap()).sum();
+        let tot_usd = analytics["totals"]["total_usd"].as_f64().unwrap();
+        assert!((sum_usd - tot_usd).abs() < 0.001, "sum={sum_usd} tot={tot_usd}");
+
+        // GLM est marque priced=false et ses jetons vont dans unpriced_tokens.
+        let glm = buckets.iter().find(|b| b["model"] == "glm-5.4").unwrap();
+        assert_eq!(glm["priced"], false);
+        assert_eq!(glm["total_usd"], 0.0);
+        assert_eq!(analytics["totals"]["unpriced_tokens"], 730_000);
+
+        // Opus en service_tier=fast isole son surcout fast_premium_usd et ses economies cache.
+        let opus = buckets.iter().find(|b| b["model"] == "claude-opus-5-5").unwrap();
+        assert_eq!(opus["speed"], "fast");
+        assert_eq!(opus["project"], "64.bridget");
+        assert_eq!(opus["machine"], "cartae");
+        assert!(opus["fast_premium_usd"].as_f64().unwrap() > 0.0);
+        assert!(analytics["totals"]["cache_savings_usd"].as_f64().unwrap() > 5.0);
     }
 }

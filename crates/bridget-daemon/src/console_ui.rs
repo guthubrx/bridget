@@ -41,6 +41,7 @@ const VIEW_ACTIVITY_JS: &str = include_str!("../assets/console/views/activity.js
 const VIEW_MACHINES_JS: &str = include_str!("../assets/console/views/machines.js");
 const VIEW_SETTINGS_JS: &str = include_str!("../assets/console/views/settings.js");
 const VIEW_USAGE_JS: &str = include_str!("../assets/console/views/usage.js");
+const VIEW_USAGE_ANALYTICS_JS: &str = include_str!("../assets/console/views/usage_analytics.js");
 
 const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
 const PREVIEW_TTL: Duration = Duration::from_secs(300);
@@ -957,6 +958,16 @@ async fn route_usage_js(State(state): State<ConsoleState>, headers: HeaderMap) -
     .await
 }
 
+async fn route_usage_analytics_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        VIEW_USAGE_ANALYTICS_JS,
+    )
+    .await
+}
+
 async fn route_activity_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(
         state,
@@ -1348,6 +1359,7 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route("/assets/views/machines.js", get(route_machines_js))
         .route("/assets/views/settings.js", get(route_settings_js))
         .route("/assets/views/usage.js", get(route_usage_js))
+        .route("/assets/views/usage_analytics.js", get(route_usage_analytics_js))
         .route("/api/status", get(route_api_status))
         .route(
             "/api/activity",
@@ -1372,6 +1384,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route(
             "/api/kairn/costs",
             get(crate::console_activity::route_api_kairn_costs),
+        )
+        .route(
+            "/api/usage/analytics",
+            get(crate::console_activity::route_api_usage_analytics),
         )
         .route("/api/usage", get(crate::console_admin::route_api_usage_get))
         .route(
