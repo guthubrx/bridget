@@ -2196,6 +2196,10 @@ impl ViewProofs {
         }
         let intent: ViewIntent =
             serde_json::from_slice(&raw).map_err(|_| refusal("proof_invalid"))?;
+        let destination = intent.destination()?;
+        if !fs::symlink_metadata(&destination).is_ok_and(|meta| meta.is_dir()) {
+            return Err(refusal("view_unavailable"));
+        }
         intent.validate()?;
         if intent.binding.key()? != key {
             return Err(refusal("proof_binding_mismatch"));

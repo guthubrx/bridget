@@ -932,6 +932,7 @@ pub struct WorkerStore {
     _lock: WorkerFileLock,
     transition: Mutex<()>,
     mutation_seq: std::sync::atomic::AtomicU64,
+    failed_view_compactions: Mutex<BTreeMap<String, Instant>>,
 }
 
 impl WorkerStore {
@@ -989,6 +990,7 @@ impl WorkerStore {
             _lock: lock,
             transition: Mutex::new(()),
             mutation_seq: std::sync::atomic::AtomicU64::new(1),
+            failed_view_compactions: Mutex::new(BTreeMap::new()),
         };
         store.health()?;
         // Lit et valide les reçus au redémarrage. Aucun état ne vaut autorisation
@@ -1885,6 +1887,18 @@ impl WorkerStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error.into()),
         };
+        const MAX_VIEW_COMPACTIONS_PER_COLLECT: usize = 2;
+        const FAILED_COMPACTION_COOLDOWN_SECS: u64 = 30 * 60;
+        let now_instant = Instant::now();
+        if let Ok(mut failed) = self.failed_view_compactions.lock() {
+            failed.retain(|_, at| {
+                now_instant.saturating_duration_since(*at).as_secs()
+                    < FAILED_COMPACTION_COOLDOWN_SECS
+            });
+        }
+        let view_dir = self.view_root().canonicalize().ok();
+        let mut proofs: Option<crate::workspace_git::ViewProofs> = None;
+        let mut compactions_attempted = 0usize;
         let mut removed = 0usize;
         for entry in entries {
             let entry = entry?;
@@ -1924,21 +1938,46 @@ impl WorkerStore {
                 // Pour les vues publiées déjà fermées et expirées (> 7 j), compacter atomiquement
                 // le gros `<key>.intent.json` vers `ClosedViewIntent` (~400 octets) en préservant
                 // l'idempotence `compact_closed` et les preuves de conservation C19.
+                // Court-circuit O(1) : si le répertoire exporté est déjà absent du disque ou si
+                // `<key>.intent.json` est déjà compact (<= 16 Kio), ne jamais relire/valider le
+                // manifeste ; plafonner aussi le nombre de compactages par tick pour ne jamais
+                // bloquer la boucle de commandes du worker.
                 if view_closed
-                    && receipt.record.is_some()
+                    && compactions_attempted < MAX_VIEW_COMPACTIONS_PER_COLLECT
                     && !remaining_command_ids.contains(&receipt.command.command_id)
                     && !retained_views.contains(&receipt.command.task_id)
-                    && let Ok(view_dir) = self.view_root().canonicalize()
-                    && let Ok(proofs) = crate::workspace_git::ViewProofs::open(&view_dir)
-                    && let Ok(Some(reserved)) = proofs.compact_closed_by_key(&view_key)
+                    && let Some(record) = receipt.record.as_ref()
+                    && fs::symlink_metadata(Path::new(&record.path)).is_ok_and(|m| m.is_dir())
+                    && let Some(ref vdir) = view_dir
+                    && !self
+                        .failed_view_compactions
+                        .lock()
+                        .is_ok_and(|failed| failed.contains_key(&view_key))
                 {
-                    if view_reserved != reserved {
-                        if let Some(view_mut) = receipt.commit_view.as_mut() {
-                            view_mut.reserved_bytes = reserved;
-                        }
-                        let _ = self.persist(&path, &receipt);
+                    if proofs.is_none() {
+                        proofs = crate::workspace_git::ViewProofs::open(vdir).ok();
                     }
-                    removed += 1;
+                    if let Some(ref open_proofs) = proofs {
+                        match open_proofs.compact_closed_by_key(&view_key) {
+                            Ok(Some(reserved)) => {
+                                compactions_attempted += 1;
+                                if view_reserved != reserved {
+                                    if let Some(view_mut) = receipt.commit_view.as_mut() {
+                                        view_mut.reserved_bytes = reserved;
+                                    }
+                                    let _ = self.persist(&path, &receipt);
+                                }
+                                removed += 1;
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                compactions_attempted += 1;
+                                if let Ok(mut failed) = self.failed_view_compactions.lock() {
+                                    failed.insert(view_key, Instant::now());
+                                }
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -10224,7 +10263,7 @@ impl WorkerRuntime {
                 &protected_tasks,
                 &protected_paths,
                 &mut self.skipped_dirty_worktrees,
-                8,
+                2,
             );
             if purge.worktrees_removed > 0
                 || purge.dirty_worktrees_salvaged > 0

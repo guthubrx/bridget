@@ -12787,3 +12787,84 @@ fn spec405_open_never_quarantines_healthy_store_on_quota_overflow() {
     let reopened = WorkerStore::open(&store_root, worker()).unwrap();
     assert!(reopened.inventory().is_ok());
 }
+
+#[test]
+fn spec423_collect_skips_missing_closed_view_dir_and_cooldowns_corrupted_card() {
+    // 1. Vue close expirée dont le répertoire exporté a déjà disparu du disque :
+    // collect() court-circuite en O(1) sans re-parser l'intent ni bloquer le worker,
+    // et compact_closed_by_key() échoue immédiatement sur view_unavailable.
+    let fixture_missing = Fixture::new();
+    let (runtime_missing, intent_missing, execution_missing) =
+        c19_active_file_fixture(&fixture_missing);
+    let key_missing = intent_missing.binding.key().unwrap();
+    let dest_missing = intent_missing.destination().unwrap();
+    let intent_path = runtime_missing
+        .store
+        .view_root()
+        .join(format!("{key_missing}.intent.json"));
+    let original_bytes = fs::read(&intent_path).unwrap();
+    c19_close_file_fixture(&runtime_missing, &intent_missing, &execution_missing);
+    runtime_missing
+        .store
+        .freeze_view(&intent_missing.binding.command, &intent_missing)
+        .unwrap();
+    remove_readonly_tree(&dest_missing).unwrap();
+    assert!(!dest_missing.exists());
+
+    let proofs_missing = crate::workspace_git::ViewProofs::open(
+        &runtime_missing.store.view_root().canonicalize().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        proofs_missing
+            .compact_closed_by_key(&key_missing)
+            .is_err()
+    );
+
+    runtime_missing
+        .store
+        .collect(worker_now() + WORKER_RECEIPT_RETENTION_SECS + 301)
+        .unwrap();
+    assert_eq!(fs::read(&intent_path).unwrap(), original_bytes);
+    assert!(
+        runtime_missing
+            .store
+            .failed_view_compactions
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "une vue dont le dossier exporte est absent doit etre court-circuitee avant tout appel compact_closed_by_key"
+    );
+
+    // 2. Vue close expirée dont le dossier existe mais dont la carte est corrompue :
+    // collect() mémorise l'échec en cooldown pour ne plus boucler toutes les 10 s.
+    let fixture_corrupt = Fixture::new();
+    let (runtime_corrupt, intent_corrupt, execution_corrupt) =
+        c19_active_file_fixture(&fixture_corrupt);
+    let key_corrupt = intent_corrupt.binding.key().unwrap();
+    c19_close_file_fixture(&runtime_corrupt, &intent_corrupt, &execution_corrupt);
+    runtime_corrupt
+        .store
+        .freeze_view(&intent_corrupt.binding.command, &intent_corrupt)
+        .unwrap();
+    let card = intent_corrupt
+        .destination()
+        .unwrap()
+        .join(".bridget-commit-view.json");
+    fs::set_permissions(&card, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&card, b"{}").unwrap();
+
+    runtime_corrupt
+        .store
+        .collect(worker_now() + WORKER_RECEIPT_RETENTION_SECS + 301)
+        .unwrap();
+    assert!(
+        runtime_corrupt
+            .store
+            .failed_view_compactions
+            .lock()
+            .unwrap()
+            .contains_key(&key_corrupt),
+        "un echec de compactage sur dossier present doit activer le cooldown anti-boucle"
+    );
+}
