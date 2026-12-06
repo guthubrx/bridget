@@ -137,6 +137,12 @@ fn window_matches_routing_pool(
 ///   frères partageant le même `account_id` attesté ;
 /// - fournit le `used_percent` réel (si observé depuis <= 30 min) afin que les connexions saines
 ///   reçoivent leur véritable score `quota_remaining`.
+fn is_corrupted_unknown_allowed(wkey: &str, win: &CachedWindow) -> bool {
+    wkey == "unknown"
+        && !matches!(win.status.as_str(), "rejected" | "rate_limit_reached")
+        && win.used_percent.is_some_and(|p| p >= 100)
+}
+
 pub(crate) fn routing_quota_from_cache_at(
     path: &Path,
     connection_id: &str,
@@ -331,7 +337,8 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
         .iter()
         .filter_map(|(wkey, (win, _))| {
             let is_ex = matches!(win.status.as_str(), "rejected" | "rate_limit_reached")
-                || win.used_percent.is_some_and(|p| p >= 100);
+                || (win.used_percent.is_some_and(|p| p >= 100)
+                    && !is_corrupted_unknown_allowed(wkey, win));
             if is_ex || now.saturating_sub(win.observed_at) > ROUTING_POSITIVE_CACHE_MAX_AGE_SECS {
                 return None;
             }
@@ -353,8 +360,13 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
     let mut codex_credits: Option<bridget_transport::protocol::CodexCredits> = None;
 
     for (wkey, (win, entry)) in &best_windows {
+        let effective_used_percent = if is_corrupted_unknown_allowed(wkey, win) {
+            None
+        } else {
+            win.used_percent
+        };
         let is_exhausted = matches!(win.status.as_str(), "rejected" | "rate_limit_reached")
-            || win.used_percent.is_some_and(|p| p >= 100);
+            || effective_used_percent.is_some_and(|p| p >= 100);
         if is_exhausted
             && (*wkey == "unknown" || is_weekly_window_key(wkey))
             && newest_weekly_recovery_at.is_some_and(|rec_at| rec_at > win.observed_at)
@@ -403,7 +415,7 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
         observed_at = observed_at.max(Some(win.observed_at));
         windows.push(serde_json::json!({
             "window": win.window,
-            "used_percent": win.used_percent,
+            "used_percent": effective_used_percent,
             "resets_at": win.resets_at,
             "exhausted": is_exhausted,
         }));
@@ -468,7 +480,10 @@ pub(crate) fn yield_inputs_for_connections(
             let mut windows = Vec::new();
             if let Some(e) = matched {
                 for win in e.windows.values() {
-                    if win.observed_at <= 0 || win.observed_at > now + 60 {
+                    if win.observed_at <= 0
+                        || win.observed_at > now + 60
+                        || is_corrupted_unknown_allowed(&win.window, win)
+                    {
                         continue;
                     }
                     let rem = win.used_percent.map(|u| 100u8.saturating_sub(u.min(100))).unwrap_or_else(|| {
@@ -1772,6 +1787,31 @@ fn build_trajectories(
 
 /// Enregistre passivement un fait `RateLimitFact` reçu par le daemon ou StatusLine dans
 /// le cache privé `usage-quotas.json` (0 jeton, throttlé).
+fn resolve_passive_used_percent(
+    fact: &RateLimitFact,
+    prev: Option<&CachedWindow>,
+    now: i64,
+) -> Option<u8> {
+    let fact_is_rejected = matches!(fact.status.as_str(), "rejected" | "rate_limit_reached");
+    fact.used_percent.or_else(|| {
+        if !fact_is_rejected && fact.window == "unknown" && fact.resets_at.is_none() {
+            return None;
+        }
+        prev.and_then(|p| {
+            let prev_exhausted = matches!(p.status.as_str(), "rejected" | "rate_limit_reached")
+                || p.used_percent.is_some_and(|u| u >= 100);
+            if !fact_is_rejected && prev_exhausted {
+                return None;
+            }
+            if p.resets_at == fact.resets_at && p.resets_at.is_none_or(|at| at > now) {
+                p.used_percent
+            } else {
+                None
+            }
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_passive_observation(
     engine: &str,
@@ -1827,16 +1867,10 @@ pub(crate) fn record_passive_observation(
     let mut meaningful_change = false;
     if fact.window != "account/credits" {
         let prev = entry.windows.get(&fact.window);
-        // Ne pas écraser un pourcentage connu récent par un `None` issu d'un stream-json sans %
-        let effective_used = fact.used_percent.or_else(|| {
-            prev.and_then(|p| {
-                if p.resets_at == fact.resets_at && p.resets_at.is_none_or(|at| at > now) {
-                    p.used_percent
-                } else {
-                    None
-                }
-            })
-        });
+        // Ne pas écraser un pourcentage connu récent par un `None` issu d'un stream-json sans %,
+        // sauf si le fait courant confirme un état sain (`allowed`/`available`/`idle`) face à un
+        // ancien blocage (>= 100 % ou rejeté), ou sur une fenêtre `unknown` sans `resets_at`.
+        let effective_used = resolve_passive_used_percent(fact, prev, now);
         let is_exhausted_now = matches!(fact.status.as_str(), "rejected" | "rate_limit_reached")
             || effective_used.is_some_and(|p| p >= 100);
         if prev.is_none_or(|p| {
@@ -3436,7 +3470,10 @@ fn materialize_windows(
     let mut out = Vec::new();
     let mut any_live = false;
     for w in windows.values() {
-        if w.window == "unknown" && w.status != "rejected" && w.used_percent.is_none() {
+        if w.window == "unknown"
+            && !matches!(w.status.as_str(), "rejected" | "rate_limit_reached")
+            && (w.used_percent.is_none() || w.used_percent.is_some_and(|p| p >= 100))
+        {
             continue;
         }
         let expired = w.resets_at.is_some_and(|at| at > 0 && at <= now);
@@ -3477,7 +3514,10 @@ fn materialize_remembered_windows(
 ) -> Vec<QuotaWindow> {
     let mut out = Vec::new();
     for w in windows.values() {
-        if w.window == "unknown" && w.status != "rejected" && w.used_percent.is_none() {
+        if w.window == "unknown"
+            && !matches!(w.status.as_str(), "rejected" | "rate_limit_reached")
+            && (w.used_percent.is_none() || w.used_percent.is_some_and(|p| p >= 100))
+        {
             continue;
         }
         let expired = w.resets_at.is_some_and(|at| at > 0 && at <= now);
@@ -8600,5 +8640,142 @@ __BRIDGET_AGY_RC__0
         assert_eq!(trajs.len(), 1);
         assert_eq!(trajs[0].window, "five_hour");
         assert_eq!(trajs[0].used_percent, 12);
+    }
+
+    #[test]
+    fn inc_20261206_claude_unknown_allowed_never_inherits_or_blocks_100_percent() {
+        let now = 1_796_590_280;
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-claude-unknown-allowed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("usage-quotas.json");
+
+        // 1) Cas deja present sur disque (cartae) : seven_day 81 % allowed_warning +
+        //    unknown 100 % status=allowed -> NE DOIT JAMAIS bloquer le lancement ni afficher unknown 0 %.
+        let mut cache = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+            remembered_accounts: BTreeMap::new(),
+        };
+        let mut wins = BTreeMap::new();
+        wins.insert(
+            "seven_day".into(),
+            CachedWindow {
+                window: "seven_day".into(),
+                pool: None,
+                used_percent: Some(81),
+                resets_at: Some(now + 32_000),
+                status: "allowed_warning".into(),
+                observed_at: now - 120,
+            },
+        );
+        wins.insert(
+            "unknown".into(),
+            CachedWindow {
+                window: "unknown".into(),
+                pool: None,
+                used_percent: Some(100),
+                resets_at: None,
+                status: "allowed".into(),
+                observed_at: now - 40,
+            },
+        );
+        cache.entries.insert(
+            "claude:monordinateur:default:claude-mac".into(),
+            CachedQuotaEntry {
+                engine: "claude".into(),
+                machine_id: "monordinateur".into(),
+                agent_type: "claude-mac".into(),
+                connection_id: Some("claude-mac".into()),
+                profile_dir: None,
+                account_id: None,
+                account_email: None,
+                logged_in: None,
+                plan_type: None,
+                source: "claude-stream-json".into(),
+                windows: wins.clone(),
+                credits_balance: None,
+                credits_unlimited: false,
+                manual_resets_available: None,
+                manual_reset_expirations: Vec::new(),
+                auth_checked_at: None,
+                observed_at: now - 40,
+            },
+        );
+        save_cache_to(&path, &cache).unwrap();
+
+        let q = routing_quota_from_cache_for_model_at(
+            &path,
+            "claude-mac",
+            "claude",
+            "monordinateur",
+            None,
+            Some("claude-opus-5-5"),
+            now,
+        )
+        .expect("quota claude-mac attendu");
+        assert!(
+            !q.launch_blocked && !q.exhausted,
+            "unknown status=allowed avec used_percent=100 ne doit jamais bloquer claude-mac : {q:?}"
+        );
+
+        let (mat, _) = materialize_windows(&wins, now);
+        assert!(
+            mat.iter().all(|w| w.window != "unknown"),
+            "unknown corrompu (allowed + 100 %) doit etre masque dans bridget_usage : {mat:?}"
+        );
+
+        // 2) A l'ecriture : un fait sain `unknown=allowed` (used_percent: None) apres un
+        //    rejet `unknown=rate_limit_reached` (used_percent: 100) ne doit jamais heriter 100 %.
+        let prev = CachedWindow {
+            window: "unknown".into(),
+            pool: None,
+            used_percent: Some(100),
+            resets_at: None,
+            status: "rate_limit_reached".into(),
+            observed_at: now - 600,
+        };
+        let fact_allowed = RateLimitFact {
+            window: "unknown".into(),
+            used_percent: None,
+            resets_at: None,
+            status: "allowed".into(),
+            credits: None,
+        };
+        assert_eq!(
+            resolve_passive_used_percent(&fact_allowed, Some(&prev), now),
+            None
+        );
+
+        // Et un seven_day sain (81 %) reste bien conserve quand un stream-json allowed sans % arrive.
+        let prev_7d = CachedWindow {
+            window: "seven_day".into(),
+            pool: None,
+            used_percent: Some(81),
+            resets_at: Some(now + 32_000),
+            status: "allowed_warning".into(),
+            observed_at: now - 120,
+        };
+        let fact_7d = RateLimitFact {
+            window: "seven_day".into(),
+            used_percent: None,
+            resets_at: Some(now + 32_000),
+            status: "allowed".into(),
+            credits: None,
+        };
+        assert_eq!(
+            resolve_passive_used_percent(&fact_7d, Some(&prev_7d), now),
+            Some(81)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
