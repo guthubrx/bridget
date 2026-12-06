@@ -15882,6 +15882,63 @@ fn fail_quota_task(
     st.delegation_store.save(task)?;
     st.pending_replies
         .retain(|pending| pending.msg_id != task.mission);
+    // Persister l'epuisement de quota constate dans usage-quotas.json afin qu'il survive
+    // aux redemarrages du maitre et evite les re-routages en boucle vers un compte a 0 %.
+    let parsed_reset_at = serde_json::from_str::<Value>(error)
+        .ok()
+        .and_then(|v| v.get("limit_reset_at").and_then(Value::as_i64));
+    let engine_name = normalize_engine_family(&task.definition.command);
+    if matches!(engine_name, "codex" | "claude" | "antigravity" | "cursor") {
+        let obs_machine = task
+            .remote_placement
+            .as_ref()
+            .map(|p| p.machine_id.clone())
+            .unwrap_or_else(|| st.host.clone());
+        let task_agent_type = match &task.request {
+            NativeDelegationRequest::Delegate { agent_type, .. } if !agent_type.is_empty() => {
+                agent_type.as_str()
+            }
+            _ => engine_name,
+        };
+        let obs_conn = st.registry.routing_candidates().and_then(|cands| {
+            cands
+                .into_iter()
+                .find(|c| c.agent_type == task_agent_type && c.machine_id == obs_machine)
+                .map(|c| c.connection_id)
+        });
+        let obs_profile = match engine_name {
+            "claude" => task.definition.claude_config_dir.as_deref(),
+            "codex" => task.definition.codex_home.as_deref(),
+            _ => None,
+        };
+        let window_key = if engine_name == "codex" {
+            "primary/10080m"
+        } else {
+            "unknown"
+        };
+        let source = if engine_name == "codex" {
+            bridget_transport::protocol::RateLimitSource::CodexAppServer
+        } else {
+            bridget_transport::protocol::RateLimitSource::ClaudeStreamJson
+        };
+        let fact = bridget_transport::protocol::RateLimitFact {
+            window: window_key.to_string(),
+            status: "rate_limit_reached".to_string(),
+            resets_at: parsed_reset_at,
+            used_percent: Some(100),
+            credits: None,
+        };
+        crate::usage_quotas::record_passive_observation(
+            engine_name,
+            &obs_machine,
+            task_agent_type,
+            obs_conn.as_deref(),
+            obs_profile,
+            &fact,
+            source,
+            now,
+        );
+    }
     Ok(())
 }
 
@@ -20244,31 +20301,110 @@ pub(super) fn normalize_engine_family(raw: &str) -> &'static str {
 /// Sélectionne un moteur orthogonal disponible (non épuisé/bloqué) différent de la famille
 /// productrice pour la vérification croisée (`different_provider: true`).
 /// Repli gracieux : renvoie `None` si aucun autre moteur sain n'est disponible.
-fn healthy_families_for_routing(
+/// Famille fournisseur effective en croisant moteur CLI et modele explicite.
+/// Permet par exemple de reconnaitre `engine="claude", model="glm-5.4"` comme famille `"glm"`
+/// (Zhipu, orthogonale a Anthropic `"claude"`) au lieu de la confondre avec le protocole CLI.
+pub(super) fn effective_engine_family(
+    engine: Option<&str>,
+    model: Option<&str>,
+) -> &'static str {
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = m.to_ascii_lowercase();
+        let tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let has = |needle: &str| tokens.contains(&needle);
+        if has("glm") || has("gclaude") || has("zhipu") {
+            return "glm";
+        }
+        if has("gemini") || has("neon") || has("carbon") || has("hydrogen") || has("antigravity") {
+            return "antigravity";
+        }
+        if has("gpt") || has("codex") || has("o3") || has("o4") || has("sol") || has("astra") {
+            return "codex";
+        }
+        if has("claude") || has("opus") || has("sonnet") || has("haiku") || has("fable") {
+            return "claude";
+        }
+    }
+    engine.map(normalize_engine_family).unwrap_or("")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OrthogonalEnginePick {
+    pub engine: String,
+    pub model: Option<String>,
+    pub family: &'static str,
+}
+
+fn family_preference_rank(fam: &str) -> u8 {
+    match fam {
+        "claude" => 5,
+        "codex" => 4,
+        "antigravity" => 3,
+        "cursor" => 2,
+        "glm" => 1,
+        _ => 0,
+    }
+}
+
+/// Score de marge reelle d'un candidat sain :
+/// - `(3, rem)` : quota frais atteste avec marge > 15 % (prioritaire, plus grande marge gagne)
+/// - `(2, 50)`  : observation fraiche `allowed` sans % explicite (ex. GLM / Claude actif)
+/// - `(1, 0)`   : aucune donnee fraiche de quota (ne passe jamais devant un fournisseur atteste sain)
+/// - `(0, rem)` : quota faible (<= 15 %) en dernier recours
+fn routing_quota_headroom_score(quota: Option<&crate::provider_limits::Quota>) -> (u8, u8) {
+    let Some(q) = quota else {
+        return (1, 0);
+    };
+    let mut min_rem: Option<u8> = None;
+    for w in &q.windows {
+        if let Some(used) = w.get("used_percent").and_then(Value::as_u64) {
+            let rem = 100u8.saturating_sub(used.min(100) as u8);
+            min_rem = Some(min_rem.map_or(rem, |cur| cur.min(rem)));
+        }
+    }
+    match min_rem {
+        Some(rem) if rem > 15 => (3, rem),
+        Some(rem) => (0, rem),
+        None => (2, 50),
+    }
+}
+
+fn healthy_family_picks_for_routing(
     st: &DaemonState,
     exclude_families: &[&str],
     target_machine: Option<&str>,
-) -> std::collections::BTreeSet<&'static str> {
+) -> std::collections::BTreeMap<&'static str, ((u8, u8), OrthogonalEnginePick)> {
     let now = unix_timestamp();
-    let mut healthy_families = std::collections::BTreeSet::new();
+    let mut picks: std::collections::BTreeMap<&'static str, ((u8, u8), OrthogonalEnginePick)> =
+        std::collections::BTreeMap::new();
     let live_instances: HashSet<String> = st.conn_instances.values().cloned().collect();
     let cache_path = usage_cache_path_for_registry(&st.registry);
 
-    // 1) Source prioritaire : candidats de routage réels du registre (activés, filtrés par machine
-    //    si épinglée, et croisés avec le cache réel de quotas `usage_quotas`).
+    // 1) Source prioritaire : candidats de routage reels du registre (actives, filtres par machine
+    //    si epinglee, croises avec les quotas reels `provider_limits` + `usage-quotas.json`).
     let mut saw_routing_candidates = false;
     if let Some(candidates) = st.registry.routing_candidates() {
-        for cand in candidates.into_iter().filter(|c| c.enabled) {
-            saw_routing_candidates = true;
-            if let Some(m) = target_machine
-                && cand.machine_id != m
-            {
-                continue;
-            }
-            let fam = normalize_engine_family(&cand.engine);
-            if fam.is_empty() || exclude_families.contains(&fam) {
-                continue;
-            }
+        let enabled_cands: Vec<_> = candidates
+            .into_iter()
+            .filter(|c| c.enabled && target_machine.is_none_or(|m| c.machine_id == m))
+            .collect();
+        saw_routing_candidates = !enabled_cands.is_empty();
+
+        // Passe 1 : reperer les profils (machine, engine, profile_dir) bloques afin qu'un alias
+        // partageant le meme profil (ex. codex-mac-normal-models62) ne contourne pas un epuisement.
+        let mut blocked_profiles: HashSet<(String, String, String)> = HashSet::new();
+        let mut evaluated = Vec::with_capacity(enabled_cands.len());
+        for cand in enabled_cands {
+            let fam = effective_engine_family(Some(&cand.engine), Some(&cand.model));
+            let base_eng = cand.engine.to_ascii_lowercase();
+            let profile_key = candidate_profile_dir(&st.registry, &cand)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_string();
             let in_mem_blocked = st
                 .provider_limits
                 .quota(&cand.agent_type, now)
@@ -20277,9 +20413,6 @@ fn healthy_families_for_routing(
                     .provider_limits
                     .quota(fam, now)
                     .is_some_and(|q| q.launch_blocked || q.exhausted);
-            if in_mem_blocked {
-                continue;
-            }
             let scope = st
                 .registry
                 .routing_connection_scope(&cand.connection_id)
@@ -20314,14 +20447,53 @@ fn healthy_families_for_routing(
                 )
             });
             let merged = merge_routing_quota(rq, cached);
-            if merged.as_ref().is_some_and(|q| q.launch_blocked) {
+            let quota_blocked = in_mem_blocked
+                || merged
+                    .as_ref()
+                    .is_some_and(|q| q.launch_blocked || q.exhausted || q.limit_reached);
+            if quota_blocked {
+                blocked_profiles.insert((cand.machine_id.clone(), base_eng.clone(), profile_key.clone()));
+            }
+            evaluated.push((cand, fam, base_eng, profile_key, merged, quota_blocked));
+        }
+
+        // Passe 2 : scorer chaque candidat sain et retenir le meilleur choix par famille.
+        for (cand, fam, base_eng, profile_key, merged, quota_blocked) in evaluated {
+            if fam.is_empty() || exclude_families.contains(&fam) {
                 continue;
             }
-            healthy_families.insert(fam);
+            if quota_blocked
+                || blocked_profiles.contains(&(cand.machine_id.clone(), base_eng.clone(), profile_key))
+            {
+                continue;
+            }
+            let score = routing_quota_headroom_score(merged.as_ref());
+            // Si la famille effective differe du moteur CLI (ex. glm-5.4 sous engine="claude"),
+            // conserver le couple routable `(engine, Some(model))` ; sinon laisser auto_delegate
+            // arbitrer le meilleur compte/modele du moteur choisi.
+            let pick = if normalize_engine_family(&cand.engine) != fam {
+                OrthogonalEnginePick {
+                    engine: cand.engine.clone(),
+                    model: Some(cand.model.clone()),
+                    family: fam,
+                }
+            } else {
+                OrthogonalEnginePick {
+                    engine: fam.to_string(),
+                    model: None,
+                    family: fam,
+                }
+            };
+            match picks.get(fam) {
+                Some((prev_score, _)) if *prev_score >= score => {}
+                _ => {
+                    picks.insert(fam, (score, pick));
+                }
+            }
         }
     }
 
-    // 2) Repli minimal quand aucune politique de routage n'est déclarée (ex. tests unitaires).
+    // 2) Repli minimal quand aucune politique de routage n'est declaree (ex. tests unitaires).
     if !saw_routing_candidates {
         if let Ok(defs) = st.registry.resolved_definitions() {
             for (name, _) in defs {
@@ -20338,7 +20510,16 @@ fn healthy_families_for_routing(
                         .quota(fam, now)
                         .is_some_and(|q| q.launch_blocked || q.exhausted);
                 if !blocked {
-                    healthy_families.insert(fam);
+                    picks.entry(fam).or_insert_with(|| {
+                        (
+                            (1, 0),
+                            OrthogonalEnginePick {
+                                engine: fam.to_string(),
+                                model: None,
+                                family: fam,
+                            },
+                        )
+                    });
                 }
             }
         }
@@ -20358,12 +20539,30 @@ fn healthy_families_for_routing(
                     .quota(fam, now)
                     .is_some_and(|q| q.launch_blocked || q.exhausted);
                 if !blocked {
-                    healthy_families.insert(fam);
+                    picks.entry(fam).or_insert_with(|| {
+                        (
+                            (1, 0),
+                            OrthogonalEnginePick {
+                                engine: fam.to_string(),
+                                model: None,
+                                family: fam,
+                            },
+                        )
+                    });
                 }
             }
         }
     }
-    healthy_families
+    picks
+}
+
+fn select_best_orthogonal_pick(
+    picks: std::collections::BTreeMap<&'static str, ((u8, u8), OrthogonalEnginePick)>,
+) -> Option<OrthogonalEnginePick> {
+    picks
+        .into_iter()
+        .max_by_key(|(fam, (score, _))| (*score, family_preference_rank(fam)))
+        .map(|(_, (_, pick))| pick)
 }
 
 #[allow(dead_code)]
@@ -20374,28 +20573,36 @@ pub(super) fn pick_orthogonal_engine_pub(
     pick_orthogonal_engine_for_machine_pub(st, producer_engine, None)
 }
 
-pub(super) fn pick_orthogonal_engine_for_machine_pub(
+pub(super) fn pick_orthogonal_engine_pick_for_machine_pub(
     st: &DaemonState,
     producer_engine: Option<&str>,
     target_machine: Option<&str>,
-) -> Option<String> {
+) -> Option<OrthogonalEnginePick> {
     let prod_family = producer_engine.map(normalize_engine_family).unwrap_or("");
     let excluded: Vec<&str> = if prod_family.is_empty() {
         Vec::new()
     } else {
         vec![prod_family]
     };
-    let healthy_families = healthy_families_for_routing(st, &excluded, target_machine);
-    for preferred in ["claude", "codex", "antigravity", "cursor", "glm"] {
-        if healthy_families.contains(preferred) {
-            return Some(preferred.to_string());
-        }
-    }
-    None
+    select_best_orthogonal_pick(healthy_family_picks_for_routing(
+        st,
+        &excluded,
+        target_machine,
+    ))
+}
+
+pub(super) fn pick_orthogonal_engine_for_machine_pub(
+    st: &DaemonState,
+    producer_engine: Option<&str>,
+    target_machine: Option<&str>,
+) -> Option<String> {
+    pick_orthogonal_engine_pick_for_machine_pub(st, producer_engine, target_machine)
+        .map(|p| p.engine)
 }
 
 /// Sélectionne un moteur sain disponible différent de tous ceux listés dans `exclude_families`
-/// (utilisé pour diversifier les candidats parallèles d'une escalade `Best-of-N`, Spec 317).
+/// (utilisé pour diversifier les candidats parallèles d'une escalade `Best-of-N`, Spec 317,
+/// et pour le basculement automatique d'un vérificateur sur `usage_limit`).
 #[allow(dead_code)]
 pub(super) fn pick_diverse_healthy_engine_pub(
     st: &DaemonState,
@@ -20404,18 +20611,25 @@ pub(super) fn pick_diverse_healthy_engine_pub(
     pick_diverse_healthy_engine_for_machine_pub(st, exclude_families, None)
 }
 
+pub(super) fn pick_diverse_healthy_engine_pick_for_machine_pub(
+    st: &DaemonState,
+    exclude_families: &[&str],
+    target_machine: Option<&str>,
+) -> Option<OrthogonalEnginePick> {
+    select_best_orthogonal_pick(healthy_family_picks_for_routing(
+        st,
+        exclude_families,
+        target_machine,
+    ))
+}
+
 pub(super) fn pick_diverse_healthy_engine_for_machine_pub(
     st: &DaemonState,
     exclude_families: &[&str],
     target_machine: Option<&str>,
 ) -> Option<String> {
-    let healthy_families = healthy_families_for_routing(st, exclude_families, target_machine);
-    for preferred in ["claude", "codex", "antigravity", "cursor", "glm"] {
-        if healthy_families.contains(preferred) {
-            return Some(preferred.to_string());
-        }
-    }
-    None
+    pick_diverse_healthy_engine_pick_for_machine_pub(st, exclude_families, target_machine)
+        .map(|p| p.engine)
 }
 
 /// Indique si un nom de modèle correspond à un palier frontière (coûteux en quotas)

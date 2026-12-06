@@ -2935,6 +2935,7 @@ pub(super) fn handle_submit(
                             candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
                         });
@@ -4230,6 +4231,16 @@ fn derive_graph_finished_at(graph: &NativeGraphRecord) -> Option<i64> {
         .filter_map(|s| s.finished_at)
         .max()
         .or(Some(graph.updated_at))
+}
+
+fn task_effective_model(task: &crate::delegation::Task) -> Option<&str> {
+    match &task.request {
+        NativeDelegationRequest::Delegate { model, .. } if !model.trim().is_empty() => {
+            Some(model.as_str())
+        }
+        NativeDelegationRequest::AutoDelegateV2(req) => req.model.as_deref(),
+        _ => None,
+    }
 }
 
 fn infer_engine_from_task(task: &crate::delegation::Task) -> String {
@@ -6224,7 +6235,24 @@ fn is_transient_verifier_start_failure(err: Option<&str>) -> bool {
         || code == "worker_unavailable"
 }
 
+/// Détermine si l'échec d'un vérificateur provient d'un quota fournisseur épuisé
+/// (`usage_limit` ou `provider_quota_exhausted`), éligible à une bascule automatique
+/// vers un autre fournisseur sain sans jeter le commit validé du producteur.
+fn is_quota_exhausted_verifier_failure(err: Option<&str>) -> bool {
+    let Some(raw) = err.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if raw == "usage_limit" || raw == "provider_quota_exhausted" {
+        return true;
+    }
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|code| code == "usage_limit" || code == "provider_quota_exhausted")
+}
+
 const MAX_VERIFIER_START_RETRIES: u8 = 2;
+const MAX_VERIFIER_QUOTA_FAILOVERS: u8 = 4;
 
 /// Synchronise une étape de convergence bornée (`producing` / `verifying`) depuis
 /// les tâches durables stockées dans `DelegationStore`, sans appel bloquant sous verrou.
@@ -6359,6 +6387,101 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     cs.verifier_task_id = None;
                     cs.phase = "pending_verify".into();
                     (true, Vec::new())
+                }
+                "failed"
+                    if is_quota_exhausted_verifier_failure(task.error.as_deref())
+                        && cs.verifier_start_retries < MAX_VERIFIER_QUOTA_FAILOVERS =>
+                {
+                    let failed_fam = {
+                        let from_task = super::native_delegation::effective_engine_family(
+                            Some(&task.definition.command),
+                            task_effective_model(&task),
+                        );
+                        if !from_task.is_empty() {
+                            from_task
+                        } else {
+                            let iter_rec = cs.iterations.last();
+                            super::native_delegation::effective_engine_family(
+                                iter_rec.and_then(|r| r.verifier_engine.as_deref()),
+                                iter_rec.and_then(|r| r.verifier_model.as_deref()),
+                            )
+                        }
+                    };
+                    let different_provider = step
+                        .convergence
+                        .as_ref()
+                        .is_some_and(|c| c.different_provider);
+                    let target_machine = step
+                        .convergence
+                        .as_ref()
+                        .and_then(|c| c.verify.machine_id.as_deref());
+                    let prod_fam = if different_provider {
+                        let pt = cs
+                            .producer_task_id
+                            .as_deref()
+                            .and_then(|ptid| st.delegation_store.get(ptid).ok().flatten());
+                        let f = pt
+                            .as_ref()
+                            .map(|t| {
+                                super::native_delegation::effective_engine_family(
+                                    Some(&t.definition.command),
+                                    task_effective_model(t),
+                                )
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                super::native_delegation::effective_engine_family(
+                                    step.delegation.engine.as_deref(),
+                                    step.delegation.model.as_deref(),
+                                )
+                            });
+                        f
+                    } else {
+                        ""
+                    };
+                    let mut next_excluded: Vec<&str> = cs
+                        .verifier_exhausted_families
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    if !failed_fam.is_empty() && !next_excluded.contains(&failed_fam) {
+                        next_excluded.push(failed_fam);
+                    }
+                    if !prod_fam.is_empty() && !next_excluded.contains(&prod_fam) {
+                        next_excluded.push(prod_fam);
+                    }
+                    let has_fallback =
+                        super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
+                            st,
+                            &next_excluded,
+                            target_machine,
+                        )
+                        .is_some();
+                    if has_fallback {
+                        if !failed_fam.is_empty()
+                            && !cs
+                                .verifier_exhausted_families
+                                .iter()
+                                .any(|f| f == failed_fam)
+                        {
+                            cs.verifier_exhausted_families.push(failed_fam.to_string());
+                        }
+                        cs.verifier_start_retries = cs.verifier_start_retries.saturating_add(1);
+                        cs.verifier_retry_after = Some(now.saturating_add(2));
+                        cs.verifier_task_id = None;
+                        cs.phase = "pending_verify".into();
+                        (true, Vec::new())
+                    } else {
+                        if let Some(iter_rec) = cs.iterations.last_mut() {
+                            iter_rec.finished_at = Some(now);
+                        }
+                        cs.phase = "done".into();
+                        cs.outcome = Some("failed".into());
+                        step.state = "failed".into();
+                        step.finished_at = Some(now);
+                        step.error = task.error.clone().or_else(|| Some("usage_limit".into()));
+                        (true, Vec::new())
+                    }
                 }
                 "queued"
                     if super::native_delegation::task_admission_interrupted_before_prepared(
@@ -7861,58 +7984,83 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             None,
                             &mut verify_del,
                         );
-                        // Vérificateur orthogonal (`different_provider: true`) : préférer un moteur
-                        // sain (quotas réels + machine cible) différent du producteur, avec repli gracieux.
+                        // Vérificateur orthogonal (`different_provider: true`) ou bascule après
+                        // épuisement de quota (`verifier_exhausted_families`) : respecter la famille
+                        // effective `(engine, model)` (ex. `claude/glm-5.4` = famille `"glm"`) et
+                        // préférer le fournisseur sain ayant la meilleure marge réelle de quota.
                         let mut orthogonal_flag: Option<bool> = None;
                         let mut auto_orthogonal = false;
-                        if conv.different_provider {
+                        if conv.different_provider || !cs.verifier_exhausted_families.is_empty() {
                             let producer_task = cs
                                 .producer_task_id
                                 .as_deref()
                                 .and_then(|ptid| st.delegation_store.get(ptid).ok().flatten());
                             let prod_fam = producer_task
                                 .as_ref()
-                                .map(|t| super::native_delegation::normalize_engine_family(&t.definition.command))
+                                .map(|t| {
+                                    super::native_delegation::effective_engine_family(
+                                        Some(&t.definition.command),
+                                        task_effective_model(t),
+                                    )
+                                })
                                 .filter(|f| !f.is_empty())
                                 .or_else(|| {
                                     producer_task.as_ref().and_then(|t| {
                                         let inferred = infer_engine_from_task(t);
-                                        let f = super::native_delegation::normalize_engine_family(&inferred);
+                                        let f = super::native_delegation::effective_engine_family(
+                                            Some(&inferred),
+                                            task_effective_model(t),
+                                        );
                                         (!f.is_empty()).then_some(f)
                                     })
                                 })
                                 .or_else(|| {
-                                    graph.steps[idx]
-                                        .delegation
-                                        .engine
-                                        .as_deref()
-                                        .map(super::native_delegation::normalize_engine_family)
-                                        .filter(|f| !f.is_empty())
+                                    let f = super::native_delegation::effective_engine_family(
+                                        graph.steps[idx].delegation.engine.as_deref(),
+                                        graph.steps[idx].delegation.model.as_deref(),
+                                    );
+                                    (!f.is_empty()).then_some(f)
                                 })
                                 .unwrap_or("");
-                            let prod_engine_raw = (!prod_fam.is_empty()).then(|| prod_fam.to_string());
-                            let verify_fam = verify_del
-                                .engine
-                                .as_deref()
-                                .map(super::native_delegation::normalize_engine_family)
-                                .unwrap_or("");
-                            if prod_fam.is_empty() {
-                                orthogonal_flag = Some(false);
-                            } else if !verify_fam.is_empty() && verify_fam != prod_fam {
-                                orthogonal_flag = Some(true);
-                            } else if let Some(orth) =
-                                super::native_delegation::pick_orthogonal_engine_for_machine_pub(
-                                    &st,
-                                    prod_engine_raw.as_deref(),
-                                    verify_del.machine_id.as_deref(),
-                                )
+                            let verify_fam = super::native_delegation::effective_engine_family(
+                                verify_del.engine.as_deref(),
+                                verify_del.model.as_deref(),
+                            );
+                            let mut excluded: Vec<&str> = cs
+                                .verifier_exhausted_families
+                                .iter()
+                                .map(String::as_str)
+                                .collect();
+                            if conv.different_provider
+                                && !prod_fam.is_empty()
+                                && !excluded.contains(&prod_fam)
                             {
-                                verify_del.engine = Some(orth);
-                                verify_del.model = None;
-                                verify_del.effort = None;
-                                orthogonal_flag = Some(true);
-                                auto_orthogonal = true;
-                            } else {
+                                excluded.push(prod_fam);
+                            }
+                            let explicit_ok = !verify_fam.is_empty()
+                                && !excluded.contains(&verify_fam)
+                                && (!conv.different_provider
+                                    || (!prod_fam.is_empty() && verify_fam != prod_fam));
+                            if explicit_ok && cs.verifier_exhausted_families.is_empty() {
+                                orthogonal_flag = Some(!prod_fam.is_empty() && verify_fam != prod_fam);
+                            } else if !excluded.is_empty() {
+                                if let Some(pick) =
+                                    super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
+                                        &st,
+                                        &excluded,
+                                        verify_del.machine_id.as_deref(),
+                                    )
+                                {
+                                    verify_del.engine = Some(pick.engine);
+                                    verify_del.model = pick.model;
+                                    verify_del.effort = None;
+                                    orthogonal_flag =
+                                        Some(!prod_fam.is_empty() && pick.family != prod_fam);
+                                    auto_orthogonal = true;
+                                } else {
+                                    orthogonal_flag = Some(false);
+                                }
+                            } else if conv.different_provider {
                                 orthogonal_flag = Some(false);
                             }
                         }
@@ -8517,34 +8665,40 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     );
                                     let mut auto_orthogonal = false;
                                     if conv.different_provider {
-                                        let prod_engine_raw = cand
-                                            .producer_task_id
-                                            .as_deref()
-                                            .and_then(|ptid| {
-                                                st.delegation_store.get(ptid).ok().flatten()
+                                        let prod_task = cand.producer_task_id.as_deref().and_then(
+                                            |ptid| st.delegation_store.get(ptid).ok().flatten(),
+                                        );
+                                        let prod_fam = prod_task
+                                            .as_ref()
+                                            .map(|t| {
+                                                super::native_delegation::effective_engine_family(
+                                                    Some(&t.definition.command),
+                                                    task_effective_model(t),
+                                                )
                                             })
-                                            .map(|t| t.definition.command)
-                                            .or_else(|| cand.engine.clone());
-                                        let prod_fam = prod_engine_raw
-                                            .as_deref()
-                                            .map(super::native_delegation::normalize_engine_family)
-                                            .unwrap_or("");
-                                        let verify_fam = verify_del
-                                            .engine
-                                            .as_deref()
-                                            .map(super::native_delegation::normalize_engine_family)
-                                            .unwrap_or("");
+                                            .filter(|f| !f.is_empty())
+                                            .unwrap_or_else(|| {
+                                                super::native_delegation::effective_engine_family(
+                                                    cand.engine.as_deref(),
+                                                    cand.model.as_deref(),
+                                                )
+                                            });
+                                        let verify_fam =
+                                            super::native_delegation::effective_engine_family(
+                                                verify_del.engine.as_deref(),
+                                                verify_del.model.as_deref(),
+                                            );
                                         if !prod_fam.is_empty()
                                             && (verify_fam.is_empty() || verify_fam == prod_fam)
-                                            && let Some(orth) =
-                                                super::native_delegation::pick_orthogonal_engine_for_machine_pub(
+                                            && let Some(pick) =
+                                                super::native_delegation::pick_orthogonal_engine_pick_for_machine_pub(
                                                     &st,
-                                                    prod_engine_raw.as_deref(),
+                                                    Some(prod_fam),
                                                     verify_del.machine_id.as_deref(),
                                                 )
                                         {
-                                            verify_del.engine = Some(orth);
-                                            verify_del.model = None;
+                                            verify_del.engine = Some(pick.engine);
+                                            verify_del.model = pick.model;
                                             verify_del.effort = None;
                                             auto_orthogonal = true;
                                         }
@@ -10452,6 +10606,7 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
             }),
@@ -10807,6 +10962,7 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
             }),
@@ -11073,6 +11229,7 @@ mod tests {
                         candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
                     }),
@@ -11757,6 +11914,7 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
             }),
@@ -12042,6 +12200,7 @@ mod tests {
                         candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
                     }),
@@ -12467,6 +12626,7 @@ mod tests {
             candidates_cancelled: 0,
             verifier_retry_after: None,
             verifier_start_retries: 0,
+            verifier_exhausted_families: Vec::new(),
             gate_retry_after: None,
             gate_transient_retries: 0,
         };
@@ -12652,6 +12812,7 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
             }),
@@ -12801,6 +12962,7 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
             }),
@@ -13306,6 +13468,7 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
             }),
@@ -13598,6 +13761,7 @@ mod tests {
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
                             verifier_retry_after: None,
+                            verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
             }),
@@ -14055,6 +14219,7 @@ mod tests {
                 candidates_cancelled: 0,
                 verifier_start_retries: 0,
                 verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
                 gate_retry_after: None,
             }),
@@ -14390,6 +14555,7 @@ mod tests {
                     candidates_cancelled: 0,
                     verifier_retry_after: None,
                     verifier_start_retries: 0,
+                    verifier_exhausted_families: Vec::new(),
                     gate_retry_after: None,
                     gate_transient_retries: 0,
                 }),
@@ -14650,6 +14816,7 @@ mod tests {
                     candidates_cancelled: 0,
                     verifier_retry_after: None,
                     verifier_start_retries: 0,
+                    verifier_exhausted_families: Vec::new(),
                     gate_retry_after: None,
                     gate_transient_retries: 0,
                 }),
@@ -14830,6 +14997,7 @@ mod tests {
                         candidates_cancelled: 0,
                         verifier_retry_after: None,
                         verifier_start_retries: 0,
+                        verifier_exhausted_families: Vec::new(),
                         gate_retry_after: None,
                         gate_transient_retries: 0,
                     }),
@@ -14904,5 +15072,218 @@ mod tests {
         let finished_events = build_graph_presence_events(&graph, 200);
         assert_eq!(finished_events.len(), 2);
         assert!(finished_events.iter().all(|e| e.state == "finished"));
+    }
+
+    #[test]
+    fn inc_20261206_effective_family_distinguishes_glm_under_claude_engine() {
+        assert_eq!(
+            super::native_delegation::effective_engine_family(Some("claude"), Some("glm-5.4")),
+            "glm"
+        );
+        assert_eq!(
+            super::native_delegation::effective_engine_family(
+                Some("claude"),
+                Some("claude-opus-5-5")
+            ),
+            "claude"
+        );
+        assert_eq!(
+            super::native_delegation::effective_engine_family(
+                Some("antigravity"),
+                Some("gemini-4-neon-high")
+            ),
+            "antigravity"
+        );
+        assert_eq!(
+            super::native_delegation::effective_engine_family(Some("codex"), Some("gpt-6.2-sol")),
+            "codex"
+        );
+        assert!(is_quota_exhausted_verifier_failure(Some("usage_limit")));
+        assert!(is_quota_exhausted_verifier_failure(Some(
+            r#"{"code":"usage_limit","limit_reset_at":1796887603}"#
+        )));
+        assert!(is_quota_exhausted_verifier_failure(Some(
+            "provider_quota_exhausted"
+        )));
+        assert!(!is_quota_exhausted_verifier_failure(Some("remote_start_failed")));
+    }
+
+    #[test]
+    fn inc_20261206_verifier_usage_limit_triggers_failover_without_losing_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-inc20261206-failover-{}-{}",
+            std::process::id(),
+            unix_timestamp()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = DaemonConfig {
+            db_path: dir.join("bridget.db"),
+            socket_path: dir.join("bridget.sock"),
+            ..DaemonConfig::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = DaemonState::new(&config, tx).unwrap();
+        let now = unix_timestamp();
+        // Deux familles orthogonales disponibles sur la machine : codex (qui vient d'echouer) et antigravity (sain).
+        let mut catalogues = std::collections::HashMap::new();
+        for eng in ["claude", "codex", "antigravity"] {
+            catalogues.insert(
+                eng.to_string(),
+                super::native_provider_catalogue::CachedCatalogue {
+                    sequence: 1,
+                    received: std::time::Instant::now(),
+                    received_at: now,
+                    value: bridget_transport::provider_catalogue::ProviderCatalogue {
+                        connection_id: format!("{eng}-mon"),
+                        definition_digest: "d".into(),
+                        observed_at: now,
+                        state: bridget_transport::provider_catalogue::CatalogueState::Observed,
+                        account_scope: None,
+                        models: Vec::new(),
+                        cause: None,
+                    },
+                },
+            );
+        }
+        st.remote_workers.insert(
+            "monordinateur".into(),
+            super::RemoteWorkerConnection {
+                identity: bridget_transport::protocol::WorkerIdentity {
+                    worker_id: "worker-monordinateur".into(),
+                    machine_id: "monordinateur".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "conn-mon".into(),
+                epoch: "epoch-test".into(),
+                capabilities: Vec::new(),
+                catalogues,
+                catalogue_refresh_id: "epoch-test".into(),
+                catalogue_refresh_at: None,
+                contact: bridget_transport::protocol::WorkerContactState::Connected,
+                last_contact: std::time::Instant::now(),
+                last_contact_at: now,
+            },
+        );
+        // Enregistrer la tache producteur (claude) et la tache verificateur echouee sur usage_limit (codex).
+        let mut prod = crate::delegation::lineage_test_task(
+            "t-prod-63e3",
+            "owner-parix",
+            "inst-owner",
+            "inst-owner",
+            "child-prod-63e3",
+            None,
+            "result_available",
+            now - 120,
+        );
+        prod.definition.command = "claude".into();
+        st.delegation_store.insert(&prod, "req-prod-63e3", b"c1").unwrap();
+
+        let mut verif = crate::delegation::lineage_test_task(
+            "t-verif-1c66",
+            "owner-parix",
+            "inst-owner",
+            "inst-owner",
+            "child-verif-1c66",
+            None,
+            "failed",
+            now - 10,
+        );
+        verif.definition.command = "codex".into();
+        verif.error = Some(r#"{"code":"usage_limit","limit_reset_at":1796887603}"#.into());
+        st.delegation_store.insert(&verif, "req-verif-1c66", b"c2").unwrap();
+
+        let mut verify_del = sample_auto("verify");
+        verify_del.machine_id = Some("monordinateur".into());
+        let mut step = NativeGraphStepRecord {
+            step_id: "poteau_du_feu".into(),
+            depends_on: Vec::new(),
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            model_tier: None,
+            base_from_step: None,
+            origin_base_commit: None,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            delegation: sample_auto("produce"),
+            state: "running".into(),
+            task_id: Some("t-verif-1c66".into()),
+            error: None,
+            error_detail: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(now - 60),
+            finished_at: None,
+            convergence: Some(GraphConvergenceLoop {
+                verify: verify_del,
+                max_iterations: 3,
+                stop_on_stagnation: true,
+                escalation: None,
+                gate: None,
+                different_provider: true,
+            }),
+            convergence_state: Some(NativeGraphConvergenceState {
+                current_iteration: 1,
+                max_iterations: 3,
+                total_max_iterations: 3,
+                stop_on_stagnation: true,
+                phase: "verifying".into(),
+                escalation_tier: 0,
+                tier_escalated: false,
+                escalated_from_reason: None,
+                producer_task_id: Some("t-prod-63e3".into()),
+                prior_producer_task_ids: Vec::new(),
+                producer_expected_round: 1,
+                verifier_task_id: Some("t-verif-1c66".into()),
+                last_producer_commit: Some("961203d681cddad8a3ec84bf0a72f939e1ee672c".into()),
+                last_blocking_fingerprint: None,
+                seen_commits: Vec::new(),
+                seen_blocking_fingerprints: Vec::new(),
+                gate_runs: 1,
+                gate_failures: 0,
+                gate_saved_verifier_calls: 0,
+                stagnation_saved_iterations: 0,
+                metrics_recorded: false,
+                outcome: None,
+                iterations: Vec::new(),
+                escalation_candidates: Vec::new(),
+                winning_candidate_id: None,
+                candidates_cancelled: 0,
+                verifier_start_retries: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+            }),
+            map: None,
+            map_state: None,
+            metrics_recorded: false,
+        };
+
+        let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
+        assert!(changed);
+        // Le commit du producteur est preserve et l'etape repasse en pending_verify avec codex exclu.
+        assert_eq!(step.state, "running");
+        let cs = step.convergence_state.as_ref().unwrap();
+        assert_eq!(cs.phase, "pending_verify");
+        assert_eq!(cs.verifier_task_id, None);
+        assert_eq!(cs.verifier_start_retries, 1);
+        assert_eq!(cs.verifier_exhausted_families, vec!["codex".to_string()]);
+        assert_eq!(
+            cs.last_producer_commit.as_deref(),
+            Some("961203d681cddad8a3ec84bf0a72f939e1ee672c")
+        );
+        // La selection suivante exclut claude (producteur) et codex (epuise) -> choisit antigravity.
+        let pick = super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
+            &st,
+            &["claude", "codex"],
+            Some("monordinateur"),
+        )
+        .expect("antigravity disponible");
+        assert_eq!(pick.family, "antigravity");
+        assert_eq!(pick.engine, "antigravity");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

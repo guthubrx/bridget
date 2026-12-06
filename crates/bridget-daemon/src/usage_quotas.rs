@@ -1798,10 +1798,13 @@ pub(crate) fn record_passive_observation(
                 }
             })
         });
+        let is_exhausted_now = matches!(fact.status.as_str(), "rejected" | "rate_limit_reached")
+            || effective_used.is_some_and(|p| p >= 100);
         if prev.is_none_or(|p| {
             p.used_percent != effective_used
                 || p.status != fact.status
                 || p.resets_at != fact.resets_at
+                || (is_exhausted_now && now.saturating_sub(p.observed_at) >= 60)
         }) {
             meaningful_change = true;
         }
