@@ -1498,7 +1498,26 @@ fn build_trajectories(
                 last.1 = cur_used;
             }
 
-            // Détection de la dernière réinitialisation (baisse brutale de used_percent >= 15 pts).
+            // Détection de la dernière réinitialisation (baisse brutale de used_percent >= 15 pts)
+            // en ignorant les oscillations transitoires de sonde (rebond isolé < 10 min).
+            let mut cleaned_series: Vec<(i64, u8)> = Vec::with_capacity(series.len());
+            for i in 0..series.len() {
+                if i > 0 && i + 1 < series.len() {
+                    let prev = series[i - 1];
+                    let cur = series[i];
+                    let next = series[i + 1];
+                    let dt = next.0.saturating_sub(prev.0);
+                    if dt <= 600
+                        && cur.1 >= prev.1.saturating_add(15)
+                        && cur.1 >= next.1.saturating_add(15)
+                    {
+                        continue;
+                    }
+                }
+                cleaned_series.push(series[i]);
+            }
+            let series = cleaned_series;
+
             let mut detected_reset_ts: Option<i64> = None;
             for pair in series.windows(2) {
                 if pair[0].1 >= pair[1].1.saturating_add(15) {
@@ -1515,6 +1534,7 @@ fn build_trajectories(
                 (None, Some(b)) => Some(b),
                 (None, None) => series.first().map(|(ts, _)| *ts),
             };
+            // On ne trace que le cycle en cours (après le dernier reset) pour éviter les falaises verticales 100 % -> 0 %.
             let cycle_pts: Vec<(i64, u8)> = series
                 .iter()
                 .copied()
@@ -1545,22 +1565,30 @@ fn build_trajectories(
                 None
             };
 
-            // Rythme récent sur 2 h à 6 h dans le cycle courant (au moins 15 min de recul).
+            // Rythme récent sur 2 h à 6 h dans le cycle courant (au moins 30 min de recul si disponible, sinon 15 min).
             let target_recent_ts = now.saturating_sub(2 * 3600);
             let min_recent_ts = now.saturating_sub(6 * 3600);
             let ref_pt = cycle_pts
                 .iter()
                 .copied()
-                .filter(|(ts, _)| *ts <= now.saturating_sub(900) && *ts >= min_recent_ts)
-                .min_by_key(|(ts, _)| (*ts - target_recent_ts).abs());
+                .filter(|(ts, _)| *ts <= now.saturating_sub(1800) && *ts >= min_recent_ts)
+                .min_by_key(|(ts, _)| (*ts - target_recent_ts).abs())
+                .or_else(|| {
+                    cycle_pts
+                        .iter()
+                        .copied()
+                        .filter(|(ts, _)| *ts <= now.saturating_sub(900) && *ts >= min_recent_ts)
+                        .min_by_key(|(ts, _)| (*ts - target_recent_ts).abs())
+                });
             let rate_recent = ref_pt.map(|(ts, u)| {
                 let dt_h = (now - ts) as f64 / 3600.0;
                 let du = (cur_used as f64 - u as f64).max(0.0);
                 round2(du / dt_h)
             });
 
+            // Ratio d'accélération uniquement si le compte a une consommation significative (>= 5 % et moyenne >= 0,15 %/h).
             let accel_ratio = match (rate_recent, rate_avg) {
-                (Some(rec), Some(avg)) if avg >= 0.05 => Some(round2(rec / avg)),
+                (Some(rec), Some(avg)) if cur_used >= 5 && avg >= 0.15 => Some(round2(rec / avg)),
                 _ => None,
             };
 
@@ -1641,7 +1669,7 @@ fn build_trajectories(
                 vel_24h.push(Some(round2(pos_delta / 2.0)));
             }
 
-            let points = downsample_trajectory_points(&series, TRAJECTORY_MAX_POINTS);
+            let points = downsample_trajectory_points(&cycle_pts, TRAJECTORY_MAX_POINTS);
             out.push(SubscriptionTrajectory {
                 key: format!("{}|{}", sub.id, w.window),
                 subscription_id: sub.id.clone(),
@@ -7735,6 +7763,8 @@ __BRIDGET_AGY_RC__0
         assert!(t_claude.wall_eta_at.unwrap() < reset_at);
         assert!(t_claude.wall_before_reset_secs.unwrap() >= 15 * 3600);
         assert_eq!(t_claude.vel_24h.len(), 12);
+        // Aucun point anterieur au dernier reset ne doit figurer dans la courbe du cycle courant.
+        assert!(t_claude.points.iter().all(|(ts, _)| *ts >= cycle_start));
 
         let t_safe = trajs.iter().find(|t| t.engine == "codex").unwrap();
         assert_eq!(t_safe.wall_status, "safe");
