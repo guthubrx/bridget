@@ -206,7 +206,7 @@ fn validate_step_delegation_static(
         return Err((
             "graph_invalid".into(),
             format!(
-                "étape '{step_id}' : {label}.expected_base_commit (SHA Git de 40 hex) est obligatoire avec workspace='worktree' ou 'commit_view' (évite un échec tardif après les étapes amont)."
+                "étape '{step_id}' : {label}.expected_base_commit (SHA Git de 40 hex) ou base_from_step='<step_id_amont>' est obligatoire avec workspace='worktree' ou 'commit_view' (évite un échec tardif après les étapes amont)."
             ),
         ));
     }
@@ -2463,13 +2463,19 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
 }
 
 fn graph_failure(code: &str, message: &str) -> Value {
+    let next_action = "Corrigez la déclaration du graphe (étapes, dépendances, absence de cycle) avant de resoumettre. Les autres travaux autorisés suivent leur propre état.";
     json!({
         "version": 1,
         "status": "refused",
         "code": code,
         "scope": "this_request",
         "message": message,
-        "next_action": "Corrigez la déclaration du graphe (étapes, dépendances, absence de cycle) avant de resoumettre. Les autres travaux autorisés suivent leur propre état.",
+        "next_action": next_action,
+        "detail": {
+            "message": message,
+            "scope": "this_request",
+            "next_action": next_action,
+        },
     })
 }
 

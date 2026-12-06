@@ -2644,3 +2644,34 @@ while read remaining; do :; done
         "boucle serree detectee dans la seconde moitie de deadline_at : {calls} appels horloge"
     );
 }
+
+#[test]
+fn inc_20261206_acp_third_party_quota_banner_rejected_as_usage_limit() {
+    let banner = "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 122h50m.\n";
+    let ev = finish_turn(
+        message("msg-quota-banner"),
+        banner.to_string(),
+        Vec::new(),
+        Ok(json!({"stopReason": "end_turn"})),
+    );
+    match ev {
+        AcpEvent::DeliveryRejected { message_id, reason } => {
+            assert_eq!(message_id, "msg-quota-banner");
+            assert_eq!(reason, "usage_limit");
+        }
+        other => panic!("attendu DeliveryRejected(usage_limit), recu {other:?}"),
+    }
+
+    // Une reponse technique ordinaire qui cite le texte ne doit jamais etre classee en usage_limit.
+    let review = "Verdict : APPROUVE.\nJ'ai verifie la detection du bandeau \"Third-party quota reached\" dans acp.rs.\nAucun defaut restant.";
+    let ok_ev = finish_turn(
+        message("msg-review-ok"),
+        review.to_string(),
+        Vec::new(),
+        Ok(json!({"stopReason": "end_turn"})),
+    );
+    assert!(
+        matches!(ok_ev, AcpEvent::TurnFinished { .. }),
+        "une revue technique ne doit pas declencher un faux positif usage_limit"
+    );
+}

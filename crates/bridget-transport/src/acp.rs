@@ -1274,6 +1274,42 @@ fn enqueue_and_capture_active_message_id(
     Some(active_message_id)
 }
 
+/// Detecte un bandeau texte court de quota fournisseur epuise renvoye par un adaptateur ACP
+/// (ex. Antigravity `⚠ Third-party quota reached. Please switch to Gemini models... Resets in 122h50m.`)
+/// qui termine le tour en `stopReason="end_turn"` au lieu d'une erreur JSON-RPC.
+/// Calibre strictement (court, debut de message, hors bloc de code) pour eviter tout faux positif
+/// sur une reponse technique qui cite ces mots.
+fn is_acp_quota_exhausted_banner(response: &str) -> bool {
+    let trimmed = response.trim();
+    if trimmed.is_empty() || trimmed.len() > 360 || trimmed.contains("```") {
+        return false;
+    }
+    let non_empty_lines = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+    if non_empty_lines > 3 {
+        return false;
+    }
+    let normalized = trimmed
+        .trim_start_matches(|c: char| {
+            matches!(c, '⚠' | '\u{fe0f}' | '!' | '*' | '-') || c.is_whitespace()
+        })
+        .to_ascii_lowercase();
+    let normalized = normalized
+        .strip_prefix("error:")
+        .or_else(|| normalized.strip_prefix("warning:"))
+        .map(str::trim_start)
+        .unwrap_or(&normalized);
+    normalized.starts_with("third-party quota reached")
+        || normalized.starts_with("third party quota reached")
+        || normalized.starts_with("model quota reached")
+        || normalized.starts_with("quota reached")
+        || normalized.starts_with("usage limit reached")
+        || normalized.starts_with("rate limit reached")
+        || (normalized.starts_with("you have reached your ")
+            && (normalized.contains("quota")
+                || normalized.contains("usage limit")
+                || normalized.contains("rate limit")))
+}
+
 fn finish_turn(
     message: BridgetMessage,
     response: String,
@@ -1287,6 +1323,12 @@ fn finish_turn(
                 .and_then(Value::as_str)
                 .unwrap_or("inconnu")
                 .to_string();
+            if is_acp_quota_exhausted_banner(&response) {
+                return AcpEvent::DeliveryRejected {
+                    message_id: message.id,
+                    reason: "usage_limit".to_string(),
+                };
+            }
             if response.trim().is_empty() {
                 if !denied_permissions.is_empty() {
                     return AcpEvent::DeliveryRejected {

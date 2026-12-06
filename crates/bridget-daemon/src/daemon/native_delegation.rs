@@ -15625,7 +15625,7 @@ pub(super) fn rejected(
         }
         if reason == "usage_limit" {
             let now = unix_timestamp();
-            task.error = Some(match qualify_quota(&task, now, &st.provider_limits) {
+            let err_str = match qualify_quota(&task, now, &st.provider_limits) {
                 Qualification::Wait { reset_at }
                 | Qualification::TooFar { reset_at }
                 | Qualification::Past { reset_at }
@@ -15633,9 +15633,11 @@ pub(super) fn rejected(
                     json!({"code":"usage_limit","limit_reset_at":reset_at}).to_string()
                 }
                 Qualification::NoFact => reason.into(),
-            });
+            };
+            task.error = Some(err_str.clone());
             task.state = "failed".into();
             st.delegation_store.save(&task)?;
+            persist_usage_limit_exhaustion(st, &task, &err_str, now);
             return Ok(NativeRejection::NativeFailed);
         }
         task.state = "failed".into();
@@ -15855,6 +15857,87 @@ fn reconcile_quota_relaunch(
     Ok(())
 }
 
+fn persist_usage_limit_exhaustion(
+    st: &DaemonState,
+    task: &Task,
+    error: &str,
+    now: i64,
+) {
+    // Persister l'epuisement de quota constate dans usage-quotas.json afin qu'il survive
+    // aux redemarrages du maitre et evite les re-routages en boucle vers un compte ou pool a 0 %.
+    let parsed_reset_at = serde_json::from_str::<Value>(error)
+        .ok()
+        .and_then(|v| v.get("limit_reset_at").and_then(Value::as_i64));
+    let engine_name = normalize_engine_family(&task.definition.command);
+    if !matches!(engine_name, "codex" | "claude" | "antigravity" | "cursor") {
+        return;
+    }
+    let obs_machine = task
+        .remote_placement
+        .as_ref()
+        .map(|p| p.machine_id.clone())
+        .unwrap_or_else(|| st.host.clone());
+    let (task_agent_type, task_model) = match &task.request {
+        NativeDelegationRequest::Delegate {
+            agent_type, model, ..
+        } => (
+            if !agent_type.is_empty() {
+                agent_type.as_str()
+            } else {
+                engine_name
+            },
+            (!model.trim().is_empty()).then_some(model.as_str()),
+        ),
+        NativeDelegationRequest::AutoDelegateV2(req) => (engine_name, req.model.as_deref()),
+        _ => (engine_name, None),
+    };
+    let obs_conn = st.registry.routing_candidates().and_then(|cands| {
+        cands
+            .into_iter()
+            .find(|c| c.agent_type == task_agent_type && c.machine_id == obs_machine)
+            .map(|c| c.connection_id)
+    });
+    let obs_profile = match engine_name {
+        "claude" => task.definition.claude_config_dir.as_deref(),
+        "codex" => task.definition.codex_home.as_deref(),
+        "antigravity" => task.definition.antigravity_home.as_deref(),
+        _ => None,
+    };
+    let window_key = if engine_name == "codex" {
+        "primary/10080m"
+    } else if engine_name == "antigravity" {
+        if crate::account_yield::pool_for_model("antigravity", task_model) == "3p" {
+            "3p-weekly"
+        } else {
+            "gemini-weekly"
+        }
+    } else {
+        "unknown"
+    };
+    let source = if engine_name == "codex" {
+        bridget_transport::protocol::RateLimitSource::CodexAppServer
+    } else {
+        bridget_transport::protocol::RateLimitSource::ClaudeStreamJson
+    };
+    let fact = bridget_transport::protocol::RateLimitFact {
+        window: window_key.to_string(),
+        status: "rate_limit_reached".to_string(),
+        resets_at: parsed_reset_at,
+        used_percent: Some(100),
+        credits: None,
+    };
+    crate::usage_quotas::record_passive_observation(
+        engine_name,
+        &obs_machine,
+        task_agent_type,
+        obs_conn.as_deref(),
+        obs_profile,
+        &fact,
+        source,
+        now,
+    );
+}
+
 /// O(L(c)+log q+log d+B), mêmes magasins et checkpoints que152 ; jamais un faux solde.
 fn fail_quota_task(
     st: &mut DaemonState,
@@ -15882,63 +15965,7 @@ fn fail_quota_task(
     st.delegation_store.save(task)?;
     st.pending_replies
         .retain(|pending| pending.msg_id != task.mission);
-    // Persister l'epuisement de quota constate dans usage-quotas.json afin qu'il survive
-    // aux redemarrages du maitre et evite les re-routages en boucle vers un compte a 0 %.
-    let parsed_reset_at = serde_json::from_str::<Value>(error)
-        .ok()
-        .and_then(|v| v.get("limit_reset_at").and_then(Value::as_i64));
-    let engine_name = normalize_engine_family(&task.definition.command);
-    if matches!(engine_name, "codex" | "claude" | "antigravity" | "cursor") {
-        let obs_machine = task
-            .remote_placement
-            .as_ref()
-            .map(|p| p.machine_id.clone())
-            .unwrap_or_else(|| st.host.clone());
-        let task_agent_type = match &task.request {
-            NativeDelegationRequest::Delegate { agent_type, .. } if !agent_type.is_empty() => {
-                agent_type.as_str()
-            }
-            _ => engine_name,
-        };
-        let obs_conn = st.registry.routing_candidates().and_then(|cands| {
-            cands
-                .into_iter()
-                .find(|c| c.agent_type == task_agent_type && c.machine_id == obs_machine)
-                .map(|c| c.connection_id)
-        });
-        let obs_profile = match engine_name {
-            "claude" => task.definition.claude_config_dir.as_deref(),
-            "codex" => task.definition.codex_home.as_deref(),
-            _ => None,
-        };
-        let window_key = if engine_name == "codex" {
-            "primary/10080m"
-        } else {
-            "unknown"
-        };
-        let source = if engine_name == "codex" {
-            bridget_transport::protocol::RateLimitSource::CodexAppServer
-        } else {
-            bridget_transport::protocol::RateLimitSource::ClaudeStreamJson
-        };
-        let fact = bridget_transport::protocol::RateLimitFact {
-            window: window_key.to_string(),
-            status: "rate_limit_reached".to_string(),
-            resets_at: parsed_reset_at,
-            used_percent: Some(100),
-            credits: None,
-        };
-        crate::usage_quotas::record_passive_observation(
-            engine_name,
-            &obs_machine,
-            task_agent_type,
-            obs_conn.as_deref(),
-            obs_profile,
-            &fact,
-            source,
-            now,
-        );
-    }
+    persist_usage_limit_exhaustion(st, task, error, now);
     Ok(())
 }
 

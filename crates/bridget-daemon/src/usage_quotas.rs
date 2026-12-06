@@ -163,6 +163,23 @@ fn is_weekly_window_key(wkey: &str) -> bool {
         || wkey.ends_with("-weekly")
 }
 
+/// Extrait le prefixe commun d'un compte isole multi-machines (ex. `account-antigravity-gmail-monordinateur`
+/// sur `monordinateur` -> `account-antigravity-gmail`) afin que la sonde fraiche d'une machine (ex. `cartae`)
+/// protege immediatement les autres machines partageant exactement le meme compte isole.
+fn isolated_account_slot_key(connection_id: &str, machine_id: &str) -> Option<String> {
+    let cid = connection_id.trim().to_ascii_lowercase();
+    if !cid.starts_with("account-") {
+        return None;
+    }
+    let mach = machine_id.trim().to_ascii_lowercase();
+    if mach.is_empty() {
+        return None;
+    }
+    let suffix = format!("-{mach}");
+    let prefix = cid.strip_suffix(&suffix)?;
+    (!prefix.is_empty()).then(|| prefix.to_string())
+}
+
 pub(crate) fn routing_quota_from_cache_for_model_at(
     path: &Path,
     connection_id: &str,
@@ -192,6 +209,23 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
                 && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile
         })
         .collect();
+    if matched.is_empty()
+        && let Some(slot_key) = isolated_account_slot_key(connection_id, machine_id)
+    {
+        matched = cache
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.engine.to_ascii_lowercase() == target_engine
+                    && entry
+                        .connection_id
+                        .as_deref()
+                        .and_then(|cid| isolated_account_slot_key(cid, &entry.machine_id))
+                        .as_deref()
+                        == Some(slot_key.as_str())
+            })
+            .collect();
+    }
     if matched.is_empty() {
         return None;
     }
@@ -7640,6 +7674,31 @@ mod tests {
         assert!(!runbox_3p.launch_blocked, "runbox doit rester ouvert sur Claude/GPT");
         assert_eq!(runbox_3p.windows.len(), 1);
         assert_eq!(runbox_3p.windows[0]["used_percent"], 41);
+
+        // 1b. Incident 2026-12-06 : compte isole gmail sur monordinateur (sans sonde locale)
+        // doit heriter de l'epuisement 3p de account-antigravity-gmail-cartae et rester ouvert sur Gemini.
+        let mon_gmail_3p = routing_quota_from_cache_for_model_at(
+            &path,
+            "account-antigravity-gmail-monordinateur",
+            "antigravity",
+            "monordinateur",
+            Some("/Users/moi/.cache/bridget-core/provider-accounts/antigravity-gmail-monordinateur/antigravity"),
+            Some("claude-sonnet-5-5-high"),
+            now,
+        )
+        .expect("heritage cross-machine 3p attendu");
+        assert!(mon_gmail_3p.launch_blocked, "3p epuise sur gmail-cartae doit bloquer gmail-monordinateur");
+        let mon_gmail_gem = routing_quota_from_cache_for_model_at(
+            &path,
+            "account-antigravity-gmail-monordinateur",
+            "antigravity",
+            "monordinateur",
+            Some("/Users/moi/.cache/bridget-core/provider-accounts/antigravity-gmail-monordinateur/antigravity"),
+            Some("gemini-4-neon-high"),
+            now,
+        )
+        .expect("heritage cross-machine gemini attendu");
+        assert!(!mon_gmail_gem.launch_blocked, "Gemini disponible sur gmail-cartae doit rester ouvert sur gmail-monordinateur");
 
         let gmail_3p = routing_quota_from_cache_for_model_at(
             &path,
