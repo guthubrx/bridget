@@ -517,6 +517,12 @@ def detect_silent_maintainer_reports(
               WHERE d.recipient_agent = l.target
                 AND d.idempotency_key = l.id
           )
+          AND NOT EXISTS (
+              SELECT 1 FROM ledger r
+              WHERE r.sender = l.target
+                AND r.target = l.sender
+                AND r.ts > l.ts
+          )
         ORDER BY l.ts ASC
         LIMIT 10
         """,
