@@ -293,11 +293,14 @@ function formatAccelBadge(t, lang) {
   }
   if (typeof t.accel_ratio === "number") {
     if (t.accel_ratio >= 1.35) {
-      const r = fmtRate(t.accel_ratio, lang);
+      const r = t.accel_ratio > 9.9 ? ">10" : fmtRate(t.accel_ratio, lang);
       return { text: `↗ x${r}`, tone: t.wall_status === "risk" ? "err" : "warn" };
     }
+    if (t.accel_ratio <= 0.15) {
+      return { text: lang === "en" ? "↘ paused" : "↘ en pause", tone: "ok" };
+    }
     if (t.accel_ratio <= 0.75) {
-      const pct = Math.max(1, Math.min(99, Math.round((1 - t.accel_ratio) * 100)));
+      const pct = Math.max(1, Math.min(95, Math.round((1 - t.accel_ratio) * 100)));
       return { text: `↘ -${pct} %`, tone: "ok" };
     }
     return { text: lang === "en" ? "→ steady" : "→ stable", tone: t.wall_status === "risk" ? "warn" : "ok" };
@@ -332,8 +335,8 @@ function formatWallLine(t, now, lang) {
 }
 
 function renderInlineSparklineSvg(t, color, now) {
-  const W = 112, H = 28, padX = 3, padY = 4;
-  const nowX = 78;
+  const W = 92, H = 28, padX = 3, padY = 4;
+  const nowX = 64;
   const yOf = (p) => padY + (H - padY * 2) * (1 - Math.max(0, Math.min(100, p)) / 100);
   const dur = t.window_duration_secs || (7 * 86400);
   const pastStart = now - dur;
@@ -593,11 +596,15 @@ function buildTrajectorySvgHtml(trajs, colorByKey, now, lang) {
 
           if (isFocus || !wallBadgeDrawn) {
             wallBadgeDrawn = true;
-            const bTitle = `${trajDisplayName(t)} : ${lang === "en" ? "Wall" : "Mur"} ${fmtShortTime(t.wall_eta_at, lang)}`;
+            const shortWho = String(t.account_label || "").split("@")[0].slice(0, 14);
+            const engTag = t.engine === "antigravity"
+              ? (String(t.window || "").toLowerCase().includes("gemini") ? "Gemini" : "AG")
+              : (t.engine === "claude" ? "Claude" : (t.engine === "codex" ? "Codex" : t.engine));
+            const bTitle = `${engTag} · ${shortWho} : ${lang === "en" ? "Wall" : "Mur"} ${fmtShortTime(t.wall_eta_at, lang)}`;
             const bSub = t.wall_before_reset_secs
               ? `${formatDurShort(t.wall_before_reset_secs)} ${lang === "en" ? "before reset" : "avant reset"}`
               : "";
-            const badgeW = Math.min(248, Math.max(175, bTitle.length * 6.4 + 20));
+            const badgeW = Math.min(265, Math.max(195, Math.ceil(bTitle.length * 6.9) + 26));
             const badgeX = Math.min(W - badgeW - 14, Math.max(nowX + 6, hitX - 24));
             const badgeY = yOf(100) + 20;
             out += `<rect x="${badgeX.toFixed(1)}" y="${badgeY}" width="${badgeW.toFixed(1)}" height="${bSub ? 36 : 22}" rx="6" fill="var(--err-bg)" stroke="var(--err-border)"/>`;
@@ -706,8 +713,9 @@ function renderTrajectoryCard(trajs, colorByKey, now, lang) {
     const wallSummary = nextWall
       ? `<span class="utraj-sum-item"><strong class="u-err">${lang === "en" ? "Next wall" : "Prochain mur"} :</strong> ${esc(trajDisplayName(nextWall))} (${esc(formatWallLine(nextWall, now, lang))})</span>`
       : `<span class="utraj-sum-item"><strong class="u-ok">${lang === "en" ? "Wall risk" : "Risque mur"} :</strong> ${lang === "en" ? "none before next reset" : "aucun mur prévu avant reset"}</span>`;
+    const accelRatioTxt = fastest ? (fastest.accel_ratio > 9.9 ? ">10" : fmtRate(fastest.accel_ratio, lang)) : "";
     const accelSummary = fastest
-      ? `<span class="utraj-sum-item"><strong class="u-warn">${lang === "en" ? "Fastest acceleration" : "Accélération"} :</strong> ${esc(trajDisplayName(fastest))} (x${fmtRate(fastest.accel_ratio, lang)})</span>`
+      ? `<span class="utraj-sum-item"><strong class="u-warn">${lang === "en" ? "Fastest acceleration" : "Accélération"} :</strong> ${esc(trajDisplayName(fastest))} (x${accelRatioTxt})</span>`
       : `<span class="utraj-sum-item"><span class="u-muted">${lang === "en" ? "Click any curve or inline sparkline to inspect 24h velocity." : "Cliquez sur une micro-courbe ci-dessous pour isoler sa trajectoire et sa vitesse 24 h."}</span></span>`;
     footerHtml = `<div class="utraj-summary"><div class="utraj-summary-items">${wallSummary}${accelSummary}</div></div>`;
   }
