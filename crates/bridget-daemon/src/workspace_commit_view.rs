@@ -1803,6 +1803,13 @@ impl ViewIntent {
     pub(crate) fn base_commit(&self) -> &str {
         &self.manifest.base
     }
+    pub(crate) fn manifest_entry_mode(&self, path: &str) -> Option<&str> {
+        self.manifest
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.mode.as_str())
+    }
     #[cfg(test)]
     pub(crate) fn plan(
         binding: ViewBinding,

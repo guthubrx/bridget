@@ -5969,6 +5969,65 @@ fn spec221_c19_file_wire_reconnection_keeps_one_helper_and_only_current_correlat
 }
 
 #[test]
+fn spec221_c19_missing_commit_file_returns_unsupported_path_not_invalid_envelope() {
+    let fixture = Fixture::new();
+    let (mut runtime, intent, execution) = c19_active_file_fixture(&fixture);
+    let receipt_before = fs::read(runtime.store.workspace_path(&intent.binding.command)).unwrap();
+    for missing in [
+        "src/moteur/vue.js",
+        "scripts/outils/capturer-rames.js",
+        "scripts/outils/capturer-vehicules.js",
+    ] {
+        let request = WorkerRequest {
+            version: REMOTE_WORKER_VERSION,
+            correlation_id: format!("missing-{missing}"),
+            connection_epoch: "epoch-missing".into(),
+            worker: runtime.identity.clone(),
+            command: execution.command.clone(),
+            request: WorkerRequestOperation::ReadCommitViewFile {
+                execution: execution.clone(),
+                path: missing.into(),
+            },
+        };
+        let err = runtime.defer_view_file(&request).unwrap_err();
+        assert_eq!(
+            err,
+            (
+                WorkerRefusal::WorkspacePrepareFailed,
+                Some(crate::workspace_git::ExportFailure::UnsupportedPath),
+            ),
+            "un fichier absent du commit doit renvoyer unsupported_path, pas invalid_envelope"
+        );
+        let op = WorkerRuntime::view_file_response(&request, Err(err));
+        let response = WorkerResponse {
+            version: REMOTE_WORKER_VERSION,
+            correlation_id: request.correlation_id.clone(),
+            connection_epoch: request.connection_epoch.clone(),
+            worker: runtime.identity.clone(),
+            command: request.command.clone(),
+            response: op,
+        };
+        response.validate().unwrap();
+        assert!(matches!(
+            response.response,
+            WorkerResponseOperation::CommitViewFile {
+                available: false,
+                reason: Some(WorkerRefusal::WorkspacePrepareFailed),
+                failure: Some(crate::workspace_git::ExportFailure::UnsupportedPath),
+                ..
+            }
+        ));
+    }
+    assert!(runtime.view_files.is_empty());
+    assert!(runtime.view_sources.is_empty());
+    assert_eq!(
+        fs::read(runtime.store.workspace_path(&intent.binding.command)).unwrap(),
+        receipt_before,
+        "un refus de chemin absent du commit ne doit pas modifier le recu sur disque"
+    );
+}
+
+#[test]
 fn spec221_c19_file_audit_does_not_block_commands_or_publish_before_checks() {
     let fixture = Fixture::new();
     let (mut runtime, intent, execution) = c19_active_file_fixture(&fixture);

@@ -9256,6 +9256,9 @@ fn commit_file_worker_refusal(
         StoreUnavailable | JournalUnavailable => {
             "Faire vérifier la lecture du store ou du journal de ce worker. Ne pas purger les reçus ; la cause d'accès précise reste inconnue."
         }
+        InvalidEnvelope => {
+            "Vérifier le format relatif du chemin demandé (sans préfixe absolu ni composant parent) et la compatibilité des versions chargées entre maître et worker."
+        }
         _ => {
             "Conserver cette tâche et l'opération connue. Faire vérifier par le responsable Bridget le diagnostic corrélé à ce code worker ; sa cause précise reste inconnue."
         }
@@ -9357,21 +9360,33 @@ fn read_commit_file(
         view["detail"]["cause"] = json!(failure);
         if let Some(cause) = failure {
             view["detail"]["cause_kind"] = json!("commit_view");
-            let action = workspace_preparation::view_failure_action(cause);
-            let file_action = if cause == CommitViewFailure::OperationCapacity {
-                " Après sa fin attestée, demander de nouveau le même fichier sur cette tâche, sans boucle serrée."
+            if cause == CommitViewFailure::UnsupportedPath {
+                view["message"] = json!(
+                    "Ce chemin n'est pas un fichier matérialisable dans le commit exact de cette vue (chemin absent du commit, fichier supprimé, lien symbolique ou sous-module). Consulter la carte de la vue (omitted_at_export) pour distinguer un fichier omis d'un fichier absent du commit ; aucun incident Bridget ni nouvelle mission requis. Portée : cette lecture de fichier de cette tâche, pas toute la machine. Les autres travaux autorisés suivent leur propre état."
+                );
+                view["detail"]["recovery"] = json!(
+                    "Ne pas relancer cette lecture ni signaler un incident Bridget pour un chemin absent du commit ou non régulier ; consulter la carte de la vue pour les seuls fichiers omis matérialisables."
+                );
+                view["detail"]["human_action"] = json!(
+                    "Aucune action requise sur Bridget : ce chemin n'existe pas comme fichier régulier dans le commit exact vérifié."
+                );
             } else {
-                ""
-            };
-            view["message"] = json!(format!(
-                "{action}{file_action} Portée : cette lecture de fichier de cette tâche, pas toute la machine. Les autres travaux autorisés suivent leur propre état."
-            ));
-            view["detail"]["recovery"] = json!(
-                "Conserver cette tâche, sa vue et l'opération connue. Attendre la fin attestée d'un helper encore détenu avant de demander de nouveau le même fichier ; ne pas créer de tâche de remplacement ni changer sa base."
-            );
-            view["detail"]["human_action"] = json!(format!(
-                "Si cette intervention dépasse vos droits, demander à l'utilisateur de l'autoriser seulement pour cette tâche et cette machine : {action}"
-            ));
+                let action = workspace_preparation::view_failure_action(cause);
+                let file_action = if cause == CommitViewFailure::OperationCapacity {
+                    " Après sa fin attestée, demander de nouveau le même fichier sur cette tâche, sans boucle serrée."
+                } else {
+                    ""
+                };
+                view["message"] = json!(format!(
+                    "{action}{file_action} Portée : cette lecture de fichier de cette tâche, pas toute la machine. Les autres travaux autorisés suivent leur propre état."
+                ));
+                view["detail"]["recovery"] = json!(
+                    "Conserver cette tâche, sa vue et l'opération connue. Attendre la fin attestée d'un helper encore détenu avant de demander de nouveau le même fichier ; ne pas créer de tâche de remplacement ni changer sa base."
+                );
+                view["detail"]["human_action"] = json!(format!(
+                    "Si cette intervention dépasse vos droits, demander à l'utilisateur de l'autoriser seulement pour cette tâche et cette machine : {action}"
+                ));
+            }
         }
         return view;
     }
