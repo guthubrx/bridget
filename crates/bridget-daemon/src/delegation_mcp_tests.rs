@@ -375,6 +375,72 @@ fn spec221_c19_file_mcp_negotiates_feature_before_exact_native_request() {
 }
 
 #[test]
+fn spec436_read_commit_file_daemon_disconnect_gives_idempotent_retry_guidance() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let socket = crate::mcp_identity::mock_socket("read-commit-file-eof");
+    let listener = UnixListener::bind(&socket).unwrap();
+    crate::mcp_identity::mock_private_identity(&socket, "child-discovery", "inst-child");
+    let backend = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writeln!(
+            stream,
+            "{}",
+            json!({"type":"Registered","agent_id":"child-discovery","credential":null})
+        )
+        .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["type"],
+            "DaemonIdentityRequest"
+        );
+        writeln!(
+            stream,
+            "{}",
+            json!({
+                "type": "DaemonIdentityReport",
+                "host": "fixture",
+                "db_path": "fixture",
+                "instance_id": "fixture",
+                "features": ["commit_view_files_v1"]
+            })
+        )
+        .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        // Simuler un redemarrage daemon juste avant l'envoi de la reponse.
+        drop(reader);
+        drop(stream);
+    });
+    let identity = ResolvedIdentity {
+        name: "child-discovery".into(),
+        instance_id: "inst-child".into(),
+        delegated_origin: None,
+    };
+    let err = execute_with_proof(
+        &identity,
+        "bridget_read_commit_file",
+        &json!({"path": "donnees/monuments/catalogue.json"}),
+        &socket,
+        None,
+    )
+    .unwrap_err();
+    backend.join().unwrap();
+    let msg = format!("{err:?}");
+    assert!(msg.contains("daemon fermé sans réponse"), "{msg}");
+    assert!(msg.contains("bridget_read_commit_file"), "{msg}");
+    assert!(msg.contains("aucun signalement Bridget"), "{msg}");
+    assert!(!msg.contains("bridget_task_status"), "{msg}");
+}
+
+#[test]
 fn spec168_wire163_byte_compatible_et_nouveau_client_refuse_ancien_maitre() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
