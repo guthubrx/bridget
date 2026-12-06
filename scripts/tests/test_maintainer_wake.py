@@ -147,6 +147,38 @@ class MaintainerWakeTests(unittest.TestCase):
                 reg_con.close()
                 b_con.close()
 
+    def test_stale_connected_snapshot_overridden_by_live_unobserved_triggers_autostart(self):
+        """Si la fiche SQLite dit connected mais le daemon live dit unobserved, le mainteneur est bien relance."""
+        now = 1_800_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_con = reg.connect_db(Path(tmp) / "incidents.db")
+            b_con = make_bridget_db(Path(tmp) / "bridget.db", "connected")
+            try:
+                inc = reg.report_incident(
+                    reg_con, signature="refusal:test", build_id="b1", title="T", summary="S", now=now
+                )["incident"]
+                with mock.patch.object(
+                    wake, "launch_headless_maintainer", return_value={"ok": True, "session_ref": "headless-live"}
+                ) as mocked:
+                    res = wake.wake_or_autostart(
+                        reg_con=reg_con,
+                        bridget_con=b_con,
+                        bridget_bin="/bin/true",
+                        maintainer_id="maint-1",
+                        incident_records=[inc],
+                        message="Alerte",
+                        build_id="b1",
+                        project_root=Path(tmp),
+                        now=now,
+                        live_agents={"maint-1": {"state": "unobserved", "display_name": "Mainteneur"}},
+                    )
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["mode"], "headless")
+                self.assertEqual(mocked.call_count, 1)
+            finally:
+                reg_con.close()
+                b_con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

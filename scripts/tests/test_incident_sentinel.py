@@ -514,6 +514,77 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(anomalies[0]["key"], "silent_report:mcp-new")
             con.close()
 
+    def test_live_agent_state_overrides_stale_tracking_snapshot_in_both_directions(self) -> None:
+        """Non-regression inc-20261206-8e029b25 : l'etat live du daemon fait autorite."""
+        now = 1_796_599_200
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "bridget.db"
+            con = create_fixture_db(db)
+            con.row_factory = sqlite3.Row
+            # 1) Snapshot fige a 'connected' mais agent reellement 'busy' en memoire -> PAS d'alerte
+            con.execute(
+                "INSERT INTO agent_tracking VALUES ('agent-really-busy', ?)",
+                (json.dumps({"display_name": "Parix MEP", "state": "connected"}),),
+            )
+            con.execute(
+                "INSERT INTO idempotency_records VALUES ('sc1', 'send', 'k-1', ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
+                (b"x", now - 1200, now + 3600),
+            )
+            con.execute(
+                "INSERT INTO send_deliveries (delivery_id, issuer_scope, operation_kind, idempotency_key, "
+                "recipient_instance_id, delivery_generation, phase, expires_at, message_bytes, recipient_agent) "
+                "VALUES ('del-1', 'sc1', 'send', 'k-1', 'ri1', 1, 'dispatching', ?, ?, 'agent-really-busy')",
+                (now + 3600, b"{}"),
+            )
+            # 2) Snapshot fige a 'busy' mais agent reellement 'connected' en memoire -> ALERTE bien emise
+            con.execute(
+                "INSERT INTO agent_tracking VALUES ('agent-really-idle', ?)",
+                (json.dumps({"display_name": "Agent StaleBusy", "state": "busy"}),),
+            )
+            con.execute(
+                "INSERT INTO idempotency_records VALUES ('sc2', 'send', 'k-2', ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
+                (b"x", now - 1200, now + 3600),
+            )
+            con.execute(
+                "INSERT INTO send_deliveries (delivery_id, issuer_scope, operation_kind, idempotency_key, "
+                "recipient_instance_id, delivery_generation, phase, expires_at, message_bytes, recipient_agent) "
+                "VALUES ('del-2', 'sc2', 'send', 'k-2', 'ri2', 1, 'dispatching', ?, ?, 'agent-really-idle')",
+                (now + 3600, b"{}"),
+            )
+            # 3) Snapshot fige a 'connected' mais agent hors ligne ('unobserved') -> PAS d'alerte
+            con.execute(
+                "INSERT INTO agent_tracking VALUES ('agent-offline', ?)",
+                (json.dumps({"display_name": "Agent Offline", "state": "connected"}),),
+            )
+            con.execute(
+                "INSERT INTO idempotency_records VALUES ('sc3', 'send', 'k-3', ?, 'dispatching', NULL, NULL, NULL, ?, ?)",
+                (b"x", now - 1200, now + 3600),
+            )
+            con.execute(
+                "INSERT INTO send_deliveries (delivery_id, issuer_scope, operation_kind, idempotency_key, "
+                "recipient_instance_id, delivery_generation, phase, expires_at, message_bytes, recipient_agent) "
+                "VALUES ('del-3', 'sc3', 'send', 'k-3', 'ri3', 1, 'dispatching', ?, ?, 'agent-offline')",
+                (now + 3600, b"{}"),
+            )
+            con.commit()
+
+            live = {
+                "agent-really-busy": {"state": "busy", "display_name": "Parix MEP"},
+                "agent-really-idle": {"state": "connected", "display_name": "Agent StaleBusy Live"},
+                "agent-offline": {"state": "unobserved", "display_name": "Agent Offline"},
+            }
+            anomalies = sentinel.detect_stuck_dispatching(con, now=now, live_agents=live)
+            self.assertEqual(len(anomalies), 1)
+            self.assertEqual(anomalies[0]["key"], "stuck_dispatching:agent-really-idle")
+            self.assertIn("Agent StaleBusy Live", anomalies[0]["summary"])
+
+            # Si le daemon est injoignable en prod (require_live=True, live_agents=None) : zero faux positif
+            self.assertEqual(
+                sentinel.detect_stuck_dispatching(con, now=now, live_agents=None, require_live=True),
+                [],
+            )
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()
