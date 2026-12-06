@@ -42,6 +42,7 @@ fn definition() -> bridget_transport::protocol::ResolvedAgentDefinition {
 fn lineage_task(task_id: &str, owner: &str, state: &str) -> crate::delegation::Task {
     crate::delegation::Task {
         service_tier: None,
+        roadmap_ref: None,
         admission_authority_version: None,
         substitution: None,
         remote_placement: None,

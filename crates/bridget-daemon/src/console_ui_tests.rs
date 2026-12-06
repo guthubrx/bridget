@@ -1557,3 +1557,44 @@ async fn spec412_modele_b_backend_features_and_routes() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
+    let dir = temp_private_dir("spec323-kairn-status");
+    let prefs = dir.join("ui-prefs.json");
+    let reg = dir.join("agents.json");
+    write_private_registry(&reg, false);
+    let (port, launch_token, _) = spawn_test_server(
+        Some(reg.clone()),
+        Some(reg),
+        prefs,
+        SESSION_TTL,
+    )
+    .await;
+    let (cookie, token) = bootstrap_session(port, &launch_token).await;
+    let status = raw_http(
+        port,
+        "GET",
+        "/api/status",
+        &[("Cookie", cookie.as_str()), ("x-bridget-token", token.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status.status, 200, "{}", status.body);
+    let parsed: serde_json::Value = serde_json::from_str(&status.body).expect("JSON /api/status");
+    assert!(
+        parsed.get("kairn_configured").and_then(|v| v.as_bool()).is_some(),
+        "champ kairn_configured manquant : {}",
+        status.body
+    );
+    let taxo_status = parsed
+        .pointer("/kairn_taxonomy/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        matches!(taxo_status, "disabled" | "unavailable" | "ready" | "stale"),
+        "statut kairn_taxonomy inattendu : {}",
+        status.body
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

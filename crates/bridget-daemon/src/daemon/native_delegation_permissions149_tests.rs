@@ -1093,6 +1093,7 @@ fn tache_enregistree(
 ) -> crate::delegation::Task {
     crate::delegation::Task {
         service_tier: None,
+        roadmap_ref: None,
         admission_authority_version: None,
         remote_placement: None,
         remote_prepared: false,

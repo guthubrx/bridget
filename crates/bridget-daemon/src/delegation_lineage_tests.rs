@@ -68,6 +68,7 @@ pub(crate) fn task(
 ) -> Task {
     Task {
         service_tier: None,
+        roadmap_ref: None,
         admission_authority_version: None,
         substitution: None,
         remote_placement: None,

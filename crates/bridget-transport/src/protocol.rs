@@ -2326,6 +2326,69 @@ impl GraphModelTier {
 }
 
 /// Étape déclarée dans un graphe de missions Bridget (`bridget_delegate_graph`).
+/// Reference Kairn optionnelle attachee a une delegation ou a un graphe (Spec 323).
+/// Cle de jointure lecture/affichage sans couplage reseau obligatoire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoadmapRef {
+    pub project_id: String,
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl RoadmapRef {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let valid_id = |s: &str, max: usize| {
+            !s.is_empty()
+                && s.len() <= max
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        };
+        if !valid_id(&self.project_id, 64) {
+            return Err("roadmap_ref.project_id invalide (1..=64 ASCII [A-Za-z0-9._-])");
+        }
+        if !valid_id(&self.item_id, 128) {
+            return Err("roadmap_ref.item_id invalide (1..=128 ASCII [A-Za-z0-9._-])");
+        }
+        if let Some(url) = self.url.as_deref() {
+            if url.is_empty()
+                || url.len() > 512
+                || !url.bytes().all(|b| b > 0x20 && b != 0x7f)
+            {
+                return Err("roadmap_ref.url invalide (https:// ou http://127.0.0.1 requis, <= 512 car.)");
+            }
+            let (is_https, after_scheme) = if let Some(rest) = url.strip_prefix("https://") {
+                (true, rest)
+            } else if let Some(rest) = url.strip_prefix("http://") {
+                (false, rest)
+            } else {
+                return Err("roadmap_ref.url invalide (https:// ou http://127.0.0.1 requis, <= 512 car.)");
+            };
+            let authority_end = after_scheme
+                .find(['/', '?', '#'])
+                .unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..authority_end];
+            if authority.is_empty()
+                || authority.contains('@')
+                || authority.contains('\\')
+            {
+                return Err("roadmap_ref.url invalide (autorite interdite)");
+            }
+            if !is_https {
+                let (host, port_ok) = match authority.split_once(':') {
+                    Some((h, port)) => (h, !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
+                    None => (authority, true),
+                };
+                if !port_ok || !matches!(host, "127.0.0.1" | "localhost") {
+                    return Err("roadmap_ref.url invalide (https:// ou http://127.0.0.1 requis, <= 512 car.)");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelegateGraphStep {
@@ -2355,6 +2418,9 @@ pub struct DelegateGraphStep {
     /// Clés du tableau noir que cette étape est autorisée à publier (max 8).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blackboard_writes: Vec<String>,
+    /// Surcharge optionnelle de reference Kairn pour cette etape precise (Spec 323).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap_ref: Option<RoadmapRef>,
     pub delegation: AutoDelegateV2,
     /// Boucle de convergence bornée optionnelle (`produce <-> [gate] <-> verify`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2410,6 +2476,9 @@ pub struct DelegateGraphRequest {
     /// Passation automatique optionnelle vers un spécialiste persistant à la fin du graphe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_complete_handoff: Option<GraphSpecialistHandoff>,
+    /// Reference Kairn optionnelle portee par ce graphe (Spec 323).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap_ref: Option<RoadmapRef>,
     pub steps: Vec<DelegateGraphStep>,
 }
 
@@ -2518,6 +2587,8 @@ pub struct AutoDelegateV2 {
     pub urgent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliverable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap_ref: Option<RoadmapRef>,
 }
 
 /// Projection publique en lecture seule du catalogue168. Les champs privés
@@ -9177,5 +9248,64 @@ mod quota_authorization246_tests {
             value["quota_fallback_authorized"] = serde_json::Value::Null;
             assert!(serde_json::from_value::<NativeDelegationRequest>(value).is_err());
         }
+    }
+
+    #[test]
+    fn spec323_roadmap_ref_validation_and_canonical_invariance() {
+        let valid = RoadmapRef {
+            project_id: "bridget".into(),
+            item_id: "spec323-lot1a-roadmap-ref-liens".into(),
+            url: Some(
+                "https://roadmap.cartae.app/?project=bridget&item=spec323-lot1a-roadmap-ref-liens"
+                    .into(),
+            ),
+        };
+        assert!(valid.validate().is_ok());
+
+        for bad in [
+            RoadmapRef {
+                project_id: "".into(),
+                item_id: "ok".into(),
+                url: None,
+            },
+            RoadmapRef {
+                project_id: "bad/slash".into(),
+                item_id: "ok".into(),
+                url: None,
+            },
+            RoadmapRef {
+                project_id: "bridget".into(),
+                item_id: "bad space".into(),
+                url: None,
+            },
+            RoadmapRef {
+                project_id: "bridget".into(),
+                item_id: "ok".into(),
+                url: Some("javascript:alert(1)".into()),
+            },
+            RoadmapRef {
+                project_id: "bridget".into(),
+                item_id: "ok".into(),
+                url: Some("https://roadmap.cartae.app/with space".into()),
+            },
+            RoadmapRef {
+                project_id: "bridget".into(),
+                item_id: "ok".into(),
+                url: Some("file:///etc/passwd".into()),
+            },
+        ] {
+            assert!(bad.validate().is_err(), "devait refuser {bad:?}");
+        }
+
+        // Invariance canonique lorsque roadmap_ref est absent.
+        let raw = json!({
+            "operation": "auto_delegate_v2",
+            "request_id": "req-323-inv",
+            "task": "test",
+            "cwd": "/tmp"
+        });
+        let decoded: NativeDelegationRequest = serde_json::from_value(raw.clone()).unwrap();
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert!(reencoded.get("roadmap_ref").is_none());
     }
 }

@@ -271,6 +271,8 @@ struct ConsoleStatusResponse {
     machines: Vec<String>,
     known_machines: Vec<String>,
     connections: Vec<EnrichedConnection>,
+    kairn_configured: bool,
+    kairn_taxonomy: crate::kairn_bridge::KairnTaxonomySnapshot,
 }
 
 fn state_dir() -> Result<PathBuf, String> {
@@ -1017,6 +1019,8 @@ async fn route_api_status(State(state): State<ConsoleState>, headers: HeaderMap)
             machines: fleet.machines,
             known_machines,
             connections,
+            kairn_configured: crate::kairn_bridge::is_kairn_configured(),
+            kairn_taxonomy: crate::kairn_bridge::taxonomy_snapshot_nonblocking(),
         })
     })
     .await;

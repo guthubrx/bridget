@@ -66,6 +66,10 @@ pub struct ConvergenceMetricRawRow {
     pub blackboard_reads: u32,
     #[serde(default)]
     pub blackboard_writes: u32,
+    #[serde(default)]
+    pub roadmap_project: String,
+    #[serde(default)]
+    pub roadmap_item: String,
     pub finished_at: i64,
 }
 
@@ -283,6 +287,8 @@ fn ensure_raw_columns(conn: &Connection) -> rusqlite::Result<()> {
         ("cache_read_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("blackboard_reads", "INTEGER NOT NULL DEFAULT 0"),
         ("blackboard_writes", "INTEGER NOT NULL DEFAULT 0"),
+        ("roadmap_project", "TEXT NOT NULL DEFAULT ''"),
+        ("roadmap_item", "TEXT NOT NULL DEFAULT ''"),
     ];
     for (col, spec) in additions {
         if !existing.contains(col) {
@@ -424,7 +430,8 @@ pub fn insert_raw_in_tx(conn: &Connection, row: &ConvergenceMetricRawRow) -> Res
                 tier2_iterations, tier_escalated, gate_configured, gate_runs,
                 gate_failures, gate_saved_verifier_calls, stagnation_saved_iterations,
                 duration_secs, input_tokens, output_tokens, cache_creation_input_tokens,
-                cache_read_input_tokens, blackboard_reads, blackboard_writes, finished_at
+                cache_read_input_tokens, blackboard_reads, blackboard_writes,
+                roadmap_project, roadmap_item, finished_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
@@ -432,7 +439,8 @@ pub fn insert_raw_in_tx(conn: &Connection, row: &ConvergenceMetricRawRow) -> Res
                 ?14, ?15, ?16, ?17,
                 ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28
+                ?25, ?26, ?27,
+                ?28, ?29, ?30
              )",
             params![
                 row.graph_id,
@@ -462,6 +470,8 @@ pub fn insert_raw_in_tx(conn: &Connection, row: &ConvergenceMetricRawRow) -> Res
                 row.cache_read_input_tokens as i64,
                 row.blackboard_reads,
                 row.blackboard_writes,
+                row.roadmap_project,
+                row.roadmap_item,
                 row.finished_at,
             ],
         )
@@ -1700,6 +1710,8 @@ mod tests {
             cache_read_input_tokens: 8_000,
             blackboard_reads: 0,
             blackboard_writes: 0,
+            roadmap_project: String::new(),
+            roadmap_item: String::new(),
             finished_at,
         }
     }
@@ -1957,5 +1969,56 @@ mod tests {
         let fcmp = &report["fleet_compare"];
         assert_eq!(fcmp["deltas"]["avg_facturable_tokens_delta_pct"], -79);
         assert_eq!(fcmp["deltas"]["cache_hit_ratio_delta_pp"], 80);
+    }
+
+    #[test]
+    fn spec323_convergence_metrics_raw_migration_and_roadmap_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Table historique sans les colonnes roadmap_project / roadmap_item.
+        conn.execute_batch(
+            "CREATE TABLE convergence_metrics_raw (
+                graph_id TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT '',
+                producer_engine TEXT NOT NULL DEFAULT '',
+                producer_model TEXT NOT NULL DEFAULT '',
+                verifier_engine TEXT NOT NULL DEFAULT '',
+                verifier_model TEXT NOT NULL DEFAULT '',
+                verifier_orthogonal INTEGER NOT NULL DEFAULT 0,
+                outcome TEXT NOT NULL DEFAULT '',
+                iterations_used INTEGER NOT NULL DEFAULT 0,
+                tier1_iterations INTEGER NOT NULL DEFAULT 0,
+                tier2_iterations INTEGER NOT NULL DEFAULT 0,
+                tier_escalated INTEGER NOT NULL DEFAULT 0,
+                gate_configured INTEGER NOT NULL DEFAULT 0,
+                gate_runs INTEGER NOT NULL DEFAULT 0,
+                gate_failures INTEGER NOT NULL DEFAULT 0,
+                gate_saved_verifier_calls INTEGER NOT NULL DEFAULT 0,
+                stagnation_saved_iterations INTEGER NOT NULL DEFAULT 0,
+                duration_secs INTEGER NOT NULL DEFAULT 0,
+                finished_at INTEGER NOT NULL,
+                PRIMARY KEY (graph_id, step_id)
+            );",
+        )
+        .unwrap();
+
+        ensure_schema(&conn).unwrap();
+        // Idempotence de la migration.
+        ensure_schema(&conn).unwrap();
+
+        let mut row = sample_raw("g-spec323", "s1", 1_796_500_000, 42);
+        row.roadmap_project = "bridget".into();
+        row.roadmap_item = "BR-C6-PONT-KAIRN".into();
+        insert_raw_in_tx(&conn, &row).unwrap();
+
+        let (proj, item): (String, String) = conn
+            .query_row(
+                "SELECT roadmap_project, roadmap_item FROM convergence_metrics_raw WHERE graph_id = 'g-spec323' AND step_id = 's1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(proj, "bridget");
+        assert_eq!(item, "BR-C6-PONT-KAIRN");
     }
 }
