@@ -3508,7 +3508,9 @@ pub(super) fn handle_status(
     if graph.owner != owner {
         return graph_failure("graph_not_found", "Graphe introuvable.");
     }
-    let _ = sync_steps_from_tasks(&st, &mut graph, unix_timestamp());
+    let now = unix_timestamp();
+    let _ = sync_steps_from_tasks(&st, &mut graph, now);
+    let _ = propagate_graph_state(&mut graph, now);
     graph_view(&graph)
 }
 
@@ -5466,7 +5468,7 @@ fn sync_map_step_from_tasks(
     graph: &mut NativeGraphRecord,
     idx: usize,
     now: i64,
-) -> bool {
+) -> (bool, Vec<String>) {
     let running_items: Vec<(usize, String, u32)> = graph.steps[idx]
         .map_state
         .as_ref()
@@ -5484,6 +5486,7 @@ fn sync_map_step_from_tasks(
         .unwrap_or_default();
 
     let mut changed = false;
+    let mut to_cancel = Vec::new();
     for (item_index, task_id, expected_round) in running_items {
         let Ok(Some(task)) = st.delegation_store.get(&task_id) else {
             continue;
@@ -5523,6 +5526,21 @@ fn sync_map_step_from_tasks(
                 );
                 changed = true;
             }
+            "queued"
+                if super::native_delegation::task_admission_interrupted_before_prepared(st, &task)
+                    .unwrap_or(false) =>
+            {
+                apply_map_item_failed(
+                    graph,
+                    idx,
+                    item_index,
+                    false,
+                    Some("coordinator_restarted_before_prepared".into()),
+                    now,
+                );
+                to_cancel.push(task_id);
+                changed = true;
+            }
             _ => {}
         }
     }
@@ -5530,7 +5548,7 @@ fn sync_map_step_from_tasks(
     {
         changed = true;
     }
-    changed
+    (changed, to_cancel)
 }
 
 fn cancel_other_candidates(
@@ -5822,6 +5840,25 @@ fn sync_escalation_candidates_from_tasks(
                         finalize_candidates_if_all_failed(step, now);
                         changed = true;
                     }
+                    "queued"
+                        if super::native_delegation::task_admission_interrupted_before_prepared(
+                            st, &task,
+                        )
+                        .unwrap_or(false) =>
+                    {
+                        if let Some(cs) = step.convergence_state.as_mut()
+                            && let Some(c) = cs
+                                .escalation_candidates
+                                .iter_mut()
+                                .find(|c| c.candidate_id == cid)
+                        {
+                            c.phase = "failed".into();
+                            c.reason = Some("coordinator_restarted_before_prepared".into());
+                        }
+                        to_cancel.push(tid.to_string());
+                        finalize_candidates_if_all_failed(step, now);
+                        changed = true;
+                    }
                     _ => {}
                 }
             }
@@ -5851,6 +5888,25 @@ fn sync_escalation_candidates_from_tasks(
                         finalize_candidates_if_all_failed(step, now);
                         changed = true;
                     }
+                    "queued"
+                        if super::native_delegation::task_admission_interrupted_before_prepared(
+                            st, &task,
+                        )
+                        .unwrap_or(false) =>
+                    {
+                        if let Some(cs) = step.convergence_state.as_mut()
+                            && let Some(c) = cs
+                                .escalation_candidates
+                                .iter_mut()
+                                .find(|c| c.candidate_id == cid)
+                        {
+                            c.phase = "failed".into();
+                            c.reason = Some("coordinator_restarted_before_prepared".into());
+                        }
+                        to_cancel.push(tid.to_string());
+                        finalize_candidates_if_all_failed(step, now);
+                        changed = true;
+                    }
                     _ => {}
                 }
             }
@@ -5872,7 +5928,9 @@ fn sync_steps_from_tasks(
             continue;
         }
         if graph.steps[idx].map_state.is_some() {
-            if sync_map_step_from_tasks(st, graph, idx, now) {
+            let (c, cancels) = sync_map_step_from_tasks(st, graph, idx, now);
+            to_cancel.extend(cancels);
+            if c {
                 changed = true;
             }
             continue;
@@ -5889,7 +5947,10 @@ fn sync_steps_from_tasks(
                 to_cancel.extend(cancels);
                 c
             } else {
-                sync_convergence_step_from_tasks(st, &mut graph.steps[idx], now)
+                let (c, cancels) =
+                    sync_convergence_step_from_tasks(st, &mut graph.steps[idx], now);
+                to_cancel.extend(cancels);
+                c
             };
             if step_changed {
                 changed = true;
@@ -5946,6 +6007,18 @@ fn sync_steps_from_tasks(
                 ));
                 changed = true;
             }
+            "queued"
+                if super::native_delegation::task_admission_interrupted_before_prepared(st, &task)
+                    .unwrap_or(false) =>
+            {
+                graph.steps[idx].state = "failed".into();
+                graph.steps[idx].finished_at = Some(now);
+                graph.steps[idx].error = Some("coordinator_restarted_before_prepared".into());
+                graph.steps[idx].factual_summary =
+                    Some(super::native_delegation::factual_summary(&task, None));
+                to_cancel.push(task_id);
+                changed = true;
+            }
             _ => {}
         }
     }
@@ -5971,17 +6044,17 @@ pub(crate) fn sync_convergence_step_from_tasks(
     st: &DaemonState,
     step: &mut NativeGraphStepRecord,
     now: i64,
-) -> bool {
+) -> (bool, Vec<String>) {
     let Some(cs) = step.convergence_state.as_mut() else {
-        return false;
+        return (false, Vec::new());
     };
     match cs.phase.as_str() {
         "producing" => {
             let Some(task_id) = cs.producer_task_id.as_deref().or(step.task_id.as_deref()) else {
-                return false;
+                return (false, Vec::new());
             };
             let Ok(Some(task)) = st.delegation_store.get(task_id) else {
-                return false;
+                return (false, Vec::new());
             };
             match task.state.as_str() {
                 "result_available"
@@ -6011,7 +6084,7 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         fs,
                         now,
                     );
-                    true
+                    (true, Vec::new())
                 }
                 "failed" | "cancelled" => {
                     if let Some(iter_rec) = cs.iterations.last_mut() {
@@ -6034,23 +6107,41 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     });
                     step.factual_summary =
                         Some(super::native_delegation::factual_summary(&task, None));
-                    true
+                    (true, Vec::new())
                 }
-                _ => false,
+                "queued"
+                    if super::native_delegation::task_admission_interrupted_before_prepared(
+                        st, &task,
+                    )
+                    .unwrap_or(false) =>
+                {
+                    if let Some(iter_rec) = cs.iterations.last_mut() {
+                        iter_rec.finished_at = Some(now);
+                    }
+                    cs.phase = "done".into();
+                    cs.outcome = Some("failed".into());
+                    step.state = "failed".into();
+                    step.finished_at = Some(now);
+                    step.error = Some("coordinator_restarted_before_prepared".into());
+                    step.factual_summary =
+                        Some(super::native_delegation::factual_summary(&task, None));
+                    (true, vec![task_id.to_string()])
+                }
+                _ => (false, Vec::new()),
             }
         }
         "verifying" => {
             let Some(task_id) = cs.verifier_task_id.as_deref().or(step.task_id.as_deref()) else {
-                return false;
+                return (false, Vec::new());
             };
             let Ok(Some(task)) = st.delegation_store.get(task_id) else {
-                return false;
+                return (false, Vec::new());
             };
             match task.state.as_str() {
                 "result_available" => {
                     let parsed = parse_convergence_verdict(task.result.as_deref().unwrap_or(""));
                     apply_verifier_verdict(step, parsed, now);
-                    true
+                    (true, Vec::new())
                 }
                 "failed"
                     if is_transient_verifier_start_failure(task.error.as_deref())
@@ -6061,7 +6152,32 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         Some(now.saturating_add(10 * i64::from(cs.verifier_start_retries)));
                     cs.verifier_task_id = None;
                     cs.phase = "pending_verify".into();
-                    true
+                    (true, Vec::new())
+                }
+                "queued"
+                    if super::native_delegation::task_admission_interrupted_before_prepared(
+                        st, &task,
+                    )
+                    .unwrap_or(false) =>
+                {
+                    let cancel_tid = task_id.to_string();
+                    if cs.verifier_start_retries < MAX_VERIFIER_START_RETRIES {
+                        cs.verifier_start_retries = cs.verifier_start_retries.saturating_add(1);
+                        cs.verifier_retry_after =
+                            Some(now.saturating_add(10 * i64::from(cs.verifier_start_retries)));
+                        cs.verifier_task_id = None;
+                        cs.phase = "pending_verify".into();
+                    } else {
+                        if let Some(iter_rec) = cs.iterations.last_mut() {
+                            iter_rec.finished_at = Some(now);
+                        }
+                        cs.phase = "done".into();
+                        cs.outcome = Some("failed".into());
+                        step.state = "failed".into();
+                        step.finished_at = Some(now);
+                        step.error = Some("coordinator_restarted_before_prepared".into());
+                    }
+                    (true, vec![cancel_tid])
                 }
                 "failed" | "cancelled" => {
                     if let Some(iter_rec) = cs.iterations.last_mut() {
@@ -6086,12 +6202,12 @@ pub(crate) fn sync_convergence_step_from_tasks(
                             "verifier_task_failed".into()
                         })
                     });
-                    true
+                    (true, Vec::new())
                 }
-                _ => false,
+                _ => (false, Vec::new()),
             }
         }
-        _ => false,
+        _ => (false, Vec::new()),
     }
 }
 
@@ -13600,5 +13716,272 @@ mod tests {
         assert_eq!(detail["stage"], "candidate_mapping");
         assert_eq!(detail["project_checks"][0]["machine_id"], "monordinateur");
         assert_eq!(detail["project_checks"][0]["code"], "project_mapping_unknown");
+    }
+
+    #[test]
+    fn spec435_graph_sync_handles_coordinator_restarted_before_prepared() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-graph-restart-prep-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = DaemonConfig {
+            db_path: dir.join("bridget.db"),
+            socket_path: dir.join("bridget.sock"),
+            ..DaemonConfig::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = DaemonState::new(&config, tx).unwrap();
+
+        let insert_interrupted_task =
+            |st: &DaemonState, task_id: &str, req_id: &str, epoch: i64| {
+                let mut task = crate::delegation::lineage_test_task(
+                    task_id,
+                    "owner-revue",
+                    "inst-owner",
+                    "inst-owner",
+                    &format!("child-{task_id}"),
+                    None,
+                    "queued",
+                    100,
+                );
+                task.request = bridget_transport::protocol::NativeDelegationRequest::Delegate {
+                    request_id: req_id.into(),
+                    agent_type: "antigravity-mac".into(),
+                    model: "gemini-4-neon-high".into(),
+                    effort: None,
+                    task: "lot".into(),
+                    cwd: "/tmp/revue".into(),
+                    posture: Some(bridget_transport::protocol::SpawnPosture::Development),
+                    reply_timeout: None,
+                    workspace: None,
+                    child_requests: None,
+                    keep_alive_secs: None,
+                    resume_on_limit: Some(false),
+                    brief: None,
+                    fallback: Vec::new(),
+                    machine_id: Some("monordinateur".into()),
+                    project_id: Some("auto-revue".into()),
+                    quota_fallback_authorized: Some(false),
+                };
+                task.remote_prepared = false;
+                task.child_instance = None;
+                task.launch_issued_at = None;
+                task.mission_issued_at = None;
+                task.remote_placement = Some(bridget_transport::protocol::RemotePlacement {
+                    machine_id: "monordinateur".into(),
+                    worker_id: "worker-monordinateur".into(),
+                    provisioning_revision: 1,
+                    project_id: "auto-revue".into(),
+                    mapping_revision: 1,
+                    origin_host: "monordinateur".into(),
+                    origin_cwd: "/tmp/revue".into(),
+                    source_root_identity: "git@example:revue.git".into(),
+                    relative_cwd: ".".into(),
+                    execution_cwd: "/tmp/revue".into(),
+                    base_commit: None,
+                    definition_digest: "def".into(),
+                    permission_digest: "perm".into(),
+                });
+                let receipt = crate::delegation::AutoAdmissionReceipt {
+                    owner: "owner-revue".into(),
+                    request_id: req_id.into(),
+                    canonical: b"{}".to_vec(),
+                    metadata: b"{}".to_vec(),
+                    metadata_version: 2,
+                    state: crate::delegation::AutoAdmissionState::Admitted,
+                    coordinator_epoch: epoch,
+                    revision: 1,
+                    policy_revision: 1,
+                    policy_digest: "a".repeat(64),
+                    candidate_id: Some("c001".into()),
+                    delegate_canonical: Some(b"{}".to_vec()),
+                    mode: Some(crate::delegation::AutoAdmissionMode::Automatic),
+                    reason: None,
+                    task_id: Some(task_id.into()),
+                    refusal_code: None,
+                    created_at: 100,
+                    updated_at: 100,
+                };
+                st.delegation_store
+                    .insert_auto_admission_receipt(&receipt)
+                    .unwrap();
+                st.delegation_store.insert(&task, req_id, b"c1").unwrap();
+            };
+
+        let original_epoch = st.coordinator_epoch;
+        insert_interrupted_task(&st, "task-conv-prod", "req-conv-prod", original_epoch);
+        insert_interrupted_task(&st, "task-conv-verif", "req-conv-verif", original_epoch);
+        insert_interrupted_task(&st, "task-simple", "req-simple", original_epoch);
+
+        let make_conv_step = |step_id: &str, phase: &str, ptid: Option<&str>, vtid: Option<&str>| {
+            let mut step = NativeGraphStepRecord {
+                step_id: step_id.into(),
+                depends_on: Vec::new(),
+                when: GraphStepCondition::AllSucceeded,
+                when_outcomes: Vec::new(),
+                pass_dependency_results: false,
+                delegation: sample_auto(step_id),
+                state: "running".into(),
+                task_id: ptid.map(str::to_string),
+                started_at: Some(100),
+                finished_at: None,
+                result_excerpt: None,
+                factual_summary: None,
+                error: None,
+                error_detail: None,
+                model_tier: None,
+                base_from_step: None,
+                origin_base_commit: None,
+                blackboard_reads: Vec::new(),
+                blackboard_writes: Vec::new(),
+                blackboard_reads_injected: 0,
+                blackboard_writes_applied: 0,
+                convergence: Some(GraphConvergenceLoop {
+                    verify: sample_auto("review"),
+                    max_iterations: 3,
+                    stop_on_stagnation: true,
+                    escalation: None,
+                    gate: None,
+                    different_provider: true,
+                }),
+                convergence_state: Some(NativeGraphConvergenceState {
+                    current_iteration: 1,
+                    max_iterations: 3,
+                    total_max_iterations: 3,
+                    stop_on_stagnation: true,
+                    phase: phase.into(),
+                    escalation_tier: 0,
+                    tier_escalated: false,
+                    escalated_from_reason: None,
+                    producer_task_id: ptid.map(str::to_string),
+                    prior_producer_task_ids: Vec::new(),
+                    producer_expected_round: 1,
+                    verifier_task_id: vtid.map(str::to_string),
+                    last_producer_commit: None,
+                    last_blocking_fingerprint: None,
+                    seen_commits: Vec::new(),
+                    seen_blocking_fingerprints: Vec::new(),
+                    gate_runs: 0,
+                    gate_failures: 0,
+                    gate_saved_verifier_calls: 0,
+                    stagnation_saved_iterations: 0,
+                    metrics_recorded: false,
+                    outcome: None,
+                    iterations: Vec::new(),
+                    escalation_candidates: Vec::new(),
+                    winning_candidate_id: None,
+                    candidates_cancelled: 0,
+                    verifier_retry_after: None,
+                    verifier_start_retries: 0,
+                    gate_retry_after: None,
+                    gate_transient_retries: 0,
+                }),
+                map: None,
+                map_state: None,
+                metrics_recorded: false,
+            };
+            step.state = "running".into();
+            step
+        };
+
+        let mut graph = NativeGraphRecord {
+            graph_id: "graph-restart-test".into(),
+            owner: "owner-revue".into(),
+            owner_instance: "inst-owner".into(),
+            request_id: "req-graph-restart".into(),
+            title: None,
+            bridget_build_id: "test-build".into(),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            budget_usage: NativeGraphBudgetUsage::default(),
+            state: "running".into(),
+            topological_order: vec![
+                "s_prod".into(),
+                "s_verif".into(),
+                "s_simple".into(),
+            ],
+            steps: vec![
+                make_conv_step("s_prod", "producing", Some("task-conv-prod"), None),
+                make_conv_step("s_verif", "verifying", Some("task-done"), Some("task-conv-verif")),
+                NativeGraphStepRecord {
+                    step_id: "s_simple".into(),
+                    depends_on: Vec::new(),
+                    when: GraphStepCondition::AllSucceeded,
+                    when_outcomes: Vec::new(),
+                    pass_dependency_results: false,
+                    delegation: sample_auto("s_simple"),
+                    state: "running".into(),
+                    task_id: Some("task-simple".into()),
+                    started_at: Some(100),
+                    finished_at: None,
+                    result_excerpt: None,
+                    factual_summary: None,
+                    error: None,
+                    error_detail: None,
+                    model_tier: None,
+                    base_from_step: None,
+                    origin_base_commit: None,
+                    blackboard_reads: Vec::new(),
+                    blackboard_writes: Vec::new(),
+                    blackboard_reads_injected: 0,
+                    blackboard_writes_applied: 0,
+                    convergence: None,
+                    convergence_state: None,
+                    map: None,
+                    map_state: None,
+                    metrics_recorded: false,
+                },
+            ],
+            blackboard: Default::default(),
+            attested_permissions: None,
+            parent_thread: None,
+            communication_project: None,
+            notice_sent: false,
+            canonical: Vec::new(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+
+        // 1) Meme epoque coordinateur : la preparation est encore en cours, aucune fausse erreur.
+        let (changed_same, cancels_same) = sync_steps_from_tasks(&st, &mut graph, 150);
+        assert!(!changed_same);
+        assert!(cancels_same.is_empty());
+        assert_eq!(graph.steps[0].state, "running");
+
+        // 2) Apres redemarrage du coordinateur (coordinator_epoch + 1) :
+        //    - s_prod (producing) echoue explicitement avec coordinator_restarted_before_prepared + cancel
+        //    - s_verif (verifying) reprogramme un retry propre (pending_verify) + cancel de l'ancienne tache
+        //    - s_simple echoue explicitement avec coordinator_restarted_before_prepared + cancel
+        st.coordinator_epoch += 1;
+        let (changed, cancels) = sync_steps_from_tasks(&st, &mut graph, 200);
+        assert!(changed);
+        assert_eq!(graph.steps[0].state, "failed");
+        assert_eq!(
+            graph.steps[0].error.as_deref(),
+            Some("coordinator_restarted_before_prepared")
+        );
+        assert_eq!(
+            graph.steps[0].convergence_state.as_ref().unwrap().phase,
+            "done"
+        );
+        assert_eq!(graph.steps[1].state, "running");
+        let verif_cs = graph.steps[1].convergence_state.as_ref().unwrap();
+        assert_eq!(verif_cs.phase, "pending_verify");
+        assert_eq!(verif_cs.verifier_start_retries, 1);
+        assert!(verif_cs.verifier_task_id.is_none());
+        assert_eq!(graph.steps[2].state, "failed");
+        assert_eq!(
+            graph.steps[2].error.as_deref(),
+            Some("coordinator_restarted_before_prepared")
+        );
+        assert!(cancels.contains(&"task-conv-prod".to_string()));
+        assert!(cancels.contains(&"task-conv-verif".to_string()));
+        assert!(cancels.contains(&"task-simple".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

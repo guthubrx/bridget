@@ -8550,6 +8550,35 @@ fn project_continuation(
 }
 
 /// O(log n+r log r+B), r<=32 demandes ; aucune mutation de remise.
+/// Indique si une tâche distante admise a été interrompue par un redémarrage du
+/// coordinateur avant confirmation de la préparation distante (`remote_prepared`).
+/// Une telle tâche reste figée en `queued` et ne démarre jamais seule.
+pub(super) fn task_admission_interrupted_before_prepared(
+    st: &DaemonState,
+    task: &Task,
+) -> Result<bool, String> {
+    if task.state != "queued"
+        || task.remote_placement.is_none()
+        || task.remote_prepared
+        || task.child_instance.is_some()
+        || task.launch_issued_at.is_some()
+        || task.mission_issued_at.is_some()
+    {
+        return Ok(false);
+    }
+    let NativeDelegationRequest::Delegate { request_id, .. } = &task.request else {
+        return Ok(false);
+    };
+    Ok(st
+        .delegation_store
+        .auto_admission_receipt(&task.owner, request_id)?
+        .is_some_and(|receipt| {
+            receipt.state == AutoAdmissionState::Admitted
+                && receipt.task_id.as_deref() == Some(task.task_id.as_str())
+                && receipt.coordinator_epoch < st.coordinator_epoch
+        }))
+}
+
 fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value, String> {
     let phase =
         if matches!(task.state.as_str(), "result_available" | "failed") && !task.delivery_acked {
@@ -8603,19 +8632,8 @@ fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value,
     );
     view["resume_attempts"] = json!(task.restart_resumes);
     // Ancien handler d’admission interrompu : diagnostic seul, jamais une preuve d’arrêt.
-    if task.state == "queued"
-        && task.remote_placement.is_some()
-        && !task.remote_prepared
-        && task.child_instance.is_none()
-        && task.launch_issued_at.is_none()
-        && task.mission_issued_at.is_none()
+    if task_admission_interrupted_before_prepared(st, task)?
         && let NativeDelegationRequest::Delegate { request_id, .. } = &task.request
-        && let Some(receipt) = st
-            .delegation_store
-            .auto_admission_receipt(&task.owner, request_id)?
-        && receipt.state == AutoAdmissionState::Admitted
-        && receipt.task_id.as_deref() == Some(task.task_id.as_str())
-        && receipt.coordinator_epoch < st.coordinator_epoch
     {
         if !view["detail"].is_object() {
             view["detail"] = json!({});
