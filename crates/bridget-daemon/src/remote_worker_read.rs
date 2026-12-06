@@ -1523,17 +1523,27 @@ impl WorkerReadView<'_> {
         cwd: &Path,
         shared: impl FnOnce(&Path, &str) -> Result<(), CandidateProbeRefusal>,
     ) -> Result<(), CandidateProbeRefusal> {
+        self.probe_workspace_preconditions_with_code(request, mapping, cwd, shared)
+            .map_err(|(reason, _)| reason)
+    }
+    pub(super) fn probe_workspace_preconditions_with_code(
+        &self,
+        request: &WorkerPrepare,
+        mapping: &ProjectMapping,
+        cwd: &Path,
+        shared: impl FnOnce(&Path, &str) -> Result<(), CandidateProbeRefusal>,
+    ) -> Result<(), (CandidateProbeRefusal, Option<&'static str>)> {
         if matches!(
             request.workspace,
             Some(bridget_transport::protocol::WorkspaceRequest::CommitView {})
         ) {
             if request.posture != Some(SpawnPosture::Discovery) {
-                return Err(CandidateProbeRefusal::InvalidRequest);
+                return Err((CandidateProbeRefusal::InvalidRequest, Some("commit_view_posture")));
             }
-            let base = request
-                .base_commit
-                .as_deref()
-                .ok_or(CandidateProbeRefusal::WorkspaceBaseUnavailable)?;
+            let base = request.base_commit.as_deref().ok_or((
+                CandidateProbeRefusal::WorkspaceBaseUnavailable,
+                Some("workspace_base_missing"),
+            ))?;
             // Lire A ne qualifie ni ne rafraîchit HEAD B. Le miroir local est
             // lu selon le contrat existant, sans fetch pendant la sonde.
             return match crate::workspace_git::remote_source_commit(cwd, Some(base)) {
@@ -1541,39 +1551,75 @@ impl WorkerReadView<'_> {
                 Err(crate::workspace_git::WorkspacePreflightError::Refused(error))
                     if error == "workspace_base_unavailable: référence de base inconnue" =>
                 {
-                    Err(CandidateProbeRefusal::WorkspaceBaseUnavailable)
+                    Err((
+                        CandidateProbeRefusal::WorkspaceBaseUnavailable,
+                        Some("workspace_base_unavailable"),
+                    ))
                 }
-                _ => Err(CandidateProbeRefusal::WorkspaceUnavailable),
+                _ => Err((
+                    CandidateProbeRefusal::WorkspaceUnavailable,
+                    Some("commit_view_unavailable"),
+                )),
             };
         }
         if let Some(bridget_transport::protocol::WorkspaceRequest::Worktree { base_ref, branch }) =
             &request.workspace
         {
-            let root = self
-                .checkout_root(mapping, cwd)
-                .map_err(|_| CandidateProbeRefusal::MappingUnavailable)?;
+            let root = self.checkout_root(mapping, cwd).map_err(|_| {
+                (
+                    CandidateProbeRefusal::MappingUnavailable,
+                    Some("mapping_unavailable"),
+                )
+            })?;
             let preflight = crate::workspace_git::preflight_remote(
                 &root,
                 base_ref.as_deref(),
                 branch.as_deref(),
             )
-            .map_err(|error| workspace_probe_refusal(&error))?;
+            .map_err(|error| {
+                (
+                    workspace_probe_refusal(&error),
+                    Some(workspace_preflight_closed_code(&error)),
+                )
+            })?;
             if request
                 .base_commit
                 .as_ref()
                 .is_some_and(|expected| expected != &preflight.base_commit)
             {
-                return Err(CandidateProbeRefusal::WorkspaceUnavailable);
+                return Err((
+                    CandidateProbeRefusal::WorkspaceUnavailable,
+                    Some("expected_base_commit_mismatch"),
+                ));
             }
             return Ok(());
         }
         if let Some(base) = request.base_commit.as_deref() {
-            let root = self
-                .checkout_root(mapping, cwd)
-                .map_err(|_| CandidateProbeRefusal::MappingUnavailable)?;
-            shared(&root, base)?;
+            let root = self.checkout_root(mapping, cwd).map_err(|_| {
+                (
+                    CandidateProbeRefusal::MappingUnavailable,
+                    Some("mapping_unavailable"),
+                )
+            })?;
+            shared(&root, base).map_err(|reason| (reason, None))?;
         }
         Ok(())
+    }
+}
+
+/// Code fermé de diagnostic côté stderr worker : aucun chemin ni sortie Git brute.
+pub(super) fn workspace_preflight_closed_code(error: &str) -> &'static str {
+    match error.split(':').next() {
+        Some("workspace_not_git") => "workspace_not_git",
+        Some("workspace_path_unsafe") => "workspace_path_unsafe",
+        Some("workspace_repo_unsupported") => "workspace_repo_unsupported",
+        Some("workspace_base_unavailable") => "workspace_base_unavailable",
+        Some("workspace_branch_invalid") => "workspace_branch_invalid",
+        Some("workspace_branch_exists") => "workspace_branch_exists",
+        Some("workspace_dir_not_ignored") => "workspace_dir_not_ignored",
+        Some("workspace_limit") => "workspace_limit",
+        Some("workspace_create_failed") => "workspace_create_failed",
+        _ => "workspace_preflight_other",
     }
 }
 
@@ -1655,8 +1701,17 @@ impl ProbeReadContext {
         mapping: &ProjectMapping,
         cwd: &Path,
     ) -> Result<(), CandidateProbeRefusal> {
+        self.probe_workspace_preconditions_with_code(request, mapping, cwd)
+            .map_err(|(reason, _)| reason)
+    }
+    pub(super) fn probe_workspace_preconditions_with_code(
+        &self,
+        request: &WorkerPrepare,
+        mapping: &ProjectMapping,
+        cwd: &Path,
+    ) -> Result<(), (CandidateProbeRefusal, Option<&'static str>)> {
         self.read_view()
-            .probe_workspace_preconditions(request, mapping, cwd, |root, base| {
+            .probe_workspace_preconditions_with_code(request, mapping, cwd, |root, base| {
                 if crate::workspace_git::shared_refresh_needed(root, base)? {
                     shared_paths_available(root, &self.active_workspace_roots()?)?;
                 }
@@ -1747,7 +1802,21 @@ impl ProbeReadContext {
                 .read_view()
                 .mapping_paths_and_git(&request, mapping, workload)
                 .map_err(|_| CandidateProbeRefusal::MappingUnavailable)?;
-            self.probe_workspace_preconditions(&request, &mapping, &cwd)?;
+            if let Err((reason, closed_code)) =
+                self.probe_workspace_preconditions_with_code(&request, &mapping, &cwd)
+            {
+                if let Some(code) = closed_code {
+                    eprintln!(
+                        "bridget_worker_workspace_probe_refusal {}",
+                        serde_json::json!({
+                            "correlation_id": probe.correlation_id,
+                            "admission_id": probe.admission_id,
+                            "code": code,
+                        })
+                    );
+                }
+                return Err(reason);
+            }
             Ok((mapping, cwd))
         };
         let (checked, git_label) = if let Some(cache) = git_facts {

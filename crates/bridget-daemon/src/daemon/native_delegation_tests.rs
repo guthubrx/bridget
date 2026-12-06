@@ -28444,6 +28444,9 @@ fn incident301_probe_refusal_workspace_unknown_guides_correlated_diagnosis_witho
         "admission_id",
         "correlation_id",
         "bridget_workspace_git_timeout",
+        "bridget_worker_workspace_probe_refusal",
+        ".worktrees/",
+        ".gitignore",
         "n'est pas transmise",
     ] {
         assert!(next.contains(expected), "{next}");
