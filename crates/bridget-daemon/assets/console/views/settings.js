@@ -45,6 +45,32 @@ const QUOTA_POLICY_OPTS = [
   ["switch_silent", "Basculer silencieusement dans la même classe"],
 ];
 
+const CLASS_EFFORT_OPTS = [
+  ["xhigh", "Très élevé (xhigh)"],
+  ["high", "Élevé (high)"],
+  ["medium", "Moyen (medium)"],
+  ["low", "Léger (low)"],
+  ["max", "Maximal (max)"],
+];
+
+const AUTO_DEMOTE_AGE_OPTS = [
+  [3, "Au-delà de 3 mois"],
+  [6, "Au-delà de 6 mois (recommandé)"],
+  [9, "Au-delà de 9 mois"],
+  [12, "Au-delà de 12 mois"],
+  [0, "Désactivé"],
+];
+
+function canonicalBaseModelJs(raw) {
+  const lower = String(raw || "").trim().toLowerCase();
+  for (const suf of ["-xhigh", "-medium", "-ultra", "-high", "-low", "-max"]) {
+    if (lower.endsWith(suf) && lower.length > suf.length) {
+      return lower.slice(0, -suf.length);
+    }
+  }
+  return lower;
+}
+
 function parseListInput(raw) {
   return String(raw || "")
     .split(/[\n,]+/)
@@ -154,7 +180,7 @@ export function renderSettingsView(ctx) {
     ...Object.keys((inst && inst.machine_identities) || {}),
   ])].filter(Boolean).sort((a, b) => a.localeCompare(b));
   const discoveredModels = Array.isArray(instPayload.discovered_models) ? instPayload.discovered_models : [];
-  const unclassifiedCount = discoveredModels.filter((m) => m.unclassified).length;
+  const unclassifiedCount = discoveredModels.filter((m) => m.unclassified && !m.archived).length;
   const suggestionCount = (introspectionData && Array.isArray(introspectionData.suggestions)) ? introspectionData.suggestions.length : 0;
 
   const globalResolved = (instPayload.resolved_global && instPayload.resolved_global.effective) || {
@@ -276,42 +302,170 @@ export function renderSettingsView(ctx) {
     </section>`;
   } else if (activeTab === "classes") {
     const scopeBar = renderScopeBar(settingsScope, knownProjects, inst, instPayload.exists_on_disk, instPayload.path);
-    const classLists = {
-      S: [...((inst.classes && inst.classes.S) || [])],
-      A: [...((inst.classes && inst.classes.A) || [])],
-      B: [...((inst.classes && inst.classes.B) || [])],
-      C: [...((inst.classes && inst.classes.C) || [])],
-    };
-    const seen = new Set([...classLists.S, ...classLists.A, ...classLists.B, ...classLists.C].map((m) => m.toLowerCase()));
-    const unclassMap = new Map();
-    const enginesMap = new Map();
-    for (const dm of discoveredModels) {
-      unclassMap.set(dm.model.toLowerCase(), Boolean(dm.unclassified));
-      enginesMap.set(dm.model.toLowerCase(), (dm.engines || []).join(", "));
-      if (!seen.has(dm.model.toLowerCase())) {
-        classLists.A.push(dm.model);
-        seen.add(dm.model.toLowerCase());
+    const classEfforts = Object.assign(
+      { S: "xhigh", A: "high", B: "medium", C: "low" },
+      inst.class_default_efforts || {},
+    );
+    const autoDemoteLineage = inst.auto_demote_by_lineage !== false;
+    const autoDemoteAge = Number(inst.auto_demote_by_age_months ?? 6);
+    const configuredBases = new Set();
+    for (const t of ["S", "A", "B", "C"]) {
+      for (const raw of (inst.classes && inst.classes[t]) || []) {
+        const b = canonicalBaseModelJs(raw);
+        if (b) configuredBases.add(b);
       }
     }
-    const modelRows = ["S", "A", "B", "C"].flatMap((tier) =>
-      classLists[tier].map((model, idx) => {
-        const isUnc = Boolean(unclassMap.get(model.toLowerCase()));
-        const engs = enginesMap.get(model.toLowerCase()) || "configuré";
-        return `<div class="class-model-row" data-model-row="${esc(model)}">
-          <div><div class="row-label mono">${esc(model)}</div><div class="row-sub">${esc(engs)} · rang #${idx + 1}</div></div>
-          <div>${renderClassBadge(tier, isUnc)}</div>
-          <div>
+
+    const dmByBase = new Map();
+    for (const dm of discoveredModels) {
+      const b = canonicalBaseModelJs(dm.model);
+      if (b) dmByBase.set(b, dm);
+    }
+
+    const activeByTier = { S: [], A: [], B: [], C: [] };
+    const placedActive = new Set();
+    for (const t of ["S", "A", "B", "C"]) {
+      for (const raw of (inst.classes && inst.classes[t]) || []) {
+        const b = canonicalBaseModelJs(raw);
+        if (!b || placedActive.has(b)) continue;
+        const dm = dmByBase.get(b);
+        if (dm && dm.archived) continue;
+        const effTier = (dm && dm.effective_class) || t;
+        if (activeByTier[effTier]) {
+          activeByTier[effTier].push(b);
+          placedActive.add(b);
+        }
+      }
+    }
+
+    const archivedList = [];
+    for (const dm of discoveredModels) {
+      const b = canonicalBaseModelJs(dm.model);
+      if (!b) continue;
+      if (dm.archived) {
+        archivedList.push(dm);
+      } else if (!placedActive.has(b)) {
+        const effTier = dm.effective_class || "A";
+        if (activeByTier[effTier]) {
+          activeByTier[effTier].push(b);
+          placedActive.add(b);
+        }
+      }
+    }
+    archivedList.sort((a, b) => {
+      const da = a.release_date || "";
+      const db = b.release_date || "";
+      return db.localeCompare(da) || String(a.model).localeCompare(String(b.model));
+    });
+
+    const tierRoleLabel = {
+      S: "Critique & architecture",
+      A: "Production standard",
+      B: "Passe rapide & pré-revue",
+      C: "Léger & tâches simples",
+    };
+    const tierShortWord = {
+      S: "Critique",
+      A: "Standard",
+      B: "Rapide",
+      C: "Léger",
+    };
+    const effortHumanLabel = Object.fromEntries(CLASS_EFFORT_OPTS);
+    const dateSrcLabelMap = {
+      user: "fixé manuellement",
+      known: "référentiel connu",
+      observed: "première observation",
+      none: "non renseigné",
+    };
+
+    const totalActive = activeByTier.S.length + activeByTier.A.length + activeByTier.B.length + activeByTier.C.length;
+    const modelGroupsHtml = ["S", "A", "B", "C"].map((tier) => {
+      const rows = activeByTier[tier].map((model, idx) => {
+        const dm = dmByBase.get(model) || {};
+        const isUnc = Boolean(dm.unclassified);
+        const engs = (dm.engines && dm.engines.length ? dm.engines : ["configuré"]).join(", ");
+        const efforts = Array.isArray(dm.supported_efforts) ? dm.supported_efforts : [];
+        const metaParts = [`${engs} · rang #${idx + 1}`];
+        if (efforts.length) metaParts.push(`niveaux : ${efforts.join("/")}`);
+        const relDate = dm.release_date || "";
+        const autoDate = dm.release_date_source === "user" ? "" : relDate;
+        const srcText = dateSrcLabelMap[dm.release_date_source || "none"] || "auto";
+        const wasDemoted = Boolean(dm.demotion_reason);
+        const shortDemote = wasDemoted
+          ? (dm.nominal_class && dm.nominal_class !== tier
+              ? `Déclassé N-1 (${dm.nominal_class} → ${tier})`
+              : "Déclassé N-1")
+          : "";
+        const demotePill = wasDemoted
+          ? `<span class="demote-pill" title="${esc(dm.demotion_reason)}">${esc(shortDemote)}</span>`
+          : "";
+        return `<div class="class-model-row" data-model-row="${esc(model)}" data-effective-tier="${tier}" data-was-demoted="${wasDemoted ? "1" : "0"}">
+          <div><div class="row-label mono">${esc(model)}</div><div class="row-sub">${esc(metaParts.join(" · "))}</div></div>
+          <div class="model-badges-cell">${renderClassBadge(tier, isUnc)}${demotePill}</div>
+          <div class="model-lifecycle-cell">
+            <input type="text" class="compact-select model-date-input mono" data-model-date="${esc(model)}" data-auto-date="${esc(autoDate)}" value="${esc(relDate)}" placeholder="AAAA-MM" title="Mois de sortie AAAA-MM (${esc(srcText)})" aria-label="Mois de sortie pour ${esc(model)}" />
+            <label class="pin-toggle" title="Épingler la classe de ce modèle (ignore le déclassement automatique par lignée et ancienneté)"><input type="checkbox" data-model-pin="${esc(model)}"${dm.pinned ? " checked" : ""} /><span>Épinglé</span></label>
+          </div>
+          <div class="model-actions-cell">
             <select class="compact-select" data-model-tier="${esc(model)}" aria-label="Classe pour ${esc(model)}">
               ${["S", "A", "B", "C"].map((t) => `<option value="${t}"${t === tier ? " selected" : ""}>Classe ${t}</option>`).join("")}
+              <option value="archived">Archiver (hors routage)</option>
             </select>
-          </div>
-          <div class="order-btns">
-            <button type="button" class="btn sm" data-move-model="${esc(model)}" data-move-dir="-1" title="Monter la priorité dans la classe">↑</button>
-            <button type="button" class="btn sm" data-move-model="${esc(model)}" data-move-dir="1" title="Descendre dans la classe">↓</button>
+            <div class="order-btns">
+              <button type="button" class="btn sm" data-move-model="${esc(model)}" data-move-dir="-1" title="Monter la priorité dans la classe">↑</button>
+              <button type="button" class="btn sm" data-move-model="${esc(model)}" data-move-dir="1" title="Descendre dans la classe">↓</button>
+            </div>
           </div>
         </div>`;
-      })
-    ).join("");
+      }).join("");
+      const targetEffLbl = effortHumanLabel[classEfforts[tier]] || classEfforts[tier];
+      const head = activeByTier[tier].length
+        ? `<div class="class-tier-group-head"><span>Classe ${tier} · ${esc(tierRoleLabel[tier])} (${activeByTier[tier].length})</span><span>Réflexion cible : ${esc(targetEffLbl)}</span></div>`
+        : "";
+      return `${head}<div data-tier-group="${tier}">${rows}</div>`;
+    }).join("");
+
+    const effortCellsHtml = ["S", "A", "B", "C"].map((t) => {
+      const cur = classEfforts[t] || "high";
+      return `<div class="class-effort-cell">
+        <div class="class-effort-head">${renderClassBadge(t, false)}<span class="row-sub">${esc(tierShortWord[t])}</span></div>
+        <select id="optEffortClass${t}" class="compact-select" aria-label="Niveau de réflexion par défaut pour la Classe ${t}">
+          ${CLASS_EFFORT_OPTS.map(([v, l]) => `<option value="${v}"${cur === v ? " selected" : ""}>${esc(l)}</option>`).join("")}
+        </select>
+      </div>`;
+    }).join("");
+
+    const archivedHtml = archivedList.length
+      ? `<details class="tech-log settings-det-mt">
+          <summary>Modèles archivés / hors routage automatique (${archivedList.length})</summary>
+          <div class="row-sub settings-det-mt">Ces modèles dépassés (génération N-2 ou antérieure, ancienneté supérieure au plafond ou archivage manuel) ne sont plus sélectionnés automatiquement. Choisissez une classe S/A/B/C pour réactiver et épingler un modèle.</div>
+          <div class="table-card settings-nested-table" id="archivedCatalogTable">
+            ${archivedList.map((dm) => {
+              const b = canonicalBaseModelJs(dm.model);
+              const engs = (dm.engines && dm.engines.length ? dm.engines : ["configuré"]).join(", ");
+              const relDate = dm.release_date || "";
+              const autoDate = dm.release_date_source === "user" ? "" : relDate;
+              const wasCfg = configuredBases.has(b) ? "1" : "0";
+              return `<div class="class-model-row is-archived-row" data-archived-row="${esc(b)}" data-manual-archived="${dm.manually_archived ? "1" : "0"}" data-was-configured="${wasCfg}" data-nominal-tier="${esc(dm.nominal_class || "A")}">
+                <div><div class="row-label mono">${esc(b)}</div><div class="row-sub">${esc(engs)}</div></div>
+                <div class="model-badges-cell"><span class="demote-pill is-archived">${esc(dm.demotion_reason || "Hors routage")}</span></div>
+                <div class="model-lifecycle-cell">
+                  <input type="text" class="compact-select model-date-input mono" data-model-date="${esc(b)}" data-auto-date="${esc(autoDate)}" value="${esc(relDate)}" placeholder="AAAA-MM" aria-label="Mois de sortie pour ${esc(b)}" />
+                </div>
+                <div class="model-actions-cell">
+                  <select class="compact-select" data-archived-restore="${esc(b)}" aria-label="Réactiver ${esc(b)}">
+                    <option value="archived" selected>Archivé (hors routage)</option>
+                    <option value="S">Réactiver en Classe S (épinglé)</option>
+                    <option value="A">Réactiver en Classe A (épinglé)</option>
+                    <option value="B">Réactiver en Classe B (épinglé)</option>
+                    <option value="C">Réactiver en Classe C (épinglé)</option>
+                  </select>
+                </div>
+              </div>`;
+            }).join("")}
+          </div>
+        </details>`
+      : "";
 
     paneHtml = `${scopeBar}
     <section class="settings-card">
@@ -333,9 +487,24 @@ export function renderSettingsView(ctx) {
         </div>
       </div>
       <div class="machine-head settings-det-mt">
-        <div class="machine-title"><h2>Catalogue vivant S / A / B / C (${discoveredModels.length} modèles)</h2><span class="machine-meta">Tout nouveau modèle découvert rejoint la Classe A immédiatement</span></div>
+        <div class="machine-title"><h2>Niveau de réflexion &amp; cycle de vie des modèles (global)</h2><span class="machine-meta">Un modèle de base par ligne · effort piloté par la classe</span></div>
       </div>
-      <div class="table-card" id="classesCatalogTable">${modelRows || `<div class="row-sub">Aucun modèle découvert dans le registre local.</div>`}</div>
+      <div class="class-effort-grid">${effortCellsHtml}</div>
+      <div class="settings-list">
+        <label class="setting-row">
+          <div><div class="row-label">Déclassement automatique par génération (lignée)</div><div class="row-sub">La génération N conserve sa classe, N-1 descend au maximum d'un cran (S vers A, A vers B, B vers C) et N-2 ou antérieure est archivée hors routage.</div></div>
+          <input type="checkbox" id="optAutoDemoteLineage" ${autoDemoteLineage ? "checked" : ""} />
+        </label>
+        <div class="setting-row">
+          <div><div class="row-label">Archivage automatique par ancienneté (mois de sortie AAAA-MM)</div><div class="row-sub">Écarte du routage automatique tout modèle non épinglé dont le mois de sortie dépasse ce seuil.</div></div>
+          <select id="optAutoDemoteAge" class="compact-select">${AUTO_DEMOTE_AGE_OPTS.map(([v, l]) => `<option value="${v}"${autoDemoteAge === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>
+        </div>
+      </div>
+      <div class="machine-head settings-det-mt">
+        <div class="machine-title"><h2>Catalogue actif S / A / B / C${totalActive ? ` (${totalActive} modèles de base)` : ""}</h2><span class="machine-meta">Variantes de réflexion regroupées · alias internes exclus</span></div>
+      </div>
+      <div class="table-card" id="classesCatalogTable">${totalActive ? modelGroupsHtml : `<div class="row-sub">Aucun modèle actif découvert dans le registre local.</div>`}</div>
+      ${archivedHtml}
       <div class="settings-foot"><button class="btn primary" type="button" id="saveClassesBtn">Enregistrer les classes S / A / B / C</button></div>
     </section>`;
   } else if (activeTab === "quotas_cache") {
@@ -748,16 +917,34 @@ export function renderSettingsView(ctx) {
     };
   }
 
-  // Onglet Classes & Modèles : réordonnancement ↑ / ↓ et sauvegarde
+  // Onglet Classes & Modèles : réordonnancement ↑ / ↓, déplacement entre classes et sauvegarde
   const catalogTable = document.getElementById("classesCatalogTable");
   if (catalogTable) {
     for (const btn of catalogTable.querySelectorAll("[data-move-model]")) {
       btn.onclick = () => {
         const row = btn.closest("[data-model-row]");
-        if (!row) return;
+        const container = row?.parentElement;
+        if (!row || !container) return;
         const dir = Number(btn.getAttribute("data-move-dir"));
-        if (dir < 0 && row.previousElementSibling) catalogTable.insertBefore(row, row.previousElementSibling);
-        else if (dir > 0 && row.nextElementSibling) catalogTable.insertBefore(row.nextElementSibling, row);
+        if (dir < 0 && row.previousElementSibling) container.insertBefore(row, row.previousElementSibling);
+        else if (dir > 0 && row.nextElementSibling) container.insertBefore(row.nextElementSibling, row);
+      };
+    }
+    for (const sel of catalogTable.querySelectorAll("[data-model-tier]")) {
+      sel.onchange = () => {
+        const row = sel.closest("[data-model-row]");
+        if (!row) return;
+        const nextTier = sel.value;
+        if (["S", "A", "B", "C"].includes(nextTier)) {
+          const targetGroup = catalogTable.querySelector(`[data-tier-group="${nextTier}"]`);
+          if (targetGroup && row.parentElement !== targetGroup) {
+            targetGroup.appendChild(row);
+          }
+          if (row.getAttribute("data-was-demoted") === "1" && nextTier !== row.getAttribute("data-effective-tier")) {
+            const pinBox = row.querySelector("[data-model-pin]");
+            if (pinBox) pinBox.checked = true;
+          }
+        }
       };
     }
   }
@@ -765,15 +952,76 @@ export function renderSettingsView(ctx) {
   if (saveClassesBtn && onSaveInstanceSettings) {
     saveClassesBtn.onclick = () => {
       const classes = { S: [], A: [], B: [], C: [] };
+      const archivedSet = new Set();
+      const pinnedSet = new Set();
+      const model_release_dates = {};
+
       for (const row of root.querySelectorAll("[data-model-row]")) {
-        const model = row.getAttribute("data-model-row");
+        const model = canonicalBaseModelJs(row.getAttribute("data-model-row"));
+        if (!model) continue;
         const tier = row.querySelector("[data-model-tier]")?.value || "A";
-        if (model && classes[tier]) classes[tier].push(model);
+        const pinChecked = Boolean(row.querySelector("[data-model-pin]")?.checked);
+        const origTier = row.getAttribute("data-effective-tier") || "A";
+        const wasDemoted = row.getAttribute("data-was-demoted") === "1";
+        if (tier === "archived") {
+          archivedSet.add(model);
+        } else if (classes[tier]) {
+          classes[tier].push(model);
+          if (pinChecked || (wasDemoted && tier !== origTier)) {
+            pinnedSet.add(model);
+          }
+        }
       }
+
+      for (const row of root.querySelectorAll("[data-archived-row]")) {
+        const model = canonicalBaseModelJs(row.getAttribute("data-archived-row"));
+        if (!model) continue;
+        const wasManual = row.getAttribute("data-manual-archived") === "1";
+        const wasCfg = row.getAttribute("data-was-configured") === "1";
+        const nomTier = row.getAttribute("data-nominal-tier") || "A";
+        const restoreVal = row.querySelector("[data-archived-restore]")?.value || "archived";
+        if (restoreVal === "archived") {
+          if (wasManual) {
+            archivedSet.add(model);
+          } else if (wasCfg && classes[nomTier] && !classes[nomTier].includes(model)) {
+            classes[nomTier].push(model);
+          }
+        } else if (classes[restoreVal]) {
+          if (!classes[restoreVal].includes(model)) classes[restoreVal].push(model);
+          if (!wasManual) pinnedSet.add(model);
+        }
+      }
+
+      for (const inp of root.querySelectorAll("[data-model-date]")) {
+        const model = canonicalBaseModelJs(inp.getAttribute("data-model-date"));
+        const val = (inp.value || "").trim();
+        const autoDate = (inp.getAttribute("data-auto-date") || "").trim();
+        if (model && val && val !== autoDate) {
+          model_release_dates[model] = val;
+        }
+      }
+
+      const class_default_efforts = {
+        S: document.getElementById("optEffortClassS")?.value || "xhigh",
+        A: document.getElementById("optEffortClassA")?.value || "high",
+        B: document.getElementById("optEffortClassB")?.value || "medium",
+        C: document.getElementById("optEffortClassC")?.value || "low",
+      };
+      const auto_demote_by_lineage = Boolean(document.getElementById("optAutoDemoteLineage")?.checked);
+      const auto_demote_by_age_months = Number(document.getElementById("optAutoDemoteAge")?.value ?? 6);
       const family_order = parseListInput(document.getElementById("optFamilyOrder")?.value || "");
       const defProd = document.getElementById("optDefProdClass")?.value || "A";
       const defVer = document.getElementById("optDefVerClass")?.value || "A";
-      const patch = { classes, family_order };
+      const patch = {
+        classes,
+        class_default_efforts,
+        model_release_dates,
+        archived_models: [...archivedSet],
+        pinned_model_classes: [...pinnedSet],
+        auto_demote_by_lineage,
+        auto_demote_by_age_months,
+        family_order,
+      };
       if (!projKey || defProd !== globalResolved.default_producer_class || sources.default_producer_class === "project") patch.default_producer_class = defProd;
       if (!projKey || defVer !== globalResolved.default_verifier_class || sources.default_verifier_class === "project") patch.default_verifier_class = defVer;
       onSaveInstanceSettings({ section: "classes", scope: settingsScope, patch });

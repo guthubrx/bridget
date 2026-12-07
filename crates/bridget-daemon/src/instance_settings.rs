@@ -37,6 +37,9 @@ pub const ALLOWED_ENTITY_ICONS: &[&str] = &[
     "sparkles", "folder",
 ];
 
+pub const ALLOWED_CLASS_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const EFFORT_LADDER: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+
 static SETTINGS_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 struct CachedSettings {
@@ -108,6 +111,276 @@ fn default_max_file_bytes() -> Option<u64> {
 
 fn default_min_occurrences() -> u32 {
     3
+}
+
+fn default_auto_demote_age_months() -> u16 {
+    6
+}
+
+pub fn default_class_efforts() -> BTreeMap<CapabilityClass, String> {
+    let mut m = BTreeMap::new();
+    m.insert(CapabilityClass::S, "xhigh".into());
+    m.insert(CapabilityClass::A, "high".into());
+    m.insert(CapabilityClass::B, "medium".into());
+    m.insert(CapabilityClass::C, "low".into());
+    m
+}
+
+pub fn is_valid_year_month(raw: &str) -> bool {
+    let b = raw.trim().as_bytes();
+    if b.len() != 7 || b[4] != b'-' {
+        return false;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit) || !b[5..7].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let year: u32 = raw.trim()[0..4].parse().unwrap_or(0);
+    let month: u32 = raw.trim()[5..7].parse().unwrap_or(0);
+    (2020..=2099).contains(&year) && (1..=12).contains(&month)
+}
+
+pub fn parse_year_month_index(ym: &str) -> Option<i32> {
+    let s = ym.trim();
+    if !is_valid_year_month(s) {
+        return None;
+    }
+    let y: i32 = s[0..4].parse().ok()?;
+    let m: i32 = s[5..7].parse().ok()?;
+    Some(y * 12 + (m - 1))
+}
+
+pub fn unix_ts_to_year_month(ts: i64) -> Option<String> {
+    if ts <= 1_577_836_800 {
+        return None;
+    }
+    // Conversion civile UTC (algorithme de Howard Hinnant, O(1), sans dependance externe).
+    let days = ts.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    if !(2020..=2099).contains(&y) {
+        return None;
+    }
+    Some(format!("{y:04}-{m:02}"))
+}
+
+/// Separe un eventuel suffixe de niveau de reflexion colle au nom du modele (ex. Antigravity
+/// `gemini-4-neon-xhigh` -> `("gemini-4-neon", Some("xhigh"))`, `claude-opus-5-5-low` ->
+/// `("claude-opus-5-5", Some("low"))`), tout en laissant intacts les vrais noms de modeles.
+pub fn split_model_effort_suffix(raw: &str) -> (String, Option<&'static str>) {
+    let lower = raw.trim().to_ascii_lowercase();
+    for (suffix, norm) in [
+        ("-xhigh", "xhigh"),
+        ("-medium", "medium"),
+        ("-ultra", "ultra"),
+        ("-high", "high"),
+        ("-low", "low"),
+        ("-max", "max"),
+    ] {
+        if let Some(prefix) = lower.strip_suffix(suffix)
+            && !prefix.is_empty()
+        {
+            return (prefix.to_string(), Some(norm));
+        }
+    }
+    (lower, None)
+}
+
+pub fn canonical_base_model(raw: &str) -> String {
+    split_model_effort_suffix(raw).0
+}
+
+pub fn is_internal_orchestrator_alias(base_model: &str) -> bool {
+    let b = base_model.trim().to_ascii_lowercase();
+    b == "gemini-pro-orchestrator" || b.starts_with("gemini-pro-orchestrator-")
+}
+
+/// Choisit le niveau de reflexion supporte le plus proche de `desired` (en privilegiant le meme
+/// niveau, sinon le niveau immediatement inferieur disponible, sinon le niveau superieur le plus proche).
+pub fn pick_closest_supported_effort(desired: &str, supported: &[String]) -> Option<String> {
+    if supported.is_empty() {
+        return None;
+    }
+    let desired_norm = desired.trim().to_ascii_lowercase();
+    if let Some(exact) = supported
+        .iter()
+        .find(|s| s.trim().eq_ignore_ascii_case(&desired_norm))
+    {
+        return Some(exact.trim().to_ascii_lowercase());
+    }
+    let target_idx = EFFORT_LADDER
+        .iter()
+        .position(|e| *e == desired_norm)
+        .unwrap_or(2);
+    for idx in (0..target_idx).rev() {
+        let cand = EFFORT_LADDER[idx];
+        if let Some(found) = supported
+            .iter()
+            .find(|s| s.trim().eq_ignore_ascii_case(cand))
+        {
+            return Some(found.trim().to_ascii_lowercase());
+        }
+    }
+    for cand in EFFORT_LADDER.iter().skip(target_idx + 1) {
+        if let Some(found) = supported
+            .iter()
+            .find(|s| s.trim().eq_ignore_ascii_case(cand))
+        {
+            return Some(found.trim().to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn parse_ver_pair(seg: &str) -> Option<(u32, u32)> {
+    if let Some((maj, min)) = seg.split_once('.') {
+        let a: u32 = maj.parse().ok()?;
+        let b: u32 = min.parse().ok()?;
+        Some((a, b))
+    } else {
+        let a: u32 = seg.parse().ok()?;
+        Some((a, 0))
+    }
+}
+
+/// Extrait `(lignee, (majeur, mineur))` depuis un identifiant de modele de base canonique.
+/// Exemples :
+/// - `gpt-6.2-sol` -> `Some(("gpt-sol", (6, 2)))`
+/// - `claude-opus-5-5` -> `Some(("claude-opus", (5, 5)))`
+/// - `claude-opus-5` -> `Some(("claude-opus", (5, 0)))`
+/// - `gemini-4-neon` -> `Some(("gemini-neon", (4, 0)))`
+/// - `composer-2.5` -> `Some(("composer", (2, 5)))`
+pub fn parse_model_lineage_version(base_model: &str) -> Option<(String, (u32, u32))> {
+    let b = canonical_base_model(base_model);
+    if b.is_empty() || b == "auto" || is_internal_orchestrator_alias(&b) {
+        return None;
+    }
+    if let Some(rest) = b.strip_prefix("gpt-") {
+        if let Some((ver_str, tier)) = rest.split_once('-')
+            && let Some(ver) = parse_ver_pair(ver_str)
+            && !tier.is_empty()
+        {
+            return Some((format!("gpt-{tier}"), ver));
+        }
+        if let Some(ver) = parse_ver_pair(rest) {
+            return Some(("gpt".into(), ver));
+        }
+    }
+    if let Some(rest) = b.strip_prefix("claude-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() >= 2 && parts[0].chars().all(|c| c.is_ascii_alphabetic()) {
+            let tier = parts[0];
+            if parts.len() == 2
+                && let Some(ver) = parse_ver_pair(parts[1])
+            {
+                return Some((format!("claude-{tier}"), ver));
+            }
+            if parts.len() == 3
+                && let (Ok(maj), Ok(min)) = (parts[1].parse::<u32>(), parts[2].parse::<u32>())
+                && min < 100
+            {
+                return Some((format!("claude-{tier}"), (maj, min)));
+            }
+        }
+    }
+    if let Some(rest) = b.strip_prefix("gemini-")
+        && let Some((ver_str, tier)) = rest.split_once('-')
+        && let Some(ver) = parse_ver_pair(ver_str)
+        && !tier.is_empty()
+    {
+        return Some((format!("gemini-{tier}"), ver));
+    }
+    if let Some((prefix, ver_str)) = b.rsplit_once('-')
+        && !prefix.is_empty()
+        && let Some(ver) = parse_ver_pair(ver_str)
+    {
+        return Some((prefix.to_string(), ver));
+    }
+    None
+}
+
+/// Referentiel factuel initial des mois de sortie (`AAAA-MM`) pour les modeles historiques
+/// deja presents avant l'horodatage `observed_at` de la decouverte automatique.
+pub fn known_model_release_month(base_model: &str) -> Option<&'static str> {
+    let b = canonical_base_model(base_model);
+    match b.as_str() {
+        "gemini-3.8-flash" | "composer-1" => Some("2026-02"),
+        "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => Some("2026-03"),
+        "claude-opus-5" => Some("2026-06"),
+        "gpt-6-sol" | "gpt-6-astra" | "gpt-6-luna" => Some("2026-08"),
+        "gpt-6.1-sol"
+        | "gpt-6.1-terra"
+        | "claude-opus-5-5"
+        | "claude-sonnet-5-5"
+        | "claude-haiku-5-5" => Some("2026-10"),
+        "claude-fable-5-2"
+        | "gpt-6.2-sol"
+        | "gpt-6.2-astra"
+        | "gemini-4-neon"
+        | "gemini-4-carbon"
+        | "gemini-4-hydrogen"
+        | "gemini-4-argon"
+        | "gpt-oss-120b"
+        | "composer-2.5"
+        | "glm-5.4" => Some("2026-11"),
+        _ => None,
+    }
+}
+
+fn step_down_class(class: CapabilityClass, steps: u32) -> Option<CapabilityClass> {
+    let idx: i32 = match class {
+        CapabilityClass::S => 0,
+        CapabilityClass::A => 1,
+        CapabilityClass::B => 2,
+        CapabilityClass::C => 3,
+    };
+    match idx + (steps as i32) {
+        0 => Some(CapabilityClass::S),
+        1 => Some(CapabilityClass::A),
+        2 => Some(CapabilityClass::B),
+        3 => Some(CapabilityClass::C),
+        _ => None,
+    }
+}
+
+fn class_severity_index(class: CapabilityClass) -> u8 {
+    match class {
+        CapabilityClass::S => 0,
+        CapabilityClass::A => 1,
+        CapabilityClass::B => 2,
+        CapabilityClass::C => 3,
+    }
+}
+
+fn natural_lineage_nominal_class(base_model: &str) -> Option<CapabilityClass> {
+    let b = canonical_base_model(base_model);
+    if b.contains("opus")
+        || b.contains("fable")
+        || b.contains("astra")
+        || b.contains("gemini-4-neon")
+    {
+        Some(CapabilityClass::S)
+    } else if b.contains("haiku")
+        || b.contains("luna")
+        || b.contains("hydrogen")
+        || b.contains("flash")
+    {
+        Some(CapabilityClass::C)
+    } else if b.contains("terra") || b.starts_with("glm-") {
+        Some(CapabilityClass::B)
+    } else if b.contains("sonnet") || b.contains("-sol") || b.contains("carbon") || b.starts_with("composer-") {
+        Some(CapabilityClass::A)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,11 +712,42 @@ pub struct ResolvedOrchestrationSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModelInput {
+    pub engine: String,
+    pub model: String,
+    #[serde(default)]
+    pub supported_efforts: Vec<String>,
+    #[serde(default)]
+    pub observed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredModelClassification {
     pub model: String,
     pub engines: Vec<String>,
+    #[serde(default)]
+    pub supported_efforts: Vec<String>,
+    pub nominal_class: CapabilityClass,
     pub effective_class: CapabilityClass,
     pub unclassified: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub manually_archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub release_date_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<String>,
+    #[serde(default)]
+    pub generations_behind: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_months: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demotion_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,6 +758,18 @@ pub struct InstanceSettings {
     pub console_accent_color: String,
     #[serde(default)]
     pub classes: BTreeMap<CapabilityClass, Vec<String>>,
+    #[serde(default = "default_class_efforts")]
+    pub class_default_efforts: BTreeMap<CapabilityClass, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_release_dates: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub archived_models: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pinned_model_classes: BTreeSet<String>,
+    #[serde(default = "default_true")]
+    pub auto_demote_by_lineage: bool,
+    #[serde(default = "default_auto_demote_age_months")]
+    pub auto_demote_by_age_months: u16,
     #[serde(default)]
     pub family_order: Vec<String>,
     #[serde(default)]
@@ -480,6 +796,12 @@ impl InstanceSettings {
             version: SETTINGS_SCHEMA_VERSION,
             console_accent_color: default_accent_color(),
             classes: BTreeMap::new(),
+            class_default_efforts: default_class_efforts(),
+            model_release_dates: BTreeMap::new(),
+            archived_models: BTreeSet::new(),
+            pinned_model_classes: BTreeSet::new(),
+            auto_demote_by_lineage: true,
+            auto_demote_by_age_months: default_auto_demote_age_months(),
             family_order: Vec::new(),
             global: ScopedOrchestrationSettings::factory_defaults(),
             project_identities: BTreeMap::new(),
@@ -487,6 +809,139 @@ impl InstanceSettings {
             projects: BTreeMap::new(),
             introspection: IntrospectionConfig::default(),
         }
+    }
+
+    pub fn desired_effort_for_class(&self, class: CapabilityClass) -> &str {
+        if let Some(eff) = self.class_default_efforts.get(&class) {
+            let trimmed = eff.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        match class {
+            CapabilityClass::S => "xhigh",
+            CapabilityClass::A => "high",
+            CapabilityClass::B => "medium",
+            CapabilityClass::C => "low",
+        }
+    }
+
+    /// Normalise sur place les identifiants de modeles en modeles de base canoniques
+    /// (fusionnant les anciennes variantes suffixees `-xhigh/-high/-medium/-low`, retirant
+    /// les alias internes d'orchestration et garantissant qu'un modele n'appartient qu'a une
+    /// seule classe ou a `archived_models`).
+    pub fn normalize_in_place(&mut self) {
+        let defaults = default_class_efforts();
+        let mut clean_efforts = BTreeMap::new();
+        for cls in CapabilityClass::ALL {
+            let val = self
+                .class_default_efforts
+                .get(&cls)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| defaults[&cls].clone());
+            clean_efforts.insert(cls, val);
+        }
+        self.class_default_efforts = clean_efforts;
+
+        let mut clean_dates = BTreeMap::new();
+        for (k, v) in &self.model_release_dates {
+            let base = canonical_base_model(k);
+            let ym = v.trim();
+            if !base.is_empty() && !is_internal_orchestrator_alias(&base) && !ym.is_empty() {
+                clean_dates.insert(base, ym.to_string());
+            }
+        }
+        self.model_release_dates = clean_dates;
+
+        self.archived_models = self
+            .archived_models
+            .iter()
+            .map(|m| canonical_base_model(m))
+            .filter(|b| !b.is_empty() && !is_internal_orchestrator_alias(b))
+            .collect();
+
+        self.pinned_model_classes = self
+            .pinned_model_classes
+            .iter()
+            .map(|m| canonical_base_model(m))
+            .filter(|b| {
+                !b.is_empty()
+                    && !is_internal_orchestrator_alias(b)
+                    && !self.archived_models.contains(b)
+            })
+            .collect();
+
+        // Determiner la classe proprietaire unique de chaque modele de base :
+        // 1. Si le modele de base non suffixe est deja present, sa premiere classe gagne.
+        // 2. Sinon (anciennes variantes suffixees eclatees entre classes), la classe majoritaire
+        //    gagne ; en cas d'egalite entre plusieurs classes (ex. -high en S, -medium en A, -low en C),
+        //    la classe nominale naturelle de la lignee departage si elle figure parmi les ex-aequo.
+        let mut explicit_unsuffixed: BTreeMap<String, CapabilityClass> = BTreeMap::new();
+        let mut counts_by_base: BTreeMap<String, BTreeMap<CapabilityClass, usize>> = BTreeMap::new();
+        for cls in CapabilityClass::ALL {
+            if let Some(list) = self.classes.get(&cls) {
+                for raw in list {
+                    let (base, suf) = split_model_effort_suffix(raw);
+                    if base.is_empty()
+                        || is_internal_orchestrator_alias(&base)
+                        || self.archived_models.contains(&base)
+                    {
+                        continue;
+                    }
+                    if suf.is_none() {
+                        explicit_unsuffixed.entry(base.clone()).or_insert(cls);
+                    }
+                    *counts_by_base
+                        .entry(base)
+                        .or_default()
+                        .entry(cls)
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut owner_class: BTreeMap<String, CapabilityClass> = BTreeMap::new();
+        for (base, per_cls) in counts_by_base {
+            if let Some(&cls) = explicit_unsuffixed.get(&base) {
+                owner_class.insert(base, cls);
+                continue;
+            }
+            let max_cnt = per_cls.values().copied().max().unwrap_or(0);
+            let tied: Vec<CapabilityClass> = CapabilityClass::ALL
+                .into_iter()
+                .filter(|c| per_cls.get(c).copied().unwrap_or(0) == max_cnt)
+                .collect();
+            let chosen = if tied.len() == 1 {
+                tied[0]
+            } else if let Some(nat) = natural_lineage_nominal_class(&base)
+                && tied.contains(&nat)
+            {
+                nat
+            } else {
+                tied[0]
+            };
+            owner_class.insert(base, chosen);
+        }
+
+        let mut clean_classes: BTreeMap<CapabilityClass, Vec<String>> = BTreeMap::new();
+        for cls in CapabilityClass::ALL {
+            if let Some(list) = self.classes.get(&cls) {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                for raw in list {
+                    let base = canonical_base_model(raw);
+                    if owner_class.get(&base) == Some(&cls) && seen.insert(base.clone()) {
+                        out.push(base);
+                    }
+                }
+                if !out.is_empty() {
+                    clean_classes.insert(cls, out);
+                }
+            }
+        }
+        self.classes = clean_classes;
+        self.projects.retain(|_, ov| !ov.is_empty());
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -501,6 +956,29 @@ impl InstanceSettings {
                 "console_accent_color '{}' invalide",
                 self.console_accent_color
             ));
+        }
+        if self.auto_demote_by_age_months > 120 {
+            return Err(
+                "auto_demote_by_age_months doit etre compris entre 0 et 120 mois".into(),
+            );
+        }
+        for (cls, eff) in &self.class_default_efforts {
+            let norm = eff.trim().to_ascii_lowercase();
+            if !ALLOWED_CLASS_EFFORTS.contains(&norm.as_str()) {
+                return Err(format!(
+                    "class_default_efforts.{} ('{}') invalide (attendu low, medium, high, xhigh ou max)",
+                    cls.as_str(),
+                    eff
+                ));
+            }
+        }
+        for (model, ym) in &self.model_release_dates {
+            if model.trim().is_empty() || !is_valid_year_month(ym) {
+                return Err(format!(
+                    "model_release_dates['{}'] = '{}' invalide (attendu AAAA-MM)",
+                    model, ym
+                ));
+            }
         }
         self.global.validate()?;
         for (pid, ident) in &self.project_identities {
@@ -719,20 +1197,45 @@ impl InstanceSettings {
         }
     }
 
-    /// Classe un modele decouvert :
+    /// Classe nominale d'un modele decouvert (comparee sur son modele de base canonique) :
     /// - s'il figure explicitement dans `self.classes`, retourne `(class, false)` ;
+    /// - sinon, si sa lignee possede deja au moins un modele classe par l'utilisateur,
+    ///   herite la classe de la generation la plus recente configuree avec `unclassified = true` ;
     /// - sinon, retourne `(CapabilityClass::A, true)` (`Nouveau · A classer`), afin qu'il
     ///   soit utilisable immediatement sans recompilation tout en restant visible a classer.
     pub fn classify_model(&self, model: &str) -> (CapabilityClass, bool) {
-        let needle = model.trim().to_ascii_lowercase();
-        if needle.is_empty() {
+        let base = canonical_base_model(model);
+        if base.is_empty() {
             return (CapabilityClass::A, true);
         }
         for class in CapabilityClass::ALL {
             if let Some(list) = self.classes.get(&class)
-                && list.iter().any(|m| m.trim().eq_ignore_ascii_case(&needle))
+                && list.iter().any(|m| canonical_base_model(m) == base)
             {
                 return (class, false);
+            }
+        }
+        if let Some((target_lin, _)) = parse_model_lineage_version(&base) {
+            let mut best: Option<((u32, u32), CapabilityClass)> = None;
+            for class in CapabilityClass::ALL {
+                if let Some(list) = self.classes.get(&class) {
+                    for m in list {
+                        if let Some((lin, ver)) = parse_model_lineage_version(m)
+                            && lin == target_lin
+                            && best.is_none_or(|(bver, bcls)| {
+                                ver > bver
+                                    || (ver == bver
+                                        && class_severity_index(class)
+                                            < class_severity_index(bcls))
+                            })
+                        {
+                            best = Some((ver, class));
+                        }
+                    }
+                }
+            }
+            if let Some((_, inherited_cls)) = best {
+                return (inherited_cls, true);
             }
         }
         (CapabilityClass::A, true)
@@ -740,13 +1243,13 @@ impl InstanceSettings {
 
     /// Rang de preference d'un modele au sein de sa classe (0 = premier choix, `usize::MAX` si non classe).
     pub fn model_rank_in_class(&self, class: CapabilityClass, model: &str) -> usize {
-        let needle = model.trim().to_ascii_lowercase();
+        let base = canonical_base_model(model);
+        if base.is_empty() {
+            return usize::MAX;
+        }
         self.classes
             .get(&class)
-            .and_then(|list| {
-                list.iter()
-                    .position(|m| m.trim().eq_ignore_ascii_case(&needle))
-            })
+            .and_then(|list| list.iter().position(|m| canonical_base_model(m) == base))
             .unwrap_or(usize::MAX)
     }
 
@@ -766,33 +1269,315 @@ impl InstanceSettings {
         0
     }
 
-    pub fn build_discovered_catalog(
+    /// Evalue le catalogue complet des modeles de base canoniques avec fusion des variantes
+    /// de niveau de reflexion, calcul de date de sortie (`AAAA-MM`) et declassement automatique
+    /// par generation (`N-1` plafonne a `-1 classe`, `<= N-2` archive) et par age (`> N mois` archive).
+    pub fn evaluate_discovered_catalog(
         &self,
-        discovered: &[(String, String)],
+        inputs: &[DiscoveredModelInput],
+        now_ts: i64,
     ) -> Vec<DiscoveredModelClassification> {
-        let mut by_model: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (engine, model) in discovered {
-            let m = model.trim();
-            if m.is_empty() {
+        #[derive(Default)]
+        struct Acc {
+            engines: BTreeSet<String>,
+            efforts: BTreeSet<String>,
+            earliest_obs: Option<i64>,
+        }
+
+        let mut by_base: BTreeMap<String, Acc> = BTreeMap::new();
+        for inp in inputs {
+            let trimmed = inp.model.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            by_model
-                .entry(m.to_string())
-                .or_default()
-                .insert(engine.trim().to_ascii_lowercase());
+            let (base, suf_opt) = split_model_effort_suffix(trimmed);
+            if base.is_empty() || is_internal_orchestrator_alias(&base) {
+                continue;
+            }
+            let entry = by_base.entry(base).or_default();
+            let eng = inp.engine.trim().to_ascii_lowercase();
+            if !eng.is_empty() {
+                entry.engines.insert(eng);
+            }
+            if let Some(suf) = suf_opt {
+                entry.efforts.insert(suf.to_string());
+            }
+            for eff in &inp.supported_efforts {
+                let e = eff.trim().to_ascii_lowercase();
+                if !e.is_empty() {
+                    entry.efforts.insert(e);
+                }
+            }
+            if let Some(obs) = inp.observed_at.filter(|&ts| ts > 0) {
+                entry.earliest_obs = Some(entry.earliest_obs.map_or(obs, |cur| cur.min(obs)));
+            }
         }
-        by_model
+
+        // Garantir que les modeles configures ou archives manuellement restent visibles dans l'UI.
+        for list in self.classes.values() {
+            for m in list {
+                let base = canonical_base_model(m);
+                if !base.is_empty() && !is_internal_orchestrator_alias(&base) {
+                    by_base
+                        .entry(base)
+                        .or_default()
+                        .engines
+                        .insert("configuré".into());
+                }
+            }
+        }
+        for m in &self.archived_models {
+            let base = canonical_base_model(m);
+            if !base.is_empty() && !is_internal_orchestrator_alias(&base) {
+                by_base
+                    .entry(base)
+                    .or_default()
+                    .engines
+                    .insert("configuré".into());
+            }
+        }
+
+        let manual_arch_set: BTreeSet<String> = self
+            .archived_models
+            .iter()
+            .map(|m| canonical_base_model(m))
+            .collect();
+        let pinned_set: BTreeSet<String> = self
+            .pinned_model_classes
+            .iter()
+            .map(|m| canonical_base_model(m))
+            .filter(|b| !manual_arch_set.contains(b))
+            .collect();
+        let mut user_dates: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in &self.model_release_dates {
+            let b = canonical_base_model(k);
+            let ym = v.trim();
+            if !b.is_empty() && is_valid_year_month(ym) {
+                user_dates.insert(b, ym.to_string());
+            }
+        }
+
+        // Calculer les generations distinctes par lignee (hors modeles archives manuellement).
+        let mut lineage_versions: BTreeMap<String, BTreeSet<(u32, u32)>> = BTreeMap::new();
+        let mut lineage_top_class: BTreeMap<(String, (u32, u32)), CapabilityClass> = BTreeMap::new();
+        for base in by_base.keys() {
+            if manual_arch_set.contains(base) {
+                continue;
+            }
+            if let Some((lin, ver)) = parse_model_lineage_version(base) {
+                lineage_versions
+                    .entry(lin.clone())
+                    .or_default()
+                    .insert(ver);
+                let (nom_cls, _) = self.classify_model(base);
+                lineage_top_class
+                    .entry((lin, ver))
+                    .and_modify(|cur| {
+                        if class_severity_index(nom_cls) < class_severity_index(*cur) {
+                            *cur = nom_cls;
+                        }
+                    })
+                    .or_insert(nom_cls);
+            }
+        }
+
+        let now_ym_idx = unix_ts_to_year_month(now_ts).and_then(|ym| parse_year_month_index(&ym));
+
+        by_base
             .into_iter()
-            .map(|(model, engines)| {
-                let (effective_class, unclassified) = self.classify_model(&model);
+            .map(|(base, mut acc)| {
+                if acc.engines.len() > 1 {
+                    acc.engines.remove("configuré");
+                    acc.engines.remove("configured");
+                } else if acc.engines.remove("configured") {
+                    acc.engines.insert("configuré".into());
+                }
+
+                let mut ordered_efforts: Vec<String> = Vec::new();
+                for &known in EFFORT_LADDER {
+                    if acc.efforts.remove(known) {
+                        ordered_efforts.push(known.to_string());
+                    }
+                }
+                ordered_efforts.extend(acc.efforts);
+
+                let (release_date, release_date_source) =
+                    if let Some(ym) = user_dates.get(&base).cloned() {
+                        (Some(ym), "user".to_string())
+                    } else if let Some(ym) = known_model_release_month(&base) {
+                        (Some(ym.to_string()), "known".to_string())
+                    } else if let Some(ym) = acc.earliest_obs.and_then(unix_ts_to_year_month) {
+                        (Some(ym), "observed".to_string())
+                    } else {
+                        (None, "none".to_string())
+                    };
+
+                let age_months = match (
+                    now_ym_idx,
+                    release_date.as_deref().and_then(parse_year_month_index),
+                ) {
+                    (Some(cur_idx), Some(rel_idx)) => Some((cur_idx - rel_idx).max(0) as u32),
+                    _ => None,
+                };
+
+                let (nominal_class, unclassified) = self.classify_model(&base);
+                let manually_archived = manual_arch_set.contains(&base);
+                let pinned = pinned_set.contains(&base);
+
+                let mut lineage_opt: Option<String> = None;
+                let mut generations_behind: u32 = 0;
+                let mut leader_class = nominal_class;
+
+                if let Some((lin, ver)) = parse_model_lineage_version(&base) {
+                    if let Some(vers_asc) = lineage_versions.get(&lin) {
+                        let vers_desc: Vec<(u32, u32)> = vers_asc.iter().copied().rev().collect();
+                        if let Some(&top_ver) = vers_desc.first() {
+                            if let Some(&l_cls) = lineage_top_class.get(&(lin.clone(), top_ver)) {
+                                leader_class = l_cls;
+                            }
+                            generations_behind = vers_desc
+                                .iter()
+                                .position(|&v| v == ver)
+                                .map_or(0, |idx| idx as u32);
+                        }
+                    }
+                    lineage_opt = Some(lin);
+                }
+
+                let mut effective_class = nominal_class;
+                let mut archived = false;
+                let mut demotion_reason: Option<String> = None;
+
+                if manually_archived {
+                    archived = true;
+                    demotion_reason = Some("Archivé manuellement".into());
+                } else if !pinned {
+                    let lin_label = lineage_opt.as_deref().unwrap_or("lignée");
+                    if self.auto_demote_by_lineage && generations_behind >= 2 {
+                        archived = true;
+                        demotion_reason =
+                            Some(format!("Dépassé N-{generations_behind} ({lin_label})"));
+                    } else if self.auto_demote_by_age_months > 0
+                        && let Some(age) = age_months
+                        && age > u32::from(self.auto_demote_by_age_months)
+                    {
+                        archived = true;
+                        demotion_reason = Some(format!(
+                            "Âge {age} mois > {} mois",
+                            self.auto_demote_by_age_months
+                        ));
+                    } else if self.auto_demote_by_lineage && generations_behind == 1 {
+                        match step_down_class(leader_class, 1) {
+                            None => {
+                                archived = true;
+                                demotion_reason = Some(format!(
+                                    "Dépassé N-1 sous Classe C ({lin_label})"
+                                ));
+                            }
+                            Some(cap_cls) => {
+                                if class_severity_index(effective_class)
+                                    < class_severity_index(cap_cls)
+                                {
+                                    effective_class = cap_cls;
+                                    demotion_reason = Some(format!(
+                                        "Déclassé N-1 ({lin_label}, nominal {})",
+                                        nominal_class.as_str()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 DiscoveredModelClassification {
-                    model,
-                    engines: engines.into_iter().collect(),
+                    model: base,
+                    engines: acc.engines.into_iter().collect(),
+                    supported_efforts: ordered_efforts,
+                    nominal_class,
                     effective_class,
                     unclassified,
+                    archived,
+                    manually_archived,
+                    pinned,
+                    release_date,
+                    release_date_source,
+                    lineage: lineage_opt,
+                    generations_behind,
+                    age_months,
+                    demotion_reason,
                 }
             })
             .collect()
+    }
+
+    /// Retourne la classe effective routable pour un candidat precis `candidate_model` au sein
+    /// d'un ensemble de candidats `all_candidate_models` :
+    /// - `None` si le modele est un alias interne d'orchestration ou est archive (manuellement,
+    ///   `<= N-2` ou au-dela du plafond d'age en mois) ;
+    /// - pour les moteurs a modeles suffixes par niveau de reflexion (ex. Antigravity
+    ///   `gemini-4-neon-xhigh/-high/-medium/-low`), ne retient (`Some(cls)`) QUE la variante
+    ///   dont le suffixe correspond au niveau de reflexion souhaite pour `cls` (ou `requested_effort`).
+    pub fn effective_routable_class(
+        &self,
+        candidate_model: &str,
+        all_candidate_models: &[String],
+        requested_effort: Option<&str>,
+        now_ts: i64,
+    ) -> Option<CapabilityClass> {
+        let (base, suffix_opt) = split_model_effort_suffix(candidate_model);
+        if base.is_empty() || is_internal_orchestrator_alias(&base) {
+            return None;
+        }
+        let mut inputs: Vec<DiscoveredModelInput> = all_candidate_models
+            .iter()
+            .map(|m| DiscoveredModelInput {
+                engine: String::new(),
+                model: m.clone(),
+                supported_efforts: Vec::new(),
+                observed_at: None,
+            })
+            .collect();
+        if !all_candidate_models
+            .iter()
+            .any(|m| canonical_base_model(m) == base)
+        {
+            inputs.push(DiscoveredModelInput {
+                engine: String::new(),
+                model: candidate_model.to_string(),
+                supported_efforts: Vec::new(),
+                observed_at: None,
+            });
+        }
+        let catalog = self.evaluate_discovered_catalog(&inputs, now_ts);
+        let entry = catalog.into_iter().find(|e| e.model == base)?;
+        if entry.archived {
+            return None;
+        }
+        let cls = entry.effective_class;
+        if let Some(suf) = suffix_opt {
+            let mut sibling_suffixes: Vec<String> = Vec::new();
+            for m in all_candidate_models {
+                let (m_base, m_suf) = split_model_effort_suffix(m);
+                if m_base == base
+                    && let Some(ms) = m_suf
+                    && !sibling_suffixes.iter().any(|x| x == ms)
+                {
+                    sibling_suffixes.push(ms.to_string());
+                }
+            }
+            if !sibling_suffixes.is_empty() {
+                let desired = requested_effort
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.desired_effort_for_class(cls));
+                if let Some(best_suf) = pick_closest_supported_effort(desired, &sibling_suffixes)
+                    && !suf.eq_ignore_ascii_case(&best_suf)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(cls)
     }
 }
 
@@ -838,15 +1623,7 @@ fn load_settings_from_path_unchecked(path: &Path) -> Result<(InstanceSettings, b
     }
     let mut parsed: InstanceSettings = serde_json::from_value(val)
         .map_err(|e| format!("decodage settings '{}' impossible : {e}", path.display()))?;
-    // Dedupliquer proprement chaque classe en preservant l'ordre de preference.
-    for list in parsed.classes.values_mut() {
-        let mut seen = BTreeSet::new();
-        list.retain(|m| {
-            let key = m.trim().to_ascii_lowercase();
-            !key.is_empty() && seen.insert(key)
-        });
-    }
-    parsed.projects.retain(|_, ov| !ov.is_empty());
+    parsed.normalize_in_place();
     Ok((parsed, true))
 }
 
@@ -883,7 +1660,7 @@ fn save_settings_to_path_locked(path: &Path, settings: &InstanceSettings) -> Res
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let mut clean = settings.clone();
-    clean.projects.retain(|_, ov| !ov.is_empty());
+    clean.normalize_in_place();
     let serialized = serde_json::to_string_pretty(&clean)
         .map_err(|e| format!("serialisation settings impossible : {e}"))?;
     let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
@@ -1006,6 +1783,33 @@ fn apply_section_mutation_in_memory(
                 current.classes = serde_json::from_value(cls.clone())
                     .map_err(|e| format!("classes invalide : {e}"))?;
             }
+            if let Some(effs) = src.get("class_default_efforts") {
+                current.class_default_efforts = serde_json::from_value(effs.clone())
+                    .map_err(|e| format!("class_default_efforts invalide : {e}"))?;
+            }
+            if let Some(dates) = src.get("model_release_dates") {
+                current.model_release_dates = serde_json::from_value(dates.clone())
+                    .map_err(|e| format!("model_release_dates invalide : {e}"))?;
+            }
+            if let Some(arch) = src.get("archived_models") {
+                current.archived_models = serde_json::from_value(arch.clone())
+                    .map_err(|e| format!("archived_models invalide : {e}"))?;
+            }
+            if let Some(pins) = src.get("pinned_model_classes") {
+                current.pinned_model_classes = serde_json::from_value(pins.clone())
+                    .map_err(|e| format!("pinned_model_classes invalide : {e}"))?;
+            }
+            if let Some(auto_lin) = src.get("auto_demote_by_lineage").and_then(Value::as_bool) {
+                current.auto_demote_by_lineage = auto_lin;
+            }
+            if let Some(auto_age) = src.get("auto_demote_by_age_months").and_then(Value::as_u64) {
+                if auto_age > 120 {
+                    return Err(
+                        "auto_demote_by_age_months doit etre compris entre 0 et 120 mois".into(),
+                    );
+                }
+                current.auto_demote_by_age_months = auto_age as u16;
+            }
             if let Some(fam) = src.get("family_order") {
                 current.family_order = serde_json::from_value(fam.clone())
                     .map_err(|e| format!("family_order invalide : {e}"))?;
@@ -1036,6 +1840,7 @@ fn apply_section_mutation_in_memory(
                     }
                 }
             }
+            current.normalize_in_place();
         }
         "quotas_cache" | "guards_git" => {
             let scope = payload
@@ -1081,11 +1886,12 @@ fn apply_section_mutation_in_memory(
             }
         }
         "full_restore" => {
-            let restored: InstanceSettings = payload
+            let mut restored: InstanceSettings = payload
                 .get("settings")
                 .cloned()
                 .ok_or_else(|| "settings requis pour full_restore".to_string())
                 .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))?;
+            restored.normalize_in_place();
             *current = restored;
         }
         other => return Err(format!("section settings inconnue : '{other}'")),
@@ -1552,5 +2358,228 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec326_lot5_base_models_efforts_release_dates_and_lineage_demotion() {
+        let mut s: InstanceSettings = serde_json::from_value(json!({
+            "version": 1,
+            "classes": {
+                "S": [
+                    "claude-fable-5-2",
+                    "gemini-4-neon-xhigh",
+                    "gemini-4-neon-high",
+                    "gpt-6.2-astra",
+                    "claude-opus-5-5",
+                    "gemini-4-carbon-high"
+                ],
+                "A": [
+                    "gpt-6.2-sol",
+                    "claude-sonnet-5-5",
+                    "gemini-4-neon-medium",
+                    "gemini-4-carbon-medium",
+                    "composer-2.5"
+                ],
+                "B": ["glm-5.4", "auto", "gpt-6.1-sol"],
+                "C": ["claude-haiku-5-5", "gpt-6-luna", "gemini-4-hydrogen-low", "gemini-4-carbon-low"]
+            }
+        }))
+        .unwrap();
+        s.normalize_in_place();
+
+        // 1. Normalisation canonique : un seul modele de base par ligne, sans doublon entre classes.
+        assert_eq!(
+            s.classes[&CapabilityClass::S],
+            vec![
+                "claude-fable-5-2",
+                "gemini-4-neon",
+                "gpt-6.2-astra",
+                "claude-opus-5-5"
+            ]
+        );
+        assert_eq!(
+            s.classes[&CapabilityClass::A],
+            vec![
+                "gpt-6.2-sol",
+                "claude-sonnet-5-5",
+                "gemini-4-carbon",
+                "composer-2.5"
+            ]
+        );
+        assert_eq!(
+            s.classes[&CapabilityClass::C],
+            vec!["claude-haiku-5-5", "gpt-6-luna", "gemini-4-hydrogen"]
+        );
+
+        // 2. Niveaux de reflexion par defaut par classe : S=xhigh, A=high, B=medium, C=low.
+        assert_eq!(s.desired_effort_for_class(CapabilityClass::S), "xhigh");
+        assert_eq!(s.desired_effort_for_class(CapabilityClass::A), "high");
+        assert_eq!(s.desired_effort_for_class(CapabilityClass::B), "medium");
+        assert_eq!(s.desired_effort_for_class(CapabilityClass::C), "low");
+
+        // 3. Evaluation catalogue en decembre 2026 (2026-12-07 UTC = 1_796_660_000).
+        let now_dec_2026: i64 = 1_796_660_000;
+        let inputs = vec![
+            DiscoveredModelInput {
+                engine: "claude".into(),
+                model: "claude-opus-5-5".into(),
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                ],
+                observed_at: Some(1_796_176_516),
+            },
+            DiscoveredModelInput {
+                engine: "antigravity".into(),
+                model: "claude-opus-5-5-low".into(),
+                supported_efforts: vec![],
+                observed_at: Some(1_795_255_568),
+            },
+            DiscoveredModelInput {
+                engine: "antigravity".into(),
+                model: "claude-opus-5-5-medium".into(),
+                supported_efforts: vec![],
+                observed_at: Some(1_795_255_568),
+            },
+            DiscoveredModelInput {
+                engine: "antigravity".into(),
+                model: "claude-opus-5-5-high".into(),
+                supported_efforts: vec![],
+                observed_at: None,
+            },
+            DiscoveredModelInput {
+                engine: "claude".into(),
+                model: "claude-opus-5".into(),
+                supported_efforts: vec![],
+                observed_at: None,
+            },
+            DiscoveredModelInput {
+                engine: "antigravity".into(),
+                model: "gemini-4-neon-xhigh".into(),
+                supported_efforts: vec![],
+                observed_at: Some(1_795_255_568),
+            },
+            DiscoveredModelInput {
+                engine: "antigravity".into(),
+                model: "gemini-4-neon-low".into(),
+                supported_efforts: vec![],
+                observed_at: Some(1_795_255_568),
+            },
+            DiscoveredModelInput {
+                engine: "antigravity".into(),
+                model: "gemini-pro-orchestrator-neon".into(),
+                supported_efforts: vec![],
+                observed_at: Some(1_795_255_568),
+            },
+            DiscoveredModelInput {
+                engine: "codex".into(),
+                model: "gpt-6.2-sol".into(),
+                supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                observed_at: Some(1_795_950_305),
+            },
+            DiscoveredModelInput {
+                engine: "codex".into(),
+                model: "gpt-6.1-sol".into(),
+                supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                observed_at: Some(1_792_053_123),
+            },
+            DiscoveredModelInput {
+                engine: "codex".into(),
+                model: "gpt-6-sol".into(),
+                supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                observed_at: Some(1_792_053_123),
+            },
+            DiscoveredModelInput {
+                engine: "codex".into(),
+                model: "gpt-5.6-sol".into(),
+                supported_efforts: vec!["low".into(), "medium".into()],
+                observed_at: Some(1_792_053_123),
+            },
+            DiscoveredModelInput {
+                engine: "cursor".into(),
+                model: "composer-1".into(),
+                supported_efforts: vec![],
+                observed_at: None,
+            },
+        ];
+
+        let cat = s.evaluate_discovered_catalog(&inputs, now_dec_2026);
+        let find = |name: &str| cat.iter().find(|e| e.model == name).unwrap();
+
+        // Alias interne exclu :
+        assert!(cat.iter().all(|e| !e.model.contains("orchestrator")));
+
+        // Fusion multi-fournisseurs d'un meme modele de base :
+        let opus55 = find("claude-opus-5-5");
+        assert_eq!(opus55.engines, vec!["antigravity", "claude"]);
+        assert_eq!(opus55.effective_class, CapabilityClass::S);
+        assert!(!opus55.archived);
+        assert_eq!(opus55.release_date.as_deref(), Some("2026-10"));
+
+        // Generation N-1 (claude-opus-5 sous claude-opus-5-5 en S) -> declassee en A :
+        let opus5 = find("claude-opus-5");
+        assert_eq!(opus5.nominal_class, CapabilityClass::S);
+        assert_eq!(opus5.effective_class, CapabilityClass::A);
+        assert_eq!(opus5.generations_behind, 1);
+        assert!(!opus5.archived);
+
+        // Generation N-1 deja placee en B sous N en A (gpt-6.1-sol sous gpt-6.2-sol) -> reste en B sans double penalite :
+        let sol61 = find("gpt-6.1-sol");
+        assert_eq!(sol61.effective_class, CapabilityClass::B);
+        assert!(!sol61.archived);
+
+        // Generation <= N-2 (gpt-6-sol, gpt-5.6-sol) et age > 6 mois (composer-1, 2026-02) -> archives :
+        assert!(find("gpt-6-sol").archived);
+        assert!(find("gpt-5.6-sol").archived);
+        assert!(find("composer-1").archived);
+
+        // 4. Routage effectif des variantes suffixees Antigravity :
+        let all_cands: Vec<String> = inputs.iter().map(|i| i.model.clone()).collect();
+        // Pour gemini-4-neon (Classe S, effort xhigh), SEUL `-xhigh` matche S ; `-low` est rejete partout !
+        assert_eq!(
+            s.effective_routable_class("gemini-4-neon-xhigh", &all_cands, None, now_dec_2026),
+            Some(CapabilityClass::S)
+        );
+        assert_eq!(
+            s.effective_routable_class("gemini-4-neon-low", &all_cands, None, now_dec_2026),
+            None
+        );
+        // Pour claude-opus-5-5 sur Antigravity (ou seules -low/-medium/-high existent), `-high` est le plus proche de `xhigh` :
+        assert_eq!(
+            s.effective_routable_class("claude-opus-5-5-high", &all_cands, None, now_dec_2026),
+            Some(CapabilityClass::S)
+        );
+        assert_eq!(
+            s.effective_routable_class("claude-opus-5-5-low", &all_cands, None, now_dec_2026),
+            None
+        );
+        // Modele archive ou alias orchestrator -> non routable (`None`) :
+        assert_eq!(
+            s.effective_routable_class("gpt-6-sol", &all_cands, None, now_dec_2026),
+            None
+        );
+        assert_eq!(
+            s.effective_routable_class(
+                "gemini-pro-orchestrator-neon",
+                &all_cands,
+                None,
+                now_dec_2026
+            ),
+            None
+        );
+
+        // 5. Epinglage utilisateur (`pinned_model_classes`) -> maintien force de la classe nominale :
+        s.classes
+            .get_mut(&CapabilityClass::C)
+            .unwrap()
+            .push("composer-1".into());
+        s.pinned_model_classes.insert("composer-1".into());
+        assert_eq!(
+            s.effective_routable_class("composer-1", &all_cands, None, now_dec_2026),
+            Some(CapabilityClass::C)
+        );
     }
 }

@@ -212,42 +212,95 @@ fn routing_admission_plan(
         connection_id: request.connection_id.clone(),
         effort: request.effort.clone(),
     };
-    let mut candidates = registry
+    let mut annotated_candidates = registry
         .select_routing_candidates(coordinator_machine_id, &filters)?
         .into_iter()
         .map(|selection| {
             let mut candidate = selection.candidate;
+            let imposed = selection.imposed_effort.is_some();
             if let Some(effort) = selection.imposed_effort {
                 // Le catalogue reste complet. Le snapshot de cette demande
                 // ferme l'effort imposé avant l'un ou l'autre décideur.
                 candidate.supported_efforts = vec![effort.clone()];
                 candidate.default_effort = Some(effort);
             }
-            candidate
+            (candidate, imposed)
         })
         .collect::<Vec<_>>();
-    if filters.model.is_none()
-        && let Some(target_class) = request.tier
-    {
+    if filters.model.is_none() {
         let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
-        let filtered: Vec<_> = candidates
+        let has_settings = from_file || !settings.classes.is_empty();
+        let now = unix_timestamp();
+        let all_models: Vec<String> = annotated_candidates
             .iter()
-            .filter(|cand| {
-                effective_capability_class_for_model(&settings, from_file, &cand.model).0
-                    == target_class
-            })
-            .cloned()
+            .map(|(c, _)| c.model.clone())
             .collect();
-        if !filtered.is_empty() || from_file || !settings.classes.is_empty() {
-            if filtered.is_empty() {
-                return Err(format!(
-                    "routing_candidate_unavailable:catalogue_axis_tier:{}",
-                    target_class.as_str()
-                ));
+        if let Some(target_class) = request.tier {
+            let mut filtered: Vec<_> = annotated_candidates
+                .iter()
+                .filter(|(cand, _)| {
+                    effective_routable_class_for_model(
+                        &settings,
+                        from_file,
+                        &cand.model,
+                        &all_models,
+                        filters.effort.as_deref(),
+                        now,
+                    ) == Some(target_class)
+                })
+                .cloned()
+                .collect();
+            if !filtered.is_empty() || has_settings {
+                if filtered.is_empty() {
+                    return Err(format!(
+                        "routing_candidate_unavailable:catalogue_axis_tier:{}",
+                        target_class.as_str()
+                    ));
+                }
+                if has_settings && filters.effort.is_none() {
+                    let desired_eff = settings.desired_effort_for_class(target_class);
+                    for (cand, imposed) in &mut filtered {
+                        if !*imposed
+                            && !cand.supported_efforts.is_empty()
+                            && let Some(best_eff) =
+                                crate::instance_settings::pick_closest_supported_effort(
+                                    desired_eff,
+                                    &cand.supported_efforts,
+                                )
+                        {
+                            cand.default_effort = Some(best_eff);
+                        }
+                    }
+                }
+                annotated_candidates = filtered;
             }
-            candidates = filtered;
+        } else if has_settings && !annotated_candidates.is_empty() {
+            // Sans `tier` ni `model` explicites, écarter les alias internes d'orchestration et
+            // les modèles archivés s'il existe au moins un modèle actif routable.
+            let active_only: Vec<_> = annotated_candidates
+                .iter()
+                .filter(|(cand, _)| {
+                    effective_routable_class_for_model(
+                        &settings,
+                        from_file,
+                        &cand.model,
+                        &all_models,
+                        filters.effort.as_deref(),
+                        now,
+                    )
+                    .is_some()
+                })
+                .cloned()
+                .collect();
+            if !active_only.is_empty() {
+                annotated_candidates = active_only;
+            }
         }
     }
+    let candidates = annotated_candidates
+        .into_iter()
+        .map(|(cand, _)| cand)
+        .collect::<Vec<_>>();
     if candidates.is_empty() {
         if filters.effort.is_some() {
             let mut without_effort = filters.clone();
@@ -3005,6 +3058,12 @@ fn suggest_available_quota_alternatives_for_class(
         ),
     > = BTreeMap::new();
 
+    let all_catalog_models: Vec<String> = policy
+        .model_catalog
+        .values()
+        .flat_map(|list| list.iter().map(|m| m.model.clone()))
+        .collect();
+
     for conn in &policy.connections {
         if !conn.enabled {
             continue;
@@ -3052,12 +3111,20 @@ fn suggest_available_quota_alternatives_for_class(
                     continue;
                 }
             }
-            if let Some(req_cls) = required_class {
-                let (cand_cls, _) =
-                    effective_capability_class_for_model(&settings, from_file, &m.model);
-                if cand_cls != req_cls {
-                    continue;
-                }
+            let Some(cand_cls) = effective_routable_class_for_model(
+                &settings,
+                from_file,
+                &m.model,
+                &all_catalog_models,
+                None,
+                now,
+            ) else {
+                continue;
+            };
+            if let Some(req_cls) = required_class
+                && cand_cls != req_cls
+            {
+                continue;
             }
             let cached = crate::usage_quotas::routing_quota_from_cache_for_model_at(
                 &cache_path,
@@ -21630,6 +21697,30 @@ pub(super) fn effective_capability_class_for_model(
     }
 }
 
+pub(super) fn effective_routable_class_for_model(
+    settings: &crate::instance_settings::InstanceSettings,
+    from_file: bool,
+    candidate_model: &str,
+    all_candidate_models: &[String],
+    requested_effort: Option<&str>,
+    now_ts: i64,
+) -> Option<bridget_transport::protocol::CapabilityClass> {
+    let base = crate::instance_settings::canonical_base_model(candidate_model);
+    if base.is_empty() || crate::instance_settings::is_internal_orchestrator_alias(&base) {
+        return None;
+    }
+    if from_file || !settings.classes.is_empty() {
+        settings.effective_routable_class(
+            candidate_model,
+            all_candidate_models,
+            requested_effort,
+            now_ts,
+        )
+    } else {
+        Some(neutral_factory_model_class(candidate_model))
+    }
+}
+
 pub(super) fn classify_catalog_model_tier(
     model: &str,
 ) -> bridget_transport::protocol::GraphModelTier {
@@ -21664,12 +21755,16 @@ pub(super) fn resolve_capability_class_excluding_pub(
             delegation.machine_id = pin.machine_id.clone();
         }
     }
-    let desired_effort = target_class.default_effort();
     if let Some(ref existing_model) = delegation.model {
         let fam = effective_engine_family(delegation.engine.as_deref(), Some(existing_model));
         return fam.is_empty() || !excluded_families.contains(&fam);
     }
     let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+    let desired_effort = if from_file || !settings.classes.is_empty() {
+        settings.desired_effort_for_class(target_class).to_string()
+    } else {
+        target_class.default_effort().to_string()
+    };
     let now = unix_timestamp();
     let imposed_family = delegation
         .engine
@@ -21685,6 +21780,11 @@ pub(super) fn resolve_capability_class_excluding_pub(
     if let Some(routing_list) = st.registry.routing_candidates()
         && !routing_list.is_empty()
     {
+        let all_models: Vec<String> = routing_list
+            .iter()
+            .filter(|rc| rc.enabled)
+            .map(|rc| rc.model.clone())
+            .collect();
         let sign_in_req =
             super::native_provider_catalogue::sign_in_required_connections(st, &st.registry);
         let unannounced =
@@ -21711,8 +21811,14 @@ pub(super) fn resolve_capability_class_excluding_pub(
             if !eff_fam.is_empty() && excluded_families.contains(&eff_fam) {
                 continue;
             }
-            if effective_capability_class_for_model(&settings, from_file, &rc.model).0
-                != target_class
+            if effective_routable_class_for_model(
+                &settings,
+                from_file,
+                &rc.model,
+                &all_models,
+                delegation.effort.as_deref(),
+                now,
+            ) != Some(target_class)
             {
                 continue;
             }
@@ -21748,9 +21854,26 @@ pub(super) fn resolve_capability_class_excluding_pub(
             ));
         }
     } else {
-        if target_machine.is_none_or(|m| m == st.host)
-            && let Ok(defs) = st.registry.resolved_definitions()
-        {
+        let resolved_defs = if target_machine.is_none_or(|m| m == st.host) {
+            st.registry.resolved_definitions().ok()
+        } else {
+            None
+        };
+        let mut all_models: Vec<String> = Vec::new();
+        if let Some(ref defs) = resolved_defs {
+            for (_, def) in defs {
+                all_models.extend(def.capabilities.models.keys().cloned());
+            }
+        }
+        for (machine_id, worker) in &st.remote_workers {
+            if target_machine.is_some_and(|req_m| req_m != machine_id) {
+                continue;
+            }
+            for cat in worker.catalogues.values() {
+                all_models.extend(cat.value.models.iter().map(|c| c.model.clone()));
+            }
+        }
+        if let Some(defs) = resolved_defs {
             for (name, def) in defs {
                 let fam = normalize_engine_family(&name);
                 if fam.is_empty() || imposed_family.is_some_and(|f| f != fam) {
@@ -21772,8 +21895,14 @@ pub(super) fn resolve_capability_class_excluding_pub(
                     if !eff_fam.is_empty() && excluded_families.contains(&eff_fam) {
                         continue;
                     }
-                    if effective_capability_class_for_model(&settings, from_file, &model).0
-                        == target_class
+                    if effective_routable_class_for_model(
+                        &settings,
+                        from_file,
+                        &model,
+                        &all_models,
+                        delegation.effort.as_deref(),
+                        now,
+                    ) == Some(target_class)
                     {
                         let rank_fam = if eff_fam.is_empty() { fam } else { eff_fam };
                         let m_rank = settings.model_rank_in_class(target_class, &model);
@@ -21810,8 +21939,14 @@ pub(super) fn resolve_capability_class_excluding_pub(
                     if !eff_fam.is_empty() && excluded_families.contains(&eff_fam) {
                         continue;
                     }
-                    if effective_capability_class_for_model(&settings, from_file, &cap.model).0
-                        == target_class
+                    if effective_routable_class_for_model(
+                        &settings,
+                        from_file,
+                        &cap.model,
+                        &all_models,
+                        delegation.effort.as_deref(),
+                        now,
+                    ) == Some(target_class)
                     {
                         let rank_fam = if eff_fam.is_empty() { fam } else { eff_fam };
                         let m_rank = settings.model_rank_in_class(target_class, &cap.model);
@@ -21839,8 +21974,11 @@ pub(super) fn resolve_capability_class_excluding_pub(
             delegation.engine = Some(fam);
         }
         delegation.model = Some(model);
-        if delegation.effort.is_none() && efforts.iter().any(|e| e == desired_effort) {
-            delegation.effort = Some(desired_effort.to_string());
+        if delegation.effort.is_none()
+            && let Some(best_eff) =
+                crate::instance_settings::pick_closest_supported_effort(&desired_effort, &efforts)
+        {
+            delegation.effort = Some(best_eff);
         }
         true
     } else {
