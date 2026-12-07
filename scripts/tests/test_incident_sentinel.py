@@ -631,6 +631,83 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(anomalies[0]["references"], ["t-link-queued"])
             con.close()
 
+    def test_silent_reports_ignores_t3_relayed_replies_and_benign_info_while_keeping_real_incidents(self) -> None:
+        """Non-regression inc-20261207-5117b2e9 et inc-20261206-a3632e65."""
+        now = 1_796_669_300
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "bridget.db"
+            con = create_fixture_db(db)
+            con.row_factory = sqlite3.Row
+            con.execute(
+                "CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT)"
+            )
+            # Question du mainteneur a Publishr 60 s avant la reponse relais T3
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                ("mcp-q1", now - 60, "maint", "publishr", "Ou se trouve le module grammaire-kit ?"),
+            )
+            # 1) Reponse relais T3 V1 (deja livree avec reveil direct, sans send_deliveries) -> ignoree
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                (
+                    "t3-b2c0c87b-5cbc-4d3a-aec9-6a87762599f0",
+                    now - 10,
+                    "publishr",
+                    "maint",
+                    "↪ Réponse à maint (relayée par Bridget) :\n\nVoici les emplacements exacts et la version 0.1.1.",
+                ),
+            )
+            # 2) Avis informatif inter-projets (Info Kairn) sans marqueur d'erreur -> ignore
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                (
+                    "mcp-info-kairn",
+                    now - 20,
+                    "kairn",
+                    "maint",
+                    "Info Kairn (lot RM-30, commit 64378da) : le cote Kairn est deploye et actif en production.",
+                ),
+            )
+            # 3) Reponse informative en intent=information apres contact recent du mainteneur -> ignoree
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                ("mcp- normal-ans", now - 5, "publishr", "maint", "Les artefacts sont prets dans packages/grammaire-kit."),
+            )
+            # 4) Vrai signalement d'incident envoye par ce meme agent Publishr malgre l'echange recent -> DETECTE
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                (
+                    "mcp-real-inc-after-chat",
+                    now - 4,
+                    "publishr",
+                    "maint",
+                    "Signalement incident Bridget (projet 78.publishr) : mission deleguee en timeout.",
+                ),
+            )
+            # 5) Vrai signalement spontane sans le mot 'Signalement' -> DETECTE
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                (
+                    "mcp-spontaneous-bug",
+                    now - 3,
+                    "fresh-agent",
+                    "maint",
+                    "Installation Linux x86_64 : clients check cherche Codex a /opt/homebrew/bin/codex et le declare absent.",
+                ),
+            )
+            con.commit()
+
+            anomalies = sentinel.detect_silent_maintainer_reports(con, "maint", now=now)
+            keys = [a["key"] for a in anomalies]
+            self.assertEqual(
+                keys,
+                [
+                    "silent_report:mcp-real-inc-after-chat",
+                    "silent_report:mcp-spontaneous-bug",
+                ],
+            )
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

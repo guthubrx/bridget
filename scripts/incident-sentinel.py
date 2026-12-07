@@ -53,6 +53,19 @@ CALLER_WORKSPACE_PREPARE_CAUSES = (
     "cause=link_cycle",
     "cause=link_unsupported",
 )
+SILENT_RECENT_CONTACT_SECS = 6 * 3600
+_T3_RELAY_REPLY_ID_RE = re.compile(
+    r"^t3-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_T3_RELAY_PREFIX = "↪ Réponse à "
+_SILENT_INCIDENT_MARKER_RE = re.compile(
+    r"(?i)\b("
+    r"signalement|incident|erreur|refus[eé]?|echec|échec|panne|bloqu[eé]|"
+    r"timeout|crash|defaut|défaut|anomalie|injoignable|indisponible|"
+    r"absent|impossible|echoue|échoue|failed|error|refused|unavailable|stuck"
+    r")\b"
+)
+_BENIGN_INFO_HEADER_RE = re.compile(r"(?i)^(?:info|avis|pour info|fyi)\b")
 
 
 def _load_sibling(filename: str, mod_name: str):
@@ -605,7 +618,14 @@ def detect_silent_maintainer_reports(
     since = now - window_secs
     rows = con.execute(
         """
-        SELECT l.id, l.ts, l.sender, l.body
+        SELECT l.id, l.ts, l.sender, l.body,
+               EXISTS (
+                   SELECT 1 FROM ledger q
+                   WHERE q.sender = l.target
+                     AND q.target = l.sender
+                     AND q.ts <= l.ts
+                     AND q.ts >= l.ts - ?
+               ) AS recent_maint_contact
         FROM ledger l
         WHERE l.target = ?
           AND l.sender != ?
@@ -622,17 +642,29 @@ def detect_silent_maintainer_reports(
                 AND r.ts > l.ts
           )
         ORDER BY l.ts ASC
-        LIMIT 10
+        LIMIT 50
         """,
-        (maintainer_id, maintainer_id, since),
+        (SILENT_RECENT_CONTACT_SECS, maintainer_id, maintainer_id, since),
     ).fetchall()
     anomalies: list[dict[str, Any]] = []
     for row in rows:
         body = " ".join(str(row["body"] or "").strip().split())
         if not body:
             continue
-        excerpt = body[:220] + ("..." if len(body) > 220 else "")
         msg_id = str(row["id"])
+        # 1) Les reponses automatiques du pont T3 (t3code::reply_id "t3-<uuid>" ou
+        #    prefixe canonique "↪ Réponse à ") passent par WrapperToDaemon::Send (V1) :
+        #    elles reveillent deja le destinataire en direct sans ligne send_deliveries.
+        if _T3_RELAY_REPLY_ID_RE.match(msg_id) or body.startswith(_T3_RELAY_PREFIX):
+            continue
+        # 2) Un avis purement informatif (ex. "Info Kairn : deploye en prod" ou
+        #    reponse normale a un echange recent initie par le mainteneur) sans aucun
+        #    marqueur d'incident/erreur respecte le contrat intent=information (0 reveil).
+        if not _SILENT_INCIDENT_MARKER_RE.search(body) and (
+            bool(row["recent_maint_contact"]) or _BENIGN_INFO_HEADER_RE.match(body)
+        ):
+            continue
+        excerpt = body[:220] + ("..." if len(body) > 220 else "")
         sender = str(row["sender"])
         anomalies.append(
             {
@@ -646,6 +678,8 @@ def detect_silent_maintainer_reports(
                 ),
             }
         )
+        if len(anomalies) >= 10:
+            break
     return anomalies
 
 
