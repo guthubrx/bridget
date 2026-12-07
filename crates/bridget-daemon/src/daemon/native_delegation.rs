@@ -1753,6 +1753,10 @@ fn is_inline_command_invocation(clause_before: &str, after: &str, prev_was_comma
         "ne lance pas",
         "ne pas appeler",
         "aucune commande",
+        "tests lancés",
+        "tests lances",
+        "tests exécutés",
+        "tests executes",
         "don't run",
         "do not execute",
         "never run",
@@ -1881,9 +1885,22 @@ fn identified_workload_requirements(
             continue;
         }
         if fence_is_shell.is_none() && trimmed.starts_with("## ") {
-            in_attested_readonly_section = trimmed.starts_with("## Preuve Git et diff attestés par Bridget")
+            let is_context_section = trimmed.starts_with("## Preuve Git et diff attestés par Bridget")
+                || trimmed.starts_with("## Contexte de l'itération courante")
+                || trimmed.starts_with("## Contexte du candidat parallèle d'escalade")
                 || trimmed.starts_with("## Résultats des étapes précédentes")
+                || trimmed.starts_with("## Tableau noir du graphe")
                 || trimmed.starts_with("## Mémoire partagée");
+            let is_instruction_section = trimmed.starts_with("## Consigne de vérification")
+                || trimmed.starts_with("## Consigne de cette étape")
+                || trimmed.starts_with("## Consigne de lot Map-Reduce")
+                || trimmed.starts_with("## Reprise corrective :")
+                || trimmed.starts_with("## Élément suivant du lot Map-Reduce");
+            if is_context_section {
+                in_attested_readonly_section = true;
+            } else if is_instruction_section {
+                in_attested_readonly_section = false;
+            }
         }
         if in_attested_readonly_section {
             continue;
@@ -21527,6 +21544,40 @@ Vérifier les 4 bugs métro.\n\
         identified_workload_requirements(fenced_shell),
         (vec![T::Cargo], true)
     );
+
+    // Non-regression mcp-29972-6b160db4-2 (graph-5e60417936974580bd35e3753bea3d6c) :
+    // l'extrait producteur injecte sous `## Contexte de l'itération courante` (y compris
+    // s'il contient ses propres titres `## Bloquant` / `## Important` et des rapports
+    // `Tests lancés : \`cargo test\``) ne doit jamais exiger d'execution shell sur le
+    // verificateur en posture `discovery` / `commit_view`.
+    let verifier_with_producer_excerpt = "\
+## Consigne de vérification (étape `etals-nice-port`)\n\
+Vérifie en lecture seule le commit du producteur.\n\
+\n\
+## Contexte de l'itération courante (1/3)\n\
+- Producteur : task_id=6dbb197d, commit=86a1a71a\n\
+- Extrait producteur : Tests lancés : `cargo test ... eau_ouverte` passe 16 tests sur 16, et `node --test tests/enrichir.test.js` passe 12 tests sur 12.\n\
+## Bloquant\n\
+Rejouer : `cargo test --workspace`\n\
+## Important\n\
+```sh\n\
+cargo test --lib\n\
+```\n\
+\n\
+## Tableau noir du graphe\n\
+- bilan : `npm run build` OK\n";
+    assert_eq!(
+        identified_workload_requirements(verifier_with_producer_excerpt),
+        (vec![], false),
+        "le contexte d'iteration, ses sous-titres producteur et le tableau noir ne doivent jamais exiger de shell"
+    );
+    // Et un extrait candidat en escalade Best-of-N est egalement ignore.
+    let candidate_verifier = "\
+## Consigne de vérification (étape `x`)\n\
+Vérifie en lecture seule.\n\
+## Contexte du candidat parallèle d'escalade (1/2)\n\
+- Extrait candidat : Exécute `cargo test`.\n";
+    assert_eq!(identified_workload_requirements(candidate_verifier), (vec![], false));
 }
 
 #[cfg(test)]
