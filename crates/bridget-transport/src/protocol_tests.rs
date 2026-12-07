@@ -530,9 +530,26 @@ fn spec168_prepare_v2_contrat_ferme_et_prepare_v1_inchange() {
         fenced
     );
     if let WorkerRequestOperation::PrepareFenced { routing: slot, .. } = &mut fenced.request {
+        slot.as_mut().unwrap().engine = "cursor".into();
+    }
+    fenced.validate().unwrap();
+    if let WorkerRequestOperation::PrepareFenced { routing: slot, .. } = &mut fenced.request {
         slot.as_mut().unwrap().engine = "autre".into();
     }
     assert_eq!(fenced.validate(), Err(WorkerRefusal::InvalidEnvelope));
+    let mut cursor_prepare_v2 = request.clone();
+    if let WorkerRequestOperation::PrepareV2 { engine, .. } = &mut cursor_prepare_v2.request {
+        *engine = "cursor".into();
+    }
+    cursor_prepare_v2.validate().unwrap();
+    let mut invalid_prepare_v2 = request.clone();
+    if let WorkerRequestOperation::PrepareV2 { engine, .. } = &mut invalid_prepare_v2.request {
+        *engine = "autre".into();
+    }
+    assert_eq!(
+        invalid_prepare_v2.validate(),
+        Err(WorkerRefusal::InvalidEnvelope)
+    );
     fenced = plain;
     assert_eq!(wire["request"]["operation"], "prepare_fenced");
     assert_eq!(
