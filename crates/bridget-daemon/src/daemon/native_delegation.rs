@@ -2096,8 +2096,17 @@ fn observe_routing_candidates_for_project(
         .map_err(|error| error.to_string())?;
     let admission_id = auto_admission_id(&canonical);
     let now = unix_timestamp();
-    let (required_tools, requires_workspace_write) =
-        identified_workload_requirements(&request.task);
+    let (required_tools, requires_workspace_write) = if producer_source.is_some()
+        && request.posture == Some(SpawnPosture::Discovery)
+        && matches!(request.workspace, Some(WorkspaceRequest::CommitView {}))
+    {
+        // Un vérificateur de convergence en lecture seule sur `commit_view` n'a
+        // pas de shell et s'exécute après la porte déterministe : citer une
+        // commande dans sa consigne ne doit jamais exiger un shell d'exécution.
+        (Vec::new(), false)
+    } else {
+        identified_workload_requirements(&request.task)
+    };
     let (source_env, has_local, source_root) = {
         let st = state.lock().recover_poison();
         let (owner, instance) =
@@ -7010,6 +7019,7 @@ fn failure(code: &str) -> Value {
         "routing_candidate_unavailable:catalogue_axis_engine" => Some("engine"),
         "routing_candidate_unavailable:catalogue_axis_connection_id" => Some("connection_id"),
         "routing_candidate_unavailable:catalogue_axis_model" => Some("model"),
+        c if c.starts_with("routing_candidate_unavailable:catalogue_axis_tier:") => Some("tier"),
         _ => None,
     } {
         let message = format!(
@@ -21380,6 +21390,15 @@ pub(super) fn resolve_capability_class_pub(
     delegation: &mut AutoDelegateV2,
     target_class: bridget_transport::protocol::CapabilityClass,
 ) {
+    let _ = resolve_capability_class_excluding_pub(st, delegation, target_class, &[]);
+}
+
+pub(super) fn resolve_capability_class_excluding_pub(
+    st: &DaemonState,
+    delegation: &mut AutoDelegateV2,
+    target_class: bridget_transport::protocol::CapabilityClass,
+    excluded_families: &[&str],
+) -> bool {
     if let Some(ref pin) = delegation.pin {
         if delegation.model.is_none() && pin.model.is_some() {
             delegation.model = pin.model.clone();
@@ -21392,8 +21411,9 @@ pub(super) fn resolve_capability_class_pub(
         }
     }
     let desired_effort = target_class.default_effort();
-    if delegation.model.is_some() {
-        return;
+    if let Some(ref existing_model) = delegation.model {
+        let fam = effective_engine_family(delegation.engine.as_deref(), Some(existing_model));
+        return fam.is_empty() || !excluded_families.contains(&fam);
     }
     let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
     let now = unix_timestamp();
@@ -21402,69 +21422,154 @@ pub(super) fn resolve_capability_class_pub(
         .as_deref()
         .map(normalize_engine_family)
         .filter(|s| !s.is_empty());
+    let target_machine = delegation.machine_id.as_deref();
 
+    // Tuple: (model_rank_in_class, Reverse(family_pref_rank), engine_token, model, efforts)
     let mut candidates: Vec<(usize, std::cmp::Reverse<u8>, String, String, Vec<String>)> =
         Vec::new();
-    if let Ok(defs) = st.registry.resolved_definitions() {
-        for (name, def) in defs {
-            let fam = normalize_engine_family(&name);
-            if fam.is_empty() || imposed_family.is_some_and(|f| f != fam) {
+
+    if let Some(routing_list) = st.registry.routing_candidates()
+        && !routing_list.is_empty()
+    {
+        let sign_in_req =
+            super::native_provider_catalogue::sign_in_required_connections(st, &st.registry);
+        let unannounced =
+            super::native_provider_catalogue::unannounced_models(st, &st.registry);
+        for rc in routing_list {
+            if !rc.enabled {
+                continue;
+            }
+            if let Some(req_m) = target_machine
+                && rc.machine_id != req_m
+            {
+                continue;
+            }
+            if sign_in_req.contains(&rc.connection_id)
+                || unannounced.contains(&(rc.connection_id.clone(), rc.model.clone()))
+            {
+                continue;
+            }
+            let engine_norm = normalize_engine_family(&rc.engine);
+            if engine_norm.is_empty() || imposed_family.is_some_and(|f| f != engine_norm) {
+                continue;
+            }
+            let eff_fam = effective_engine_family(Some(&rc.engine), Some(&rc.model));
+            if !eff_fam.is_empty() && excluded_families.contains(&eff_fam) {
+                continue;
+            }
+            if effective_capability_class_for_model(&settings, from_file, &rc.model).0
+                != target_class
+            {
                 continue;
             }
             let blocked = st
                 .provider_limits
-                .quota(&name, now)
+                .quota(&rc.agent_type, now)
                 .is_some_and(|q| q.launch_blocked || q.exhausted)
                 || st
                     .provider_limits
-                    .quota(fam, now)
-                    .is_some_and(|q| q.launch_blocked || q.exhausted);
+                    .quota(&rc.connection_id, now)
+                    .is_some_and(|q| q.launch_blocked || q.exhausted)
+                || (!eff_fam.is_empty()
+                    && st
+                        .provider_limits
+                        .quota(eff_fam, now)
+                        .is_some_and(|q| q.launch_blocked || q.exhausted));
             if blocked {
                 continue;
             }
-            for (model, cap) in def.capabilities.models {
-                if effective_capability_class_for_model(&settings, from_file, &model).0
-                    == target_class
-                {
-                    let m_rank = settings.model_rank_in_class(target_class, &model);
-                    let f_rank = settings.family_preference_rank(fam);
-                    candidates.push((
-                        m_rank,
-                        std::cmp::Reverse(f_rank),
-                        fam.to_string(),
-                        model,
-                        cap.efforts,
-                    ));
+            let rank_fam = if eff_fam.is_empty() {
+                engine_norm
+            } else {
+                eff_fam
+            };
+            let m_rank = settings.model_rank_in_class(target_class, &rc.model);
+            let f_rank = settings.family_preference_rank(rank_fam);
+            candidates.push((
+                m_rank,
+                std::cmp::Reverse(f_rank),
+                engine_norm.to_string(),
+                rc.model,
+                rc.supported_efforts,
+            ));
+        }
+    } else {
+        if target_machine.is_none_or(|m| m == st.host)
+            && let Ok(defs) = st.registry.resolved_definitions()
+        {
+            for (name, def) in defs {
+                let fam = normalize_engine_family(&name);
+                if fam.is_empty() || imposed_family.is_some_and(|f| f != fam) {
+                    continue;
+                }
+                let blocked = st
+                    .provider_limits
+                    .quota(&name, now)
+                    .is_some_and(|q| q.launch_blocked || q.exhausted)
+                    || st
+                        .provider_limits
+                        .quota(fam, now)
+                        .is_some_and(|q| q.launch_blocked || q.exhausted);
+                if blocked {
+                    continue;
+                }
+                for (model, cap) in def.capabilities.models {
+                    let eff_fam = effective_engine_family(Some(fam), Some(&model));
+                    if !eff_fam.is_empty() && excluded_families.contains(&eff_fam) {
+                        continue;
+                    }
+                    if effective_capability_class_for_model(&settings, from_file, &model).0
+                        == target_class
+                    {
+                        let rank_fam = if eff_fam.is_empty() { fam } else { eff_fam };
+                        let m_rank = settings.model_rank_in_class(target_class, &model);
+                        let f_rank = settings.family_preference_rank(rank_fam);
+                        candidates.push((
+                            m_rank,
+                            std::cmp::Reverse(f_rank),
+                            fam.to_string(),
+                            model,
+                            cap.efforts,
+                        ));
+                    }
                 }
             }
         }
-    }
-    for worker in st.remote_workers.values() {
-        for (key, cat) in &worker.catalogues {
-            let fam = normalize_engine_family(key);
-            if fam.is_empty() || imposed_family.is_some_and(|f| f != fam) {
+        for (machine_id, worker) in &st.remote_workers {
+            if target_machine.is_some_and(|req_m| req_m != machine_id) {
                 continue;
             }
-            let blocked = st
-                .provider_limits
-                .quota(fam, now)
-                .is_some_and(|q| q.launch_blocked || q.exhausted);
-            if blocked {
-                continue;
-            }
-            for cap in &cat.value.models {
-                if effective_capability_class_for_model(&settings, from_file, &cap.model).0
-                    == target_class
-                {
-                    let m_rank = settings.model_rank_in_class(target_class, &cap.model);
-                    let f_rank = settings.family_preference_rank(fam);
-                    candidates.push((
-                        m_rank,
-                        std::cmp::Reverse(f_rank),
-                        fam.to_string(),
-                        cap.model.clone(),
-                        cap.supported_efforts.clone(),
-                    ));
+            for (key, cat) in &worker.catalogues {
+                let fam = normalize_engine_family(key);
+                if fam.is_empty() || imposed_family.is_some_and(|f| f != fam) {
+                    continue;
+                }
+                let blocked = st
+                    .provider_limits
+                    .quota(fam, now)
+                    .is_some_and(|q| q.launch_blocked || q.exhausted);
+                if blocked {
+                    continue;
+                }
+                for cap in &cat.value.models {
+                    let eff_fam = effective_engine_family(Some(fam), Some(&cap.model));
+                    if !eff_fam.is_empty() && excluded_families.contains(&eff_fam) {
+                        continue;
+                    }
+                    if effective_capability_class_for_model(&settings, from_file, &cap.model).0
+                        == target_class
+                    {
+                        let rank_fam = if eff_fam.is_empty() { fam } else { eff_fam };
+                        let m_rank = settings.model_rank_in_class(target_class, &cap.model);
+                        let f_rank = settings.family_preference_rank(rank_fam);
+                        candidates.push((
+                            m_rank,
+                            std::cmp::Reverse(f_rank),
+                            fam.to_string(),
+                            cap.model.clone(),
+                            cap.supported_efforts.clone(),
+                        ));
+                    }
                 }
             }
         }
@@ -21483,6 +21588,9 @@ pub(super) fn resolve_capability_class_pub(
         if delegation.effort.is_none() && efforts.iter().any(|e| e == desired_effort) {
             delegation.effort = Some(desired_effort.to_string());
         }
+        true
+    } else {
+        false
     }
 }
 
