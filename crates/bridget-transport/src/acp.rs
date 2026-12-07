@@ -2531,11 +2531,106 @@ fn path_is_strictly_inside_cwd(raw_path: &str, session_cwd: &Path) -> bool {
     false
 }
 
+fn is_commit_view_digest(segment: &str) -> bool {
+    segment.len() == 64 && segment.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Si `session_cwd` se trouve dans `.bridget-commit-views/<64-hex>[/...]`,
+/// retourne `(chemin_racine_bridget_commit_views, view_key)`.
+fn commit_view_root_and_key(session_cwd: &Path) -> Option<(std::path::PathBuf, String)> {
+    let cwd_lex = normalize_lexical_path(session_cwd);
+    let mut prefix = std::path::PathBuf::new();
+    let mut iter = cwd_lex.components();
+    while let Some(comp) = iter.next() {
+        prefix.push(comp.as_os_str());
+        if comp.as_os_str() == ".bridget-commit-views" {
+            let next = iter.next()?;
+            let view_key = next.as_os_str().to_str()?;
+            if is_commit_view_digest(view_key) {
+                return Some((prefix, view_key.to_string()));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn looks_like_commit_view_key_typo(candidate: &str, actual_key: &str) -> bool {
+    if candidate == actual_key
+        || candidate.len() < 16
+        || !candidate.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let common_prefix = candidate
+        .bytes()
+        .zip(actual_key.bytes())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    let common_suffix = candidate
+        .bytes()
+        .rev()
+        .zip(actual_key.bytes().rev())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    let min_match = if candidate.len() == 64 { 8 } else { 6 };
+    common_prefix >= min_match || common_suffix >= min_match
+}
+
+/// En posture `discovery` dans une vue `commit_view`, lorsqu'un modèle recopie
+/// mal l'empreinte SHA-256 de 64 caractères du dossier courant dans `read_file`
+/// (par exemple en bégayant une tranche du hash), le chemin sort lexicalement
+/// de `cwd` mais pointe vers un dossier inexistant sous `.bridget-commit-views/`.
+/// Laisser passer cette lecture seule sur un dossier inexistant évite que
+/// l'adaptateur ACP n'interrompe brutalement tout le tour sur `reject_once` :
+/// l'outil renvoie ENOENT et le modèle corrige son chemin dans le même tour.
+/// Invariant sécurité : aucun dossier, fichier ou lien symbolique existant hors
+/// `cwd` n'est jamais autorisé (`symlink_metadata().is_err()` obligatoire).
+fn path_is_nonexistent_commit_view_hash_typo(raw_path: &str, session_cwd: &Path) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let Some((views_root_lex, actual_key)) = commit_view_root_and_key(session_cwd) else {
+        return false;
+    };
+    let Ok(views_root_canon) = std::fs::canonicalize(&views_root_lex) else {
+        return false;
+    };
+    let candidate = if Path::new(trimmed).is_absolute() {
+        std::path::PathBuf::from(trimmed)
+    } else {
+        session_cwd.join(trimmed)
+    };
+    let cand_lex = normalize_lexical_path(&candidate);
+    let rel = cand_lex
+        .strip_prefix(&views_root_lex)
+        .or_else(|_| cand_lex.strip_prefix(&views_root_canon));
+    let Ok(rel) = rel else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(first)) = rel.components().next() else {
+        return false;
+    };
+    let Some(cand_view_dir) = first.to_str() else {
+        return false;
+    };
+    if !looks_like_commit_view_key_typo(cand_view_dir, &actual_key) {
+        return false;
+    }
+    views_root_canon
+        .join(cand_view_dir)
+        .symlink_metadata()
+        .is_err()
+}
+
 /// En posture `discovery` (`permissions == "deny"`), autorise une demande de
 /// permission ACP strictement en lecture seule dont tous les chemins ciblés
 /// restent à l'intérieur du dossier de travail (`cwd` / `commit_view`), y compris
-/// lorsque l'adaptateur (ex. Antigravity) exprime le chemin via `../<nom_vue>/...`.
-/// Tout chemin hors vue, lien symbolique sortant, écriture ou commande shell reste refusé.
+/// lorsque l'adaptateur (ex. Antigravity) exprime le chemin via `../<nom_vue>/...`,
+/// ou lorsqu'un modèle recopie mal le hash SHA-256 de sa propre vue `commit_view`
+/// vers un dossier inexistant (pour obtenir ENOENT au lieu d'un arrêt brutal du tour).
+/// Tout chemin existant hors vue, lien symbolique sortant, écriture ou commande shell reste refusé.
 fn is_discovery_allowed_workspace_read(value: &Value, session_cwd: Option<&Path>) -> bool {
     let Some(cwd) = session_cwd else {
         return false;
@@ -2606,6 +2701,7 @@ fn is_discovery_allowed_workspace_read(value: &Value, session_cwd: Option<&Path>
     {
         for key in [
             "path",
+            "Path",
             "file_path",
             "AbsolutePath",
             "TargetFile",
@@ -2622,7 +2718,9 @@ fn is_discovery_allowed_workspace_read(value: &Value, session_cwd: Option<&Path>
     if paths.is_empty() {
         return false;
     }
-    paths.into_iter().all(|p| path_is_strictly_inside_cwd(p, cwd))
+    paths.into_iter().all(|p| {
+        path_is_strictly_inside_cwd(p, cwd) || path_is_nonexistent_commit_view_hash_typo(p, cwd)
+    })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2753,7 +2851,7 @@ fn prompt_for_acp_turn(
         return base;
     }
     format!(
-        "[Contraintes ACP actives : toute demande de permission (commande shell, lecture ou écriture hors dossier courant) est refusée et interrompt immédiatement le tour sans réponse, sauf les outils Bridget en lecture seule (dont bridget_read_commit_file). Utilise uniquement les outils de lecture/recherche intégrés dans le dossier courant et ces outils Bridget en lecture seule, sans commande shell.]\n\n{base}"
+        "[Contraintes ACP actives : toute demande de permission (commande shell, lecture ou écriture hors dossier courant) est refusée et interrompt immédiatement le tour sans réponse, sauf les outils Bridget en lecture seule (dont bridget_read_commit_file). Utilise uniquement les outils de lecture/recherche intégrés dans le dossier courant (en recopiant exactement le chemin du dossier courant sans altérer son empreinte) et ces outils Bridget en lecture seule, sans commande shell.]\n\n{base}"
     )
 }
 

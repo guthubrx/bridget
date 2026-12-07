@@ -6251,6 +6251,18 @@ fn is_deterministic_verifier_engine_failure(err: Option<&str>) -> bool {
         || code.starts_with("remote_start_failed:command_missing")
 }
 
+/// Détermine si l'échec d'un vérificateur en lecture seule provient d'un incident
+/// d'adaptateur ACP (`acp_permission_denied` ou `acp_empty_response`) indépendant
+/// du travail du producteur : éligible à une bascule vers un autre vérificateur
+/// orthogonal sain (ou à une unique reprise si aucun autre moteur orthogonal
+/// n'est disponible), sans jeter le commit validé du producteur.
+fn is_recoverable_verifier_adapter_failure(err: Option<&str>) -> bool {
+    let Some(code) = err.map(str::trim) else {
+        return false;
+    };
+    code.starts_with("acp_permission_denied") || code.starts_with("acp_empty_response")
+}
+
 /// Détermine si l'échec d'une tâche vérificatrice correspond à un incident transitoire
 /// de démarrage/worker avant exécution (reprise sûre sans jeter le commit du producteur).
 fn is_transient_verifier_start_failure(err: Option<&str>) -> bool {
@@ -6420,7 +6432,8 @@ pub(crate) fn sync_convergence_step_from_tasks(
                 }
                 "failed"
                     if (is_quota_exhausted_verifier_failure(task.error.as_deref())
-                        || (is_deterministic_verifier_engine_failure(task.error.as_deref())
+                        || ((is_deterministic_verifier_engine_failure(task.error.as_deref())
+                            || is_recoverable_verifier_adapter_failure(task.error.as_deref()))
                             && step.convergence.as_ref().is_some_and(|c| {
                                 c.verify.engine.is_none() && c.verify.model.is_none()
                             })))
@@ -6505,6 +6518,16 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         cs.verifier_task_id = None;
                         cs.phase = "pending_verify".into();
                         (true, Vec::new())
+                    } else if is_recoverable_verifier_adapter_failure(task.error.as_deref())
+                        && cs.verifier_start_retries == 0
+                    {
+                        // Aucun autre moteur orthogonal disponible : une unique reprise sur le
+                        // meme verificateur en lecture seule sans jeter le commit du producteur.
+                        cs.verifier_start_retries = 1;
+                        cs.verifier_retry_after = Some(now.saturating_add(2));
+                        cs.verifier_task_id = None;
+                        cs.phase = "pending_verify".into();
+                        (true, Vec::new())
                     } else {
                         if let Some(iter_rec) = cs.iterations.last_mut() {
                             iter_rec.finished_at = Some(now);
@@ -6516,6 +6539,18 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         step.error = task.error.clone().or_else(|| Some("usage_limit".into()));
                         (true, Vec::new())
                     }
+                }
+                "failed"
+                    if is_recoverable_verifier_adapter_failure(task.error.as_deref())
+                        && cs.verifier_start_retries == 0 =>
+                {
+                    // Verificateur fige par l'appelant ayant subi un incident ACP en lecture
+                    // seule : une unique reprise sans jeter le commit du producteur.
+                    cs.verifier_start_retries = 1;
+                    cs.verifier_retry_after = Some(now.saturating_add(2));
+                    cs.verifier_task_id = None;
+                    cs.phase = "pending_verify".into();
+                    (true, Vec::new())
                 }
                 "queued"
                     if super::native_delegation::task_admission_interrupted_before_prepared(
@@ -15512,5 +15547,211 @@ mod tests {
         assert!(is_transient_verifier_start_failure(Some(
             "remote_start_failed:negotiation_failed:exit=1"
         )));
+    }
+
+    #[test]
+    fn spec455_verifier_acp_permission_denied_fails_over_or_retries_once_without_dropping_commit() {
+        assert!(is_recoverable_verifier_adapter_failure(Some(
+            "acp_permission_denied : réponse vide après refus de permission ACP (File ../db1ae3/main.rs)"
+        )));
+        assert!(is_recoverable_verifier_adapter_failure(Some(
+            "acp_empty_response : réponse vide (stop_reason=cancelled)"
+        )));
+        assert!(!is_recoverable_verifier_adapter_failure(Some("usage_limit")));
+
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-spec455-acp-failover-{}-{}",
+            std::process::id(),
+            unix_timestamp()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = DaemonConfig {
+            db_path: dir.join("bridget.db"),
+            socket_path: dir.join("bridget.sock"),
+            ..DaemonConfig::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = DaemonState::new(&config, tx).unwrap();
+        let now = unix_timestamp();
+        let mut catalogues = std::collections::HashMap::new();
+        for eng in ["claude", "codex", "antigravity"] {
+            catalogues.insert(
+                eng.to_string(),
+                super::native_provider_catalogue::CachedCatalogue {
+                    sequence: 1,
+                    received: std::time::Instant::now(),
+                    received_at: now,
+                    value: bridget_transport::provider_catalogue::ProviderCatalogue {
+                        connection_id: format!("{eng}-mon"),
+                        definition_digest: "d".into(),
+                        observed_at: now,
+                        state: bridget_transport::provider_catalogue::CatalogueState::Observed,
+                        account_scope: None,
+                        models: Vec::new(),
+                        cause: None,
+                    },
+                },
+            );
+        }
+        st.remote_workers.insert(
+            "monordinateur".into(),
+            super::RemoteWorkerConnection {
+                identity: bridget_transport::protocol::WorkerIdentity {
+                    worker_id: "worker-monordinateur".into(),
+                    machine_id: "monordinateur".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "conn-mon".into(),
+                epoch: "epoch-test".into(),
+                capabilities: Vec::new(),
+                catalogues,
+                catalogue_refresh_id: "epoch-test".into(),
+                catalogue_refresh_at: None,
+                contact: bridget_transport::protocol::WorkerContactState::Connected,
+                last_contact: std::time::Instant::now(),
+                last_contact_at: now,
+            },
+        );
+
+        let mut prod = crate::delegation::lineage_test_task(
+            "t-prod-455",
+            "owner-parix",
+            "inst-owner",
+            "inst-owner",
+            "child-prod-455",
+            None,
+            "result_available",
+            now - 120,
+        );
+        prod.definition.command = "claude".into();
+        st.delegation_store.insert(&prod, "req-prod-455", b"c1").unwrap();
+
+        let mut verif = crate::delegation::lineage_test_task(
+            "t-verif-455",
+            "owner-parix",
+            "inst-owner",
+            "inst-owner",
+            "child-verif-455",
+            None,
+            "failed",
+            now - 10,
+        );
+        verif.definition.command = "agy".into();
+        verif.error = Some(
+            "acp_permission_denied : réponse vide après refus de permission ACP (File ../db1ae3/main.rs)"
+                .into(),
+        );
+        st.delegation_store.insert(&verif, "req-verif-455", b"c2").unwrap();
+
+        // Cas 1 : verificateur orthogonal auto-choisi -> bascule vers codex en preservant le commit.
+        let mut verify_del = sample_auto("verify");
+        verify_del.engine = None;
+        verify_del.machine_id = Some("monordinateur".into());
+        let mut step = NativeGraphStepRecord {
+            step_id: "monuments-uv".into(),
+            depends_on: Vec::new(),
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            model_tier: None,
+            base_from_step: None,
+            origin_base_commit: None,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            delegation: sample_auto("produce"),
+            state: "running".into(),
+            task_id: Some("t-verif-455".into()),
+            error: None,
+            error_detail: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(now - 200),
+            finished_at: None,
+            convergence: Some(GraphConvergenceLoop {
+                max_iterations: 3,
+                verify: verify_del,
+                different_provider: true,
+                stop_on_stagnation: true,
+                gate: None,
+                escalation: None,
+            }),
+            convergence_state: Some(NativeGraphConvergenceState {
+                current_iteration: 2,
+                max_iterations: 3,
+                total_max_iterations: 3,
+                stop_on_stagnation: true,
+                phase: "verifying".into(),
+                escalation_tier: 0,
+                tier_escalated: false,
+                escalated_from_reason: None,
+                producer_task_id: Some("t-prod-455".into()),
+                prior_producer_task_ids: Vec::new(),
+                producer_expected_round: 2,
+                verifier_task_id: Some("t-verif-455".into()),
+                last_producer_commit: Some("77354b7f40eb01d704c70c748dbc550b03fb1ef0".into()),
+                last_blocking_fingerprint: None,
+                seen_commits: Vec::new(),
+                seen_blocking_fingerprints: Vec::new(),
+                gate_runs: 2,
+                gate_failures: 0,
+                gate_saved_verifier_calls: 0,
+                stagnation_saved_iterations: 0,
+                metrics_recorded: false,
+                outcome: None,
+                iterations: Vec::new(),
+                escalation_candidates: Vec::new(),
+                winning_candidate_id: None,
+                candidates_cancelled: 0,
+                verifier_start_retries: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+            }),
+            map: None,
+            map_state: None,
+            metrics_recorded: false,
+        };
+
+        let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
+        assert!(changed);
+        assert_eq!(step.state, "running");
+        let cs = step.convergence_state.as_ref().unwrap();
+        assert_eq!(cs.phase, "pending_verify");
+        assert_eq!(cs.verifier_start_retries, 1);
+        assert_eq!(cs.verifier_exhausted_families, vec!["antigravity".to_string()]);
+        assert_eq!(
+            cs.last_producer_commit.as_deref(),
+            Some("77354b7f40eb01d704c70c748dbc550b03fb1ef0")
+        );
+
+        // Cas 2 : verificateur fige -> une seule reprise autorisee, puis echec reel au 2e refus.
+        step.convergence.as_mut().unwrap().verify.engine = Some("antigravity".into());
+        {
+            let cs_mut = step.convergence_state.as_mut().unwrap();
+            cs_mut.phase = "verifying".into();
+            cs_mut.verifier_task_id = Some("t-verif-455".into());
+            cs_mut.verifier_start_retries = 0;
+            cs_mut.verifier_exhausted_families.clear();
+        }
+        let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
+        assert!(changed);
+        assert_eq!(step.state, "running");
+        assert_eq!(step.convergence_state.as_ref().unwrap().phase, "pending_verify");
+        assert_eq!(step.convergence_state.as_ref().unwrap().verifier_start_retries, 1);
+
+        {
+            let cs_mut = step.convergence_state.as_mut().unwrap();
+            cs_mut.phase = "verifying".into();
+            cs_mut.verifier_task_id = Some("t-verif-455".into());
+        }
+        let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
+        assert!(changed);
+        assert_eq!(step.state, "failed");
+        assert!(step.error.as_deref().unwrap_or("").starts_with("acp_permission_denied"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

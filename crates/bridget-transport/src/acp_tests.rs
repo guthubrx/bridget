@@ -2668,6 +2668,111 @@ fn spec454_discovery_allows_self_commit_view_read_with_parent_dir_and_rejects_es
 }
 
 #[test]
+fn spec455_discovery_allows_nonexistent_commit_view_hash_typo_and_blocks_real_siblings_or_writes() {
+    let root = std::env::temp_dir().join(format!(
+        "bridget-acp-455-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let views_root = root.join(".bridget-commit-views");
+    // Empreintes exactes des incidents reels de 03h07 et 07h58 (64 hex).
+    let actual_key = "db1ae3d0518d6d9d989d354b972ec0b062b6ebb84aaec74bd5c906a355447a81";
+    let stuttered_98 =
+        "db1ae3d0518d6d9d989d354b972ec0b062b6ebb84aaec74bd5c906a354b972ec0b062b6ebb84aaec74bd5c906a355447a81";
+    let flipped_64 = "db1ae3d0518d6d9d989d354b972ec0b062b6ebb84aaec74bd5c906a355447a82";
+    let existing_sibling = "db1ae3d0518d6d9d989d354b972ec0b062b6ebb84aaec74bd5c906a355447a89";
+    let unrelated_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let view_dir = views_root.join(actual_key);
+    let subdir_cwd = view_dir.join("crates/parix-sentinelle-3d");
+    let sibling_dir = views_root.join(existing_sibling);
+    std::fs::create_dir_all(&subdir_cwd).unwrap();
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    std::fs::write(sibling_dir.join("secret.rs"), "secret\n").unwrap();
+
+    let make_req = |tool_call: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": "perm-455",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "agy-455",
+                "toolCall": tool_call,
+                "options": [
+                    {"optionId": "allow-1", "kind": "allow_once"},
+                    {"optionId": "reject-1", "kind": "reject_once"}
+                ]
+            }
+        })
+    };
+
+    // 1) Hash begaye de 98 hex inexistant -> AUTORISE pour renvoyer ENOENT sans tuer le tour.
+    let stutter_req = make_req(json!({
+        "toolCallId": "tc-stutter",
+        "title": format!("File ../{stuttered_98}/crates/parix-sentinelle-3d/src/bin/reparer_uv_textures/main.rs")
+    }));
+    let (reply, payload) =
+        permission_response_in_cwd(&stutter_req, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "allow-1");
+    assert!(!permission_was_denied(&payload));
+
+    // 2) Chemin absolu avec 1 chiffre hex inverse (64 hex inexistant, prefixe commun >= 8)
+    //    depuis un sous-dossier de la commit_view (`../../../<flipped_64>/...`) -> AUTORISE.
+    let flipped_abs = views_root
+        .join(flipped_64)
+        .join("crates/parix-sentinelle-3d/src/main.rs");
+    let flipped_req = make_req(json!({
+        "toolCallId": "tc-flip",
+        "kind": "read",
+        "title": format!("File ../../../{flipped_64}/crates/parix-sentinelle-3d/src/main.rs"),
+        "rawInput": {"Path": flipped_abs.to_string_lossy()}
+    }));
+    let (reply, _) =
+        permission_response_in_cwd(&flipped_req, "deny", false, Some(&subdir_cwd)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "allow-1");
+
+    // 3) Vue soeur EXISTANTE sur disque (meme avec prefixe proche) -> STRICTEMENT REFUSEE.
+    let sibling_req = make_req(json!({
+        "toolCallId": "tc-sibling",
+        "title": format!("File ../{existing_sibling}/secret.rs")
+    }));
+    let (reply, payload) =
+        permission_response_in_cwd(&sibling_req, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+    assert!(permission_was_denied(&payload));
+
+    // 4) Hash 64 hex sans lien avec la vue courante (sonde d'une autre vue) -> REFUSE.
+    let unrelated_req = make_req(json!({
+        "toolCallId": "tc-unrelated",
+        "title": format!("File ../{unrelated_64}/secret.rs")
+    }));
+    let (reply, _) =
+        permission_response_in_cwd(&unrelated_req, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+
+    // 5) Traversal hors .bridget-commit-views via hash begaye -> REFUSE.
+    let escape_req = make_req(json!({
+        "toolCallId": "tc-escape",
+        "title": format!("File ../{stuttered_98}/../../etc/passwd")
+    }));
+    let (reply, _) =
+        permission_response_in_cwd(&escape_req, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+
+    // 6) Ecriture sur un hash begaye -> REFUSEE.
+    let write_typo = make_req(json!({
+        "toolCallId": "tc-write",
+        "kind": "edit",
+        "title": format!("File ../{stuttered_98}/src/main.rs")
+    }));
+    let (reply, _) =
+        permission_response_in_cwd(&write_typo, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn spec404_acp_usage_event_parses_camel_and_snake_case_and_emits_on_prompt_result() {
     let camel = json!({
         "stopReason": "end_turn",
