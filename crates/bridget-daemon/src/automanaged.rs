@@ -814,6 +814,17 @@ fn probe_local_claude_models(
 }
 
 fn probe_local_cursor_models(command: &str) -> Vec<DiscoveredModel> {
+    #[cfg(target_os = "macos")]
+    {
+        let has_keychain = std::env::var_os("HOME").is_some_and(|h| {
+            Path::new(&h)
+                .join("Library/Keychains/login.keychain-db")
+                .is_file()
+        });
+        if !has_keychain {
+            return Vec::new();
+        }
+    }
     let mut cmd = Command::new(command);
     cmd.arg("--list-models")
         .env_remove("CURSOR_API_KEY")

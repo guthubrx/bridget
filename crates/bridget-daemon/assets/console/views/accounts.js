@@ -1,3 +1,9 @@
+import {
+  humaniserTexteVisible,
+  pastilleEtatHtml,
+  shortHumanId,
+} from "../grammaire.js";
+
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 const ENGINE_LABELS = { antigravity: "Antigravity", claude: "Claude", codex: "Codex", cursor: "Cursor", gemini: "Gemini" };
@@ -125,6 +131,12 @@ export function renderAccountsView(ctx) {
   }
 
   const { active, snoozed } = computeActionItems(data, machinesData, snoozes, lang);
+  let hasPrimaryOnScreen = false;
+  const takePrimaryCls = () => {
+    if (hasPrimaryOnScreen) return "";
+    hasPrimaryOnScreen = true;
+    return " primary";
+  };
 
   const renderIncidentsPanel = () => {
     const inc = incidentsData;
@@ -134,66 +146,101 @@ export function renderAccountsView(ctx) {
     const list = (Array.isArray(inc.incidents) ? inc.incidents : []).filter((x) => x.status !== "resolved" && x.status !== "dismissed");
     const counts = inc.counts || {};
     const statusLabel = (s) => ({ open: en ? "Open" : "Ouvert", in_progress: en ? "In progress" : "En cours", fixed_on_main: en ? "Fixed on main" : "Corrigé sur main" }[s] || s);
+    const incidentStatut = (it) => {
+      if (it.status === "in_progress") return "pris_en_charge";
+      if (it.status === "fixed_on_main") return "revue";
+      return it.severity === "urgent" ? "incident_bloquant" : "attention";
+    };
     const hostBadges = hosts.length
-      ? hosts.map((h) => `<span class="pill ok">${esc(h.host_id)} (${esc(h.kind)})</span>`).join(" ")
+      ? hosts.map((h) => pastilleEtatHtml({ statut: "connecte", libelleOverride: `${h.host_id} (${h.kind})` })).join(" ")
       : `<span class="pill">${en ? "Headless fallback only" : "Repli headless natif uniquement"}</span>`;
     const rowsHtml = list.length
-      ? list.map((it) => `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border)">
-            <div style="min-width:0">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span class="pill ${it.severity === "urgent" ? "err" : (it.status === "in_progress" ? "ok" : "warn")}">${esc(statusLabel(it.status))}</span>
-                <strong>${esc(it.title || it.signature)}</strong>
-                <span class="row-sub">(${esc(it.incident_id)} · ${it.occurrences || 1}x)</span>
+      ? list.map((it) => {
+          const cleanTitle = humaniserTexteVisible(it.title || it.signature);
+          const cleanSummary = humaniserTexteVisible(it.summary || "");
+          const ownerLabel = it.owner_agent ? shortHumanId(it.owner_agent) : "";
+          const incPill = pastilleEtatHtml({
+            statut: incidentStatut(it),
+            libelleOverride: statusLabel(it.status),
+            faits: {
+              motif: cleanTitle || "Incident signalé sur la flotte.",
+              actionDeblocage: "Corriger la cause ou clore le signalement après vérification.",
+            },
+          });
+          return `
+          <div class="inc-item-row">
+            <div class="u-minw-0">
+              <div class="u-flex-row-wrap-6">
+                ${incPill}
+                <strong>${esc(cleanTitle)}</strong>
+                <span class="row-sub">(${esc(shortHumanId(it.incident_id))} · ${it.occurrences || 1}x)</span>
               </div>
-              <div class="row-sub" style="margin-top:3px">${esc(it.summary || "")}${it.owner_agent ? ` · ${en ? "Owner" : "Pris en charge"}: ${esc(it.owner_agent)}` : ""}${it.fix_commit ? ` · main: ${esc(String(it.fix_commit).slice(0, 8))}` : ""}</div>
+              <div class="row-sub u-mt-3">${esc(cleanSummary)}${it.owner_agent ? ` · ${en ? "Owner" : "Pris en charge"}: <span title="${esc(it.owner_agent)}">${esc(ownerLabel)}</span>` : ""}${it.fix_commit ? ` · main: ${esc(String(it.fix_commit).slice(0, 8))}` : ""}</div>
             </div>
-            <div style="display:flex;gap:6px;flex-shrink:0">
+            <div class="u-flex-row-6-noshrink">
               <button class="btn sm" type="button" data-inc-act="resolve" data-inc-id="${esc(it.incident_id)}">${en ? "Resolve" : "Clore"}</button>
               <button class="btn sm" type="button" data-inc-act="dismiss" data-inc-id="${esc(it.incident_id)}">${en ? "Dismiss" : "Faux positif"}</button>
             </div>
-          </div>`).join("")
-      : `<div class="row-sub" style="margin-top:8px">${en ? "No active Bridget incident." : "Aucun incident Bridget actif."}</div>`;
-    return `<article class="verify-card" style="margin-bottom:14px">
+          </div>`;
+        }).join("")
+      : `<div class="row-sub u-mt-8">${en ? "No active Bridget incident." : "Aucun incident Bridget actif."}</div>`;
+    const maintPill = pastilleEtatHtml({
+      statut: paused ? "suspendu" : "en_ligne",
+      libelleOverride: paused
+        ? (en ? "Auto-maintenance paused" : "Auto-maintenance en pause")
+        : (en ? "Auto-maintenance active" : "Auto-maintenance active"),
+      faits: paused ? { motif: "Coupe-circuit d'auto-maintenance activé manuellement." } : undefined,
+    });
+    const pausePrimary = paused ? takePrimaryCls() : "";
+    return `<article class="verify-card u-mb-14">
       <div class="verify-head">
         <div class="verify-title">
-          <span class="pill ${paused ? "warn" : "ok"}">${paused ? (en ? "Auto-maintenance paused" : "Auto-maintenance en pause") : (en ? "Auto-maintenance active" : "Auto-maintenance active")}</span>
+          ${maintPill}
           <span>${en ? "Bridget Incidents & Circuit Breaker" : "Incidents Bridget & Coupe-circuits"}</span>
         </div>
-        <button class="btn sm ${paused ? "primary" : ""}" type="button" id="incidentsPauseToggleBtn">${paused ? (en ? "Resume" : "Reprendre") : (en ? "Pause" : "Mettre en pause")}</button>
+        <button class="btn sm${pausePrimary}" type="button" id="incidentsPauseToggleBtn">${paused ? (en ? "Resume" : "Reprendre") : (en ? "Pause" : "Mettre en pause")}</button>
       </div>
-      <div class="row-sub" style="display:flex;gap:12px;flex-wrap:wrap;margin:6px 0">
+      <div class="row-sub u-flex-wrap-12-my6">
         <span>${en ? "Autostarts (1h)" : "Démarrages auto (1 h)"} : <strong>${Number(inc.autostart_last_hour || 0)} / ${Number(inc.max_autostart_per_hour || 2)}</strong></span>
         <span>${en ? "Open" : "Ouverts"} : <strong>${Number(counts.open || 0)}</strong></span>
         <span>${en ? "In progress" : "En cours"} : <strong>${Number(counts.in_progress || 0)}</strong></span>
         <span>${en ? "Waiting rollout" : "Sur main"} : <strong>${Number(counts.fixed_on_main || 0)}</strong></span>
       </div>
-      <div class="row-sub" style="margin-bottom:6px">${en ? "Interactive session hosts" : "Hébergeurs de session actifs"} : ${hostBadges}</div>
+      <div class="row-sub u-mb-6">${en ? "Interactive session hosts" : "Hébergeurs de session actifs"} : ${hostBadges}</div>
       ${rowsHtml}
     </article>`;
   };
 
   const renderCard = (it, isSnoozed) => {
-    const pillCls = it.severity === "err" ? "err" : "warn";
-    const pillTxt = it.severity === "err" ? (en ? "Action needed" : "À corriger") : (en ? "Attention" : "À vérifier");
+    const isErr = it.severity === "err";
+    const pillTxt = isErr ? (en ? "Action needed" : "À corriger") : (en ? "Attention" : "À contrôler");
+    const statePill = pastilleEtatHtml({
+      statut: isSnoozed ? "reporte" : (isErr ? "incident_bloquant" : "attention"),
+      libelleOverride: pillTxt,
+      faits: {
+        motif: humaniserTexteVisible(it.title),
+        actionDeblocage: humaniserTexteVisible(it.primaryLabel),
+      },
+    });
+    const primaryCls = !isSnoozed ? takePrimaryCls() : "";
     const snoozeBtn = isSnoozed
       ? `<button class="btn sm" type="button" data-unsnooze="${esc(it.key)}">${en ? "Restore" : "Réactiver"}</button>`
       : `<button class="btn sm" type="button" data-snooze="${esc(it.key)}">${en ? "Snooze 24 h" : "Ignorer 24 h"}</button>`;
     return `<article class="verify-card">
       <div class="verify-head">
         <div class="verify-title">
-          <span class="pill ${pillCls}">${esc(pillTxt)}</span>
-          <span>${esc(it.title)}</span>
+          ${statePill}
+          <span>${esc(humaniserTexteVisible(it.title))}</span>
         </div>
         <span class="pill">${esc(it.machineId)}</span>
       </div>
-      <p class="verify-body">${esc(it.body)}</p>
+      <p class="verify-body">${esc(humaniserTexteVisible(it.body))}</p>
       <div class="verify-actions">
-        <button class="btn primary sm" type="button" data-act-key="${esc(it.key)}">${esc(it.primaryLabel)}</button>
+        <button class="btn${primaryCls} sm" type="button" data-act-key="${esc(it.key)}">${esc(it.primaryLabel)}</button>
         <button class="btn sm" type="button" data-recheck="1">${en ? "Re-check" : "Revérifier"}</button>
         ${snoozeBtn}
       </div>
-      <details class="tech-log"><summary>${en ? "Technical details" : "Détails techniques"}</summary><div class="log-pre">${esc(it.tech)}</div></details>
+      <details class="tech-log"><summary>${en ? "Technical details" : "Détails techniques"}</summary><div class="log-pre">${esc(humaniserTexteVisible(it.tech))}</div></details>
     </article>`;
   };
 
@@ -204,7 +251,7 @@ export function renderAccountsView(ctx) {
   const snoozedHtml = snoozed.length
     ? `<details class="arb-tiers">
         <summary><span>${en ? `Snoozed alerts (${snoozed.length})` : `Alertes mises en sourdine (${snoozed.length})`}</span><span class="row-sub">${en ? "Hidden for 24 h" : "Masquées temporairement"}</span></summary>
-        <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">${snoozed.map((it) => renderCard(it, true)).join("")}</div>
+        <div class="u-flex-col-10-mt10">${snoozed.map((it) => renderCard(it, true)).join("")}</div>
       </details>`
     : "";
 

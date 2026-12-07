@@ -663,7 +663,7 @@ async fn spec310_preview_apply_toggle_readback_and_conflict_409() {
     assert_eq!(apply_json["readback_enabled"], true);
     assert_eq!(
         apply_json["ui_state"],
-        "Enregistré et relu — prise en compte à confirmer"
+        "Enregistré et relu - prise en compte à confirmer"
     );
 
     // Sauvegarde présente
@@ -762,6 +762,8 @@ async fn spec310_preview_apply_toggle_readback_and_conflict_409() {
 fn spec310_ui_line_budget_respected() {
     let ui_lines = INDEX_HTML.lines().count()
         + STYLES_CSS.lines().count()
+        + BOOTSTRAP_JS.lines().count()
+        + GRAMMAIRE_JS.lines().count()
         + APP_JS.lines().count()
         + API_JS.lines().count()
         + VIEW_ACCOUNTS_JS.lines().count()
@@ -771,8 +773,8 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 10_200,
-        "budget UI dépassé : {ui_lines} lignes (max 10200 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons et Spec 326 Paramètres rail + Identité 18 couleurs + Observateur 24 h)"
+        ui_lines <= 10_800,
+        "budget UI dépassé : {ui_lines} lignes (max 10800 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons, Spec 326 Paramètres rail et Spec 327 déclinaison grammaire-kit + CSP stricte)"
     );
 }
 
@@ -1985,6 +1987,121 @@ async fn spec326_instance_settings_and_introspection_routes_require_auth_and_rou
 
     let i_run = raw_http(port, "POST", "/api/introspection/run", &auth_post, Some("{}")).await;
     assert_eq!(i_run.status, 200, "{}", i_run.body);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spec327_console_assets_enforce_grammaire_kit_v011_strict_csp_and_zero_dashes() {
+    let assets: &[(&str, &str)] = &[
+        ("index.html", INDEX_HTML),
+        ("styles.css", STYLES_CSS),
+        ("bootstrap.js", BOOTSTRAP_JS),
+        ("grammaire.js", GRAMMAIRE_JS),
+        ("app.js", APP_JS),
+        ("api.js", API_JS),
+        ("logos.js", LOGOS_JS),
+        ("views/accounts.js", VIEW_ACCOUNTS_JS),
+        ("views/activity.js", VIEW_ACTIVITY_JS),
+        ("views/machines.js", VIEW_MACHINES_JS),
+        ("views/project_identity.js", VIEW_PROJECT_IDENTITY_JS),
+        ("views/settings.js", VIEW_SETTINGS_JS),
+        ("views/usage.js", VIEW_USAGE_JS),
+        ("views/usage_analytics.js", VIEW_USAGE_ANALYTICS_JS),
+        ("vendor/grammaire-kit.css", GRAMMAIRE_KIT_CSS),
+    ];
+
+    for (name, content) in assets {
+        assert!(
+            !content.contains("style=\"") && !content.contains("style='"),
+            "{name} ne doit contenir aucun attribut style inline"
+        );
+        assert!(
+            !content.contains(".style."),
+            "{name} ne doit contenir aucune mutation JS .style.*"
+        );
+        assert!(
+            !content.contains("setAttribute(\"style\"")
+                && !content.contains("setAttribute('style'"),
+            "{name} ne doit appeler aucun setAttribute('style', ...)"
+        );
+        assert!(
+            !content.contains('\u{2014}') && !content.contains('\u{2013}'),
+            "{name} ne doit contenir aucun tiret cadratin ni demi-cadratin"
+        );
+        assert!(
+            !content.to_ascii_lowercase().contains("non disponible"),
+            "{name} ne doit contenir aucune mention 'non disponible'"
+        );
+    }
+
+    // Le bundle IIFE vendor contient le message litteral de diagnostic GK-CSP-001 sans injecter de style.
+    let kit_js_sanitized =
+        GRAMMAIRE_KIT_JS.replace("Attribut HTML style=\"...\" détecté", "");
+    assert!(
+        !kit_js_sanitized.contains("style=\""),
+        "grammaire-kit.iife.js ne doit injecter aucun attribut style inline"
+    );
+
+    assert!(
+        !INDEX_HTML.contains("<script>"),
+        "index.html ne doit contenir aucun bloc <script> inline"
+    );
+    assert!(INDEX_HTML.contains("src=\"./assets/bootstrap.js\""));
+    assert!(INDEX_HTML.contains("href=\"./vendor/grammaire-kit.css\""));
+    assert!(INDEX_HTML.contains("src=\"./vendor/grammaire-kit.iife.js\""));
+    assert!(INDEX_HTML.contains("data-gk-conforme=\"true\""));
+
+    assert!(GRAMMAIRE_JS.contains("DECLARATION_BRIDGET"));
+    assert!(GRAMMAIRE_JS.contains("bridget-atelier"));
+    assert!(GRAMMAIRE_JS.contains("bridget-lecture"));
+    assert!(GRAMMAIRE_JS.contains("registre.decliner("));
+    assert!(GRAMMAIRE_JS.contains("creerPastilleEtat("));
+    assert!(GRAMMAIRE_JS.contains("creerBandeauBlocage("));
+    assert!(GRAMMAIRE_JS.contains("controlerEcran("));
+}
+
+#[tokio::test]
+async fn spec327_console_routes_serve_strict_csp_and_grammaire_kit_assets() {
+    let dir = temp_private_dir("spec327");
+    let prefs = dir.join("ui-prefs.json");
+    let reg = dir.join("agents.json");
+    write_private_registry(&reg, true);
+
+    let (port, _launch_token, _state) =
+        spawn_test_server(Some(reg.clone()), Some(reg), prefs, Duration::from_secs(60)).await;
+    let host_val = format!("127.0.0.1:{port}");
+    let host_only = [("Host", host_val.as_str())];
+
+    for path in [
+        "/",
+        "/assets/bootstrap.js",
+        "/assets/grammaire.js",
+        "/vendor/grammaire-kit.css",
+        "/vendor/grammaire-kit.iife.js",
+        "/assets/styles.css",
+        "/assets/app.js",
+    ] {
+        let resp = raw_http(port, "GET", path, &host_only, None).await;
+        assert_eq!(resp.status, 200, "route {path}: {}", resp.body);
+        let csp = resp
+            .headers
+            .get("content-security-policy")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            csp.contains("script-src 'self'") && csp.contains("style-src 'self'"),
+            "CSP stricte attendue sur {path}, recue: {csp}"
+        );
+        assert!(
+            !csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"),
+            "CSP sur {path} ne doit contenir aucun unsafe-inline ni unsafe-eval: {csp}"
+        );
+        assert!(
+            !csp.contains("frame-ancestors"),
+            "CSP sur {path} ne doit pas bloquer l'integration ?embed=drawer: {csp}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

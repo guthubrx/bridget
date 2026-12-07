@@ -32,6 +32,10 @@ use std::time::{Duration, Instant};
 
 const INDEX_HTML: &str = include_str!("../assets/console/index.html");
 const STYLES_CSS: &str = include_str!("../assets/console/styles.css");
+const BOOTSTRAP_JS: &str = include_str!("../assets/console/bootstrap.js");
+const GRAMMAIRE_JS: &str = include_str!("../assets/console/grammaire.js");
+const GRAMMAIRE_KIT_CSS: &str = include_str!("../assets/console/vendor/grammaire-kit.css");
+const GRAMMAIRE_KIT_JS: &str = include_str!("../assets/console/vendor/grammaire-kit.iife.js");
 const APP_JS: &str = include_str!("../assets/console/app.js");
 const API_JS: &str = include_str!("../assets/console/api.js");
 const LOGOS_JS: &str = include_str!("../assets/console/logos.js");
@@ -711,6 +715,12 @@ fn security_headers() -> HeaderMap {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'",
+        ),
+    );
     headers
 }
 
@@ -959,6 +969,46 @@ async fn serve_asset(
 
 async fn route_styles(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(state, headers, "text/css; charset=utf-8", STYLES_CSS).await
+}
+
+async fn route_bootstrap_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        BOOTSTRAP_JS,
+    )
+    .await
+}
+
+async fn route_grammaire_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        GRAMMAIRE_JS,
+    )
+    .await
+}
+
+async fn route_grammaire_kit_css(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_asset(state, headers, "text/css; charset=utf-8", GRAMMAIRE_KIT_CSS).await
+}
+
+async fn route_grammaire_kit_js(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        GRAMMAIRE_KIT_JS,
+    )
+    .await
 }
 
 async fn route_app_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
@@ -1420,7 +1470,7 @@ async fn route_api_accounts_apply(
 
     match res {
         Ok(Ok(mut view)) => {
-            view["ui_state"] = json!("Enregistré et relu — prise en compte à confirmer");
+            view["ui_state"] = json!("Enregistré et relu - prise en compte à confirmer");
             json_with_headers(StatusCode::OK, view)
         }
         Ok(Err((status, code, msg, ui_state))) => error_response(status, &code, &msg, &ui_state),
@@ -1439,6 +1489,18 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route("/favicon.svg", get(route_bridget_logo_svg))
         .route("/favicon.ico", get(route_bridget_logo_svg))
         .route("/assets/bridget-logo.svg", get(route_bridget_logo_svg))
+        .route("/vendor/grammaire-kit.css", get(route_grammaire_kit_css))
+        .route("/vendor/grammaire-kit.iife.js", get(route_grammaire_kit_js))
+        .route(
+            "/assets/vendor/grammaire-kit.css",
+            get(route_grammaire_kit_css),
+        )
+        .route(
+            "/assets/vendor/grammaire-kit.iife.js",
+            get(route_grammaire_kit_js),
+        )
+        .route("/assets/bootstrap.js", get(route_bootstrap_js))
+        .route("/assets/grammaire.js", get(route_grammaire_js))
         .route("/assets/styles.css", get(route_styles))
         .route("/assets/app.js", get(route_app_js))
         .route("/assets/api.js", get(route_api_js))

@@ -1,4 +1,5 @@
 import { vendorLogoSvg } from "../logos.js";
+import { bandeauBlocageHtml, pastilleEtatHtml, pctWidthCls } from "../grammaire.js";
 import { renderEntityBadge } from "./project_identity.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -278,7 +279,7 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, layoutSta
       const inst = cli.filter((c) => c.installed).length;
       const out = cli.filter((c) => c.installed && c.update_status === "update_available").length;
       return out > 0
-        ? `${inst} CLI · ${out} ${lang === "en" ? "update(s)" : "MàJ"}`
+        ? `${inst} CLI · ${out} ${lang === "en" ? (out > 1 ? "updates" : "update") : "MàJ"}`
         : `${inst} CLI · ${lang === "en" ? "up to date" : "à jour"}`;
     }
     if (!m.reachable) return sshFailureShortLabel(m, lang);
@@ -384,7 +385,7 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, layoutSta
 
   const hasOffline = machines.some((m) => !m.reachable);
   const canvasHeight = Math.max(300, Math.min(1000, Math.round(layoutState?.canvas_height || 460)));
-  const svgInner = `<svg class="fleet-svg" id="fleetTopoSvg" width="100%" height="100%" role="img" aria-label="${lang === "en" ? "Fleet topology map" : "Carte de la flotte Bridget"}">
+  const svgInner = `<svg class="fleet-svg" id="fleetTopoSvg" width="100%" height="${canvasHeight}" role="img" aria-label="${lang === "en" ? "Fleet topology map" : "Carte de la flotte Bridget"}">
       <rect class="fleet-pan-bg" id="fleetPanBg" x="0" y="0" width="100%" height="100%" />
       <g id="fleetViewport" transform="translate(460,230) scale(1)">
         <g data-svg-layer="wires">${wires.join("")}</g>
@@ -399,10 +400,10 @@ function renderFleetSvg(machines, candidates, selectedId, layer, lang, layoutSta
       <span class="fleet-legend-item"><span class="fleet-legend-dot unlinked"></span>${lang === "en" ? "Not linked" : "Non relié"}</span>
     </div>
     <div class="fleet-hud-zoom">
-      <button type="button" class="fleet-hud-btn" id="fleetZoomOutBtn" title="${lang === "en" ? "Zoom out" : "Dézoomer"}">−</button>
+      <button type="button" class="fleet-hud-btn" id="fleetZoomOutBtn" title="${lang === "en" ? "Zoom out" : "Dézoomer"}" aria-label="${lang === "en" ? "Zoom out" : "Dézoomer"}">−</button>
       <button type="button" class="fleet-hud-btn fleet-hud-pct" id="fleetZoomPctBtn" title="${lang === "en" ? "Reset zoom to 100%" : "Zoom 100 %"}">100 %</button>
-      <button type="button" class="fleet-hud-btn" id="fleetZoomInBtn" title="${lang === "en" ? "Zoom in" : "Zoomer"}">+</button>
-      <button type="button" class="fleet-hud-btn" id="fleetFitBtn" title="${lang === "en" ? "Fit all servers in view" : "Recadrer tous les serveurs"}">⊡</button>
+      <button type="button" class="fleet-hud-btn" id="fleetZoomInBtn" title="${lang === "en" ? "Zoom in" : "Zoomer"}" aria-label="${lang === "en" ? "Zoom in" : "Zoomer"}">+</button>
+      <button type="button" class="fleet-hud-btn" id="fleetFitBtn" title="${lang === "en" ? "Fit all servers in view" : "Recadrer tous les serveurs"}" aria-label="${lang === "en" ? "Fit all servers in view" : "Recadrer tous les serveurs"}">⊡</button>
     </div>`;
   return { svgInner, layout: { boxes, edges, preset, hasCustom, canvasHeight } };
 }
@@ -424,7 +425,7 @@ function sshFailureShortLabel(m, lang) {
   }
 }
 
-function renderSshDiagPanel(m, localPubkey, lang) {
+function renderSshDiagPanel(m, localPubkey, lang, takePrimary) {
   if (m.is_local || m.reachable) return "";
   const host = m.ssh_hostname || m.machine_id;
   const user = m.ssh_user || "";
@@ -471,14 +472,12 @@ function renderSshDiagPanel(m, localPubkey, lang) {
     ? `<button class="btn sm" type="button" data-copy-text="${esc(localPubkey)}" data-copy-label="${lang === "en" ? "Local SSH public key copied." : "Clé publique SSH locale copiée."}">${lang === "en" ? "Copy my SSH public key" : "Copier ma clé publique SSH"}</button>`
     : "";
   const copyIdBtn = `<button class="btn sm" type="button" data-copy-text="${esc(copyIdCmd)}" data-copy-label="${lang === "en" ? "ssh-copy-id command copied." : "Commande ssh-copy-id copiée."}">${lang === "en" ? "Copy ssh-copy-id" : "Copier ssh-copy-id"}</button>`;
+  const priCls = takePrimary ? takePrimary() : " primary";
   return `<div class="ssh-diag-box" id="activeSshDiagBox">
-    <div class="ssh-diag-head">
-      <span class="ssh-diag-title">✕ ${esc(title)}</span>
-    </div>
-    <div class="ssh-diag-desc">${esc(desc)}</div>
+    ${bandeauBlocageHtml({ titre: title, motif: desc, bloquant: true })}
     ${rawHtml}
     <div class="ssh-diag-actions">
-      <button class="btn primary sm" type="button" data-edit-ssh="${esc(m.machine_id)}">${lang === "en" ? "Edit SSH user / port" : "Modifier utilisateur / port SSH"}</button>
+      <button class="btn${priCls} sm" type="button" data-edit-ssh="${esc(m.machine_id)}">${lang === "en" ? "Edit SSH user / port" : "Modifier utilisateur / port SSH"}</button>
       ${pubBtn}
       ${copyIdBtn}
       <button class="btn sm" type="button" data-retest-ssh="${esc(m.machine_id)}">↻ ${lang === "en" ? "Retest SSH" : "Retester SSH"}</button>
@@ -486,7 +485,7 @@ function renderSshDiagPanel(m, localPubkey, lang) {
   </div>`;
 }
 
-function renderActiveMachineDock(m, lang, localPubkey) {
+function renderActiveMachineDock(m, lang, localPubkey, takePrimary) {
   const disk = m.disk;
   const diskFree = disk ? fmtGb(disk.free_bytes) : "-";
   const diskTot = disk ? fmtGb(disk.total_bytes) : "";
@@ -494,14 +493,16 @@ function renderActiveMachineDock(m, lang, localPubkey) {
   const usedPct = diskPct !== null ? Math.max(0, Math.min(100, 100 - diskPct)) : 0;
   const diskCls = disk && disk.low_disk ? "err" : (diskPct !== null && diskPct < 25 ? "warn" : "");
 
+  const sshDiagHtml = renderSshDiagPanel(m, localPubkey, lang, takePrimary);
+
   const machineOutdated = m.reachable
     ? (m.clients || []).filter((c) => c.installed && c.update_status === "update_available")
     : [];
   const machineUpdateBtn = machineOutdated.length > 0
-    ? `<button class="btn primary sm" type="button" data-batch-machine="${esc(m.machine_id)}">${lang === "en" ? "Update" : "Mettre à jour"} (${machineOutdated.length})</button>`
+    ? `<button class="btn${takePrimary()} sm" type="button" data-batch-machine="${esc(m.machine_id)}">${lang === "en" ? "Update" : "Mettre à jour"} (${machineOutdated.length})</button>`
     : "";
   const installWorkerBtn = !m.is_local && m.in_federation && m.reachable && m.worker_state !== "running"
-    ? `<button class="btn primary sm" type="button" data-install-worker="${esc(m.machine_id)}">${lang === "en" ? "Install / start worker" : "Installer / démarrer worker"}</button>`
+    ? `<button class="btn${takePrimary()} sm" type="button" data-install-worker="${esc(m.machine_id)}">${lang === "en" ? "Install / start worker" : "Installer / démarrer worker"}</button>`
     : "";
   const sshBtn = !m.is_local ? `<button class="btn sm" type="button" data-edit-ssh="${esc(m.machine_id)}">SSH</button>` : "";
   const removeBtn = !m.is_local && !m.is_master
@@ -514,7 +515,7 @@ function renderActiveMachineDock(m, lang, localPubkey) {
         <div><strong>${lang === "en" ? "Encrypted vault" : "Coffre chiffré"}</strong> · <span class="mono">${esc((m.vault_paths && m.vault_paths.skills_ram) || "/dev/shm")}</span></div>
         <div class="vault-bar-actions">
           <button class="btn sm" type="button" data-vault-m="${esc(m.machine_id)}" data-vault-action="status">${lang === "en" ? "Status" : "État"}</button>
-          <button class="btn primary sm" type="button" data-vault-m="${esc(m.machine_id)}" data-vault-action="unlock">${lang === "en" ? "Unlock" : "Déverrouiller"}</button>
+          <button class="btn sm" type="button" data-vault-m="${esc(m.machine_id)}" data-vault-action="unlock">${lang === "en" ? "Unlock" : "Déverrouiller"}</button>
           <button class="btn sm" type="button" data-vault-m="${esc(m.machine_id)}" data-vault-action="sync_skills">Sync skills RAM</button>
           <button class="btn danger sm" type="button" data-vault-m="${esc(m.machine_id)}" data-vault-action="lock">${lang === "en" ? "Lock" : "Verrouiller"}</button>
         </div>
@@ -529,36 +530,42 @@ function renderActiveMachineDock(m, lang, localPubkey) {
       macNote = `<div class="macos-note"><strong>${lang === "en" ? "Remote macOS · Auto-lock active" : "macOS distant · Verrouillage auto actif"}</strong>${lang === "en" ? "Keychain is unlocked now, but will lock again on sleep." : "Le trousseau est ouvert mais macOS le reverrouillera en veille."}</div>`;
     }
   }
-  const repairs = (m.suggested_repairs || []).map((r, idx) =>
-    `<button class="btn sm${r.action === "configure_ssh" || r.action === "macos_keychain_unlock_guide" || r.action === "macos_keychain_no_autolock" ? " primary" : ""}" type="button" data-repair-m="${esc(m.machine_id)}" data-repair-idx="${idx}">${esc(r.label)}</button>`
-  ).join("");
+  const repairs = (m.suggested_repairs || []).map((r, idx) => {
+    const wantsPri = r.action === "configure_ssh" || r.action === "macos_keychain_unlock_guide" || r.action === "macos_keychain_no_autolock";
+    return `<button class="btn sm${wantsPri ? takePrimary() : ""}" type="button" data-repair-m="${esc(m.machine_id)}" data-repair-idx="${idx}">${esc(r.label)}</button>`;
+  }).join("");
 
   const cliRows = (m.clients || []).map((c) => {
     let st, detail, actionBtn;
     if (!c.installed) {
-      st = `<span class="status-pill muted">○ ${lang === "en" ? "Absent" : "Absent"}</span>`;
+      st = pastilleEtatHtml({ statut: "inactif", libelleOverride: lang === "en" ? "Absent" : "Non installé" });
       detail = c.install_summary || "";
-      actionBtn = m.reachable ? `<button class="btn primary sm" type="button" data-deploy-m="${esc(m.machine_id)}" data-deploy-c="${esc(c.id)}" data-deploy-mode="install">${lang === "en" ? "Install" : "Installer"}</button>` : `<span class="row-sub">-</span>`;
+      actionBtn = m.reachable ? `<button class="btn sm" type="button" data-deploy-m="${esc(m.machine_id)}" data-deploy-c="${esc(c.id)}" data-deploy-mode="install">${lang === "en" ? "Install" : "Installer"}</button>` : `<span class="row-sub">-</span>`;
     } else if (c.update_status === "update_available") {
-      st = `<span class="status-pill warn">▲ ${lang === "en" ? "Update" : "MàJ dispo"}</span>`;
+      st = pastilleEtatHtml({ statut: "mise_a_jour", libelleOverride: lang === "en" ? "Update ready" : "MàJ prête" });
       detail = `${c.version || "?"} -> ${c.latest_version}`;
-      actionBtn = m.reachable ? `<button class="btn primary sm" type="button" data-deploy-m="${esc(m.machine_id)}" data-deploy-c="${esc(c.id)}" data-deploy-mode="update">${lang === "en" ? "Update" : "Mettre à jour"}</button>` : `<span class="row-sub">-</span>`;
+      actionBtn = m.reachable ? `<button class="btn${takePrimary()} sm" type="button" data-deploy-m="${esc(m.machine_id)}" data-deploy-c="${esc(c.id)}" data-deploy-mode="update">${lang === "en" ? "Update" : "Mettre à jour"}</button>` : `<span class="row-sub">-</span>`;
     } else if (c.update_status === "up_to_date") {
-      st = `<span class="status-pill ok">● ${lang === "en" ? "Up to date" : "À jour"}</span>`;
+      st = pastilleEtatHtml({ statut: "a_jour", libelleOverride: lang === "en" ? "Up to date" : "Conforme" });
       detail = `${c.version || ""}${c.path ? ` · ${c.path}` : ""}`;
-      actionBtn = m.reachable ? `<button class="btn subtle sm" type="button" data-deploy-m="${esc(m.machine_id)}" data-deploy-c="${esc(c.id)}" data-deploy-mode="update">↻</button>` : "";
+      actionBtn = m.reachable ? `<button class="btn subtle sm" type="button" aria-label="${lang === "en" ? `Reinstall ${c.label}` : `Vérifier ou mettre à jour ${c.label}`}" title="${lang === "en" ? `Reinstall ${c.label}` : `Vérifier ou mettre à jour ${c.label}`}" data-deploy-m="${esc(m.machine_id)}" data-deploy-c="${esc(c.id)}" data-deploy-mode="update">↻</button>` : "";
     } else {
-      st = `<span class="status-pill ok">● ${lang === "en" ? "Installed" : "Installé"}</span>`;
+      st = pastilleEtatHtml({ statut: "connecte", libelleOverride: lang === "en" ? "Installed" : "Installé" });
       detail = `${c.version || ""}${c.path ? ` · ${c.path}` : ""}`;
       actionBtn = m.reachable ? `<button class="btn subtle sm" type="button" data-deploy-m="${esc(m.machine_id)}" data-deploy-c="${esc(c.id)}" data-deploy-mode="update">${lang === "en" ? "Check" : "Vérifier"}</button>` : "";
     }
     return `<div class="row">
       <div class="row-label v-label-inline">${vendorLogoSvg(c.id, 15)}<span>${esc(c.label)}</span></div>
-      <div class="row-detail" style="grid-column:span 2" title="${esc(detail)}">${esc(detail)}</div>
+      <div class="row-detail u-span-2" title="${esc(detail)}">${esc(detail)}</div>
       <div>${st}</div>
       <div class="row-actions">${actionBtn}</div>
     </div>`;
   }).join("");
+
+  const workerPill = pastilleEtatHtml({
+    statut: m.is_local || m.worker_state === "running" ? "en_ligne" : "attention",
+    libelleOverride: m.is_local ? "Local" : (m.worker_state === "running" ? "Worker actif" : "Worker arrêté"),
+  });
 
   return `<section class="dock-panel">
     <div class="dock-head">
@@ -567,16 +574,16 @@ function renderActiveMachineDock(m, lang, localPubkey) {
         <h3>${esc(m.machine_id)}</h3>
         <span class="pill">${esc(`${m.os || "?"} ${m.arch || ""}`.trim())}</span>
         ${modeBadge}
-        <span class="pill ${m.worker_state === "running" || m.is_local ? "ok" : "warn"}">${m.is_local ? "Local" : (m.worker_state === "running" ? "Worker actif" : "Worker inactif")}</span>
+        ${workerPill}
       </div>
       <div class="badges">${machineUpdateBtn}${installWorkerBtn}${sshBtn}${removeBtn}</div>
     </div>
-    ${renderSshDiagPanel(m, localPubkey, lang)}
+    ${sshDiagHtml}
     <div class="dock-grid">
       <div class="dock-kv">
         <span class="dock-kv-label">${lang === "en" ? "Disk space" : "Espace disque"}</span>
         <strong>${disk ? `${diskFree} ${lang === "en" ? "free" : "libres"} / ${diskTot} (${diskPct} %)` : (lang === "en" ? "Not measured" : "Non mesuré")}</strong>
-        ${disk ? `<div class="disk-bar ${diskCls}"><span style="width:${usedPct}%"></span></div>` : ""}
+        ${disk ? `<div class="disk-bar ${diskCls}"><span class="${pctWidthCls(usedPct)}"></span></div>` : ""}
       </div>
       <div class="dock-kv">
         <span class="dock-kv-label">Bridget</span>
@@ -690,11 +697,18 @@ export function renderMachinesView(ctx) {
     ["vertical", lang === "en" ? "Vertical" : "Vertical", "⇅"],
   ];
 
+  let hasPrimaryOnScreen = false;
+  const takePrimary = () => {
+    if (hasPrimaryOnScreen) return "";
+    hasPrimaryOnScreen = true;
+    return " primary";
+  };
+
   const svgResult = renderFleetSvg(machines, candidates, effectiveSel, activeLayer, lang, layoutObj);
   const activePreset = svgResult.layout.preset;
   const activePresetMeta = presets.find(([id]) => id === activePreset) || presets[0];
   const topoHtml = `<section class="topo-card${fleetFullscreen ? " is-fullscreen" : ""}" id="fleetTopoCard">
-    <div class="fleet-canvas-shell" id="fleetCanvasShell" style="height:${svgResult.layout.canvasHeight}px">
+    <div class="fleet-canvas-shell" id="fleetCanvasShell">
       <div class="fleet-overlay-top">
         <div class="topo-title-grp">
           <h2>${lang === "en" ? "Fleet & Servers" : "Flotte & Serveurs"}</h2>
@@ -722,12 +736,16 @@ export function renderMachinesView(ctx) {
     <div class="fleet-resize-handle" id="fleetResizeHandle" title="${lang === "en" ? "Drag vertically to resize map" : "Glisser verticalement pour agrandir ou réduire la carte"}"></div>
   </section>`;
 
+  const batchOutdatedPrimary = (selectedMachine && selectedMachine.reachable && outdatedAll.length > 0)
+    ? takePrimary()
+    : "";
+
   const dockHtml = selectedMachine
-    ? renderActiveMachineDock(selectedMachine, lang, data.local_ssh_pubkey || null)
-    : renderEnrollmentDock(effectiveSel, candidates, lang);
+    ? renderActiveMachineDock(selectedMachine, lang, data.local_ssh_pubkey || null, takePrimary)
+    : (() => { hasPrimaryOnScreen = true; return renderEnrollmentDock(effectiveSel, candidates, lang); })();
 
   const clientPills = [...byClient.values()].map((g) =>
-    `<button class="btn sm ${g.outdated > 0 ? "primary" : "subtle"}" type="button" data-batch-client="${esc(g.id)}">${vendorLogoSvg(g.id, 13)}<span>${esc(g.label)} (${g.items.length}${g.outdated > 0 ? ` · ${g.outdated} MàJ` : ""})</span></button>`
+    `<button class="btn sm subtle" type="button" data-batch-client="${esc(g.id)}">${vendorLogoSvg(g.id, 13)}<span>${esc(g.label)} (${g.items.length}${g.outdated > 0 ? ` · ${g.outdated} MàJ` : ""})</span></button>`
   ).join("");
 
   const batchBar = `<div class="batch-bar">
@@ -736,10 +754,10 @@ export function renderMachinesView(ctx) {
       : (lang === "en" ? "All verifiable CLI tools are up to date." : "Tous les outils CLI vérifiables sont à jour.")}</div>
     <div class="batch-bar-actions">
       <button class="btn sm" type="button" id="reloadRegistryBtn" title="Recharger agents.json à chaud">↻ ${lang === "en" ? "Hot-reload registry" : "Recharger registre"}</button>
-      ${outdatedAll.length > 0 ? `<button class="btn primary sm" type="button" id="batchUpdateOutdatedBtn">${lang === "en" ? "Update all" : "Tout mettre à jour"} (${outdatedAll.length})</button>` : ""}
+      ${outdatedAll.length > 0 ? `<button class="btn${batchOutdatedPrimary} sm" type="button" id="batchUpdateOutdatedBtn">${lang === "en" ? "Update all" : "Tout mettre à jour"} (${outdatedAll.length})</button>` : ""}
       ${installedAll.length > 0 ? `<button class="btn sm" type="button" id="batchUpdateAllInstalledBtn">${lang === "en" ? "Check all CLIs" : "Tout vérifier"} (${installedAll.length})</button>` : ""}
     </div>
-    ${clientPills ? `<div style="flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:8px;border-top:1px solid var(--border)">${clientPills}</div>` : ""}
+    ${clientPills ? `<div class="batch-client-pills">${clientPills}</div>` : ""}
   </div>`;
 
   const tableRows = machines.map((m) => {
@@ -748,18 +766,28 @@ export function renderMachinesView(ctx) {
     const diskCell = m.disk
       ? `<span class="${m.disk.low_disk ? "u-err" : (m.disk.free_pct < 25 ? "u-warn" : "u-ok")}">${esc(fmtGb(m.disk.free_bytes))} (${m.disk.free_pct} %)</span>`
       : `<span class="u-muted">-</span>`;
+    const rowStatePill = m.reachable
+      ? pastilleEtatHtml({ statut: "en_ligne", libelleOverride: lang === "en" ? "Online" : "En ligne" })
+      : pastilleEtatHtml({
+          statut: "hors_ligne",
+          libelleOverride: lang === "en" ? "Offline" : "Hors ligne",
+          faits: {
+            motif: sshFailureShortLabel(m, lang),
+            actionDeblocage: "Vérifier l'accès SSH de cette machine.",
+          },
+        });
     return `<tr class="clickable${m.machine_id === effectiveSel ? " is-row-sel" : ""}" data-tbl-node="${esc(m.machine_id)}">
-      <td><span class="dot ${m.reachable ? "ok" : "err"}" style="margin-right:7px"></span>${renderEntityBadge("machine", m.machine_id, instanceSettings)}</td>
+      <td><span class="dot ${m.reachable ? "ok" : "err"} u-mr-7"></span>${renderEntityBadge("machine", m.machine_id, instanceSettings)}</td>
       <td>${m.is_master ? (lang === "en" ? "Master" : "Maître") : (m.is_local ? "Local" : "Worker")} · <span class="u-muted">${esc(m.os || "-")}</span></td>
       <td>${diskCell}</td>
       <td>${inst} CLI${out > 0 ? ` · <span class="u-warn">${out} MàJ</span>` : ""}</td>
-      <td style="text-align:right"><span class="pill ${m.reachable ? "ok" : "err"}">${m.reachable ? (lang === "en" ? "Online" : "En ligne") : (lang === "en" ? "Offline" : "Hors ligne")}</span></td>
+      <td class="u-text-right">${rowStatePill}</td>
     </tr>`;
   }).join("");
 
   const tableHtml = `<section class="fleet-table-card">
     <table class="fleet-table">
-      <thead><tr><th>Machine</th><th>${lang === "en" ? "Role" : "Rôle"}</th><th>${lang === "en" ? "Free disk" : "Disque libre"}</th><th>CLI</th><th style="text-align:right">${lang === "en" ? "Status" : "État"}</th></tr></thead>
+      <thead><tr><th>Machine</th><th>${lang === "en" ? "Role" : "Rôle"}</th><th>${lang === "en" ? "Free disk" : "Disque libre"}</th><th>CLI</th><th class="u-text-right">${lang === "en" ? "Status" : "État"}</th></tr></thead>
       <tbody>${tableRows}</tbody>
     </table>
   </section>`;
@@ -1021,7 +1049,8 @@ export function renderMachinesView(ctx) {
 
   // Poignée de redimensionnement vertical en bas de la carte.
   const resizeHandle = document.getElementById("fleetResizeHandle");
-  if (resizeHandle && canvasShell && !fleetFullscreen) {
+  const topoSvgEl = document.getElementById("fleetTopoSvg");
+  if (resizeHandle && canvasShell && topoSvgEl && !fleetFullscreen) {
     let rsz = null;
     resizeHandle.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0) return;
@@ -1032,7 +1061,7 @@ export function renderMachinesView(ctx) {
     resizeHandle.addEventListener("pointermove", (ev) => {
       if (!rsz || ev.pointerId !== rsz.pointerId) return;
       const nextH = Math.max(300, Math.min(920, Math.round(rsz.startH + (ev.clientY - rsz.startY))));
-      canvasShell.style.height = `${nextH}px`;
+      topoSvgEl.setAttribute("height", String(nextH));
     });
     const finishResize = (ev, cancelled) => {
       if (!rsz || ev.pointerId !== rsz.pointerId) return;
@@ -1054,9 +1083,9 @@ export function renderMachinesView(ctx) {
     t.onclick = (ev) => { ev.stopPropagation(); if (onRefreshMachines) onRefreshMachines(true); };
   }
   const batchOutBtn = document.getElementById("batchUpdateOutdatedBtn");
-  if (batchOutBtn && onBatchUpdate) batchOutBtn.onclick = () => onBatchUpdate(outdatedAll, `Mettre à jour ${outdatedAll.length} client(s) CLI en retard`);
+  if (batchOutBtn && onBatchUpdate) batchOutBtn.onclick = () => onBatchUpdate(outdatedAll, `Mettre à jour ${outdatedAll.length} ${outdatedAll.length > 1 ? "clients" : "client"} CLI en retard`);
   const batchAllBtn = document.getElementById("batchUpdateAllInstalledBtn");
-  if (batchAllBtn && onBatchUpdate) batchAllBtn.onclick = () => onBatchUpdate(installedAll, `Vérifier / mettre à jour ${installedAll.length} client(s) CLI installés`);
+  if (batchAllBtn && onBatchUpdate) batchAllBtn.onclick = () => onBatchUpdate(installedAll, `Vérifier / mettre à jour ${installedAll.length} ${installedAll.length > 1 ? "clients CLI installés" : "client CLI installé"}`);
   for (const b of root.querySelectorAll("[data-batch-client]")) {
     b.onclick = () => { const grp = byClient.get(b.getAttribute("data-batch-client")); if (grp && grp.items.length && onBatchUpdate) onBatchUpdate(grp.items, `Mettre à jour ${grp.label} (${grp.items.length})`); };
   }

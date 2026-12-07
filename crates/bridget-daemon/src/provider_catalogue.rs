@@ -1336,6 +1336,24 @@ fn probe_cursor(
     let plain = |cause| (cause, None);
     let env = crate::lifecycle::build_environment(def, source)
         .map_err(|_| plain(CatalogueCause::SourceUnavailable))?;
+    #[cfg(target_os = "macos")]
+    {
+        let is_real_cursor_bin = std::path::Path::new(&def.command)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == "cursor-agent");
+        let has_keychain = env
+            .iter()
+            .find(|(k, _)| k.as_str() == "HOME")
+            .is_some_and(|(_, h)| {
+                std::path::Path::new(h)
+                    .join("Library/Keychains/login.keychain-db")
+                    .is_file()
+            });
+        if is_real_cursor_bin && !has_keychain {
+            return Ok((Vec::new(), None));
+        }
+    }
     let mut cmd = std::process::Command::new(&def.command);
     cmd.arg("--list-models")
         .env_clear()
