@@ -6575,6 +6575,9 @@ fn enrich_step_terminal_error(
             return format!("{raw} (budget reply_timeout={eff_timeout}s atteint)");
         }
     }
+    if raw == "remote_execution_ended" {
+        return "remote_execution_ended (processus enfant distant arrêté sur la machine worker ; commits et modifications du worktree conservés)".into();
+    }
     raw
 }
 
@@ -6778,6 +6781,8 @@ fn is_transient_verifier_start_failure(err: Option<&str>) -> bool {
     code == "remote_start_failed"
         || code.starts_with("remote_start_failed:")
         || code == "worker_unavailable"
+        || code == "remote_execution_ended"
+        || code == "unreachable"
 }
 
 /// Détermine si l'échec d'un vérificateur provient d'un quota fournisseur épuisé
@@ -17481,5 +17486,31 @@ mod tests {
             Some(&json!(true))
         );
         assert_eq!(fs_after.get("stop_confirmed"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn incident459_graph_retries_verifier_on_remote_execution_ended_and_enriches_producer_error() {
+        assert!(is_transient_verifier_start_failure(Some("remote_execution_ended")));
+        assert!(is_transient_verifier_start_failure(Some("unreachable")));
+
+        let mut prod = crate::delegation::lineage_test_task(
+            "ee882732-cab3-43b7-b59f-e6b5521dc5f5",
+            "owner-parix",
+            "inst-owner",
+            "inst-owner",
+            "child-ee882732",
+            None,
+            "failed",
+            1_796_654_102,
+        );
+        prod.error = Some("remote_execution_ended".into());
+        let enriched = enrich_step_terminal_error(&prod, || "producer_task_failed".into());
+        assert!(
+            enriched.contains("remote_execution_ended")
+                && enriched.contains("commits et modifications du worktree conservés")
+                && !enriched.contains('\u{2014}')
+                && !enriched.contains('\u{2013}'),
+            "erreur enrichie inattendue : {enriched}"
+        );
     }
 }

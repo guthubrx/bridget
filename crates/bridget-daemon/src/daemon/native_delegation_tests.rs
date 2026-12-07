@@ -29929,3 +29929,256 @@ fn spec321_quota_exhausted_refuses_honestly_and_proposes_zero_gachis_alternative
     assert_eq!(payload["detail"]["exhausted_target"]["model"], "claude-opus-5-5");
     assert_eq!(payload["detail"]["alternatives"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn incident459_remote_worker_reboot_terminal_observation_fails_working_task_and_harvests_git_report() {
+    use bridget_transport::protocol::*;
+    let (mut st, config, mut task, _) = remote162_capture_fixture();
+    let registry = st
+        .fixture_root
+        .as_ref()
+        .unwrap()
+        .0
+        .join("inc459-registry.json");
+    std::fs::write(
+        &registry,
+        serde_json::to_vec(&json!({
+            "agents": {},
+            "machines": {
+                "cartae": {
+                    "enabled": true,
+                    "worker_id": "worker-cartae",
+                    "provisioning_revision": 1,
+                    "credential_fingerprint": "c".repeat(64),
+                    "allowed_agent_types": ["native-test"],
+                    "mappings": {}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o600)).unwrap();
+    st.registry = AgentRegistry::load_from_path(registry).unwrap();
+    let base_sha = "1111111111111111111111111111111111111111";
+    let head_sha = "2222222222222222222222222222222222222222";
+    task.workspace = Some(WorkspaceRecord {
+        strategy: crate::delegation::WorkspaceStrategy::Worktree,
+        state: WorkspaceState::Active,
+        toplevel: "/tmp/parix".into(),
+        path: "/tmp/parix/.worktrees/ee882732".into(),
+        branch: "bridget/ee882732".into(),
+        base_commit: base_sha.into(),
+        head_commit: None,
+        branch_commit: None,
+        head_on_branch: None,
+        commit_count: None,
+        commits: Vec::new(),
+        truncated: false,
+        dirty: None,
+        commit_view: None,
+    });
+    st.delegation_store.save(&task).unwrap();
+    let task = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    let cmd = remote_command_identity(&st, &task).unwrap();
+    let worker = remote_worker_identity(task.remote_placement.as_ref().unwrap());
+    let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    st.connections.insert(
+        "worker459".into(),
+        Arc::new(Mutex::new(std::io::BufWriter::new(socket))),
+    );
+    st.remote_workers.insert(
+        "cartae".into(),
+        super::super::RemoteWorkerConnection {
+            catalogues: HashMap::new(),
+            catalogue_refresh_id: "epoch459".into(),
+            catalogue_refresh_at: None,
+            identity: worker.clone(),
+            conn_id: "worker459".into(),
+            epoch: "epoch459".into(),
+            capabilities: vec![],
+            last_contact: Instant::now(),
+            last_contact_at: unix_timestamp(),
+            contact: WorkerContactState::Connected,
+        },
+    );
+    // Simulation du reboot de la machine worker : aucune route enfant vivante dans router,
+    // et managed_spawns a meme pu etre vide en memoire avant l'arrivee de l'Observation.
+    if let Some(child_conn) = st
+        .router
+        .get_agent(&task.child)
+        .map(|r| r.connection_id.clone())
+    {
+        st.router.unregister_by_conn(&child_conn);
+    }
+    let state = Arc::new(Mutex::new(st));
+
+    // Le worker redemarre apres reboot et pousse Observation { phase: Terminal }.
+    let term_obs = WorkerResponse {
+        version: REMOTE_WORKER_VERSION,
+        correlation_id: "reboot-relay-459".into(),
+        connection_epoch: "epoch459".into(),
+        worker: worker.clone(),
+        command: cmd.clone(),
+        response: WorkerResponseOperation::Observation {
+            observation: WorkerObservation {
+                phase: WorkerCommandPhase::Terminal,
+                native_ready: false,
+                exit_code: None,
+                observed_at: unix_timestamp(),
+                workspace: None,
+                permission_digest: None,
+                startup_failure: None,
+            },
+        },
+    };
+    let _ = super::super::handle_worker_message(
+        &state,
+        "worker459",
+        WrapperToDaemon::WorkerResponse { response: term_obs },
+    );
+
+    // Le worker repond ensuite au Reconcile du rapport Git declenche par cancel_tree/cleanup.
+    let responder = state.clone();
+    let expected_ws = WorkspaceRecord {
+        strategy: crate::delegation::WorkspaceStrategy::Worktree,
+        state: WorkspaceState::Active,
+        toplevel: "/tmp/parix".into(),
+        path: "/tmp/parix/.worktrees/ee882732".into(),
+        branch: "bridget/ee882732".into(),
+        base_commit: base_sha.into(),
+        head_commit: Some(head_sha.into()),
+        branch_commit: Some(head_sha.into()),
+        head_on_branch: Some(true),
+        commit_count: Some(2),
+        commits: vec![crate::delegation::WorkspaceCommit {
+            sha: head_sha.into(),
+            subject: "feat(parix): progres avant reboot".into(),
+        }],
+        truncated: false,
+        dirty: Some(true),
+        commit_view: None,
+    };
+    let listener = thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(peer);
+        loop {
+            let mut line = String::new();
+            match std::io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(n) if n > 0 => {
+                    let DaemonToWrapper::WorkerRequest { request } =
+                        serde_json::from_str(&line).unwrap()
+                    else {
+                        panic!("WorkerRequest attendu");
+                    };
+                    let is_reconcile =
+                        matches!(request.request, WorkerRequestOperation::Reconcile {});
+                    let reply = WorkerResponse {
+                        version: REMOTE_WORKER_VERSION,
+                        correlation_id: request.correlation_id,
+                        connection_epoch: request.connection_epoch,
+                        worker: request.worker,
+                        command: request.command,
+                        response: WorkerResponseOperation::Observation {
+                            observation: WorkerObservation {
+                                phase: WorkerCommandPhase::Terminal,
+                                native_ready: false,
+                                exit_code: None,
+                                observed_at: unix_timestamp(),
+                                workspace: Some(serde_json::to_value(&expected_ws).unwrap()),
+                                permission_digest: None,
+                                startup_failure: None,
+                            },
+                        },
+                    };
+                    let _ = super::super::handle_worker_message(
+                        &responder,
+                        "worker459",
+                        WrapperToDaemon::WorkerResponse { response: reply },
+                    );
+                    if is_reconcile {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+
+    // Tick 1 : cloture de la tache working orpheline + recolte du rapport Git worktree.
+    tick(&state);
+    listener.join().unwrap();
+
+    // Tick 2 : emission de l'avis d'echec vers le parent maintenant que le rapport Git est pret.
+    tick(&state);
+
+    let st = state.lock().unwrap();
+    let after = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    assert_eq!(after.state, "failed");
+    assert_eq!(after.error.as_deref(), Some("remote_execution_ended"));
+    assert!(after.cleanup_done, "cleanup_done doit etre vrai apres recolte du rapport Git");
+    assert!(workspace_report_ready(&after), "le rapport Git doit etre pret");
+    let ws = after.workspace.as_ref().unwrap();
+    assert_eq!(ws.head_commit.as_deref(), Some(head_sha));
+    assert_eq!(ws.commit_count, Some(2));
+    assert_eq!(ws.dirty, Some(true));
+    let exec = st
+        .execution_store
+        .latest_in_chain(&format!("execution-{}", after.mission))
+        .unwrap()
+        .unwrap();
+    assert_eq!(exec.state, "unreachable");
+    assert!(after.failure_sent, "le parent connecte doit etre reveille par l'avis d'echec");
+    let rec_msg = provider_error_recovery("remote_execution_ended").unwrap();
+    assert!(
+        rec_msg.contains("head_commit")
+            && !rec_msg.contains('\u{2014}')
+            && !rec_msg.contains('\u{2013}')
+    );
+    drop(st);
+    drop(state);
+    cleanup(&config);
+}
+
+#[test]
+fn incident459_deferred_remote_result_is_never_clobbered_by_terminal_observation() {
+    use bridget_transport::protocol::*;
+    let (mut st, config, mut task, result) = remote162_capture_fixture();
+    // Mettre la tache en quota_hold pour que capture_remote_result retourne Deferred.
+    task.quota_hold = Some(crate::delegation::QuotaHold {
+        since: unix_timestamp(),
+        error: "usage_limit".into(),
+        execution_id: format!("execution-{}", task.mission),
+    });
+    st.delegation_store.save(&task).unwrap();
+    let worker = result.worker.clone();
+    let disp = capture_remote_result(&mut st, &worker, &result).unwrap();
+    assert!(matches!(disp, RemoteResultDisposition::Deferred { .. }));
+
+    // Meme si l'instance distante est marquee terminale juste apres, le resultat Deferred
+    // empeche toute cloture prematuree en remote_execution_ended pendant tick.
+    let saved = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    let cmd = remote_command_identity(&st, &saved).unwrap();
+    st.managed_spawns.remove(&cmd.command_id);
+    st.managed_terminal_instances.insert(cmd.instance_id);
+    if let Some(child_conn) = st
+        .router
+        .get_agent(&saved.child)
+        .map(|r| r.connection_id.clone())
+    {
+        st.router.unregister_by_conn(&child_conn);
+    }
+    let state = Arc::new(Mutex::new(st));
+    tick(&state);
+    let after = state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .get(&task.task_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(after.error.as_deref(), Some("remote_execution_ended"));
+    drop(state);
+    cleanup(&config);
+}
