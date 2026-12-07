@@ -188,15 +188,31 @@ fn routing_admission_plan(
         .filter(|policy| policy.enabled)
         .cloned()
         .ok_or("routing_policy_unavailable")?;
+    if let Some(ref pin) = request.pin {
+        pin.validate()
+            .map_err(|_| "auto_admission_invalid:pin_invalid".to_string())?;
+    }
     let filters = RoutingCandidateFilters {
         service_tier: request.service_tier.clone(),
-        engine: request.engine.clone(),
-        model: request.model.clone(),
-        machine_id: request.machine_id.clone(),
+        engine: request
+            .pin
+            .as_ref()
+            .and_then(|p| p.engine.clone())
+            .or_else(|| request.engine.clone()),
+        model: request
+            .pin
+            .as_ref()
+            .and_then(|p| p.model.clone())
+            .or_else(|| request.model.clone()),
+        machine_id: request
+            .pin
+            .as_ref()
+            .and_then(|p| p.machine_id.clone())
+            .or_else(|| request.machine_id.clone()),
         connection_id: request.connection_id.clone(),
         effort: request.effort.clone(),
     };
-    let candidates = registry
+    let mut candidates = registry
         .select_routing_candidates(coordinator_machine_id, &filters)?
         .into_iter()
         .map(|selection| {
@@ -210,6 +226,28 @@ fn routing_admission_plan(
             candidate
         })
         .collect::<Vec<_>>();
+    if filters.model.is_none()
+        && let Some(target_class) = request.tier
+    {
+        let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+        let filtered: Vec<_> = candidates
+            .iter()
+            .filter(|cand| {
+                effective_capability_class_for_model(&settings, from_file, &cand.model).0
+                    == target_class
+            })
+            .cloned()
+            .collect();
+        if !filtered.is_empty() || from_file || !settings.classes.is_empty() {
+            if filtered.is_empty() {
+                return Err(format!(
+                    "routing_candidate_unavailable:catalogue_axis_tier:{}",
+                    target_class.as_str()
+                ));
+            }
+            candidates = filtered;
+        }
+    }
     if candidates.is_empty() {
         if filters.effort.is_some() {
             let mut without_effort = filters.clone();
@@ -2831,22 +2869,48 @@ fn observe_routing_candidates_for_project(
             .find(|quota| quota["launch_blocked"] == true)
         {
             let now_ref = unix_timestamp();
-            let alternatives = {
+            let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+            let resolved = settings.resolve_for_project(request.project_id.as_deref());
+            let role = AffinityRole::for_request(request);
+            let policy = effective_quota_exhaustion_policy(request, &resolved.effective, role);
+            let req_eng = request
+                .pin
+                .as_ref()
+                .and_then(|p| p.engine.as_deref())
+                .or(request.engine.as_deref());
+            let req_mod = request
+                .pin
+                .as_ref()
+                .and_then(|p| p.model.as_deref())
+                .or(request.model.as_deref());
+            let target_class = resolve_target_capability_class(
+                request,
+                &settings,
+                from_file,
+                &resolved.effective,
+                role,
+            );
+            let alternatives = if policy == bridget_transport::protocol::QuotaExhaustionPolicy::Forbid {
+                Vec::new()
+            } else {
                 let st = state.lock().recover_poison();
-                suggest_available_quota_alternatives(
+                suggest_available_quota_alternatives_for_class(
                     &st.registry,
                     &st.provider_limits,
-                    request.engine.as_deref(),
-                    request.model.as_deref(),
+                    req_eng,
+                    req_mod,
+                    Some(target_class),
                     now_ref,
                 )
             };
-            provider_quota_exhausted_refusal_with_alternatives(
+            provider_quota_exhausted_refusal_with_policy(
                 &quota,
                 &plan.decision_notes,
-                request.engine.as_deref(),
-                request.model.as_deref(),
+                req_eng,
+                req_mod,
                 &alternatives,
+                policy,
+                target_class,
             )
         } else {
             "routing_candidate_unavailable".into()
@@ -2854,7 +2918,24 @@ fn observe_routing_candidates_for_project(
     }
     let now = unix_timestamp();
     let yield_ctx = build_routing_yield_context(state, request, plan, now);
-    score_routing_candidates_with_yield(request, plan, &host, now, yield_ctx.as_ref())
+    score_routing_candidates_with_yield(request, plan, &host, now, yield_ctx.as_ref())?;
+    if let Some(ctx) = yield_ctx.as_ref()
+        && let Some((ref proj_key, cls, role)) = ctx.affinity_record_key
+        && let Some(winner) = plan.candidates.first()
+    {
+        let mut st = state.lock().recover_poison();
+        st.cache_affinity.record(
+            proj_key.clone(),
+            cls,
+            role,
+            winner.connection_id.clone(),
+            winner.engine.clone(),
+            winner.model.clone(),
+            winner.machine_id.clone(),
+            now,
+        );
+    }
+    Ok(())
 }
 
 fn suggest_available_quota_alternatives(
@@ -2862,6 +2943,28 @@ fn suggest_available_quota_alternatives(
     limits: &crate::provider_limits::ProviderLimits,
     excluded_engine: Option<&str>,
     excluded_model: Option<&str>,
+    now: i64,
+) -> Vec<Value> {
+    let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+    let required_class = excluded_model.map(|m| {
+        effective_capability_class_for_model(&settings, from_file, m).0
+    });
+    suggest_available_quota_alternatives_for_class(
+        registry,
+        limits,
+        excluded_engine,
+        excluded_model,
+        required_class,
+        now,
+    )
+}
+
+fn suggest_available_quota_alternatives_for_class(
+    registry: &crate::registry::AgentRegistry,
+    limits: &crate::provider_limits::ProviderLimits,
+    excluded_engine: Option<&str>,
+    excluded_model: Option<&str>,
+    required_class: Option<bridget_transport::protocol::CapabilityClass>,
     now: i64,
 ) -> Vec<Value> {
     let Some(policy) = registry.routing_policy() else {
@@ -2873,6 +2976,7 @@ fn suggest_available_quota_alternatives(
     if !cache_path.exists() {
         return Vec::new();
     }
+    let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
     let arb_path = crate::account_yield::arbitrage_path_for_registry(registry.source());
     let arb_file = crate::account_yield::load_arbitrage_file(&arb_path);
     let excl_eng = excluded_engine.map(|e| e.trim().to_ascii_lowercase());
@@ -2882,7 +2986,8 @@ fn suggest_available_quota_alternatives(
         crate::account_yield::pool_for_model(eng_hint, Some(m))
     });
 
-    // Grouper les connexions actives et non bloquees par (engine, pool).
+    // Grouper les connexions actives et non bloquees par (engine, pool), en filtrant
+    // strictement sur la meme classe de capacite (`S -> S`, `A -> A`, `B -> B`, `C -> C`).
     let mut by_eng_pool: BTreeMap<
         (String, &'static str),
         (
@@ -2935,6 +3040,13 @@ fn suggest_available_quota_alternatives(
                     continue;
                 }
                 if excl_eng.as_deref() == Some(eng.as_str()) && excl_pool == Some(pool) {
+                    continue;
+                }
+            }
+            if let Some(req_cls) = required_class {
+                let (cand_cls, _) =
+                    effective_capability_class_for_model(&settings, from_file, &m.model);
+                if cand_cls != req_cls {
                     continue;
                 }
             }
@@ -3052,6 +3164,26 @@ fn provider_quota_exhausted_refusal_with_alternatives(
     requested_model: Option<&str>,
     alternatives: &[Value],
 ) -> String {
+    provider_quota_exhausted_refusal_with_policy(
+        quota,
+        decision_notes,
+        requested_engine,
+        requested_model,
+        alternatives,
+        bridget_transport::protocol::QuotaExhaustionPolicy::Propose,
+        bridget_transport::protocol::CapabilityClass::A,
+    )
+}
+
+fn provider_quota_exhausted_refusal_with_policy(
+    quota: &Value,
+    decision_notes: &[String],
+    requested_engine: Option<&str>,
+    requested_model: Option<&str>,
+    alternatives: &[Value],
+    policy: bridget_transport::protocol::QuotaExhaustionPolicy,
+    target_class: bridget_transport::protocol::CapabilityClass,
+) -> String {
     let worker_rejected: Vec<Value> = decision_notes
         .iter()
         .filter_map(|note| serde_json::from_str::<Value>(note).ok())
@@ -3076,21 +3208,32 @@ fn provider_quota_exhausted_refusal_with_alternatives(
     };
     let mut message = if !worker_rejected.is_empty() {
         "Le quota d’une connexion compatible est épuisé et au moins une autre connexion déclarée sur le maître a été écartée par le worker cible (capability_unavailable : vérifier la synchronisation du registre --registry-file du worker).".to_string()
+    } else if policy == bridget_transport::protocol::QuotaExhaustionPolicy::Forbid {
+        format!(
+            "Plus de forfait disponible sur {target_label} (politique quota='forbid' ou pin.strict=true : aucun changement de modele autorise). Passez resume_on_limit=true si vous souhaitez attendre la recharge."
+        )
     } else if !alternatives.is_empty() {
         format!(
-            "Plus de tokens disponibles sur {target_label} (aucune substitution silencieuse). Propositions disponibles maintenant (Zéro gâchis) : {}. Relancez avec une nouvelle request_id en choisissant l'une de ces cibles, ou laissez engine et model vides pour l'arbitrage automatique Zéro gâchis.",
+            "Plus de tokens disponibles sur {target_label} (aucune pause ni substitution implicite, Classe {}). Propositions disponibles maintenant dans la meme Classe {} : {}. Relancez avec une nouvelle request_id en choisissant l'une de ces cibles, ou avec resume_on_limit=true pour attendre la recharge.",
+            target_class.as_str(),
+            target_class.as_str(),
             format_alternatives_summary(alternatives)
         )
     } else {
-        "Le quota d’une connexion compatible est épuisé ; aucune autre cible n’est disponible.".to_string()
+        "Le quota d’une connexion compatible est épuisé ; aucune autre cible de même classe n’est disponible.".to_string()
     };
     if !worker_rejected.is_empty() && !alternatives.is_empty() {
         message.push_str(&format!(
-            " Propositions disponibles maintenant (Zéro gâchis) : {}.",
+            " Propositions disponibles maintenant (Classe {}) : {}.",
+            target_class.as_str(),
             format_alternatives_summary(alternatives)
         ));
     }
-    let mut detail = json!({"resets_at": quota["resets_at"]});
+    let mut detail = json!({
+        "resets_at": quota["resets_at"],
+        "quota_policy": policy.as_str(),
+        "tier": target_class.as_str(),
+    });
     if !worker_rejected.is_empty() {
         detail["worker_rejected_candidates"] = json!(worker_rejected);
     }
@@ -3098,8 +3241,10 @@ fn provider_quota_exhausted_refusal_with_alternatives(
         detail["exhausted_target"] = json!({
             "engine": requested_engine,
             "model": requested_model,
+            "tier": target_class.as_str(),
         });
         detail["alternatives"] = json!(alternatives);
+        detail["same_class_alternatives"] = json!(alternatives);
     }
     format!(
         "provider_quota_exhausted:{}",
@@ -3120,6 +3265,12 @@ struct RoutingYieldContext {
     cross_provider_enabled: bool,
     /// Rang de palier protégé par `(engine, model)` en auto-délégation ouverte (0 = autorisé au palier requis, 1 = garde-fou empirique suspendu, 2 = sous-palier interdit au vidage).
     tier_ranks: HashMap<(String, String), u8>,
+    /// Couple `(connection_id, model)` chaud en affinité de cache KV (< 5 min, forfait >= seuil, Spec 326).
+    affinity_hit_pair: Option<(String, String)>,
+    /// Cle d'enregistrement d'affinite `(project_key, class, role)` si eligible.
+    affinity_record_key: Option<(String, bridget_transport::protocol::CapabilityClass, AffinityRole)>,
+    /// Rang de preference utilisateur des modeles au sein de leur classe `S/A/B/C`.
+    user_class_ranks: HashMap<String, usize>,
     /// Derniers choix calculés par `(engine, pool)` pour persistance throttlée de l'hystérésis.
     arbitrage_path: Option<PathBuf>,
     top_choices: Vec<(String, String, crate::account_yield::LastAccountChoice)>,
@@ -3253,7 +3404,68 @@ fn build_routing_yield_context(
         }
     }
 
-    if intra_ranks.is_empty() && yield_scores.is_empty() && tier_ranks.is_empty() {
+    let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+    let resolved_settings = settings.resolve_for_project(request.project_id.as_deref());
+    let role = AffinityRole::for_request(request);
+    let target_class = resolve_target_capability_class(
+        request,
+        &settings,
+        from_file,
+        &resolved_settings.effective,
+        role,
+    );
+    let project_key = affinity_project_key(request);
+    let mut user_class_ranks = HashMap::new();
+    if from_file || !settings.classes.is_empty() {
+        for c in &plan.candidates {
+            user_class_ranks.insert(
+                c.model.clone(),
+                settings.model_rank_in_class(target_class, &c.model),
+            );
+        }
+    }
+    let affinity_hit_pair = {
+        let st = state.lock().recover_poison();
+        st.cache_affinity
+            .lookup(
+                &project_key,
+                target_class,
+                role,
+                resolved_settings.effective.cache_affinity_ttl_secs,
+                now,
+            )
+            .cloned()
+            .filter(|entry| {
+                plan.candidates.iter().any(|c| {
+                    c.connection_id == entry.connection_id
+                        && c.model.eq_ignore_ascii_case(&entry.model)
+                }) && candidate_has_attested_min_quota(
+                    plan,
+                    usage_cache_path.as_deref(),
+                    &profile_dirs,
+                    &entry.connection_id,
+                    &entry.engine,
+                    &entry.machine_id,
+                    &entry.model,
+                    resolved_settings.effective.cache_affinity_min_quota_pct,
+                    now,
+                )
+            })
+            .map(|entry| (entry.connection_id, entry.model))
+    };
+    let affinity_record_key = if resolved_settings.effective.cache_affinity_ttl_secs > 0 {
+        Some((project_key, target_class, role))
+    } else {
+        None
+    };
+
+    if intra_ranks.is_empty()
+        && yield_scores.is_empty()
+        && tier_ranks.is_empty()
+        && affinity_hit_pair.is_none()
+        && user_class_ranks.is_empty()
+        && affinity_record_key.is_none()
+    {
         return None;
     }
     Some(RoutingYieldContext {
@@ -3261,6 +3473,9 @@ fn build_routing_yield_context(
         yield_scores,
         cross_provider_enabled,
         tier_ranks,
+        affinity_hit_pair,
+        affinity_record_key,
+        user_class_ranks,
         arbitrage_path: Some(arb_path),
         top_choices,
     })
@@ -3581,9 +3796,21 @@ fn score_routing_candidates_with_yield(
             .saturating_mul(100)
             .saturating_add(cross_provider_bonus)
             .saturating_sub((intra_rank as i32).saturating_mul(2000));
+        let affinity_rank: u8 = yield_ctx
+            .and_then(|ctx| ctx.affinity_hit_pair.as_ref())
+            .is_some_and(|(cid, mdl)| {
+                cand.connection_id == *cid && cand.model.eq_ignore_ascii_case(mdl)
+            })
+            .then_some(0)
+            .unwrap_or(1);
+        let user_model_rank: usize = yield_ctx
+            .and_then(|ctx| ctx.user_class_ranks.get(&cand.model).copied())
+            .unwrap_or(usize::MAX);
         (
             tier_rank,
+            affinity_rank,
             std::cmp::Reverse(effective_score),
+            user_model_rank,
             declared_rank(cand),
             (
                 cand.machine_id.clone(),
@@ -3783,7 +4010,17 @@ fn routing_delegate(
         child_requests: request.child_requests.clone(),
         fallback: Vec::new(),
         quota_fallback_authorized: request.quota_fallback_authorized,
-        resume_on_limit: Some(request.resume_on_limit.unwrap_or(true)),
+        resume_on_limit: Some(request.resume_on_limit.unwrap_or_else(|| {
+            let proj_key = mapped_project
+                .or(request.project_id.as_deref())
+                .or(Some(request.cwd.as_str()));
+            let (active_settings, _, _) =
+                crate::instance_settings::settings_snapshot_nonblocking();
+            active_settings
+                .resolve_for_project(proj_key)
+                .effective
+                .default_resume_on_limit
+        })),
     }
 }
 
@@ -4672,6 +4909,10 @@ fn admit_auto_routing_with_producer(
         state,
         producer_source,
     )?;
+    let mut quota_switch_meta: Option<(
+        bridget_transport::protocol::QuotaExhaustionPolicy,
+        bridget_transport::protocol::CapabilityClass,
+    )> = None;
     if let Err(code) = observe_routing_candidates_with_producer(
         conn,
         request,
@@ -4680,27 +4921,84 @@ fn admit_auto_routing_with_producer(
         state,
         producer_source,
     ) {
-        return if code == "routing_candidate_unavailable" {
-            let mut view = routing_probe_failure(&plan);
-            let observed_quota = plan.connections.iter().any(|fact| {
-                serde_json::from_str::<Value>(&fact.summary)
-                    .ok()
-                    .is_some_and(|q| q["launch_blocked"] == true)
-            });
-            let st = state.lock().recover_poison();
-            if let Err(code) = quota_questions::pre_admission(
-                &st,
-                conn,
-                &NativeDelegationRequest::AutoDelegateV2(request.clone()),
-                observed_quota,
-                &mut view,
+        let mut recovered_via_same_class_switch = false;
+        if code.starts_with("provider_quota_exhausted:")
+            && request.pin.as_ref().is_none_or(|p| !p.strict)
+            && (request.model.is_some() || request.engine.is_some())
+        {
+            let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+            let resolved = settings.resolve_for_project(request.project_id.as_deref());
+            let role = AffinityRole::for_request(request);
+            let policy = effective_quota_exhaustion_policy(request, &resolved.effective, role);
+            if matches!(
+                policy,
+                bridget_transport::protocol::QuotaExhaustionPolicy::SwitchAndReport
+                    | bridget_transport::protocol::QuotaExhaustionPolicy::SwitchSilent
             ) {
-                view["quota_question_error"] = json!(code);
+                let target_class = resolve_target_capability_class(
+                    request,
+                    &settings,
+                    from_file,
+                    &resolved.effective,
+                    role,
+                );
+                let mut widened = request.clone();
+                widened.engine = None;
+                widened.model = None;
+                widened.effort = None;
+                widened.connection_id = None;
+                widened.tier = Some(target_class);
+                if let Ok(mut widened_plan) =
+                    routing_admission_plan(&registry, &coordinator, &widened)
+                    && prepare_routing_projects_with_producer(
+                        conn,
+                        &widened,
+                        &mut widened_plan,
+                        attested,
+                        thread,
+                        state,
+                        producer_source,
+                    )
+                    .is_ok()
+                    && observe_routing_candidates_with_producer(
+                        conn,
+                        &widened,
+                        &mut widened_plan,
+                        attested,
+                        state,
+                        producer_source,
+                    )
+                    .is_ok()
+                {
+                    plan = widened_plan;
+                    quota_switch_meta = Some((policy, target_class));
+                    recovered_via_same_class_switch = true;
+                }
             }
-            Ok(view)
-        } else {
-            Err(code)
-        };
+        }
+        if !recovered_via_same_class_switch {
+            return if code == "routing_candidate_unavailable" {
+                let mut view = routing_probe_failure(&plan);
+                let observed_quota = plan.connections.iter().any(|fact| {
+                    serde_json::from_str::<Value>(&fact.summary)
+                        .ok()
+                        .is_some_and(|q| q["launch_blocked"] == true)
+                });
+                let st = state.lock().recover_poison();
+                if let Err(code) = quota_questions::pre_admission(
+                    &st,
+                    conn,
+                    &NativeDelegationRequest::AutoDelegateV2(request.clone()),
+                    observed_quota,
+                    &mut view,
+                ) {
+                    view["quota_question_error"] = json!(code);
+                }
+                Ok(view)
+            } else {
+                Err(code)
+            };
+        }
     }
     let receipt = {
         let mut st = state.lock().recover_poison();
@@ -4753,7 +5051,7 @@ fn admit_auto_routing_with_producer(
             && request.connection_id.is_some()
             && request.effort.is_some());
     if fixed || plan.candidates.len() == 1 {
-        return choose_routing_admission_with_producer(
+        let res = choose_routing_admission_with_producer(
             conn,
             request,
             &plan,
@@ -4776,6 +5074,7 @@ fn admit_auto_routing_with_producer(
             false,
             producer_source,
         );
+        return attach_quota_switch_report(res, request, quota_switch_meta);
     }
     let (client, permit) = {
         let st = state.lock().recover_poison();
@@ -4889,7 +5188,7 @@ fn admit_auto_routing_with_producer(
             LineageDecisionSourceV4::Deterministic,
         )
     });
-    choose_routing_admission_with_producer(
+    let res = choose_routing_admission_with_producer(
         conn,
         request,
         &plan,
@@ -4903,7 +5202,8 @@ fn admit_auto_routing_with_producer(
         state,
         false,
         producer_source,
-    )
+    );
+    attach_quota_switch_report(res, request, quota_switch_meta)
 }
 
 fn frozen_auto_admission_plan(receipt: &AutoAdmissionReceipt) -> Result<AutoAdmissionPlan, String> {
@@ -20735,14 +21035,8 @@ pub(super) struct OrthogonalEnginePick {
 }
 
 fn family_preference_rank(fam: &str) -> u8 {
-    match fam {
-        "claude" => 5,
-        "codex" => 4,
-        "antigravity" => 3,
-        "cursor" => 2,
-        "glm" => 1,
-        _ => 0,
-    }
+    let (settings, _, _) = crate::instance_settings::settings_snapshot_nonblocking();
+    settings.family_preference_rank(fam)
 }
 
 /// Score de marge reelle d'un candidat sain :
@@ -21028,55 +21322,80 @@ pub(super) fn pick_diverse_healthy_engine_for_machine_pub(
         .map(|p| p.engine)
 }
 
-/// Indique si un nom de modèle correspond à un palier frontière (coûteux en quotas)
-/// pour la comptabilisation budgétaire `budget.max_frontier_rounds` (Spec 316).
-/// Compare par jetons alphanumériques (évite qu'une sous-chaîne comme `mini` dans `gemini`
-/// ne fausse la classification).
+/// Indique si un nom de modele correspond a la Classe S (frontiere) selon la configuration
+/// active `InstanceSettings`, avec repli lexical neutre uniquement sur une installation vierge
+/// sans `settings.json` (Spec 316 / Spec 326).
 pub(super) fn is_frontier_model_name(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.is_empty() || is_light_model_name(&lower) {
-        return false;
-    }
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "opus" | "pro" | "o3" | "max" | "ultra"))
+    let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+    effective_capability_class_for_model(&settings, from_file, model).0
+        == bridget_transport::protocol::CapabilityClass::S
 }
 
-fn is_light_model_name(lower: &str) -> bool {
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "haiku" | "flash" | "mini" | "nano" | "spark" | "lite"))
+fn neutral_factory_model_class(model: &str) -> bridget_transport::protocol::CapabilityClass {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return bridget_transport::protocol::CapabilityClass::A;
+    }
+    let has_tok = |targets: &[&str]| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| targets.contains(&tok))
+    };
+    if has_tok(&["haiku", "luna", "nano", "lite"]) || lower.ends_with("-low") {
+        bridget_transport::protocol::CapabilityClass::C
+    } else if has_tok(&["flash", "mini", "spark", "glm", "auto"]) {
+        bridget_transport::protocol::CapabilityClass::B
+    } else if has_tok(&["opus", "fable", "astra", "pro", "o3", "max", "ultra", "xhigh"])
+        || lower.ends_with("-high")
+    {
+        bridget_transport::protocol::CapabilityClass::S
+    } else {
+        bridget_transport::protocol::CapabilityClass::A
+    }
+}
+
+pub(super) fn effective_capability_class_for_model(
+    settings: &crate::instance_settings::InstanceSettings,
+    from_file: bool,
+    model: &str,
+) -> (bridget_transport::protocol::CapabilityClass, bool) {
+    if from_file || !settings.classes.is_empty() {
+        settings.classify_model(model)
+    } else {
+        (neutral_factory_model_class(model), true)
+    }
 }
 
 pub(super) fn classify_catalog_model_tier(
     model: &str,
 ) -> bridget_transport::protocol::GraphModelTier {
-    let lower = model.trim().to_ascii_lowercase();
-    if is_light_model_name(&lower) {
-        bridget_transport::protocol::GraphModelTier::Light
-    } else if is_frontier_model_name(&lower) {
-        bridget_transport::protocol::GraphModelTier::Frontier
-    } else {
-        bridget_transport::protocol::GraphModelTier::Standard
-    }
+    let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+    effective_capability_class_for_model(&settings, from_file, model)
+        .0
+        .to_legacy_graph_tier()
 }
 
-/// Résout dynamiquement un modèle sain du catalogue disponible sur la flotte correspondant
-/// au palier demandé (`light` | `standard` | `frontier`) sans jamais écraser un `model`
-/// déjà explicitement choisi par le parent (Spec 316).
-pub(super) fn resolve_model_tier_pub(
+pub(super) fn resolve_capability_class_pub(
     st: &DaemonState,
     delegation: &mut AutoDelegateV2,
-    tier: bridget_transport::protocol::GraphModelTier,
+    target_class: bridget_transport::protocol::CapabilityClass,
 ) {
-    let desired_effort = match tier {
-        bridget_transport::protocol::GraphModelTier::Light => "low",
-        bridget_transport::protocol::GraphModelTier::Standard => "medium",
-        bridget_transport::protocol::GraphModelTier::Frontier => "high",
-    };
+    if let Some(ref pin) = delegation.pin {
+        if delegation.model.is_none() && pin.model.is_some() {
+            delegation.model = pin.model.clone();
+        }
+        if delegation.engine.is_none() && pin.engine.is_some() {
+            delegation.engine = pin.engine.clone();
+        }
+        if delegation.machine_id.is_none() && pin.machine_id.is_some() {
+            delegation.machine_id = pin.machine_id.clone();
+        }
+    }
+    let desired_effort = target_class.default_effort();
     if delegation.model.is_some() {
         return;
     }
+    let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
     let now = unix_timestamp();
     let imposed_family = delegation
         .engine
@@ -21084,7 +21403,8 @@ pub(super) fn resolve_model_tier_pub(
         .map(normalize_engine_family)
         .filter(|s| !s.is_empty());
 
-    let mut candidates: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut candidates: Vec<(usize, std::cmp::Reverse<u8>, String, String, Vec<String>)> =
+        Vec::new();
     if let Ok(defs) = st.registry.resolved_definitions() {
         for (name, def) in defs {
             let fam = normalize_engine_family(&name);
@@ -21103,8 +21423,18 @@ pub(super) fn resolve_model_tier_pub(
                 continue;
             }
             for (model, cap) in def.capabilities.models {
-                if classify_catalog_model_tier(&model) == tier {
-                    candidates.push((fam.to_string(), model, cap.efforts));
+                if effective_capability_class_for_model(&settings, from_file, &model).0
+                    == target_class
+                {
+                    let m_rank = settings.model_rank_in_class(target_class, &model);
+                    let f_rank = settings.family_preference_rank(fam);
+                    candidates.push((
+                        m_rank,
+                        std::cmp::Reverse(f_rank),
+                        fam.to_string(),
+                        model,
+                        cap.efforts,
+                    ));
                 }
             }
         }
@@ -21123,8 +21453,14 @@ pub(super) fn resolve_model_tier_pub(
                 continue;
             }
             for cap in &cat.value.models {
-                if classify_catalog_model_tier(&cap.model) == tier {
+                if effective_capability_class_for_model(&settings, from_file, &cap.model).0
+                    == target_class
+                {
+                    let m_rank = settings.model_rank_in_class(target_class, &cap.model);
+                    let f_rank = settings.family_preference_rank(fam);
                     candidates.push((
+                        m_rank,
+                        std::cmp::Reverse(f_rank),
                         fam.to_string(),
                         cap.model.clone(),
                         cap.supported_efforts.clone(),
@@ -21133,8 +21469,13 @@ pub(super) fn resolve_model_tier_pub(
             }
         }
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    if let Some((fam, model, efforts)) = candidates.into_iter().next() {
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    if let Some((_, _, fam, model, efforts)) = candidates.into_iter().next() {
         if delegation.engine.is_none() {
             delegation.engine = Some(fam);
         }
@@ -21143,6 +21484,17 @@ pub(super) fn resolve_model_tier_pub(
             delegation.effort = Some(desired_effort.to_string());
         }
     }
+}
+
+/// Résout dynamiquement un modèle sain du catalogue disponible sur la flotte correspondant
+/// au palier demandé (`light` | `standard` | `frontier`) sans jamais écraser un `model`
+/// déjà explicitement choisi par le parent (Spec 316 / Spec 326).
+pub(super) fn resolve_model_tier_pub(
+    st: &DaemonState,
+    delegation: &mut AutoDelegateV2,
+    tier: bridget_transport::protocol::GraphModelTier,
+) {
+    resolve_capability_class_pub(st, delegation, tier.to_capability_class());
 }
 
 /// Exécute une porte déterministe (0 jeton LLM) dans le worktree exact attesté d'une tâche
@@ -21921,4 +22273,474 @@ fn spec381_admission_pending_refusal_has_actionable_guidance() {
     assert!(msg.contains("request_id"));
     assert!(rec.contains("Rejouez strictement"));
     assert_eq!(val["detail"]["scope"], "this_request");
+}
+
+// ============================================================================
+// Spec 326 (Lot 1) : Affinite de cache KV 5 min, politiques quotas par classe
+// ============================================================================
+
+const MAX_CACHE_AFFINITY_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum AffinityRole {
+    Producer,
+    Verifier,
+}
+
+impl AffinityRole {
+    pub(crate) fn for_request(request: &AutoDelegateV2) -> Self {
+        if matches!(request.workspace, Some(WorkspaceRequest::CommitView {}))
+            || request.posture == Some(SpawnPosture::Discovery)
+        {
+            Self::Verifier
+        } else {
+            Self::Producer
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CacheAffinityEntry {
+    pub connection_id: String,
+    pub engine: String,
+    pub model: String,
+    pub machine_id: String,
+    pub last_used_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectCacheAffinity {
+    entries: BTreeMap<
+        (
+            String,
+            bridget_transport::protocol::CapabilityClass,
+            AffinityRole,
+        ),
+        CacheAffinityEntry,
+    >,
+}
+
+impl ProjectCacheAffinity {
+    pub(crate) fn lookup(
+        &self,
+        project_key: &str,
+        class: bridget_transport::protocol::CapabilityClass,
+        role: AffinityRole,
+        ttl_secs: u64,
+        now: i64,
+    ) -> Option<&CacheAffinityEntry> {
+        if ttl_secs == 0 || project_key.is_empty() {
+            return None;
+        }
+        let entry = self.entries.get(&(project_key.to_string(), class, role))?;
+        if now < entry.last_used_at {
+            return None;
+        }
+        let elapsed = (now - entry.last_used_at) as u64;
+        (elapsed <= ttl_secs).then_some(entry)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(
+        &mut self,
+        project_key: String,
+        class: bridget_transport::protocol::CapabilityClass,
+        role: AffinityRole,
+        connection_id: String,
+        engine: String,
+        model: String,
+        machine_id: String,
+        now: i64,
+    ) {
+        if project_key.is_empty() {
+            return;
+        }
+        self.entries
+            .retain(|_, v| now.saturating_sub(v.last_used_at) <= 3600);
+        let key = (project_key, class, role);
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_CACHE_AFFINITY_ENTRIES {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            CacheAffinityEntry {
+                connection_id,
+                engine,
+                model,
+                machine_id,
+                last_used_at: now,
+            },
+        );
+    }
+}
+
+fn affinity_project_key(request: &AutoDelegateV2) -> String {
+    if let Some(pid) = request.project_id.as_deref()
+        && !pid.trim().is_empty()
+    {
+        return pid.trim().to_ascii_lowercase();
+    }
+    request
+        .cwd
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn resolve_target_capability_class(
+    request: &AutoDelegateV2,
+    settings: &crate::instance_settings::InstanceSettings,
+    from_file: bool,
+    resolved: &crate::instance_settings::ScopedOrchestrationSettings,
+    role: AffinityRole,
+) -> bridget_transport::protocol::CapabilityClass {
+    if let Some(cls) = request.tier {
+        return cls;
+    }
+    if let Some(model) = request
+        .pin
+        .as_ref()
+        .and_then(|p| p.model.as_deref())
+        .or(request.model.as_deref())
+    {
+        return effective_capability_class_for_model(settings, from_file, model).0;
+    }
+    match role {
+        AffinityRole::Producer => resolved.default_producer_class,
+        AffinityRole::Verifier => resolved.default_verifier_class,
+    }
+}
+
+fn effective_quota_exhaustion_policy(
+    request: &AutoDelegateV2,
+    resolved: &crate::instance_settings::ScopedOrchestrationSettings,
+    role: AffinityRole,
+) -> bridget_transport::protocol::QuotaExhaustionPolicy {
+    if request.pin.as_ref().is_some_and(|p| p.strict) {
+        return bridget_transport::protocol::QuotaExhaustionPolicy::Forbid;
+    }
+    match role {
+        AffinityRole::Producer => resolved.producer_quota_policy,
+        AffinityRole::Verifier => resolved.verifier_quota_policy,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn candidate_has_attested_min_quota(
+    plan: &RoutingAdmissionPlan,
+    usage_cache_path: Option<&Path>,
+    profile_dirs: &HashMap<String, Option<String>>,
+    connection_id: &str,
+    engine: &str,
+    machine_id: &str,
+    model: &str,
+    min_remaining_pct: u8,
+    now: i64,
+) -> bool {
+    // 1. Verifier les faits deja sondes dans `plan.connections`
+    for fact in &plan.connections {
+        if fact.id == connection_id
+            && let Ok(q) = serde_json::from_str::<Value>(&fact.summary)
+        {
+            if q["launch_blocked"] == true || q["exhausted"] == true {
+                return false;
+            }
+            if let Some(windows) = q.get("windows").and_then(Value::as_array) {
+                let mut min_rem: Option<u8> = None;
+                for w in windows {
+                    if let Some(used) = w.get("used_percent").and_then(Value::as_u64) {
+                        let rem = 100u8.saturating_sub(used.min(100) as u8);
+                        min_rem = Some(min_rem.map_or(rem, |cur| cur.min(rem)));
+                    }
+                }
+                if let Some(rem) = min_rem {
+                    return rem >= min_remaining_pct;
+                }
+            }
+        }
+    }
+    // 2. Sinon verifier le cache `usage-quotas.json` (pas de bonus si le forfait est inconnu !)
+    if let Some(cache_path) = usage_cache_path
+        && let Some(q) = crate::usage_quotas::routing_quota_from_cache_for_model_at(
+            cache_path,
+            connection_id,
+            engine,
+            machine_id,
+            profile_dirs
+                .get(connection_id)
+                .and_then(|p| p.as_deref()),
+            Some(model),
+            now,
+        )
+    {
+        if q.launch_blocked || q.exhausted || q.limit_reached {
+            return false;
+        }
+        let mut min_rem: Option<u8> = None;
+        for w in &q.windows {
+            if let Some(used) = w.get("used_percent").and_then(Value::as_u64) {
+                let rem = 100u8.saturating_sub(used.min(100) as u8);
+                min_rem = Some(min_rem.map_or(rem, |cur| cur.min(rem)));
+            }
+        }
+        if let Some(rem) = min_rem {
+            return rem >= min_remaining_pct;
+        }
+    }
+    false
+}
+
+fn attach_quota_switch_report(
+    res: Result<Value, String>,
+    request: &AutoDelegateV2,
+    quota_switch_meta: Option<(
+        bridget_transport::protocol::QuotaExhaustionPolicy,
+        bridget_transport::protocol::CapabilityClass,
+    )>,
+) -> Result<Value, String> {
+    let Ok(mut view) = res else {
+        return res;
+    };
+    if let Some((
+        bridget_transport::protocol::QuotaExhaustionPolicy::SwitchAndReport,
+        target_class,
+    )) = quota_switch_meta
+    {
+        let exec_model = view.get("model").cloned().unwrap_or(Value::Null);
+        let exec_machine = view
+            .pointer("/factual_summary/machine_id")
+            .cloned()
+            .unwrap_or(Value::Null);
+        view["quota_switch_report"] = json!({
+            "policy": "switch_and_report",
+            "tier": target_class.as_str(),
+            "requested_engine": request.engine,
+            "requested_model": request.model,
+            "executed_model": exec_model,
+            "executed_machine_id": exec_machine,
+        });
+    }
+    Ok(view)
+}
+
+#[cfg(test)]
+mod spec326_lot1_tests {
+    use super::*;
+    use bridget_transport::protocol::{
+        CapabilityClass, DelegationPin, QuotaExhaustionPolicy, SpawnPosture, WorkspaceRequest,
+    };
+
+    #[test]
+    fn spec326_lot1_resume_on_limit_defaults_to_false_and_respects_explicit_true() {
+        let mut req = AutoDelegateV2 {
+            request_id: "r-326-1".into(),
+            quota_fallback_authorized: None,
+            resume_on_limit: None,
+            machine_id: None,
+            project_id: None,
+            engine: Some("claude".into()),
+            connection_id: None,
+            agent_type: None,
+            model: Some("claude-sonnet-5-5".into()),
+            effort: None,
+            service_tier: None,
+            workload: bridget_transport::protocol::AutoDelegateWorkload::General,
+            expected_base_commit: None,
+            task: "test".into(),
+            cwd: "/tmp/proj".into(),
+            posture: Some(SpawnPosture::Development),
+            reply_timeout: None,
+            workspace: Some(WorkspaceRequest::Shared {}),
+            keep_alive_secs: None,
+            brief: None,
+            child_requests: None,
+            urgent: None,
+            deliverable: None,
+            roadmap_ref: None,
+            tier: Some(CapabilityClass::A),
+            pin: None,
+        };
+        let cand = crate::registry::RoutingCandidate {
+            machine_id: "local".into(),
+            engine: "claude".into(),
+            connection_id: "claude-local".into(),
+            agent_type: "claude".into(),
+            model: "claude-sonnet-5-5".into(),
+            supported_efforts: vec!["medium".into()],
+            service_tiers: Vec::new(),
+            default_effort: Some("medium".into()),
+            provenance: crate::registry::RoutingModelProvenance::Declared,
+            observed_at: None,
+            enabled: true,
+        };
+
+        // 1) Par defaut (`None`), `resume_on_limit` est `Some(false)` (fin de la pause implicite !).
+        let del_default = routing_delegate(&req, &cand, None, "local", None);
+        assert!(matches!(
+            del_default,
+            NativeDelegationRequest::Delegate {
+                resume_on_limit: Some(false),
+                ..
+            }
+        ));
+
+        // 2) Si l'appelant demande explicitement `Some(true)`, la pause est autorisee.
+        req.resume_on_limit = Some(true);
+        let del_opt_in = routing_delegate(&req, &cand, None, "local", None);
+        assert!(matches!(
+            del_opt_in,
+            NativeDelegationRequest::Delegate {
+                resume_on_limit: Some(true),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn spec326_lot1_cache_affinity_5min_separates_producer_and_verifier_and_expires() {
+        let mut aff = ProjectCacheAffinity::default();
+        let t0 = 1_796_630_000_i64;
+
+        aff.record(
+            "parix".into(),
+            CapabilityClass::S,
+            AffinityRole::Producer,
+            "claude-cartae".into(),
+            "claude".into(),
+            "claude-fable-5-2".into(),
+            "cartae".into(),
+            t0,
+        );
+
+        // 1) Meme projet + meme classe S + role Producer a t0 + 120 s (<= 300 s) -> HIT !
+        let hit = aff
+            .lookup("parix", CapabilityClass::S, AffinityRole::Producer, 300, t0 + 120)
+            .expect("affinite chaude attendue");
+        assert_eq!(hit.connection_id, "claude-cartae");
+        assert_eq!(hit.model, "claude-fable-5-2");
+
+        // 2) Role Verifier sur le meme projet et la meme classe -> MISS (ne pollue jamais different_provider !).
+        assert!(
+            aff.lookup("parix", CapabilityClass::S, AffinityRole::Verifier, 300, t0 + 120)
+                .is_none()
+        );
+
+        // 3) Autre classe (B) sur le meme projet -> MISS.
+        assert!(
+            aff.lookup("parix", CapabilityClass::B, AffinityRole::Producer, 300, t0 + 120)
+                .is_none()
+        );
+
+        // 4) Apres > 300 s (cache KV fournisseur refroidi) -> MISS, reequilibrage Zero gachis libre.
+        assert!(
+            aff.lookup("parix", CapabilityClass::S, AffinityRole::Producer, 300, t0 + 301)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn spec326_lot1_quota_policies_and_strict_pin_preserve_same_capability_class() {
+        let mut settings = crate::instance_settings::InstanceSettings::factory_defaults();
+        settings.classes.insert(
+            CapabilityClass::S,
+            vec!["claude-opus-5-5".into(), "gpt-6.2-astra".into()],
+        );
+        settings
+            .classes
+            .insert(CapabilityClass::B, vec!["cursor-auto".into()]);
+        settings.global.producer_quota_policy = QuotaExhaustionPolicy::SwitchAndReport;
+        let resolved = settings.resolve_for_project(None);
+
+        let mut req = AutoDelegateV2 {
+            request_id: "r-326-pol".into(),
+            quota_fallback_authorized: None,
+            resume_on_limit: None,
+            machine_id: None,
+            project_id: None,
+            engine: None,
+            connection_id: None,
+            agent_type: None,
+            model: Some("claude-opus-5-5".into()),
+            effort: None,
+            service_tier: None,
+            workload: bridget_transport::protocol::AutoDelegateWorkload::General,
+            expected_base_commit: None,
+            task: "3d".into(),
+            cwd: "/tmp/parix".into(),
+            posture: Some(SpawnPosture::Development),
+            reply_timeout: None,
+            workspace: None,
+            keep_alive_secs: None,
+            brief: None,
+            child_requests: None,
+            urgent: None,
+            deliverable: None,
+            roadmap_ref: None,
+            tier: None,
+            pin: None,
+        };
+
+        // Sans pin strict, la politique resolue (`SwitchAndReport`) et la classe `S` s'appliquent.
+        assert_eq!(
+            effective_quota_exhaustion_policy(&req, &resolved.effective, AffinityRole::Producer),
+            QuotaExhaustionPolicy::SwitchAndReport
+        );
+        assert_eq!(
+            resolve_target_capability_class(
+                &req,
+                &settings,
+                true,
+                &resolved.effective,
+                AffinityRole::Producer
+            ),
+            CapabilityClass::S
+        );
+
+        // Avec `pin.strict = true`, la politique force `Forbid` (aucun changement de modele !).
+        req.pin = Some(DelegationPin {
+            model: Some("gpt-6.2-astra".into()),
+            engine: None,
+            machine_id: None,
+            reason: "Monument 3D".into(),
+            strict: true,
+        });
+        assert_eq!(
+            effective_quota_exhaustion_policy(&req, &resolved.effective, AffinityRole::Producer),
+            QuotaExhaustionPolicy::Forbid
+        );
+
+        // Formatage du refus Forbid vs Propose (meme classe S).
+        let forbid_msg = provider_quota_exhausted_refusal_with_policy(
+            &json!({"resets_at": 1796700000}),
+            &[],
+            Some("codex"),
+            Some("gpt-6.2-astra"),
+            &[],
+            QuotaExhaustionPolicy::Forbid,
+            CapabilityClass::S,
+        );
+        assert!(forbid_msg.contains("\"quota_policy\":\"forbid\""));
+        assert!(forbid_msg.contains("\"tier\":\"S\""));
+        assert!(!forbid_msg.contains("same_class_alternatives"));
+
+        let propose_msg = provider_quota_exhausted_refusal_with_policy(
+            &json!({"resets_at": 1796700000}),
+            &[],
+            Some("claude"),
+            Some("claude-opus-5-5"),
+            &[json!({"engine": "codex", "model": "gpt-6.2-astra", "reason": "80 % libre"})],
+            QuotaExhaustionPolicy::Propose,
+            CapabilityClass::S,
+        );
+        assert!(propose_msg.contains("\"quota_policy\":\"propose\""));
+        assert!(propose_msg.contains("\"same_class_alternatives\""));
+        assert!(propose_msg.contains("Classe S"));
+    }
 }

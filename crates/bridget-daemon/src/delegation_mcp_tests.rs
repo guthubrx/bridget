@@ -1654,3 +1654,138 @@ fn specialists_compact_payload_is_flattened_and_validated() {
         "payload=null doit passer : {null_payload:?}"
     );
 }
+
+#[test]
+fn spec326_mcp_tier_pin_and_graph_parallel_fields_parsed() {
+    use bridget_transport::protocol::CapabilityClass;
+
+    // 1) bridget_auto_delegate accepte `tier: "S"` et `pin` motive, et refuse `pin` sans `reason`.
+    let parsed_auto = parse_auto_delegate_object(
+        &json!({
+            "request_id": "req-326-1",
+            "cwd": "/tmp",
+            "task": "test",
+            "tier": "S",
+            "pin": {
+                "model": "gpt-6.2-astra",
+                "machine_id": "cartae",
+                "reason": "Geometrie 3D Parix N3"
+            }
+        }),
+        "delegation",
+        "def-1".into(),
+    )
+    .unwrap();
+    assert_eq!(parsed_auto.tier, Some(CapabilityClass::S));
+    assert_eq!(
+        parsed_auto.pin.as_ref().unwrap().model.as_deref(),
+        Some("gpt-6.2-astra")
+    );
+    assert!(parsed_auto.resume_on_limit.is_none());
+
+    let bad_pin = parse_auto_delegate_object(
+        &json!({
+            "request_id": "req-326-bad",
+            "cwd": "/tmp",
+            "task": "test",
+            "pin": { "model": "gpt-6.2-astra", "reason": "  " }
+        }),
+        "delegation",
+        "def-2".into(),
+    );
+    assert!(bad_pin.is_err());
+
+    // 2) bridget_delegate_graph accepte `tier`, `owned_paths`, `merge_from_steps`, `git_join_only`, `pre_verify` et `on_approve_land`.
+    let sha = "a".repeat(40);
+    let graph = parse_delegate_graph(&json!({
+        "request_id": "graph-326-1",
+        "on_approve_land": { "enabled": true, "target_branch": "main", "run_gate_on_batch": true },
+        "steps": [
+            {
+                "step_id": "lot_a",
+                "tier": "B",
+                "owned_paths": ["src/a/**"],
+                "delegation": {
+                    "request_id": "ga",
+                    "cwd": "/tmp",
+                    "task": "code a",
+                    "expected_base_commit": sha,
+                    "posture": "development",
+                    "workspace": { "strategy": "worktree" }
+                }
+            },
+            {
+                "step_id": "lot_b",
+                "pin": { "model": "gpt-6.2-astra", "reason": "3D mesh" },
+                "owned_paths": ["src/b/**"],
+                "delegation": {
+                    "request_id": "gb",
+                    "cwd": "/tmp",
+                    "task": "code b",
+                    "expected_base_commit": sha,
+                    "posture": "development",
+                    "workspace": { "strategy": "worktree" }
+                }
+            },
+            {
+                "step_id": "join_ab",
+                "depends_on": ["lot_a", "lot_b"],
+                "base_from_step": "lot_a",
+                "merge_from_steps": ["lot_a", "lot_b"],
+                "git_join_only": true,
+                "delegation": {
+                    "request_id": "gj",
+                    "cwd": "/tmp",
+                    "task": "join",
+                    "posture": "development",
+                    "workspace": { "strategy": "worktree" }
+                },
+                "convergence": {
+                    "pre_verify": { "tier": "B", "reply_timeout_secs": 120, "different_provider": true },
+                    "verify": {
+                        "request_id": "gv",
+                        "cwd": "/tmp",
+                        "task": "audit",
+                        "tier": "S",
+                        "expected_base_commit": sha,
+                        "posture": "discovery",
+                        "workspace": { "strategy": "commit_view" }
+                    },
+                    "different_provider": true
+                }
+            }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(graph.steps.len(), 3);
+    assert_eq!(graph.steps[0].tier, Some(CapabilityClass::B));
+    assert_eq!(graph.steps[0].owned_paths, vec!["src/a/**"]);
+    assert!(graph.steps[2].git_join_only);
+    assert_eq!(graph.steps[2].merge_from_steps, vec!["lot_a", "lot_b"]);
+    assert_eq!(
+        graph.steps[2]
+            .convergence
+            .as_ref()
+            .unwrap()
+            .pre_verify
+            .as_ref()
+            .unwrap()
+            .tier,
+        CapabilityClass::B
+    );
+    assert_eq!(
+        graph.on_approve_land.as_ref().unwrap().target_branch,
+        "main"
+    );
+
+    // 3) merge_from_steps hors depends_on ou owned_paths avec '..' est refuse.
+    let bad_merge = parse_delegate_graph(&json!({
+        "request_id": "graph-326-bad",
+        "steps": [{
+            "step_id": "s1",
+            "merge_from_steps": ["inconnu"],
+            "delegation": { "request_id": "g1", "cwd": "/tmp", "task": "t" }
+        }]
+    }));
+    assert!(bad_merge.is_err());
+}

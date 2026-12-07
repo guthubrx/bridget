@@ -1,0 +1,42 @@
+{
+  "projet": "bridget-console",
+  "hauteurMaxBoutonPx": 36,
+  "toleranceHauteurBarrePx": 2.0,
+  "barresMax": 3,
+  "chevronUnique": "▾",
+  "chevronsInterditsAvecUnique": ["⌄", "▼"],
+  "maxActionsPrimairesVisibles": 1,
+  "selecteursBarres": [
+    "header#mainTopbar",
+    "[role='toolbar']",
+    ".scope-bar"
+  ],
+  "selecteursOnglets": [
+    "[role='tablist']",
+    ".subpill-bar"
+  ],
+  "selecteursExclusHauteur": [
+    "aside#mainSidebar",
+    ".settings-rail",
+    ".swatch-grid",
+    ".icon-picker-grid",
+    ".theme-group",
+    ".wf-node"
+  ],
+  "actionsUniques": [
+    "Enregistrer",
+    "Valider"
+  ],
+  "motsInterdits": [
+    "undefined",
+    "NaN",
+    "[object Object]"
+  ],
+  "contradictionsStatuts": [
+    {
+      "siPresent": "○ Non relié",
+      "interdit": "Mettre à jour la liaison",
+      "raison": "Statut Kairn 'Non relié' contredit le bouton 'Mettre à jour la liaison'"
+    }
+  ]
+}

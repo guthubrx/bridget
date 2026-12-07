@@ -1,4 +1,5 @@
 import { vendorLogoSvg } from "../logos.js";
+import { renderEntityBadge } from "./project_identity.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function fmtSecs(secs) {
@@ -135,7 +136,7 @@ function buildStepSegments(step, st, nowTs, gStart) {
         const vCls = vOk ? "p3-ver-ok" : (vRun ? "p3-ver-run" : (vResolved ? "p3-rev-amber" : "p3-ver-err"));
         const vTone = vOk ? "ok" : (vRun ? "run" : (vResolved ? "warn" : "err"));
         const bpCount = (it.blocking_points || []).length;
-        const vBadge = vOk ? "✓ Approuvé" : (vRun ? "● Relecture" : (vResolved ? (bpCount ? `↺ ${bpCount} point(s)` : "↺ Révision") : `✕ ${v || "Refusé"}`));
+        const vBadge = vOk ? "✓ Approuvé" : (vRun ? "● Relecture" : (vResolved ? (bpCount ? `↺ ${bpCount} ${bpCount > 1 ? "points" : "point"}` : "↺ Révision") : `✕ ${v || "Refusé"}`));
         const vDesc = it.reason || (bpCount ? it.blocking_points[0] : (vOk ? "Contre-revue orthogonale validée, aucun point bloquant." : "Vérification en cours."));
         segs.push({
           cls: vCls, pct: verPct, tone: vTone,
@@ -147,7 +148,7 @@ function buildStepSegments(step, st, nowTs, gStart) {
       }
     });
     const revCount = iters.filter((it) => it.verdict === "revise" || it.gate_passed === false).length;
-    const summary = revCount ? `Code · ${revCount} révision(s) · Vérif` : (iters.some((it) => it.gate_passed != null) ? "Code · Test ✓ · Vérif" : "Code · Vérif");
+    const summary = revCount ? `Code · ${revCount} ${revCount > 1 ? "révisions" : "révision"} · Vérif` : (iters.some((it) => it.gate_passed != null) ? "Code · Test ✓ · Vérif" : "Code · Vérif");
     return { segs, summary, rightTag: `It. ${cs.current_iteration || iters.length}/${maxIt}` };
   }
 
@@ -396,7 +397,7 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
   </section>`;
 }
 
-function renderTaskDetail(task, nowTs, railOpen, embedMode) {
+function renderTaskDetail(task, nowTs, railOpen, embedMode, instSettings) {
   const logo = vendorLogoSvg(task.engine, 18), usage = task.usage || {};
   const phases = (task.phases || []);
   const phaseHtml = phases.map((ph) => {
@@ -415,7 +416,7 @@ function renderTaskDetail(task, nowTs, railOpen, embedMode) {
     ? `<button class="btn subtle" type="button" id="actRefreshInlineBtn" title="Actualiser">↻</button><a class="btn subtle" href="${esc(fullUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir dans la console Bridget plein écran">↗ Console</a>`
     : "";
   return `<div class="b3-unified">
-    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span></div><div class="row-sub mono">${esc(task.task_id)}${task.project ? ` · ${esc(shortProj(task.project))}` : ""}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(task.roadmap_ref, true)}<span class="mono row-sub">${esc(durTxt)}</span>${drawerBtns}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
+    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span> ${task.project ? renderEntityBadge("project", task.project, instSettings) : ""}</div><div class="row-sub mono">${esc(task.task_id)}${task.machine_id ? ` · ${esc(task.machine_id)}` : ""}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(task.roadmap_ref, true)}<span class="mono row-sub">${esc(durTxt)}</span>${drawerBtns}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
     <div class="task-body">
       <div class="task-info-note"><span><strong>Tâche unitaire</strong> (1 seul agent, sans graphe multi-étapes ni sous-étapes).</span><button class="btn subtle" type="button" id="actQuickMultiBtn">Filtrer sur les graphes multi-nœuds →</button></div>
       <div class="phase-strip">${phaseSteps}</div>
@@ -500,7 +501,7 @@ export function renderActivityView(ctx) {
 
   document.getElementById("viewTitle").textContent = "Activité & Graphes";
   document.getElementById("viewSummary").textContent = data
-    ? `${summary.active_graphs} graphe(s) actif(s) · ${summary.active_tasks} tâche(s) active(s) · ⏱ ${fmtSecs(summary.page_total_duration_secs || 0)} · ${fmtTokens(summary.page_total_tokens || 0)} tok${summary.page_total_cost_usd != null ? ` (${fmtCost(summary.page_total_cost_usd)})` : ""}`
+    ? `${summary.active_graphs} ${summary.active_graphs > 1 ? "graphes actifs" : "graphe actif"} · ${summary.active_tasks} ${summary.active_tasks > 1 ? "tâches actives" : "tâche active"} · ⏱ ${fmtSecs(summary.page_total_duration_secs || 0)} · ${fmtTokens(summary.page_total_tokens || 0)} tok${summary.page_total_cost_usd != null ? ` (${fmtCost(summary.page_total_cost_usd)})` : ""}`
     : (ctx.error ? `Erreur : ${ctx.error}` : "Chargement de l'activité Bridget…");
 
   const engines = ["all", "claude", "codex", "gemini", "antigravity", "cursor"];
@@ -545,11 +546,12 @@ export function renderActivityView(ctx) {
       const progHtml = it.progress && it.progress.mode === "ratio"
         ? `${segProgressBar(it.progress)}<div class="act-metrics-line mono"><span>${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span><span>${esc(whenTxt)}</span></div>`
         : `<div class="act-metrics-line mono"><span>${esc((it.progress && it.progress.phase_label) || it.state)} · ${esc(durTxt)}${tokTxt ? ` · ${esc(tokTxt)}` : ""}</span><span>${esc(whenTxt)}</span></div>`;
-      const pName = shortProj(it.project);
-      const metaTag = it.kind === "graph" ? `${(it.progress && it.progress.total) || 1} étapes${pName ? ` · ${pName}` : ""}` : `Unitaire${pName ? ` · ${pName}` : ""}`;
+      const pBadge = it.project ? renderEntityBadge("project", it.project, ctx.instanceSettings) : "";
+      const stepCount = (it.progress && it.progress.total) || 1;
+      const metaTag = it.kind === "graph" ? `${stepCount} ${stepCount > 1 ? "étapes" : "étape"}` : "Unitaire";
       const kairnPill = it.roadmap_ref ? `<div class="act-kairn-row">${roadmapRefBadge(it.roadmap_ref, false)}</div>` : "";
       return `<button class="act-item${sel ? " selected" : ""}" type="button" data-act-kind="${esc(it.kind)}" data-act-id="${esc(it.id)}">
-        <div class="act-item-top"><span class="row-sub mono act-meta-trunc" title="${esc(it.project || "")}">${esc(metaTag)}</span>${stateBadge(it.state)}</div>
+        <div class="act-item-top"><span class="row-sub mono act-meta-trunc">${esc(metaTag)}</span>${pBadge}${stateBadge(it.state)}</div>
         <div class="act-item-title">${esc(it.title)}</div>
         ${kairnPill}
         ${progHtml}
@@ -585,11 +587,11 @@ export function renderActivityView(ctx) {
       : "";
 
     centerHtml = `<section class="b3-unified">
-      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : (ctx.embedMode === "drawer" ? "⇥ Liste" : "⇥ Liste & recherche")}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong><div class="row-sub mono">${esc(g.graph_id)}${g.project ? ` · ${esc(shortProj(g.project))}` : ""}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(g.roadmap_ref, true)}<span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${drawerBtns}${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
+      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : (ctx.embedMode === "drawer" ? "⇥ Liste" : "⇥ Liste & recherche")}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong> ${g.project ? renderEntityBadge("project", g.project, ctx.instanceSettings) : ""}<div class="row-sub mono">${esc(g.graph_id)}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(g.roadmap_ref, true)}<span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${drawerBtns}${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
       <div class="s2a-canvas">${renderReplayBar(g, ctx.replay, replaySnap)}${graphHtml}${detailCard}</div>
     </section>`;
   } else if (det && det.kind === "task" && det.task) {
-    centerHtml = renderTaskDetail(det.task, nowTs, railOpen, ctx.embedMode);
+    centerHtml = renderTaskDetail(det.task, nowTs, railOpen, ctx.embedMode, ctx.instanceSettings);
   }
 
   const prevSearchFocused = document.activeElement && document.activeElement.id === "actSearchInput";

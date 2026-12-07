@@ -2287,6 +2287,189 @@ pub struct GraphConvergenceEscalation {
     pub candidates: u8,
 }
 
+/// Classe de capacite vivante d'un modele (`S`, `A`, `B`, `C`, Spec 326).
+/// Ordre stable des variantes : `S < A < B < C` (de la classe la plus forte a la plus legere)
+/// afin que `BTreeMap<CapabilityClass, _>` serialise dans l'ordre naturel `S, A, B, C`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CapabilityClass {
+    /// Classe S : frontiere complexe, architecture, 3D exigeante, arbitrage final.
+    S,
+    /// Classe A : polyvalente quotidienne (defaut prudent pour tout nouveau modele non classe).
+    A,
+    /// Classe B : abondante / parallele / pre-verification rapide.
+    B,
+    /// Classe C : ultra-rapide et economique (tri, micro-taches).
+    C,
+}
+
+impl CapabilityClass {
+    pub const ALL: [Self; 4] = [Self::S, Self::A, Self::B, Self::C];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::S => "S",
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+        }
+    }
+
+    pub fn default_effort(self) -> &'static str {
+        match self {
+            Self::S => "high",
+            Self::A => "medium",
+            Self::B | Self::C => "low",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "s" | "frontier" | "tier1" | "tier_1" | "1" | "elite" | "élite" => Some(Self::S),
+            "a" | "standard" | "tier2" | "tier_2" | "2" | "courant" => Some(Self::A),
+            "b" | "light" | "tier3" | "tier_3" | "3" | "eco" | "éco" | "batch" => Some(Self::B),
+            "c" | "micro" | "tier4" | "tier_4" | "4" => Some(Self::C),
+            _ => None,
+        }
+    }
+
+    pub fn to_legacy_graph_tier(self) -> GraphModelTier {
+        match self {
+            Self::S => GraphModelTier::Frontier,
+            Self::A => GraphModelTier::Standard,
+            Self::B | Self::C => GraphModelTier::Light,
+        }
+    }
+}
+
+impl Serialize for CapabilityClass {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CapabilityClass {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "classe de modele invalide '{raw}' (attendu : S, A, B, C ou alias frontier/standard/light)"
+            ))
+        })
+    }
+}
+
+/// Politique configurable sur epuisement de forfait avant depart (Spec 326).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaExhaustionPolicy {
+    /// Interdit tout changement de modele (seul un autre compte du meme modele exact est permis).
+    Forbid,
+    /// Ne met pas en pause et ne bascule pas : renvoie les alternatives saines de meme classe.
+    #[default]
+    Propose,
+    /// Bascule avant depart dans la meme classe et signale le modele execute dans le resultat.
+    SwitchAndReport,
+    /// Bascule avant depart dans la meme classe sans alerte.
+    SwitchSilent,
+}
+
+impl QuotaExhaustionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Forbid => "forbid",
+            Self::Propose => "propose",
+            Self::SwitchAndReport => "switch_and_report",
+            Self::SwitchSilent => "switch_silent",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "forbid" => Some(Self::Forbid),
+            "propose" => Some(Self::Propose),
+            "switch_and_report" => Some(Self::SwitchAndReport),
+            "switch_silent" => Some(Self::SwitchSilent),
+            _ => None,
+        }
+    }
+}
+
+/// Epinglage explicite et motive d'un modele, moteur ou serveur (Spec 326).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    pub reason: String,
+    #[serde(default = "default_true")]
+    pub strict: bool,
+}
+
+impl DelegationPin {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let trimmed = self.reason.trim();
+        if trimmed.is_empty() || trimmed.len() > 240 || self.reason.chars().any(char::is_control) {
+            return Err("pin.reason requis (1..=240 caracteres sans caractere de controle)");
+        }
+        let has_axis = self.model.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.engine.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.machine_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_axis {
+            return Err("pin exige au moins un axe non vide parmi model, engine ou machine_id");
+        }
+        for val in [&self.model, &self.engine, &self.machine_id].into_iter().flatten() {
+            if val.trim().is_empty() || val.len() > 256 || val.chars().any(char::is_control) {
+                return Err("pin contient une valeur vide ou invalide (> 256 car. ou controle)");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_pre_verify_tier() -> CapabilityClass {
+    CapabilityClass::B
+}
+
+fn default_pre_verify_timeout_secs() -> u64 {
+    180
+}
+
+/// Pre-verificateur rapide optionnel (par defaut Classe B, <= 180 s) avant le verificateur principal (Spec 326).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphPreVerifySpec {
+    #[serde(default = "default_pre_verify_tier")]
+    pub tier: CapabilityClass,
+    #[serde(default = "default_pre_verify_timeout_secs")]
+    pub reply_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub different_provider: bool,
+}
+
+fn default_land_target_branch() -> String {
+    "main".into()
+}
+
+/// Politique d'atterrissage Git securise hors checkout actif apres validation du graphe (Spec 326).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphLandPolicy {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_land_target_branch")]
+    pub target_branch: String,
+    #[serde(default = "default_true")]
+    pub run_gate_on_batch: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Boucle de convergence bornée encapsulée dans une étape d'un DAG (`produce <-> [gate] <-> verify`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2296,6 +2479,9 @@ pub struct GraphConvergenceLoop {
     /// Porte déterministe optionnelle (0 token) exécutée avant le vérificateur LLM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<GraphDeterministicGate>,
+    /// Pré-vérificateur rapide optionnel (Classe B) exécuté avant `verify` (Spec 326).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_verify: Option<GraphPreVerifySpec>,
     /// Escalade optionnelle vers un palier supérieur (modèle/moteur/effort) sur blocage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation: Option<GraphConvergenceEscalation>,
@@ -2361,6 +2547,14 @@ impl GraphModelTier {
             Self::Light => "light",
             Self::Standard => "standard",
             Self::Frontier => "frontier",
+        }
+    }
+
+    pub fn to_capability_class(self) -> CapabilityClass {
+        match self {
+            Self::Frontier => CapabilityClass::S,
+            Self::Standard => CapabilityClass::A,
+            Self::Light => CapabilityClass::B,
         }
     }
 }
@@ -2452,6 +2646,21 @@ pub struct DelegateGraphStep {
     /// Palier de coût souhaité (`light` | `standard` | `frontier`) ; n'écrase jamais un `model` explicite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_tier: Option<GraphModelTier>,
+    /// Classe de capacité souhaitée (`S` | `A` | `B` | `C`, Spec 326) ; prioritaire sur `model_tier`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<CapabilityClass>,
+    /// Épinglage explicite motivé pour cette étape (Spec 326).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<DelegationPin>,
+    /// Motifs glob restreignant les chemins modifiables par cette étape parallèle (Spec 326).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
+    /// Étapes amont (`depends_on`, incluant `map`) dont les commits sont fusionnés à 0 jeton (`git_join`, Spec 326).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_from_steps: Vec<String>,
+    /// Si vrai, l'étape exécute uniquement la fusion déterministe `git_join` (+ `gate`/`verify` éventuels) sans producteur LLM (Spec 326).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub git_join_only: bool,
     /// Clés du tableau noir du graphe injectées en lecture dans cette étape (max 16).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blackboard_reads: Vec<String>,
@@ -2519,6 +2728,9 @@ pub struct DelegateGraphRequest {
     /// Reference Kairn optionnelle portee par ce graphe (Spec 323).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roadmap_ref: Option<RoadmapRef>,
+    /// Politique optionnelle d'atterrissage Git securise hors checkout actif (Spec 326).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_approve_land: Option<GraphLandPolicy>,
     pub steps: Vec<DelegateGraphStep>,
 }
 
@@ -2629,6 +2841,10 @@ pub struct AutoDelegateV2 {
     pub deliverable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roadmap_ref: Option<RoadmapRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<CapabilityClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<DelegationPin>,
 }
 
 /// Projection publique en lecture seule du catalogue168. Les champs privés
@@ -9348,5 +9564,114 @@ mod quota_authorization246_tests {
         let decoded: NativeDelegationRequest = serde_json::from_value(raw.clone()).unwrap();
         let reencoded = serde_json::to_value(&decoded).unwrap();
         assert!(reencoded.get("roadmap_ref").is_none());
+        assert!(reencoded.get("tier").is_none());
+        assert!(reencoded.get("pin").is_none());
+    }
+
+    #[test]
+    fn spec326_capability_class_aliases_ordering_and_pin_validation() {
+        use std::collections::BTreeMap;
+
+        for (raw, expected) in [
+            ("\"S\"", CapabilityClass::S),
+            ("\"s\"", CapabilityClass::S),
+            ("\"frontier\"", CapabilityClass::S),
+            ("\"tier1\"", CapabilityClass::S),
+            ("\"A\"", CapabilityClass::A),
+            ("\"standard\"", CapabilityClass::A),
+            ("\"tier2\"", CapabilityClass::A),
+            ("\"B\"", CapabilityClass::B),
+            ("\"light\"", CapabilityClass::B),
+            ("\"tier3\"", CapabilityClass::B),
+            ("\"C\"", CapabilityClass::C),
+            ("\"micro\"", CapabilityClass::C),
+        ] {
+            let parsed: CapabilityClass = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected, "alias {raw}");
+        }
+        assert!(serde_json::from_str::<CapabilityClass>("\"Z\"").is_err());
+
+        let mut map = BTreeMap::new();
+        map.insert(CapabilityClass::C, vec!["m-c"]);
+        map.insert(CapabilityClass::S, vec!["m-s"]);
+        map.insert(CapabilityClass::B, vec!["m-b"]);
+        map.insert(CapabilityClass::A, vec!["m-a"]);
+        let keys: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
+        assert_eq!(keys, vec!["S", "A", "B", "C"]);
+
+        // GraphModelTier conserve sa serialisation historique exacte pour le rollback.
+        assert_eq!(
+            serde_json::to_string(&GraphModelTier::Frontier).unwrap(),
+            "\"frontier\""
+        );
+        assert_eq!(
+            GraphModelTier::Frontier.to_capability_class(),
+            CapabilityClass::S
+        );
+        assert_eq!(
+            CapabilityClass::C.to_legacy_graph_tier(),
+            GraphModelTier::Light
+        );
+
+        let ok_pin = DelegationPin {
+            model: Some("gpt-6.2-astra".into()),
+            engine: None,
+            machine_id: Some("cartae".into()),
+            reason: "Geometrie 3D monument Parix".into(),
+            strict: true,
+        };
+        assert!(ok_pin.validate().is_ok());
+
+        for bad_pin in [
+            DelegationPin {
+                model: Some("gpt-6.2-astra".into()),
+                engine: None,
+                machine_id: None,
+                reason: "   ".into(),
+                strict: true,
+            },
+            DelegationPin {
+                model: None,
+                engine: None,
+                machine_id: None,
+                reason: "Sans cible".into(),
+                strict: true,
+            },
+            DelegationPin {
+                model: Some("gpt-6.2-astra".into()),
+                engine: None,
+                machine_id: None,
+                reason: "x".repeat(241),
+                strict: true,
+            },
+        ] {
+            assert!(bad_pin.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn spec326_graph_skip_serializing_preserves_legacy_wire_format() {
+        let legacy_graph = json!({
+            "request_id": "g-326-compat",
+            "steps": [{
+                "step_id": "s1",
+                "model_tier": "standard",
+                "delegation": {
+                    "request_id": "g-326-s1",
+                    "cwd": "/tmp",
+                    "task": "build"
+                }
+            }]
+        });
+        let decoded: DelegateGraphRequest = serde_json::from_value(legacy_graph).unwrap();
+        let out = serde_json::to_value(&decoded).unwrap();
+        assert!(out.get("on_approve_land").is_none());
+        let s1 = &out["steps"][0];
+        assert_eq!(s1["model_tier"], "standard");
+        assert!(s1.get("tier").is_none());
+        assert!(s1.get("pin").is_none());
+        assert!(s1.get("owned_paths").is_none());
+        assert!(s1.get("merge_from_steps").is_none());
+        assert!(s1.get("git_join_only").is_none());
     }
 }

@@ -2,6 +2,7 @@
 //! entre les wrappers connectés, persiste l'état en SQLite.
 
 mod dispatch_diagnostics;
+mod graph_git_train;
 mod late_worker_prepares;
 mod native_child_requests;
 mod native_delegation;
@@ -987,6 +988,8 @@ struct DaemonState {
     heavy_work_leases: crate::heavy_work::HeavyWorkLeaseManager,
     /// Quotas observés, volatils et bornés par type de fournisseur.
     provider_limits: crate::provider_limits::ProviderLimits,
+    /// Affinite glissante de cache KV fournisseur par `(projet, classe, role)` (Spec 326).
+    cache_affinity: native_delegation::ProjectCacheAffinity,
     host_resources: crate::host_resources::HostResourceCollector,
     /// Identifiants métier retenus : filtre des rappels, source durable send_deliveries.
     held_ids: HashSet<String>,
@@ -4935,6 +4938,7 @@ impl DaemonState {
             )?,
             heavy_work_leases: crate::heavy_work::HeavyWorkLeaseManager::default(),
             provider_limits,
+            cache_affinity: native_delegation::ProjectCacheAffinity::default(),
             host_resources: Default::default(),
             held_ids,
             human_thread_watches: HashMap::new(),

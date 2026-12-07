@@ -1,4 +1,11 @@
-import { apiRequest } from "./api.js";
+import {
+  actIntrospection24h,
+  apiRequest,
+  fetchInstanceSettings,
+  fetchIntrospection24h,
+  runIntrospection24h,
+  saveInstanceSettings,
+} from "./api.js";
 import { computeActionItems, renderAccountsView } from "./views/accounts.js";
 import { renderActivityView, resetActivityDagZoom } from "./views/activity.js";
 import { renderMachinesView } from "./views/machines.js";
@@ -64,6 +71,11 @@ let state = {
   machinesData: null,
   incidentsData: null,
   settingsData: null,
+  instanceSettingsData: null,
+  introspectionData: null,
+  settingsTab: (initialUrlParams.get("view") === "settings" && initialUrlParams.get("sub")) || "appearance",
+  settingsFleetSub: "updates",
+  settingsScope: "global",
   kairnTestResult: null,
   maintenanceData: null,
   updatesData: null,
@@ -1644,8 +1656,13 @@ function updateActivityBadge(wmOrSummary) {
   const total = typeof wmOrSummary.total_active === "number"
     ? wmOrSummary.total_active
     : ((wmOrSummary.active_graphs || 0) + (wmOrSummary.active_tasks || 0));
-  badge.textContent = String(total);
-  badge.classList.toggle("warn", total > 0);
+  if (total > 0) {
+    badge.textContent = String(total);
+    badge.className = "nav-count warn";
+  } else {
+    badge.textContent = "";
+    badge.className = "nav-count hidden";
+  }
 }
 
 function syncUsageAutoRefresh() {
@@ -1725,7 +1742,15 @@ function updateTopbarMetricsAndBadges() {
     const ms = state.machinesData.machines;
     const online = ms.filter((m) => m.reachable).length;
     const fc = document.getElementById("countFleet");
-    if (fc) { fc.textContent = `${online}/${ms.length}`; fc.className = `nav-count${online < ms.length ? " warn" : " ok"}`; }
+    if (fc) {
+      if (ms.length > 0) {
+        fc.textContent = `${online}/${ms.length}`;
+        fc.className = `nav-count${online < ms.length ? " warn" : " ok"}`;
+      } else {
+        fc.textContent = "";
+        fc.className = "nav-count hidden";
+      }
+    }
     let lowest = null;
     for (const m of ms) {
       if (m.reachable && m.disk && typeof m.disk.free_pct === "number") {
@@ -1745,29 +1770,39 @@ function updateTopbarMetricsAndBadges() {
   if (usageBadge && state.usageData) {
     const hr = state.usageData.headroom;
     const topLag = hr && hr.opportunities && hr.opportunities[0] ? hr.opportunities[0].lag_points : 0;
+    const liveQ = Number(state.usageData.summary && state.usageData.summary.with_live_quota) || 0;
     if (hr && hr.verdict === "go" && topLag > 0) {
       usageBadge.textContent = `+${topLag}%`;
       usageBadge.className = "nav-count lag";
     } else if (hr && hr.verdict === "go") {
       usageBadge.textContent = "GO";
       usageBadge.className = "nav-count ok";
-    } else if (state.usageData.summary) {
-      usageBadge.textContent = String(state.usageData.summary.with_live_quota ?? "-");
+    } else if (liveQ > 0) {
+      usageBadge.textContent = String(liveQ);
       usageBadge.className = "nav-count";
+    } else {
+      usageBadge.textContent = "";
+      usageBadge.className = "nav-count hidden";
     }
   }
   const actEl = document.getElementById("countActions");
   if (actEl && state.data) {
     const { active } = computeActionItems(state.data, state.machinesData, state.snoozes, state.lang);
-    actEl.textContent = String(active.length);
-    actEl.className = `nav-count${active.length > 0 ? " err" : ""}`;
+    if (active.length > 0) {
+      actEl.textContent = String(active.length);
+      actEl.className = "nav-count err";
+    } else {
+      actEl.textContent = "";
+      actEl.className = "nav-count hidden";
+    }
   }
 }
 
 function selectView(rawView, opts = {}) {
   const norm = normalizeViewInput(rawView);
   const view = norm.view;
-  if (opts.sub !== undefined) state.fleetSelectedId = opts.sub;
+  if (view === "settings" && opts.sub) state.settingsTab = opts.sub;
+  else if (opts.sub !== undefined) state.fleetSelectedId = opts.sub;
   else if (norm.sub) state.fleetSelectedId = norm.sub;
   if (opts.layer) state.fleetLayer = opts.layer;
   if (opts.filter) state.usageFilter = opts.filter;
@@ -1779,6 +1814,7 @@ function selectView(rawView, opts = {}) {
       const u = new URL(window.location.href);
       u.searchParams.set("view", view);
       if (view === "fleet" && state.fleetSelectedId) u.searchParams.set("sub", state.fleetSelectedId);
+      else if (view === "settings" && state.settingsTab && state.settingsTab !== "appearance") u.searchParams.set("sub", state.settingsTab);
       else u.searchParams.delete("sub");
       if (view === "fleet" && state.fleetLayer && state.fleetLayer !== "health") u.searchParams.set("layer", state.fleetLayer);
       else u.searchParams.delete("layer");
@@ -1949,13 +1985,14 @@ function render() {
     const hr = document.getElementById("hostRow");
     if (hr) hr.title = `Hôte console : ${state.data.local_machine}`;
   }
+  const instSettings = (state.instanceSettingsData && state.instanceSettingsData.settings) || null;
   if (state.activeView === "activity") {
     renderActivityView({
       data: state.activityData, detail: state.activityDetail, selected: state.activitySelected, selectedStepId: state.activityStepId,
       multi: state.activityMulti, kindFilter: state.activityKind, stateFilter: state.activityState,
       engineFilter: state.activityEngine, kairnFilter: state.activityKairn, sort: state.activitySort, query: state.activityQuery,
       railOpen: state.activityRailOpen, replay: state.activityReplay, loading: state.activityLoading, error: state.activityError,
-      embedMode: state.embedMode,
+      embedMode: state.embedMode, instanceSettings: instSettings,
       onRefresh: () => loadActivity(false),
       onToggleMulti: () => { state.activityMulti = !state.activityMulti; if (state.activityMulti && state.activityKind === "task") state.activityKind = "all"; saveBrowserUiPrefs(); loadActivity(false); },
       onKindFilter: (k) => { state.activityKind = (state.activityKind === k ? "all" : (k || "all")); if (state.activityKind === "task") state.activityMulti = false; saveBrowserUiPrefs(); loadActivity(false); },
@@ -2027,6 +2064,7 @@ function render() {
       kairnCostsData: state.kairnCostsData,
       arbitrageData: state.arbitrageData,
       statusData: state.data,
+      instanceSettings: instSettings,
       filter: state.usageFilter,
       usageTab: state.usageTab,
       analyticsData: state.usageAnalyticsData,
@@ -2078,6 +2116,7 @@ function render() {
     renderMachinesView({
       data: state.machinesData,
       tsPeersData: state.tsPeersData,
+      instanceSettings: instSettings,
       selectedId: state.fleetSelectedId,
       layer: state.fleetLayer,
       lang: state.lang,
@@ -2108,11 +2147,22 @@ function render() {
   if (state.activeView === "settings") {
     renderSettingsView({
       data: state.settingsData,
+      instanceSettingsData: state.instanceSettingsData,
+      introspectionData: state.introspectionData,
       updatesData: state.updatesData,
       maintenanceData: state.maintenanceData,
+      settingsTab: state.settingsTab,
+      settingsFleetSub: state.settingsFleetSub,
+      settingsScope: state.settingsScope,
       themePref: state.themePref,
       resolvedTheme: resolveTheme(state.themePref),
       lang: state.lang,
+      onSetSettingsTab: (tab) => { state.settingsTab = tab || "appearance"; selectView("settings", { sub: state.settingsTab, replace: true }); },
+      onSetSettingsFleetSub: (sub) => { state.settingsFleetSub = sub || "updates"; render(); },
+      onSetSettingsScope: (sc) => { state.settingsScope = sc || "global"; render(); },
+      onSaveInstanceSettings: handleSaveInstanceSettings,
+      onRunIntrospection: handleRunIntrospection,
+      onActIntrospection: handleActIntrospection,
       onSetTheme: setThemePref,
       onSetLang: setLangPref,
       onSaveAutomanaged: handleSaveAutomanaged,
@@ -2234,10 +2284,6 @@ async function loadUsage(forceRefresh = false, silent = false, subscriptionId = 
         state.kairnCostsData = kc;
         if (state.activeView === "energy") render();
       }).catch(() => {});
-    }
-    const usageBadge = document.getElementById("countUsage");
-    if (usageBadge && state.usageData && state.usageData.summary) {
-      usageBadge.textContent = `${state.usageData.summary.with_live_quota}`;
     }
     if (!silent && forceRefresh) {
       showFeedback("ok", "✓", subscriptionId ? "Abonnement actualisé (0 jeton LLM)." : "Quotas actualisés (0 jeton LLM consommé).");
@@ -2655,22 +2701,77 @@ async function handleInlineEnroll(form, opts = {}) {
   }
 }
 
+function applyInstanceAccent(instPayload) {
+  const col = instPayload && instPayload.settings && instPayload.settings.console_accent_color;
+  if (col) document.documentElement.setAttribute("data-accent", col);
+}
+
+async function loadInstanceSettingsQuiet() {
+  try {
+    state.instanceSettingsData = await fetchInstanceSettings();
+    applyInstanceAccent(state.instanceSettingsData);
+    render();
+  } catch {}
+}
+
 async function loadSettings() {
   const btn = document.getElementById("refreshBtn");
   btn.disabled = true;
   try {
-    const [settingsRes, updatesRes, maintRes] = await Promise.allSettled([
+    const [settingsRes, instRes, introRes, updatesRes, maintRes] = await Promise.allSettled([
       apiRequest("/api/settings"),
+      fetchInstanceSettings(),
+      fetchIntrospection24h(),
       apiRequest("/api/updates/status"),
       apiRequest("/api/maintenance/status"),
     ]);
     if (settingsRes.status === "fulfilled") state.settingsData = settingsRes.value;
     else showFeedback("err", "✕", `Paramètres : ${settingsRes.reason.message}`);
+    if (instRes.status === "fulfilled") {
+      state.instanceSettingsData = instRes.value;
+      applyInstanceAccent(state.instanceSettingsData);
+    }
+    if (introRes.status === "fulfilled") state.introspectionData = introRes.value;
     if (updatesRes.status === "fulfilled") state.updatesData = updatesRes.value;
     if (maintRes.status === "fulfilled") state.maintenanceData = maintRes.value;
     if (state.activeView === "settings") render();
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function handleSaveInstanceSettings(payload) {
+  try {
+    state.instanceSettingsData = await saveInstanceSettings(payload);
+    applyInstanceAccent(state.instanceSettingsData);
+    showFeedback("ok", "✓", "Réglages enregistrés hors Git (0600) et pris en compte à chaud.");
+    render();
+  } catch (e) {
+    showFeedback("err", "✕", `Paramètres : ${e.message}`);
+  }
+}
+
+async function handleRunIntrospection() {
+  try {
+    state.introspectionData = await runIntrospection24h();
+    const n = (state.introspectionData && state.introspectionData.suggestions && state.introspectionData.suggestions.length) || 0;
+    showFeedback("ok", "✓", `Analyse 24 h terminée (0 jeton) : ${n} suggestion(s).`);
+    render();
+  } catch (e) {
+    showFeedback("err", "✕", `Observateur 24 h : ${e.message}`);
+  }
+}
+
+async function handleActIntrospection(suggestionId, action) {
+  try {
+    state.introspectionData = await actIntrospection24h(suggestionId, action);
+    state.instanceSettingsData = await fetchInstanceSettings();
+    applyInstanceAccent(state.instanceSettingsData);
+    const msg = action === "apply" ? "Suggestion appliquée et suivie sur 7 jours." : (action === "revert" ? "Réglage annulé (retour à l'état antérieur)." : "Préférence enregistrée.");
+    showFeedback("ok", "✓", msg);
+    render();
+  } catch (e) {
+    showFeedback(e.status === 409 ? "warn" : "err", e.status === 409 ? "▲" : "✕", e.message);
   }
 }
 
@@ -3294,6 +3395,7 @@ if (initialParamGraph || initialParamTask) {
   selectView("fleet", { replace: true });
 }
 if (state.embedMode !== "drawer") {
+  loadInstanceSettingsQuiet();
   loadStatus();
   loadMachines(false);
   loadTailscalePeers();

@@ -47,3 +47,8 @@ export async function apiRequest(path, options = {}, retried = false) {
   }
   return payload;
 }
+export const fetchInstanceSettings = () => apiRequest("/api/settings/instance");
+export const saveInstanceSettings = (body) => apiRequest("/api/settings/instance", { method: "POST", body: JSON.stringify(body) });
+export const fetchIntrospection24h = () => apiRequest("/api/introspection/24h");
+export const runIntrospection24h = () => apiRequest("/api/introspection/run", { method: "POST", body: JSON.stringify({}) });
+export const actIntrospection24h = (suggestion_id, action) => apiRequest("/api/introspection/action", { method: "POST", body: JSON.stringify({ suggestion_id, action }) });

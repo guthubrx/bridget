@@ -1,4 +1,5 @@
 import { vendorLogoSvg } from "../logos.js";
+import { renderClassBadge, renderEntityBadge } from "./project_identity.js";
 import {
   renderUsageAnalyticsPanel,
   renderUsageModeBar,
@@ -1003,7 +1004,7 @@ function renderKairnCostsSection(kairnCostsData, lang) {
     </tr>`;
   }).join("");
   return `<details class="arb-tiers kairn-costs-section" open>
-    <summary><span>${lang === "en" ? `Real cost by Kairn item (${winDays} days)` : `Coûts réels par lot Kairn (${winDays} jours)`}</span><span class="row-sub">${items.length} ${lang === "en" ? "items" : "lot(s)"} · ~$${totalUsd.toFixed(2)}</span></summary>
+    <summary><span>${lang === "en" ? `Real cost by Kairn item (${winDays} days)` : `Coûts réels par lot Kairn (${winDays} jours)`}</span><span class="row-sub">${items.length} ${lang === "en" ? "items" : (items.length > 1 ? "lots" : "lot")} · ~$${totalUsd.toFixed(2)}</span></summary>
     <table class="arb-tier-table">
       <thead><tr><th>${lang === "en" ? "Project" : "Projet"}</th><th>${lang === "en" ? "Kairn item" : "Lot Kairn"}</th><th>${lang === "en" ? "Steps (OK)" : "Étapes (OK)"}</th><th>${lang === "en" ? "Iters" : "Itér."}</th><th>${lang === "en" ? "Duration" : "Durée"}</th><th>${lang === "en" ? "Billable tok." : "Jetons fact."}</th><th>${lang === "en" ? "Est. USD" : "Coût ind."}</th></tr></thead>
       <tbody>${rowsHtml}</tbody>
@@ -1013,7 +1014,7 @@ function renderKairnCostsSection(kairnCostsData, lang) {
 
 export function renderUsageView(ctx) {
   const {
-    data, kairnCostsData, arbitrageData, statusData, filter, refreshing, refreshingId, lang,
+    data, kairnCostsData, arbitrageData, statusData, instanceSettings, filter, refreshing, refreshingId, lang,
     usageTab, analyticsData, analyticsLoading, analyticsLoadedWindow, analyticsWindow, analyticsMachine,
     analyticsProvider, analyticsBreakdown,
     onUsageTab, onAnalyticsWindow, onAnalyticsMachine, onAnalyticsProvider, onAnalyticsBreakdown, onAnalyticsRetry,
@@ -1258,7 +1259,7 @@ export function renderUsageView(ctx) {
   const machines = activeFilter === "all" ? (data.machines || []) : [];
   if (machines.length) {
     const tbody = machines.map((m) => `<tr${m.online ? "" : ' class="u-off"'}>
-      <td class="u-m">${esc(m.machine_id)}</td>
+      <td class="u-m">${renderEntityBadge("machine", m.machine_id, instanceSettings)}</td>
       ${renderMachineCell(m.machine_id, "antigravity", m.antigravity, lang)}
       ${renderMachineCell(m.machine_id, "codex", m.codex, lang)}
       ${renderMachineCell(m.machine_id, "claude", m.claude, lang)}
@@ -1278,8 +1279,9 @@ export function renderUsageView(ctx) {
       const it = typeof t.avg_iterations_tenths === "number" ? `${(t.avg_iterations_tenths / 10).toFixed(1)}` : "-";
       const guardBadge = t.drain_blocked ? `<span class="arb-pill warn" title="${esc(t.suggestion || "")}">${lang === "en" ? "Drain paused" : "Vidage suspendu"}</span>` : `<span class="arb-pill ok">OK</span>`;
       const tierVal = t.tier === "tier1" ? 1 : (t.tier === "tier3" ? 3 : 2);
+      const classLet = tierVal === 1 ? "S" : (tierVal === 3 ? "C" : "A");
       return `<tr>
-        <td class="mono">${esc(t.model)}</td>
+        <td class="mono">${esc(t.model)} ${renderClassBadge(classLet)}</td>
         <td>${esc(t.engine)}</td>
         <td><select class="arb-tier-select" data-usage-tier-model="${esc(t.model)}">
           <option value="1" ${tierVal === 1 ? "selected" : ""}>${lang === "en" ? "Tier 1 · Elite" : "Palier 1 · Élite"}</option>

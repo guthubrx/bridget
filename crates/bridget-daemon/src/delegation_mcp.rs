@@ -249,7 +249,204 @@ const AUTO_DELEGATE_ALLOWED_FIELDS: &[&str] = &[
     "urgent",
     "deliverable",
     "roadmap_ref",
+    "tier",
+    "pin",
 ];
+
+fn parse_capability_class_field(
+    raw: &Value,
+    prefix: &str,
+) -> Result<bridget_transport::protocol::CapabilityClass, ClientError> {
+    let s = raw.as_str().ok_or_else(|| {
+        ClientError::InvalidParams(format!(
+            "{prefix} doit etre une chaine parmi 'S', 'A', 'B', 'C' (ou alias 'frontier', 'standard', 'light')."
+        ))
+    })?;
+    bridget_transport::protocol::CapabilityClass::parse(s).ok_or_else(|| {
+        ClientError::InvalidParams(format!(
+            "{prefix} invalide ('{s}') : attendu 'S', 'A', 'B', 'C' (ou alias 'frontier', 'standard', 'light')."
+        ))
+    })
+}
+
+fn parse_delegation_pin(
+    raw: &Value,
+    prefix: &str,
+) -> Result<bridget_transport::protocol::DelegationPin, ClientError> {
+    let decoded = raw
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object);
+    let val = decoded.as_ref().unwrap_or(raw);
+    let obj = val.as_object().ok_or_else(|| {
+        ClientError::InvalidParams(format!(
+            "{prefix} doit etre un objet {{\"model\"?, \"engine\"?, \"machine_id\"?, \"reason\", \"strict\"?}}."
+        ))
+    })?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "model" | "engine" | "machine_id" | "reason" | "strict"
+        ) {
+            return Err(ClientError::InvalidParams(format!(
+                "{prefix} : champ inconnu '{key}' (acceptes : model, engine, machine_id, reason, strict)."
+            )));
+        }
+    }
+    let opt_str = |k: &str| -> Result<Option<String>, ClientError> {
+        match obj.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
+            _ => Err(ClientError::InvalidParams(format!(
+                "{prefix}.{k} doit etre une chaine non vide."
+            ))),
+        }
+    };
+    let reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ClientError::InvalidParams(format!(
+                "{prefix}.reason est obligatoire (1..=240 caracteres expliquant pourquoi ce modele/serveur est epingle)."
+            ))
+        })?
+        .to_string();
+    let strict = match obj.get("strict") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        _ => {
+            return Err(ClientError::InvalidParams(format!(
+                "{prefix}.strict doit etre un booleen."
+            )));
+        }
+    };
+    let pin = bridget_transport::protocol::DelegationPin {
+        model: opt_str("model")?,
+        engine: opt_str("engine")?,
+        machine_id: opt_str("machine_id")?,
+        reason,
+        strict,
+    };
+    pin.validate()
+        .map_err(|e| ClientError::InvalidParams(format!("{prefix} : {e}")))?;
+    Ok(pin)
+}
+
+fn parse_graph_pre_verify(
+    raw: &Value,
+    idx: usize,
+) -> Result<bridget_transport::protocol::GraphPreVerifySpec, ClientError> {
+    let decoded = raw
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object);
+    let val = decoded.as_ref().unwrap_or(raw);
+    let obj = val.as_object().ok_or_else(|| {
+        ClientError::InvalidParams(format!(
+            "steps[{idx}].convergence.pre_verify doit etre un objet {{\"tier\"?, \"reply_timeout_secs\"?, \"different_provider\"?}}."
+        ))
+    })?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "tier" | "reply_timeout_secs" | "different_provider"
+        ) {
+            return Err(ClientError::InvalidParams(format!(
+                "steps[{idx}].convergence.pre_verify : champ inconnu '{key}'."
+            )));
+        }
+    }
+    let tier = match obj.get("tier") {
+        None | Some(Value::Null) => bridget_transport::protocol::CapabilityClass::B,
+        Some(v) => parse_capability_class_field(v, &format!("steps[{idx}].convergence.pre_verify.tier"))?,
+    };
+    let reply_timeout_secs = match obj.get("reply_timeout_secs") {
+        None | Some(Value::Null) => 180,
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|v| (30..=600).contains(&v)) => {
+            n.as_u64().unwrap()
+        }
+        _ => {
+            return Err(ClientError::InvalidParams(format!(
+                "steps[{idx}].convergence.pre_verify.reply_timeout_secs doit etre un entier entre 30 et 600 secondes (defaut 180)."
+            )));
+        }
+    };
+    let different_provider = match obj.get("different_provider") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        _ => {
+            return Err(ClientError::InvalidParams(format!(
+                "steps[{idx}].convergence.pre_verify.different_provider doit etre un booleen."
+            )));
+        }
+    };
+    Ok(bridget_transport::protocol::GraphPreVerifySpec {
+        tier,
+        reply_timeout_secs,
+        different_provider,
+    })
+}
+
+fn parse_graph_land_policy(
+    raw: &Value,
+) -> Result<bridget_transport::protocol::GraphLandPolicy, ClientError> {
+    let decoded = raw
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object);
+    let val = decoded.as_ref().unwrap_or(raw);
+    let obj = val.as_object().ok_or_else(|| {
+        ClientError::InvalidParams(
+            "on_approve_land doit etre un objet {\"enabled\"?, \"target_branch\"?, \"run_gate_on_batch\"?}.".into(),
+        )
+    })?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "enabled" | "target_branch" | "run_gate_on_batch"
+        ) {
+            return Err(ClientError::InvalidParams(format!(
+                "on_approve_land : champ inconnu '{key}'."
+            )));
+        }
+    }
+    let enabled = match obj.get("enabled") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(ClientError::InvalidParams("on_approve_land.enabled doit etre un booleen.".into())),
+    };
+    let target_branch = match obj.get("target_branch") {
+        None | Some(Value::Null) => "main".into(),
+        Some(Value::String(s))
+            if !s.trim().is_empty()
+                && s.len() <= 128
+                && !s.contains("..")
+                && !s.starts_with('-')
+                && !s.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            s.trim().to_string()
+        }
+        _ => {
+            return Err(ClientError::InvalidParams(
+                "on_approve_land.target_branch invalide (nom de branche Git 1..=128 car.).".into(),
+            ));
+        }
+    };
+    let run_gate_on_batch = match obj.get("run_gate_on_batch") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        _ => {
+            return Err(ClientError::InvalidParams(
+                "on_approve_land.run_gate_on_batch doit etre un booleen.".into(),
+            ));
+        }
+    };
+    Ok(bridget_transport::protocol::GraphLandPolicy {
+        enabled,
+        target_branch,
+        run_gate_on_batch,
+    })
+}
 
 fn parse_roadmap_ref(
     raw: &Value,
@@ -512,6 +709,14 @@ fn parse_auto_delegate_object(
             None | Some(Value::Null) => None,
             Some(v) => Some(parse_roadmap_ref(v, &format!("{prefix}.roadmap_ref"))?),
         },
+        tier: match obj.get("tier") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_capability_class_field(v, &format!("{prefix}.tier"))?),
+        },
+        pin: match obj.get("pin") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_delegation_pin(v, &format!("{prefix}.pin"))?),
+        },
     })
 }
 
@@ -735,11 +940,12 @@ fn parse_convergence_loop(
                 | "max_iterations"
                 | "stop_on_stagnation"
                 | "gate"
+                | "pre_verify"
                 | "escalation"
                 | "different_provider"
         ) {
             return Err(ClientError::InvalidParams(format!(
-                "steps[{idx}].convergence : champ inconnu '{k}'. Champs acceptés : verify, max_iterations (2..=5), stop_on_stagnation, gate, escalation, different_provider. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                "steps[{idx}].convergence : champ inconnu '{k}'. Champs acceptés : verify, max_iterations (2..=5), stop_on_stagnation, gate, pre_verify, escalation, different_provider. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
             )));
         }
     }
@@ -790,6 +996,10 @@ fn parse_convergence_loop(
             gate.is_some(),
         )?),
     };
+    let pre_verify = match obj.get("pre_verify") {
+        None | Some(Value::Null) => None,
+        Some(raw_pv) => Some(parse_graph_pre_verify(raw_pv, idx)?),
+    };
     let raw_verify = obj.get("verify").ok_or_else(|| {
         ClientError::InvalidParams(format!(
             "steps[{idx}].convergence.verify est requis (objet au format bridget_auto_delegate). {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
@@ -805,6 +1015,7 @@ fn parse_convergence_loop(
         max_iterations,
         stop_on_stagnation,
         gate,
+        pre_verify,
         escalation,
         different_provider,
     })
@@ -1129,6 +1340,10 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         None | Some(Value::Null) => None,
         Some(raw_ref) => Some(parse_roadmap_ref(raw_ref, "roadmap_ref")?),
     };
+    let on_approve_land = match args.get("on_approve_land") {
+        None | Some(Value::Null) => None,
+        Some(raw_land) => Some(parse_graph_land_policy(raw_land)?),
+    };
     let raw_steps = args
         .get("steps")
         .and_then(Value::as_array)
@@ -1156,6 +1371,11 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
                     | "when"
                     | "when_outcomes"
                     | "model_tier"
+                    | "tier"
+                    | "pin"
+                    | "owned_paths"
+                    | "merge_from_steps"
+                    | "git_join_only"
                     | "blackboard_reads"
                     | "blackboard_writes"
                     | "roadmap_ref"
@@ -1164,9 +1384,78 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
                     | "map"
             ) {
                 return Err(ClientError::InvalidParams(format!(
-                    "steps[{idx}] : champ inconnu '{k}'. Champs acceptés : step_id, depends_on, base_from_step, pass_dependency_results, when, when_outcomes, model_tier, blackboard_reads, blackboard_writes, roadmap_ref, delegation, convergence, map. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                    "steps[{idx}] : champ inconnu '{k}'. Champs acceptés : step_id, depends_on, base_from_step, pass_dependency_results, when, when_outcomes, model_tier, tier, pin, owned_paths, merge_from_steps, git_join_only, blackboard_reads, blackboard_writes, roadmap_ref, delegation, convergence, map. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
                 )));
             }
+        }
+        let step_tier = match step_obj.get("tier") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_capability_class_field(v, &format!("steps[{idx}].tier"))?),
+        };
+        let step_pin = match step_obj.get("pin") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_delegation_pin(v, &format!("steps[{idx}].pin"))?),
+        };
+        let owned_paths = match step_obj.get("owned_paths") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) if arr.len() <= 32 => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let g = item.as_str().ok_or_else(|| {
+                        ClientError::InvalidParams(format!(
+                            "steps[{idx}].owned_paths doit contenir des chaines glob."
+                        ))
+                    })?;
+                    crate::pre_verify_guards::validate_safe_glob(g).map_err(|e| {
+                        ClientError::InvalidParams(format!(
+                            "steps[{idx}].owned_paths ('{g}') : {e}"
+                        ))
+                    })?;
+                    out.push(g.trim().to_string());
+                }
+                out
+            }
+            _ => {
+                return Err(ClientError::InvalidParams(format!(
+                    "steps[{idx}].owned_paths doit etre un tableau de 0 a 32 motifs glob."
+                )));
+            }
+        };
+        let merge_from_steps = match step_obj.get("merge_from_steps") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) if arr.len() <= 16 => arr
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 64)
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            ClientError::InvalidParams(format!(
+                                "steps[{idx}].merge_from_steps doit contenir des step_id non vides."
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => {
+                return Err(ClientError::InvalidParams(format!(
+                    "steps[{idx}].merge_from_steps doit etre un tableau de 0 a 16 step_id."
+                )));
+            }
+        };
+        let git_join_only = match step_obj.get("git_join_only") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            _ => {
+                return Err(ClientError::InvalidParams(format!(
+                    "steps[{idx}].git_join_only doit etre un booleen."
+                )));
+            }
+        };
+        if git_join_only && merge_from_steps.is_empty() {
+            return Err(ClientError::InvalidParams(format!(
+                "steps[{idx}] : git_join_only=true exige au moins une etape amont dans merge_from_steps."
+            )));
         }
         let step_roadmap_ref = match step_obj.get("roadmap_ref") {
             None | Some(Value::Null) => None,
@@ -1433,6 +1722,13 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
                 "steps[{idx}] ('{step_id}') : workspace='worktree' ou 'commit_view' exige steps[{idx}].delegation.expected_base_commit ou steps[{idx}].base_from_step.{hint} {GRAPH_LOCAL_REFUSAL_FOOTER}"
             )));
         }
+        for m_step in &merge_from_steps {
+            if !depends_on.iter().any(|d| d == m_step) {
+                return Err(ClientError::InvalidParams(format!(
+                    "steps[{idx}] ('{step_id}') : merge_from_steps reference '{m_step}' qui doit figurer dans depends_on."
+                )));
+            }
+        }
         steps.push(DelegateGraphStep {
             step_id,
             depends_on,
@@ -1441,6 +1737,11 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
             when,
             when_outcomes,
             model_tier,
+            tier: step_tier,
+            pin: step_pin,
+            owned_paths,
+            merge_from_steps,
+            git_join_only,
             blackboard_reads,
             blackboard_writes,
             roadmap_ref: step_roadmap_ref,
@@ -1470,6 +1771,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         budget,
         on_complete_handoff,
         roadmap_ref,
+        on_approve_land,
         steps,
     })
 }
@@ -1600,6 +1902,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
             "stop_on_stagnation":{"type":"boolean","default":true,"description":"Arrête (ou déclenche escalation) si un commit ou une empreinte bloquante se répète dans le palier (stagnation et oscillation A->B->A)."},
             "different_provider":{"type":"boolean","default":false,"description":"Préfère un moteur fournisseur orthogonal au producteur pour verify (repli gracieux si indisponible)."},
             "gate":{"type":"object","description":"Porte déterministe 0 jeton (argv sans shell) exécutée dans le worktree du producteur avant verify ; exige posture development.","properties":{"argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},"timeout_secs":{"type":"integer","minimum":5,"maximum":300,"default":120}},"required":["argv"],"additionalProperties":false},
+            "pre_verify":{"type":"object","description":"Pré-vérificateur rapide optionnel (défaut Classe B, <= 180 s) exécuté avant verify pour intercepter les omissions évidentes sans refroidir le cache producteur.","properties":{"tier":{"type":"string","enum":["S","A","B","C","frontier","standard","light"],"default":"B"},"reply_timeout_secs":{"type":"integer","minimum":30,"maximum":600,"default":180},"different_provider":{"type":"boolean","default":true}},"additionalProperties":false},
             "escalation":{"type":"object","description":"Escalade bornée unique vers un palier 1 (modèle/moteur/effort/machine plus fort ou Best-of-N candidates 2..=3 sur stagnation/plafond, jamais sur verdict escalate).","properties":{"engine":{"type":"string"},"model":{"type":"string"},"effort":{"type":"string"},"machine_id":{"type":"string"},"extra_iterations":{"type":"integer","minimum":1,"maximum":3,"default":2},"on_stagnation":{"type":"boolean","default":true},"on_max_iterations":{"type":"boolean","default":true},"candidates":{"type":"integer","minimum":1,"maximum":3,"default":1,"description":"Candidats parallèles Best-of-N sur escalade (1..=3 ; plafonné à 2 sans gate)."}},"additionalProperties":false}
         },
         "required":["verify"],
@@ -1628,6 +1931,34 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
         "required":["project_id","item_id"],
         "additionalProperties":false
     });
+    let pin_schema = json!({
+        "type":"object",
+        "description":"Épinglage explicite et motivé d'un modèle, moteur ou serveur (Spec 326). Exige reason (1..=240 car.).",
+        "properties":{
+            "model":{"type":"string","minLength":1,"maxLength":256},
+            "engine":{"type":"string","minLength":1,"maxLength":256},
+            "machine_id":{"type":"string","minLength":1,"maxLength":256},
+            "reason":{"type":"string","minLength":1,"maxLength":240},
+            "strict":{"type":"boolean","default":true}
+        },
+        "required":["reason"],
+        "additionalProperties":false
+    });
+    let tier_schema = json!({
+        "type":"string",
+        "enum":["S","A","B","C","frontier","standard","light"],
+        "description":"Classe de capacité demandée (S, A, B, C ; alias rétrocompatibles frontier, standard, light)."
+    });
+    let land_policy_schema = json!({
+        "type":"object",
+        "description":"Atterrissage Git sécurisé en worktree détaché sous verrou fichier sans jamais toucher un checkout principal sale (Spec 326).",
+        "properties":{
+            "enabled":{"type":"boolean","default":true},
+            "target_branch":{"type":"string","minLength":1,"maxLength":128,"default":"main"},
+            "run_gate_on_batch":{"type":"boolean","default":true}
+        },
+        "additionalProperties":false
+    });
     let graph_step_schema = json!({
         "type":"object",
         "properties":{
@@ -1638,6 +1969,11 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
             "when":{"type":"string","enum":["all_succeeded","any_failed","on_outcome"],"default":"all_succeeded","description":"Condition de déclenchement sur depends_on : all_succeeded (défaut), any_failed (repli si une dépendance échoue, jamais sur cancelled) ou on_outcome (repli ciblé sur when_outcomes)."},
             "when_outcomes":{"type":"array","items":{"type":"string","enum":["failed","stagnated","max_iterations_reached","escalated","gate_unavailable","verdict_unparseable","budget_exhausted"]},"description":"Issues d'échec déclenchant l'étape lorsque when='on_outcome'."},
             "model_tier":{"type":"string","enum":["light","standard","frontier"],"description":"Palier de coût/capacité souhaité (light | standard | frontier) sans écraser un delegation.model explicite."},
+            "tier":tier_schema.clone(),
+            "pin":pin_schema.clone(),
+            "owned_paths":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Motifs glob restreignant les chemins modifiables par cette étape parallèle."},
+            "merge_from_steps":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Étapes amont (dans depends_on) dont les commits sont fusionnés de façon déterministe à 0 jeton (git_join)."},
+            "git_join_only":{"type":"boolean","default":false,"description":"Si true, exécute uniquement l'assemblage Git déterministe merge_from_steps (+ gate/verify éventuels) à 0 jeton producteur."},
             "blackboard_reads":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Clés du tableau noir du graphe injectées en lecture dans le prompt de l'étape."},
             "blackboard_writes":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Clés du tableau noir que cette étape est autorisée à publier via {\"blackboard\":{...}}."},
             "roadmap_ref":roadmap_ref_schema,
@@ -1671,6 +2007,12 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
     ];
     for tool in &mut definitions {
         if tool["name"] == "bridget_auto_delegate" {
+            tool["inputSchema"]["properties"]["tier"] = tier_schema.clone();
+            tool["inputSchema"]["properties"]["pin"] = pin_schema.clone();
+            tool["inputSchema"]["properties"]["resume_on_limit"] = json!({
+                "type":"boolean","default":false,
+                "description":"Attendre puis reprendre automatiquement après une limite de quota attestée (défaut : false ; passer true explicitement pour autoriser l'attente au lieu de la politique de bascule/proposition)."
+            });
             if crate::provider_catalogue::MODEL_OPTIONS_LAUNCH_ENABLED {
                 tool["inputSchema"]["properties"]["service_tier"] = json!({
                     "type":"string","minLength":1,"maxLength":256,
@@ -1700,6 +2042,8 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
                         "required":["strategy"],"properties":{"strategy":{"const":"commit_view"}}}}},
                     "then":{"required":["posture"],"properties":{"posture":{"const":"discovery"}}}}));
             }
+        } else if tool["name"] == "bridget_delegate_graph" {
+            tool["inputSchema"]["properties"]["on_approve_land"] = land_policy_schema.clone();
         }
     }
     let automatic = definitions
@@ -1887,6 +2231,8 @@ fn execute_with_proof(
             "urgent",
             "deliverable",
             "roadmap_ref",
+            "tier",
+            "pin",
         ],
         "bridget_read_commit_file" => &["task_id", "path"],
         "bridget_refresh_models" => &["machine_id"],
@@ -1904,6 +2250,7 @@ fn execute_with_proof(
             "budget",
             "on_complete_handoff",
             "roadmap_ref",
+            "on_approve_land",
             "steps",
         ],
         "bridget_graph_status" | "bridget_graph_cancel" => &["graph_id"],
@@ -2179,6 +2526,14 @@ fn execute_with_proof(
             roadmap_ref: match args.get("roadmap_ref") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(parse_roadmap_ref(v, "roadmap_ref")?),
+            },
+            tier: match args.get("tier") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_capability_class_field(v, "tier")?),
+            },
+            pin: match args.get("pin") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_delegation_pin(v, "pin")?),
             },
         }),
         "bridget_task_repair_workspace" => NativeDelegationRequest::RepairWorkspace {

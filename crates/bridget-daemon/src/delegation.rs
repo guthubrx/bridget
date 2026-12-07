@@ -3768,6 +3768,12 @@ pub struct NativeGraphConvergenceState {
     /// Horodatage UNIX minimal avant la prochaine tentative de la porte déterministe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_retry_after: Option<i64>,
+    /// Itération pour laquelle la pré-vérification rapide Classe B (Spec 326) a déjà abouti.
+    #[serde(default)]
+    pub pre_verify_completed_iteration: u8,
+    /// Vrai si la tâche `verifier_task_id` en cours correspond au pré-vérificateur Classe B (Spec 326).
+    #[serde(default)]
+    pub pre_verify_active: bool,
 }
 
 /// Consommation budgétaire suivie en temps réel sur un graphe Bridget (Spec 316).
@@ -3805,6 +3811,14 @@ pub struct NativeGraphStepRecord {
     pub pass_dependency_results: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_tier: Option<bridget_transport::protocol::GraphModelTier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_from_steps: Vec<String>,
+    #[serde(default)]
+    pub git_join_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blackboard_reads: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3881,6 +3895,10 @@ pub struct NativeGraphRecord {
     pub on_complete_handoff: Option<bridget_transport::protocol::GraphSpecialistHandoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_receipt: Option<NativeGraphHandoffReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_approve_land: Option<bridget_transport::protocol::GraphLandPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_receipt: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub blackboard: std::collections::BTreeMap<String, NativeGraphBlackboardEntry>,
     /// `running` | `completed` | `partial_failure` | `failed` | `cancelled`
