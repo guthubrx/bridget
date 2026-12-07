@@ -4998,7 +4998,13 @@ fn admit_auto_routing_with_producer(
         producer_source,
     ) {
         let mut recovered_via_same_class_switch = false;
-        if code.starts_with("provider_quota_exhausted:")
+        let is_quota_exhausted =
+            code == "provider_quota_exhausted" || code.starts_with("provider_quota_exhausted:");
+        // Une demande par classe `tier` sans `pin` mandate deja Bridget pour choisir
+        // n'importe quel fournisseur sain de cette classe, meme si `producer_quota_policy`
+        // vaut `propose` (qui protege les modeles explicitement epingles sans `tier`).
+        let is_tier_flex_request = request.tier.is_some() && request.pin.is_none();
+        if is_quota_exhausted
             && request.pin.as_ref().is_none_or(|p| !p.strict)
             && (request.model.is_some() || request.engine.is_some())
         {
@@ -5006,11 +5012,13 @@ fn admit_auto_routing_with_producer(
             let resolved = settings.resolve_for_project(request.project_id.as_deref());
             let role = AffinityRole::for_request(request);
             let policy = effective_quota_exhaustion_policy(request, &resolved.effective, role);
-            if matches!(
-                policy,
-                bridget_transport::protocol::QuotaExhaustionPolicy::SwitchAndReport
-                    | bridget_transport::protocol::QuotaExhaustionPolicy::SwitchSilent
-            ) {
+            if is_tier_flex_request
+                || matches!(
+                    policy,
+                    bridget_transport::protocol::QuotaExhaustionPolicy::SwitchAndReport
+                        | bridget_transport::protocol::QuotaExhaustionPolicy::SwitchSilent
+                )
+            {
                 let target_class = resolve_target_capability_class(
                     request,
                     &settings,
@@ -21787,10 +21795,18 @@ pub(super) fn resolve_capability_class_excluding_pub(
         .map(normalize_engine_family)
         .filter(|s| !s.is_empty());
     let target_machine = delegation.machine_id.as_deref();
+    let cache_path = usage_cache_path_for_registry(&st.registry);
+    let live_instances: HashSet<String> = st.conn_instances.values().cloned().collect();
 
-    // Tuple: (model_rank_in_class, Reverse(family_pref_rank), engine_token, model, efforts)
-    let mut candidates: Vec<(usize, std::cmp::Reverse<u8>, String, String, Vec<String>)> =
-        Vec::new();
+    // Tuple: (model_rank_in_class, Reverse(family_pref_rank), Reverse(quota_headroom), engine_token, model, efforts)
+    let mut candidates: Vec<(
+        usize,
+        std::cmp::Reverse<u8>,
+        std::cmp::Reverse<(u8, u8)>,
+        String,
+        String,
+        Vec<String>,
+    )> = Vec::new();
 
     if let Some(routing_list) = st.registry.routing_candidates()
         && !routing_list.is_empty()
@@ -21804,6 +21820,12 @@ pub(super) fn resolve_capability_class_excluding_pub(
             super::native_provider_catalogue::sign_in_required_connections(st, &st.registry);
         let unannounced =
             super::native_provider_catalogue::unannounced_models(st, &st.registry);
+
+        // Passe 1 : croiser les quotas temps reel (`provider_limits`) et le cache persistant
+        // (`usage-quotas.json`) par (machine, moteur, profil, pool) afin d'ecarter tout
+        // fournisseur epuise meme juste apres un redemarrage du demon.
+        let mut blocked_profiles: HashSet<(String, String, String, &'static str)> = HashSet::new();
+        let mut evaluated = Vec::new();
         for rc in routing_list {
             if !rc.enabled {
                 continue;
@@ -21826,18 +21848,15 @@ pub(super) fn resolve_capability_class_excluding_pub(
             if !eff_fam.is_empty() && excluded_families.contains(&eff_fam) {
                 continue;
             }
-            if effective_routable_class_for_model(
-                &settings,
-                from_file,
-                &rc.model,
-                &all_models,
-                delegation.effort.as_deref(),
-                now,
-            ) != Some(target_class)
-            {
-                continue;
-            }
-            let blocked = st
+            let base_eng = rc.engine.to_ascii_lowercase();
+            let profile_dir = candidate_profile_dir(&st.registry, &rc);
+            let profile_key = profile_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_string();
+            let pool = crate::account_yield::pool_for_model(&base_eng, Some(&rc.model));
+            let in_mem_blocked = st
                 .provider_limits
                 .quota(&rc.agent_type, now)
                 .is_some_and(|q| q.launch_blocked || q.exhausted)
@@ -21850,7 +21869,70 @@ pub(super) fn resolve_capability_class_excluding_pub(
                         .provider_limits
                         .quota(eff_fam, now)
                         .is_some_and(|q| q.launch_blocked || q.exhausted));
-            if blocked {
+            let scope = st
+                .registry
+                .routing_connection_scope(&rc.connection_id)
+                .unwrap_or_default();
+            let def_digest = st
+                .registry
+                .resolved_definition(&rc.agent_type)
+                .map(|d| d.digest)
+                .unwrap_or_default();
+            let rq = st.provider_limits.routing_quota(
+                &rc.connection_id,
+                &def_digest,
+                st.coordinator_epoch,
+                &scope,
+                &live_instances,
+                now,
+                30,
+            );
+            let account = st.registry.routing_account_scope244(&rc.connection_id);
+            let rq = st
+                .provider_limits
+                .account_quota244(rq, account.as_deref(), now);
+            let cached = cache_path.as_deref().and_then(|path| {
+                crate::usage_quotas::routing_quota_from_cache_for_model_at(
+                    path,
+                    &rc.connection_id,
+                    &rc.engine,
+                    &rc.machine_id,
+                    profile_dir,
+                    Some(rc.model.as_str()),
+                    now,
+                )
+            });
+            let merged = merge_routing_quota(rq, cached);
+            let quota_blocked = in_mem_blocked
+                || merged
+                    .as_ref()
+                    .is_some_and(|q| q.launch_blocked || q.exhausted || q.limit_reached);
+            if quota_blocked {
+                blocked_profiles.insert((
+                    rc.machine_id.clone(),
+                    base_eng.clone(),
+                    profile_key.clone(),
+                    pool,
+                ));
+                continue;
+            }
+            if effective_routable_class_for_model(
+                &settings,
+                from_file,
+                &rc.model,
+                &all_models,
+                delegation.effort.as_deref(),
+                now,
+            ) != Some(target_class)
+            {
+                continue;
+            }
+            evaluated.push((rc, engine_norm, eff_fam, base_eng, profile_key, pool, merged));
+        }
+
+        // Passe 2 : ne conserver que les candidats dont le profil/pool n'est pas epuise.
+        for (rc, engine_norm, eff_fam, base_eng, profile_key, pool, merged) in evaluated {
+            if blocked_profiles.contains(&(rc.machine_id.clone(), base_eng, profile_key, pool)) {
                 continue;
             }
             let rank_fam = if eff_fam.is_empty() {
@@ -21860,9 +21942,11 @@ pub(super) fn resolve_capability_class_excluding_pub(
             };
             let m_rank = settings.model_rank_in_class(target_class, &rc.model);
             let f_rank = settings.family_preference_rank(rank_fam);
+            let headroom = routing_quota_headroom_score(merged.as_ref());
             candidates.push((
                 m_rank,
                 std::cmp::Reverse(f_rank),
+                std::cmp::Reverse(headroom),
                 engine_norm.to_string(),
                 rc.model,
                 rc.supported_efforts,
@@ -21905,9 +21989,32 @@ pub(super) fn resolve_capability_class_excluding_pub(
                 if blocked {
                     continue;
                 }
+                let profile_dir = match fam {
+                    "codex" => def.codex_home.as_deref(),
+                    "claude" => def.claude_config_dir.as_deref(),
+                    "antigravity" => def.antigravity_home.as_deref(),
+                    _ => None,
+                };
                 for (model, cap) in def.capabilities.models {
                     let eff_fam = effective_engine_family(Some(fam), Some(&model));
                     if !eff_fam.is_empty() && excluded_families.contains(&eff_fam) {
+                        continue;
+                    }
+                    let cached = cache_path.as_deref().and_then(|path| {
+                        crate::usage_quotas::routing_quota_from_cache_for_model_at(
+                            path,
+                            &name,
+                            fam,
+                            &st.host,
+                            profile_dir,
+                            Some(model.as_str()),
+                            now,
+                        )
+                    });
+                    if cached
+                        .as_ref()
+                        .is_some_and(|q| q.launch_blocked || q.exhausted || q.limit_reached)
+                    {
                         continue;
                     }
                     if effective_routable_class_for_model(
@@ -21922,9 +22029,11 @@ pub(super) fn resolve_capability_class_excluding_pub(
                         let rank_fam = if eff_fam.is_empty() { fam } else { eff_fam };
                         let m_rank = settings.model_rank_in_class(target_class, &model);
                         let f_rank = settings.family_preference_rank(rank_fam);
+                        let headroom = routing_quota_headroom_score(cached.as_ref());
                         candidates.push((
                             m_rank,
                             std::cmp::Reverse(f_rank),
+                            std::cmp::Reverse(headroom),
                             fam.to_string(),
                             model,
                             cap.efforts,
@@ -21944,14 +22053,40 @@ pub(super) fn resolve_capability_class_excluding_pub(
                 }
                 let blocked = st
                     .provider_limits
-                    .quota(fam, now)
-                    .is_some_and(|q| q.launch_blocked || q.exhausted);
+                    .quota(key, now)
+                    .is_some_and(|q| q.launch_blocked || q.exhausted)
+                    || st
+                        .provider_limits
+                        .quota(fam, now)
+                        .is_some_and(|q| q.launch_blocked || q.exhausted);
                 if blocked {
                     continue;
                 }
                 for cap in &cat.value.models {
                     let eff_fam = effective_engine_family(Some(fam), Some(&cap.model));
                     if !eff_fam.is_empty() && excluded_families.contains(&eff_fam) {
+                        continue;
+                    }
+                    let conn_id = if cat.value.connection_id.trim().is_empty() {
+                        key.as_str()
+                    } else {
+                        cat.value.connection_id.as_str()
+                    };
+                    let cached = cache_path.as_deref().and_then(|path| {
+                        crate::usage_quotas::routing_quota_from_cache_for_model_at(
+                            path,
+                            conn_id,
+                            fam,
+                            machine_id,
+                            None,
+                            Some(cap.model.as_str()),
+                            now,
+                        )
+                    });
+                    if cached
+                        .as_ref()
+                        .is_some_and(|q| q.launch_blocked || q.exhausted || q.limit_reached)
+                    {
                         continue;
                     }
                     if effective_routable_class_for_model(
@@ -21966,9 +22101,11 @@ pub(super) fn resolve_capability_class_excluding_pub(
                         let rank_fam = if eff_fam.is_empty() { fam } else { eff_fam };
                         let m_rank = settings.model_rank_in_class(target_class, &cap.model);
                         let f_rank = settings.family_preference_rank(rank_fam);
+                        let headroom = routing_quota_headroom_score(cached.as_ref());
                         candidates.push((
                             m_rank,
                             std::cmp::Reverse(f_rank),
+                            std::cmp::Reverse(headroom),
                             fam.to_string(),
                             cap.model.clone(),
                             cap.supported_efforts.clone(),
@@ -21983,8 +22120,9 @@ pub(super) fn resolve_capability_class_excluding_pub(
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
     });
-    if let Some((_, _, fam, model, efforts)) = candidates.into_iter().next() {
+    if let Some((_, _, _, fam, model, efforts)) = candidates.into_iter().next() {
         if delegation.engine.is_none() {
             delegation.engine = Some(fam);
         }
