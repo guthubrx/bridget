@@ -6346,6 +6346,17 @@ mod incident240_tests {
                 .unwrap()
                 .contains("même clé")
         );
+        let invalid_env = failure("remote_prepare:InvalidEnvelope");
+        assert_eq!(invalid_env["code"], "remote_prepare:InvalidEnvelope");
+        assert_eq!(invalid_env["scope"], "this_request");
+        assert_eq!(invalid_env["detail"]["stage"], "remote_prepare");
+        assert_eq!(invalid_env["detail"]["cause"], "InvalidEnvelope");
+        assert!(
+            !invalid_env["message"]
+                .as_str()
+                .unwrap()
+                .contains("sans fournir de diagnostic")
+        );
         for code in [
             "origin_proof_busy",
             "origin_proof_unavailable",
@@ -6417,6 +6428,16 @@ fn failure(code: &str) -> Value {
             "detail":{"stage":"remote_prepare","cause":"reply_unavailable","verification":"selected_worker_channel_and_pending_prepare",
                 "recovery":"Lire le reçu durable avec la même clé avant toute reprise. Si une tâche existe, conserver son task_id et suivre son état ; ne pas changer de clé, de machine ou de permissions pour contourner l’incertitude.",
                 "human_action":"Si la liaison ou le sort de la préparation reste inconnu, demander au responsable Bridget de le qualifier avant de reprendre."}});
+    }
+    if code.starts_with("remote_prepare:")
+        && let Some(action) = admission_guidance::worker_start_action(code)
+    {
+        let reason = code.strip_prefix("remote_prepare:").unwrap_or("unknown");
+        return json!({"version":1,"status":"refused","code":code,"scope":"this_request",
+            "message":format!("{action} Ce refus concerne uniquement la préparation de cette demande ({reason}) ; les autres travaux autorisés suivent leur propre état."),
+            "detail":{"scope":"this_request","stage":"remote_prepare","cause":reason,
+                "recovery":"Conservez la clé de requête, les paramètres et toute tâche déjà connue. Faites qualifier ce refus worker avant toute reprise ; ne changez pas les droits et ne créez pas de doublon d'issue inconnue.",
+                "human_action":"Si le refus dépasse votre périmètre, transmettez le code exact et la clé de requête au mainteneur Bridget."}});
     }
     if code == "agent_dormant" {
         return json!({"version":1,"status":"refused","code":code,"scope":"this_request","message":crate::agent_tracking::DORMANT_MESSAGE});

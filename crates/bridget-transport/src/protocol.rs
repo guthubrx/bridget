@@ -4826,6 +4826,10 @@ impl WorkerReleasePermit {
     }
 }
 
+fn is_worker_routing_engine(engine: &str) -> bool {
+    matches!(engine, "codex" | "claude" | "antigravity" | "cursor")
+}
+
 impl WorkerRequest {
     /// Valide le contrat, pas l'autorité : le maître/worker doit encore comparer
     /// connexion, canon durable, permissions et délais avec ses propres faits.
@@ -4919,7 +4923,7 @@ impl WorkerRequest {
                                 )
                             ))
                         && worker_atom(connection_id, MAX_WORKER_ATOM_BYTES)
-                        && matches!(engine.as_str(), "codex" | "claude" | "antigravity")
+                        && is_worker_routing_engine(engine.as_str())
                         && worker_digest(expected_definition_digest)
                         && worker_digest(expected_permission_digest),
                 )
@@ -4935,10 +4939,7 @@ impl WorkerRequest {
                 if let Some(routing) = routing {
                     worker_require(
                         worker_atom(&routing.connection_id, MAX_WORKER_ATOM_BYTES)
-                            && matches!(
-                                routing.engine.as_str(),
-                                "codex" | "claude" | "antigravity"
-                            )
+                            && is_worker_routing_engine(routing.engine.as_str())
                             && worker_digest(&routing.expected_definition_digest)
                             && worker_digest(&routing.expected_permission_digest),
                     )?;
