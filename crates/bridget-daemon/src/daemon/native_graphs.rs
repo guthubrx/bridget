@@ -510,8 +510,8 @@ pub(crate) fn validate_and_order_graph(
             return Err((
                 "graph_invalid".into(),
                 format!(
-                    "étape '{}' : map et convergence sont mutuellement exclusifs sur une même étape.",
-                    step.step_id
+                    "étape '{}' : map et convergence sont mutuellement exclusifs sur une même étape. Placez map sur l'étape amont (workspace='worktree') puis ajoutez une étape aval avec depends_on: ['{}'], merge_from_steps: ['{}'], git_join_only: true et convergence (gate + verify).",
+                    step.step_id, step.step_id, step.step_id
                 ),
             ));
         }
@@ -1670,6 +1670,7 @@ struct PreparedGraphLand {
 fn prepare_step_git_join_inputs(
     steps: &[NativeGraphStepRecord],
     store: &crate::delegation::DelegationStore,
+    registry: &crate::registry::AgentRegistry,
     idx: usize,
 ) -> Result<(std::path::PathBuf, Vec<String>, Option<String>), String> {
     let target = &steps[idx];
@@ -1697,7 +1698,7 @@ fn prepare_step_git_join_inputs(
         }
         upstream_commits.extend(commits);
     }
-    let repo_cwd = std::path::PathBuf::from(target.delegation.cwd.trim());
+    let repo_cwd = registry.resolve_local_repo_path(target.delegation.cwd.trim());
     Ok((repo_cwd, upstream_commits, root_origin))
 }
 
@@ -1768,6 +1769,7 @@ fn effective_step_pre_verify_spec(
 
 fn prepare_graph_land_train_inputs(
     store: &crate::delegation::DelegationStore,
+    registry: &crate::registry::AgentRegistry,
     graph: &NativeGraphRecord,
 ) -> Option<PreparedGraphLand> {
     if graph.state != "completed" || graph.land_receipt.is_some() {
@@ -1815,7 +1817,7 @@ fn prepare_graph_land_train_inputs(
             continue;
         }
         if repo_cwd_opt.is_none() && !step.delegation.cwd.trim().is_empty() {
-            let p = std::path::PathBuf::from(step.delegation.cwd.trim());
+            let p = registry.resolve_local_repo_path(step.delegation.cwd.trim());
             if p.is_dir() {
                 repo_cwd_opt = Some(p);
             }
@@ -2201,7 +2203,7 @@ fn enrich_verifier_delegation_with_git_diff(
     let Some(head) = head_commit.filter(|s| is_valid_git_sha40(s)) else {
         return;
     };
-    let (base_commit, commits) = {
+    let (base_commit, commits, local_repo_cwd) = {
         let st = state.lock().recover_poison();
         let task = producer_task_id.and_then(|tid| st.delegation_store.get(tid).ok().flatten());
         let base = task
@@ -2210,13 +2212,23 @@ fn enrich_verifier_delegation_with_git_diff(
             .map(|ws| ws.base_commit.as_str())
             .filter(|s| is_valid_git_sha40(s))
             .map(str::to_owned)
+            .or_else(|| {
+                step.origin_base_commit
+                    .as_deref()
+                    .filter(|s| is_valid_git_sha40(s))
+                    .map(str::to_owned)
+            })
             .or_else(|| step_origin_base_commit(&step.delegation));
         let commits = task
             .as_ref()
             .and_then(|t| t.workspace.as_ref())
             .map(|ws| ws.commits.clone())
             .unwrap_or_default();
-        (base, commits)
+        let resolved_cwd = st
+            .registry
+            .resolve_local_repo_path(step.delegation.cwd.trim());
+        let local_cwd = resolved_cwd.is_dir().then_some(resolved_cwd);
+        (base, commits, local_cwd)
     };
 
     let mut diff_stat: Option<String> = None;
@@ -2262,6 +2274,42 @@ fn enrich_verifier_delegation_with_git_diff(
         );
         if patch_out.passed && !patch_out.output_excerpt.trim().is_empty() {
             diff_patch = Some(patch_out.output_excerpt);
+        }
+    } else if producer_task_id.is_none()
+        && let (Some(repo_dir), Some(base)) = (local_repo_cwd.as_deref(), base_commit.as_deref())
+        && base != head
+    {
+        let range = format!("{base}..{head}");
+        if let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["diff", "--stat", "--no-color", "--no-ext-diff", "--no-textconv", &range])
+            .output()
+            && out.status.success()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !txt.is_empty() {
+                diff_stat = Some(txt.chars().take(4096).collect());
+            }
+        }
+        if let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args([
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--unified=3",
+                &range,
+            ])
+            .output()
+            && out.status.success()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !txt.is_empty() {
+                diff_patch = Some(txt.chars().take(8192).collect());
+            }
         }
     }
 
@@ -3613,15 +3661,97 @@ pub(super) fn handle_submit(
         }
     }
 
-    let final_graph = {
+    let (final_graph, hint) = {
         let st = state.lock().recover_poison();
-        st.delegation_store
+        let fg = st
+            .delegation_store
             .get_graph(&graph_id)
             .ok()
             .flatten()
-            .unwrap_or(graph)
+            .unwrap_or(graph);
+        let hint = build_graph_orchestration_hint(&st, &fg);
+        (fg, hint)
     };
-    graph_view(&final_graph)
+    let mut view = graph_view(&final_graph);
+    if let Some(h) = hint {
+        view["orchestration_hint"] = h;
+    }
+    view
+}
+
+pub(crate) fn build_graph_orchestration_hint(
+    st: &DaemonState,
+    graph: &NativeGraphRecord,
+) -> Option<Value> {
+    if graph.steps.len() == 1 {
+        let other_single_active = st
+            .delegation_store
+            .active_graphs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| {
+                g.graph_id != graph.graph_id
+                    && g.owner == graph.owner
+                    && g.steps.len() == 1
+            })
+            .count();
+        if other_single_active >= 1 {
+            let total = other_single_active + 1;
+            return Some(json!({
+                "kind": "bundle_parallel_single_step_graphs",
+                "active_single_step_graphs": total,
+                "advice": format!(
+                    "Vous avez {total} graphes a 1 etape actifs en parallele : regroupez vos lots paralleles dans un seul bridget_delegate_graph (plusieurs steps racines avec tier: 'S'|'A'|'B' et owned_paths disjoints, ou une etape map: {{'items': [...], 'max_concurrency': 3}}), suivis d'une etape d'assemblage 0 jeton depends_on: [...], merge_from_steps: [...], git_join_only: true avec convergence (gate + verify) : un seul reveil parent et fusion Git verifiee."
+                ),
+            }));
+        }
+    }
+    let uses_tier_or_map = graph.steps.iter().any(|s| {
+        s.model_tier.is_some()
+            || s.delegation.tier.is_some()
+            || s.delegation.pin.is_some()
+            || s.map_state.is_some()
+            || !s.merge_from_steps.is_empty()
+    });
+    let pins_raw_model = graph
+        .steps
+        .iter()
+        .any(|s| s.delegation.model.as_deref().is_some_and(|m| !m.is_empty()));
+    if !uses_tier_or_map && pins_raw_model {
+        return Some(json!({
+            "kind": "prefer_tier_over_hardcoded_model",
+            "advice": "Conseil routage : passez tier: 'S' | 'A' | 'B' | 'C' sur l'etape (ou dans delegation) plutot qu'un model fige pour laisser Bridget arbitrer le meilleur compte chaud avec marge de forfait ; utilisez pin: {'model': '...', 'reason': '...'} uniquement lorsqu'un modele precis est requis.",
+        }));
+    }
+    None
+}
+
+pub(crate) fn build_standalone_burst_orchestration_hint(
+    st: &DaemonState,
+    owner: &str,
+    new_task_id: &str,
+) -> Option<Value> {
+    if owner.is_empty() || new_task_id.is_empty() {
+        return None;
+    }
+    let other_active = st
+        .delegation_store
+        .list_standalone_tasks("active", 32)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.owner == owner && t.task_id != new_task_id)
+        .count();
+    if other_active >= 1 {
+        let total = other_active + 1;
+        return Some(json!({
+            "kind": "bundle_parallel_delegations_into_graph",
+            "active_standalone_tasks": total,
+            "advice": format!(
+                "Vous avez {total} missions bridget_auto_delegate isolees actives en parallele : regroupez-les dans un seul appel bridget_delegate_graph (plusieurs steps racines sans depends_on ou steps[0].map, avec merge_from_steps + git_join_only: true si code Git) pour un seul reveil en fin de lot et 0 boucle d'attente."
+            ),
+        }));
+    }
+    None
 }
 
 struct LaunchKeyGuard {
@@ -7987,7 +8117,8 @@ enum GraphLaunchJob {
         idx: usize,
         tier: u8,
         iteration: u8,
-        producer_task_id: String,
+        producer_task_id: Option<String>,
+        joined_repo_cwd: Option<std::path::PathBuf>,
         expected_commit: String,
         gate: GraphDeterministicGate,
     },
@@ -8450,6 +8581,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             match prepare_step_git_join_inputs(
                                 &graph.steps,
                                 &st.delegation_store,
+                                &st.registry,
                                 idx,
                             ) {
                                 Ok((repo_cwd, upstream_commits, root_origin)) => {
@@ -8818,9 +8950,22 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         if !st.graph_launching_steps.insert(launch_key) {
                             continue;
                         }
-                        let (Some(producer_task_id), Some(expected_commit)) =
-                            (cs.producer_task_id.clone(), cs.last_producer_commit.clone())
-                        else {
+                        let expected_commit_opt = cs.last_producer_commit.clone();
+                        let producer_tid_opt = cs.producer_task_id.clone();
+                        let joined_cwd_opt = if producer_tid_opt.is_none()
+                            && (graph.steps[idx].git_join_only
+                                || !graph.steps[idx].merge_from_steps.is_empty())
+                        {
+                            Some(
+                                st.registry
+                                    .resolve_local_repo_path(graph.steps[idx].delegation.cwd.trim()),
+                            )
+                        } else {
+                            None
+                        };
+                        let Some(expected_commit) = expected_commit_opt.filter(|_| {
+                            producer_tid_opt.is_some() || joined_cwd_opt.is_some()
+                        }) else {
                             apply_gate_result(
                                 &mut graph.steps[idx],
                                 crate::deterministic_gate::GateExecOutput {
@@ -8849,7 +8994,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             idx,
                             tier: cs.escalation_tier,
                             iteration: cs.current_iteration,
-                            producer_task_id,
+                            producer_task_id: producer_tid_opt,
+                            joined_repo_cwd: joined_cwd_opt,
                             expected_commit,
                             gate,
                         });
@@ -9767,7 +9913,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             let mut land_pending = st.graph_launching_steps.contains(&land_key);
             if !land_pending
                 && let Some(prepared) =
-                    prepare_graph_land_train_inputs(&st.delegation_store, &graph)
+                    prepare_graph_land_train_inputs(&st.delegation_store, &st.registry, &graph)
             {
                 if prepared.repo_cwd_opt.is_none() {
                     graph.land_receipt = Some(json!({
@@ -9891,8 +10037,39 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         if let Some(cs_mut) =
                                             current.steps[pos].convergence_state.as_mut()
                                         {
+                                            if cs_mut.current_iteration == 0 {
+                                                cs_mut.current_iteration = 1;
+                                            }
                                             cs_mut.last_producer_commit = Some(joined_sha.clone());
-                                            cs_mut.seen_commits.push(joined_sha);
+                                            cs_mut.seen_commits.push(joined_sha.clone());
+                                            if cs_mut.iterations.is_empty() {
+                                                cs_mut.iterations.push(
+                                                    NativeGraphConvergenceIteration {
+                                                        iteration: cs_mut.current_iteration,
+                                                        tier: cs_mut.escalation_tier,
+                                                        producer_task_id: None,
+                                                        producer_round: 0,
+                                                        producer_commit: Some(joined_sha),
+                                                        producer_engine: Some("git_join".into()),
+                                                        producer_model: Some("0-token".into()),
+                                                        gate_passed: None,
+                                                        gate_exit_code: None,
+                                                        gate_timed_out: false,
+                                                        gate_duration_ms: None,
+                                                        gate_output_excerpt: None,
+                                                        verifier_task_id: None,
+                                                        verifier_engine: None,
+                                                        verifier_model: None,
+                                                        verifier_orthogonal: None,
+                                                        verdict: None,
+                                                        reason: None,
+                                                        blocking_points: Vec::new(),
+                                                        blocking_fingerprint: None,
+                                                        started_at: Some(now),
+                                                        finished_at: None,
+                                                    },
+                                                );
+                                            }
                                             cs_mut.phase = if has_gate {
                                                 "pending_gate".into()
                                             } else {
@@ -10073,6 +10250,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 tier,
                 iteration,
                 producer_task_id,
+                joined_repo_cwd,
                 expected_commit,
                 gate,
             } => {
@@ -10086,14 +10264,36 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             state: Arc::clone(&state_bg),
                             key: launch_key.clone(),
                         };
-                        let gate_res =
+                        let gate_res = if let Some(ref ptid) = producer_task_id {
                             super::native_delegation::run_deterministic_gate_for_task_pub(
                                 &state_bg,
-                                &producer_task_id,
+                                ptid,
                                 &expected_commit,
                                 &gate.argv,
                                 gate.timeout_secs,
-                            );
+                            )
+                        } else if let Some(ref repo_cwd) = joined_repo_cwd {
+                            super::graph_git_train::execute_gate_on_joined_commit(
+                                repo_cwd,
+                                &graph_id,
+                                &step_id,
+                                &expected_commit,
+                                &gate.argv,
+                                gate.timeout_secs,
+                            )
+                        } else {
+                            crate::deterministic_gate::GateExecOutput {
+                                passed: false,
+                                exit_code: None,
+                                timed_out: false,
+                                duration_ms: 0,
+                                output_excerpt: String::new(),
+                                unavailable_reason: Some(
+                                    "tâche productrice ou dépôt git_join absent pour la porte déterministe"
+                                        .into(),
+                                ),
+                            }
+                        };
                         let mut st = state_bg.lock().recover_poison();
                         st.graph_launching_steps.remove(&launch_key);
                         if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
@@ -17512,5 +17712,41 @@ mod tests {
                 && !enriched.contains('\u{2013}'),
             "erreur enrichie inattendue : {enriched}"
         );
+    }
+
+    #[test]
+    fn spec326_lot6_map_convergence_error_guides_git_join_pattern_without_forbidden_dashes() {
+        let mut both = sample_step("map_lots", &[], "Traiter les modules");
+        both.map = Some(GraphMapSpec {
+            items: vec!["mod_a".into(), "mod_b".into()],
+            max_concurrency: 2,
+            reuse_workers: true,
+            fail_fast: false,
+        });
+        both.convergence = Some(GraphConvergenceLoop {
+            verify: sample_auto("verify"),
+            max_iterations: 2,
+            stop_on_stagnation: true,
+            different_provider: true,
+            gate: None,
+            escalation: None,
+            pre_verify: None,
+        });
+        let (code, msg) = validate_and_order_graph(&DelegateGraphRequest {
+            request_id: "lot6-map-guide".into(),
+            title: None,
+            roadmap_ref: None,
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            on_complete_handoff: None,
+            steps: vec![both],
+            on_approve_land: None,
+        })
+        .unwrap_err();
+        assert_eq!(code, "graph_invalid");
+        assert!(msg.contains("merge_from_steps: ['map_lots']"), "{msg}");
+        assert!(msg.contains("git_join_only: true"), "{msg}");
+        assert!(!msg.contains('\u{2014}') && !msg.contains('\u{2013}'), "{msg}");
     }
 }

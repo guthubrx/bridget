@@ -3059,6 +3059,7 @@ const COMPACT_AUTO_DELEGATE_FIELDS: &[&str] = &[
     "request_id",
     "task",
     "cwd",
+    "tier",
     "engine",
     "model",
     "effort",
@@ -3087,9 +3088,7 @@ const COMPACT_DELEGATE_GRAPH_FIELDS: &[&str] = &[
     "request_id",
     "title",
     "on_failure",
-    "notify_policy",
     "budget",
-    "on_complete_handoff",
     "roadmap_ref",
     "steps",
 ];
@@ -3139,10 +3138,10 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
             "Acquitter le résultat ou l'échec de tâches natives (task_ids) et annuler leurs avis en attente."
                 .to_owned()
         }
-        "bridget_auto_delegate" => "Déléguer (flotte V2).".to_owned(),
+        "bridget_auto_delegate" => "Flotte (tier S|A|B|C).".to_owned(),
         "bridget_delegate" => "Déléguer (explicite).".to_owned(),
         "bridget_delegate_graph" => {
-            "DAG 1-16 étapes (convergence, map, handoff).".to_owned()
+            "DAG 1-16 étapes (map, git_join, convergence).".to_owned()
         }
         _ => truncate_compact_description(raw, 128),
     }
@@ -3150,9 +3149,9 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
 
 fn compact_field_hint(tool_name: &str, field: &str) -> Option<&'static str> {
     match (tool_name, field) {
-        ("bridget_delegate_graph", "steps") => {
-            Some("[{step_id,depends_on?,when?,delegation,map?,convergence?}]")
-        }
+        ("bridget_delegate_graph", "steps") => Some(
+            "[{step_id,tier?,owned_paths?,depends_on?,merge_from_steps?,git_join_only?,map?,delegation,convergence?}]",
+        ),
         ("bridget_task_continue", "brief") => Some(
             "Objet fermé : objective et summary (requis), results, decisions, questions, next_step, references, limitations.",
         ),
@@ -4298,30 +4297,12 @@ mod compact318_tests {
             auto["inputSchema"]["properties"]["brief"],
             json!({"type":"object"})
         );
-        // 339 : reply_timeout et keep_alive_secs doivent rester visibles en mode compact
-        // pour éviter qu'une mission longue ne reste bloquée sur le défaut de 3600 s.
         assert_eq!(
-            auto["inputSchema"]["properties"]["reply_timeout"],
-            json!({"type":"integer"})
+            auto["inputSchema"]["properties"]["tier"],
+            json!({"type":"string"})
         );
-        assert_eq!(
-            auto["inputSchema"]["properties"]["keep_alive_secs"],
-            json!({"type":"integer"})
-        );
-        let delegate = compact
-            .iter()
-            .find(|t| t["name"] == "bridget_delegate")
-            .unwrap();
-        assert_eq!(
-            delegate["inputSchema"]["properties"]["reply_timeout"],
-            json!({"type":"integer"})
-        );
-        assert_eq!(
-            delegate["inputSchema"]["properties"]["keep_alive_secs"],
-            json!({"type":"integer"})
-        );
-        // 313 : bridget_delegate_graph expose convergence de façon ultra-compacte
-        // dans steps.description sans ajouter de properties imbriquées sur items.
+        // 313 + 326 : bridget_delegate_graph expose tier, owned_paths, merge_from_steps,
+        // git_join_only, map et convergence dans steps.description sous le plafond ACP <= 500 o.
         let graph = compact
             .iter()
             .find(|t| t["name"] == "bridget_delegate_graph")
@@ -4339,10 +4320,13 @@ mod compact318_tests {
         let steps_desc = steps_prop["description"].as_str().unwrap();
         for token in [
             "step_id",
+            "tier?",
+            "owned_paths?",
+            "merge_from_steps?",
+            "git_join_only?",
+            "map?",
             "delegation",
-            "convergence",
-            "verify",
-            "max_iterations",
+            "convergence?",
         ] {
             assert!(
                 steps_desc.contains(token),

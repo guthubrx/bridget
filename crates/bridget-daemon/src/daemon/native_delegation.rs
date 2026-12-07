@@ -10394,7 +10394,8 @@ fn handle_with_fact(
     state: &Arc<Mutex<DaemonState>>,
     peer: Option<&UnixStream>,
 ) -> DaemonToWrapper {
-    handle_with_fact_ext(
+    let is_external_auto = matches!(&request, NativeDelegationRequest::AutoDelegateV2(_));
+    let mut resp = handle_with_fact_ext(
         conn,
         request,
         fact,
@@ -10403,7 +10404,21 @@ fn handle_with_fact(
         state,
         peer,
         None,
-    )
+    );
+    if is_external_auto
+        && let DaemonToWrapper::NativeDelegationResult { result } = &mut resp
+        && result["status"] != "refused"
+        && let Some(new_tid) = result["task_id"].as_str().map(str::to_owned)
+    {
+        let st = state.lock().recover_poison();
+        if let Some((owner, _)) = live_connection_identity(&st, conn)
+            && let Some(hint) =
+                super::native_graphs::build_standalone_burst_orchestration_hint(&st, &owner, &new_tid)
+        {
+            result["orchestration_hint"] = hint;
+        }
+    }
+    resp
 }
 
 #[allow(clippy::too_many_arguments)]

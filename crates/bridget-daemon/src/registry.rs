@@ -1211,6 +1211,37 @@ impl AgentRegistry {
             .ok_or_else(|| "project_mapping_unknown".into())
     }
 
+    /// Resout un chemin de depot soumis depuis un autre hote de la flotte vers sa
+    /// racine equivalente presente sur le disque local du demon a partir des
+    /// `ProjectMapping` provisionnes, ou renvoie `raw_cwd` tel quel s'il existe deja.
+    pub(crate) fn resolve_local_repo_path(&self, raw_cwd: &str) -> PathBuf {
+        let trimmed = raw_cwd.trim();
+        let raw_path = PathBuf::from(trimmed);
+        if raw_path.is_dir() {
+            return raw_path;
+        }
+        for machine in self.machines.values() {
+            if !machine.enabled {
+                continue;
+            }
+            for mapping in machine.mappings.values() {
+                if let Ok(rel) = raw_path.strip_prefix(&mapping.source_root) {
+                    let cand = mapping.remote_root.join(rel);
+                    if cand.is_dir() {
+                        return cand;
+                    }
+                }
+                if let Ok(rel) = raw_path.strip_prefix(&mapping.remote_root) {
+                    let cand = mapping.source_root.join(rel);
+                    if cand.is_dir() {
+                        return cand;
+                    }
+                }
+            }
+        }
+        raw_path
+    }
+
     /// O(M log P), M/P <=64. Résolution d'une admission neuve. Les tâches utilisent project_mapping,
     /// dont la clé et les révocations ne dépendent jamais de cette préférence.
     pub(crate) fn select_project_mapping(
