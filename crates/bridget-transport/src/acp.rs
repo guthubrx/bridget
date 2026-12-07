@@ -30,6 +30,64 @@ const CANCEL_GRACE: Duration = Duration::from_millis(250);
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 
+/// Résout un identifiant de modèle demandé (ex. `auto` ou `composer-2.5` issus
+/// du catalogue CLI) vers la valeur exacte attendue par l'option ACP `model`
+/// (ex. `default[]` de nom `Auto`, ou `composer-2.5[fast=true]` sur Cursor ACP).
+/// Aucune substitution vers un autre modèle : si aucune correspondance exacte et
+/// univoque n'existe, renvoie le modèle demandé tel quel pour laisser le
+/// fournisseur répondre honnêtement.
+fn resolve_acp_model_option_value<'a>(model_option: &'a Value, requested: &'a str) -> &'a str {
+    let Some(options) = model_option.get("options").and_then(Value::as_array) else {
+        return requested;
+    };
+    let mut by_name: Option<&str> = None;
+    let mut by_name_ambiguous = false;
+    let mut by_prefix: Option<&str> = None;
+    let mut by_prefix_ambiguous = false;
+
+    for opt in options {
+        let Some(value) = opt.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        if value == requested {
+            return value;
+        }
+        if opt
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case(requested))
+        {
+            if by_name.is_some() {
+                by_name_ambiguous = true;
+            } else {
+                by_name = Some(value);
+            }
+        }
+        if value
+            .split('[')
+            .next()
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(requested))
+        {
+            if by_prefix.is_some() {
+                by_prefix_ambiguous = true;
+            } else {
+                by_prefix = Some(value);
+            }
+        }
+    }
+    if let Some(value) = by_name
+        && !by_name_ambiguous
+    {
+        return value;
+    }
+    if let Some(value) = by_prefix
+        && !by_prefix_ambiguous
+    {
+        return value;
+    }
+    requested
+}
+
 #[derive(Debug, Clone)]
 pub struct AcpOptions {
     pub command: String,
@@ -509,10 +567,11 @@ impl AcpTransport {
                 .cloned()
                 .unwrap_or_default();
             if let Some(model) = context.session_config.model.as_deref() {
-                let has_model_option = config_options
+                let model_option = config_options
                     .iter()
-                    .any(|opt| opt.get("id").and_then(Value::as_str) == Some("model"));
-                if has_model_option {
+                    .find(|opt| opt.get("id").and_then(Value::as_str) == Some("model"));
+                if let Some(option) = model_option {
+                    let effective_model = resolve_acp_model_option_value(option, model);
                     request(
                         &writer,
                         &waiters,
@@ -521,7 +580,7 @@ impl AcpTransport {
                         json!({
                             "sessionId": session_id,
                             "configId": "model",
-                            "value": model
+                            "value": effective_model
                         }),
                     )
                     .map_err(|error| match error {
