@@ -247,6 +247,41 @@ def report_incident(
                     "incident": _row_to_dict(existing_event),
                 }
 
+        # Si cette signature est deja activement prise en charge (in_progress avec bail
+        # encore valide) sur un build anterieur, le deploiement d'un nouveau build sans
+        # lien (ex. pression disque toujours en attente d'arbitrage humain) ne doit pas
+        # ouvrir un second incident ni reveiller a nouveau le mainteneur.
+        if row is None:
+            active_prior = con.execute(
+                "SELECT * FROM incidents "
+                "WHERE signature = ? AND build_id != ? AND status = 'in_progress' "
+                "AND (lease_expires_at IS NULL OR lease_expires_at > ?) "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (sig, bid, ts),
+            ).fetchone()
+            if active_prior is not None:
+                prior_id = str(active_prior["incident_id"])
+                merged_reporters = _merge_unique(active_prior["reporters_json"], reporters_in)
+                merged_refs = _merge_unique(active_prior["references_json"], refs, limit=10)
+                con.execute(
+                    "UPDATE incidents SET occurrences = occurrences + 1, summary = ?, "
+                    "reporters_json = ?, references_json = ?, updated_at = ? WHERE incident_id = ?",
+                    (
+                        str(summary).strip()[:1000],
+                        json.dumps(merged_reporters, ensure_ascii=False),
+                        json.dumps(merged_refs, ensure_ascii=False),
+                        ts,
+                        prior_id,
+                    ),
+                )
+                updated = con.execute("SELECT * FROM incidents WHERE incident_id = ?", (prior_id,)).fetchone()
+                return {
+                    "action": "suppressed_active_lease_prior_build",
+                    "should_wake": False,
+                    "reason": "already_in_progress_on_prior_build",
+                    "incident": _row_to_dict(updated),
+                }
+
         if row is None:
             prior = con.execute(
                 "SELECT incident_id, build_id, status FROM incidents "

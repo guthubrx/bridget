@@ -585,6 +585,52 @@ class IncidentSentinelTests(unittest.TestCase):
             )
             con.close()
 
+    def test_prepare_failures_ignores_legitimate_caller_symlink_refusals_unless_stuck_queued(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "bridget.db"
+            con = sqlite3.connect(str(db))
+            con.row_factory = sqlite3.Row
+            con.execute(
+                "CREATE TABLE native_delegations (task_id TEXT, request_id TEXT, payload TEXT)"
+            )
+            now = 1_796_628_000
+            # Refus de securite normal (depot appelant avec lien symbolique externe) -> ignore si cancelled/failed
+            con.execute(
+                "INSERT INTO native_delegations VALUES (?, ?, ?)",
+                (
+                    "t-link-cancelled",
+                    "req-link-1",
+                    json.dumps(
+                        {
+                            "state": "cancelled",
+                            "updated_at": now - 60,
+                            "error": "remote_start_failed:remote_commit_view_prepare:workspace_prepare_failed:cause=link_outside_view",
+                        }
+                    ),
+                ),
+            )
+            # Meme cause mais tache restee bloquee en queued -> reste remontee en urgent
+            con.execute(
+                "INSERT INTO native_delegations VALUES (?, ?, ?)",
+                (
+                    "t-link-queued",
+                    "req-link-2",
+                    json.dumps(
+                        {
+                            "state": "queued",
+                            "updated_at": now - 30,
+                            "error": "remote_start_failed:remote_commit_view_prepare:workspace_prepare_failed:cause=link_outside_view",
+                        }
+                    ),
+                ),
+            )
+            con.commit()
+            anomalies = sentinel.detect_prepare_failures(con, now=now)
+            self.assertEqual(len(anomalies), 1)
+            self.assertEqual(anomalies[0]["severity"], "urgent")
+            self.assertEqual(anomalies[0]["references"], ["t-link-queued"])
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()
