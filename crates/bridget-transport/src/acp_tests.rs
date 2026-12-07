@@ -2187,6 +2187,111 @@ while read remaining; do :; done
 }
 
 #[test]
+fn spec452_acp_resolves_cursor_model_option_by_name_and_prefix_without_substituting_unknown() {
+    // Cursor ACP 2026.12 expose `default[]` (name="Auto") et `composer-2.5[fast=true]` (name="composer-2.5").
+    let cursor_options = r#"[{"id":"model","category":"model","type":"select","currentValue":"default[]","options":[{"value":"default[]","name":"Auto"},{"value":"composer-2.5[fast=true]","name":"composer-2.5"}]}]"#;
+    let script_auto = format!(
+        r#"
+read initialize
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read session
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"cursor-sess","configOptions":{cursor_options}}}}}'
+read set_model
+echo "$set_model" | grep -q '"value":"default\[\]"' || exit 21
+echo '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+while read remaining; do :; done
+"#
+    );
+    let t_auto = AcpTransport::spawn_with_session_config(
+        AcpOptions {
+            command: "sh".into(),
+            args: vec!["-c".into(), script_auto],
+            queue_capacity: 2,
+            permissions: "allow".into(),
+            notify_timeout_secs: 2,
+            provider_observation: None,
+        },
+        false,
+        &[],
+        Vec::new(),
+        AcpSessionConfig {
+            model: Some("auto".into()),
+            ..AcpSessionConfig::default()
+        },
+    )
+    .expect("auto doit se resoudre en default[] sur Cursor ACP");
+    t_auto.shutdown();
+
+    let script_composer = format!(
+        r#"
+read initialize
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read session
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"cursor-sess","configOptions":{cursor_options}}}}}'
+read set_model
+echo "$set_model" | grep -q '"value":"composer-2.5\[fast=true\]"' || exit 22
+echo '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+while read remaining; do :; done
+"#
+    );
+    let t_comp = AcpTransport::spawn_with_session_config(
+        AcpOptions {
+            command: "sh".into(),
+            args: vec!["-c".into(), script_composer],
+            queue_capacity: 2,
+            permissions: "allow".into(),
+            notify_timeout_secs: 2,
+            provider_observation: None,
+        },
+        false,
+        &[],
+        Vec::new(),
+        AcpSessionConfig {
+            model: Some("composer-2.5".into()),
+            ..AcpSessionConfig::default()
+        },
+    )
+    .expect("composer-2.5 doit se resoudre en composer-2.5[fast=true]");
+    t_comp.shutdown();
+
+    // Un modele inconnu n'est JAMAIS substitue : il reste transmis tel quel et echoue honnetement.
+    let script_unknown = format!(
+        r#"
+read initialize
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read session
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"cursor-sess","configOptions":{cursor_options}}}}}'
+read set_model
+echo "$set_model" | grep -q '"value":"modele-inexistant"' || exit 23
+echo '{{"jsonrpc":"2.0","id":3,"error":{{"code":-32602,"message":"Invalid model value: modele-inexistant"}}}}'
+while read remaining; do :; done
+"#
+    );
+    let err = AcpTransport::spawn_with_session_config(
+        AcpOptions {
+            command: "sh".into(),
+            args: vec!["-c".into(), script_unknown],
+            queue_capacity: 2,
+            permissions: "allow".into(),
+            notify_timeout_secs: 2,
+            provider_observation: None,
+        },
+        false,
+        &[],
+        Vec::new(),
+        AcpSessionConfig {
+            model: Some("modele-inexistant".into()),
+            ..AcpSessionConfig::default()
+        },
+    )
+    .err()
+    .expect("un modele inconnu doit echouer sans substitution")
+    .to_string();
+    assert!(err.contains(MODEL_NOT_ACCEPTED), "{err}");
+    assert!(err.contains("modele-inexistant"), "{err}");
+}
+
+#[test]
 fn spec325_acp_empty_turn_after_denied_permission_returns_explicit_rejection() {
     let script = r#"
 read initialize

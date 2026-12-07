@@ -6240,12 +6240,26 @@ fn sync_steps_from_tasks(
     (changed, to_cancel)
 }
 
+/// Détermine si l'échec d'un vérificateur provient d'un refus déterministe du
+/// moteur ou du modèle choisi automatiquement (`model_not_accepted`, `command_missing`),
+/// qu'il est inutile de retenter à l'identique sur le même moteur.
+fn is_deterministic_verifier_engine_failure(err: Option<&str>) -> bool {
+    let Some(code) = err else {
+        return false;
+    };
+    code.starts_with("remote_start_failed:model_not_accepted")
+        || code.starts_with("remote_start_failed:command_missing")
+}
+
 /// Détermine si l'échec d'une tâche vérificatrice correspond à un incident transitoire
 /// de démarrage/worker avant exécution (reprise sûre sans jeter le commit du producteur).
 fn is_transient_verifier_start_failure(err: Option<&str>) -> bool {
     let Some(code) = err else {
         return false;
     };
+    if is_deterministic_verifier_engine_failure(Some(code)) {
+        return false;
+    }
     code == "remote_start_failed"
         || code.starts_with("remote_start_failed:")
         || code == "worker_unavailable"
@@ -6405,7 +6419,11 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     (true, Vec::new())
                 }
                 "failed"
-                    if is_quota_exhausted_verifier_failure(task.error.as_deref())
+                    if (is_quota_exhausted_verifier_failure(task.error.as_deref())
+                        || (is_deterministic_verifier_engine_failure(task.error.as_deref())
+                            && step.convergence.as_ref().is_some_and(|c| {
+                                c.verify.engine.is_none() && c.verify.model.is_none()
+                            })))
                         && cs.verifier_start_retries < MAX_VERIFIER_QUOTA_FAILOVERS =>
                 {
                     let failed_fam = {
@@ -15478,5 +15496,21 @@ mod tests {
         assert_eq!(pick.family, "antigravity");
         assert_eq!(pick.engine, "antigravity");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec452_deterministic_verifier_model_failure_is_not_transient_and_respects_pinning() {
+        assert!(is_deterministic_verifier_engine_failure(Some(
+            "remote_start_failed:model_not_accepted:exit=1"
+        )));
+        assert!(is_deterministic_verifier_engine_failure(Some(
+            "remote_start_failed:command_missing:exit=1"
+        )));
+        assert!(!is_transient_verifier_start_failure(Some(
+            "remote_start_failed:model_not_accepted:exit=1"
+        )));
+        assert!(is_transient_verifier_start_failure(Some(
+            "remote_start_failed:negotiation_failed:exit=1"
+        )));
     }
 }
