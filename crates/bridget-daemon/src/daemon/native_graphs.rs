@@ -17460,6 +17460,171 @@ mod tests {
     }
 
     #[test]
+    fn incident463_resolve_capability_class_skips_exhausted_usage_cache_on_target_machine() {
+        let label = format!("i463-{}", &uuid::Uuid::new_v4().to_string()[..4]);
+        let (mut st, _config) = super::super::presence_tests::state_with_registered_agent(&label);
+        st.host = "cartae".into();
+        let now = unix_timestamp();
+
+        // Ecrire usage-quotas.json a cote de st.registry.source() avec codex:monordinateur:default
+        // a 100 % (rate_limit_reached) et claude:monordinateur sain (30 % utilise),
+        // tout en laissant st.provider_limits vide en RAM (comme apres un redemarrage du demon).
+        let cache_dir = st.registry.source().parent().unwrap();
+        std::fs::create_dir_all(cache_dir).unwrap();
+        let cache_path = cache_dir.join("usage-quotas.json");
+        let cache_json = json!({
+            "version": 1,
+            "entries": {
+                "codex:monordinateur:default": {
+                    "engine": "codex",
+                    "machine_id": "monordinateur",
+                    "observed_at": now - 60,
+                    "windows": {
+                        "primary/10080m": {
+                            "window": "primary/10080m",
+                            "pool": null,
+                            "used_percent": 100,
+                            "resets_at": now + 86400,
+                            "status": "rate_limit_reached",
+                            "observed_at": now - 60
+                        }
+                    }
+                },
+                "claude:monordinateur:default:claude-mac": {
+                    "engine": "claude",
+                    "machine_id": "monordinateur",
+                    "connection_id": "claude-mac",
+                    "observed_at": now - 60,
+                    "windows": {
+                        "seven_day": {
+                            "window": "seven_day",
+                            "pool": null,
+                            "used_percent": 30,
+                            "resets_at": now + 86400,
+                            "status": "available",
+                            "observed_at": now - 60
+                        }
+                    }
+                },
+                "antigravity:monordinateur:default": {
+                    "engine": "antigravity",
+                    "machine_id": "monordinateur",
+                    "observed_at": now - 60,
+                    "windows": {
+                        "3p": {
+                            "window": "3p",
+                            "pool": "3p",
+                            "used_percent": 100,
+                            "resets_at": now + 86400,
+                            "status": "rate_limit_reached",
+                            "observed_at": now - 60
+                        },
+                        "gemini": {
+                            "window": "gemini",
+                            "pool": "gemini",
+                            "used_percent": 40,
+                            "resets_at": now + 86400,
+                            "status": "available",
+                            "observed_at": now - 60
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(&cache_path, serde_json::to_vec(&cache_json).unwrap()).unwrap();
+
+        let mk_cat = |conn: &str, models: &[&str]| {
+            super::native_provider_catalogue::CachedCatalogue {
+                sequence: 1,
+                received: std::time::Instant::now(),
+                received_at: now,
+                value: bridget_transport::provider_catalogue::ProviderCatalogue {
+                    connection_id: conn.into(),
+                    definition_digest: "d".into(),
+                    observed_at: now,
+                    state: bridget_transport::provider_catalogue::CatalogueState::Observed,
+                    account_scope: None,
+                    models: models
+                        .iter()
+                        .map(|m| bridget_transport::provider_catalogue::CatalogueModel {
+                            service_tiers_unavailable: false,
+                            model: (*m).into(),
+                            supported_efforts: vec!["medium".into(), "high".into()],
+                            default_effort: Some("high".into()),
+                            service_tiers: Vec::new(),
+                            default_service_tier: None,
+                        })
+                        .collect(),
+                    cause: None,
+                },
+            }
+        };
+
+        let mut mon_cats = std::collections::HashMap::new();
+        mon_cats.insert("codex".into(), mk_cat("codex-mac", &["gpt-6.2-sol"]));
+        mon_cats.insert("claude".into(), mk_cat("claude-mac", &["claude-sonnet-5-5"]));
+        mon_cats.insert(
+            "antigravity".into(),
+            mk_cat("antigravity-mac", &["gemini-4-carbon"]),
+        );
+        st.remote_workers.insert(
+            "monordinateur".into(),
+            super::RemoteWorkerConnection {
+                identity: bridget_transport::protocol::WorkerIdentity {
+                    worker_id: "worker-monordinateur".into(),
+                    machine_id: "monordinateur".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "conn-mon".into(),
+                epoch: "epoch-mon".into(),
+                capabilities: Vec::new(),
+                catalogues: mon_cats,
+                catalogue_refresh_id: "epoch-mon".into(),
+                catalogue_refresh_at: None,
+                contact: bridget_transport::protocol::WorkerContactState::Connected,
+                last_contact: std::time::Instant::now(),
+                last_contact_at: now,
+            },
+        );
+
+        let mut del = sample_auto("tier-a-parix");
+        del.engine = None;
+        del.model = None;
+        del.machine_id = Some("monordinateur".into());
+        del.tier = Some(bridget_transport::protocol::CapabilityClass::A);
+        let found = super::native_delegation::resolve_capability_class_excluding_pub(
+            &st,
+            &mut del,
+            bridget_transport::protocol::CapabilityClass::A,
+            &[],
+        );
+        assert!(found, "un modele sain Classe A existe sur monordinateur");
+        assert_eq!(
+            del.engine.as_deref(),
+            Some("claude"),
+            "codex (100% epuise dans usage-quotas.json) doit etre ecarte au profit de claude"
+        );
+        assert_eq!(del.model.as_deref(), Some("claude-sonnet-5-5"));
+
+        // Verifier aussi l'isolation des pools Antigravity : 3p epuise ne doit pas bloquer gemini.
+        let mut del_ag = sample_auto("tier-a-antigravity");
+        del_ag.engine = None;
+        del_ag.model = None;
+        del_ag.machine_id = Some("monordinateur".into());
+        del_ag.tier = Some(bridget_transport::protocol::CapabilityClass::A);
+        let found_ag = super::native_delegation::resolve_capability_class_excluding_pub(
+            &st,
+            &mut del_ag,
+            bridget_transport::protocol::CapabilityClass::A,
+            &["claude"],
+        );
+        let _ = std::fs::remove_file(&cache_path);
+        assert!(found_ag, "antigravity pool gemini doit rester eligible malgre 3p epuise");
+        assert_eq!(del_ag.engine.as_deref(), Some("antigravity"));
+        assert_eq!(del_ag.model.as_deref(), Some("gemini-4-carbon"));
+    }
+
+    #[test]
     fn incident458_failed_producer_waits_bounded_for_git_workspace_report_and_refreshes_retroactively() {
         let label = format!("inc458-git-{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let (st, _config) = super::super::presence_tests::state_with_registered_agent(&label);

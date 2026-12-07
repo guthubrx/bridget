@@ -413,7 +413,7 @@ pub(crate) fn bounded_git_diff_on_repo(
         buf
     });
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(2, 60));
-    let mut finished_ok = false;
+    let finished_ok;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             finished_ok = status.success();
