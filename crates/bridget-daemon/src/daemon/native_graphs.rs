@@ -283,8 +283,73 @@ pub(crate) fn validate_and_order_graph(
             &step.step_id,
             "delegation",
             &step.delegation,
-            step.base_from_step.is_some(),
+            step.base_from_step.is_some() || !step.merge_from_steps.is_empty(),
         )?;
+        if let Some(ref pin) = step.pin {
+            pin.validate().map_err(|msg| {
+                (
+                    "graph_invalid".into(),
+                    format!("étape '{}' : pin invalide ({msg}).", step.step_id),
+                )
+            })?;
+        }
+        for pat in &step.owned_paths {
+            crate::pre_verify_guards::validate_safe_glob(pat).map_err(|msg| {
+                (
+                    "graph_invalid".into(),
+                    format!("étape '{}' : owned_paths invalide ({msg}).", step.step_id),
+                )
+            })?;
+        }
+        if step.base_from_step.is_some() && !step.merge_from_steps.is_empty() {
+            return Err((
+                "graph_invalid".into(),
+                format!(
+                    "étape '{}' : base_from_step et merge_from_steps sont mutuellement exclusifs.",
+                    step.step_id
+                ),
+            ));
+        }
+        if step.git_join_only && step.merge_from_steps.is_empty() {
+            return Err((
+                "graph_invalid".into(),
+                format!(
+                    "étape '{}' : git_join_only=true exige au moins une étape dans merge_from_steps.",
+                    step.step_id
+                ),
+            ));
+        }
+        if !step.merge_from_steps.is_empty() {
+            if step.when != GraphStepCondition::AllSucceeded {
+                return Err((
+                    "graph_invalid".into(),
+                    format!(
+                        "étape '{}' : merge_from_steps exige when='all_succeeded'.",
+                        step.step_id
+                    ),
+                ));
+            }
+            if step.map.is_some() {
+                return Err((
+                    "graph_invalid".into(),
+                    format!(
+                        "étape '{}' : merge_from_steps n'est pas cumulable avec map sur la même étape.",
+                        step.step_id
+                    ),
+                ));
+            }
+            for src_id in &step.merge_from_steps {
+                if !valid_step_id(src_id) || !step.depends_on.iter().any(|d| d == src_id) {
+                    return Err((
+                        "graph_invalid".into(),
+                        format!(
+                            "étape '{}' : chaque entrée de merge_from_steps ('{src_id}') doit figurer dans depends_on.",
+                            step.step_id
+                        ),
+                    ));
+                }
+            }
+        }
         if let Some(parent_id) = step.base_from_step.as_deref() {
             if !valid_step_id(parent_id) {
                 return Err((
@@ -637,6 +702,70 @@ pub(crate) fn validate_and_order_graph(
                 cyclic.join(", ")
             ),
         ));
+    }
+
+    if let Some(ref land) = request.on_approve_land {
+        let tb = land.target_branch.trim();
+        if tb.is_empty() || tb.contains("..") || tb.starts_with('-') || tb.chars().any(char::is_control) {
+            return Err((
+                "graph_invalid".into(),
+                "on_approve_land.target_branch invalide.".into(),
+            ));
+        }
+    }
+
+    // Spec 326 : refuser a 0 jeton deux branches reellement paralleles (aucun lien d'ancetre)
+    // sur le meme cwd dont les `owned_paths` se recouvrent manifestement.
+    let step_by_id: BTreeMap<&str, &bridget_transport::protocol::DelegateGraphStep> = request
+        .steps
+        .iter()
+        .map(|s| (s.step_id.as_str(), s))
+        .collect();
+    let mut ancestors: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for sid in &order {
+        let mut anc = BTreeSet::new();
+        if let Some(st_def) = step_by_id.get(sid.as_str()) {
+            for dep in &st_def.depends_on {
+                anc.insert(dep.as_str());
+                if let Some(dep_anc) = ancestors.get(dep.as_str()) {
+                    anc.extend(dep_anc.iter().copied());
+                }
+            }
+        }
+        ancestors.insert(sid.as_str(), anc);
+    }
+    for i in 0..request.steps.len() {
+        for j in (i + 1)..request.steps.len() {
+            let a = &request.steps[i];
+            let b = &request.steps[j];
+            if a.owned_paths.is_empty() || b.owned_paths.is_empty() {
+                continue;
+            }
+            if a.delegation.cwd.trim() != b.delegation.cwd.trim() {
+                continue;
+            }
+            let a_dep_b = ancestors
+                .get(a.step_id.as_str())
+                .is_some_and(|s| s.contains(b.step_id.as_str()));
+            let b_dep_a = ancestors
+                .get(b.step_id.as_str())
+                .is_some_and(|s| s.contains(a.step_id.as_str()));
+            if !a_dep_b
+                && !b_dep_a
+                && let Some((pat_a, pat_b)) = crate::pre_verify_guards::owned_paths_obviously_overlap(
+                    &a.owned_paths,
+                    &b.owned_paths,
+                )
+            {
+                return Err((
+                    "graph_owned_paths_overlap".into(),
+                    format!(
+                        "les étapes parallèles '{}' et '{}' déclarent un périmètre owned_paths en conflit ('{pat_a}' <-> '{pat_b}') : séparez leurs chemins ou ajoutez une dépendance depends_on.",
+                        a.step_id, b.step_id
+                    ),
+                ));
+            }
+        }
     }
 
     Ok(order)
@@ -1311,10 +1440,16 @@ fn resolve_step_base_from_parent(
         .or(parent.task_id.as_deref());
     let parent_task = parent_task_id.and_then(|tid| store.get(tid).ok().flatten());
     let parent_commit = parent
-        .convergence_state
-        .as_ref()
-        .and_then(|cs| cs.last_producer_commit.as_deref())
+        .joined_commit
+        .as_deref()
         .filter(|s| is_valid_git_sha40(s))
+        .or_else(|| {
+            parent
+                .convergence_state
+                .as_ref()
+                .and_then(|cs| cs.last_producer_commit.as_deref())
+                .filter(|s| is_valid_git_sha40(s))
+        })
         .or_else(|| {
             parent
                 .factual_summary
@@ -1420,6 +1555,20 @@ fn step_is_frontier_launch(
     escalation_tier: u8,
     delegation: &AutoDelegateV2,
 ) -> bool {
+    if delegation.tier == Some(bridget_transport::protocol::CapabilityClass::S) {
+        return true;
+    }
+    if matches!(
+        delegation.tier,
+        Some(
+            bridget_transport::protocol::CapabilityClass::A
+                | bridget_transport::protocol::CapabilityClass::B
+                | bridget_transport::protocol::CapabilityClass::C
+        )
+    ) && escalation_tier == 0
+    {
+        return false;
+    }
     if escalation_tier > 0 || step_tier == Some(GraphModelTier::Frontier) {
         return true;
     }
@@ -1430,6 +1579,267 @@ fn step_is_frontier_launch(
         .model
         .as_deref()
         .is_some_and(super::native_delegation::is_frontier_model_name)
+}
+
+fn resolve_graph_step_tier_or_pin(
+    st: &DaemonState,
+    legacy_tier: Option<GraphModelTier>,
+    delegation: &mut AutoDelegateV2,
+) {
+    if delegation.pin.is_some() {
+        return;
+    }
+    if let Some(cap_class) = delegation.tier {
+        super::native_delegation::resolve_capability_class_pub(st, delegation, cap_class);
+    } else if let Some(mt) = legacy_tier {
+        super::native_delegation::resolve_model_tier_pub(st, delegation, mt);
+    }
+}
+
+fn collect_step_output_commits(
+    step: &NativeGraphStepRecord,
+    store: &crate::delegation::DelegationStore,
+) -> Vec<String> {
+    if let Some(ref joined) = step.joined_commit
+        && is_valid_git_sha40(joined)
+    {
+        return vec![joined.clone()];
+    }
+    if let Some(ref ms) = step.map_state {
+        let mut out = Vec::new();
+        for item in &ms.items {
+            if let Some(ref tid) = item.task_id
+                && let Ok(Some(t)) = store.get(tid)
+                && let Some(sha) = t
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| ws.head_commit.as_deref().or(ws.branch_commit.as_deref()))
+                    .filter(|s| is_valid_git_sha40(s))
+            {
+                out.push(sha.to_string());
+            }
+        }
+        return out;
+    }
+    let tid = step
+        .convergence_state
+        .as_ref()
+        .and_then(|cs| cs.producer_task_id.as_deref())
+        .or(step.task_id.as_deref());
+    let single = step
+        .convergence_state
+        .as_ref()
+        .and_then(|cs| cs.last_producer_commit.as_deref())
+        .filter(|s| is_valid_git_sha40(s))
+        .map(str::to_owned)
+        .or_else(|| {
+            step.factual_summary
+                .as_ref()
+                .and_then(extract_commit_from_factual_summary)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            tid.and_then(|id| store.get(id).ok().flatten())
+                .and_then(|t| {
+                    t.workspace.and_then(|ws| {
+                        ws.head_commit
+                            .or(ws.branch_commit)
+                            .filter(|s| is_valid_git_sha40(s))
+                    })
+                })
+        });
+    single.into_iter().collect()
+}
+
+struct PreparedPreVerifyGuards {
+    wt_path: std::path::PathBuf,
+    base_ref: Option<String>,
+    commit_sha: String,
+    guards_cfg: crate::instance_settings::PreVerifyGuardsConfig,
+    owned_paths: Vec<String>,
+}
+
+struct PreparedGraphLand {
+    policy: bridget_transport::protocol::GraphLandPolicy,
+    repo_cwd_opt: Option<std::path::PathBuf>,
+    origin_base: Option<String>,
+    leaf_commits: Vec<String>,
+    leaf_gate: Option<(Vec<String>, u64)>,
+}
+
+fn prepare_step_git_join_inputs(
+    steps: &[NativeGraphStepRecord],
+    store: &crate::delegation::DelegationStore,
+    idx: usize,
+) -> Result<(std::path::PathBuf, Vec<String>, Option<String>), String> {
+    let target = &steps[idx];
+    let mut upstream_commits: Vec<String> = Vec::new();
+    let mut root_origin: Option<String> = None;
+    for src_id in &target.merge_from_steps {
+        let Some(src) = steps.iter().find(|s| &s.step_id == src_id) else {
+            return Err(format!(
+                "git_join_missing_step: étape amont '{src_id}' introuvable pour '{}'.",
+                target.step_id
+            ));
+        };
+        if root_origin.is_none() {
+            root_origin = src
+                .origin_base_commit
+                .clone()
+                .or_else(|| step_origin_base_commit(&src.delegation));
+        }
+        let commits = collect_step_output_commits(src, store);
+        if commits.is_empty() {
+            return Err(format!(
+                "git_join_commit_missing: l'étape amont '{src_id}' n'a produit aucun commit Git attesté pour '{}'.",
+                target.step_id
+            ));
+        }
+        upstream_commits.extend(commits);
+    }
+    let repo_cwd = std::path::PathBuf::from(target.delegation.cwd.trim());
+    Ok((repo_cwd, upstream_commits, root_origin))
+}
+
+fn prepare_pre_verify_guards_for_step(
+    step: &NativeGraphStepRecord,
+    task: &crate::delegation::Task,
+    producer_commit: Option<&str>,
+) -> Option<PreparedPreVerifyGuards> {
+    let commit_sha = producer_commit.filter(|s| is_valid_git_sha40(s))?;
+    let wt_path = task
+        .workspace
+        .as_ref()
+        .map(|ws| std::path::PathBuf::from(ws.path.as_str()))
+        .filter(|p| p.is_dir())?;
+    let project_key = step
+        .delegation
+        .project_id
+        .as_deref()
+        .or_else(|| Some(step.delegation.cwd.as_str()));
+    let (active_settings, _, _) = crate::instance_settings::settings_snapshot_nonblocking();
+    let resolved = active_settings.resolve_for_project(project_key);
+    if !resolved.effective.guards.enabled && step.owned_paths.is_empty() {
+        return None;
+    }
+    let base_ref = step
+        .origin_base_commit
+        .as_deref()
+        .or_else(|| {
+            task.workspace
+                .as_ref()
+                .map(|ws| ws.base_commit.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or(step.delegation.expected_base_commit.as_deref())
+        .filter(|s| is_valid_git_sha40(s))
+        .map(str::to_owned);
+    Some(PreparedPreVerifyGuards {
+        wt_path,
+        base_ref,
+        commit_sha: commit_sha.to_string(),
+        guards_cfg: resolved.effective.guards,
+        owned_paths: step.owned_paths.clone(),
+    })
+}
+
+fn effective_step_pre_verify_spec(
+    step: &NativeGraphStepRecord,
+) -> Option<bridget_transport::protocol::GraphPreVerifySpec> {
+    let conv = step.convergence.as_ref()?;
+    if let Some(ref pv) = conv.pre_verify {
+        return Some(pv.clone());
+    }
+    let project_key = step
+        .delegation
+        .project_id
+        .as_deref()
+        .or_else(|| Some(step.delegation.cwd.as_str()));
+    let (active_settings, _, _) = crate::instance_settings::settings_snapshot_nonblocking();
+    let resolved = active_settings.resolve_for_project(project_key);
+    resolved.effective.default_pre_verify_class.map(|tier| {
+        bridget_transport::protocol::GraphPreVerifySpec {
+            tier,
+            reply_timeout_secs: 180,
+            different_provider: true,
+        }
+    })
+}
+
+fn prepare_graph_land_train_inputs(
+    store: &crate::delegation::DelegationStore,
+    graph: &NativeGraphRecord,
+) -> Option<PreparedGraphLand> {
+    if graph.state != "completed" || graph.land_receipt.is_some() {
+        return None;
+    }
+    let first_cwd = graph
+        .steps
+        .last()
+        .map(|s| s.delegation.cwd.as_str())
+        .unwrap_or("");
+    let project_key = graph
+        .steps
+        .last()
+        .and_then(|s| s.delegation.project_id.as_deref())
+        .or((!first_cwd.is_empty()).then_some(first_cwd));
+    let policy = match graph.on_approve_land.clone() {
+        Some(p) if p.enabled => p,
+        Some(_) => return None,
+        None => {
+            let (active_settings, _, _) = crate::instance_settings::settings_snapshot_nonblocking();
+            let resolved = active_settings.resolve_for_project(project_key);
+            if !resolved.effective.auto_land_approved_commits {
+                return None;
+            }
+            bridget_transport::protocol::GraphLandPolicy {
+                enabled: true,
+                target_branch: "main".into(),
+                run_gate_on_batch: true,
+            }
+        }
+    };
+
+    // Collecter les commits des feuilles terminales (sans étape aval dépendante).
+    let depended_on: BTreeSet<&str> = graph
+        .steps
+        .iter()
+        .flat_map(|s| s.depends_on.iter().map(String::as_str))
+        .collect();
+    let mut leaf_commits: Vec<String> = Vec::new();
+    let mut origin_base: Option<String> = None;
+    let mut leaf_gate: Option<(Vec<String>, u64)> = None;
+    let mut repo_cwd_opt: Option<std::path::PathBuf> = None;
+    for step in &graph.steps {
+        if step.state != "completed" || depended_on.contains(step.step_id.as_str()) {
+            continue;
+        }
+        if repo_cwd_opt.is_none() && !step.delegation.cwd.trim().is_empty() {
+            let p = std::path::PathBuf::from(step.delegation.cwd.trim());
+            if p.is_dir() {
+                repo_cwd_opt = Some(p);
+            }
+        }
+        if origin_base.is_none() {
+            origin_base = step
+                .origin_base_commit
+                .clone()
+                .or_else(|| step_origin_base_commit(&step.delegation));
+        }
+        if leaf_gate.is_none()
+            && let Some(ref gate) = step.convergence.as_ref().and_then(|c| c.gate.as_ref())
+        {
+            leaf_gate = Some((gate.argv.clone(), gate.timeout_secs));
+        }
+        leaf_commits.extend(collect_step_output_commits(step, store));
+    }
+    Some(PreparedGraphLand {
+        policy,
+        repo_cwd_opt,
+        origin_base,
+        leaf_commits,
+        leaf_gate,
+    })
 }
 
 fn check_graph_budget(
@@ -1820,6 +2230,8 @@ fn enrich_verifier_delegation_with_git_diff(
             "diff".to_string(),
             "--stat".to_string(),
             "--no-color".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
             range.clone(),
         ];
         let stat_out = super::native_delegation::run_deterministic_gate_for_task_pub(
@@ -1836,6 +2248,8 @@ fn enrich_verifier_delegation_with_git_diff(
             "git".to_string(),
             "diff".to_string(),
             "--no-color".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
             "--unified=3".to_string(),
             range,
         ];
@@ -2399,6 +2813,11 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
                 "when": s.when,
                 "when_outcomes": s.when_outcomes,
                 "model_tier": s.model_tier,
+                "tier": s.delegation.tier,
+                "owned_paths": s.owned_paths,
+                "merge_from_steps": s.merge_from_steps,
+                "git_join_only": s.git_join_only,
+                "joined_commit": s.joined_commit,
                 "blackboard_reads": s.blackboard_reads,
                 "blackboard_writes": s.blackboard_writes,
                 "state": s.state,
@@ -2465,6 +2884,12 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
     }
     if let Some(ref receipt) = graph.handoff_receipt {
         view["handoff_receipt"] = json!(receipt);
+    }
+    if let Some(ref land) = graph.on_approve_land {
+        view["on_approve_land"] = json!(land);
+    }
+    if let Some(ref lr) = graph.land_receipt {
+        view["land_receipt"] = lr.clone();
     }
     if let Some(ref rref) = graph.roadmap_ref {
         view["roadmap_ref"] = json!(rref);
@@ -2902,6 +3327,12 @@ pub(super) fn handle_submit(
             .iter()
             .map(|s| {
                 let mut delegation = s.delegation.clone();
+                if delegation.tier.is_none() {
+                    delegation.tier = s.tier;
+                }
+                if delegation.pin.is_none() {
+                    delegation.pin = s.pin.clone();
+                }
                 if delegation.roadmap_ref.is_none() {
                     delegation.roadmap_ref =
                         s.roadmap_ref.clone().or_else(|| request.roadmap_ref.clone());
@@ -2954,9 +3385,11 @@ pub(super) fn handle_submit(
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
                         });
                 let is_root = s.depends_on.is_empty() && s.when == GraphStepCondition::AllSucceeded;
-                let origin_base_commit = if s.base_from_step.is_none() {
+                let origin_base_commit = if s.base_from_step.is_none() && s.merge_from_steps.is_empty() {
                     step_origin_base_commit(&delegation)
                 } else {
                     None
@@ -2970,6 +3403,10 @@ pub(super) fn handle_submit(
                     when: s.when,
                     when_outcomes: s.when_outcomes.clone(),
                     model_tier: s.model_tier,
+                    owned_paths: s.owned_paths.clone(),
+                    merge_from_steps: s.merge_from_steps.clone(),
+                    git_join_only: s.git_join_only,
+                    joined_commit: None,
                     blackboard_reads: s.blackboard_reads.clone(),
                     blackboard_writes: s.blackboard_writes.clone(),
                     blackboard_reads_injected: 0,
@@ -3018,6 +3455,8 @@ pub(super) fn handle_submit(
             budget_usage: NativeGraphBudgetUsage::default(),
             on_complete_handoff: request.on_complete_handoff.clone(),
             handoff_receipt: None,
+            on_approve_land: request.on_approve_land.clone(),
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order,
@@ -3064,13 +3503,11 @@ pub(super) fn handle_submit(
                 && current.state == "running"
                 && current.steps[idx].state == "launching"
             {
-                if let Some(tier) = current.steps[idx].model_tier {
-                    super::native_delegation::resolve_model_tier_pub(
-                        &st,
-                        &mut current.steps[idx].delegation,
-                        tier,
-                    );
-                }
+                resolve_graph_step_tier_or_pin(
+                    &st,
+                    current.steps[idx].model_tier,
+                    &mut current.steps[idx].delegation,
+                );
                 let (base_task, bb_reads) =
                     build_enriched_step_task(&current.steps[idx], &current.steps, &current.blackboard);
                 let now_map = unix_timestamp();
@@ -3095,9 +3532,7 @@ pub(super) fn handle_submit(
                 continue;
             }
             let mut del = current.steps[idx].delegation.clone();
-            if let Some(tier) = current.steps[idx].model_tier {
-                super::native_delegation::resolve_model_tier_pub(&st, &mut del, tier);
-            }
+            resolve_graph_step_tier_or_pin(&st, current.steps[idx].model_tier, &mut del);
             let is_frontier = step_is_frontier_launch(current.steps[idx].model_tier, 0, &del);
             let now_check = unix_timestamp();
             if let Err(reason) = check_graph_budget(&current, is_frontier, now_check) {
@@ -4467,7 +4902,7 @@ fn graph_summary_item(graph: &NativeGraphRecord) -> Value {
             "failed": failed,
             "cancelled": cancelled,
             "step_states": graph.steps.iter().map(|s| s.state.as_str()).collect::<Vec<_>>(),
-            "label": format!("{done}/{total} étapes"),
+            "label": format!("{done}/{total} étape{}", if total > 1 { "s" } else { "" }),
             "budget_rounds_used": graph.budget_usage.total_rounds_used,
             "budget_max_rounds": graph.budget.as_ref().and_then(|b| b.max_total_rounds),
         },
@@ -6334,6 +6769,9 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         .result
                         .as_deref()
                         .map(|r| r.chars().take(MAX_DEP_EXCERPT_CHARS).collect());
+                    let needs_guards =
+                        prepare_pre_verify_guards_for_step(step, &task, producer_commit.as_deref())
+                            .is_some();
                     apply_producer_iteration_result(
                         step,
                         task.round,
@@ -6342,6 +6780,12 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         fs,
                         now,
                     );
+                    if needs_guards
+                        && let Some(cs_after) = step.convergence_state.as_mut()
+                        && matches!(cs_after.phase.as_str(), "pending_gate" | "pending_verify")
+                    {
+                        cs_after.phase = "pending_guards".into();
+                    }
                     (true, Vec::new())
                 }
                 "failed" | "cancelled" => {
@@ -6413,6 +6857,39 @@ pub(crate) fn sync_convergence_step_from_tasks(
             let Ok(Some(task)) = st.delegation_store.get(task_id) else {
                 return (false, Vec::new());
             };
+            if cs.pre_verify_active {
+                match task.state.as_str() {
+                    "result_available" => {
+                        let parsed =
+                            parse_convergence_verdict(task.result.as_deref().unwrap_or(""));
+                        cs.pre_verify_active = false;
+                        cs.pre_verify_completed_iteration = cs.current_iteration;
+                        if matches!(parsed, ParsedVerdict::Revise { .. }) {
+                            apply_verifier_verdict(step, parsed, now);
+                        } else {
+                            // `approve` ou verdict illisible/escalade du pré-vérificateur rapide Classe B :
+                            // passage fail-open immédiat au vérificateur principal.
+                            cs.verifier_task_id = None;
+                            cs.verifier_start_retries = 0;
+                            cs.verifier_retry_after = None;
+                            cs.phase = "pending_verify".into();
+                        }
+                        return (true, Vec::new());
+                    }
+                    "failed" | "cancelled" => {
+                        // Fail-open : un échec technique/quota du pré-vérificateur Classe B ne jette
+                        // jamais le commit du producteur et passe la main au vérificateur principal.
+                        cs.pre_verify_active = false;
+                        cs.pre_verify_completed_iteration = cs.current_iteration;
+                        cs.verifier_task_id = None;
+                        cs.verifier_start_retries = 0;
+                        cs.verifier_retry_after = None;
+                        cs.phase = "pending_verify".into();
+                        return (true, Vec::new());
+                    }
+                    _ => return (false, Vec::new()),
+                }
+            }
             match task.state.as_str() {
                 "result_available" => {
                     let parsed = parse_convergence_verdict(task.result.as_deref().unwrap_or(""));
@@ -7409,11 +7886,25 @@ fn cancel_task_for_graph(
 }
 
 enum GraphLaunchJob {
+    StepGitJoin {
+        graph_id: String,
+        step_id: String,
+        launch_key: String,
+        repo_cwd: std::path::PathBuf,
+        upstream_commits: Vec<String>,
+        root_origin: Option<String>,
+    },
     StepStart {
         graph: NativeGraphRecord,
         idx: usize,
         delegation: AutoDelegateV2,
         producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
+    },
+    PreVerifyGuards {
+        graph_id: String,
+        step_id: String,
+        launch_key: String,
+        input: PreparedPreVerifyGuards,
     },
     ConvergenceGate {
         graph: NativeGraphRecord,
@@ -7477,6 +7968,11 @@ enum GraphLaunchJob {
         delegation: AutoDelegateV2,
         producer_source: Option<super::native_delegation::GraphProducerCommitSource>,
         auto_orthogonal: bool,
+    },
+    GraphLand {
+        graph_id: String,
+        launch_key: String,
+        prepared: PreparedGraphLand,
     },
 }
 
@@ -7724,6 +8220,84 @@ pub(super) fn handle_kairn_bridge(
     }
 }
 
+fn maybe_send_graph_terminal_notice(
+    st: &mut DaemonState,
+    graph: &mut NativeGraphRecord,
+    controls: &mut Vec<DeferredControl>,
+) -> bool {
+    if graph.state == "running" || graph.notice_sent {
+        return false;
+    }
+    let parent_live = st
+        .router
+        .get_agent(&graph.owner)
+        .and_then(|route| st.conn_instances.get(&route.connection_id))
+        == Some(&graph.owner_instance)
+        && st
+            .presences
+            .get(&graph.owner_instance)
+            .is_some_and(|p| matches!(p.state.as_str(), "connected" | "busy"));
+    if !parent_live {
+        return false;
+    }
+    let prefix = if graph.state == "completed" {
+        "native-graph-result"
+    } else {
+        "native-graph-failure"
+    };
+    let raw_summary = format_graph_summary_message(graph);
+    let safe_gid: String = graph
+        .graph_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let header = format!(
+        "[Bridget : synthèse compacte de graphe] graph_id={} · état={} · étapes={}",
+        graph.graph_id,
+        graph.state,
+        graph.steps.len()
+    );
+    let footer = format!("lire bridget_graph_status(graph_id=\"{}\")", graph.graph_id);
+    let notice_body = super::native_delegation::persist_and_compact_parent_notice(
+        &st.db_path,
+        &format!("graph-{safe_gid}.md"),
+        &header,
+        &footer,
+        &raw_summary,
+    );
+    let mut notice = bridget_core::BridgetMessage::new(&graph.owner, &graph.owner, notice_body);
+    notice.id = format!("{prefix}-{}", graph.graph_id);
+    notice.origin = Some(bridget_core::MessageOrigin::System);
+    notice.intent = graph_terminal_notice_intent(&graph.state);
+    let outcome = super::native_delegation::send_as(
+        st,
+        &graph.owner,
+        &graph.owner_instance,
+        &graph.graph_id,
+        notice,
+        graph.created_at,
+        controls,
+    );
+    if matches!(
+        outcome,
+        DaemonToWrapper::IdempotencyResult {
+            issue: IdempotencyIssue::Accepted { .. } | IdempotencyIssue::OutcomeUnknown { .. },
+            ..
+        }
+    ) {
+        graph.notice_sent = true;
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     let mut launches: Vec<GraphLaunchJob> = Vec::new();
     let mut cancellations: Vec<(NativeGraphRecord, String)> = Vec::new();
@@ -7771,13 +8345,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     if let Some(idx) = graph.steps.iter().position(|s| s.step_id == step_id) {
                         if let Some(map_spec) = graph.steps[idx].map.clone() {
                             st.graph_launching_steps.remove(&launch_key);
-                            if let Some(tier) = graph.steps[idx].model_tier {
-                                super::native_delegation::resolve_model_tier_pub(
-                                    &st,
-                                    &mut graph.steps[idx].delegation,
-                                    tier,
-                                );
-                            }
+                            resolve_graph_step_tier_or_pin(
+                                &st,
+                                graph.steps[idx].model_tier,
+                                &mut graph.steps[idx].delegation,
+                            );
                             let (enriched_task, bb_reads) = build_enriched_step_task(
                                 &graph.steps[idx],
                                 &graph.steps,
@@ -7790,6 +8362,42 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             graph.steps[idx].started_at = Some(now);
                             dirty = true;
                             continue;
+                        }
+                        if !graph.steps[idx].merge_from_steps.is_empty()
+                            && graph.steps[idx].joined_commit.is_none()
+                        {
+                            st.graph_launching_steps.remove(&launch_key);
+                            let join_key = format!("{}:{}:git_join", graph.graph_id, step_id);
+                            if !st.graph_launching_steps.insert(join_key.clone()) {
+                                continue;
+                            }
+                            match prepare_step_git_join_inputs(
+                                &graph.steps,
+                                &st.delegation_store,
+                                idx,
+                            ) {
+                                Ok((repo_cwd, upstream_commits, root_origin)) => {
+                                    launches.push(GraphLaunchJob::StepGitJoin {
+                                        graph_id: graph.graph_id.clone(),
+                                        step_id: step_id.clone(),
+                                        launch_key: join_key,
+                                        repo_cwd,
+                                        upstream_commits,
+                                        root_origin,
+                                    });
+                                    continue;
+                                }
+                                Err(err_msg) => {
+                                    st.graph_launching_steps.remove(&join_key);
+                                    graph.steps[idx].state = "failed".into();
+                                    graph.steps[idx].error = Some(err_msg);
+                                    graph.steps[idx].started_at.get_or_insert(now);
+                                    graph.steps[idx].finished_at = Some(now);
+                                    let _ = propagate_graph_state(&mut graph, now);
+                                    dirty = true;
+                                    continue;
+                                }
+                            }
                         }
                         let mut delegation = graph.steps[idx].delegation.clone();
                         // Reprise après redémarrage entre persistance `native_delegations` et mise à jour graphe :
@@ -7845,13 +8453,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 }
                             }
                         }
-                        if let Some(tier) = graph.steps[idx].model_tier {
-                            super::native_delegation::resolve_model_tier_pub(
-                                &st,
-                                &mut delegation,
-                                tier,
-                            );
-                        }
+                        resolve_graph_step_tier_or_pin(
+                            &st,
+                            graph.steps[idx].model_tier,
+                            &mut delegation,
+                        );
                         let is_frontier =
                             step_is_frontier_launch(graph.steps[idx].model_tier, 0, &delegation);
                         if let Err(reason) = check_graph_budget(&graph, is_frontier, now) {
@@ -8079,7 +8685,49 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         continue;
                     };
                     let step_id = graph.steps[idx].step_id.clone();
-                    if matches!(cs.phase.as_str(), "pending_gate" | "launching_gate")
+                    if matches!(cs.phase.as_str(), "pending_guards" | "launching_guards") {
+                        let launch_key = format!(
+                            "{}:{}:guards:t{}:i{}",
+                            graph.graph_id, step_id, cs.escalation_tier, cs.current_iteration
+                        );
+                        if !st.graph_launching_steps.insert(launch_key.clone()) {
+                            continue;
+                        }
+                        let prepared_opt = cs
+                            .producer_task_id
+                            .as_deref()
+                            .or(graph.steps[idx].task_id.as_deref())
+                            .and_then(|tid| st.delegation_store.get(tid).ok().flatten())
+                            .and_then(|ptask| {
+                                prepare_pre_verify_guards_for_step(
+                                    &graph.steps[idx],
+                                    &ptask,
+                                    cs.last_producer_commit.as_deref(),
+                                )
+                            });
+                        if let Some(input) = prepared_opt {
+                            if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut() {
+                                state_mut.phase = "launching_guards".into();
+                            }
+                            dirty = true;
+                            launches.push(GraphLaunchJob::PreVerifyGuards {
+                                graph_id: graph.graph_id.clone(),
+                                step_id: step_id.clone(),
+                                launch_key,
+                                input,
+                            });
+                        } else {
+                            st.graph_launching_steps.remove(&launch_key);
+                            if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut() {
+                                state_mut.phase = if conv.gate.is_some() {
+                                    "pending_gate".into()
+                                } else {
+                                    "pending_verify".into()
+                                };
+                            }
+                            dirty = true;
+                        }
+                    } else if matches!(cs.phase.as_str(), "pending_gate" | "launching_gate")
                         && let Some(gate) = conv.gate.clone()
                     {
                         if cs.phase == "pending_gate"
@@ -8135,7 +8783,15 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         {
                             continue;
                         }
-                        let verify_phase_tag = if cs.verifier_start_retries == 0 {
+                        let pre_verify_opt = if cs.pre_verify_completed_iteration < cs.current_iteration {
+                            effective_step_pre_verify_spec(&graph.steps[idx])
+                        } else {
+                            None
+                        };
+                        let is_pre_verify = pre_verify_opt.is_some();
+                        let verify_phase_tag = if is_pre_verify {
+                            "preverify".to_string()
+                        } else if cs.verifier_start_retries == 0 {
                             "verify".to_string()
                         } else {
                             format!("verify-r{}", cs.verifier_start_retries)
@@ -8152,6 +8808,16 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             continue;
                         }
                         let mut verify_del = conv.verify.clone();
+                        if let Some(ref pv) = pre_verify_opt {
+                            verify_del.tier = Some(pv.tier);
+                            verify_del.model = None;
+                            verify_del.reply_timeout = Some(pv.reply_timeout_secs.clamp(30, 300));
+                            super::native_delegation::resolve_capability_class_pub(
+                                &st,
+                                &mut verify_del,
+                                pv.tier,
+                            );
+                        }
                         verify_del.request_id = convergence_step_request_id(
                             &graph.request_id,
                             &step_id,
@@ -8172,6 +8838,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             graph.steps[idx].task_id = Some(tid.clone());
                             if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut() {
                                 state_mut.phase = "verifying".into();
+                                state_mut.pre_verify_active = is_pre_verify;
                                 state_mut.verifier_task_id = Some(tid.clone());
                                 state_mut.verifier_retry_after = None;
                                 if let Some(iter_rec) = state_mut.iterations.last_mut() {
@@ -8290,14 +8957,23 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 orthogonal_flag = Some(false);
                             }
                         }
+                        let mut verify_base_template = conv.verify.clone();
+                        if let Some(ref pv) = pre_verify_opt {
+                            verify_base_template.task = format!(
+                                "[Pré-vérification rapide Classe {} - signalez uniquement les défauts évidents]\n{}",
+                                pv.tier.as_str(),
+                                verify_base_template.task
+                            );
+                        }
                         verify_del.task = build_verifier_task(
                             &graph.steps[idx],
-                            &conv.verify,
+                            &verify_base_template,
                             cs.current_iteration,
                             cs.max_iterations,
                         );
                         if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut() {
                             state_mut.phase = "launching_verify".into();
+                            state_mut.pre_verify_active = is_pre_verify;
                             state_mut.verifier_retry_after = None;
                             if let Some(iter_rec) = state_mut.iterations.last_mut() {
                                 iter_rec.verifier_engine = verify_del.engine.clone();
@@ -8959,8 +9635,32 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 }
             }
 
+            // Train d'intégration Git automatique éventuel (`on_approve_land`, Spec 326, hors verrou DaemonState).
+            let land_key = format!("{}:on_approve_land", graph.graph_id);
+            let mut land_pending = st.graph_launching_steps.contains(&land_key);
+            if !land_pending
+                && let Some(prepared) =
+                    prepare_graph_land_train_inputs(&st.delegation_store, &graph)
+            {
+                if prepared.repo_cwd_opt.is_none() {
+                    graph.land_receipt = Some(json!({
+                        "status": "skipped_remote_or_missing_cwd",
+                        "recorded_at": now,
+                    }));
+                    dirty = true;
+                } else if st.graph_launching_steps.insert(land_key.clone()) {
+                    land_pending = true;
+                    launches.push(GraphLaunchJob::GraphLand {
+                        graph_id: graph.graph_id.clone(),
+                        launch_key: land_key,
+                        prepared,
+                    });
+                }
+            }
+
             // Passation automatique éventuelle vers un spécialiste persistant en fin de graphe.
             if graph.state != "running"
+                && !land_pending
                 && graph.on_complete_handoff.is_some()
                 && graph.handoff_receipt.is_none()
                 && maybe_dispatch_graph_handoff(&mut st, &mut graph, now, &mut controls)
@@ -8969,82 +9669,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             }
 
             // Envoi unique consolidé au parent dès que le graphe atteint un état terminal.
-            if graph.state != "running" && !graph.notice_sent {
-                let parent_live = st
-                    .router
-                    .get_agent(&graph.owner)
-                    .and_then(|route| st.conn_instances.get(&route.connection_id))
-                    == Some(&graph.owner_instance)
-                    && st
-                        .presences
-                        .get(&graph.owner_instance)
-                        .is_some_and(|p| matches!(p.state.as_str(), "connected" | "busy"));
-                if parent_live {
-                    let prefix = if graph.state == "completed" {
-                        "native-graph-result"
-                    } else {
-                        "native-graph-failure"
-                    };
-                    let raw_summary = format_graph_summary_message(&graph);
-                    let safe_gid: String = graph
-                        .graph_id
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let header = format!(
-                        "[Bridget : synthèse compacte de graphe] graph_id={} · état={} · étapes={}",
-                        graph.graph_id,
-                        graph.state,
-                        graph.steps.len()
-                    );
-                    let footer = format!("lire bridget_graph_status(graph_id=\"{}\")", graph.graph_id);
-                    let notice_body = super::native_delegation::persist_and_compact_parent_notice(
-                        &st.db_path,
-                        &format!("graph-{safe_gid}.md"),
-                        &header,
-                        &footer,
-                        &raw_summary,
-                    );
-                    let mut notice = bridget_core::BridgetMessage::new(
-                        &graph.owner,
-                        &graph.owner,
-                        notice_body,
-                    );
-                    notice.id = format!("{prefix}-{}", graph.graph_id);
-                    notice.origin = Some(bridget_core::MessageOrigin::System);
-                    // Une annulation explicite (Stop / Esc humain ou bridget_graph_cancel)
-                    // reste consignée dans le journal sans réveiller le fil parent, pour
-                    // éviter toute collision avec le message suivant de l'utilisateur et
-                    // tout blocage dans la file interne T3. Les succès et vrais échecs
-                    // conservent leur réveil normal.
-                    notice.intent = graph_terminal_notice_intent(&graph.state);
-                    let outcome = super::native_delegation::send_as(
-                        &mut st,
-                        &graph.owner,
-                        &graph.owner_instance,
-                        &graph.graph_id,
-                        notice,
-                        graph.created_at,
-                        &mut controls,
-                    );
-                    if matches!(
-                        outcome,
-                        DaemonToWrapper::IdempotencyResult {
-                            issue: IdempotencyIssue::Accepted { .. }
-                                | IdempotencyIssue::OutcomeUnknown { .. },
-                            ..
-                        }
-                    ) {
-                        graph.notice_sent = true;
-                        dirty = true;
-                    }
-                }
+            if graph.state != "running"
+                && !land_pending
+                && !graph.notice_sent
+                && maybe_send_graph_terminal_notice(&mut st, &mut graph, &mut controls)
+            {
+                dirty = true;
             }
 
             if dirty {
@@ -9072,6 +9702,174 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     for job in launches {
         let state_bg = Arc::clone(state);
         match job {
+            GraphLaunchJob::StepGitJoin {
+                graph_id,
+                step_id,
+                launch_key,
+                repo_cwd,
+                upstream_commits,
+                root_origin,
+            } => {
+                let _ = thread::Builder::new()
+                    .name(format!("bridget-graph-join-{}", &step_id))
+                    .spawn(move || {
+                        let _key_guard = LaunchKeyGuard {
+                            state: Arc::clone(&state_bg),
+                            key: launch_key.clone(),
+                        };
+                        let merged_count = upstream_commits.len();
+                        let join_res = super::graph_git_train::execute_git_join(
+                            &repo_cwd,
+                            &graph_id,
+                            &step_id,
+                            &upstream_commits,
+                        );
+                        let mut st = state_bg.lock().recover_poison();
+                        st.graph_launching_steps.remove(&launch_key);
+                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                            && current.state == "running"
+                            && let Some(pos) =
+                                current.steps.iter().position(|s| s.step_id == step_id)
+                            && current.steps[pos].state == "waiting_dependencies"
+                            && current.steps[pos].joined_commit.is_none()
+                        {
+                            let now = unix_timestamp();
+                            match join_res {
+                                Ok(joined_sha) => {
+                                    current.steps[pos].origin_base_commit = root_origin;
+                                    current.steps[pos].joined_commit = Some(joined_sha.clone());
+                                    apply_commit_to_delegation(
+                                        &mut current.steps[pos].delegation,
+                                        Some(&joined_sha),
+                                    );
+                                    if current.steps[pos].git_join_only {
+                                        current.steps[pos].started_at = Some(now);
+                                        current.steps[pos].factual_summary = Some(json!({
+                                            "git": {
+                                                "head_commit": joined_sha,
+                                                "report_status": "ready",
+                                            },
+                                            "git_join": {
+                                                "merged_commits_count": merged_count,
+                                            }
+                                        }));
+                                        current.steps[pos].result_excerpt = Some(format!(
+                                            "Fusion Git deterministe (0 jeton) de {merged_count} branche{} -> {joined_sha}",
+                                            if merged_count > 1 { "s" } else { "" }
+                                        ));
+                                        let has_gate = current.steps[pos]
+                                            .convergence
+                                            .as_ref()
+                                            .is_some_and(|c| c.gate.is_some());
+                                        if let Some(cs_mut) =
+                                            current.steps[pos].convergence_state.as_mut()
+                                        {
+                                            cs_mut.last_producer_commit = Some(joined_sha.clone());
+                                            cs_mut.seen_commits.push(joined_sha);
+                                            cs_mut.phase = if has_gate {
+                                                "pending_gate".into()
+                                            } else {
+                                                "pending_verify".into()
+                                            };
+                                            current.steps[pos].state = "running".into();
+                                        } else {
+                                            current.steps[pos].state = "completed".into();
+                                            current.steps[pos].finished_at = Some(now);
+                                            let _ = propagate_graph_state(&mut current, now);
+                                        }
+                                    }
+                                }
+                                Err(err_msg) => {
+                                    current.steps[pos].state = "failed".into();
+                                    current.steps[pos].error = Some(err_msg);
+                                    current.steps[pos].started_at.get_or_insert(now);
+                                    current.steps[pos].finished_at = Some(now);
+                                    let _ = propagate_graph_state(&mut current, now);
+                                }
+                            }
+                            current.updated_at = now;
+                            persist_graph_with_pending_metrics(&st, &mut current, now);
+                        }
+                    });
+            }
+            GraphLaunchJob::PreVerifyGuards {
+                graph_id,
+                step_id,
+                launch_key,
+                input,
+            } => {
+                let _ = thread::Builder::new()
+                    .name(format!("bridget-graph-guards-{}", &step_id))
+                    .spawn(move || {
+                        let _key_guard = LaunchKeyGuard {
+                            state: Arc::clone(&state_bg),
+                            key: launch_key.clone(),
+                        };
+                        let report = crate::pre_verify_guards::evaluate_pre_verify_guards(
+                            &input.wt_path,
+                            input.base_ref.as_deref(),
+                            &input.commit_sha,
+                            &input.guards_cfg,
+                            &input.owned_paths,
+                        );
+                        let mut st = state_bg.lock().recover_poison();
+                        st.graph_launching_steps.remove(&launch_key);
+                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                            && let Some(pos) =
+                                current.steps.iter().position(|s| s.step_id == step_id)
+                            && current.steps[pos].state == "running"
+                            && current.steps[pos]
+                                .convergence_state
+                                .as_ref()
+                                .is_some_and(|cs| cs.phase == "launching_guards")
+                        {
+                            let now = unix_timestamp();
+                            if let Some(ref warn_msg) = report.infra_warning {
+                                if let Some(obj) = current.steps[pos]
+                                    .factual_summary
+                                    .as_mut()
+                                    .and_then(Value::as_object_mut)
+                                {
+                                    obj.insert("pre_verify_guards_warning".into(), json!(warn_msg));
+                                } else {
+                                    current.steps[pos].factual_summary =
+                                        Some(json!({ "pre_verify_guards_warning": warn_msg }));
+                                }
+                            }
+                            if report.passed {
+                                let has_gate = current.steps[pos]
+                                    .convergence
+                                    .as_ref()
+                                    .is_some_and(|c| c.gate.is_some());
+                                if let Some(cs_mut) =
+                                    current.steps[pos].convergence_state.as_mut()
+                                {
+                                    cs_mut.phase = if has_gate {
+                                        "pending_gate".into()
+                                    } else {
+                                        "pending_verify".into()
+                                    };
+                                }
+                            } else {
+                                apply_gate_result(
+                                    &mut current.steps[pos],
+                                    crate::deterministic_gate::GateExecOutput {
+                                        passed: false,
+                                        exit_code: Some(1),
+                                        timed_out: false,
+                                        duration_ms: report.duration_ms,
+                                        output_excerpt: report.format_feedback_for_producer(),
+                                        unavailable_reason: None,
+                                    },
+                                    now,
+                                );
+                            }
+                            let _ = propagate_graph_state(&mut current, now);
+                            current.updated_at = now;
+                            persist_graph_with_pending_metrics(&st, &mut current, now);
+                        }
+                    });
+            }
             GraphLaunchJob::StepStart {
                 graph: graph_snapshot,
                 idx,
@@ -10250,6 +11048,78 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         }
                     });
             }
+            GraphLaunchJob::GraphLand {
+                graph_id,
+                launch_key,
+                prepared,
+            } => {
+                let _ = thread::Builder::new()
+                    .name("bridget-graph-land".into())
+                    .spawn(move || {
+                        let _key_guard = LaunchKeyGuard {
+                            state: Arc::clone(&state_bg),
+                            key: launch_key.clone(),
+                        };
+                        let now_exec = unix_timestamp();
+                        let receipt = match prepared.repo_cwd_opt.as_deref() {
+                            Some(repo_cwd) => {
+                                let gate_argv_ref =
+                                    prepared.leaf_gate.as_ref().map(|(a, _)| a.as_slice());
+                                let gate_to =
+                                    prepared.leaf_gate.as_ref().map(|(_, t)| *t).unwrap_or(120);
+                                super::graph_git_train::execute_on_approve_land(
+                                    repo_cwd,
+                                    &graph_id,
+                                    &prepared.policy,
+                                    prepared.origin_base.as_deref(),
+                                    &prepared.leaf_commits,
+                                    gate_argv_ref,
+                                    gate_to,
+                                    now_exec,
+                                )
+                            }
+                            None => json!({
+                                "status": "skipped_remote_or_missing_cwd",
+                                "recorded_at": now_exec,
+                            }),
+                        };
+                        let mut land_controls = Vec::new();
+                        {
+                            let mut st = state_bg.lock().recover_poison();
+                            st.graph_launching_steps.remove(&launch_key);
+                            if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                            {
+                                let now_done = unix_timestamp();
+                                if current.land_receipt.is_none() {
+                                    current.land_receipt = Some(receipt);
+                                }
+                                if current.state != "running"
+                                    && current.on_complete_handoff.is_some()
+                                    && current.handoff_receipt.is_none()
+                                {
+                                    let _ = maybe_dispatch_graph_handoff(
+                                        &mut st,
+                                        &mut current,
+                                        now_done,
+                                        &mut land_controls,
+                                    );
+                                }
+                                if current.state != "running" && !current.notice_sent {
+                                    let _ = maybe_send_graph_terminal_notice(
+                                        &mut st,
+                                        &mut current,
+                                        &mut land_controls,
+                                    );
+                                }
+                                current.updated_at = now_done;
+                                persist_graph_with_pending_metrics(&st, &mut current, now_done);
+                            }
+                        }
+                        if !land_controls.is_empty() {
+                            let _ = execute_controls(land_controls);
+                        }
+                    });
+            }
         }
     }
 }
@@ -10284,6 +11154,8 @@ mod tests {
             urgent: None,
             deliverable: None,
             roadmap_ref: None,
+            tier: None,
+            pin: None,
             quota_fallback_authorized: None,
             resume_on_limit: None,
             agent_type: None,
@@ -10299,6 +11171,11 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: None,
+            tier: None,
+            pin: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             roadmap_ref: None,
@@ -10324,6 +11201,7 @@ mod tests {
                 sample_step("C", &["A"], "Lint + clippy"),
                 sample_step("A", &[], "Compilation initiale"),
             ],
+            on_approve_land: None,
         };
         let order = validate_and_order_graph(&req).expect("DAG valide");
         assert_eq!(order[0], "A");
@@ -10345,6 +11223,8 @@ mod tests {
             budget_usage: NativeGraphBudgetUsage::default(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: order,
@@ -10360,6 +11240,10 @@ mod tests {
                     when: s.when,
                     when_outcomes: s.when_outcomes,
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -10422,6 +11306,7 @@ mod tests {
                 sample_step("A", &["B"], "step A"),
                 sample_step("B", &["A"], "step B"),
             ],
+            on_approve_land: None,
         };
         let err = validate_and_order_graph(&cycle).unwrap_err();
         assert_eq!(err.0, "graph_cycle_detected");
@@ -10435,6 +11320,7 @@ mod tests {
             budget: None,
             on_complete_handoff: None,
             steps: vec![sample_step("A", &["Z"], "step A")],
+            on_approve_land: None,
         };
         let err = validate_and_order_graph(&unknown).unwrap_err();
         assert_eq!(err.0, "graph_invalid");
@@ -10456,6 +11342,8 @@ mod tests {
             budget_usage: NativeGraphBudgetUsage::default(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into(), "B".into(), "C".into(), "X".into()],
@@ -10469,6 +11357,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -10497,6 +11389,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -10525,6 +11421,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -10553,6 +11453,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -10621,6 +11525,8 @@ mod tests {
             budget_usage: NativeGraphBudgetUsage::default(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into()],
@@ -10662,6 +11568,7 @@ mod tests {
             gate: None,
             escalation: None,
             different_provider: false,
+            pre_verify: None,
         });
         let req = DelegateGraphRequest {
             request_id: "conv-bad-min".into(),
@@ -10672,6 +11579,7 @@ mod tests {
             budget: None,
             on_complete_handoff: None,
             steps: vec![bad],
+            on_approve_land: None,
         };
         assert_eq!(
             validate_and_order_graph(&req).unwrap_err().0,
@@ -10782,6 +11690,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -10795,6 +11707,7 @@ mod tests {
                 gate: None,
                 escalation: None,
                 different_provider: false,
+                pre_verify: None,
             }),
             convergence_state: Some(NativeGraphConvergenceState {
                 current_iteration: 1,
@@ -10835,6 +11748,8 @@ mod tests {
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -11004,6 +11919,8 @@ mod tests {
             budget_usage: NativeGraphBudgetUsage::default(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into(), "B".into(), "D".into()],
@@ -11017,6 +11934,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -11051,6 +11972,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -11145,6 +12070,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -11158,6 +12087,7 @@ mod tests {
                 gate,
                 escalation,
                 different_provider: true,
+                pre_verify: None,
             }),
             convergence_state: Some(NativeGraphConvergenceState {
                 current_iteration: 1,
@@ -11191,6 +12121,8 @@ mod tests {
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -11363,6 +12295,7 @@ mod tests {
             budget: None,
             on_complete_handoff: None,
             steps: vec![sample_step("A", &[], "plan A"), fb_step.clone()],
+            on_approve_land: None,
         };
         assert_eq!(
             validate_and_order_graph(&bad_cancel_req).unwrap_err().0,
@@ -11379,6 +12312,7 @@ mod tests {
             budget: None,
             on_complete_handoff: None,
             steps: vec![sample_step("A", &[], "plan A"), bad_cancelled],
+            on_approve_land: None,
         };
         assert_eq!(
             validate_and_order_graph(&bad_cancelled_req).unwrap_err().0,
@@ -11406,6 +12340,8 @@ mod tests {
             budget_usage: NativeGraphBudgetUsage::default(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into(), "B_repli".into(), "C_post_repli".into()],
@@ -11419,6 +12355,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -11458,6 +12398,8 @@ mod tests {
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
                     }),
                     map: None,
                     map_state: None,
@@ -11479,6 +12421,10 @@ mod tests {
                     when: GraphStepCondition::OnOutcome,
                     when_outcomes: vec!["stagnated".into()],
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -11507,6 +12453,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -11625,6 +12575,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: Some(GraphModelTier::Standard),
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: vec!["api_contract".into()],
             blackboard_reads_injected: 0,
@@ -11696,6 +12650,8 @@ mod tests {
             budget_usage: NativeGraphBudgetUsage::default(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["A".into(), "B_light".into()],
@@ -11710,6 +12666,10 @@ mod tests {
                     when: GraphStepCondition::OnOutcome,
                     when_outcomes: vec!["budget_exhausted".into()],
                     model_tier: Some(GraphModelTier::Light),
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: vec!["api_contract".into()],
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -11823,6 +12783,7 @@ mod tests {
             gate: None,
             escalation: None,
             different_provider: false,
+            pre_verify: None,
         });
         let req_both = DelegateGraphRequest {
             request_id: "map-conv-conflict".into(),
@@ -11833,6 +12794,7 @@ mod tests {
             budget: None,
             on_complete_handoff: None,
             steps: vec![both],
+            on_approve_land: None,
         };
         assert_eq!(
             validate_and_order_graph(&req_both).unwrap_err().0,
@@ -11857,6 +12819,7 @@ mod tests {
                 budget: None,
                 on_complete_handoff: None,
                 steps: vec![too_few],
+                on_approve_land: None,
             })
             .unwrap_err()
             .0,
@@ -11917,6 +12880,8 @@ mod tests {
             budget_usage: NativeGraphBudgetUsage::default(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec!["map_step".into(), "reduce_step".into()],
@@ -11930,6 +12895,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: Some(GraphModelTier::Light),
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -11958,6 +12927,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -12065,6 +13038,7 @@ mod tests {
                 budget: None,
                 on_complete_handoff: None,
                 steps: vec![shared_map],
+                on_approve_land: None,
             })
             .unwrap_err()
             .0,
@@ -12087,6 +13061,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -12103,6 +13081,7 @@ mod tests {
                 }),
                 escalation: Some(esc3),
                 different_provider: true,
+                pre_verify: None,
             }),
             convergence_state: Some(NativeGraphConvergenceState {
                 current_iteration: 2,
@@ -12143,6 +13122,8 @@ mod tests {
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -12340,6 +13321,8 @@ mod tests {
             },
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: std::collections::BTreeMap::from([(
                 "plan_verdict".into(),
                 NativeGraphBlackboardEntry {
@@ -12360,6 +13343,10 @@ mod tests {
                     when_outcomes: vec![],
                     pass_dependency_results: true,
                     model_tier: Some(bridget_transport::protocol::GraphModelTier::Standard),
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: vec![],
                     blackboard_writes: vec!["plan_verdict".into()],
                     blackboard_reads_injected: 0,
@@ -12373,6 +13360,7 @@ mod tests {
                         max_iterations: 3,
                         stop_on_stagnation: true,
                         different_provider: true,
+                        pre_verify: None,
                     }),
                     convergence_state: Some(NativeGraphConvergenceState {
                         current_iteration: 2,
@@ -12429,6 +13417,8 @@ mod tests {
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
                     }),
                     map: None,
                     map_state: None,
@@ -12450,6 +13440,10 @@ mod tests {
                     when_outcomes: vec![],
                     pass_dependency_results: true,
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: vec![],
                     blackboard_writes: vec![],
                     blackboard_reads_injected: 0,
@@ -12854,6 +13848,8 @@ mod tests {
             verifier_start_retries: 0,
             verifier_exhausted_families: Vec::new(),
             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             gate_transient_retries: 0,
         };
         let mut esc_auto = sample_auto("esc-t1");
@@ -12898,6 +13894,7 @@ mod tests {
             budget: None,
             on_complete_handoff: None,
             steps: vec![step],
+            on_approve_land: None,
         };
 
         // 1) Pré-validation statique à t=0 : agent_type interdit dans un graphe
@@ -12946,6 +13943,7 @@ mod tests {
             stop_on_stagnation: true,
             gate: None,
             escalation: None,
+            pre_verify: None,
         });
         assert_eq!(
             validate_and_order_graph(&mk_req("req-381-ver-bad", s_bad_ver))
@@ -12971,6 +13969,7 @@ mod tests {
             stop_on_stagnation: true,
             gate: None,
             escalation: None,
+            pre_verify: None,
         });
         assert!(validate_and_order_graph(&mk_req("req-381-ver-ok", s_ok_ver)).is_ok());
 
@@ -12985,6 +13984,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -13001,6 +14004,7 @@ mod tests {
                     timeout_secs: 60,
                 }),
                 escalation: None,
+                pre_verify: None,
             }),
             convergence_state: Some(NativeGraphConvergenceState {
                 current_iteration: 1,
@@ -13041,6 +14045,8 @@ mod tests {
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -13134,6 +14140,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -13150,6 +14160,7 @@ mod tests {
                     timeout_secs: 60,
                 }),
                 escalation: None,
+                pre_verify: None,
             }),
             convergence_state: Some(NativeGraphConvergenceState {
                 current_iteration: 2,
@@ -13191,6 +14202,8 @@ mod tests {
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -13304,6 +14317,8 @@ mod tests {
                 on_states: vec!["completed".into()],
             }),
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "failed".into(),
             topological_order: vec!["dev".into()],
@@ -13421,6 +14436,7 @@ mod tests {
             budget: None,
             on_complete_handoff: None,
             steps: vec![step_a.clone(), step_b.clone(), step_c.clone()],
+            on_approve_land: None,
         };
         let order = validate_and_order_graph(&req).expect("chaînage base_from_step valide");
         assert_eq!(order, vec!["vague3a", "vague3b", "vague3c"]);
@@ -13454,6 +14470,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -13648,6 +14668,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -13664,6 +14688,7 @@ mod tests {
                     timeout_secs: 180,
                 }),
                 escalation: None,
+                pre_verify: None,
             }),
             convergence_state: Some(NativeGraphConvergenceState {
                 current_iteration: 1,
@@ -13697,6 +14722,8 @@ mod tests {
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -13939,6 +14966,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -13957,6 +14988,7 @@ mod tests {
                     timeout_secs: 120,
                 }),
                 escalation: None,
+                pre_verify: None,
             }),
             convergence_state: Some(NativeGraphConvergenceState {
                 current_iteration: 1,
@@ -13990,6 +15022,8 @@ mod tests {
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
                             gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             state: "running".into(),
             task_id: Some("cb192ea4".into()),
@@ -14076,6 +15110,8 @@ mod tests {
             budget_usage: Default::default(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             attested_permissions: None,
             parent_thread: None,
             communication_project: None,
@@ -14230,6 +15266,8 @@ mod tests {
             budget_usage: NativeGraphBudgetUsage::default(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             blackboard: BTreeMap::new(),
             state: "running".into(),
             topological_order: vec![
@@ -14249,6 +15287,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14277,6 +15319,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14306,6 +15352,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14335,6 +15385,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14409,6 +15463,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -14448,6 +15506,8 @@ mod tests {
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
                 gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -14738,6 +15798,10 @@ mod tests {
                 error: None,
                 error_detail: None,
                 model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                 base_from_step: None,
                 origin_base_commit: None,
                 blackboard_reads: Vec::new(),
@@ -14751,6 +15815,7 @@ mod tests {
                     escalation: None,
                     gate: None,
                     different_provider: true,
+                    pre_verify: None,
                 }),
                 convergence_state: Some(NativeGraphConvergenceState {
                     current_iteration: 1,
@@ -14783,6 +15848,8 @@ mod tests {
                     verifier_start_retries: 0,
                     verifier_exhausted_families: Vec::new(),
                     gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
                     gate_transient_retries: 0,
                 }),
                 map: None,
@@ -14830,6 +15897,10 @@ mod tests {
                     error: None,
                     error_detail: None,
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     base_from_step: None,
                     origin_base_commit: None,
                     blackboard_reads: Vec::new(),
@@ -14851,6 +15922,8 @@ mod tests {
             canonical: Vec::new(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             created_at: 100,
             updated_at: 100,
         };
@@ -14999,6 +16072,10 @@ mod tests {
                 error: None,
                 error_detail: None,
                 model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                 base_from_step: None,
                 origin_base_commit: None,
                 blackboard_reads: Vec::new(),
@@ -15012,6 +16089,7 @@ mod tests {
                     escalation: None,
                     gate: None,
                     different_provider: true,
+                    pre_verify: None,
                 }),
                 convergence_state: Some(NativeGraphConvergenceState {
                     current_iteration: 2,
@@ -15044,6 +16122,8 @@ mod tests {
                     verifier_start_retries: 0,
                     verifier_exhausted_families: Vec::new(),
                     gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
                     gate_transient_retries: 0,
                 }),
                 map: None,
@@ -15067,6 +16147,10 @@ mod tests {
             error: None,
             error_detail: None,
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -15115,6 +16199,8 @@ mod tests {
             canonical: Vec::new(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             created_at: 100,
             updated_at: 100,
         };
@@ -15187,6 +16273,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -15225,6 +16315,8 @@ mod tests {
                         verifier_start_retries: 0,
                         verifier_exhausted_families: Vec::new(),
                         gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
                         gate_transient_retries: 0,
                     }),
                     map: None,
@@ -15247,6 +16339,10 @@ mod tests {
                     when: GraphStepCondition::AllSucceeded,
                     when_outcomes: Vec::new(),
                     model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -15275,6 +16371,8 @@ mod tests {
             canonical: Vec::new(),
             on_complete_handoff: None,
             handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
             created_at: 100,
             updated_at: 110,
         };
@@ -15447,6 +16545,10 @@ mod tests {
             when_outcomes: Vec::new(),
             pass_dependency_results: false,
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -15469,6 +16571,7 @@ mod tests {
                 escalation: None,
                 gate: None,
                 different_provider: true,
+                pre_verify: None,
             }),
             convergence_state: Some(NativeGraphConvergenceState {
                 current_iteration: 1,
@@ -15502,6 +16605,8 @@ mod tests {
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
                 gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -15654,6 +16759,10 @@ mod tests {
             when_outcomes: Vec::new(),
             pass_dependency_results: false,
             model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -15676,6 +16785,7 @@ mod tests {
                 stop_on_stagnation: true,
                 gate: None,
                 escalation: None,
+                pre_verify: None,
             }),
             convergence_state: Some(NativeGraphConvergenceState {
                 current_iteration: 2,
@@ -15709,6 +16819,8 @@ mod tests {
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
                 gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -15753,5 +16865,104 @@ mod tests {
         assert!(step.error.as_deref().unwrap_or("").starts_with("acp_permission_denied"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec326_graph_admission_rejects_parallel_owned_paths_overlap_and_accepts_git_join() {
+        let mk_del = |id: &str| {
+            let mut d = sample_auto("implement module");
+            d.request_id = id.into();
+            d.tier = Some(bridget_transport::protocol::CapabilityClass::A);
+            d.posture = Some(SpawnPosture::Development);
+            d.expected_base_commit = Some("a531c01fbc86be18d793bd70bea0ad462c443b97".into());
+            d.workspace = Some(WorkspaceRequest::Worktree {
+                base_ref: None,
+                branch: None,
+            });
+            d
+        };
+
+        // 1. Deux etapes paralleles avec owned_paths en chevauchement -> refus a 0 jeton.
+        let req_overlap = DelegateGraphRequest {
+            request_id: "g-overlap-326".into(),
+            title: None,
+            on_failure: GraphFailurePolicy::CancelGraph,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            on_complete_handoff: None,
+            on_approve_land: None,
+            roadmap_ref: None,
+            steps: vec![
+                bridget_transport::protocol::DelegateGraphStep {
+                    step_id: "branch_a".into(),
+                    depends_on: Vec::new(),
+                    base_from_step: None,
+                    when: GraphStepCondition::AllSucceeded,
+                    when_outcomes: Vec::new(),
+                    pass_dependency_results: true,
+                    model_tier: None,
+                    tier: Some(bridget_transport::protocol::CapabilityClass::B),
+                    pin: None,
+                    owned_paths: vec!["src/shared/*".into()],
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    blackboard_reads: Vec::new(),
+                    blackboard_writes: Vec::new(),
+                    delegation: mk_del("s1"),
+                    convergence: None,
+                    map: None,
+                    roadmap_ref: None,
+                },
+                bridget_transport::protocol::DelegateGraphStep {
+                    step_id: "branch_b".into(),
+                    depends_on: Vec::new(),
+                    base_from_step: None,
+                    when: GraphStepCondition::AllSucceeded,
+                    when_outcomes: Vec::new(),
+                    pass_dependency_results: true,
+                    model_tier: None,
+                    tier: Some(bridget_transport::protocol::CapabilityClass::B),
+                    pin: None,
+                    owned_paths: vec!["src/shared/*".into()],
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    blackboard_reads: Vec::new(),
+                    blackboard_writes: Vec::new(),
+                    delegation: mk_del("s2"),
+                    convergence: None,
+                    map: None,
+                    roadmap_ref: None,
+                },
+            ],
+        };
+        let (code, _) = validate_and_order_graph(&req_overlap).unwrap_err();
+        assert_eq!(code, "graph_owned_paths_overlap");
+
+        // 2. Deux etapes paralleles disjointes + etape git_join_only -> admission OK !
+        let mut req_ok = req_overlap;
+        req_ok.steps[0].owned_paths = vec!["src/mod_a/*".into()];
+        req_ok.steps[1].owned_paths = vec!["src/mod_b/*".into()];
+        req_ok.steps.push(bridget_transport::protocol::DelegateGraphStep {
+            step_id: "join_ab".into(),
+            depends_on: vec!["branch_a".into(), "branch_b".into()],
+            base_from_step: None,
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            model_tier: None,
+            tier: None,
+            pin: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: vec!["branch_a".into(), "branch_b".into()],
+            git_join_only: true,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            delegation: mk_del("s3"),
+            convergence: None,
+            map: None,
+            roadmap_ref: None,
+        });
+        let order = validate_and_order_graph(&req_ok).unwrap();
+        assert_eq!(order.last().map(String::as_str), Some("join_ab"));
     }
 }

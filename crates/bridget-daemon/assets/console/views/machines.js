@@ -1,4 +1,5 @@
 import { vendorLogoSvg } from "../logos.js";
+import { renderEntityBadge } from "./project_identity.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -636,7 +637,7 @@ function renderEnrollmentDock(selectedId, candidates, lang) {
 
 export function renderMachinesView(ctx) {
   const {
-    data, tsPeersData, selectedId, layer, lang, fleetLayout, fleetFullscreen,
+    data, tsPeersData, instanceSettings, selectedId, layer, lang, fleetLayout, fleetFullscreen,
     onSelectNode, onSetLayer, onSaveLayout, onResetLayout, onToggleFullscreen,
     onAddSsh, onAddServer, onEditSsh, onRepair, onCopyText,
     onDeployClient, onBatchUpdate, onRemoveMachine, onReloadRegistry,
@@ -731,7 +732,7 @@ export function renderMachinesView(ctx) {
 
   const batchBar = `<div class="batch-bar">
     <div class="batch-bar-meta">${outdatedAll.length > 0
-      ? `<strong>${outdatedAll.length} ${lang === "en" ? "CLI update(s) ready" : "mise(s) à jour CLI prête(s)"}</strong> ${lang === "en" ? "across online machines." : "sur les machines joignables."}`
+      ? `<strong>${outdatedAll.length} ${lang === "en" ? (outdatedAll.length > 1 ? "CLI updates ready" : "CLI update ready") : (outdatedAll.length > 1 ? "mises à jour CLI prêtes" : "mise à jour CLI prête")}</strong> ${lang === "en" ? "across online machines." : "sur les machines joignables."}`
       : (lang === "en" ? "All verifiable CLI tools are up to date." : "Tous les outils CLI vérifiables sont à jour.")}</div>
     <div class="batch-bar-actions">
       <button class="btn sm" type="button" id="reloadRegistryBtn" title="Recharger agents.json à chaud">↻ ${lang === "en" ? "Hot-reload registry" : "Recharger registre"}</button>
@@ -748,7 +749,7 @@ export function renderMachinesView(ctx) {
       ? `<span class="${m.disk.low_disk ? "u-err" : (m.disk.free_pct < 25 ? "u-warn" : "u-ok")}">${esc(fmtGb(m.disk.free_bytes))} (${m.disk.free_pct} %)</span>`
       : `<span class="u-muted">-</span>`;
     return `<tr class="clickable${m.machine_id === effectiveSel ? " is-row-sel" : ""}" data-tbl-node="${esc(m.machine_id)}">
-      <td><span class="dot ${m.reachable ? "ok" : "err"}" style="margin-right:7px"></span><strong>${esc(m.machine_id)}</strong></td>
+      <td><span class="dot ${m.reachable ? "ok" : "err"}" style="margin-right:7px"></span>${renderEntityBadge("machine", m.machine_id, instanceSettings)}</td>
       <td>${m.is_master ? (lang === "en" ? "Master" : "Maître") : (m.is_local ? "Local" : "Worker")} · <span class="u-muted">${esc(m.os || "-")}</span></td>
       <td>${diskCell}</td>
       <td>${inst} CLI${out > 0 ? ` · <span class="u-warn">${out} MàJ</span>` : ""}</td>

@@ -3063,6 +3063,17 @@ const COMPACT_DELEGATE_FIELDS: &[&str] = &[
     "brief",
 ];
 
+const COMPACT_DELEGATE_GRAPH_FIELDS: &[&str] = &[
+    "request_id",
+    "title",
+    "on_failure",
+    "notify_policy",
+    "budget",
+    "on_complete_handoff",
+    "roadmap_ref",
+    "steps",
+];
+
 fn truncate_compact_description(raw: &str, max_chars: usize) -> String {
     let first = raw
         .split_once(". ")
@@ -3221,6 +3232,12 @@ pub(crate) fn compact_discovery_tools(catalogue: Vec<Value>) -> Vec<Value> {
                     }
                 } else if name == "bridget_delegate" {
                     for &field in COMPACT_DELEGATE_FIELDS {
+                        if let Some(val) = src_props.get(field) {
+                            insert_prop(&mut props, field, val);
+                        }
+                    }
+                } else if name == "bridget_delegate_graph" {
+                    for &field in COMPACT_DELEGATE_GRAPH_FIELDS {
                         if let Some(val) = src_props.get(field) {
                             insert_prop(&mut props, field, val);
                         }

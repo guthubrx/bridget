@@ -109,10 +109,29 @@ impl ModelTier {
 
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "tier1" | "tier_1" | "elite" | "élite" => Some(Self::Tier1),
-            "2" | "tier2" | "tier_2" | "courant" | "standard" => Some(Self::Tier2),
-            "3" | "tier3" | "tier_3" | "eco" | "éco" | "batch" => Some(Self::Tier3),
+            "1" | "tier1" | "tier_1" | "s" | "frontier" | "elite" | "élite" => Some(Self::Tier1),
+            "2" | "tier2" | "tier_2" | "a" | "courant" | "standard" => Some(Self::Tier2),
+            "3" | "tier3" | "tier_3" | "b" | "c" | "light" | "micro" | "eco" | "éco" | "batch" => {
+                Some(Self::Tier3)
+            }
             _ => None,
+        }
+    }
+
+    pub(crate) fn from_capability_class(c: bridget_transport::protocol::CapabilityClass) -> Self {
+        match c {
+            bridget_transport::protocol::CapabilityClass::S => Self::Tier1,
+            bridget_transport::protocol::CapabilityClass::A => Self::Tier2,
+            bridget_transport::protocol::CapabilityClass::B
+            | bridget_transport::protocol::CapabilityClass::C => Self::Tier3,
+        }
+    }
+
+    pub(crate) fn to_capability_class(self) -> bridget_transport::protocol::CapabilityClass {
+        match self {
+            Self::Tier1 => bridget_transport::protocol::CapabilityClass::S,
+            Self::Tier2 => bridget_transport::protocol::CapabilityClass::A,
+            Self::Tier3 => bridget_transport::protocol::CapabilityClass::B,
         }
     }
 }
@@ -254,6 +273,13 @@ impl AccountArbitrageFile {
     }
 
     pub(crate) fn effective_tier(&self, model: &str) -> (ModelTier, bool) {
+        let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+        if from_file || !settings.classes.is_empty() {
+            let (cls, unclassified) = settings.classify_model(model);
+            if !unclassified {
+                return (ModelTier::from_capability_class(cls), true);
+            }
+        }
         if let Some(tier) = self.model_tiers.get(model).copied() {
             return (tier, true);
         }

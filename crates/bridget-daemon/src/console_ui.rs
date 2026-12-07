@@ -39,6 +39,7 @@ const BRIDGET_LOGO_SVG: &str = include_str!("../../../assets/branding/bridget-lo
 const VIEW_ACCOUNTS_JS: &str = include_str!("../assets/console/views/accounts.js");
 const VIEW_ACTIVITY_JS: &str = include_str!("../assets/console/views/activity.js");
 const VIEW_MACHINES_JS: &str = include_str!("../assets/console/views/machines.js");
+const VIEW_PROJECT_IDENTITY_JS: &str = include_str!("../assets/console/views/project_identity.js");
 const VIEW_SETTINGS_JS: &str = include_str!("../assets/console/views/settings.js");
 const VIEW_USAGE_JS: &str = include_str!("../assets/console/views/usage.js");
 const VIEW_USAGE_ANALYTICS_JS: &str = include_str!("../assets/console/views/usage_analytics.js");
@@ -102,16 +103,40 @@ pub(crate) struct ConsoleState {
     deploy_jobs: Arc<Mutex<HashMap<String, Arc<Mutex<crate::console_admin::DeployJob>>>>>,
     login_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<crate::console_login::LoginSession>>>>>,
     activity_override: Option<Arc<dyn crate::console_activity::ActivityBackend>>,
+    settings_path_override: Option<PathBuf>,
+    introspection_state_override: Option<PathBuf>,
+    introspection_db_override: Option<PathBuf>,
 }
 
 impl ConsoleState {
     pub(crate) fn registry_override_ref(&self) -> Option<PathBuf> {
         self.registry_override.clone()
     }
+    pub(crate) fn settings_path_override_ref(&self) -> Option<PathBuf> {
+        self.settings_path_override.clone()
+    }
+    pub(crate) fn introspection_state_override_ref(&self) -> Option<PathBuf> {
+        self.introspection_state_override.clone()
+    }
+    pub(crate) fn introspection_db_override_ref(&self) -> Option<PathBuf> {
+        self.introspection_db_override.clone()
+    }
     pub(crate) fn activity_backend_override(
         &self,
     ) -> Option<Arc<dyn crate::console_activity::ActivityBackend>> {
         self.activity_override.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn with_settings_paths(
+        mut self,
+        settings_path: PathBuf,
+        introspection_state: PathBuf,
+        introspection_db: Option<PathBuf>,
+    ) -> Self {
+        self.settings_path_override = Some(settings_path);
+        self.introspection_state_override = Some(introspection_state);
+        self.introspection_db_override = introspection_db;
+        self
     }
     #[cfg(test)]
     pub(crate) fn with_trusted_sso_origin(mut self, origin: impl Into<String>) -> Self {
@@ -986,6 +1011,19 @@ async fn route_machines_js(State(state): State<ConsoleState>, headers: HeaderMap
     .await
 }
 
+async fn route_project_identity_js(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        VIEW_PROJECT_IDENTITY_JS,
+    )
+    .await
+}
+
 async fn route_settings_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(
         state,
@@ -1408,6 +1446,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route("/assets/views/accounts.js", get(route_accounts_js))
         .route("/assets/views/activity.js", get(route_activity_js))
         .route("/assets/views/machines.js", get(route_machines_js))
+        .route(
+            "/assets/views/project_identity.js",
+            get(route_project_identity_js),
+        )
         .route("/assets/views/settings.js", get(route_settings_js))
         .route("/assets/views/usage.js", get(route_usage_js))
         .route("/assets/views/usage_analytics.js", get(route_usage_analytics_js))
@@ -1507,6 +1549,23 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route(
             "/api/settings",
             get(crate::console_admin::route_api_settings_get),
+        )
+        .route(
+            "/api/settings/instance",
+            get(crate::console_admin::route_api_settings_instance_get)
+                .post(crate::console_admin::route_api_settings_instance_post),
+        )
+        .route(
+            "/api/introspection/24h",
+            get(crate::console_admin::route_api_introspection_get),
+        )
+        .route(
+            "/api/introspection/run",
+            post(crate::console_admin::route_api_introspection_run),
+        )
+        .route(
+            "/api/introspection/action",
+            post(crate::console_admin::route_api_introspection_action),
         )
         .route(
             "/api/incidents",
@@ -1670,6 +1729,9 @@ pub(crate) fn new_console_state(
         deploy_jobs: Arc::new(Mutex::new(HashMap::new())),
         login_sessions: Arc::new(Mutex::new(HashMap::new())),
         activity_override: None,
+        settings_path_override: None,
+        introspection_state_override: None,
+        introspection_db_override: None,
     }
 }
 

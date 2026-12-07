@@ -5061,3 +5061,437 @@ pub(crate) async fn route_api_incidents_action(
         ),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Spec 326 : Configuration d'instance en cascade (~/.config/bridget/settings.json)
+//            et Observateur Quotidien 24 h (/api/settings/instance, /api/introspection/*)
+// ---------------------------------------------------------------------------
+
+fn resolve_console_settings_path(state: &ConsoleState) -> Result<PathBuf, String> {
+    if let Some(p) = state.settings_path_override_ref() {
+        return Ok(p);
+    }
+    #[cfg(test)]
+    if let Some(parent) = state.prefs_path_ref().parent() {
+        return Ok(parent.join("settings.json"));
+    }
+    crate::instance_settings::default_settings_path()
+}
+
+fn resolve_console_introspection_state_path(state: &ConsoleState) -> Result<PathBuf, String> {
+    if let Some(p) = state.introspection_state_override_ref() {
+        return Ok(p);
+    }
+    #[cfg(test)]
+    if let Some(parent) = state.prefs_path_ref().parent() {
+        return Ok(parent.join("introspection-state.json"));
+    }
+    crate::daily_introspector::default_introspection_state_path()
+}
+
+fn resolve_console_introspection_db_path(state: &ConsoleState) -> Option<PathBuf> {
+    if let Some(p) = state.introspection_db_override_ref() {
+        return Some(p);
+    }
+    #[cfg(test)]
+    {
+        return state
+            .prefs_path_ref()
+            .parent()
+            .map(|p| p.join("bridget.db"))
+            .filter(|p| p.exists());
+    }
+    #[cfg(not(test))]
+    {
+        crate::daily_introspector::default_daemon_db_path()
+    }
+}
+
+fn build_instance_settings_payload(
+    settings_path: &Path,
+    reg_path_opt: Option<&Path>,
+    db_path_opt: Option<&Path>,
+) -> Result<Value, String> {
+    let (settings, exists_on_disk) =
+        crate::instance_settings::load_settings_from_path(settings_path)?;
+    let mut discovered_pairs: Vec<(String, String)> = Vec::new();
+    let mut known_projects: BTreeSet<String> = BTreeSet::new();
+    let mut known_machines: BTreeSet<String> = BTreeSet::new();
+
+    let local_m = local_machine_name();
+    if !local_m.trim().is_empty() {
+        known_machines.insert(local_m);
+    }
+    for k in settings.projects.keys() {
+        known_projects.insert(k.clone());
+    }
+    for k in settings.project_identities.keys() {
+        known_projects.insert(k.clone());
+    }
+    for k in settings.machine_identities.keys() {
+        known_machines.insert(k.clone());
+    }
+
+    if let Some(reg_path) = reg_path_opt
+        && let Ok(raw) = crate::registry::read_private_registry(reg_path)
+        && let Ok(reg_file) = serde_json::from_str::<crate::registry::AgentRegistryFile>(&raw)
+    {
+        for mid in reg_file.machines.keys() {
+            if !mid.trim().is_empty() {
+                known_machines.insert(mid.trim().to_string());
+            }
+        }
+        for def in reg_file.agents.values() {
+            let eng = if def.command.contains("claude") {
+                "claude"
+            } else if def.command.contains("codex") {
+                "codex"
+            } else if def.command.contains("agy") || def.command.contains("antigravity") {
+                "antigravity"
+            } else if def.command.contains("cursor") {
+                "cursor"
+            } else {
+                def.command.as_str()
+            };
+            for model_name in def.capabilities.models.keys() {
+                if !model_name.trim().is_empty() {
+                    discovered_pairs.push((eng.to_string(), model_name.clone()));
+                }
+            }
+        }
+        if let Some(obj) = reg_file.project_preferences.as_object() {
+            for k in obj.keys() {
+                if !k.trim().is_empty() {
+                    known_projects.insert(k.trim().to_string());
+                }
+            }
+        }
+        if let Some(rp) = reg_file.routing_policy {
+            for mid in rp.machine_policies.keys() {
+                if !mid.trim().is_empty() {
+                    known_machines.insert(mid.trim().to_string());
+                }
+            }
+            let mut conn_engine: BTreeMap<String, String> = BTreeMap::new();
+            for c in &rp.connections {
+                if !c.machine_id.trim().is_empty() {
+                    known_machines.insert(c.machine_id.trim().to_string());
+                }
+                conn_engine.insert(c.connection_id.clone(), c.engine.clone());
+            }
+            for (cid, models) in &rp.model_catalog {
+                let eng = conn_engine
+                    .get(cid)
+                    .cloned()
+                    .unwrap_or_else(|| "discovered".to_string());
+                for m in models {
+                    discovered_pairs.push((eng.clone(), m.model.clone()));
+                }
+            }
+        }
+    }
+
+    // Ajouter les modeles deja references dans settings.classes s'ils ne sont pas encore dans le catalogue local.
+    let seen_models: BTreeSet<String> = discovered_pairs
+        .iter()
+        .map(|(_, m)| m.trim().to_ascii_lowercase())
+        .collect();
+    for list in settings.classes.values() {
+        for m in list {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !seen_models.contains(&trimmed.to_ascii_lowercase()) {
+                discovered_pairs.push(("configured".to_string(), trimmed.to_string()));
+            }
+        }
+    }
+
+    // Completer les projets connus depuis bridget.db en lecture seule si disponible.
+    if let Some(db_path) = db_path_opt
+        && db_path.is_file()
+        && let Ok(conn) = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    {
+        let _ = conn.busy_timeout(Duration::from_millis(400));
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT project_id FROM native_tasks WHERE project_id IS NOT NULL AND project_id != '' LIMIT 64",
+        ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for p in rows.flatten() {
+                let clean = p.trim();
+                if !clean.is_empty() {
+                    known_projects.insert(clean.to_string());
+                }
+            }
+        }
+    }
+
+    let discovered_models = settings.build_discovered_catalog(&discovered_pairs);
+    let resolved_global =
+        crate::instance_settings::serialize_resolved_for_api(&settings.resolve_for_project(None));
+    let mut resolved_projects: BTreeMap<String, Value> = BTreeMap::new();
+    for proj in &known_projects {
+        resolved_projects.insert(
+            proj.clone(),
+            crate::instance_settings::serialize_resolved_for_api(
+                &settings.resolve_for_project(Some(proj)),
+            ),
+        );
+    }
+
+    Ok(json!({
+        "status": "ok",
+        "path": settings_path.to_string_lossy(),
+        "exists_on_disk": exists_on_disk,
+        "settings": settings,
+        "discovered_models": discovered_models,
+        "known_projects": known_projects.into_iter().collect::<Vec<_>>(),
+        "known_machines": known_machines.into_iter().collect::<Vec<_>>(),
+        "resolved_global": resolved_global,
+        "resolved_projects": resolved_projects,
+    }))
+}
+
+pub(crate) async fn route_api_settings_instance_get(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let settings_path = match resolve_console_settings_path(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_path_unavailable",
+                &e,
+                &format!("Refusé : {e}"),
+            );
+        }
+    };
+    let reg_path = resolve_target_registry(&state).ok();
+    let db_path = resolve_console_introspection_db_path(&state);
+    let res = tokio::task::spawn_blocking(move || {
+        build_instance_settings_payload(&settings_path, reg_path.as_deref(), db_path.as_deref())
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "instance_settings_read_failed",
+            &e,
+            &format!("Refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "instance_settings_join_error",
+            &e.to_string(),
+            "Lecture des paramètres interrompue",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_settings_instance_post(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let settings_path = match resolve_console_settings_path(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_path_unavailable",
+                &e,
+                &format!("Refusé : {e}"),
+            );
+        }
+    };
+    let reg_path = resolve_target_registry(&state).ok();
+    let db_path = resolve_console_introspection_db_path(&state);
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let _ = crate::instance_settings::mutate_settings_section_at_path(&settings_path, &body)?;
+        build_instance_settings_payload(&settings_path, reg_path.as_deref(), db_path.as_deref())
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_instance_settings",
+            &e,
+            &format!("Refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "instance_settings_join_error",
+            &e.to_string(),
+            "Enregistrement des paramètres interrompu",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_introspection_get(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    handle_introspection_report(state, headers, false).await
+}
+
+pub(crate) async fn route_api_introspection_run(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    handle_introspection_report(state, headers, true).await
+}
+
+async fn handle_introspection_report(
+    state: ConsoleState,
+    headers: HeaderMap,
+    is_mutation: bool,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, is_mutation) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let settings_path = match resolve_console_settings_path(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_path_unavailable",
+                &e,
+                &format!("Refusé : {e}"),
+            );
+        }
+    };
+    let state_path = match resolve_console_introspection_state_path(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "introspection_path_unavailable",
+                &e,
+                &format!("Refusé : {e}"),
+            );
+        }
+    };
+    let db_path = resolve_console_introspection_db_path(&state);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (settings, _) = crate::instance_settings::load_settings_from_path(&settings_path)?;
+        let persisted = crate::daily_introspector::load_introspection_state(&state_path);
+        let report = crate::daily_introspector::analyze_last_24h(
+            db_path.as_deref(),
+            &settings,
+            &persisted,
+            now,
+        );
+        Ok(json!(report))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "introspection_failed",
+            &e,
+            &format!("Refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "introspection_join_error",
+            &e.to_string(),
+            "Analyse 24 h interrompue",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct IntrospectionActionPayload {
+    pub suggestion_id: String,
+    pub action: String,
+}
+
+pub(crate) async fn route_api_introspection_action(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<IntrospectionActionPayload>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let settings_path = match resolve_console_settings_path(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_path_unavailable",
+                &e,
+                &format!("Refusé : {e}"),
+            );
+        }
+    };
+    let state_path = match resolve_console_introspection_state_path(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "introspection_path_unavailable",
+                &e,
+                &format!("Refusé : {e}"),
+            );
+        }
+    };
+    let db_path = resolve_console_introspection_db_path(&state);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let report = crate::daily_introspector::apply_introspection_action(
+            &settings_path,
+            &state_path,
+            db_path.as_deref(),
+            &req.suggestion_id,
+            &req.action,
+            now,
+        )?;
+        Ok(json!(report))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e))
+            if e.starts_with("revert_conflict_manual_edit")
+                || e.starts_with("revert_refused_manual_edit") =>
+        {
+            error_response(
+                StatusCode::CONFLICT,
+                "revert_conflict_manual_edit",
+                &e,
+                "Conflit : ce réglage a été modifié manuellement depuis son application ; votre choix plus récent est conservé.",
+            )
+        }
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "introspection_action_failed",
+            &e,
+            &format!("Refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "introspection_join_error",
+            &e.to_string(),
+            "Action Observateur interrompue",
+        ),
+    }
+}

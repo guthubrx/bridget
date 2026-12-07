@@ -767,11 +767,12 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_ACCOUNTS_JS.lines().count()
         + VIEW_ACTIVITY_JS.lines().count()
         + VIEW_MACHINES_JS.lines().count()
+        + VIEW_PROJECT_IDENTITY_JS.lines().count()
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 9500,
-        "budget UI dépassé : {ui_lines} lignes (max 9500 incluant Modèle B v5, enrôlement inline, activité graphes, Incidents, Spec 324 Pont Kairn et Spec 325 Coûts/Jetons)"
+        ui_lines <= 10_200,
+        "budget UI dépassé : {ui_lines} lignes (max 10200 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons et Spec 326 Paramètres rail + Identité 18 couleurs + Observateur 24 h)"
     );
 }
 
@@ -1814,6 +1815,176 @@ async fn spec450_trusted_sso_origin_rehydrates_session_and_rejects_unauthenticat
     )
     .await;
     assert_eq!(ok_orig.status, 200, "{}", ok_orig.body);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spec326_settings_and_project_identity_have_zero_inline_styles_and_zero_rest_counters() {
+    assert!(
+        !VIEW_SETTINGS_JS.contains("style=\""),
+        "VIEW_SETTINGS_JS ne doit contenir aucun attribut style inline"
+    );
+    assert!(
+        !VIEW_PROJECT_IDENTITY_JS.contains("style=\""),
+        "VIEW_PROJECT_IDENTITY_JS ne doit contenir aucun attribut style inline"
+    );
+    for id in ["countFleet", "countActivity", "countUsage", "countActions"] {
+        let needle = format!("class=\"nav-count hidden\" id=\"{id}\"></span>");
+        assert!(
+            INDEX_HTML.contains(&needle),
+            "le compteur {id} doit etre masque et vide au repos dans index.html"
+        );
+    }
+}
+
+#[tokio::test]
+async fn spec326_instance_settings_and_introspection_routes_require_auth_and_roundtrip() {
+    let dir = temp_private_dir("spec326");
+    let prefs = dir.join("ui-prefs.json");
+    let reg = dir.join("agents.json");
+    write_private_registry(&reg, true);
+
+    let (port, launch_token, state) =
+        spawn_test_server(Some(reg.clone()), Some(reg), prefs, Duration::from_secs(60)).await;
+
+    // 1. Toute route Spec 326 sans authentification renvoie 401/403.
+    for (method, path, body) in [
+        ("GET", "/api/settings/instance", None),
+        (
+            "POST",
+            "/api/settings/instance",
+            Some(r#"{"section":"appearance","scope":"global","patch":{}}"#),
+        ),
+        ("GET", "/api/introspection/24h", None),
+        ("POST", "/api/introspection/run", Some("{}")),
+        (
+            "POST",
+            "/api/introspection/action",
+            Some(r#"{"suggestion_id":"s1","action":"ignore"}"#),
+        ),
+    ] {
+        let r = raw_http(port, method, path, &[], body).await;
+        assert!(
+            matches!(r.status, 401 | 403),
+            "{method} {path} sans auth a renvoye {}",
+            r.status
+        );
+    }
+
+    // 2. Asset project_identity.js servi proprement.
+    let asset = raw_http(port, "GET", "/assets/views/project_identity.js", &[], None).await;
+    assert_eq!(asset.status, 200);
+    assert!(asset.body.contains("renderEntityBadge"));
+
+    // 3. Echange du jeton de lancement puis lecture initiale (defauts neutres).
+    let boot = raw_http(port, "GET", &format!("/?token={launch_token}"), &[], None).await;
+    assert_eq!(boot.status, 303);
+    let cookie = format!("bridget_console_sid_{port}={}", state.session_id);
+    let origin = format!("http://127.0.0.1:{port}");
+    let auth_get = [
+        ("cookie", cookie.as_str()),
+        ("x-bridget-token", state.client_token.as_str()),
+    ];
+    let auth_post = [
+        ("cookie", cookie.as_str()),
+        ("x-bridget-token", state.client_token.as_str()),
+        ("origin", origin.as_str()),
+    ];
+
+    let g0 = raw_http(port, "GET", "/api/settings/instance", &auth_get, None).await;
+    assert_eq!(g0.status, 200, "{}", g0.body);
+    let j0: Value = serde_json::from_str(&g0.body).unwrap();
+    assert_eq!(j0["exists_on_disk"], false);
+    assert_eq!(j0["resolved_global"]["effective"]["default_resume_on_limit"], false);
+
+    // 4. Sauvegarde identite visuelle + surcharge projet parix + reset cle individuelle.
+    let p_app = raw_http(
+        port,
+        "POST",
+        "/api/settings/instance",
+        &auth_post,
+        Some(
+            &json!({
+                "section": "appearance",
+                "scope": "global",
+                "patch": {
+                    "console_accent_color": "emerald",
+                    "project_identities": {
+                        "parix": { "color": "amber", "icon": "cube", "label": "Parix 3D" }
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(p_app.status, 200, "{}", p_app.body);
+
+    let p_proj = raw_http(
+        port,
+        "POST",
+        "/api/settings/instance",
+        &auth_post,
+        Some(
+            &json!({
+                "section": "quotas_cache",
+                "scope": "project:parix",
+                "patch": {
+                    "default_producer_class": "S"
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(p_proj.status, 200, "{}", p_proj.body);
+    let j_proj: Value = serde_json::from_str(&p_proj.body).unwrap();
+    assert_eq!(j_proj["exists_on_disk"], true);
+    assert_eq!(
+        j_proj["resolved_projects"]["parix"]["effective"]["default_producer_class"],
+        "S"
+    );
+    assert_eq!(
+        j_proj["resolved_projects"]["parix"]["sources"]["default_producer_class"],
+        "project"
+    );
+
+    let p_rst = raw_http(
+        port,
+        "POST",
+        "/api/settings/instance",
+        &auth_post,
+        Some(
+            &json!({
+                "section": "quotas_cache",
+                "scope": "project:parix",
+                "patch": {},
+                "reset_keys": ["default_producer_class"]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(p_rst.status, 200, "{}", p_rst.body);
+    let j_rst: Value = serde_json::from_str(&p_rst.body).unwrap();
+    assert_eq!(
+        j_rst["resolved_projects"]["parix"]["effective"]["default_producer_class"],
+        "A"
+    );
+    assert_eq!(
+        j_rst["resolved_projects"]["parix"]["sources"]["default_producer_class"],
+        "default"
+    );
+
+    // 5. Observateur 24 h : 0 suggestion au repos.
+    let i_get = raw_http(port, "GET", "/api/introspection/24h", &auth_get, None).await;
+    assert_eq!(i_get.status, 200, "{}", i_get.body);
+    let i_json: Value = serde_json::from_str(&i_get.body).unwrap();
+    assert_eq!(i_json["suggestions"].as_array().unwrap().len(), 0);
+
+    let i_run = raw_http(port, "POST", "/api/introspection/run", &auth_post, Some("{}")).await;
+    assert_eq!(i_run.status, 200, "{}", i_run.body);
 
     let _ = fs::remove_dir_all(&dir);
 }
