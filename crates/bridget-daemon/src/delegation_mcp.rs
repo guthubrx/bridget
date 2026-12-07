@@ -2836,7 +2836,89 @@ fn execute_with_proof(
         // une coupure. Conserver cette incertitude sans les rejouer ici.
         connection.send_then_wait(&message)
     } else {
-        connection.exchange(&message)
+        let mut response = connection.exchange(&message);
+        if matches!(&message, WrapperToDaemon::NativeDelegationT3 { .. }) {
+            #[cfg(not(test))]
+            const T3_READ_RELINK_BACKOFFS: &[Duration] = &[
+                Duration::from_millis(400),
+                Duration::from_millis(900),
+                Duration::from_millis(1800),
+            ];
+            #[cfg(test)]
+            const T3_READ_RELINK_BACKOFFS: &[Duration] = &[
+                Duration::from_millis(10),
+                Duration::from_millis(15),
+                Duration::from_millis(20),
+            ];
+            for delay in T3_READ_RELINK_BACKOFFS {
+                let transient_origin_relink = matches!(
+                    &response,
+                    Ok(DaemonToWrapper::NativeDelegationResult { result })
+                        if result["status"] == "refused"
+                            && result["code"] == "permission_attestation_unavailable"
+                            && matches!(
+                                result["detail"]["cause"].as_str(),
+                                Some("origin_binding_unavailable" | "origin_worker_unavailable")
+                            )
+                );
+                if !transient_origin_relink {
+                    break;
+                }
+                crate::mcp::sleep_interruptible_mcp(*delay)?;
+                let mut retry_conn = registered_connection(
+                    &identity.name,
+                    &identity.instance_id,
+                    socket,
+                )
+                .map_err(|e| pre_dispatch_failure(e, "raccordement de cette session", args))?;
+                if matches!(
+                    &message,
+                    WrapperToDaemon::NativeDelegationT3 {
+                        request: NativeDelegationRequest::Specialists { .. },
+                        ..
+                    }
+                ) {
+                    let cap = bridget_transport::protocol::ClientCapability::SpecialistsV1;
+                    match retry_conn.exchange(&WrapperToDaemon::ClientHello {
+                        contract_version: bridget_transport::protocol::CLIENT_CONTRACT_VERSION,
+                        issuer_scope: crate::communication::issuer_scope(
+                            "bridget-specialists-agent",
+                        ),
+                        capabilities: vec![cap],
+                    })? {
+                        DaemonToWrapper::ClientWelcome { capabilities, .. }
+                            if capabilities.contains(&cap) => {}
+                        _ => break,
+                    }
+                }
+                if commit_file {
+                    retry_conn.set_deadline(
+                        Instant::now() + Duration::from_secs(125) + attestation_budget,
+                    );
+                } else if let WrapperToDaemon::NativeDelegationT3 {
+                    request: NativeDelegationRequest::Wait { wait_timeout, .. },
+                    ..
+                } = &message
+                {
+                    let wait =
+                        Duration::from_secs(wait_timeout.unwrap_or(WAIT_TIMEOUT_DEFAULT_SECS));
+                    retry_conn.set_deadline(
+                        Instant::now()
+                            + crate::communication::client::DAEMON_BUDGET
+                            + attestation_budget
+                            + wait,
+                    );
+                } else {
+                    retry_conn.set_deadline(
+                        Instant::now()
+                            + crate::communication::client::DAEMON_BUDGET
+                            + attestation_budget,
+                    );
+                }
+                response = retry_conn.exchange(&message);
+            }
+        }
+        response
     }.map_err(|error| match error {
         ClientError::Technical { code: code @ ("daemon_unreachable" | "outcome_unknown"), message } => {
             let recovery = if let Some((task_id, request_id)) = &continuation {

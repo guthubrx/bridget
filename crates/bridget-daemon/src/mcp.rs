@@ -817,13 +817,30 @@ fn caller_scope_refusal_message(result: &Value) -> String {
         return json!({"status":"refused","code":code,"stage":"caller_scope","verification":verification,
             "cause":result["detail"]["cause"],"scope":"this_attestation",
             "message":"Le lien de preuve ou le rattachement de la session d'origine est temporairement indisponible pour ce contrôle (par exemple pendant une reconnexion ou un redémarrage) ; aucun changement de droits n'est établi.",
-            "recovery":"Faire vérifier le worker source et sa connexion. Conserver request_id, task_id connu et enveloppe : une admission antérieure peut exister. Après le retour natif du lien, vérifier la même admission ; ne créer ni clé ni mission de remplacement. bridget_session est une lecture et ne répare pas une connexion.",
+            "recovery":"Pour une lecture seule (bridget_task_status), attendre quelques secondes la fin de reconnexion du fil ou du worker source puis relire le même task_id (aucun signalement requis si cette relecture aboutit). Sinon, faire vérifier le worker source et sa connexion. Conserver request_id, task_id connu et enveloppe : une admission antérieure peut exister. Après le retour natif du lien, vérifier la même admission ; ne créer ni clé ni mission de remplacement. bridget_session est une lecture locale et ne répare pas une connexion.",
             "human_action":"Si le lien ne revient pas dans le périmètre autorisé, demander au responsable le contrôle du worker source. Les autres travaux autorisés suivent leur propre état."}).to_string();
     }
     json!({"status":"refused","code":code,"stage":"caller_scope","verification":verification,
         "message":"Le contrôle préalable des droits de l’appelant n’a pas été attesté. L’opération demandée n’a pas été envoyée par cet appel.",
         "recovery":"Vérifiez le rattachement natif et la preuve de la session appelante. Une attestation antérieure ou le succès d’un autre appel ne prouve pas celui-ci. Pour une lecture, conservez le même task_id ; ne recréez aucune mission. Si la cause reste inconnue après un contrôle natif, transmettez ce code, cette étape et la vérification manquante au responsable sans répéter les essais.",
         "human_action":"Si le responsable ne peut pas rétablir la preuve dans son périmètre, demandez à l’utilisateur de rétablir le rattachement de sa session. Ne changez ni identité, ni canal, ni permissions pour contourner le refus."}).to_string()
+}
+
+#[cfg(not(test))]
+const TASK_WAIT_RECHECK_BACKOFF: Duration = Duration::from_millis(2200);
+#[cfg(test)]
+const TASK_WAIT_RECHECK_BACKOFF: Duration = Duration::from_millis(15);
+
+pub(crate) fn sleep_interruptible_mcp(total: Duration) -> Result<(), ToolError> {
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        check_tool_call(None)?;
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
+    }
 }
 
 // O(k), k <= 16 tâches : une seule relecture native, jamais une remise.
@@ -850,6 +867,9 @@ fn execute_tool_at_with_identity(
     // récupération ne doit survivre à cette interruption.
     check_tool_call(None)?;
     let initial_wait_secs = crate::delegation_mcp::parse_wait_timeout(arguments)?;
+    // Laisser un court redémarrage du daemon s'achever avant de consommer
+    // l'unique relecture autorisée par le contrat196.
+    sleep_interruptible_mcp(TASK_WAIT_RECHECK_BACKOFF)?;
     let mut recheck = arguments.clone();
     recheck.insert("wait_timeout".into(), json!(1));
     match execute_tool_at_with_identity_once(identity, name, &recheck, socket) {

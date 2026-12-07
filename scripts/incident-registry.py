@@ -247,6 +247,29 @@ def report_incident(
                     "incident": _row_to_dict(existing_event),
                 }
 
+        # Pression disque a palier constant (disk:<mount>:<tier>) : l'occupation disque
+        # d'un serveur depend avant tout des donnees projets de l'hote et non du binaire
+        # Bridget. Si ce meme palier de 5 % a deja ete traite (resolved ou dismissed) au
+        # cours des dernieres 24 h sur un build precedent, un nouveau deploiement Bridget
+        # ne doit pas rouvrir une fausse regression logicielle. Tout franchissement du
+        # palier superieur (+5 %, ex. disk:/:95) porte une nouvelle signature et reveille
+        # immediatement le mainteneur.
+        if row is None and sig.startswith("disk:"):
+            recent_disk = con.execute(
+                "SELECT * FROM incidents "
+                "WHERE signature = ? AND build_id != ? AND status IN ('resolved', 'dismissed') "
+                "AND updated_at >= ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (sig, bid, ts - 24 * 3600),
+            ).fetchone()
+            if recent_disk is not None:
+                return {
+                    "action": "suppressed_host_disk_cooldown",
+                    "should_wake": False,
+                    "reason": f"disk_tier_already_{recent_disk['status']}_within_24h",
+                    "incident": _row_to_dict(recent_disk),
+                }
+
         # Si cette signature est deja activement prise en charge (in_progress avec bail
         # encore valide) sur un build anterieur, le deploiement d'un nouveau build sans
         # lien (ex. pression disque toujours en attente d'arbitrage humain) ne doit pas
