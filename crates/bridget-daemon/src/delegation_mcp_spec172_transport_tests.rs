@@ -301,3 +301,161 @@ fn spec172_sonde_en_panne_ne_devient_pas_unsupported() {
         );
     }
 }
+
+#[test]
+fn t3_read_status_recovers_from_transient_origin_binding_or_worker_relink() {
+    let socket = crate::mcp_identity::mock_socket("t3-read-origin-relink");
+    let listener = UnixListener::bind(&socket).unwrap();
+    crate::mcp_identity::mock_private_identity(&socket, "owner", "instance");
+    let backend = std::thread::spawn(move || {
+        for attempt in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["type"],
+                "RegisterAuxiliary"
+            );
+            writeln!(
+                stream,
+                "{}",
+                json!({"type":"Registered","agent_id":"owner","credential":null})
+            )
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["type"], "NativeDelegationT3");
+            assert_eq!(request["request"]["operation"], "status");
+            let payload = match attempt {
+                0 => json!({
+                    "status": "refused",
+                    "code": "permission_attestation_unavailable",
+                    "detail": {
+                        "cause": "origin_binding_unavailable",
+                        "verification": "origin_session_reattest"
+                    }
+                }),
+                1 => json!({
+                    "status": "refused",
+                    "code": "permission_attestation_unavailable",
+                    "detail": {
+                        "cause": "origin_worker_unavailable",
+                        "verification": "origin_session_reattest"
+                    }
+                }),
+                _ => json!({"task_id":"task-555","status":"result_available","result":"ok"}),
+            };
+            writeln!(
+                stream,
+                "{}",
+                json!({"type":"NativeDelegationResult","result":payload})
+            )
+            .unwrap();
+        }
+    });
+    let identity = ResolvedIdentity {
+        name: "owner".into(),
+        instance_id: "instance".into(),
+        delegated_origin: None,
+    };
+    let proof = bridget_transport::protocol::NativePermissionProof {
+        endpoint: "http://127.0.0.1:12345/mcp".into(),
+        authorization: bridget_transport::protocol::IdentityCredential::new(format!(
+            "Bearer {}",
+            "a".repeat(43)
+        )),
+    };
+    let result = execute_with_proof(
+        &identity,
+        "bridget_task_status",
+        &json!({"task_id":"task-555"}),
+        &socket,
+        Some(proof),
+    )
+    .expect("la lecture T3 doit absorber le raccordement transitoire du fil/worker");
+    backend.join().unwrap();
+    let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    assert_eq!(result["task_id"], "task-555");
+    assert_eq!(result["status"], "result_available");
+}
+
+#[test]
+fn t3_mutation_cancel_never_retries_on_origin_binding_unavailable() {
+    let socket = crate::mcp_identity::mock_socket("t3-mutation-no-relink-retry");
+    let listener = UnixListener::bind(&socket).unwrap();
+    crate::mcp_identity::mock_private_identity(&socket, "owner", "instance");
+    let backend = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writeln!(
+            stream,
+            "{}",
+            json!({"type":"Registered","agent_id":"owner","credential":null})
+        )
+        .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["type"], "NativeDelegationT3");
+        assert_eq!(request["request"]["operation"], "cancel");
+        writeln!(
+            stream,
+            "{}",
+            json!({
+                "type": "NativeDelegationResult",
+                "result": {
+                    "status": "refused",
+                    "code": "permission_attestation_unavailable",
+                    "detail": {
+                        "cause": "origin_binding_unavailable",
+                        "verification": "origin_session_reattest"
+                    }
+                }
+            })
+        )
+        .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    });
+    let identity = ResolvedIdentity {
+        name: "owner".into(),
+        instance_id: "instance".into(),
+        delegated_origin: None,
+    };
+    let proof = bridget_transport::protocol::NativePermissionProof {
+        endpoint: "http://127.0.0.1:12345/mcp".into(),
+        authorization: bridget_transport::protocol::IdentityCredential::new(format!(
+            "Bearer {}",
+            "a".repeat(43)
+        )),
+    };
+    let result = execute_with_proof(
+        &identity,
+        "bridget_task_cancel",
+        &json!({"task_id":"task-555"}),
+        &socket,
+        Some(proof),
+    );
+    backend.join().unwrap();
+    let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    assert!(matches!(
+        result,
+        Err(ClientError::Technical {
+            code: "native_delegation_refused",
+            message
+        }) if message.contains("origin_binding_unavailable")
+    ));
+}

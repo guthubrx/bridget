@@ -236,6 +236,75 @@ class IncidentRegistryTests(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_resolved_disk_tier_suppresses_false_regression_within_24h_but_wakes_on_higher_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "incidents.db"
+            con = reg.connect_db(db)
+            try:
+                now = 1_796_640_000
+                r1 = reg.report_incident(
+                    con,
+                    signature="disk:/:90",
+                    build_id="b70093ca3590",
+                    title="Pression disque / (92.1%)",
+                    summary="92.1% utilise",
+                    severity="urgent",
+                    reporter="incident-sentinel",
+                    now=now,
+                )
+                self.assertTrue(r1["should_wake"])
+                inc_id = r1["incident"]["incident_id"]
+                reg.resolve_incident(
+                    con,
+                    inc_id,
+                    resolved_build_id="457-fix",
+                    note="Caches Bridget purges; 538 Gio occupes par parix-* signales a Francois",
+                    now=now + 120,
+                )
+
+                # Nouveau build deploye 1 h plus tard avec le meme palier disk:/:90 : zero spam.
+                r2 = reg.report_incident(
+                    con,
+                    signature="disk:/:90",
+                    build_id="457-fix",
+                    title="Pression disque / (91.6%)",
+                    summary="91.6% utilise",
+                    severity="urgent",
+                    reporter="incident-sentinel",
+                    now=now + 3600,
+                )
+                self.assertFalse(r2["should_wake"])
+                self.assertEqual(r2["action"], "suppressed_host_disk_cooldown")
+
+                # En revanche, si le disque franchit le palier 95 % (disk:/:95), reveil immediat !
+                r3 = reg.report_incident(
+                    con,
+                    signature="disk:/:95",
+                    build_id="457-fix",
+                    title="Pression disque / (95.2%)",
+                    summary="95.2% utilise",
+                    severity="urgent",
+                    reporter="incident-sentinel",
+                    now=now + 3700,
+                )
+                self.assertTrue(r3["should_wake"])
+                self.assertEqual(r3["action"], "opened")
+
+                # Et apres 24 h sur disk:/:90, un rappel quotidien unique est de nouveau autorise.
+                r4 = reg.report_incident(
+                    con,
+                    signature="disk:/:90",
+                    build_id="458-next",
+                    title="Pression disque / (91.8%)",
+                    summary="91.8% utilise",
+                    severity="urgent",
+                    reporter="incident-sentinel",
+                    now=now + 25 * 3600,
+                )
+                self.assertTrue(r4["should_wake"])
+            finally:
+                con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

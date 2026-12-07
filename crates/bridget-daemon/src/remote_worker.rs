@@ -1946,8 +1946,6 @@ impl WorkerStore {
                     && compactions_attempted < MAX_VIEW_COMPACTIONS_PER_COLLECT
                     && !remaining_command_ids.contains(&receipt.command.command_id)
                     && !retained_views.contains(&receipt.command.task_id)
-                    && let Some(record) = receipt.record.as_ref()
-                    && fs::symlink_metadata(Path::new(&record.path)).is_ok_and(|m| m.is_dir())
                     && let Some(ref vdir) = view_dir
                     && !self
                         .failed_view_compactions
@@ -1957,7 +1955,20 @@ impl WorkerStore {
                     if proofs.is_none() {
                         proofs = crate::workspace_git::ViewProofs::open(vdir).ok();
                     }
-                    if let Some(ref open_proofs) = proofs {
+                    let exported_dir = receipt
+                        .record
+                        .as_ref()
+                        .map(|r| PathBuf::from(&r.path))
+                        .or_else(|| {
+                            proofs
+                                .as_ref()
+                                .and_then(|open_proofs| open_proofs.destination_by_key(&view_key))
+                        });
+                    if exported_dir
+                        .as_ref()
+                        .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+                        && let Some(ref open_proofs) = proofs
+                    {
                         match open_proofs.compact_closed_by_key(&view_key) {
                             Ok(Some(reserved)) => {
                                 compactions_attempted += 1;
@@ -2091,8 +2102,14 @@ impl WorkerStore {
             .retain(|_, marked_at| now_instant.saturating_duration_since(*marked_at).as_secs() < DIRTY_RECHECK_SECS);
 
         let mut candidates = Vec::new();
+        let mut lazy_proofs: Option<crate::workspace_git::ViewProofs> = None;
+        let mut proofs_attempted = false;
+        let mut known_repo_toplevels: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut receipt_worktree_paths: HashSet<PathBuf> = HashSet::new();
+        let mut hit_limit = false;
         for entry in entries.flatten() {
             if candidates.len() >= max_purges {
+                hit_limit = true;
                 break;
             }
             let path = entry.path();
@@ -2114,14 +2131,20 @@ impl WorkerStore {
             let Ok(Some(receipt)) = read_optional::<WorkspacePreparationReceipt>(&path, MAX_METADATA_BYTES) else {
                 continue;
             };
+            if let Some(rec) = receipt.record.as_ref()
+                && matches!(rec.strategy, crate::delegation::WorkspaceStrategy::Worktree)
+            {
+                let tl = PathBuf::from(&rec.toplevel);
+                if !tl.as_os_str().is_empty() {
+                    known_repo_toplevels.insert(tl);
+                }
+                receipt_worktree_paths.insert(PathBuf::from(&rec.path));
+            }
             if active_command_ids.contains(&receipt.command.command_id)
                 || active_task_ids.contains(&receipt.command.task_id)
             {
                 continue;
             }
-            let Some(record) = receipt.record.as_ref() else {
-                continue;
-            };
             let last_activity = command_updated_at
                 .get(&receipt.command.command_id)
                 .copied()
@@ -2136,13 +2159,30 @@ impl WorkerStore {
                 if age_secs < commit_view_retention_secs {
                     continue;
                 }
-                if !matches!(
-                    record.strategy,
-                    crate::delegation::WorkspaceStrategy::CommitView
-                ) {
+                if let Some(record) = receipt.record.as_ref()
+                    && !matches!(
+                        record.strategy,
+                        crate::delegation::WorkspaceStrategy::CommitView
+                    )
+                {
                     continue;
                 }
-                let view_path = PathBuf::from(&record.path);
+                let resolved_view_path = if let Some(record) = receipt.record.as_ref() {
+                    Some(PathBuf::from(&record.path))
+                } else {
+                    if !proofs_attempted {
+                        proofs_attempted = true;
+                        if let Ok(vdir) = self.view_root().canonicalize() {
+                            lazy_proofs = crate::workspace_git::ViewProofs::open(&vdir).ok();
+                        }
+                    }
+                    lazy_proofs
+                        .as_ref()
+                        .and_then(|p| p.destination_by_key(&view.key))
+                };
+                let Some(view_path) = resolved_view_path else {
+                    continue;
+                };
                 let safe_parent = view_path
                     .parent()
                     .and_then(|p| p.file_name())
@@ -2162,10 +2202,12 @@ impl WorkerStore {
                     key: view.key.clone(),
                     view_path,
                 });
-            } else if matches!(
-                record.strategy,
-                crate::delegation::WorkspaceStrategy::Worktree
-            ) {
+            } else if let Some(record) = receipt.record.as_ref()
+                && matches!(
+                    record.strategy,
+                    crate::delegation::WorkspaceStrategy::Worktree
+                )
+            {
                 let min_age = if record.dirty == Some(true) {
                     dirty_salvage_retention_secs
                 } else {
@@ -2199,6 +2241,69 @@ impl WorkerStore {
                     short_id,
                     age_secs,
                 });
+            }
+        }
+
+        // Balayage complémentaire des worktrees orphelins (dont le reçu > 7 j a
+        // déjà été purgé de `workspaces/` ou créés sous `.worktrees/` d'un dépôt géré).
+        if !hit_limit && candidates.len() < max_purges {
+            'repos: for toplevel in &known_repo_toplevels {
+                let wt_root = toplevel.join(".worktrees");
+                let Ok(wt_entries) = fs::read_dir(&wt_root) else {
+                    continue;
+                };
+                for wt_entry in wt_entries.flatten() {
+                    if candidates.len() >= max_purges {
+                        break 'repos;
+                    }
+                    let wt_path = wt_entry.path();
+                    if receipt_worktree_paths.contains(&wt_path)
+                        || protected_paths.contains(&wt_path)
+                    {
+                        continue;
+                    }
+                    let Ok(wt_meta) = fs::symlink_metadata(&wt_path) else {
+                        continue;
+                    };
+                    if !wt_meta.is_dir() {
+                        continue;
+                    }
+                    let Some(short_name) = wt_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if short_name.starts_with('.') {
+                        continue;
+                    }
+                    if active_task_ids.iter().any(|tid| {
+                        tid == short_name || (short_name.len() >= 8 && tid.starts_with(short_name))
+                    }) || active_command_ids.iter().any(|cid| {
+                        cid == short_name || (short_name.len() >= 8 && cid.starts_with(short_name))
+                    }) {
+                        continue;
+                    }
+                    let wt_mtime = wt_meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let age_secs = now.saturating_sub(wt_mtime);
+                    if age_secs < clean_worktree_retention_secs {
+                        continue;
+                    }
+                    if age_secs < dirty_salvage_retention_secs
+                        && skipped_dirty.contains_key(&wt_path)
+                    {
+                        continue;
+                    }
+                    let short_id = short_name.to_owned();
+                    candidates.push(Candidate::Worktree {
+                        toplevel: toplevel.clone(),
+                        worktree_path: wt_path,
+                        short_id,
+                        age_secs,
+                    });
+                }
             }
         }
 
@@ -12263,6 +12368,181 @@ fn spec409_prune_stale_commit_view_removes_readonly_tree_and_keeps_open_view() {
     assert_eq!(report.commit_views_removed, 1);
     assert!(!closed_dir.exists(), "vue close doit etre purgee meme en 0555/0444");
     assert!(open_dir.exists(), "vue ouverte doit rester strictement preservee");
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(test)]
+#[test]
+fn prune_stale_commit_view_without_record_and_orphan_worktree_salvaged() {
+    let root = std::env::temp_dir().join(format!("b-prune-norec-{}", uuid::Uuid::new_v4()));
+    let store_dir = root.join("store");
+    let views_dir = root.join("proj/.bridget-commit-views");
+    let repo = root.join("proj/repository");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&views_dir).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let git = |cwd: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed", args);
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join(".gitignore"), ".worktrees/\n").unwrap();
+    fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    let base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+    let wt_dir = repo.join(".worktrees");
+    fs::create_dir_all(&wt_dir).unwrap();
+    let wt_active = wt_dir.join("active12");
+    let wt_orphan = wt_dir.join("orphan99");
+    git(
+        &repo,
+        &["worktree", "add", "-b", "bridget/active12", wt_active.to_str().unwrap()],
+    );
+    git(
+        &repo,
+        &["worktree", "add", "-b", "bridget/orphan99", wt_orphan.to_str().unwrap()],
+    );
+    fs::write(wt_orphan.join("draft.txt"), "sauvetage orphelin\n").unwrap();
+
+    let worker = WorkerIdentity {
+        machine_id: "cartae".into(),
+        worker_id: "worker-cartae".into(),
+        provisioning_revision: 1,
+    };
+    let store = WorkerStore::open(&store_dir, worker.clone()).unwrap();
+
+    // Un recu worktree actif pour que le depot soit connu de known_repo_toplevels.
+    let active_cmd = WorkerCommandIdentity {
+        command_id: "cmd-active".into(),
+        task_id: "active12-0000-0000-0000-000000000000".into(),
+        instance_id: "inst-1".into(),
+        generation: 1,
+    };
+    let active_receipt = WorkspacePreparationReceipt {
+        version: 1,
+        worker: worker.clone(),
+        command: active_cmd.clone(),
+        prepare_digest: digest_bytes(b"cmd-active"),
+        fenced_previous: None,
+        record: Some(crate::delegation::WorkspaceRecord {
+            strategy: crate::delegation::WorkspaceStrategy::Worktree,
+            state: crate::delegation::WorkspaceState::Active,
+            toplevel: repo.to_string_lossy().into_owned(),
+            path: wt_active.to_string_lossy().into_owned(),
+            branch: "bridget/active12".into(),
+            base_commit: base_sha,
+            head_commit: None,
+            branch_commit: None,
+            head_on_branch: None,
+            commit_count: None,
+            commits: Vec::new(),
+            truncated: false,
+            dirty: Some(false),
+            commit_view: None,
+        }),
+        commit_view: None,
+    };
+    store
+        .persist(&store.workspace_path(&active_cmd), &active_receipt)
+        .unwrap();
+
+    // Un recu commit_view ferme avec `record: None` (cas reel CommitViewPrepare sur worker),
+    // et son manifeste compact dans `view-manifests/<key>.intent.json`.
+    let cv_cmd = WorkerCommandIdentity {
+        command_id: "cmd-cv-norec".into(),
+        task_id: "task-cv-norec".into(),
+        instance_id: String::new(),
+        generation: 0,
+    };
+    let binding = crate::workspace_git::ViewBinding {
+        worker: worker.clone(),
+        command: cv_cmd.clone(),
+        prepare_digest: "d".repeat(64),
+    };
+    let cv_key = binding.key().unwrap();
+    let cv_dir = views_dir.join(&cv_key);
+    fs::create_dir_all(&cv_dir).unwrap();
+    fs::write(cv_dir.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::set_permissions(cv_dir.join("lib.rs"), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&cv_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let closed_intent = serde_json::json!({
+        "format": "closed_ref_v1",
+        "binding": binding,
+        "source": repo.canonicalize().unwrap(),
+        "data_root": views_dir.canonicalize().unwrap(),
+        "intent_digest": "e".repeat(64),
+    });
+    fs::create_dir_all(store.view_root()).unwrap();
+    fs::set_permissions(store.view_root(), fs::Permissions::from_mode(0o700)).unwrap();
+    let intent_path = store.view_root().join(format!("{cv_key}.intent.json"));
+    fs::write(&intent_path, serde_json::to_vec(&closed_intent).unwrap()).unwrap();
+    fs::set_permissions(&intent_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let cv_receipt = WorkspacePreparationReceipt {
+        version: 1,
+        worker: worker.clone(),
+        command: cv_cmd.clone(),
+        prepare_digest: "d".repeat(64),
+        fenced_previous: None,
+        record: None,
+        commit_view: Some(ViewReservation {
+            key: cv_key.clone(),
+            intent_digest: "e".repeat(64),
+            planning: None,
+            reserved_bytes: 512,
+            source_marker: None,
+            source_stopped: true,
+            source_failure: None,
+            source_attempted: true,
+            closed: true,
+            materialization: None,
+        }),
+    };
+    store
+        .persist(&store.workspace_path(&cv_cmd), &cv_receipt)
+        .unwrap();
+
+    let now = worker_now();
+    let mut skipped_dirty = BTreeMap::new();
+    let mut protected_tasks = HashSet::new();
+    protected_tasks.insert("active12-0000-0000-0000-000000000000".to_string());
+
+    let report = store.prune_stale_workspace_checkouts(
+        now + 50 * 3600,
+        &HashSet::new(),
+        &protected_tasks,
+        &HashSet::new(),
+        &mut skipped_dirty,
+        8,
+    );
+    assert_eq!(report.commit_views_removed, 1, "vue close avec record=None doit etre purgee");
+    assert!(!cv_dir.exists());
+    assert_eq!(
+        report.dirty_worktrees_salvaged, 1,
+        "worktree orphelin > 48h doit etre sauve puis purge"
+    );
+    assert!(!wt_orphan.exists());
+    assert!(wt_active.exists(), "worktree actif doit rester intact");
+    assert_eq!(
+        git(&repo, &["show", "refs/bridget-salvage/orphan99:draft.txt"]),
+        "sauvetage orphelin"
+    );
 
     let _ = fs::remove_dir_all(root);
 }

@@ -9635,7 +9635,7 @@ fn origin_attestation_refusal(code: &str) -> Value {
         result["detail"]["cause"] = json!(code);
         result["detail"]["scope"] = json!("this_attestation");
         result["detail"]["recovery"] = json!(
-            "Faire vérifier la connexion du worker source et le reçu de cette clé. Une mission peut déjà être admise malgré ce refus de lecture. Conserver request_id, task_id connu et enveloppe ; après le retour du lien natif, relire la même admission sans créer de clé ni de mission de remplacement. Un appel manuel bridget_session lit la preuve : il ne répare pas la connexion et ne modifie pas les droits. Les autres travaux autorisés suivent leur propre état."
+            "Pour une simple lecture (bridget_task_status), attendre quelques secondes la fin de reconnexion du fil ou du worker source puis relire le même task_id (aucun signalement requis si cette relecture aboutit). Pour une opération mutante, faire vérifier la connexion du worker source et le reçu de cette clé. Une mission peut déjà être admise malgré ce refus de lecture. Conserver request_id, task_id connu et enveloppe ; après le retour du lien natif, relire la même admission sans créer de clé ni de mission de remplacement. Un appel manuel bridget_session lit la preuve : il ne répare pas la connexion et ne modifie pas les droits. Les autres travaux autorisés suivent leur propre état."
         );
         result["detail"]["human_action"] = json!(
             "Si la connexion source ne revient pas dans le périmètre autorisé, demander au responsable le contrôle de ce worker et de son lien. Ne demander ni hausse de droits ni relance métier sur ce seul refus."

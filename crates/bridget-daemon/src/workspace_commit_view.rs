@@ -2190,6 +2190,27 @@ impl ViewProofs {
         }
         intent.closed_reserved_bytes()
     }
+    /// Résout le chemin du répertoire exporté d'une vue à partir de sa preuve
+    /// privée (`ViewIntent` ou `ClosedViewIntent`), y compris lorsque le reçu
+    /// worker a `record: null`.
+    pub(crate) fn destination_by_key(&self, key: &str) -> Option<PathBuf> {
+        if !digest_valid(key) {
+            return None;
+        }
+        let bytes = self.read(&format!("{key}.intent.json"), MAX_INTENT).ok()??;
+        if let Ok(closed) = serde_json::from_slice::<ClosedViewIntent>(&bytes)
+            && closed.format == "closed_ref_v1"
+            && closed.binding.key().ok().as_deref() == Some(key)
+        {
+            return Some(closed.data_root.join(key));
+        }
+        if let Ok(intent) = serde_json::from_slice::<ViewIntent>(&bytes)
+            && intent.binding.key().ok().as_deref() == Some(key)
+        {
+            return intent.destination().ok();
+        }
+        None
+    }
     /// Compacte atomiquement un `<key>.intent.json` encore plein vers `ClosedViewIntent`
     /// pour une vue déjà fermée, sans rien réécrire si la preuve est déjà compacte.
     /// Retourne `Ok(Some(reserved_bytes))` si compactée, `Ok(None)` si déjà compacte ou absente.

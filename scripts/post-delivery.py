@@ -451,6 +451,104 @@ def compact_project_packs_in_dir(
     }
 
 
+def clean_master_legacy_binaries(
+    master_ssh: str,
+    *,
+    min_age_days: int = 7,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Purge sur le maître les anciennes copies binaires mortes (> min_age_days) hors version active et rollback."""
+    py_script = f"""
+import json, os, time
+from pathlib import Path
+home = Path.home()
+now = time.time()
+min_age = {max(1, int(min_age_days))} * 86400
+dry_run = {bool(dry_run)!r}
+
+protected = set()
+bin_link = home / ".local" / "bin" / "bridget"
+if bin_link.exists() or bin_link.is_symlink():
+    try:
+        protected.add(str(bin_link.resolve()))
+    except OSError:
+        pass
+state_file = home / ".cache" / "bridget-core" / "update-host-state.json"
+if state_file.is_file():
+    try:
+        st = json.loads(state_file.read_text())
+        for key in ("active", "rollback"):
+            val = st.get(key)
+            if isinstance(val, str) and val:
+                protected.add(str(Path(val).resolve()))
+            elif isinstance(val, dict) and val.get("binary"):
+                protected.add(str(Path(val["binary"]).resolve()))
+    except Exception:
+        pass
+
+open_exes = set()
+proc_dir = Path("/proc")
+if proc_dir.is_dir():
+    for entry in proc_dir.iterdir():
+        if entry.name.isdigit():
+            try:
+                open_exes.add(str((entry / "exe").resolve()))
+            except OSError:
+                pass
+
+candidates = []
+legacy_lib = home / ".local" / "lib" / "bridget"
+if legacy_lib.is_dir() and not legacy_lib.is_symlink():
+    for p in sorted(legacy_lib.iterdir()):
+        if p.is_file() and not p.is_symlink() and p.name.startswith("bridget-"):
+            candidates.append(p)
+local_bin = home / ".local" / "bin"
+if local_bin.is_dir():
+    for p in sorted(local_bin.iterdir()):
+        if p.is_file() and not p.is_symlink() and any(
+            p.name.startswith(prefix)
+            for prefix in ("bridget.avant-", "bridget.before-", "bridget.backup-", "bridget.pre-", "bridget.spec")
+        ):
+            candidates.append(p)
+
+freed = 0
+removed = []
+for p in candidates:
+    try:
+        rp = str(p.resolve())
+        st = p.stat()
+    except OSError:
+        continue
+    if rp in protected or rp in open_exes:
+        continue
+    if (now - st.st_mtime) < min_age:
+        continue
+    if not dry_run:
+        try:
+            p.unlink()
+        except OSError:
+            continue
+    freed += st.st_size
+    removed.append(str(p))
+
+print(json.dumps({{"removed_count": len(removed), "freed_bytes": freed}}))
+"""
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", master_ssh, "python3", "-"],
+        input=py_script,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        return {"host": master_ssh, "status": "error", "error": (res.stderr or res.stdout).strip(), "freed_bytes": 0}
+    data = json.loads(res.stdout.strip())
+    data["host"] = master_ssh
+    data["status"] = "dry_run" if dry_run else "cleaned"
+    data["freed_human"] = format_bytes(int(data.get("freed_bytes", 0)))
+    return data
+
+
 def compact_master_project_packs(
     master_ssh: str,
     *,
@@ -695,6 +793,11 @@ def run_post_delivery(
         if master_ssh
         else None
     )
+    master_legacy_bins = (
+        clean_master_legacy_binaries(master_ssh, dry_run=dry_run)
+        if master_ssh
+        else None
+    )
     master_project_packs = (
         compact_master_project_packs(master_ssh, dry_run=dry_run)
         if master_ssh
@@ -711,6 +814,7 @@ def run_post_delivery(
     total_freed = (
         int(local_cleanup.get("freed_bytes", 0))
         + int((master_backups or {}).get("freed_bytes", 0))
+        + int((master_legacy_bins or {}).get("freed_bytes", 0))
         + int((master_project_packs or {}).get("freed_bytes", 0))
     )
     return {
@@ -720,6 +824,7 @@ def run_post_delivery(
         "git_master": master_git,
         "cleanup_local": local_cleanup,
         "cleanup_master_db_backups": master_backups,
+        "cleanup_master_legacy_binaries": master_legacy_bins,
         "cleanup_master_project_packs": master_project_packs,
         "total_freed_bytes": total_freed,
         "total_freed_human": format_bytes(total_freed),
