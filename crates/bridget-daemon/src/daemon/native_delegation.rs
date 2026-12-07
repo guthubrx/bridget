@@ -16013,6 +16013,12 @@ pub(super) fn rejected(
     }
     if reason == "api_error:oauth_session_expired" {
         super::native_provider_catalogue::note_oauth_session_expired(st, &task);
+        fail_quota_task(st, &mut task, reason, unix_timestamp())?;
+        return Ok(NativeRejection::NativeFailed);
+    }
+    if reason.starts_with("acp_permission_denied") {
+        fail_quota_task(st, &mut task, reason, unix_timestamp())?;
+        return Ok(NativeRejection::NativeFailed);
     }
     let Some(snapshot) = snapshot else {
         fail_quota_task(st, &mut task, reason, unix_timestamp())?;
@@ -16241,6 +16247,17 @@ fn persist_usage_limit_exhaustion(
     );
 }
 
+fn is_quota_exhaustion_error(error: &str) -> bool {
+    let trimmed = error.trim();
+    if trimmed == "usage_limit" || trimmed == "provider_quota_exhausted" {
+        return true;
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|code| code == "usage_limit" || code == "provider_quota_exhausted")
+}
+
 /// O(L(c)+log q+log d+B), mêmes magasins et checkpoints que152 ; jamais un faux solde.
 fn fail_quota_task(
     st: &mut DaemonState,
@@ -16262,8 +16279,8 @@ fn fail_quota_task(
     }
     reconcile_quota_relaunch(st, task, error, now)?;
     close_lost_execution(st, task, error)?;
-    persist_usage_limit_exhaustion(st, task, error, now);
-    let enriched_error = {
+    let enriched_error = if is_quota_exhaustion_error(error) {
+        persist_usage_limit_exhaustion(st, task, error, now);
         let eng_opt = match task.definition.protocol.as_str() {
             "claude_stream_json" => Some("claude"),
             "codex_app_server" => Some("codex"),
@@ -16307,6 +16324,8 @@ fn fail_quota_task(
             }
             obj.to_string().chars().take(1024).collect::<String>()
         }
+    } else {
+        error.chars().take(1024).collect::<String>()
     };
     task.quota_hold = None;
     task.state = "failed".into();
@@ -21578,6 +21597,22 @@ Vérifie en lecture seule.\n\
 ## Contexte du candidat parallèle d'escalade (1/2)\n\
 - Extrait candidat : Exécute `cargo test`.\n";
     assert_eq!(identified_workload_requirements(candidate_verifier), (vec![], false));
+}
+
+#[cfg(test)]
+#[test]
+fn spec454_non_quota_rejection_is_never_classified_as_quota_exhausted() {
+    assert!(is_quota_exhaustion_error("usage_limit"));
+    assert!(is_quota_exhaustion_error("provider_quota_exhausted"));
+    assert!(is_quota_exhaustion_error(
+        r#"{"code":"usage_limit","limit_reset_at":1797000000}"#
+    ));
+    assert!(!is_quota_exhaustion_error(
+        "acp_permission_denied : réponse vide après refus de permission ACP (File ../9f0fc1fb/docs/etat.md)"
+    ));
+    assert!(!is_quota_exhaustion_error("api_error:oauth_session_expired"));
+    assert!(!is_quota_exhaustion_error("native_refusal_uncorrelated"));
+    assert!(!is_quota_exhaustion_error("native_relaunch_failed"));
 }
 
 #[cfg(test)]

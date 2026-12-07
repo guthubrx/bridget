@@ -1658,9 +1658,13 @@ fn spawn_reader(
                 Some("session/request_permission") => {
                     mark_active_turn_frame_observed(&queue);
                     let cancelled = active_turn_is_cancelled(&queue);
-                    if let Some((reply, payload)) =
-                        permission_response(&value, &permissions, cancelled)
-                    {
+                    let session_cwd = std::env::current_dir().ok();
+                    if let Some((reply, payload)) = permission_response_in_cwd(
+                        &value,
+                        &permissions,
+                        cancelled,
+                        session_cwd.as_deref(),
+                    ) {
                         let message_id = active_message_id(&queue);
                         if !cancelled && permission_was_denied(&payload) {
                             record_denied_permission(&denied_permissions, &payload);
@@ -2475,10 +2479,166 @@ fn permission_was_denied(payload: &Value) -> bool {
     })
 }
 
+fn normalize_lexical_path(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn path_is_strictly_inside_cwd(raw_path: &str, session_cwd: &Path) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let Ok(cwd_canon) = std::fs::canonicalize(session_cwd) else {
+        return false;
+    };
+    let cwd_lex = normalize_lexical_path(session_cwd);
+    let candidate = if Path::new(trimmed).is_absolute() {
+        std::path::PathBuf::from(trimmed)
+    } else {
+        session_cwd.join(trimmed)
+    };
+    if candidate.symlink_metadata().is_ok() {
+        return std::fs::canonicalize(&candidate)
+            .is_ok_and(|canon| canon.starts_with(&cwd_canon));
+    }
+    let cand_lex = normalize_lexical_path(&candidate);
+    if !cand_lex.starts_with(&cwd_lex) && !cand_lex.starts_with(&cwd_canon) {
+        return false;
+    }
+    let mut ancestor = cand_lex.as_path();
+    while let Some(parent) = ancestor.parent() {
+        if parent.symlink_metadata().is_ok() {
+            return std::fs::canonicalize(parent)
+                .is_ok_and(|canon| canon.starts_with(&cwd_canon));
+        }
+        ancestor = parent;
+    }
+    false
+}
+
+/// En posture `discovery` (`permissions == "deny"`), autorise une demande de
+/// permission ACP strictement en lecture seule dont tous les chemins ciblés
+/// restent à l'intérieur du dossier de travail (`cwd` / `commit_view`), y compris
+/// lorsque l'adaptateur (ex. Antigravity) exprime le chemin via `../<nom_vue>/...`.
+/// Tout chemin hors vue, lien symbolique sortant, écriture ou commande shell reste refusé.
+fn is_discovery_allowed_workspace_read(value: &Value, session_cwd: Option<&Path>) -> bool {
+    let Some(cwd) = session_cwd else {
+        return false;
+    };
+    let Some(tool_call) = value.pointer("/params/toolCall") else {
+        return false;
+    };
+    let kind = tool_call.get("kind").and_then(Value::as_str);
+    if matches!(
+        kind,
+        Some("edit" | "delete" | "write" | "execute" | "move")
+    ) {
+        return false;
+    }
+    let title = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if [
+        "Run ", "Edit ", "Write ", "Delete ", "Remove ", "Bash", "Shell", "Command",
+    ]
+    .iter()
+    .any(|prefix| title.starts_with(prefix))
+    {
+        return false;
+    }
+    if let Some(input_obj) = tool_call.get("rawInput").and_then(Value::as_object) {
+        const MUTATING_KEYS: &[&str] = &[
+            "command",
+            "CommandLine",
+            "content",
+            "CodeContent",
+            "ReplacementContent",
+            "ReplacementChunks",
+            "new_str",
+            "new_string",
+            "old_str",
+            "old_string",
+            "edits",
+            "patch",
+            "diff",
+            "TargetContent",
+        ];
+        if MUTATING_KEYS.iter().any(|key| input_obj.contains_key(*key)) {
+            return false;
+        }
+    }
+
+    let mut paths: Vec<&str> = Vec::new();
+    if let Some(rest) = title.strip_prefix("File ") {
+        let p = rest.trim();
+        if !p.is_empty() {
+            paths.push(p);
+        }
+    }
+    if let Some(locations) = tool_call.get("locations").and_then(Value::as_array) {
+        for loc in locations {
+            if let Some(p) = loc.get("path").and_then(Value::as_str).map(str::trim)
+                && !p.is_empty()
+            {
+                paths.push(p);
+            }
+        }
+    }
+    if matches!(kind, Some("read" | "search"))
+        && let Some(input_obj) = tool_call.get("rawInput").and_then(Value::as_object)
+    {
+        for key in [
+            "path",
+            "file_path",
+            "AbsolutePath",
+            "TargetFile",
+            "DirectoryPath",
+            "SearchPath",
+        ] {
+            if let Some(p) = input_obj.get(key).and_then(Value::as_str).map(str::trim)
+                && !p.is_empty()
+            {
+                paths.push(p);
+            }
+        }
+    }
+    if paths.is_empty() {
+        return false;
+    }
+    paths.into_iter().all(|p| path_is_strictly_inside_cwd(p, cwd))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn permission_response(
     value: &Value,
     permissions: &str,
     cancelled: bool,
+) -> Option<(Value, Value)> {
+    permission_response_in_cwd(value, permissions, cancelled, None)
+}
+
+fn permission_response_in_cwd(
+    value: &Value,
+    permissions: &str,
+    cancelled: bool,
+    session_cwd: Option<&Path>,
 ) -> Option<(Value, Value)> {
     let id = value.get("id")?;
     let options = value.pointer("/params/options")?.as_array()?;
@@ -2503,7 +2663,10 @@ fn permission_response(
             json!({ "tool": tool, "options": offered_options, "decision": outcome }),
         ));
     }
-    let accepted_kinds = if permissions == "allow" || is_discovery_allowed_bridget_mcp_tool(value) {
+    let accepted_kinds = if permissions == "allow"
+        || is_discovery_allowed_bridget_mcp_tool(value)
+        || is_discovery_allowed_workspace_read(value, session_cwd)
+    {
         ["allow_once", "allow_always"]
     } else {
         ["reject_once", "reject_always"]
