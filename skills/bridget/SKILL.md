@@ -35,8 +35,8 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
 | Besoin | Outil Bridget | Points clés |
 |---|---|---|
 | Explorer les moteurs / machines | `bridget_capabilities` | **Toujours passer `compact: true`** (et `machine_id` / `engine` si connus) : réduit la réponse de ~300 Ko à quelques Ko. |
-| Une mission isolée | `bridget_auto_delegate` | Placement flotte V2 (`engine`, `model`, `effort`, `machine_id`, `workspace`, `expected_base_commit`, `roadmap_ref`). |
-| Enchaînement `A -> B + C -> D` ou cycle `produire <-> vérifier` | `bridget_delegate_graph` | 1 à 16 étapes DAG, porte 0 jeton `gate`, vérificateur orthogonal, escalade, replis, budget, `map`, `roadmap_ref`, `on_complete_handoff`. |
+| Une revue ou question ponctuelle isolée | `bridget_auto_delegate` | Préférer `tier: "S"\|"A"\|"B"\|"C"` (arbitrage flotte + cache chaud 5 min) plutôt qu'un `model` figé (`pin: {model, reason}` si spécialisé). |
+| Tout code, lots parallèles, liste répétitive (`map`) ou DAG `A + B -> join` | `bridget_delegate_graph` | **Un seul graphe multi-branches** (jamais N graphes à 1 étape) : `tier`, `owned_paths`, `map`, fusion 0 jeton `merge_from_steps` + `git_join_only: true`, `gate`, `verify`, `on_approve_land`. |
 | Veille périodique 0 jeton sur service / test / état | `bridget_wake` + `probe` | `probe: {argv, cwd?, timeout_secs?: 1..=60, trigger_on?: "nonzero"\|"change"\|"always"}` sans shell ; 0 réveil LLM tant que la sonde est verte ou inchangée. |
 | Consulter un résultat / un graphe | `bridget_task_status` / `bridget_graph_status` | Lecture pure sans polling ; `bridget_task_wait` attend sans boucle ; `bridget_task_ack` acquitte. |
 | Contacter un agent ou spécialiste | `bridget_who` + `bridget_send` / `bridget_specialists` | Même projet prioritaire ; `cross_project_reason` obligatoire entre projets différents. |
@@ -50,53 +50,71 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
 - **Lien Kairn automatique (`roadmap_ref`)** : dès qu'une mission ou un graphe correspond à un lot pris en charge dans Kairn (`roadmap claim`), passer automatiquement `roadmap_ref: {"project_id": "<projet>", "item_id": "<lot>", "url": "https://.../#<projet>/graphe/<lot>"}` sur `bridget_auto_delegate` ou `bridget_delegate_graph` (au niveau du graphe, avec surcharge optionnelle par étape). Omettre `roadmap_ref` hors projet roadmap.
 - **Retour parent compact** : tout avis de résultat de tâche ou de graphe dépassant `2 Ko` est automatiquement compacté (`<= 2 Ko` avec SHA et extrait) pour préserver le contexte parent ; le rapport intégral est sauvegardé sur disque (`task-results/`) et reste intact dans `bridget_task_status` / `bridget_graph_status`.
 
-## Graphes de missions et convergence adaptative (`bridget_delegate_graph`)
+## Graphes de missions, parallélisme `map` / `git_join` et classes `S/A/B/C` (`bridget_delegate_graph`)
 
-- **Convergence sur une étape (`steps[i].convergence`)** :
-  - `verify` (requis, objet `bridget_auto_delegate`, recommandé : `posture: "discovery"`, `workspace: {"strategy": "commit_view"}`). Verdict fermé obligatoire en dernière ligne JSON : `{"verdict":"approve"|"revise"|"escalate","reason":"...","blocking_points":["..."]}` (fail-closed `verdict_unparseable`).
-  - `gate` (optionnel, `{argv: [...], timeout_secs?: 5..=300}`) : porte déterministe 0 jeton sans shell dans le worktree propre du producteur (exige posture `development`). Un échec court-circuite `verify` (`gate_saved_verifier_calls += 1`) et renvoie directement la sortie au producteur.
-  - `different_provider: true` : préfère un moteur orthogonal au producteur pour `verify` (repli gracieux si aucun autre moteur sain).
-  - `max_iterations` (`2..=5`, défaut `3`), `stop_on_stagnation` (défaut `true`, anti-stagnation et anti-oscillation `A -> B -> A`).
-  - `escalation` (`{engine?, model?, effort?, machine_id?, extra_iterations?: 1..=3, candidates?: 1..=3, on_stagnation?: true, on_max_iterations?: true}`) : escalade bornée (`max_iterations + extra_iterations <= 8`) avec Best-of-N optionnel (`candidates <= 2` sans `gate`). Jamais déclenchée sur `verdict: "escalate"`.
-- **Replis, frugalité, Map-Reduce et passation** :
-  - `steps[j].when` (`all_succeeded` | `any_failed` | `on_outcome`) + `when_outcomes` (`failed`, `stagnated`, `max_iterations_reached`, `escalated`, `gate_unavailable`, `verdict_unparseable`, `budget_exhausted` ; jamais `cancelled`). Exige `on_failure: "stop_dependents"`.
-  - `budget` (`{max_total_rounds?: 1..=128, max_frontier_rounds?: 0..=64, max_duration_secs?: 30..=86400}`), `model_tier` (`light` | `standard` | `frontier`), `blackboard_reads` (<= 16) / `blackboard_writes` (<= 8, publié via `{"blackboard":{...}}` en fin de réponse).
-  - `steps[i].map` (`{items: [2..=16], max_concurrency?: 1..=4, reuse_workers?: true, fail_fast?: false}`, exclusif avec `convergence`) : lot sur workers chauds réutilisés via `Continue`.
-  - `on_complete_handoff` (`{role_id, project_id?, message?, include_blackboard?: true, include_commits?: true, on_states?: ["completed"]}`) : à la clôture dans un état correspondant, résout le spécialiste persistant actif pour `role_id`, lui livre le bilan structuré et persiste `handoff_receipt` (`delivered` | `skipped_state` | `refused`).
-- **Ancrage Git, chaînage, diff vérificateur & métriques** : Bridget garde le producteur vivant (`keep_alive_secs >= 900`), propage automatiquement `workspace.head_commit` au vérificateur, injecte automatiquement au vérificateur (à 0 jeton) la liste des commits, le statut de la porte `gate`, `git diff --stat` et le diff borné `base..head` (rendant `antigravity`/ACP immédiatement utilisable comme vérificateur en `commit_view` sans shell), et épingle tout `worktree` sans `base_ref` sur `expected_base_commit`. Pour chaîner un `worktree` ou `commit_view` aval sur le commit validé d'une étape amont sans fusion intermédiaire, déclarer `base_from_step: "A"` (sur l'étape ou dans `delegation.workspace.base_from_step`, avec `"A"` dans `depends_on` ; `expected_base_commit` peut alors être omis). Métriques CLI : `bridget graphs metrics [--project NOM] [--window JOURS] [--compare A..B] [--json]`.
-- **Documents de brief dans `commit_view`** : les références `brief.references` de type `kind="file"` présentes **sur la même machine que le worker d'exécution** sont copiées en lecture seule dans `.bridget-brief-refs/` au sein de la vue `commit_view` (mode `0400`, hors fichiers sensibles/symlinks) et annoncées par chemin relatif dans le prompt. **En exécution distante sur un autre serveur**, un fichier local non committé sur la machine parente (ex. `/private/tmp/...`) n'est **pas** transféré automatiquement (avertissement `brief_reference_warnings` à l'admission) : épingler `machine_id` sur la machine qui détient le fichier, le committer dans `expected_base_commit`, ou joindre son contenu dans `task`/`brief`.
+- **Règle d'engagement (0 rafale dispersée)** : dès que vous avez >= 2 lots indépendants, >= 2 fichiers/modules à traiter ou >= 2 avis parallèles sur un même dépôt, regroupez-les dans **un seul `bridget_delegate_graph`** (un seul réveil en fin de graphe, fusion Git vérifiée). Utilisez `tier: "S"` (architecture/3D complexe), `"A"` (développement standard), `"B"` (lots parallèles abondants, pré-revue) ou `"C"` (tri léger) plutôt qu'un `model` codé en dur ; réservez `pin: {"model": "...", "reason": "..."}` aux cas spécialisés motivés.
+- **Parallélisme Git à 0 jeton (`owned_paths`, `merge_from_steps`, `git_join_only`, `on_approve_land`)** :
+  - Sur chaque branche parallèle en écriture (`workspace: {"strategy": "worktree"}`), déclarez `owned_paths: ["src/mod_a/**"]` (les chevauchements entre branches concurrentes sont refusés dès l'admission, et 6 gardes mécaniques `< 50 ms` vérifient `dirty = 0` à 0 jeton).
+  - Pour une liste répétitive (2 à 16 éléments), utilisez `steps[i].map: {"items": ["..."], "max_concurrency": 3, "reuse_workers": true}` en `worktree` (ou en `discovery` pour un audit parallèle).
+  - Enchaînez une étape aval d'assemblage `depends_on: [...]`, `merge_from_steps: [...]`, `git_join_only: true` : Bridget fusionne de façon déterministe à **0 jeton producteur** tous les commits des branches parallèles ou des items du `map`, exécute la porte `convergence.gate` et le vérificateur orthogonal `convergence.verify` (avec `pre_verify: {"tier": "B"}` optionnel), et ne lance un producteur intégrateur de réparation que si `gate` échoue ou si `verify` demande `revise`. `on_approve_land: {"enabled": true, "target_branch": "main", "run_gate_on_batch": true}` intègre sur `main` sans jamais écraser un checkout local sale.
+- **Convergence, replis, budget et passation** :
+  - `verify` (`posture: "discovery"`, `workspace: {"strategy": "commit_view"}`) : verdict fermé obligatoire en dernière ligne JSON `{"verdict":"approve"|"revise"|"escalate","reason":"...","blocking_points":["..."]}`. Bridget lui injecte automatiquement à 0 jeton la liste des commits, la sortie `gate` et le `git diff` borné `base..head` (y compris après `git_join_only`).
+  - `gate` (`{argv: [...], timeout_secs?: 5..=300}` sans shell), `different_provider: true`, `max_iterations` (`2..=5`), `escalation` (`{engine?, model?, extra_iterations?: 1..=3, candidates?: 1..=3}`).
+  - Replis : `when: "on_outcome"` + `when_outcomes: ["stagnated", "max_iterations_reached", "failed"]` avec `on_failure: "stop_dependents"`. Chaînage séquentiel simple sans fusion : `base_from_step: "A"`. Tableau noir compact : `blackboard_reads` / `blackboard_writes`. Passation : `on_complete_handoff: {"role_id": "..."}`. Métriques CLI : `bridget graphs metrics`.
+- **Documents de brief dans `commit_view`** : les `brief.references` (`kind="file"`) présentes sur la même machine que le worker sont copiées dans `.bridget-brief-refs/` (`0400`). Sur un worker distant, committer le fichier dans `expected_base_commit` ou inclure son texte dans `task`/`brief`.
 
-Exemple minimal complet (porte 0 jeton + vérificateur orthogonal + escalade + repli + passation spécialiste) :
+### Patron 1 : Branches parallèles (`tier` + `owned_paths`) -> fusion 0 jeton `git_join_only` + convergence + Plan B
 
 ```json
 {
-  "request_id": "graph-fix-auth-1",
-  "title": "Implémentation adaptative et passation",
+  "request_id": "graph-parallel-lots-1",
+  "title": "Deux modules parallèles assemblés et vérifiés à 0 jeton producteur",
   "on_failure": "stop_dependents",
-  "on_complete_handoff": {
-    "role_id": "responsable-mise-en-production",
-    "message": "Lot validé, prêt pour publication."
-  },
   "steps": [
     {
-      "step_id": "impl",
+      "step_id": "lot_a",
+      "tier": "B",
+      "owned_paths": ["crates/mod_a/**"],
       "delegation": {
-        "task": "Implémenter et tester le correctif, puis committer proprement.",
+        "task": "Implémenter la partie A, tester et committer dans crates/mod_a/.",
         "cwd": "/chemin/absolu/du/depot",
         "expected_base_commit": "<SHA-40-HEX>",
+        "posture": "development",
+        "workspace": { "strategy": "worktree" }
+      }
+    },
+    {
+      "step_id": "lot_b",
+      "tier": "B",
+      "owned_paths": ["crates/mod_b/**"],
+      "delegation": {
+        "task": "Implémenter la partie B, tester et committer dans crates/mod_b/.",
+        "cwd": "/chemin/absolu/du/depot",
+        "expected_base_commit": "<SHA-40-HEX>",
+        "posture": "development",
+        "workspace": { "strategy": "worktree" }
+      }
+    },
+    {
+      "step_id": "join_et_verifie",
+      "tier": "A",
+      "depends_on": ["lot_a", "lot_b"],
+      "merge_from_steps": ["lot_a", "lot_b"],
+      "git_join_only": true,
+      "delegation": {
+        "task": "Réparer l'assemblage uniquement si la porte de tests ou la revue signale un écart.",
+        "cwd": "/chemin/absolu/du/depot",
         "posture": "development",
         "workspace": { "strategy": "worktree" }
       },
       "convergence": {
         "max_iterations": 3,
-        "stop_on_stagnation": true,
         "different_provider": true,
+        "pre_verify": { "tier": "B" },
         "gate": { "argv": ["cargo", "test", "--lib"], "timeout_secs": 120 },
-        "escalation": { "engine": "claude", "model": "claude-opus-4-6", "extra_iterations": 2 },
         "verify": {
-          "task": "Vérifier le diff et les tests ; rendre la ligne JSON de verdict.",
+          "task": "Vérifier le diff assemblé et les tests ; rendre la ligne JSON de verdict.",
           "cwd": "/chemin/absolu/du/depot",
-          "expected_base_commit": "<SHA-40-HEX>",
           "posture": "discovery",
           "workspace": { "strategy": "commit_view" }
         }
@@ -104,15 +122,66 @@ Exemple minimal complet (porte 0 jeton + vérificateur orthogonal + escalade + r
     },
     {
       "step_id": "plan_b",
-      "depends_on": ["impl"],
+      "tier": "S",
+      "depends_on": ["join_et_verifie"],
       "when": "on_outcome",
       "when_outcomes": ["stagnated", "max_iterations_reached"],
       "delegation": {
-        "task": "Proposer et implémenter une approche alternative plus simple.",
+        "task": "Reprendre avec une approche plus simple à partir du diagnostic.",
         "cwd": "/chemin/absolu/du/depot",
         "expected_base_commit": "<SHA-40-HEX>",
         "posture": "development",
         "workspace": { "strategy": "worktree" }
+      }
+    }
+  ]
+}
+```
+
+### Patron 2 : Lot répétitif `map` sur workers chauds -> assemblage `merge_from_steps` convergent
+
+```json
+{
+  "request_id": "graph-map-join-1",
+  "title": "Traitement parallèle par lot map puis fusion vérifiée",
+  "steps": [
+    {
+      "step_id": "map_ecrans",
+      "tier": "B",
+      "map": {
+        "items": ["views/activity.js", "views/machines.js", "views/usage.js"],
+        "max_concurrency": 3,
+        "reuse_workers": true
+      },
+      "delegation": {
+        "task": "Mettre en conformité uniquement le fichier assigné et committer proprement.",
+        "cwd": "/chemin/absolu/du/depot",
+        "expected_base_commit": "<SHA-40-HEX>",
+        "posture": "development",
+        "workspace": { "strategy": "worktree" }
+      }
+    },
+    {
+      "step_id": "join_map",
+      "tier": "A",
+      "depends_on": ["map_ecrans"],
+      "merge_from_steps": ["map_ecrans"],
+      "git_join_only": true,
+      "delegation": {
+        "task": "Harmoniser l'assemblage uniquement si la porte ou le vérificateur le demande.",
+        "cwd": "/chemin/absolu/du/depot",
+        "posture": "development",
+        "workspace": { "strategy": "worktree" }
+      },
+      "convergence": {
+        "different_provider": true,
+        "gate": { "argv": ["npm", "test"], "timeout_secs": 120 },
+        "verify": {
+          "task": "Contrôler l'ensemble fusionné ; rendre la ligne JSON de verdict.",
+          "cwd": "/chemin/absolu/du/depot",
+          "posture": "discovery",
+          "workspace": { "strategy": "commit_view" }
+        }
       }
     }
   ]

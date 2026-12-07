@@ -241,7 +241,7 @@ pub(crate) fn execute_git_join(
             continue;
         }
         verify_commit_exists_locally(repo_cwd, sha)?;
-        if deduped.last().map(String::as_str) != Some(sha) {
+        if !deduped.iter().any(|existing| existing == sha) {
             deduped.push(sha.to_string());
         }
     }
@@ -323,6 +323,63 @@ pub(crate) fn execute_git_join(
         .args(["update-ref", &anchor_ref, &joined])
         .output();
     Ok(joined)
+}
+
+/// Execute une porte deterministe `convergence.gate` (avec capture complete `output_excerpt`)
+/// dans un worktree detache temporaire sur le commit fusionne `expected_commit` d'une etape
+/// `git_join_only` (0 jeton producteur initial).
+pub(crate) fn execute_gate_on_joined_commit(
+    repo_cwd: &Path,
+    graph_id: &str,
+    step_id: &str,
+    expected_commit: &str,
+    argv: &[String],
+    timeout_secs: u64,
+) -> crate::deterministic_gate::GateExecOutput {
+    if let Err(err) = verify_commit_exists_locally(repo_cwd, expected_commit) {
+        return crate::deterministic_gate::GateExecOutput {
+            passed: false,
+            exit_code: None,
+            timed_out: false,
+            duration_ms: 0,
+            output_excerpt: String::new(),
+            unavailable_reason: Some(err),
+        };
+    }
+    let common_dir = match resolve_git_common_dir(repo_cwd) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return crate::deterministic_gate::GateExecOutput {
+                passed: false,
+                exit_code: None,
+                timed_out: false,
+                duration_ms: 0,
+                output_excerpt: String::new(),
+                unavailable_reason: Some(format!("git_join_gate_repo_invalid:{err}")),
+            };
+        }
+    };
+    let safe_gid = sanitize_ref_component(graph_id);
+    let safe_sid = sanitize_ref_component(step_id);
+    let guard = match TempWorktreeGuard::create(
+        repo_cwd,
+        &common_dir.join("bridget-git-join-gate"),
+        &format!("{safe_gid}-{safe_sid}-gate"),
+        expected_commit,
+    ) {
+        Ok(g) => g,
+        Err(err) => {
+            return crate::deterministic_gate::GateExecOutput {
+                passed: false,
+                exit_code: None,
+                timed_out: false,
+                duration_ms: 0,
+                output_excerpt: String::new(),
+                unavailable_reason: Some(format!("git_join_gate_worktree_failed:{err}")),
+            };
+        }
+    };
+    crate::deterministic_gate::execute_gate_in_dir(&guard.wt_dir, expected_commit, argv, timeout_secs)
 }
 
 fn find_checked_out_worktree_for_branch(repo_cwd: &Path, branch: &str) -> Option<PathBuf> {
@@ -920,5 +977,64 @@ mod tests {
         run_bounded_argv_gate(&dir, &big_argv, 15).expect("1 Mio stdout ne doit jamais bloquer");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec326_lot6_git_join_dedupes_non_adjacent_map_commits_and_runs_joined_gate() {
+        let (repo, base) = init_temp_repo("lot6-map-join");
+        let sha_slot0 = make_branch_commit(
+            &repo,
+            &base,
+            "map-slot-0",
+            "src/item0.rs",
+            "pub const ITEM0: i32 = 10;\n",
+        );
+        let sha_slot1 = make_branch_commit(
+            &repo,
+            &base,
+            "map-slot-1",
+            "src/item1.rs",
+            "pub const ITEM1: i32 = 20;\n",
+        );
+        // Ordre non adjacent typique d'un map a 2 slots reutilises : [slot0, slot1, slot0, slot1].
+        let joined = execute_git_join(
+            &repo,
+            "graph-map-join",
+            "join_map",
+            &[
+                sha_slot0.clone(),
+                sha_slot1.clone(),
+                sha_slot0,
+                sha_slot1,
+            ],
+        )
+        .expect("git_join sur commits map non adjacents doit reussir");
+        assert!(is_sha40(&joined));
+
+        // Porte deterministe sur le commit fusionne (0 jeton producteur) : succes puis echec avec extrait.
+        let gate_ok = execute_gate_on_joined_commit(
+            &repo,
+            "graph-map-join",
+            "join_map",
+            &joined,
+            &["git".into(), "ls-files".into(), "--error-unmatch".into(), "src/item0.rs".into(), "src/item1.rs".into()],
+            15,
+        );
+        assert!(gate_ok.passed, "gate_ok attendue : {gate_ok:?}");
+        assert!(gate_ok.unavailable_reason.is_none());
+
+        let gate_fail = execute_gate_on_joined_commit(
+            &repo,
+            "graph-map-join",
+            "join_map",
+            &joined,
+            &["git".into(), "ls-files".into(), "--error-unmatch".into(), "src/missing.rs".into()],
+            15,
+        );
+        assert!(!gate_fail.passed);
+        assert!(gate_fail.unavailable_reason.is_none());
+        assert!(gate_fail.output_excerpt.contains("missing.rs"), "{gate_fail:?}");
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }

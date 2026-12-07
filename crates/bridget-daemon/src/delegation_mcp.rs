@@ -1673,7 +1673,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         };
         if map.is_some() && convergence.is_some() {
             return Err(ClientError::InvalidParams(format!(
-                "steps[{idx}] : map et convergence sont mutuellement exclusifs sur une même étape. {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                "steps[{idx}] : map et convergence sont mutuellement exclusifs sur une même étape ; placez map sur l'étape amont (workspace='worktree') puis enchaînez une étape aval depends_on/merge_from_steps avec git_join_only=true et convergence. {GRAPH_LOCAL_REFUSAL_FOOTER}"
             )));
         }
         if map.as_ref().is_some_and(|m| m.max_concurrency > 1)

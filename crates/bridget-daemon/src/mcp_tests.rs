@@ -7533,6 +7533,7 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
         "request_id",
         "task",
         "cwd",
+        "tier",
         "engine",
         "model",
         "effort",
@@ -7545,6 +7546,26 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
         assert!(
             auto["inputSchema"]["properties"].get(field).is_some(),
             "champ manquant: {field}"
+        );
+    }
+    let graph = compact
+        .iter()
+        .find(|t| t["name"] == "bridget_delegate_graph")
+        .expect("bridget_delegate_graph present");
+    let steps_desc = graph["inputSchema"]["properties"]["steps"]["description"]
+        .as_str()
+        .expect("steps.description present");
+    for token in [
+        "tier?",
+        "owned_paths?",
+        "merge_from_steps?",
+        "git_join_only?",
+        "map?",
+        "convergence?",
+    ] {
+        assert!(
+            steps_desc.contains(token),
+            "indice compact manquant sur bridget_delegate_graph.steps: {token}"
         );
     }
     let explicit = compact
