@@ -638,7 +638,10 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
             }
             "cursor" => {
                 script.push_str(&format!(
-                    "if {missing}; then printf '%s\\tbinary_missing\\tcursor-agent absent\\n' {id}; else\n\
+                    "if {missing}; then printf '%s\\tbinary_missing\\tcursor-agent absent\\n' {id};\n\
+                     elif [ \"$(uname -s)\" = \"Darwin\" ] && ! ({env_prefix} sh -c '[ -f \"$HOME/Library/Keychains/login.keychain-db\" ]'); then\n\
+                       printf '%s\\tunauthenticated\\ttrousseau macOS absent dans ce profil HOME\\n' {id};\n\
+                     else\n\
                      _cst=$({env_prefix} {PY_BOUNDED_RUN} {cmd} status 2>&1 | tr -d '\\033' | sed 's/\\[[0-9;]*[a-zA-Z]//g')\n\
                      _cue=$(printf '%s\\n' \"$_cst\" | sed -n 's/.*Logged in as \\([^ ]*@[^ ]*\\).*/\\1/p' | head -n 1)\n\
                      if [ -z \"$_cue\" ] && [ -r \"$HOME/.cursor/cli-config.json\" ]; then\n\

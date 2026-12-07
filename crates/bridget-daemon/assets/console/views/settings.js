@@ -1,4 +1,10 @@
 import {
+  DECLINAISONS_BRIDGET,
+  lireIdGrammaireActif,
+  pastilleEtatHtml,
+  verifierConformiteEcran,
+} from "../grammaire.js";
+import {
   renderClassBadge,
   renderEntityBadge,
   renderIconGrid,
@@ -82,7 +88,7 @@ function renderInheritTag(scope, sources, key) {
   const src = (sources && sources[key]) || "default";
   if (scope && scope.startsWith("project:")) {
     if (src === "project") {
-      return `<span class="inherit-badge is-custom">Personnalisé</span><button type="button" class="reset-key-btn" data-reset-key="${esc(key)}" title="Revenir au réglage global">↺</button>`;
+      return `<span class="inherit-badge is-custom">Personnalisé</span><button type="button" class="reset-key-btn" data-reset-key="${esc(key)}" aria-label="Revenir au réglage global pour ${esc(key)}" title="Revenir au réglage global">↺</button>`;
     }
     return `<span class="inherit-badge">Hérité (${src === "instance" ? "Global" : "Usine"})</span>`;
   }
@@ -123,6 +129,8 @@ export function renderSettingsView(ctx) {
     themePref,
     resolvedTheme,
     lang,
+    grammaireId,
+    onSetGrammaire,
     onSetSettingsTab,
     onSetSettingsFleetSub,
     onSetSettingsScope,
@@ -263,6 +271,12 @@ export function renderSettingsView(ctx) {
       </div>`;
     }).join("");
 
+    const activeGrammaireId = grammaireId || lireIdGrammaireActif();
+    const activeDecl = DECLINAISONS_BRIDGET.find((d) => d.id === activeGrammaireId) || DECLINAISONS_BRIDGET[0];
+    const grammaireRadios = DECLINAISONS_BRIDGET.map((d) =>
+      `<button class="theme-opt" type="button" role="radio" data-grammaire-value="${esc(d.id)}" aria-checked="${activeGrammaireId === d.id}">${esc(d.nom)}</button>`
+    ).join("");
+
     paneHtml = `<section class="settings-card">
       <div class="machine-head">
         <div class="machine-title"><h2>Apparence &amp; langue de la console</h2><span class="machine-meta" id="themeResolved">${esc(resLbl)}</span></div>
@@ -279,6 +293,13 @@ export function renderSettingsView(ctx) {
         </div>
       </div>
       <div class="field-stack">
+        <div class="field-stack-head">
+          <div><div class="row-label">Grammaire &amp; sémiologie d'interface</div><div class="row-sub">${esc(activeDecl.description)}</div></div>
+          <div class="badges">
+            <span id="gkLiveConformityBadge">${pastilleEtatHtml({ statut: "a_jour", libelleOverride: "Conforme · mode strict" })}</span>
+            <div class="theme-group theme-group-gram" role="radiogroup" aria-label="Déclinaison de grammaire">${grammaireRadios}</div>
+          </div>
+        </div>
         <div class="field-stack-head">
           <div><div class="row-label">Teinte d'accentuation de la console</div><div class="row-sub">18 teintes lisibles en thème clair et sombre, enregistrées hors Git (0600).</div></div>
           ${renderSwatchGrid(inst.console_accent_color || "indigo", "data-console-accent")}
@@ -412,8 +433,8 @@ export function renderSettingsView(ctx) {
               <option value="archived">Archiver (hors routage)</option>
             </select>
             <div class="order-btns">
-              <button type="button" class="btn sm" data-move-model="${esc(model)}" data-move-dir="-1" title="Monter la priorité dans la classe">↑</button>
-              <button type="button" class="btn sm" data-move-model="${esc(model)}" data-move-dir="1" title="Descendre dans la classe">↓</button>
+              <button type="button" class="btn sm" data-move-model="${esc(model)}" data-move-dir="-1" aria-label="Monter la priorité de ${esc(model)}" title="Monter la priorité dans la classe">↑</button>
+              <button type="button" class="btn sm" data-move-model="${esc(model)}" data-move-dir="1" aria-label="Descendre la priorité de ${esc(model)}" title="Descendre dans la classe">↓</button>
             </div>
           </div>
         </div>`;
@@ -718,7 +739,7 @@ export function renderSettingsView(ctx) {
           <div class="table-card">${uRows}</div>
         </section>`;
       } else {
-        paneHtml = `${subBar}<section class="settings-card"><div class="machine-head"><div class="machine-title"><h2>Mises à jour Bridget de la flotte</h2></div><div class="badges"><button class="btn" type="button" id="updatesCheckBtn">Actualiser</button></div></div><div class="row-sub">Statut fédéré non disponible pour l'instant.</div></section>`;
+        paneHtml = `${subBar}<section class="settings-card"><div class="machine-head"><div class="machine-title"><h2>Mises à jour Bridget de la flotte</h2></div><div class="badges"><button class="btn" type="button" id="updatesCheckBtn">Actualiser</button></div></div><div class="row-sub">Statut fédéré indisponible pour l'instant.</div></section>`;
       }
     } else if (activeFleetSub === "automanaged") {
       const auto = data.automanaged || {};
@@ -828,7 +849,7 @@ export function renderSettingsView(ctx) {
           <details class="tech-log settings-det-mt"><summary>Connexions déclarées${(rp.connections || []).length ? ` (${(rp.connections || []).length})` : ""}</summary><div class="table-card settings-nested-table">${cRows}</div></details>
         </section>`;
       } else {
-        paneHtml = `${subBar}<div class="empty-box">Politique de routage non disponible sur ce registre local.</div>`;
+        paneHtml = `${subBar}<div class="empty-box">Politique de routage absente sur ce registre local.</div>`;
       }
     }
   }
@@ -846,6 +867,21 @@ export function renderSettingsView(ctx) {
   }
   for (const b of root.querySelectorAll("[data-lang-value]")) {
     b.onclick = () => onSetLang && onSetLang(b.getAttribute("data-lang-value"));
+  }
+  for (const b of root.querySelectorAll("[data-grammaire-value]")) {
+    b.onclick = () => onSetGrammaire && onSetGrammaire(b.getAttribute("data-grammaire-value"));
+  }
+  const gkBadge = document.getElementById("gkLiveConformityBadge");
+  if (gkBadge) {
+    const verdict = verifierConformiteEcran(document.getElementById("appShell"), "strict");
+    const nbAnom = verdict.anomalies.length;
+    gkBadge.innerHTML = verdict.conforme
+      ? pastilleEtatHtml({ statut: "a_jour", libelleOverride: "Conforme · mode strict" })
+      : pastilleEtatHtml({
+          statut: "attention",
+          libelleOverride: `${nbAnom} ${nbAnom > 1 ? "points" : "point"} à contrôler`,
+        });
+    gkBadge.title = verdict.resumeTexte || "";
   }
   const scopeSel = document.getElementById("settingsScopeSelect");
   if (scopeSel && onSetSettingsScope) scopeSel.onchange = () => onSetSettingsScope(scopeSel.value);

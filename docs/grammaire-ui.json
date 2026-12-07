@@ -30,6 +30,7 @@
   "motsInterdits": [
     "undefined",
     "NaN",
+    "Non disponible",
     "[object Object]"
   ],
   "contradictionsStatuts": [

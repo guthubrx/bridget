@@ -1346,7 +1346,7 @@ pub(crate) async fn route_api_routing_apply(
                 "fields_touched": fields,
                 "registry_sha256": sha256_hex(reread.as_bytes()),
                 "backup": backup_file.to_string_lossy(),
-                "ui_state": "Enregistré et relu — prise en compte à confirmer"
+                "ui_state": "Enregistré et relu - prise en compte à confirmer"
             }))
         },
     )
@@ -2167,7 +2167,7 @@ pub(crate) async fn route_api_machines_repair(
                     Ok(json!({
                         "status": "ok",
                         "action": "macos_keychain_open_terminal",
-                        "ui_state": format!("Terminal ouvert pour déverrouiller {m} — tapez votre mot de passe macOS puis actualisez")
+                        "ui_state": format!("Terminal ouvert pour déverrouiller {m} - tapez votre mot de passe macOS puis actualisez")
                     }))
                 }
                 #[cfg(not(target_os = "macos"))]

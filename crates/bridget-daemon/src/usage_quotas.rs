@@ -3018,6 +3018,17 @@ fn probe_cursor_auth(
     is_local: bool,
     machine_id: &str,
 ) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    if is_local {
+        let has_keychain = std::env::var_os("HOME").is_some_and(|h| {
+            Path::new(&h)
+                .join("Library/Keychains/login.keychain-db")
+                .is_file()
+        });
+        if !has_keychain {
+            return Ok(false);
+        }
+    }
     let child = if is_local {
         let mut cmd = Command::new(command);
         cmd.arg("--list-models")
@@ -3035,7 +3046,7 @@ fn probe_cursor_auth(
             None => String::new(),
         };
         let remote_cmd = format!(
-            "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} --list-models 2>&1 || true",
+            "if [ \"$(uname -s)\" = \"Darwin\" ] && [ ! -f \"$HOME/Library/Keychains/login.keychain-db\" ]; then printf 'unauthenticated\\n'; exit 0; fi; PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} --list-models 2>&1 || true",
             shell_single_quote(command)
         );
         Command::new("ssh")

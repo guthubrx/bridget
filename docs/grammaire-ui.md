@@ -7,8 +7,16 @@ Paramètres mécaniques lus par `audit_ecran.py` : `docs/grammaire-ui.json`.
 
 ## 1. Sémiologie spécifique du projet
 
-- **Palette et thèmes supportés** : clair et sombre (`html[data-theme="light" | "dark"]`), jetons CSS dans `crates/bridget-daemon/assets/console/styles.css`.
-- **Conformité sécurité (zéro style inline sur les nouvelles vues)** : les composants de `Paramètres`, les pastilles d'identité de projet/machine et l'Observateur 24 h utilisent exclusivement des classes CSS dédiées (`.swatch-gray` .. `.swatch-rose`, `.proj-badge-*`, `.tier-pill-s|a|b|c`) sans attribut `style="..."`.
+- **Moteur normatif partagé (`@guthubrx/grammaire-kit` `v0.1.1`)** :
+  - Artéfacts vendored hors build npm dans `crates/bridget-daemon/assets/console/vendor/grammaire-kit.css` et `crates/bridget-daemon/assets/console/vendor/grammaire-kit.iife.js`, embarqués par `include_str!` dans `crates/bridget-daemon/src/console_ui.rs`.
+  - Déclaration métier `DECLARATION_BRIDGET` et deux déclinaisons enregistrées dans `crates/bridget-daemon/assets/console/grammaire.js` :
+    - `bridget-atelier` (défaut) : base `atelier`, pilotage dense de la flotte, des graphes et des forfaits, angles nets.
+    - `bridget-lecture` : base `lecture`, affichage aéré et angles doux pour l'audit des missions et réglages, sélectionnable dans `Paramètres -> Apparence & Projets`.
+  - Tous les états de mission, machine, CLI, forfait et incident passent par `creerPastilleEtat` (forme géométrique Bauhaus SVG + texte, faits obligatoires `motif` et `actionDeblocage` sur pause/blocage) et les alertes de prérequis par `creerBandeauBlocage`.
+- **Conformité sécurité CSP stricte (zéro style ni script inline sur toute la console)** :
+  - En-tête HTTP `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'` servi sur toutes les routes de la console (sans `frame-ancestors` restrictif afin de préserver l'intégration `?embed=drawer`).
+  - Zéro `<script>` inline (`assets/bootstrap.js` externe synchrone), zéro attribut `style="..."`, zéro mutation `.style.*`, zéro `setAttribute('style', ...)`.
+- **Palette et thèmes supportés** : clair et sombre (`html[data-theme="light" | "dark"]`), jetons CSS dans `crates/bridget-daemon/assets/console/styles.css` alignés sur `@guthubrx/theme-kit` (`--panel`, `--sub`, `--sub-hover`, `--ok-soft`, `--warn-soft`, `--err-soft`, `--accent-ink`).
 - **18 teintes d'identité visuelle (projets, machines, accent console)** :
   `gray`, `red`, `orange`, `amber`, `yellow`, `lime`, `green`, `emerald`, `teal`, `cyan`, `sky`, `blue`, `indigo`, `violet`, `purple`, `fuchsia`, `pink`, `rose`.
   Chaque teinte définit un couple lisible en thème clair et en thème sombre (fond doux, bordure, point vif).

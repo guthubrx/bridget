@@ -1,4 +1,5 @@
 import { vendorLogoSvg } from "../logos.js";
+import { pastilleEtatHtml, pctLeftCls, pctWidthCls } from "../grammaire.js";
 import { renderClassBadge, renderEntityBadge } from "./project_identity.js";
 import {
   renderUsageAnalyticsPanel,
@@ -51,7 +52,7 @@ function renderPacingGauge(label, w, now, idleText, lang) {
     const fillCls = (w.status === "idle" || (rem === 100 && !w.resets_at)) ? "idle" : (rem !== null ? tone : "neutral");
     return `<div class="u-gauge">
       <div class="u-gtop"><span class="u-muted">${esc(label)}</span>${pctHtml}</div>
-      <div class="u-track"><div class="u-fill ${fillCls}" style="width:${rem !== null ? rem : 100}%"></div></div>
+      <div class="u-track"><div class="u-fill ${fillCls} ${pctWidthCls(rem !== null ? rem : 100)}"></div></div>
       <div class="u-gsub"><span>${esc(sub)}</span></div>
     </div>`;
   }
@@ -65,8 +66,8 @@ function renderPacingGauge(label, w, now, idleText, lang) {
   const base = Math.min(used, timeElapsed);
   const delta = used - timeElapsed;
   let deltaHtml = "";
-  if (delta <= -2) deltaHtml = `<div class="u-plag" style="left:${used}%;width:${timeElapsed - used}%"></div>`;
-  else if (delta >= 2) deltaHtml = `<div class="u-pahead" style="left:${timeElapsed}%;width:${used - timeElapsed}%"></div>`;
+  if (delta <= -2) deltaHtml = `<div class="u-plag ${pctLeftCls(used)} ${pctWidthCls(timeElapsed - used)}"></div>`;
+  else if (delta >= 2) deltaHtml = `<div class="u-pahead ${pctLeftCls(timeElapsed)} ${pctWidthCls(used - timeElapsed)}"></div>`;
 
   let midTxt = leftSecs <= 0 ? (lang === "en" ? "reset" : "réinitialisé") : `${lang === "en" ? "left" : "reste"} ${formatDurShort(leftSecs)}`;
   let midCls = "u-muted";
@@ -90,9 +91,9 @@ function renderPacingGauge(label, w, now, idleText, lang) {
   return `<div class="u-gauge" title="${esc(tip)}">
     <div class="u-gtop"><span class="u-muted">${esc(label)}</span><span class="u-${tone} u-nw">${rem} %</span></div>
     <div class="u-track u-pace">
-      <div class="u-pbase${deltaHtml ? "" : " round"}" style="width:${base}%"></div>
+      <div class="u-pbase${deltaHtml ? "" : " round"} ${pctWidthCls(base)}"></div>
       ${deltaHtml}
-      <div class="u-pnow" style="left:calc(${timeElapsed}% - 1px)"></div>
+      <div class="u-pnow ${pctLeftCls(timeElapsed)}"></div>
     </div>
     <div class="u-gsub">
       <span class="u-nw">${esc(formatDateTime(startAt, lang))}</span>
@@ -259,7 +260,7 @@ function renderPinButton(eng, pinned, lang, withLabel) {
   const label = withLabel
     ? `<span>${pinned ? (lang === "en" ? "Pinned" : "Épinglé") : (lang === "en" ? "Pin" : "Épingler")}</span>`
     : "";
-  return `<button class="utraj-pin-btn${pinned ? " pinned" : ""}" type="button" data-pin-prov="${esc(eng)}" aria-pressed="${pinned ? "true" : "false"}" title="${esc(title)}">${pinIconSvg()}${label}</button>`;
+  return `<button class="utraj-pin-btn${pinned ? " pinned" : ""}" type="button" data-pin-prov="${esc(eng)}" aria-pressed="${pinned ? "true" : "false"}" aria-label="${esc(title)}" title="${esc(title)}">${pinIconSvg()}${label}</button>`;
 }
 
 function isLightTheme() {
@@ -324,6 +325,26 @@ function trajColor(t, idx, light) {
     return pal.ag_3p[idx % pal.ag_3p.length];
   }
   return pal.other[idx % pal.other.length];
+}
+
+const SWATCH_CLS_BY_COLOR = Object.freeze({
+  "#d88d73": "utraj-sw-claude-0", "#b65e40": "utraj-sw-claude-0",
+  "#e2a78e": "utraj-sw-claude-1", "#9c4d32": "utraj-sw-claude-1",
+  "#d87878": "utraj-sw-codex-hit-0", "#a83c3c": "utraj-sw-codex-hit-0",
+  "#e49393": "utraj-sw-codex-hit-1", "#8f2e2e": "utraj-sw-codex-hit-1",
+  "#59ad8a": "utraj-sw-codex-0", "#267355": "utraj-sw-codex-0",
+  "#7aa2d4": "utraj-sw-codex-1", "#426da6": "utraj-sw-codex-1",
+  "#64b5b0": "utraj-sw-codex-2", "#257d78": "utraj-sw-codex-2",
+  "#6c9be8": "utraj-sw-ag3p-0", "#3655b3": "utraj-sw-ag3p-0",
+  "#9c7ee8": "utraj-sw-ag3p-1", "#6d48b8": "utraj-sw-ag3p-1",
+  "#80a8ee": "utraj-sw-ag3p-2", "#2d68a8": "utraj-sw-ag3p-2",
+  "#d4ad5a": "utraj-sw-aggem-0", "#9f6d14": "utraj-sw-aggem-0",
+  "#c9964e": "utraj-sw-aggem-2", "#8f5f12": "utraj-sw-aggem-2",
+  "#9aa3b2": "utraj-sw-other-0", "#5b6575": "utraj-sw-other-0",
+});
+
+function swatchClassForColor(col) {
+  return SWATCH_CLS_BY_COLOR[String(col || "").toLowerCase()] || "utraj-sw-accent";
 }
 
 function shortAccountHandle(label) {
@@ -581,12 +602,12 @@ function renderSingleProviderCard(group, allProviderIds, colorByKey, now, lang) 
         <button type="button" class="utraj-acc-chip all-chip${allOn ? " active" : ""}" data-prov-all="${esc(group.engine)}">${lang === "en" ? "All" : "Tous"} (${items.length})</button>
         ${items.map((t) => {
           const on = !allOn && trajState.selectedByProvider[group.engine] instanceof Set && trajState.selectedByProvider[group.engine].has(t.key);
-          const col = colorByKey.get(t.key) || "var(--accent)";
-          return `<button type="button" class="utraj-acc-chip${on ? " active" : ""}" data-prov-acc="${esc(group.engine)}|${esc(t.key)}"><span class="utraj-swatch" style="background:${col}"></span><span>${esc(shortChipAccount(t, items))} (${t.used_percent} %)</span></button>`;
+          const swCls = swatchClassForColor(colorByKey.get(t.key));
+          return `<button type="button" class="utraj-acc-chip${on ? " active" : ""}" data-prov-acc="${esc(group.engine)}|${esc(t.key)}"><span class="utraj-swatch ${swCls}"></span><span>${esc(shortChipAccount(t, items))} (${t.used_percent} %)</span></button>`;
         }).join("")}
       </div>`
     : `<div class="utraj-acc-bar">
-        <span class="utraj-acc-static"><span class="utraj-swatch" style="background:${colorByKey.get(items[0].key) || "var(--accent)"}"></span><span>${esc(items[0].account_label)} (${items[0].used_percent} %)</span></span>
+        <span class="utraj-acc-static"><span class="utraj-swatch ${swatchClassForColor(colorByKey.get(items[0].key))}"></span><span>${esc(items[0].account_label)} (${items[0].used_percent} %)</span></span>
       </div>`;
 
   // SVG par fournisseur (380x158, etiquette Maintenant en haut pour zero chevauchement)
@@ -745,7 +766,7 @@ function renderSingleProviderCard(group, allProviderIds, colorByKey, now, lang) 
   svg += `<text x="${pL}" y="${H - 6}" font-size="9.5" fill="var(--muted)">${esc(leftLbl)}</text>`;
   svg += `<text x="${endX}" y="${H - 6}" text-anchor="end" font-size="9.5" fill="var(--muted)">${esc(rightLbl)}</text>`;
   svg += `<line class="utraj-pc-hline" x1="${nowX.toFixed(1)}" y1="${pT}" x2="${nowX.toFixed(1)}" y2="${pT + plotH}" stroke="var(--accent)" stroke-width="1.1" stroke-dasharray="3 3" visibility="hidden"/>`;
-  svg += `<rect class="utraj-pc-catch" x="${pL}" y="${pT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair"/>`;
+  svg += `<rect class="utraj-pc-catch" x="${pL}" y="${pT}" width="${plotW}" height="${plotH}" fill="transparent"/>`;
 
   let footHtml = "";
   if (single) {
@@ -768,11 +789,11 @@ function renderSingleProviderCard(group, allProviderIds, colorByKey, now, lang) 
     </div>`;
   } else {
     footHtml = `<div class="utraj-pc-foot">${activeList.map((t) => {
-      const col = colorByKey.get(t.key) || "var(--accent)";
+      const swCls = swatchClassForColor(colorByKey.get(t.key));
       const accel = formatAccelBadge(t, lang);
       const wall = formatWallLine(t, now, lang);
       return `<div class="utraj-pc-line">
-        <span style="display:inline-flex;align-items:center;gap:5px"><span class="utraj-swatch" style="background:${col}"></span><strong>${esc(shortChipAccount(t, items))}</strong> <span class="u-muted">${t.used_percent} %</span></span>
+        <span class="u-flex-row-center-5"><span class="utraj-swatch ${swCls}"></span><strong>${esc(shortChipAccount(t, items))}</strong> <span class="u-muted">${t.used_percent} %</span></span>
         <span class="u-${accel.tone}">${esc(accel.text)} · ${esc(wall)}</span>
       </div>`;
     }).join("")}</div>`;
@@ -897,7 +918,7 @@ function wireProviderTrajectoriesHover(groups, colorByKey, now, lang) {
         headL = `+${fmtRate(hrs, lang)} h`;
       }
       const rows = activeList.map((t) => {
-        const col = colorByKey.get(t.key) || "var(--accent)";
+        const swCls = swatchClassForColor(colorByKey.get(t.key));
         let val = "-";
         if (!inFut) {
           const frac = Math.max(0, Math.min(1, (sx - pL) / (nowX - pL)));
@@ -914,13 +935,11 @@ function wireProviderTrajectoriesHover(groups, colorByKey, now, lang) {
           const est = Math.min(100, Math.round(t.used_percent + rate * hrs));
           val = est >= 100 ? (lang === "en" ? "100 % (Wall)" : "100 % (Mur)") : `~${est} %`;
         }
-        return `<div class="utraj-tt-row"><span class="utraj-tt-name"><span class="utraj-swatch" style="background:${col}"></span>${esc(shortChipAccount(t, g.items))}</span><span class="utraj-tt-val">${val}</span></div>`;
+        return `<div class="utraj-tt-row"><span class="utraj-tt-name"><span class="utraj-swatch ${swCls}"></span>${esc(shortChipAccount(t, g.items))}</span><span class="utraj-tt-val">${val}</span></div>`;
       }).join("");
-      tt.innerHTML = `<div class="utraj-tt-head"><span>${esc(headL)}</span><span style="color:var(--muted);font-weight:500">${inFut ? "Projection" : (lang === "en" ? "Measured" : "Mesuré")}</span></div>${rows}`;
+      tt.innerHTML = `<div class="utraj-tt-head"><span>${esc(headL)}</span><span class="u-muted-fw500">${inFut ? "Projection" : (lang === "en" ? "Measured" : "Mesuré")}</span></div>${rows}`;
+      tt.classList.toggle("dock-left", sx > W * 0.55);
       tt.classList.add("visible");
-      const sr = stage.getBoundingClientRect();
-      tt.style.left = `${Math.min(sr.width - 170, Math.max(8, e.clientX - sr.left + 10))}px`;
-      tt.style.top = `${Math.max(6, Math.min(sr.height - 80, e.clientY - sr.top - 10))}px`;
     };
     catchR.onmouseleave = () => {
       hLine.setAttribute("visibility", "hidden");
@@ -1127,7 +1146,7 @@ export function renderUsageView(ctx) {
     const price = ya && typeof ya.monthly_price === "number" ? `${ya.monthly_price} ${ya.currency || "$"}/mois` : "";
     const txt = lbl && price ? `${lbl} · ${price}` : (lbl || price || (lang === "en" ? "Plan ?" : "Forfait ?"));
     const key = s.account_email || s.account_id || s.id;
-    return `<button type="button" class="arb-plan-btn" style="margin-left:6px" data-usage-plan-eng="${esc(s.engine)}" data-usage-plan-key="${esc(key)}">${esc(txt)} ✎</button>`;
+    return `<button type="button" class="arb-plan-btn u-ml-6" data-usage-plan-eng="${esc(s.engine)}" data-usage-plan-key="${esc(key)}">${esc(txt)} ✎</button>`;
   };
 
   const renderResets = (s) => {
@@ -1137,7 +1156,7 @@ export function renderUsageView(ctx) {
     const n = s.manual_resets_available;
     const exps = (s.manual_reset_expirations || []).filter((t) => t > now).sort((a, b) => a - b);
     const expTxt = n > 0 && exps.length ? exps.slice(0, 2).map((t) => `exp. ${formatShortDate(t, lang)}`).join("<br/>") : "-";
-    const triggerBtn = n > 0 && s.logged_in !== false ? `<div style="margin-top:4px"><button type="button" class="u-btn" data-usage-reset="${esc(s.id)}">${lang === "en" ? "Activate" : "Activer"}</button></div>` : "";
+    const triggerBtn = n > 0 && s.logged_in !== false ? `<div class="u-mt-4"><button type="button" class="u-btn" data-usage-reset="${esc(s.id)}">${lang === "en" ? "Activate" : "Activer"}</button></div>` : "";
     return `<div class="u-resets"><div><strong>${n}</strong> reset${n > 1 ? "s" : ""}</div><div class="u-rsub">${expTxt}</div>${triggerBtn}</div>`;
   };
 
@@ -1146,10 +1165,21 @@ export function renderUsageView(ctx) {
     const isRec = Boolean(ya && ya.is_recommended);
     const isActive = isRec && s.logged_in !== false;
     const badge = s.logged_in === false
-      ? `<span class="arb-state">${lang === "en" ? "Offline" : "Hors session"}</span>`
+      ? pastilleEtatHtml({
+          statut: "a_connecter",
+          libelleOverride: lang === "en" ? "Offline" : "Hors session",
+          faits: {
+            motif: "Session expirée ou non connectée.",
+            actionDeblocage: "Cliquer sur Connecter pour rouvrir la session.",
+          },
+        })
       : (isActive
-          ? `<span class="arb-state active">● ${lang === "en" ? "Active (primary)" : "Actif (prioritaire)"}</span>`
-          : `<span class="arb-state">${lang === "en" ? "Standby" : "En réserve"}</span>`);
+          ? pastilleEtatHtml({ statut: "actif", libelleOverride: lang === "en" ? "Active (primary)" : "Actif (prioritaire)" })
+          : pastilleEtatHtml({
+              statut: "reporte",
+              libelleOverride: lang === "en" ? "Standby" : "En réserve",
+              faits: { motif: "Compte connecté en réserve disponible pour l'arbitrage." },
+            }));
     const hosts = (s.machines && s.machines.length) ? s.machines : (s.machine_id ? [s.machine_id] : []);
     const chipTitle = s.source_state === "disconnected"
       ? (lang === "en" ? "Isolated profile ready, waiting for sign-in" : "Profil prêt, en attente de connexion")
@@ -1174,8 +1204,9 @@ export function renderUsageView(ctx) {
     }
 
     const isBusy = refreshing && refreshingId === s.id;
+    const refLbl = lang === "en" ? `Refresh ${s.account_label}` : `Actualiser ${s.account_label}`;
     const refBtn = withRefresh && s.source_state !== "inactive_cached"
-      ? `<button class="u-btn" type="button" title="${lang === "en" ? "Refresh" : "Actualiser"}" data-refresh-sub="${esc(s.id)}" ${refreshing ? "disabled" : ""}>${isBusy ? '<span class="spinner"></span>' : "↻"}</button>`
+      ? `<button class="u-btn" type="button" aria-label="${esc(refLbl)}" title="${lang === "en" ? "Refresh" : "Actualiser"}" data-refresh-sub="${esc(s.id)}" ${refreshing ? "disabled" : ""}>${isBusy ? '<span class="spinner"></span>' : "↻"}</button>`
       : "";
     const pinBtn = engineMode === "manual" && s.logged_in !== false
       ? `<button class="u-btn" type="button" data-pin-eng="${esc(s.engine)}" data-pin-key="${esc(s.account_email || s.account_id || s.id)}">${lang === "en" ? "Use" : "Choisir"}</button>`
@@ -1206,7 +1237,7 @@ export function renderUsageView(ctx) {
 
     return `<div class="u-row${isActive ? " is-active" : ""}${subTrajs.length ? " has-spark" : ""}">
       <div class="u-who">
-        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span class="u-email">${esc(s.account_label)}</span>${badge}${renderPlanBtn(s)}</div>
+        <div class="u-flex-row-wrap-5"><span class="u-email">${esc(s.account_label)}</span>${badge}${renderPlanBtn(s)}</div>
         ${chips}
       </div>
       ${gauges}

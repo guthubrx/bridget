@@ -11,6 +11,21 @@ import { renderActivityView, resetActivityDagZoom } from "./views/activity.js";
 import { renderMachinesView } from "./views/machines.js";
 import { renderSettingsView } from "./views/settings.js";
 import { renderUsageView } from "./views/usage.js";
+import {
+  appliquerDeclinaisonBridget,
+  humaniserTexteVisible,
+  initialiserDeclinaisonBridget,
+  lireIdGrammaireActif,
+  pctWidthCls,
+} from "./grammaire.js";
+
+function setFillWidthPct(el, pct) {
+  if (!el) return;
+  for (const cls of [...el.classList]) {
+    if (cls.startsWith("gk-w-")) el.classList.remove(cls);
+  }
+  el.classList.add(pctWidthCls(pct));
+}
 
 const UI_PREFS_KEY = "bridget_console_prefs_v1";
 const mediaDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
@@ -171,7 +186,7 @@ function applyTheme(pref) {
   const resolved = resolveTheme(pref);
   document.documentElement.setAttribute("data-theme-pref", pref);
   document.documentElement.setAttribute("data-theme", resolved);
-  for (const btn of document.querySelectorAll(".theme-opt")) {
+  for (const btn of document.querySelectorAll(".theme-opt[data-theme-value]")) {
     btn.setAttribute("aria-checked", String(btn.getAttribute("data-theme-value") === pref));
   }
   const lbl = document.getElementById("themeResolved");
@@ -247,7 +262,7 @@ function applySidebarState() {
 function showFeedback(kind, icon, text) {
   const stack = document.getElementById("toastStack");
   if (!stack) return;
-  const safeText = String(text ?? "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
+  const safeText = humaniserTexteVisible(text).replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
   const safeIcon = String(icon ?? "●").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
   const toast = document.createElement("div");
   toast.className = `toast toast-${kind || "ok"}`;
@@ -343,16 +358,16 @@ function loginWidgetsHtml(conn) {
       <button class="btn primary" type="button" id="copyDeviceCodeBtn">Copier le code</button>
     </div>
     <div id="loginUrlRow" class="login-actions hidden"><button class="btn primary" type="button" id="openAuthUrlBtn">Ouvrir la page de connexion</button></div>
-    <div id="loginKeychainBox" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+    <div id="loginKeychainBox" class="hidden u-flex-col-8">
       <div class="code-row">
         <input id="loginKeychainInput" type="password" placeholder="Mot de passe de la session macOS sur ${esc(conn.machine_id)} (non enregistré)" autocomplete="off" />
         <button class="btn primary" type="button" id="sendKeychainBtn">Déverrouiller</button>
       </div>
-      <label class="row-sub" style="display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text)">
+      <label class="row-sub u-label-check-row">
         <input id="loginKeychainPersist" type="checkbox" />
         <span>Garder le trousseau déverrouillé en veille sur ${esc(conn.machine_id)} (mode serveur worker)</span>
       </label>
-      <div id="loginKeychainWarn" class="arb-note hidden" style="border-color:var(--warn-border);color:var(--warn)">
+      <div id="loginKeychainWarn" class="arb-note arb-note-warn hidden">
         <span><strong>Attention (sécurité macOS) :</strong> exécute <code>security set-keychain-settings</code> sans délai d'auto-verrouillage sur ${esc(conn.machine_id)} pour que Cursor, Claude et Antigravity restent utilisables en SSH même en veille. À n'activer que sur un Mac en lieu sûr dédié aux workers (réversible dans Trousseau d'accès).</span>
       </div>
     </div>
@@ -702,7 +717,7 @@ async function handleTogglePreview(conn) {
               method: "POST",
               body: JSON.stringify({ preview_id: preview.preview_id }),
             });
-            showFeedback("ok", "✓", res.ui_state || "Enregistré et relu — prise en compte à confirmer");
+            showFeedback("ok", "✓", res.ui_state || "Enregistré et relu - prise en compte à confirmer");
             await loadStatus();
           } catch (e) {
             const st = e.payload && e.payload.ui_state ? e.payload.ui_state : `Refusé : ${e.message}`;
@@ -929,7 +944,7 @@ function handleOpenAddServerModal() {
         document.getElementById("addSrvPort").value = String(preflightData.detected_port);
       }
       const ep = preflightData.existing_profiles || {};
-      const warns = (preflightData.warnings || []).map((w) => `<div style="color:var(--warn)">▲ ${esc(w)}</div>`).join("");
+      const warns = (preflightData.warnings || []).map((w) => `<div class="u-text-warn">▲ ${esc(w)}</div>`).join("");
       box.innerHTML = `<strong>${esc(preflightData.os)} ${esc(preflightData.arch)}</strong> · port <code>${esc(preflightData.detected_port || 22)}</code> · utilisateur <code>${esc(preflightData.remote_user)}</code> (<code>${esc(preflightData.remote_home)}</code>)<br>`
         + `CLIs : <code>${esc((preflightData.detected_engines || []).join(", ") || "aucun")}</code> · sudo sans mot de passe : <strong>${preflightData.has_sudo_nopass ? "oui" : "non"}</strong> · coffre <code>${esc(preflightData.vault_tool)}</code> : ${preflightData.vault_tool_ready ? "prêt" : "absent"} · /dev/shm : ${esc(preflightData.shm_free_mb)} Mio<br>`
         + `Profils présents : Claude ${ep.claude ? "oui" : "non"}, Codex ${ep.codex ? "oui" : "non"}${warns}`;
@@ -946,7 +961,7 @@ function handleOpenAddServerModal() {
       if (sudoNote) {
         sudoNote.textContent = canDed
           ? "sudo sans mot de passe détecté : vous pouvez isoler dans un compte Unix dédié (combinable avec le coffre chiffré)."
-          : "sudo non disponible sans mot de passe : le compte SSH actuel sera utilisé (le coffre chiffré fonctionne sans sudo).";
+          : "sudo absent sans mot de passe : le compte SSH actuel sera utilisé (le coffre chiffré fonctionne sans sudo).";
       }
       const recProt = preflightData.recommended_protection === "standard" ? "standard" : "encrypted";
       const protRadio = document.querySelector(`input[name="addSrvProt"][value="${recProt}"]`);
@@ -1063,7 +1078,7 @@ function handleOpenSshModal(existing) {
             loadMachines(true);
             loadStatus();
           } else {
-            msg.innerHTML = `<div class="ssh-diag-box" style="margin-top:8px">
+            msg.innerHTML = `<div class="ssh-diag-box u-mt-8">
               <div class="ssh-diag-title">✕ ${esc(res.ui_state || "Connexion SSH refusée")}</div>
               ${res.detail ? `<div class="ssh-diag-raw">${esc(res.detail)}</div>` : ""}
               <div class="ssh-diag-actions">
@@ -1110,8 +1125,8 @@ async function handleRemoveMachine(machineOrId) {
     ? `${list(ssh.aliases)}${ssh.hostname ? ` (${esc(ssh.hostname)})` : ""}`
     : "absente";
   const opts = [
-    fed.state === "to_remove" ? `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-weight:400"><input id="removeLocalOnly" type="checkbox"${!reachable ? " checked" : ""} /><span>Serveur disparu / sans accès SSH : purger le tunnel localement sur le maître sans le contacter</span></label>` : "",
-    ssh.state === "to_remove" ? `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-weight:400"><input id="removeSshCfg" type="checkbox"${!inFed || !reachable ? " checked" : ""} /><span>Supprimer aussi l'entrée SSH locale (<code>~/.ssh/config</code>, sauvegarde automatique)</span></label>` : "",
+    fed.state === "to_remove" ? `<label class="u-label-check-start"><input id="removeLocalOnly" type="checkbox"${!reachable ? " checked" : ""} /><span>Serveur disparu / sans accès SSH : purger le tunnel localement sur le maître sans le contacter</span></label>` : "",
+    ssh.state === "to_remove" ? `<label class="u-label-check-start"><input id="removeSshCfg" type="checkbox"${!inFed || !reachable ? " checked" : ""} /><span>Supprimer aussi l'entrée SSH locale (<code>~/.ssh/config</code>, sauvegarde automatique)</span></label>` : "",
   ].filter(Boolean).join("");
   const body = `<p>Les éléments cochés pour <strong>${esc(id)}</strong> seront retirés. Ses tâches, résultats, fichiers et clés SSH sont conservés.</p>
     <dl class="kv">
@@ -1152,9 +1167,9 @@ async function handleRemoveMachine(machineOrId) {
 function handleRepairMachine(machine, repair) {
   if (repair.action === "macos_keychain_unlock_guide") {
     const cmd = `ssh -t ${machine.machine_id} 'security unlock-keychain ~/Library/Keychains/login.keychain-db && security set-keychain-settings ~/Library/Keychains/login.keychain-db'`;
-    const body = `<p>Sur <strong>${esc(machine.machine_id)}</strong> (macOS), le trousseau est actuellement verrouillé. Par sécurité, Apple demande votre mot de passe de session une fois pour le déverrouiller — aucun mot de passe ne transite par cette page.</p>
+    const body = `<p>Sur <strong>${esc(machine.machine_id)}</strong> (macOS), le trousseau est actuellement verrouillé. Par sécurité, Apple demande votre mot de passe de session une fois pour le déverrouiller - aucun mot de passe ne transite par cette page.</p>
       <p>Cliquez sur <strong>Ouvrir dans Terminal</strong> : une fenêtre Terminal s'ouvre directement sur la demande de mot de passe, déverrouille le trousseau et <strong>désactive son verrouillage automatique</strong> jusqu'au prochain redémarrage du Mac.</p>
-      <details class="tech-log"><summary>Voir ou copier la commande manuellement</summary><div class="cmd-box" style="margin:8px"><code>${esc(cmd)}</code></div></details>
+      <details class="tech-log"><summary>Voir ou copier la commande manuellement</summary><div class="cmd-box u-m-8"><code>${esc(cmd)}</code></div></details>
       <div id="copyKcMsg" class="row-sub"></div>`;
     openModal(`Déverrouiller macOS · ${machine.machine_id}`, body, [
       { label: "Fermer", onClick: closeModal },
@@ -1238,9 +1253,9 @@ function handleBatchUpdateClients(items, title) {
   };
   const rowsHtml = items.map((it, idx) => {
     const ver = it.client.latest_version ? ` (${esc(it.client.version || "?")} -> ${esc(it.client.latest_version)})` : (it.client.version ? ` (${esc(it.client.version)})` : "");
-    return `<div class="batch-item" id="bItem${idx}"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0"><input type="checkbox" id="bChk${idx}" checked /><span><strong>${esc(it.machine.machine_id)}</strong> · ${esc(it.client.label)}<span class="row-sub">${ver}</span></span></label><span class="row-sub" id="bStat${idx}">En attente</span></div>`;
+    return `<div class="batch-item" id="bItem${idx}"><label class="u-label-batch-chk"><input type="checkbox" id="bChk${idx}" checked /><span><strong>${esc(it.machine.machine_id)}</strong> · ${esc(it.client.label)}<span class="row-sub">${ver}</span></span></label><span class="row-sub" id="bStat${idx}">En attente</span></div>`;
   }).join("");
-  const toggleBar = items.length > 1 ? `<div style="display:flex;gap:8px;margin-bottom:8px"><button type="button" class="btn subtle" id="bSelAll">Tout cocher</button><button type="button" class="btn subtle" id="bSelNone">Tout décocher</button></div>` : "";
+  const toggleBar = items.length > 1 ? `<div class="u-flex-row-8-mb8"><button type="button" class="btn subtle" id="bSelAll">Tout cocher</button><button type="button" class="btn subtle" id="bSelNone">Tout décocher</button></div>` : "";
   const body = `<p>Mise à jour officielle séquentielle sur les machines joignables. Cochez les cibles souhaitées. Aucun compte ni service Bridget existant ne sera modifié.</p>${toggleBar}<div class="batch-list">${rowsHtml}</div><details id="batchLogDetails" class="tech-log"><summary>Voir la sortie en direct</summary><pre id="batchLog" class="live-terminal"></pre></details><div id="batchResult" class="login-banner hidden"></div>`;
 
   const runOne = (item) => new Promise(async (resolve) => {
@@ -1303,7 +1318,7 @@ function handleBatchUpdateClients(items, title) {
         if (cancelled) { loadMachines(true); return; }
         const total = selected.length;
         const resBox = document.getElementById("batchResult");
-        if (resBox) { resBox.className = `login-banner ${errCount === 0 ? "ok" : "warn"}`; resBox.innerHTML = `<strong>${errCount === 0 ? "✓" : "▲"} ${okCount}/${total} client(s) mis à jour${errCount > 0 ? ` · ${errCount} échec(s)` : ""}</strong>`; resBox.classList.remove("hidden"); }
+        if (resBox) { resBox.className = `login-banner ${errCount === 0 ? "ok" : "warn"}`; resBox.innerHTML = `<strong>${errCount === 0 ? "✓" : "▲"} ${okCount}/${total} ${total > 1 ? "clients" : "client"} mis à jour${errCount > 0 ? ` · ${errCount} ${errCount > 1 ? "échecs" : "échec"}` : ""}</strong>`; resBox.classList.remove("hidden"); }
         if (errCount > 0) { const det = document.getElementById("batchLogDetails"); if (det) det.open = true; }
         const foot = document.getElementById("modalFoot");
         if (foot) { foot.innerHTML = ""; const closeB = document.createElement("button"); closeB.type = "button"; closeB.className = "btn primary"; closeB.textContent = "Fermer"; closeB.onclick = closeModal; foot.appendChild(closeB); }
@@ -1351,7 +1366,7 @@ function handleDeployClient(machine, client, mode) {
         <div id="depPill2" class="step-pill">2. Installation</div>
         <div id="depPill3" class="step-pill">3. Vérification</div>
       </div>
-      <div class="progress-bar"><div id="depFill" class="progress-fill running" style="width:15%"></div></div>
+      <div class="progress-bar"><div id="depFill" class="progress-fill running gk-w-15"></div></div>
       <details id="depLogDetails" class="tech-log"><summary>Voir les commandes et la sortie en direct</summary><pre id="depLog" class="live-terminal"></pre></details>
     </div>
     <div id="depResult" class="login-banner hidden"></div>`;
@@ -1396,7 +1411,7 @@ function handleDeployClient(machine, client, mode) {
               const timer = document.getElementById("depTimer");
               if (timer) timer.textContent = fmtSec(res.elapsed_secs || 0);
               const fill = document.getElementById("depFill");
-              if (fill) fill.style.width = `${res.percent || 20}%`;
+              setFillWidthPct(fill, res.percent || 20);
               const stepTxt = document.getElementById("depStepText");
               if (res.running) {
                 if (stepTxt) stepTxt.innerHTML = `<span class="spinner" aria-hidden="true"></span> ${esc(res.step_label || "En cours…")}`;
@@ -1406,7 +1421,7 @@ function handleDeployClient(machine, client, mode) {
                 stopDeployPolling();
                 const ok = res.exit_code === 0;
                 if (stepTxt) stepTxt.textContent = ok ? "✓ Terminé" : `✕ ${res.step_label || "Échec"}`;
-                if (fill) { fill.classList.remove("running"); fill.classList.add(ok ? "ok" : "err"); fill.style.width = "100%"; }
+                if (fill) { fill.classList.remove("running"); fill.classList.add(ok ? "ok" : "err"); setFillWidthPct(fill, 100); }
                 setPills(res.step_index || 2, !ok, ok);
                 const resBox = document.getElementById("depResult");
                 if (resBox) {
@@ -1467,7 +1482,8 @@ async function handleRunMaintenance() {
     const res = await apiRequest("/api/maintenance/run", { method: "POST", body: JSON.stringify({}) });
     const r = res.report || {};
     const mb = ((r.reclaimed_bytes || 0) / 1048576).toFixed(1);
-    showFeedback("ok", "✓", `Purge terminée : ${r.total_rows_deleted || 0} lignes supprimées, ${mb} Mo récupérés sur bridget.db (${r.backups_removed || 0} ancienne(s) sauvegarde(s) retirée(s)).`);
+    const bRem = Number(r.backups_removed || 0);
+    showFeedback("ok", "✓", `Purge terminée : ${r.total_rows_deleted || 0} lignes supprimées, ${mb} Mo récupérés sur bridget.db (${bRem} ${bRem > 1 ? "anciennes sauvegardes retirées" : "ancienne sauvegarde retirée"}).`);
     loadSettings();
   } catch (e) { showFeedback("err", "✕", e.message); }
 }
@@ -1903,12 +1919,12 @@ async function handleManageUsageAccount(sub) {
   const extraHtml = extraList.length
     ? `<details class="pick-conn-extra">
         <summary>Autres profils ${esc(sub.engine)} sur ces machines (${extraList.length} · autre compte)</summary>
-        <div class="pick-conn-list" style="margin-top:8px">${extraList.map((c, idx) => renderPickRow(c, primaryList.length + idx, false)).join("")}</div>
+        <div class="pick-conn-list u-mt-8">${extraList.map((c, idx) => renderPickRow(c, primaryList.length + idx, false)).join("")}</div>
       </details>`
     : "";
   const verb = logoutFirst ? "Changer" : "Connecter";
-  const body = `<p class="row-sub" style="margin:0 0 10px">Cochez les machines à modifier : Bridget enchaîne la reconnexion l'une après l'autre dans une seule fenêtre.</p>
-    <div style="display:flex;justify-content:flex-end;margin-bottom:8px">
+  const body = `<p class="row-sub u-mb-10-0">Cochez les machines à modifier : Bridget enchaîne la reconnexion l'une après l'autre dans une seule fenêtre.</p>
+    <div class="u-flex-end-mb8">
       <button class="btn sm" type="button" id="pickConnToggleAll">Tout décocher</button>
     </div>
     <div class="pick-conn-list">${primaryHtml}</div>
@@ -2157,6 +2173,11 @@ function render() {
       themePref: state.themePref,
       resolvedTheme: resolveTheme(state.themePref),
       lang: state.lang,
+      grammaireId: lireIdGrammaireActif(),
+      onSetGrammaire: (gid) => {
+        appliquerDeclinaisonBridget(gid, document.documentElement);
+        render();
+      },
       onSetSettingsTab: (tab) => { state.settingsTab = tab || "appearance"; selectView("settings", { sub: state.settingsTab, replace: true }); },
       onSetSettingsFleetSub: (sub) => { state.settingsFleetSub = sub || "updates"; render(); },
       onSetSettingsScope: (sc) => { state.settingsScope = sc || "global"; render(); },
@@ -2755,7 +2776,7 @@ async function handleRunIntrospection() {
   try {
     state.introspectionData = await runIntrospection24h();
     const n = (state.introspectionData && state.introspectionData.suggestions && state.introspectionData.suggestions.length) || 0;
-    showFeedback("ok", "✓", `Analyse 24 h terminée (0 jeton) : ${n} suggestion(s).`);
+    showFeedback("ok", "✓", `Analyse 24 h terminée (0 jeton) : ${n} ${n > 1 ? "suggestions" : "suggestion"}.`);
     render();
   } catch (e) {
     showFeedback("err", "✕", `Observateur 24 h : ${e.message}`);
@@ -2792,7 +2813,7 @@ async function handleAccountsSwitch(payload) {
     });
     const ch = (res && res.registry_switch && res.registry_switch.changed) || 0;
     const modeLabel = payload.mode === "auto" ? "Auto · Zéro gâchis" : (payload.mode === "relay" ? "Relais" : "Manuel");
-    showFeedback("ok", "✓", `${payload.engine} : mode ${modeLabel} appliqué (${ch} connexion(s) basculée(s), effet immédiat).`);
+    showFeedback("ok", "✓", `${payload.engine} : mode ${modeLabel} appliqué (${ch} ${ch > 1 ? "connexions basculées" : "connexion basculée"}, effet immédiat).`);
     await Promise.all([loadStatus(), loadArbitrage(true)]);
     if (state.usageData) loadUsage(false, true);
   } catch (e) {
@@ -2869,7 +2890,7 @@ function handleEditSubscriptionProfile(engine, accountKey, current) {
       </div>`
     : "";
   const body = `<p>Choisissez un palier fournisseur ou ajustez le tarif mensuel. L'arbitre « Zéro gâchis » pondère la priorité selon la capacité réelle de chaque forfait.</p>
-    <div style="display:flex;flex-direction:column;gap:9px;margin-top:8px">
+    <div class="u-flex-col-9-mt8">
       <div class="row-sub">Compte : <strong>${esc(cur.account_label || accountKey)}</strong> (${esc(engine)})</div>
       ${presetsHtml}
       <label class="field"><span>Nom du forfait</span><input id="profPlan" type="text" value="${esc(cur.plan_label || "")}" placeholder="Ultra, Pro 200, AI Pro, Plus…" /></label>
@@ -2948,7 +2969,7 @@ function handleTriggerBankedReset({ engine, subscriptionId, account }) {
       <dt>Compte cible</dt><dd><strong>${esc(account.account_label || account.account_key)}</strong></dd>
       <dt>Forfait</dt><dd>${esc(plan || engine)}</dd>
       <dt>Resets en banque</dt><dd>${esc(String(account.manual_resets_available || 0))} (exp. ${esc(expText)})</dd>
-      <dt>Quota 7j actuel</dt><dd>${typeof account.remaining_7d_percent === "number" ? `${account.remaining_7d_percent} %` : "—"}</dd>
+      <dt>Quota 7j actuel</dt><dd>${typeof account.remaining_7d_percent === "number" ? `${account.remaining_7d_percent} %` : "-"}</dd>
     </dl>
     <div id="resetConfirmMsg" class="row-sub">Une fois le reset déclenché dans la fenêtre du fournisseur, cliquez sur « Actualiser et vérifier » ci-dessous.</div>`;
   openModal("Activer un reset en banque", body, [
@@ -2976,17 +2997,17 @@ function handleOpenPrepareFleetModal(defaultEngine) {
     || [];
   const eng = defaultEngine || "antigravity";
   const checks = machines.map((m) =>
-    `<label style="display:inline-flex;align-items:center;gap:5px;margin-right:10px;cursor:pointer"><input type="checkbox" name="pfMach" value="${esc(m)}" checked />${esc(m)}</label>`
+    `<label class="u-label-inline-chk"><input type="checkbox" name="pfMach" value="${esc(m)}" checked />${esc(m)}</label>`
   ).join("");
   const body = `<p>Prépare un profil isolé dédié sur les serveurs cochés (aucune copie de secrets, le compte principal reste intact), puis lance la connexion groupée OAuth.</p>
-    <div style="display:flex;flex-direction:column;gap:10px;margin-top:8px">
-      <label>Fournisseur<br/><select id="pfEngine" class="arb-tier-select" style="width:100%;margin-top:4px">
+    <div class="u-flex-col-10-mt8">
+      <label>Fournisseur<br/><select id="pfEngine" class="arb-tier-select u-w100-mt4">
         <option value="antigravity" ${eng === "antigravity" ? "selected" : ""}>Antigravity</option>
         <option value="claude" ${eng === "claude" ? "selected" : ""}>Claude</option>
         <option value="codex" ${eng === "codex" ? "selected" : ""}>Codex</option>
       </select></label>
-      <label>Nom court du compte (ex. perso, compte-b)<br/><input id="pfSlot" type="text" placeholder="compte-b" style="width:100%;margin-top:4px;padding:6px 8px;border:1px solid var(--border);border-radius:5px;background:var(--bg);color:var(--text)" /></label>
-      <div><div style="margin-bottom:4px">Serveurs cibles</div><div>${checks}</div></div>
+      <label>Nom court du compte (ex. perso, compte-b)<br/><input id="pfSlot" type="text" placeholder="compte-b" class="u-input-full-mt4" /></label>
+      <div><div class="u-mb-4">Serveurs cibles</div><div>${checks}</div></div>
       <div id="pfStatus" class="row-sub"></div>
     </div>`;
   openModal("Ajouter un compte isolé sur la flotte", body, [
@@ -3015,7 +3036,8 @@ function handleOpenPrepareFleetModal(defaultEngine) {
           if (res.errors && res.errors.length) {
             showFeedback("warn", "▲", `Préparation partielle : ${res.errors.join(" ; ")}`);
           } else {
-            showFeedback("ok", "✓", `${createdIds.size} profil(s) isolé(s) prêt(s).`);
+            const nCreated = createdIds.size;
+            showFeedback("ok", "✓", `${nCreated} ${nCreated > 1 ? "profils isolés prêts" : "profil isolé prêt"}.`);
           }
           if (toLogin.length) handleBatchLogin(toLogin);
         } catch (e) {
@@ -3131,8 +3153,9 @@ async function loadActivityDetail(kind, id, silent = false) {
 
 function handleCancelActivity(kind, id, title, activeStepsCount) {
   const kindLabel = kind === "graph" ? "le graphe" : "la tâche unitaire";
-  const extra = kind === "graph" && activeStepsCount > 0
-    ? `<p class="row-sub">${Number(activeStepsCount)} étape(s) active(s) ou en attente seront arrêtées proprement. Aucun workspace n'est supprimé.</p>`
+  const nActiveSteps = Number(activeStepsCount);
+  const extra = kind === "graph" && nActiveSteps > 0
+    ? `<p class="row-sub">${nActiveSteps} ${nActiveSteps > 1 ? "étapes actives ou en attente seront arrêtées" : "étape active ou en attente sera arrêtée"} proprement. Aucun workspace n'est supprimé.</p>`
     : `<p class="row-sub">La mission passera en annulation contrôlée via le daemon Bridget. Aucun workspace n'est supprimé.</p>`;
   const body = `<p>Confirmer l'annulation de <strong>${esc(kindLabel)}</strong> :</p>
     <div class="activity-confirm-box"><strong>${esc(title || id)}</strong><div class="mono row-sub">${esc(id)}</div></div>${extra}`;
@@ -3362,6 +3385,11 @@ window.addEventListener("message", (event) => {
 const initialParamTheme = initialUrlParams.get("theme");
 if (initialParamTheme === "light" || initialParamTheme === "dark" || initialParamTheme === "system") applyTheme(initialParamTheme);
 else applyTheme(state.themePref);
+try {
+  initialiserDeclinaisonBridget(document.documentElement);
+} catch (err) {
+  console.warn("[grammaire-kit]", err);
+}
 const initialParamLang = initialUrlParams.get("lang");
 if (initialParamLang === "fr" || initialParamLang === "en") { state.lang = initialParamLang; applyLangChrome(); }
 if (state.embedMode === "drawer") document.documentElement.setAttribute("data-embed", "drawer");

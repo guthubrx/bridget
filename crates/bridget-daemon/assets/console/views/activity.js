@@ -1,5 +1,21 @@
 import { vendorLogoSvg } from "../logos.js";
+import {
+  bandeauBlocageHtml,
+  humaniserTexteVisible,
+  pastilleEtatHtml,
+  pctLeftCls,
+  pctWidthCls,
+  shortHumanId,
+} from "../grammaire.js";
 import { renderEntityBadge } from "./project_identity.js";
+
+function setLeftPctCls(el, pct) {
+  if (!el) return;
+  for (const cls of [...el.classList]) {
+    if (cls.startsWith("gk-l-")) el.classList.remove(cls);
+  }
+  el.classList.add(pctLeftCls(pct));
+}
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function fmtSecs(secs) {
@@ -8,22 +24,25 @@ function fmtSecs(secs) {
   const m = Math.floor(s / 60), r = s % 60;
   return m < 60 ? `${m}m ${r}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
 }
-const fmtDuration = (s, e, n) => (s ? fmtSecs((e || n || Math.floor(Date.now() / 1000)) - s) : "—");
+const fmtDuration = (s, e, n) => (s ? fmtSecs((e || n || Math.floor(Date.now() / 1000)) - s) : "-");
 function fmtTime(ts) {
-  if (!ts) return "—";
+  if (!ts) return "-";
   try { return new Date(ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit" }); } catch { return String(ts); }
 }
-const fmtTokens = (n) => { const v = Number(n) || 0; return !v ? "—" : (v >= 1e6 ? `${(v / 1e6).toFixed(2)} M` : (v >= 1e3 ? `${(v / 1e3).toFixed(1)} k` : String(v))); };
+const fmtTokens = (n) => { const v = Number(n) || 0; return !v ? "-" : (v >= 1e6 ? `${(v / 1e6).toFixed(2)} M` : (v >= 1e3 ? `${(v / 1e3).toFixed(1)} k` : String(v))); };
 const fmtCost = (usd) => (usd == null || Number.isNaN(Number(usd)) ? "" : (Number(usd) < 0.01 ? `~$${Number(usd).toFixed(4)}` : `~$${Number(usd).toFixed(2)}`));
 
 const STATE_MAP = {
-  running: ["En cours", "act-st-run"], launching: ["Lancement", "act-st-run"], working: ["En cours", "act-st-run"], starting: ["Démarrage", "act-st-run"],
-  mission_pending: ["Envoi mission", "act-st-run"], queued: ["Admise", "act-st-wait"], admitted: ["Admise", "act-st-wait"], waiting_dependencies: ["En attente", "act-st-wait"],
-  waiting_for_children: ["Attente enfants", "act-st-run"], cancelling: ["Annulation…", "act-st-warn"], completed: ["Terminé", "act-st-ok"], result_available: ["Terminée", "act-st-ok"],
-  partial_failure: ["Partiel", "act-st-warn"], failed: ["Échec", "act-st-err"], cancelled: ["Annulé", "act-st-muted"],
-  skipped_condition_not_met: ["Branche écartée", "act-st-skip"], skipped_dependency_failed: ["Sautée (dép.)", "act-st-skip"],
+  running: ["En cours", "actif"], launching: ["Lancement", "demarrage"], working: ["En cours", "actif"], starting: ["Démarrage", "demarrage"],
+  mission_pending: ["Envoi mission", "demarrage"], queued: ["En file", "en_attente"], admitted: ["Admise", "en_attente"], waiting_dependencies: ["En attente", "en_attente"],
+  waiting_for_children: ["Attente enfants", "actif"], cancelling: ["Annulation…", "attention"], completed: ["Terminé", "termine_ok"], result_available: ["Terminée", "termine_ok"],
+  partial_failure: ["Partiel", "attention"], failed: ["En échec", "echec"], cancelled: ["Annulé", "annule"],
+  skipped_condition_not_met: ["Branche écartée", "ecarte"], skipped_dependency_failed: ["Sautée (dép.)", "ecarte"],
 };
-const stateBadge = (st) => { const [l, c] = STATE_MAP[st] || [st || "Inconnu", "act-st-muted"]; return `<span class="act-badge ${c}">${esc(l)}</span>`; };
+const stateBadge = (st) => {
+  const [label, statut] = STATE_MAP[st] || [humaniserTexteVisible(st || "En file"), "en_attente"];
+  return pastilleEtatHtml({ statut, libelleOverride: label });
+};
 const CIRCLED = ["①","②","③","④","⑤","⑥","⑦","⑧","⑨","⑩","⑪","⑫","⑬","⑭","⑮","⑯","⑰","⑱","⑲","⑳"];
 const stepNumTag = (n) => CIRCLED[n - 1] || `#${n}`;
 const engColorCls = (e) => ({ claude: "eng-claude", codex: "eng-codex", antigravity: "eng-agy", cursor: "eng-cursor", gemini: "eng-gemini" }[String(e || "").toLowerCase()] || "eng-other");
@@ -51,7 +70,7 @@ const fmtShortDate = (ts, nowTs) => {
   } catch { return ""; }
 };
 const shortProj = (p) => { const s = String(p || ""); return s.length > 18 ? `${s.slice(0, 14)}…` : s; };
-const phaseLabelFr = (p) => ({ waiting: "Attente", producing: "Production", pending_gate: "Prêt gate", running_gate: "Gate", pending_verify: "Prêt vérif.", launching_verify: "Lancement vérif.", verifying: "Vérification", pending_produce: "Révision", launching_produce: "Lancement révision", escalating_candidates: "Escalade Best-of-N", done: "Clôturée" }[p] || p || "—");
+const phaseLabelFr = (p) => ({ waiting: "Attente", producing: "Production", pending_gate: "Prêt gate", running_gate: "Gate", pending_verify: "Prêt vérif.", launching_verify: "Lancement vérif.", verifying: "Vérification", pending_produce: "Révision", launching_produce: "Lancement révision", escalating_candidates: "Escalade Best-of-N", done: "Clôturée" }[p] || p || "-");
 const outcomeLabelFr = (o) => ({ approved: "Approuvée (approve)", escalated: "Escaladée", stagnated: "Stagnation détectée", max_iterations_reached: "Plafond atteint", gate_unavailable: "Gate indisponible", verdict_unparseable: "Verdict illisible", budget_exhausted: "Budget épuisé", failed: "Échec d'exécution", cancelled: "Annulée" }[o] || o || "En cours");
 const relRange = (s, e, g, n) => (!s ? "" : (!g ? `${fmtTime(s)} → ${fmtTime(e || n || s)}` : `${fmtSecs(Math.max(0, s - g))} → ${fmtSecs(Math.max(0, (e || n || s) - g))}`));
 
@@ -102,7 +121,7 @@ function buildStepSegments(step, st, nowTs, gStart) {
       const gatePct = hasGate ? Math.max(3, Math.min(6, share * 0.1)) : 0;
       const verPct = hasVer ? (share - gatePct) * 0.42 : 0;
       const codePct = Math.max(6, share - gatePct - verPct);
-      const itDur = it.started_at ? fmtDuration(it.started_at, it.finished_at || (isLast && isRun ? nowTs : step.finished_at), nowTs) : "—";
+      const itDur = it.started_at ? fmtDuration(it.started_at, it.finished_at || (isLast && isRun ? nowTs : step.finished_at), nowTs) : "-";
       const rng = relRange(it.started_at, it.finished_at || (isLast && isRun ? nowTs : step.finished_at), gStart, nowTs);
       const pEng = it.producer_engine || eng, vEng = it.verifier_engine || "vérif.";
       const codeCls = (isLast && isRun && !hasGate && !hasVer) ? "p3-code-run" : ((isLast && isFail && !hasGate && !hasVer) ? "p3-fail-red" : "p3-code-ok");
@@ -246,52 +265,57 @@ function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs, compact
     const usage = s.usage || {};
     const isRun = st === "running" || st === "launching", isFail = st === "failed" || st === "cancelled", isOk = st === "completed", isSkip = st.startsWith("skipped");
     const stCls = isOk ? "ok" : (isFail ? "err" : (isRun ? "run" : (isSkip ? "skip" : "wait")));
-    const durTxt = s.started_at ? fmtDuration(s.started_at, s.finished_at, nowTs) : (isSkip ? "sautée" : "—");
+    const durTxt = s.started_at ? fmtDuration(s.started_at, s.finished_at, nowTs) : (isSkip ? "sautée" : "-");
     const pillIcon = isOk ? "✓ " : (isFail ? "✕ " : (isRun ? "● " : ""));
     const pillCls = isOk ? "act-st-ok" : (isFail ? "act-st-err" : (isRun ? "act-st-run" : (isSkip ? "act-st-skip" : "act-st-wait")));
     const costTxt = usage.estimated_cost_usd != null ? fmtCost(usage.estimated_cost_usd) : (isFail ? "Refusé" : (isSkip ? "Sautée" : ""));
     const { segs, summary, rightTag } = buildStepSegments(s, st, nowTs, gStart);
     const segHtml = segs.map((sg) => {
       const ovTone = sg.tone === "ok" ? "act-st-ok" : (sg.tone === "warn" ? "act-st-warn" : (sg.tone === "err" ? "act-st-err" : (sg.tone === "run" ? "act-st-run" : "act-st-muted")));
-      return `<div class="p3-seg ${sg.cls}" style="width:${sg.pct.toFixed(1)}%" tabindex="0" data-tip-title="${esc(sg.title)}" data-tip-badge="${esc(sg.badge)}" data-tip-tone="${ovTone}" data-tip-meta="${esc(sg.meta)}" data-tip-desc="${esc(sg.desc)}"></div>`;
+      return `<div class="p3-seg ${sg.cls} ${pctWidthCls(sg.pct)}" tabindex="0" data-tip-title="${esc(humaniserTexteVisible(sg.title))}" data-tip-badge="${esc(sg.badge)}" data-tip-tone="${ovTone}" data-tip-meta="${esc(sg.meta)}" data-tip-desc="${esc(humaniserTexteVisible(sg.desc))}"></div>`;
     }).join("");
     const sel = s.step_id === selectedStepId;
-    return `<div class="wf-node st-${stCls}${sel ? " active-selected" : ""}" style="left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${nodeH}px" data-sync-step="${esc(s.step_id)}" data-flow-node="${esc(s.step_id)}" tabindex="0" role="button" aria-label="Étape ${num} ${esc(s.step_id)}">
-      <div class="wf-row-top"><strong class="wf-title" title="${esc(s.step_id)}">${stepNumTag(num)} ${esc(s.step_id)}</strong><span class="act-badge ${pillCls}">${esc(pillIcon + durTxt)}</span></div>
-      <div class="wf-row-mid"><span class="eng-tag"><span class="eng-dot ${engColorCls(s.engine)}"></span>${esc(s.engine || "auto")}${s.machine_id ? ` · ${esc(s.machine_id)}` : ""}</span><span class="mono wf-cost${isFail ? " is-err" : ""}">${esc(costTxt)}</span></div>
-      <div class="wf-row-bar">
-        <div class="wf-bar-meta mono"><span>${esc(summary)}</span>${rightTag ? `<span>${esc(rightTag)}</span>` : ""}</div>
-        <div class="p3-bar">${segHtml}</div>
+    return `<foreignObject x="${p.x}" y="${p.y}" width="${p.w}" height="${nodeH}" class="s2a-fo">
+      <div xmlns="http://www.w3.org/1999/xhtml" class="wf-node st-${stCls}${sel ? " active-selected" : ""}" data-sync-step="${esc(s.step_id)}" data-flow-node="${esc(s.step_id)}" tabindex="0" role="button" aria-label="Étape ${num} ${esc(s.step_id)}">
+        <div class="wf-row-top"><strong class="wf-title" title="${esc(s.step_id)}">${stepNumTag(num)} ${esc(s.step_id)}</strong><span class="act-badge ${pillCls}">${esc(pillIcon + durTxt)}</span></div>
+        <div class="wf-row-mid"><span class="eng-tag"><span class="eng-dot ${engColorCls(s.engine)}"></span>${esc(s.engine || "auto")}${s.machine_id ? ` · ${esc(s.machine_id)}` : ""}</span><span class="mono wf-cost${isFail ? " is-err" : ""}">${esc(costTxt)}</span></div>
+        <div class="wf-row-bar">
+          <div class="wf-bar-meta mono"><span>${esc(summary)}</span>${rightTag ? `<span>${esc(rightTag)}</span>` : ""}</div>
+          <div class="p3-bar">${segHtml}</div>
+        </div>
       </div>
-    </div>`;
+    </foreignObject>`;
   }).join("");
 
   const selPos = pos.get(selectedStepId) || pos.get(steps[0].step_id);
   const selCx = selPos ? Math.round(selPos.x + selPos.w / 2) : Math.round(W / 2);
   const ptrPct = selPos ? Math.max(5, Math.min(95, (selCx / W) * 100)) : 50;
-  const html = `<div class="s2a-stage-scroll"><div class="s2a-stage-frame" data-nat-w="${W}" data-nat-h="${H}" data-sel-cx="${selCx}" style="width:${W}px;height:${H}px"><div class="s2a-stage" style="width:${W}px;height:${H}px">
-    <svg class="s2a-edges" viewBox="0 0 ${W} ${H}">${edges.join("")}</svg>
-    ${nodes}
-  </div></div></div>`;
+  const html = `<div class="s2a-stage-scroll"><svg class="s2a-dag-svg${dagZoomMode === "fit" ? " is-fit" : ""}" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" data-nat-w="${W}" data-nat-h="${H}" data-sel-cx="${selCx}">${edges.join("")}${nodes}</svg></div>`;
   return { html, ptrPct };
 }
 
 function fitStageToViewport(root) {
-  const sc = root && root.querySelector(".s2a-stage-scroll"), fr = root && root.querySelector(".s2a-stage-frame"), st = root && root.querySelector(".s2a-stage");
-  if (!sc || !fr || !st) return;
-  const natW = Number(fr.dataset.natW || 0), natH = Number(fr.dataset.natH || 0), avail = Math.max(180, sc.clientWidth - 4);
+  const sc = root && root.querySelector(".s2a-stage-scroll"), svg = root && root.querySelector(".s2a-dag-svg");
+  if (!sc || !svg) return;
+  const natW = Number(svg.dataset.natW || 0), natH = Number(svg.dataset.natH || 0), avail = Math.max(180, sc.clientWidth - 4);
   if (!natW || !natH) return;
   const fitScale = natW > avail ? Math.max(0.55, avail / natW) : 1;
-  const scale = dagZoomMode === "fit" ? fitScale : 1, scaledW = Math.ceil(natW * scale), scaledH = Math.ceil(natH * scale);
-  fr.style.width = `${scaledW}px`; fr.style.height = `${scaledH}px`;
-  st.style.transform = scale < 0.995 ? `scale(${scale.toFixed(4)})` : "";
-  sc.classList.toggle("no-hscroll", scaledW <= sc.clientWidth);
+  const isFit = dagZoomMode === "fit";
+  svg.classList.toggle("is-fit", isFit);
+  const scale = isFit ? (natW > avail ? avail / natW : 1) : 1;
+  const scaledW = Math.ceil(natW * scale);
+  sc.classList.toggle("no-hscroll", scaledW <= sc.clientWidth + 2);
   const zBtn = document.getElementById("actZoomBtn");
-  if (zBtn) { zBtn.classList.toggle("hidden", fitScale >= 0.99); zBtn.textContent = dagZoomMode === "fit" ? `${Math.round(scale * 100)}% · 100%` : "100% · Ajuster"; }
+  if (zBtn) {
+    zBtn.classList.toggle("hidden", fitScale >= 0.99);
+    const lbl = isFit ? `${Math.round(scale * 100)}% · 100%` : "100% · Ajuster";
+    zBtn.textContent = lbl;
+    zBtn.setAttribute("aria-label", `Zoom du graphe (${lbl})`);
+  }
   const ptr = root.querySelector(".s2a-pointer");
   if (ptr) {
-    const px = Math.max(0, (sc.clientWidth - scaledW) / 2) + Number(fr.dataset.selCx || natW / 2) * scale - sc.scrollLeft;
-    ptr.style.left = `${Math.max(5, Math.min(95, (px / Math.max(1, sc.clientWidth)) * 100)).toFixed(1)}%`;
+    const px = Math.max(0, (sc.clientWidth - scaledW) / 2) + Number(svg.dataset.selCx || natW / 2) * scale - sc.scrollLeft;
+    setLeftPctCls(ptr, Math.max(5, Math.min(95, (px / Math.max(1, sc.clientWidth)) * 100)));
   }
 }
 
@@ -304,10 +328,10 @@ function renderReplayBar(graph, replay, replaySnap) {
   const enabled = Boolean(replay && replay.enabled), idx = replaySnap ? replaySnap.index : Math.max(0, tl.length - 1), ev = tl[idx] || tl[tl.length - 1];
   const ctrls = tl.length
     ? (enabled
-      ? `<button class="btn subtle" type="button" id="actPrevBtn" ${idx <= 0 ? "disabled" : ""}>◀</button><button class="btn subtle" type="button" id="actPlayBtn">${replay.playing ? "⏸ Pause" : "▶ Lire"}</button><button class="btn subtle" type="button" id="actNextBtn" ${idx >= tl.length - 1 ? "disabled" : ""}>▶</button><input id="actReplaySlider" class="replay-slider" type="range" min="0" max="${Math.max(0, tl.length - 1)}" value="${idx}" /><span class="mono row-sub">${idx + 1}/${tl.length}</span>`
+      ? `<button class="btn subtle" type="button" id="actPrevBtn" aria-label="Jalon précédent" ${idx <= 0 ? "disabled" : ""}>◀</button><button class="btn subtle" type="button" id="actPlayBtn">${replay.playing ? "⏸ Pause" : "▶ Lire"}</button><button class="btn subtle" type="button" id="actNextBtn" aria-label="Jalon suivant" ${idx >= tl.length - 1 ? "disabled" : ""}>▶</button><input id="actReplaySlider" class="replay-slider" type="range" min="0" max="${Math.max(0, tl.length - 1)}" value="${idx}" aria-label="Position dans la chronologie" /><span class="mono row-sub">${idx + 1}/${tl.length}</span>`
       : `<span class="row-sub">${tl.length} jalons</span>`)
     : `<span class="row-sub">Chronologie en direct</span>`;
-  return `<div class="replay-bar"><div class="replay-controls">${tl.length ? `<button class="btn subtle${!enabled ? " active-pill" : ""}" type="button" id="actLiveBtn">En direct</button><button class="btn subtle${enabled ? " active-pill" : ""}" type="button" id="actReplayBtn">Replay</button>` : ""}${ctrls}<span style="flex:1"></span><button class="btn subtle hidden" type="button" id="actZoomBtn" title="Basculer entre ajustement automatique et taille réelle"></button>${renderLegendPopover()}</div>${enabled && ev ? `<div class="replay-caption"><span class="act-badge act-st-muted">Chronologie</span><span class="mono">${esc(fmtTime(ev.ts))}</span><span>${esc(ev.label)}</span>${ev.estimated ? `<span class="act-badge act-st-warn">estimé</span>` : ""}</div>` : ""}</div>`;
+  return `<div class="replay-bar"><div class="replay-controls">${tl.length ? `<button class="btn subtle${!enabled ? " active-pill" : ""}" type="button" id="actLiveBtn">En direct</button><button class="btn subtle${enabled ? " active-pill" : ""}" type="button" id="actReplayBtn">Replay</button>` : ""}${ctrls}<span class="u-flex-1"></span><button class="btn subtle hidden" type="button" id="actZoomBtn" aria-label="Basculer le zoom du graphe" title="Basculer entre ajustement automatique et taille réelle"></button>${renderLegendPopover()}</div>${enabled && ev ? `<div class="replay-caption"><span class="act-badge act-st-muted">Chronologie</span><span class="mono">${esc(fmtTime(ev.ts))}</span><span>${esc(humaniserTexteVisible(ev.label))}</span>${ev.estimated ? `<span class="act-badge act-st-warn">estimé</span>` : ""}</div>` : ""}</div>`;
 }
 
 function safeKairnUrl(url) {
@@ -345,7 +369,13 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
   const stepEnd = step.finished_at || (["completed", "failed", "cancelled"].includes(step.state) ? graph.finished_at : null);
   const isErr = step.state === "failed" || step.state === "cancelled", durTxt = fmtDuration(step.started_at, stepEnd, nowTs);
   const rng = relRange(step.started_at, stepEnd, graph.created_at || step.started_at, nowTs);
-  const errHtml = step.error ? `<div class="err-alert"><div class="err-alert-head">▲ Cause de l'échec (${esc(durTxt)}${rng ? ` · ${esc(rng)}` : ""})</div><div class="err-alert-code">${esc(step.error)}</div></div>` : "";
+  const errHtml = step.error
+    ? bandeauBlocageHtml({
+        titre: `Cause de l'échec (${durTxt}${rng ? ` · ${rng}` : ""})`,
+        motif: humaniserTexteVisible(step.error),
+        bloquant: true,
+      })
+    : "";
   const metaCard = `<div class="s2a-meta-card">
     <div class="insp-kv"><span class="row-sub">Dépend de</span><strong>${esc((step.depends_on || []).join(", ") || "Racine")}</strong></div>
     <div class="insp-kv"><span class="row-sub">Condition / Politique</span><code>${esc(ec.when || "all_succeeded")}${ec.when_outcomes && ec.when_outcomes.length ? ` (${esc(ec.when_outcomes.join("|"))})` : ""} · ${esc(ec.on_failure || "stop_dependents")}</code></div>
@@ -369,18 +399,18 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
                 : (!it.finished_at && !stepEnd ? "gate en attente" : "gate non exécuté"))
             : "sans gate";
       const verdictLbl = it.verdict || (stepEnd ? (cs.outcome || step.state) : "en cours");
-      return `<div class="iter-row"><div class="iter-head"><strong>It. ${esc(it.iteration)}</strong>${it.tier > 0 ? `<span class="act-badge act-st-warn">P${esc(it.tier)}</span>` : ""}<span class="mono">${esc(gateStr)}</span><strong>${esc(verdictLbl)}</strong></div><div class="row-sub">${esc(it.producer_engine || "—")}${it.verifier_engine ? ` → vérif. ${esc(it.verifier_engine)}` : ""} · ${esc(fmtDuration(it.started_at, it.finished_at || stepEnd, nowTs))}</div>${it.reason ? `<div class="row-sub wrap-text">${esc(it.reason)}</div>` : ""}</div>`;
+      return `<div class="iter-row"><div class="iter-head"><strong>It. ${esc(it.iteration)}</strong>${it.tier > 0 ? `<span class="act-badge act-st-warn">P${esc(it.tier)}</span>` : ""}<span class="mono">${esc(gateStr)}</span><strong>${esc(verdictLbl)}</strong></div><div class="row-sub">${esc(it.producer_engine || "-")}${it.verifier_engine ? ` → vérif. ${esc(it.verifier_engine)}` : ""} · ${esc(fmtDuration(it.started_at, it.finished_at || stepEnd, nowTs))}</div>${it.reason ? `<div class="row-sub wrap-text">${esc(humaniserTexteVisible(it.reason))}</div>` : ""}</div>`;
     }).join("");
     iterHtml = `<div class="insp-box"><div class="insp-sub">Itérations · ${esc(phaseLabelFr(cs.phase))} (${esc(cs.current_iteration)}/${esc(cs.total_max_iterations || cs.max_iterations)})</div>${rows}</div>`;
   }
   let mapHtml = "";
   if (ms && ms.items && ms.items.length) {
     const done = ms.items.filter((i) => i.state === "completed").length, pct = Math.round((done * 100) / ms.items.length);
-    mapHtml = `<div class="insp-box"><div class="insp-sub">Lot Map-Reduce · ${done}/${ms.items.length} (${pct} %)</div><div class="act-bar"><span style="width:${pct}%"></span></div><div class="map-grid">${ms.items.map((it) => `<div class="map-chip st-${esc(it.state)}">#${esc(it.index + 1)} ${esc(it.item.slice(0, 16))}</div>`).join("")}</div></div>`;
+    mapHtml = `<div class="insp-box"><div class="insp-sub">Lot Map-Reduce · ${done}/${ms.items.length} (${pct} %)</div><div class="act-bar"><span class="${pctWidthCls(pct)}"></span></div><div class="map-grid">${ms.items.map((it) => `<div class="map-chip st-${esc(it.state)}">#${esc(it.index + 1)} ${esc(humaniserTexteVisible(it.item.slice(0, 16)))}</div>`).join("")}</div></div>`;
   }
   const bbEntries = Object.entries(graph.blackboard || {});
-  const bbHtml = bbEntries.length ? `<details class="insp-details" data-det-key="bb-${esc(graph.graph_id)}"><summary>Tableau noir (${bbEntries.length})</summary>${bbEntries.map(([k, e]) => `<div class="bb-row"><div class="iter-head"><code>${esc(k)}</code><span class="row-sub">${esc(e.updated_by_step || "—")} · ${esc(fmtTime(e.updated_at))}</span></div><pre class="log-pre">${esc(JSON.stringify(e.value, null, 2).slice(0, 600))}</pre></div>`).join("")}</details>` : "";
-  const leftCol = errHtml || iterHtml || mapHtml || (step.factual_summary ? `<div class="insp-box"><div class="insp-sub">Résumé factuel</div><div class="wrap-text">${esc(step.factual_summary)}</div></div>` : "");
+  const bbHtml = bbEntries.length ? `<details class="insp-details" data-det-key="bb-${esc(graph.graph_id)}"><summary>Tableau noir (${bbEntries.length})</summary>${bbEntries.map(([k, e]) => `<div class="bb-row"><div class="iter-head"><code>${esc(k)}</code><span class="row-sub">${esc(e.updated_by_step || "-")} · ${esc(fmtTime(e.updated_at))}</span></div><pre class="log-pre">${esc(humaniserTexteVisible(JSON.stringify(e.value, null, 2).slice(0, 600)))}</pre></div>`).join("")}</details>` : "";
+  const leftCol = errHtml || iterHtml || mapHtml || (step.factual_summary ? `<div class="insp-box"><div class="insp-sub">Résumé factuel</div><div class="wrap-text">${esc(humaniserTexteVisible(step.factual_summary))}</div></div>` : "");
   const extraBelow = (errHtml && (iterHtml || mapHtml)) ? `${iterHtml}${mapHtml}` : "";
   const steerTarget = step.child_agent_id || step.agent_id || step.task_id || "";
   const isStepRunning = step.state === "running" || step.state === "launching";
@@ -390,10 +420,10 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
         <button class="btn primary sm" type="button" id="actSteerSendBtn" data-steer-target="${esc(steerTarget)}">Envoyer (steer)</button>
       </div>`
     : "";
-  return `<section class="s2a-popover${isErr ? " is-err" : ""}"><div class="s2a-pointer" style="left:${ptrPct.toFixed(1)}%"></div>
+  return `<section class="s2a-popover${isErr ? " is-err" : ""}"><div class="s2a-pointer ${pctLeftCls(ptrPct)}"></div>
     <div class="s2a-pop-head"><div class="s2a-pop-title">${stateBadge(step.state)}${logo}<strong class="wrap-text">${stepNumTag(stepNum)} ${esc(step.step_id)}</strong><span class="mono row-sub">${esc(step.engine || "auto")} · ${esc(step.model || "auto")} · ${esc(step.machine_id || "auto")}</span></div></div>
     <div class="s2a-pop-grid${leftCol ? "" : " single"}">${leftCol}${metaCard}</div>${extraBelow}${steerHtml}
-    <div class="s2a-pop-details"><details class="insp-details" data-det-key="prompt-${esc(step.step_id)}"><summary>Consigne de l'étape</summary><pre class="log-pre">${esc(step.task_prompt_excerpt || "-")}</pre></details>${step.result_excerpt ? `<details class="insp-details" data-det-key="res-${esc(step.step_id)}"><summary>Résultat de l'étape</summary><pre class="log-pre">${esc(step.result_excerpt)}</pre></details>` : ""}${bbHtml}</div>
+    <div class="s2a-pop-details"><details class="insp-details" data-det-key="prompt-${esc(step.step_id)}"><summary>Consigne de l'étape</summary><pre class="log-pre">${esc(humaniserTexteVisible(step.task_prompt_excerpt || "-"))}</pre></details>${step.result_excerpt ? `<details class="insp-details" data-det-key="res-${esc(step.step_id)}"><summary>Résultat de l'étape</summary><pre class="log-pre">${esc(humaniserTexteVisible(step.result_excerpt))}</pre></details>` : ""}${bbHtml}</div>
   </section>`;
 }
 
@@ -404,34 +434,38 @@ function renderTaskDetail(task, nowTs, railOpen, embedMode, instSettings) {
     const cls = ph.status === "done" ? "p3-code-ok" : (ph.status === "active" ? "p3-code-run" : (ph.status === "failed" ? "p3-fail-red" : "p3-skip"));
     const tone = ph.status === "done" ? "act-st-ok" : (ph.status === "active" ? "act-st-run" : (ph.status === "failed" ? "act-st-err" : "act-st-muted"));
     const badge = ph.status === "done" ? "✓ Atteinte" : (ph.status === "active" ? "● En cours" : (ph.status === "failed" ? "✕ Échec" : "En attente"));
-    return `<div class="p3-seg ${cls}" style="flex:1" tabindex="0" data-tip-title="Phase · ${esc(ph.label)}" data-tip-badge="${esc(badge)}" data-tip-tone="${tone}" data-tip-meta="${esc(ph.ts ? fmtTime(ph.ts) : "—")} · ${esc(task.engine || "auto")} @ ${esc(task.machine_id || "local")}" data-tip-desc="Tâche unitaire (1 seul agent, sans sous-étapes ni boucle de convergence)."></div>`;
+    return `<div class="p3-seg ${cls} u-flex-1" tabindex="0" data-tip-title="Phase · ${esc(ph.label)}" data-tip-badge="${esc(badge)}" data-tip-tone="${tone}" data-tip-meta="${esc(ph.ts ? fmtTime(ph.ts) : "-")} · ${esc(task.engine || "auto")} @ ${esc(task.machine_id || "local")}" data-tip-desc="Tâche unitaire (1 seul agent, sans sous-étapes ni boucle de convergence)."></div>`;
   }).join("");
-  const phaseSteps = phases.map((ph) => `<div class="phase-step ph-${esc(ph.status)}"><strong>${esc(ph.label)}</strong><span class="mono">${ph.ts ? esc(fmtTime(ph.ts)) : "—"}</span></div>`).join(`<span class="phase-arrow">→</span>`);
-  const tokStr = usage.total_tokens ? `${esc(fmtTokens(usage.total_tokens))}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}` : "—";
+  const phaseSteps = phases.map((ph) => `<div class="phase-step ph-${esc(ph.status)}"><strong>${esc(ph.label)}</strong><span class="mono">${ph.ts ? esc(fmtTime(ph.ts)) : "-"}</span></div>`).join(`<span class="phase-arrow">→</span>`);
+  const tokStr = usage.total_tokens ? `${esc(fmtTokens(usage.total_tokens))}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}` : "-";
   const durTxt = fmtDuration(task.started_at || task.created_at, task.completed_at, nowTs);
   const fullUrl = task.graph_link && task.graph_link.graph_id
     ? `http://127.0.0.1:4747/?view=activity&graph=${encodeURIComponent(task.graph_link.graph_id)}`
     : `http://127.0.0.1:4747/?view=activity&task=${encodeURIComponent(task.task_id)}`;
   const drawerBtns = embedMode === "drawer"
-    ? `<button class="btn subtle" type="button" id="actRefreshInlineBtn" title="Actualiser">↻</button><a class="btn subtle" href="${esc(fullUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir dans la console Bridget plein écran">↗ Console</a>`
+    ? `<button class="btn subtle" type="button" id="actRefreshInlineBtn" aria-label="Actualiser" title="Actualiser">↻</button><a class="btn subtle" href="${esc(fullUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir dans la console Bridget plein écran">↗ Console</a>`
+    : "";
+  const shortTaskId = shortHumanId(task.task_id);
+  const taskErrHtml = task.error
+    ? `<div class="u-mt-10">${bandeauBlocageHtml({ titre: "Erreur d'exécution", motif: humaniserTexteVisible(task.error), bloquant: true })}</div>`
     : "";
   return `<div class="b3-unified">
-    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(task.title)}</span> ${task.project ? renderEntityBadge("project", task.project, instSettings) : ""}</div><div class="row-sub mono">${esc(task.task_id)}${task.machine_id ? ` · ${esc(task.machine_id)}` : ""}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(task.roadmap_ref, true)}<span class="mono row-sub">${esc(durTxt)}</span>${drawerBtns}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
+    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(humaniserTexteVisible(task.title))}</span> ${task.project ? renderEntityBadge("project", task.project, instSettings) : ""}</div><div class="row-sub mono" title="${esc(task.task_id)}">${esc(shortTaskId)}${task.machine_id ? ` · ${esc(task.machine_id)}` : ""}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(task.roadmap_ref, true)}<span class="mono row-sub">${esc(durTxt)}</span>${drawerBtns}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
     <div class="task-body">
       <div class="task-info-note"><span><strong>Tâche unitaire</strong> (1 seul agent, sans graphe multi-étapes ni sous-étapes).</span><button class="btn subtle" type="button" id="actQuickMultiBtn">Filtrer sur les graphes multi-nœuds →</button></div>
       <div class="phase-strip">${phaseSteps}</div>
-      ${phases.length ? `<div class="p3-bar" style="margin-top:8px">${phaseHtml}</div>` : ""}
-      <div class="s2a-meta-card" style="margin-top:12px">
-        <div class="insp-kv"><span class="row-sub">Moteur / modèle</span><span>${esc(task.engine || "—")} · <code>${esc(task.model || "—")}</code></span></div>
-        <div class="insp-kv"><span class="row-sub">Machine / posture / ronde</span><span>${esc(task.machine_id || "local")} · ${esc(task.posture || "—")} · Ronde ${esc(task.rounds || 1)}${task.holds_slot && !task.is_active ? " (gardée)" : ""}</span></div>
+      ${phases.length ? `<div class="p3-bar u-mt-8">${phaseHtml}</div>` : ""}
+      <div class="s2a-meta-card u-mt-12">
+        <div class="insp-kv"><span class="row-sub">Moteur / modèle</span><span>${esc(task.engine || "-")} · <code>${esc(task.model || "-")}</code></span></div>
+        <div class="insp-kv"><span class="row-sub">Machine / posture / ronde</span><span>${esc(task.machine_id || "local")} · ${esc(task.posture || "-")} · Ronde ${esc(task.rounds || 1)}${task.holds_slot && !task.is_active ? " (gardée)" : ""}</span></div>
         <div class="insp-kv"><span class="row-sub">Durée / Tokens / Coût</span><strong class="mono">${esc(durTxt)} · ${tokStr}</strong></div>
       </div>
-      ${task.graph_link ? `<div class="insp-box" style="margin-top:10px;flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap"><span>Sous-tâche rattachée au graphe <code>${esc(task.graph_link.graph_id)}</code> (étape <code>${esc(task.graph_link.step_id)}</code>).</span><button class="btn subtle" type="button" data-open-parent-graph="${esc(task.graph_link.graph_id)}">Ouvrir le graphe parent →</button></div>` : ""}
+      ${task.graph_link ? `<div class="insp-box insp-box-row"><span>Sous-tâche rattachée au graphe <code>${esc(shortHumanId(task.graph_link.graph_id))}</code> (étape <code>${esc(task.graph_link.step_id)}</code>).</span><button class="btn subtle" type="button" data-open-parent-graph="${esc(task.graph_link.graph_id)}">Ouvrir le graphe parent →</button></div>` : ""}
       ${task.is_active && (task.child_agent_id || task.agent_id) ? `<div class="steer-box"><input id="actSteerInput" type="text" placeholder="Envoyer une consigne immédiate (steer) à cet agent..." autocomplete="off" /><button class="btn primary sm" type="button" id="actSteerSendBtn" data-steer-target="${esc(task.child_agent_id || task.agent_id)}">Envoyer (steer)</button></div>` : ""}
-      ${task.error ? `<div class="err-alert" style="margin-top:10px"><div class="err-alert-head">▲ Erreur</div><div class="err-alert-code">${esc(task.error)}</div></div>` : ""}
-      <div class="s2a-pop-details" style="margin-top:10px">
-        <details class="insp-details" data-det-key="tprompt-${esc(task.task_id)}"><summary>Consigne envoyée</summary><pre class="log-pre">${esc(task.prompt_excerpt || "—")}</pre></details>
-        ${task.result_excerpt ? `<details class="insp-details" data-det-key="tres-${esc(task.task_id)}"><summary>Résultat</summary><pre class="log-pre">${esc(task.result_excerpt)}</pre></details>` : ""}
+      ${taskErrHtml}
+      <div class="s2a-pop-details u-mt-10">
+        <details class="insp-details" data-det-key="tprompt-${esc(task.task_id)}"><summary>Consigne envoyée</summary><pre class="log-pre">${esc(humaniserTexteVisible(task.prompt_excerpt || "-"))}</pre></details>
+        ${task.result_excerpt ? `<details class="insp-details" data-det-key="tres-${esc(task.task_id)}"><summary>Résultat</summary><pre class="log-pre">${esc(humaniserTexteVisible(task.result_excerpt))}</pre></details>` : ""}
       </div>
     </div>
   </div>`;
@@ -552,21 +586,21 @@ export function renderActivityView(ctx) {
       const kairnPill = it.roadmap_ref ? `<div class="act-kairn-row">${roadmapRefBadge(it.roadmap_ref, false)}</div>` : "";
       return `<button class="act-item${sel ? " selected" : ""}" type="button" data-act-kind="${esc(it.kind)}" data-act-id="${esc(it.id)}">
         <div class="act-item-top"><span class="row-sub mono act-meta-trunc">${esc(metaTag)}</span>${pBadge}${stateBadge(it.state)}</div>
-        <div class="act-item-title">${esc(it.title)}</div>
+        <div class="act-item-title">${esc(humaniserTexteVisible(it.title))}</div>
         ${kairnPill}
         ${progHtml}
       </button>`;
     }).join("") || `<div class="empty-card">Aucune mission pour ces filtres.</div>`}</div>
   </aside>` : "";
 
-  const errBanner = ctx.error && data ? `<div class="insp-err">${esc(ctx.error)}</div>` : "";
+  const errBanner = ctx.error && data ? bandeauBlocageHtml({ titre: "Lecture de l'activité interrompue", motif: humaniserTexteVisible(ctx.error), bloquant: false }) : "";
   if (ctx.error && !data) {
-    root.innerHTML = `<div class="b3-grid${railOpen ? "" : " no-rail"}">${railHtml}<div class="empty-card"><strong>Activité indisponible</strong><p class="row-sub">${esc(ctx.error)}</p></div></div>`;
+    root.innerHTML = `<div class="b3-grid${railOpen ? "" : " no-rail"}">${railHtml}<div class="empty-card">${bandeauBlocageHtml({ titre: "Activité indisponible", motif: humaniserTexteVisible(ctx.error), bloquant: true })}</div></div>`;
     bindCommon(ctx, root, [], null);
     return;
   }
 
-  let centerHtml = `<div class="empty-card">${!railOpen ? `<button class="btn subtle" type="button" id="actToggleRailBtn">⇥ Liste & recherche</button> ` : ""}${ctx.selected && !ctx.error ? `Chargement de <code>${esc(ctx.selected.id)}</code>…` : "Sélectionnez un graphe ou une tâche."}</div>`;
+  let centerHtml = `<div class="empty-card">${!railOpen ? `<button class="btn subtle" type="button" id="actToggleRailBtn">⇥ Liste & recherche</button> ` : ""}${ctx.selected && !ctx.error ? `Chargement de <code>${esc(shortHumanId(ctx.selected.id))}</code>…` : "Sélectionnez un graphe ou une tâche."}</div>`;
   let graphSteps = [], activeStepId = null;
   const det = ctx.detail;
   if (det && det.kind === "graph" && det.graph) {
@@ -583,11 +617,11 @@ export function renderActivityView(ctx) {
     const detailCard = renderAnchoredDetail(g, step, stepIdx + 1, nowTs, ptrPct);
     const fullUrl = g.console_url || `http://127.0.0.1:4747/?view=activity&graph=${encodeURIComponent(g.graph_id)}`;
     const drawerBtns = ctx.embedMode === "drawer"
-      ? `<button class="btn subtle" type="button" id="actRefreshInlineBtn" title="Actualiser">↻</button><a class="btn subtle" href="${esc(fullUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir dans la console Bridget plein écran">↗ Console</a>`
+      ? `<button class="btn subtle" type="button" id="actRefreshInlineBtn" aria-label="Actualiser" title="Actualiser">↻</button><a class="btn subtle" href="${esc(fullUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir dans la console Bridget plein écran">↗ Console</a>`
       : "";
 
     centerHtml = `<section class="b3-unified">
-      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : (ctx.embedMode === "drawer" ? "⇥ Liste" : "⇥ Liste & recherche")}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(g.title || g.graph_id)}</strong> ${g.project ? renderEntityBadge("project", g.project, ctx.instanceSettings) : ""}<div class="row-sub mono">${esc(g.graph_id)}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(g.roadmap_ref, true)}<span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${drawerBtns}${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
+      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : (ctx.embedMode === "drawer" ? "⇥ Liste" : "⇥ Liste & recherche")}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(humaniserTexteVisible(g.title || g.graph_id))}</strong> ${g.project ? renderEntityBadge("project", g.project, ctx.instanceSettings) : ""}<div class="row-sub mono" title="${esc(g.graph_id)}">${esc(shortHumanId(g.graph_id))}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(g.roadmap_ref, true)}<span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${drawerBtns}${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
       <div class="s2a-canvas">${renderReplayBar(g, ctx.replay, replaySnap)}${graphHtml}${detailCard}</div>
     </section>`;
   } else if (det && det.kind === "task" && det.task) {
@@ -630,12 +664,6 @@ function showFloatTip(segEl) {
   const tip = getFloatTip();
   tip.innerHTML = `<div class="seg-ov-head"><span class="seg-ov-title">${esc(segEl.getAttribute("data-tip-title"))}</span><span class="act-badge ${esc(segEl.getAttribute("data-tip-tone"))}">${esc(segEl.getAttribute("data-tip-badge"))}</span></div><div class="seg-ov-meta">${esc(segEl.getAttribute("data-tip-meta"))}</div><div class="seg-ov-desc">${esc(segEl.getAttribute("data-tip-desc"))}</div>`;
   tip.classList.remove("hidden");
-  const r = segEl.getBoundingClientRect(), tw = tip.offsetWidth || 280, th = tip.offsetHeight || 110;
-  const left = Math.max(12, Math.min(window.innerWidth - tw - 12, r.left + r.width / 2 - tw / 2));
-  const below = r.bottom + 10 + th <= window.innerHeight - 10;
-  const top = below ? r.bottom + 10 : Math.max(10, r.top - th - 10);
-  tip.style.left = `${Math.round(left)}px`;
-  tip.style.top = `${Math.round(top)}px`;
 }
 
 function bindCommon(ctx, root, graphSteps, activeStepId) {

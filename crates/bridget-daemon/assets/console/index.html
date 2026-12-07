@@ -5,21 +5,12 @@
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Bridget · Console</title>
 <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-<script>
-(function(){
-  var d=document.documentElement,p=d.getAttribute("data-theme-pref")||"system";
-  var m=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches;
-  d.setAttribute("data-theme",p==="light"?"light":(p==="dark"?"dark":(m?"dark":"light")));
-  if(location.hash&&location.hash.indexOf("#bt=")===0){
-    try{sessionStorage.setItem("bridget_console_token",decodeURIComponent(location.hash.slice(4)));}catch(e){}
-    try{history.replaceState(null,"",location.pathname+location.search);}catch(e){}
-  }
-})();
-</script>
+<script src="./assets/bootstrap.js"></script>
+<link rel="stylesheet" href="./vendor/grammaire-kit.css" />
 <link rel="stylesheet" href="./assets/styles.css" />
 </head>
 <body>
-<div class="shell rail-expanded" id="appShell">
+<div class="shell rail-expanded" id="appShell" data-gk-conforme="true">
   <aside class="sidebar expanded" id="mainSidebar" aria-label="Navigation principale">
     <div class="brand-row">
       <div class="brand" title="Bridget Console">
@@ -27,8 +18,8 @@
         <span class="brand-name nav-txt">Bridget</span>
       </div>
       <div class="brand-tools nav-txt">
-        <button class="mini-btn" type="button" id="langToggleBtn" title="Changer la langue (FR / EN)">FR</button>
-        <button class="mini-btn" type="button" id="themeToggleBtn" title="Basculer Clair / Sombre">
+        <button class="mini-btn" type="button" id="langToggleBtn" title="Changer la langue (FR / EN)" aria-label="Changer la langue">FR</button>
+        <button class="mini-btn" type="button" id="themeToggleBtn" title="Basculer Clair / Sombre" aria-label="Basculer entre le thème clair et le thème sombre">
           <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
         </button>
       </div>
@@ -84,7 +75,7 @@
         <nav class="breadcrumbs" id="breadcrumbs" aria-label="Fil d'Ariane"></nav>
       </div>
       <div class="topbar-right">
-        <button class="top-metric hidden" type="button" id="topDiskMetric" title="Espace disque libre le plus bas sur la flotte"></button>
+        <button class="top-metric hidden" type="button" id="topDiskMetric" title="Espace disque libre le plus bas sur la flotte" aria-label="Espace disque libre de la flotte"></button>
         <span class="top-div hidden" id="topDiskDiv"></span>
         <button class="btn sm" type="button" id="refreshBtn" title="Actualiser"><svg class="refresh-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span id="lblRefresh">Actualiser</span></button>
         <button class="btn sm" type="button" id="copyLinkBtn" title="Copier le lien exact de cette vue">
@@ -97,7 +88,7 @@
     <div class="main-inner">
       <span class="sr-only" id="viewTitle">Bridget Console</span>
       <span class="sr-only" id="viewSummary"></span>
-      <button class="hidden" type="button" id="primaryActionBtn"></button>
+      <button class="hidden" type="button" id="primaryActionBtn" aria-label="Action principale"></button>
       <div id="alertBanner" class="alert-banner hidden"></div>
       <div id="accountsRoot" class="content"></div>
     </div>
@@ -128,6 +119,7 @@
   </div>
 </div>
 
+<script src="./vendor/grammaire-kit.iife.js"></script>
 <script type="module" src="./assets/app.js"></script>
 </body>
 </html>
