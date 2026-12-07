@@ -382,6 +382,59 @@ pub(crate) fn execute_gate_on_joined_commit(
     crate::deterministic_gate::execute_gate_in_dir(&guard.wt_dir, expected_commit, argv, timeout_secs)
 }
 
+/// Collecte bornee en memoire (`max_bytes`) et en duree (`timeout_secs`) de `git diff`
+/// entre deux commits immuables dans `repo_cwd` sans jamais accumuler un diff geant en RAM
+/// ni bloquer indefiniment si un sous-processus Git se fige.
+pub(crate) fn bounded_git_diff_on_repo(
+    repo_cwd: &Path,
+    range: &str,
+    stat_only: bool,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Option<String> {
+    use std::io::Read;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_cwd).arg("diff");
+    if stat_only {
+        cmd.arg("--stat");
+    } else {
+        cmd.arg("--unified=3");
+    }
+    cmd.args(["--no-color", "--no-ext-diff", "--no-textconv", range])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let cap = max_bytes.clamp(512, 32_768);
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(cap.min(8192));
+        let _ = stdout.take(cap as u64).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(2, 60));
+    let mut finished_ok = false;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            finished_ok = status.success();
+            break;
+        }
+        if reader.is_finished() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            finished_ok = reader.is_finished();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let bytes = reader.join().ok()?;
+    if !finished_ok && bytes.is_empty() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&bytes).trim().to_string();
+    (!txt.is_empty()).then_some(txt)
+}
+
 fn find_checked_out_worktree_for_branch(repo_cwd: &Path, branch: &str) -> Option<PathBuf> {
     let out = Command::new("git")
         .arg("-C")
@@ -1034,6 +1087,14 @@ mod tests {
         assert!(!gate_fail.passed);
         assert!(gate_fail.unavailable_reason.is_none());
         assert!(gate_fail.output_excerpt.contains("missing.rs"), "{gate_fail:?}");
+
+        let range = format!("{base}..{joined}");
+        let stat = bounded_git_diff_on_repo(&repo, &range, true, 4096, 10)
+            .expect("diff --stat borne attendu");
+        assert!(stat.contains("item0.rs") && stat.contains("item1.rs"), "{stat}");
+        let patch = bounded_git_diff_on_repo(&repo, &range, false, 512, 10)
+            .expect("diff patch borne attendu");
+        assert!(patch.len() <= 512, "patch len={}", patch.len());
 
         let _ = fs::remove_dir_all(&repo);
     }

@@ -2280,37 +2280,10 @@ fn enrich_verifier_delegation_with_git_diff(
         && base != head
     {
         let range = format!("{base}..{head}");
-        if let Ok(out) = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo_dir)
-            .args(["diff", "--stat", "--no-color", "--no-ext-diff", "--no-textconv", &range])
-            .output()
-            && out.status.success()
-        {
-            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !txt.is_empty() {
-                diff_stat = Some(txt.chars().take(4096).collect());
-            }
-        }
-        if let Ok(out) = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo_dir)
-            .args([
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--unified=3",
-                &range,
-            ])
-            .output()
-            && out.status.success()
-        {
-            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !txt.is_empty() {
-                diff_patch = Some(txt.chars().take(8192).collect());
-            }
-        }
+        diff_stat =
+            super::graph_git_train::bounded_git_diff_on_repo(repo_dir, &range, true, 4096, 15);
+        diff_patch =
+            super::graph_git_train::bounded_git_diff_on_repo(repo_dir, &range, false, 8192, 15);
     }
 
     if commits.is_empty()
