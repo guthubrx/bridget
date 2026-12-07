@@ -2573,6 +2573,101 @@ while read remaining; do :; done
 }
 
 #[test]
+fn spec454_discovery_allows_self_commit_view_read_with_parent_dir_and_rejects_escape_or_write() {
+    let root = std::env::temp_dir().join(format!(
+        "bridget-acp-454-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let view_name = "9f0fc1fb6a159f824be52f0d7c1ce112";
+    let view_dir = root.join(view_name);
+    let other_dir = root.join("autre-vue");
+    std::fs::create_dir_all(view_dir.join("docs")).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::write(view_dir.join("docs/etat.md"), "ok\n").unwrap();
+    std::fs::write(other_dir.join("secret.md"), "secret\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(other_dir.join("secret.md"), view_dir.join("escape.md")).unwrap();
+
+    let make_req = |tool_call: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": "perm-454",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "agy-session",
+                "toolCall": tool_call,
+                "options": [
+                    {"optionId": "allow-1", "kind": "allow_once"},
+                    {"optionId": "reject-1", "kind": "reject_once"}
+                ]
+            }
+        })
+    };
+
+    // 1) Lecture dans sa propre commit_view via `../<view_name>/docs/etat.md` -> AUTORISEE
+    let self_read = make_req(json!({
+        "toolCallId": "tc-1",
+        "title": format!("File ../{view_name}/docs/etat.md")
+    }));
+    let (reply, payload) =
+        permission_response_in_cwd(&self_read, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "allow-1");
+    assert!(!permission_was_denied(&payload));
+
+    // 2) Lecture d'une autre vue via `../autre-vue/secret.md` -> REFUSEE
+    let sibling_escape = make_req(json!({
+        "toolCallId": "tc-2",
+        "title": "File ../autre-vue/secret.md"
+    }));
+    let (reply, payload) =
+        permission_response_in_cwd(&sibling_escape, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+    assert!(permission_was_denied(&payload));
+
+    // 3) Fichier absolu hors vue -> REFUSE
+    let outside = make_req(json!({
+        "toolCallId": "tc-3",
+        "title": "File /var/tmp/hors-workspace.md"
+    }));
+    let (reply, _) = permission_response_in_cwd(&outside, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+
+    // 4) Lien symbolique dans la vue pointant hors vue -> REFUSE
+    #[cfg(unix)]
+    {
+        let symlink_escape = make_req(json!({
+            "toolCallId": "tc-4",
+            "title": format!("File ../{view_name}/escape.md")
+        }));
+        let (reply, _) =
+            permission_response_in_cwd(&symlink_escape, "deny", false, Some(&view_dir)).unwrap();
+        assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+    }
+
+    // 5) Ecriture (`kind: "edit"`) ou commande shell sur la vue -> REFUSEE
+    let edit_self = make_req(json!({
+        "toolCallId": "tc-5",
+        "kind": "edit",
+        "title": format!("File ../{view_name}/docs/etat.md")
+    }));
+    let (reply, _) =
+        permission_response_in_cwd(&edit_self, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+
+    let shell_cmd = make_req(json!({
+        "toolCallId": "tc-6",
+        "title": format!("File ../{view_name}/docs/etat.md"),
+        "rawInput": {"command": "cat docs/etat.md"}
+    }));
+    let (reply, _) =
+        permission_response_in_cwd(&shell_cmd, "deny", false, Some(&view_dir)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn spec404_acp_usage_event_parses_camel_and_snake_case_and_emits_on_prompt_result() {
     let camel = json!({
         "stopReason": "end_turn",
