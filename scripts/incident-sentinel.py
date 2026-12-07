@@ -44,6 +44,15 @@ PREPARE_ERROR_MARKERS = (
     "remote_workspace_prepare:",
     "workspace_prepare_failed",
 )
+# Refus de securite legitimes lies au contenu du depot appelant (ex. lien
+# symbolique absolu ou cyclique suivi dans Git) : ne doivent pas paginer le
+# mainteneur Bridget comme panne bloquante tant que la tache ne reste pas
+# bloquee en etat queued.
+CALLER_WORKSPACE_PREPARE_CAUSES = (
+    "cause=link_outside_view",
+    "cause=link_cycle",
+    "cause=link_unsupported",
+)
 
 
 def _load_sibling(filename: str, mod_name: str):
@@ -263,8 +272,10 @@ def detect_prepare_failures(
         error_text = str(payload.get("error") or "")
         if not any(marker in error_text for marker in PREPARE_ERROR_MARKERS):
             continue
-        sig = _normalize_prepare_signature(error_text)
         state = str(payload.get("state") or "")
+        if state != "queued" and any(cause in error_text for cause in CALLER_WORKSPACE_PREPARE_CAUSES):
+            continue
+        sig = _normalize_prepare_signature(error_text)
         bucket = grouped.setdefault(
             sig,
             {"count": 0, "stuck_queued": 0, "task_ids": [], "request_ids": []},

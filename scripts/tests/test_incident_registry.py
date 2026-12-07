@@ -197,6 +197,45 @@ class IncidentRegistryTests(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_active_in_progress_lease_suppresses_duplicate_on_new_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "incidents.db"
+            con = reg.connect_db(db)
+            try:
+                now = 1_796_627_000
+                r1 = reg.report_incident(
+                    con,
+                    signature="disk:/:85",
+                    build_id="68314eec8dae",
+                    title="Pression disque / (85.0%)",
+                    summary="85.0% utilise",
+                    severity="blocking",
+                    reporter="incident-sentinel",
+                    now=now,
+                )
+                self.assertTrue(r1["should_wake"])
+                inc_id = r1["incident"]["incident_id"]
+                reg.claim_incident(con, inc_id, owner_agent="mainteneur-bridget", now=now + 60)
+
+                # Deploiement d'un nouveau build pendant que le bail est encore actif : pas de doublon.
+                r2 = reg.report_incident(
+                    con,
+                    signature="disk:/:85",
+                    build_id="0d70cf326d24",
+                    title="Pression disque / (86.1%)",
+                    summary="86.1% utilise",
+                    severity="blocking",
+                    reporter="incident-sentinel",
+                    now=now + 600,
+                )
+                self.assertFalse(r2["should_wake"])
+                self.assertEqual(r2["action"], "suppressed_active_lease_prior_build")
+                self.assertEqual(r2["incident"]["incident_id"], inc_id)
+                self.assertEqual(r2["incident"]["occurrences"], 2)
+                self.assertEqual(con.execute("SELECT COUNT(*) FROM incidents").fetchone()[0], 1)
+            finally:
+                con.close()
+
 
 if __name__ == "__main__":
     unittest.main()
