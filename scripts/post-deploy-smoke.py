@@ -78,11 +78,47 @@ def check_daemon_status(
     }
 
 
-def check_console_http(url: str | None = DEFAULT_CONSOLE_URL, timeout: float = 3.0) -> dict[str, Any]:
+def check_console_http(
+    url: str | None = DEFAULT_CONSOLE_URL,
+    timeout: float = 3.0,
+    master_ssh: str | None = None,
+) -> dict[str, Any]:
     if not url:
         return {"name": "console_http", "ok": True, "skipped": True, "reason": "disabled"}
     if sys.platform != "darwin" and url == DEFAULT_CONSOLE_URL:
         return {"name": "console_http", "ok": True, "skipped": True, "reason": "non_macos_host"}
+    # Si la console locale macOS est volontairement desactivee (console centrale sur cartae),
+    # verifier bridget-console.service sur le maitre au lieu d'echouer sur 127.0.0.1:4747.
+    local_plist = Path.home() / "Library" / "LaunchAgents" / "com.bridget.console.plist"
+    if sys.platform == "darwin" and url == DEFAULT_CONSOLE_URL and not local_plist.exists():
+        if master_ssh:
+            try:
+                proc = subprocess.run(
+                    [
+                        "ssh",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ConnectTimeout=5",
+                        master_ssh,
+                        "systemctl --user is-active bridget-console.service",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                active = proc.returncode == 0 and proc.stdout.strip() == "active"
+                return {
+                    "name": "console_http",
+                    "ok": active,
+                    "mode": "master_systemd",
+                    "master_ssh": master_ssh,
+                    "service_state": proc.stdout.strip() or proc.stderr.strip(),
+                }
+            except (OSError, subprocess.SubprocessError) as exc:
+                return {"name": "console_http", "ok": False, "mode": "master_systemd", "error": str(exc)}
+        return {"name": "console_http", "ok": True, "skipped": True, "reason": "local_console_disabled"}
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             code = int(getattr(resp, "status", 0) or resp.getcode())
@@ -347,7 +383,7 @@ def run_smoke(
 
     checks = [
         check_daemon_status(binary, expected_build_id=expected_build_id),
-        check_console_http(console_url),
+        check_console_http(console_url, master_ssh=master_ssh),
         check_rollback_pointers(local_state_path=local_update_state, master_ssh=master_ssh),
         check_same_host_git_prepare(prep_path),
         check_binary_and_environment(binary, master_ssh=master_ssh),
