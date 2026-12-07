@@ -5114,7 +5114,7 @@ fn build_instance_settings_payload(
 ) -> Result<Value, String> {
     let (settings, exists_on_disk) =
         crate::instance_settings::load_settings_from_path(settings_path)?;
-    let mut discovered_pairs: Vec<(String, String)> = Vec::new();
+    let mut discovered_inputs: Vec<crate::instance_settings::DiscoveredModelInput> = Vec::new();
     let mut known_projects: BTreeSet<String> = BTreeSet::new();
     let mut known_machines: BTreeSet<String> = BTreeSet::new();
 
@@ -5153,9 +5153,14 @@ fn build_instance_settings_payload(
             } else {
                 def.command.as_str()
             };
-            for model_name in def.capabilities.models.keys() {
+            for (model_name, cap) in &def.capabilities.models {
                 if !model_name.trim().is_empty() {
-                    discovered_pairs.push((eng.to_string(), model_name.clone()));
+                    discovered_inputs.push(crate::instance_settings::DiscoveredModelInput {
+                        engine: eng.to_string(),
+                        model: model_name.clone(),
+                        supported_efforts: cap.efforts.clone(),
+                        observed_at: None,
+                    });
                 }
             }
         }
@@ -5183,24 +5188,15 @@ fn build_instance_settings_payload(
                 let eng = conn_engine
                     .get(cid)
                     .cloned()
-                    .unwrap_or_else(|| "discovered".to_string());
+                    .unwrap_or_else(|| "découvert".to_string());
                 for m in models {
-                    discovered_pairs.push((eng.clone(), m.model.clone()));
+                    discovered_inputs.push(crate::instance_settings::DiscoveredModelInput {
+                        engine: eng.clone(),
+                        model: m.model.clone(),
+                        supported_efforts: m.supported_efforts.clone(),
+                        observed_at: m.observed_at,
+                    });
                 }
-            }
-        }
-    }
-
-    // Ajouter les modeles deja references dans settings.classes s'ils ne sont pas encore dans le catalogue local.
-    let seen_models: BTreeSet<String> = discovered_pairs
-        .iter()
-        .map(|(_, m)| m.trim().to_ascii_lowercase())
-        .collect();
-    for list in settings.classes.values() {
-        for m in list {
-            let trimmed = m.trim();
-            if !trimmed.is_empty() && !seen_models.contains(&trimmed.to_ascii_lowercase()) {
-                discovered_pairs.push(("configured".to_string(), trimmed.to_string()));
             }
         }
     }
@@ -5227,7 +5223,10 @@ fn build_instance_settings_payload(
         }
     }
 
-    let discovered_models = settings.build_discovered_catalog(&discovered_pairs);
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let discovered_models = settings.evaluate_discovered_catalog(&discovered_inputs, now_ts);
     let resolved_global =
         crate::instance_settings::serialize_resolved_for_api(&settings.resolve_for_project(None));
     let mut resolved_projects: BTreeMap<String, Value> = BTreeMap::new();
