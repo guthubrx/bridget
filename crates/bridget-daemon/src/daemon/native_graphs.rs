@@ -6552,6 +6552,48 @@ fn sync_escalation_candidates_from_tasks(
     (changed, to_cancel)
 }
 
+const TERMINAL_WORKSPACE_REPORT_GRACE_SECS: i64 = 15;
+
+fn terminal_workspace_report_ready_or_expired(task: &crate::delegation::Task, now: i64) -> bool {
+    super::native_delegation::workspace_report_ready(task)
+        || task.cleanup_done
+        || now.saturating_sub(task.completed_at.unwrap_or(task.updated_at))
+            >= TERMINAL_WORKSPACE_REPORT_GRACE_SECS
+}
+
+fn enrich_step_terminal_error(
+    task: &crate::delegation::Task,
+    fallback: impl FnOnce() -> String,
+) -> String {
+    let raw = task.error.clone().unwrap_or_else(fallback);
+    if raw.contains("timeout ACP pour session/prompt") && !raw.contains("reply_timeout=") {
+        let eff_timeout = task
+            .reply_timeout
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(task.definition.notify_timeout_secs);
+        if eff_timeout > 0 {
+            return format!("{raw} (budget reply_timeout={eff_timeout}s atteint)");
+        }
+    }
+    raw
+}
+
+fn factual_summary_needs_workspace_refresh(
+    summary: Option<&Value>,
+    task: &crate::delegation::Task,
+) -> bool {
+    let report_now_available =
+        super::native_delegation::workspace_report_ready(task) || task.cleanup_done;
+    if !report_now_available || task.workspace.is_none() {
+        return false;
+    }
+    let Some(fs) = summary else {
+        return true;
+    };
+    fs.pointer("/git/report_status").and_then(Value::as_str) == Some("unavailable")
+        || (task.cleanup_done && fs.get("stop_confirmed").and_then(Value::as_bool) == Some(false))
+}
+
 fn sync_steps_from_tasks(
     st: &DaemonState,
     graph: &mut NativeGraphRecord,
@@ -6561,6 +6603,29 @@ fn sync_steps_from_tasks(
     let mut to_cancel = Vec::new();
     for idx in 0..graph.steps.len() {
         if graph.steps[idx].state != "running" {
+            // Rattrapage du rapport Git/cleanup si le worker distant a remis son
+            // rapport d'espace de travail juste après le passage en état terminal.
+            let prod_tid = graph.steps[idx]
+                .convergence_state
+                .as_ref()
+                .and_then(|cs| cs.producer_task_id.as_deref())
+                .or(graph.steps[idx].task_id.as_deref());
+            if matches!(graph.steps[idx].state.as_str(), "failed" | "cancelled")
+                && let Some(tid) = prod_tid
+                && let Ok(Some(ptask)) = st.delegation_store.get(tid)
+                && factual_summary_needs_workspace_refresh(
+                    graph.steps[idx].factual_summary.as_ref(),
+                    &ptask,
+                )
+            {
+                graph.steps[idx].factual_summary = Some(
+                    super::native_delegation::factual_summary(
+                        &ptask,
+                        ptask.result.as_ref().map(String::len),
+                    ),
+                );
+                changed = true;
+            }
             continue;
         }
         if graph.steps[idx].map_state.is_some() {
@@ -6625,15 +6690,16 @@ fn sync_steps_from_tasks(
                 }
                 changed = true;
             }
-            "failed" => {
+            "failed" if terminal_workspace_report_ready_or_expired(&task, now) => {
                 graph.steps[idx].state = "failed".into();
                 graph.steps[idx].finished_at = Some(now);
-                graph.steps[idx].error = task.error.clone().or_else(|| Some("task_failed".into()));
+                graph.steps[idx].error =
+                    Some(enrich_step_terminal_error(&task, || "task_failed".into()));
                 graph.steps[idx].factual_summary =
                     Some(super::native_delegation::factual_summary(&task, None));
                 changed = true;
             }
-            "cancelled" => {
+            "cancelled" if terminal_workspace_report_ready_or_expired(&task, now) => {
                 graph.steps[idx].state = "cancelled".into();
                 graph.steps[idx].finished_at = Some(now);
                 graph.steps[idx].error = Some(cancelled_task_error(
@@ -6641,6 +6707,8 @@ fn sync_steps_from_tasks(
                     &task_id,
                     "task_cancelled",
                 ));
+                graph.steps[idx].factual_summary =
+                    Some(super::native_delegation::factual_summary(&task, None));
                 changed = true;
             }
             "queued"
@@ -6788,7 +6856,9 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     }
                     (true, Vec::new())
                 }
-                "failed" | "cancelled" => {
+                "failed" | "cancelled"
+                    if terminal_workspace_report_ready_or_expired(&task, now) =>
+                {
                     if let Some(iter_rec) = cs.iterations.last_mut() {
                         iter_rec.finished_at = Some(now);
                     }
@@ -6800,12 +6870,12 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     });
                     step.state = task.state.clone();
                     step.finished_at = Some(now);
-                    step.error = task.error.clone().or_else(|| {
-                        Some(if task.state == "cancelled" {
+                    step.error = Some(if task.state == "cancelled" {
+                        task.error.clone().unwrap_or_else(|| {
                             cancelled_task_error(&st.delegation_store, task_id, "task_cancelled")
-                        } else {
-                            "producer_task_failed".into()
                         })
+                    } else {
+                        enrich_step_terminal_error(&task, || "producer_task_failed".into())
                     });
                     step.factual_summary =
                         Some(super::native_delegation::factual_summary(&task, None));
@@ -7802,6 +7872,7 @@ fn admit_graph_delegation_with_retry(
         relaxed.engine = None;
         relaxed.model = None;
         relaxed.effort = None;
+        relaxed.tier = None;
         let fallback_resp = run_with_pending(relaxed);
         return (fallback_resp, true);
     }
@@ -8783,11 +8854,98 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         {
                             continue;
                         }
-                        let pre_verify_opt = if cs.pre_verify_completed_iteration < cs.current_iteration {
-                            effective_step_pre_verify_spec(&graph.steps[idx])
-                        } else {
-                            None
-                        };
+                        let producer_task_for_fam = cs
+                            .producer_task_id
+                            .as_deref()
+                            .and_then(|ptid| st.delegation_store.get(ptid).ok().flatten());
+                        let prod_fam_for_verify: String = producer_task_for_fam
+                            .as_ref()
+                            .map(|t| {
+                                super::native_delegation::effective_engine_family(
+                                    Some(&t.definition.command),
+                                    task_effective_model(t),
+                                )
+                            })
+                            .filter(|f| !f.is_empty())
+                            .or_else(|| {
+                                producer_task_for_fam.as_ref().and_then(|t| {
+                                    let inferred = infer_engine_from_task(t);
+                                    let f = super::native_delegation::effective_engine_family(
+                                        Some(&inferred),
+                                        task_effective_model(t),
+                                    );
+                                    (!f.is_empty()).then_some(f)
+                                })
+                            })
+                            .or_else(|| {
+                                let f = super::native_delegation::effective_engine_family(
+                                    graph.steps[idx].delegation.engine.as_deref(),
+                                    graph.steps[idx].delegation.model.as_deref(),
+                                );
+                                (!f.is_empty()).then_some(f)
+                            })
+                            .unwrap_or("")
+                            .to_string();
+
+                        let mut pre_verify_opt =
+                            if cs.pre_verify_completed_iteration < cs.current_iteration {
+                                effective_step_pre_verify_spec(&graph.steps[idx])
+                            } else {
+                                None
+                            };
+                        let mut pre_verify_resolved_del: Option<AutoDelegateV2> = None;
+                        if let Some(ref pv) = pre_verify_opt {
+                            let mut pv_probe = conv.verify.clone();
+                            prepare_convergence_verify_delegation(
+                                &graph.steps[idx].delegation,
+                                graph.steps[idx].origin_base_commit.as_deref(),
+                                cs.last_producer_commit.as_deref(),
+                                &mut pv_probe,
+                            );
+                            let _ = resolve_convergence_producer_commit_source(
+                                &st.delegation_store,
+                                &graph.owner,
+                                &graph.steps[idx].delegation,
+                                graph.steps[idx].origin_base_commit.as_deref(),
+                                &cs,
+                                None,
+                                &mut pv_probe,
+                            );
+                            pv_probe.model = None;
+                            pv_probe.tier = None;
+                            pv_probe.reply_timeout = Some(pv.reply_timeout_secs.clamp(30, 300));
+                            let mut pv_excluded: Vec<&str> = cs
+                                .verifier_exhausted_families
+                                .iter()
+                                .map(String::as_str)
+                                .collect();
+                            if pv.different_provider
+                                && conv.different_provider
+                                && !prod_fam_for_verify.is_empty()
+                                && !pv_excluded.contains(&prod_fam_for_verify.as_str())
+                            {
+                                pv_excluded.push(prod_fam_for_verify.as_str());
+                            }
+                            if super::native_delegation::resolve_capability_class_excluding_pub(
+                                &st,
+                                &mut pv_probe,
+                                pv.tier,
+                                &pv_excluded,
+                            ) {
+                                pre_verify_resolved_del = Some(pv_probe);
+                            } else {
+                                // Fail-open immediat : aucun candidat de la classe rapide n'est
+                                // declaré sur cette machine/famille orthogonale -> passer tout de
+                                // suite au vérificateur principal dans le même tick.
+                                pre_verify_opt = None;
+                                if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut()
+                                {
+                                    state_mut.pre_verify_active = false;
+                                    state_mut.pre_verify_completed_iteration = cs.current_iteration;
+                                }
+                                dirty = true;
+                            }
+                        }
                         let is_pre_verify = pre_verify_opt.is_some();
                         let verify_phase_tag = if is_pre_verify {
                             "preverify".to_string()
@@ -8807,17 +8965,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         if !st.graph_launching_steps.insert(launch_key.clone()) {
                             continue;
                         }
-                        let mut verify_del = conv.verify.clone();
-                        if let Some(ref pv) = pre_verify_opt {
-                            verify_del.tier = Some(pv.tier);
-                            verify_del.model = None;
-                            verify_del.reply_timeout = Some(pv.reply_timeout_secs.clamp(30, 300));
-                            super::native_delegation::resolve_capability_class_pub(
-                                &st,
-                                &mut verify_del,
-                                pv.tier,
-                            );
-                        }
+                        let mut verify_del = pre_verify_resolved_del
+                            .unwrap_or_else(|| conv.verify.clone());
                         verify_del.request_id = convergence_step_request_id(
                             &graph.request_id,
                             &step_id,
@@ -8882,39 +9031,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         // effective `(engine, model)` (ex. `claude/glm-5.4` = famille `"glm"`) et
                         // préférer le fournisseur sain ayant la meilleure marge réelle de quota.
                         let mut orthogonal_flag: Option<bool> = None;
-                        let mut auto_orthogonal = false;
+                        let mut auto_orthogonal = is_pre_verify;
                         if conv.different_provider || !cs.verifier_exhausted_families.is_empty() {
-                            let producer_task = cs
-                                .producer_task_id
-                                .as_deref()
-                                .and_then(|ptid| st.delegation_store.get(ptid).ok().flatten());
-                            let prod_fam = producer_task
-                                .as_ref()
-                                .map(|t| {
-                                    super::native_delegation::effective_engine_family(
-                                        Some(&t.definition.command),
-                                        task_effective_model(t),
-                                    )
-                                })
-                                .filter(|f| !f.is_empty())
-                                .or_else(|| {
-                                    producer_task.as_ref().and_then(|t| {
-                                        let inferred = infer_engine_from_task(t);
-                                        let f = super::native_delegation::effective_engine_family(
-                                            Some(&inferred),
-                                            task_effective_model(t),
-                                        );
-                                        (!f.is_empty()).then_some(f)
-                                    })
-                                })
-                                .or_else(|| {
-                                    let f = super::native_delegation::effective_engine_family(
-                                        graph.steps[idx].delegation.engine.as_deref(),
-                                        graph.steps[idx].delegation.model.as_deref(),
-                                    );
-                                    (!f.is_empty()).then_some(f)
-                                })
-                                .unwrap_or("");
+                            let prod_fam = prod_fam_for_verify.as_str();
                             let verify_fam = super::native_delegation::effective_engine_family(
                                 verify_del.engine.as_deref(),
                                 verify_del.model.as_deref(),
@@ -8924,7 +9043,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 .iter()
                                 .map(String::as_str)
                                 .collect();
-                            if conv.different_provider
+                            let enforce_diff = conv.different_provider
+                                && pre_verify_opt.as_ref().is_none_or(|pv| pv.different_provider);
+                            if enforce_diff
                                 && !prod_fam.is_empty()
                                 && !excluded.contains(&prod_fam)
                             {
@@ -8932,9 +9053,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             }
                             let explicit_ok = !verify_fam.is_empty()
                                 && !excluded.contains(&verify_fam)
-                                && (!conv.different_provider
+                                && (!enforce_diff
                                     || (!prod_fam.is_empty() && verify_fam != prod_fam));
-                            if explicit_ok && cs.verifier_exhausted_families.is_empty() {
+                            if explicit_ok && (is_pre_verify || cs.verifier_exhausted_families.is_empty()) {
                                 orthogonal_flag = Some(!prod_fam.is_empty() && verify_fam != prod_fam);
                             } else if !excluded.is_empty() {
                                 if let Some(pick) =
@@ -8947,6 +9068,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     verify_del.engine = Some(pick.engine);
                                     verify_del.model = pick.model;
                                     verify_del.effort = None;
+                                    verify_del.tier = None;
                                     orthogonal_flag =
                                         Some(!prod_fam.is_empty() && pick.family != prod_fam);
                                     auto_orthogonal = true;
@@ -10129,6 +10251,85 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         let _ = st.delegation_store.bind_graph_step_task(
                                             &task_id, &graph_id, &step_id, suppress,
                                         );
+                                    } else if current.steps[pos]
+                                        .convergence_state
+                                        .as_ref()
+                                        .is_some_and(|cs| cs.pre_verify_active)
+                                    {
+                                        // Fail-open à l'admission du pré-vérificateur rapide :
+                                        // ne jamais jeter le commit du producteur, passer la main
+                                        // au vérificateur principal.
+                                        if let Some(cs) =
+                                            current.steps[pos].convergence_state.as_mut()
+                                        {
+                                            cs.pre_verify_active = false;
+                                            cs.pre_verify_completed_iteration =
+                                                cs.current_iteration;
+                                            cs.verifier_task_id = None;
+                                            cs.verifier_start_retries = 0;
+                                            cs.verifier_retry_after = None;
+                                            cs.phase = "pending_verify".into();
+                                        }
+                                    } else if (is_orthogonal_fallback_refusal(code)
+                                        || matches!(
+                                            code,
+                                            "worker_unavailable"
+                                                | "origin_worker_unavailable"
+                                                | "origin_binding_unavailable"
+                                                | "permission_attestation_unavailable"
+                                        )
+                                        || code.starts_with("remote_start_failed"))
+                                        && current.steps[pos]
+                                            .convergence_state
+                                            .as_ref()
+                                            .is_some_and(|cs| {
+                                                cs.verifier_start_retries
+                                                    < MAX_VERIFIER_START_RETRIES
+                                            })
+                                    {
+                                        let verifier_unpinned = current.steps[pos]
+                                            .convergence
+                                            .as_ref()
+                                            .is_some_and(|c| {
+                                                c.verify.engine.is_none()
+                                                    && c.verify.model.is_none()
+                                            });
+                                        if let Some(cs) =
+                                            current.steps[pos].convergence_state.as_mut()
+                                        {
+                                            if verifier_unpinned
+                                                && is_orthogonal_fallback_refusal(code)
+                                            {
+                                                let failed_fam = cs
+                                                    .iterations
+                                                    .last()
+                                                    .map(|it| {
+                                                        super::native_delegation::effective_engine_family(
+                                                            it.verifier_engine.as_deref(),
+                                                            it.verifier_model.as_deref(),
+                                                        )
+                                                    })
+                                                    .unwrap_or("");
+                                                if !failed_fam.is_empty()
+                                                    && !cs
+                                                        .verifier_exhausted_families
+                                                        .iter()
+                                                        .any(|f| f == failed_fam)
+                                                {
+                                                    cs.verifier_exhausted_families
+                                                        .push(failed_fam.to_string());
+                                                }
+                                            }
+                                            cs.verifier_start_retries =
+                                                cs.verifier_start_retries.saturating_add(1);
+                                            cs.verifier_retry_after = Some(
+                                                now.saturating_add(
+                                                    5 * i64::from(cs.verifier_start_retries),
+                                                ),
+                                            );
+                                            cs.verifier_task_id = None;
+                                            cs.phase = "pending_verify".into();
+                                        }
                                     } else {
                                         let hint = if code == "expected_base_commit_mismatch"
                                             || code == "base_commit_not_found"
@@ -16964,5 +17165,321 @@ mod tests {
         });
         let order = validate_and_order_graph(&req_ok).unwrap();
         assert_eq!(order.last().map(String::as_str), Some("join_ab"));
+    }
+
+    #[test]
+    fn incident458_resolve_capability_class_filters_by_machine_and_excluded_family() {
+        let label = format!("inc458-cls-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let (mut st, _config) = super::super::presence_tests::state_with_registered_agent(&label);
+        st.host = "cartae".into();
+        let now = unix_timestamp();
+
+        let mk_cat = |conn: &str, models: &[&str]| {
+            super::native_provider_catalogue::CachedCatalogue {
+                sequence: 1,
+                received: std::time::Instant::now(),
+                received_at: now,
+                value: bridget_transport::provider_catalogue::ProviderCatalogue {
+                    connection_id: conn.into(),
+                    definition_digest: "d".into(),
+                    observed_at: now,
+                    state: bridget_transport::provider_catalogue::CatalogueState::Observed,
+                    account_scope: None,
+                    models: models
+                        .iter()
+                        .map(|m| bridget_transport::provider_catalogue::CatalogueModel {
+                            service_tiers_unavailable: false,
+                            model: (*m).into(),
+                            supported_efforts: Vec::new(),
+                            default_effort: None,
+                            service_tiers: Vec::new(),
+                            default_service_tier: None,
+                        })
+                        .collect(),
+                    cause: None,
+                },
+            }
+        };
+
+        // Sur monordinateur : uniquement des modeles Classe S (claude-opus-5-5 et gemini-4-neon-high), aucun Classe B.
+        let mut mon_cats = std::collections::HashMap::new();
+        mon_cats.insert("claude".into(), mk_cat("claude-mon", &["claude-opus-5-5"]));
+        mon_cats.insert(
+            "antigravity".into(),
+            mk_cat("agy-mon", &["gemini-4-neon-high"]),
+        );
+        st.remote_workers.insert(
+            "monordinateur".into(),
+            super::RemoteWorkerConnection {
+                identity: bridget_transport::protocol::WorkerIdentity {
+                    worker_id: "worker-monordinateur".into(),
+                    machine_id: "monordinateur".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "conn-mon".into(),
+                epoch: "epoch-mon".into(),
+                capabilities: Vec::new(),
+                catalogues: mon_cats,
+                catalogue_refresh_id: "epoch-mon".into(),
+                catalogue_refresh_at: None,
+                contact: bridget_transport::protocol::WorkerContactState::Connected,
+                last_contact: std::time::Instant::now(),
+                last_contact_at: now,
+            },
+        );
+
+        // Sur cartae : un modele Classe B (glm-5.4), qui ne doit PAS etre choisi pour machine_id=monordinateur.
+        let mut cartae_cats = std::collections::HashMap::new();
+        cartae_cats.insert("claude".into(), mk_cat("glm-cartae", &["glm-5.4"]));
+        st.remote_workers.insert(
+            "cartae".into(),
+            super::RemoteWorkerConnection {
+                identity: bridget_transport::protocol::WorkerIdentity {
+                    worker_id: "worker-cartae".into(),
+                    machine_id: "cartae".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "conn-cartae".into(),
+                epoch: "epoch-cartae".into(),
+                capabilities: Vec::new(),
+                catalogues: cartae_cats,
+                catalogue_refresh_id: "epoch-cartae".into(),
+                catalogue_refresh_at: None,
+                contact: bridget_transport::protocol::WorkerContactState::Connected,
+                last_contact: std::time::Instant::now(),
+                last_contact_at: now,
+            },
+        );
+
+        let mut pv_del = sample_auto("preverify");
+        pv_del.engine = None;
+        pv_del.model = None;
+        pv_del.machine_id = Some("monordinateur".into());
+        let found_b = super::native_delegation::resolve_capability_class_excluding_pub(
+            &st,
+            &mut pv_del,
+            bridget_transport::protocol::CapabilityClass::B,
+            &["claude"],
+        );
+        assert!(
+            !found_b && pv_del.model.is_none(),
+            "aucun candidat Classe B sur monordinateur : doit retourner false pour fail-open propre"
+        );
+
+        let mut s_del = sample_auto("verify");
+        s_del.engine = None;
+        s_del.model = None;
+        s_del.machine_id = Some("monordinateur".into());
+        let found_s = super::native_delegation::resolve_capability_class_excluding_pub(
+            &st,
+            &mut s_del,
+            bridget_transport::protocol::CapabilityClass::S,
+            &["claude"],
+        );
+        assert!(found_s);
+        assert_eq!(s_del.engine.as_deref(), Some("antigravity"));
+        assert_eq!(s_del.model.as_deref(), Some("gemini-4-neon-high"));
+    }
+
+    #[test]
+    fn incident458_failed_producer_waits_bounded_for_git_workspace_report_and_refreshes_retroactively() {
+        let label = format!("inc458-git-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let (st, _config) = super::super::presence_tests::state_with_registered_agent(&label);
+        let now = 1_796_646_850_i64;
+        let base_sha = "de01cb9bb13d1bb2240c76ba35ef0bf7eea596d7";
+
+        let mut prod = crate::delegation::lineage_test_task(
+            "3b053ef8-18bb-44a0-9df9-bc53c346e133",
+            "owner-parix",
+            "inst-owner",
+            "inst-owner",
+            "child-3b053ef8",
+            None,
+            "failed",
+            now,
+        );
+        prod.completed_at = Some(now);
+        prod.reply_timeout = Some(7200);
+        prod.cleanup_done = false;
+        prod.workspace_report_mission = None;
+        prod.error = Some("livraison échouée: timeout ACP pour session/prompt".into());
+        prod.workspace = Some(crate::delegation::WorkspaceRecord {
+            strategy: crate::delegation::WorkspaceStrategy::Worktree,
+            state: crate::delegation::WorkspaceState::Active,
+            toplevel: "/Users/moi/Nextcloud/10.Scripts/73.parix".into(),
+            path: "/Users/moi/Nextcloud/10.Scripts/73.parix/.worktrees/3b053ef8".into(),
+            branch: "bridget/3b053ef8".into(),
+            base_commit: base_sha.into(),
+            head_commit: None,
+            branch_commit: None,
+            head_on_branch: None,
+            commit_count: None,
+            commits: Vec::new(),
+            truncated: false,
+            dirty: None,
+            commit_view: None,
+        });
+        st.delegation_store
+            .insert(&prod, "req-tunnels-458", b"c-458")
+            .unwrap();
+
+        let mut verify_del = sample_auto("verify");
+        verify_del.engine = None;
+        let step = NativeGraphStepRecord {
+            step_id: "tunnels_p3_ouvrages_3d".into(),
+            depends_on: Vec::new(),
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            model_tier: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
+            base_from_step: None,
+            origin_base_commit: Some(base_sha.into()),
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            delegation: sample_auto("produce"),
+            state: "running".into(),
+            task_id: Some(prod.task_id.clone()),
+            error: None,
+            error_detail: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(now - 7200),
+            finished_at: None,
+            convergence: Some(GraphConvergenceLoop {
+                max_iterations: 3,
+                verify: verify_del,
+                different_provider: true,
+                stop_on_stagnation: true,
+                gate: None,
+                escalation: None,
+                pre_verify: None,
+            }),
+            convergence_state: Some(NativeGraphConvergenceState {
+                current_iteration: 1,
+                max_iterations: 3,
+                total_max_iterations: 3,
+                stop_on_stagnation: true,
+                phase: "producing".into(),
+                escalation_tier: 0,
+                tier_escalated: false,
+                escalated_from_reason: None,
+                producer_task_id: Some(prod.task_id.clone()),
+                prior_producer_task_ids: Vec::new(),
+                producer_expected_round: 1,
+                verifier_task_id: None,
+                last_producer_commit: None,
+                last_blocking_fingerprint: None,
+                seen_commits: Vec::new(),
+                seen_blocking_fingerprints: Vec::new(),
+                gate_runs: 0,
+                gate_failures: 0,
+                gate_saved_verifier_calls: 0,
+                stagnation_saved_iterations: 0,
+                metrics_recorded: false,
+                outcome: None,
+                iterations: Vec::new(),
+                escalation_candidates: Vec::new(),
+                winning_candidate_id: None,
+                candidates_cancelled: 0,
+                verifier_start_retries: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
+            }),
+            map: None,
+            map_state: None,
+            metrics_recorded: false,
+        };
+
+        let mut graph = NativeGraphRecord {
+            graph_id: "graph-f33c0acd".into(),
+            owner: "owner-parix".into(),
+            owner_instance: "inst-owner".into(),
+            request_id: "req-graph-458".into(),
+            title: None,
+            roadmap_ref: None,
+            bridget_build_id: String::new(),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
+            blackboard: std::collections::BTreeMap::new(),
+            state: "running".into(),
+            topological_order: vec!["tunnels_p3_ouvrages_3d".into()],
+            steps: vec![step],
+            attested_permissions: None,
+            parent_thread: None,
+            communication_project: None,
+            notice_sent: false,
+            canonical: Vec::new(),
+            created_at: now - 7200,
+            updated_at: now,
+        };
+
+        // 1) 2 secondes apres l'echec, le worker n'a pas encore renvoye le rapport Git : l'etape patiente.
+        let (changed_early, _) = sync_steps_from_tasks(&st, &mut graph, now + 2);
+        assert!(!changed_early);
+        assert_eq!(graph.steps[0].state, "running");
+
+        // 2) A now + 3, le worker renvoie le rapport Git avec 17 fichiers modifies (`dirty = true`).
+        let mission_id = prod.mission.clone();
+        if let Some(ws) = prod.workspace.as_mut() {
+            ws.state = crate::delegation::WorkspaceState::Kept;
+            ws.head_commit = Some(base_sha.into());
+            ws.branch_commit = Some(base_sha.into());
+            ws.head_on_branch = Some(true);
+            ws.commit_count = Some(0);
+            ws.dirty = Some(true);
+        }
+        prod.workspace_report_mission = Some(mission_id);
+        prod.cleanup_done = true;
+        st.delegation_store.save(&prod).unwrap();
+
+        let (changed_ready, _) = sync_steps_from_tasks(&st, &mut graph, now + 3);
+        assert!(changed_ready);
+        assert_eq!(graph.steps[0].state, "failed");
+        assert!(
+            graph.steps[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("(budget reply_timeout=7200s atteint)"),
+            "l'erreur doit expliciter le budget reply_timeout atteint : {:?}",
+            graph.steps[0].error
+        );
+        let fs = graph.steps[0].factual_summary.as_ref().unwrap();
+        assert_eq!(fs.pointer("/git/report_status"), Some(&json!("observed")));
+        assert_eq!(fs.pointer("/git/uncommitted_changes"), Some(&json!(true)));
+
+        // 3) Rattrapage retroactif d'un graphe historique deja fige sur `unavailable`.
+        graph.steps[0].factual_summary = Some(json!({
+            "git": { "report_status": "unavailable" },
+            "stop_confirmed": false
+        }));
+        let (refreshed, _) = sync_steps_from_tasks(&st, &mut graph, now + 30);
+        assert!(refreshed);
+        let fs_after = graph.steps[0].factual_summary.as_ref().unwrap();
+        assert_eq!(
+            fs_after.pointer("/git/report_status"),
+            Some(&json!("observed"))
+        );
+        assert_eq!(
+            fs_after.pointer("/git/uncommitted_changes"),
+            Some(&json!(true))
+        );
+        assert_eq!(fs_after.get("stop_confirmed"), Some(&json!(true)));
     }
 }
