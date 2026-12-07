@@ -15996,23 +15996,55 @@ fn handle_worker_message(
                 if matches!(
                     observation.phase,
                     WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
-                ) && let Some(lease) = st
-                    .managed_spawns
-                    .get(&response.command.command_id)
-                    .map(|record| record.lease.clone())
-                {
-                    if lease.instance_id != response.command.instance_id
-                        || lease.generation != response.command.generation
+                ) {
+                    let lease = st
+                        .managed_spawns
+                        .get(&response.command.command_id)
+                        .map(|record| record.lease.clone())
+                        .or_else(|| {
+                            st.fleet
+                                .recovery_candidates()
+                                .into_iter()
+                                .find(|c| c.lease.command_id == response.command.command_id)
+                                .map(|c| c.lease)
+                        });
+                    if let Some(lease) = lease {
+                        if lease.instance_id != response.command.instance_id
+                            || lease.generation != response.command.generation
+                        {
+                            return refused(WorkerRefusal::CommandMismatch);
+                        }
+                        if st.fleet.invalidate_for_stop(&lease).is_err() {
+                            return refused(WorkerRefusal::StoreUnavailable);
+                        }
+                        st.managed_spawns.remove(&lease.command_id);
+                        st.managed_by_instance.remove(&lease.instance_id);
+                        st.remote_native_ready.remove(&lease.command_id);
+                        st.managed_terminal_instances.insert(lease.instance_id);
+                    } else if let Ok(Some(task)) =
+                        st.delegation_store.get(&response.command.task_id)
+                        && native_delegation::remote_command_identity(&st, &task).ok().as_ref()
+                            == Some(&response.command)
                     {
-                        return refused(WorkerRefusal::CommandMismatch);
+                        if st
+                            .fleet
+                            .desired_entry(&task.child)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|entry| {
+                                entry.command_id == response.command.command_id
+                                    && entry.generation == response.command.generation
+                                    && entry.remote_placement == task.remote_placement
+                                    && entry.lifecycle_state == DesiredLifecycleState::Running
+                            })
+                            && st.fleet.mark_stopped(&task.child).is_err()
+                        {
+                            return refused(WorkerRefusal::StoreUnavailable);
+                        }
+                        st.remote_native_ready.remove(&response.command.command_id);
+                        st.managed_terminal_instances
+                            .insert(response.command.instance_id.clone());
                     }
-                    if st.fleet.invalidate_for_stop(&lease).is_err() {
-                        return refused(WorkerRefusal::StoreUnavailable);
-                    }
-                    st.managed_spawns.remove(&lease.command_id);
-                    st.managed_by_instance.remove(&lease.instance_id);
-                    st.remote_native_ready.remove(&lease.command_id);
-                    st.managed_terminal_instances.insert(lease.instance_id);
                 }
                 if observation.native_ready && observation.phase == WorkerCommandPhase::Released {
                     st.remote_native_ready

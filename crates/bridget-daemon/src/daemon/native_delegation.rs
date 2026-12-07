@@ -7999,7 +7999,11 @@ fn project_sender_and_prepare_refusals(task: &Task, view: &mut Value) {
 /// Closed provider diagnostic shared by status and both failure-notice paths.
 /// No raw provider text, account identifier or credential is copied into a notice.
 pub(super) fn provider_error_recovery(error: &str) -> Option<&'static str> {
-    (error == "api_error:oauth_session_expired").then_some("Reconnectez la session Claude sur la machine de cette tâche, avec le compte existant : sa session OAuth a expiré et son renouvellement a échoué. Le code fournisseur api_error est conservé. Cette connexion doit être réauthentifiée ; ce constat ne prouve aucun arrêt global. Aucun fallback automatique ne relance un tour déjà démarré. Conservez la tâche, sa clé et ses fichiers. Ne rejouez pas une tâche failed et ne créez pas de remplacement avant la reconnexion, la confirmation de son arrêt natif et la vérification du dossier. Une suite distincte sur un autre moteur sain reste possible si elle est autorisée. Les autres travaux autorisés suivent leur propre état.")
+    match error {
+        "api_error:oauth_session_expired" => Some("Reconnectez la session Claude sur la machine de cette tâche, avec le compte existant : sa session OAuth a expiré et son renouvellement a échoué. Le code fournisseur api_error est conservé. Cette connexion doit être réauthentifiée ; ce constat ne prouve aucun arrêt global. Aucun fallback automatique ne relance un tour déjà démarré. Conservez la tâche, sa clé et ses fichiers. Ne rejouez pas une tâche failed et ne créez pas de remplacement avant la reconnexion, la confirmation de son arrêt natif et la vérification du dossier. Une suite distincte sur un autre moteur sain reste possible si elle est autorisée. Les autres travaux autorisés suivent leur propre état."),
+        "remote_execution_ended" => Some("Le processus enfant distant s'est arrêté avant de remettre sa réponse (par exemple après un redémarrage de la machine worker ou un arrêt brutal du processus). Le dossier de travail (worktree), les commits déjà enregistrés et les modifications non commitées sont conservés et décrits dans le rapport workspace de cette tâche. Inspectez ce dossier ou reprenez depuis son head_commit sous une nouvelle clé request_id. Les autres travaux autorisés suivent leur propre état."),
+        _ => None,
+    }
 }
 
 fn format_duration_fr(secs: i64) -> String {
@@ -18191,19 +18195,53 @@ fn start_probe(
     } else {
         Vec::new()
     };
+    let now_ts = unix_timestamp();
     candidates.retain(|task| {
-        task.remote_placement.is_some()
-            && task.state == "starting"
-            && task.child_instance.is_some()
-            && task.mission_issued_at.is_none()
+        if task.remote_placement.is_none() || task.child_instance.is_none() {
+            return false;
+        }
+        let machine_busy = task.remote_placement.as_ref().is_some_and(|placement| {
+            st.remote_start_reconciles
+                .contains_key(&placement.machine_id)
+        });
+        if machine_busy {
+            return false;
+        }
+        if task.state == "starting" {
+            return task.mission_issued_at.is_none()
+                && !task
+                    .start_recovery
+                    .as_ref()
+                    .is_some_and(|plan| plan.in_progress());
+        }
+        // Sonde orpheline post-démarrage : si une tâche distante `working` depuis >= 60 s
+        // n'a plus de connexion wrapper directe vivante vers le maître alors que son worker
+        // est connecté (ex. redémarrage de la machine worker ou perte du store distant),
+        // interroger le worker via `Reconcile` sans perturber un enfant encore vivant.
+        if task.state == "working"
+            && task.remote_prepared
+            && task.result.is_none()
+            && task.quota_hold.is_none()
             && !task
-                .start_recovery
+                .quota_waits
+                .last()
+                .is_some_and(|wait| wait.phase != QuotaWaitPhase::Done)
+            && task
+                .mission_issued_at
+                .is_some_and(|issued| now_ts.saturating_sub(issued) >= 60)
+        {
+            let child_live = st
+                .router
+                .get_agent(&task.child)
+                .and_then(|route| st.conn_instances.get(&route.connection_id))
+                == task.child_instance.as_ref();
+            let already_terminal = task
+                .child_instance
                 .as_ref()
-                .is_some_and(|plan| plan.in_progress())
-            && task.remote_placement.as_ref().is_some_and(|placement| {
-                !st.remote_start_reconciles
-                    .contains_key(&placement.machine_id)
-            })
+                .is_some_and(|inst| st.managed_terminal_instances.contains(inst));
+            return !child_live && !already_terminal;
+        }
+        false
     });
     let candidate = if candidates.is_empty() {
         None
@@ -18397,6 +18435,78 @@ fn fence_expired_unstarted_remote_start(
     );
 }
 
+/// Si un worker distant connecté répond `UnknownExecution` à `Reconcile` pour une tâche
+/// déjà en `working` depuis >= 60 s et dépourvue de route enfant vivante (ex. store local
+/// du worker réinitialisé après un incident disque), marque l'instance distante arrêtée
+/// afin que `tick` clôture proprement la tâche en `failed` (`remote_execution_ended`).
+fn mark_unknown_working_remote_ended(
+    state: &Arc<Mutex<DaemonState>>,
+    worker: &bridget_transport::protocol::WorkerIdentity,
+    command: &bridget_transport::protocol::WorkerCommandIdentity,
+) {
+    use bridget_transport::protocol::WorkerContactState;
+    let mut st = state.lock().recover_poison();
+    let Ok(Some(task)) = st.delegation_store.get(&command.task_id) else {
+        return;
+    };
+    if task.state != "working"
+        || task.result.is_some()
+        || !task.remote_prepared
+        || task.mission_issued_at.is_none()
+        || st.router.get_agent(&task.child).is_some()
+        || remote_command_identity(&st, &task).ok().as_ref() != Some(command)
+    {
+        return;
+    }
+    if !st
+        .remote_workers
+        .get(&worker.machine_id)
+        .is_some_and(|peer| peer.identity == *worker && peer.contact == WorkerContactState::Connected)
+    {
+        return;
+    }
+    let lease = st
+        .managed_spawns
+        .get(&command.command_id)
+        .map(|record| record.lease.clone())
+        .or_else(|| {
+            st.fleet
+                .recovery_candidates()
+                .into_iter()
+                .find(|c| {
+                    c.lease.command_id == command.command_id
+                        && c.lease.instance_id == command.instance_id
+                        && c.lease.generation == command.generation
+                })
+                .map(|c| c.lease)
+        });
+    if let Some(lease) = lease {
+        let _ = st.fleet.invalidate_for_stop(&lease);
+        st.managed_spawns.remove(&command.command_id);
+        st.managed_by_instance.remove(&command.instance_id);
+    } else if st
+        .fleet
+        .desired_entry(&task.child)
+        .ok()
+        .flatten()
+        .is_some_and(|entry| {
+            entry.command_id == command.command_id
+                && entry.generation == command.generation
+                && entry.remote_placement == task.remote_placement
+                && entry.lifecycle_state == DesiredLifecycleState::Running
+        })
+    {
+        let _ = st.fleet.mark_stopped(&task.child);
+    }
+    st.remote_native_ready.remove(&command.command_id);
+    st.managed_terminal_instances
+        .insert(command.instance_id.clone());
+    warn!(
+        "remote_working_unknown_execution_ended: task={} command={} machine={}",
+        command.task_id, command.command_id, worker.machine_id
+    );
+}
+
 /// Réserve au plus un créneau de résultat distant par cadence (programme 260, lot 9).
 /// Le corps reprend le bloc d'origine de `tick`, sans autre changement.
 fn remote_pending(
@@ -18528,6 +18638,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         | bridget_transport::protocol::WorkerRefusal::StoreUnavailable)
                 ) {
                     fence_expired_unstarted_remote_start(&state, &worker, &command);
+                    if matches!(
+                        outcome,
+                        Err(bridget_transport::protocol::WorkerRefusal::UnknownExecution)
+                    ) {
+                        mark_unknown_working_remote_ended(&state, &worker, &command);
+                    }
                 }
                 drop(command);
                 drop(worker);
@@ -18679,7 +18795,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     if let Some(task) = tasks_by_mission.get(&request.id) {
                         if task.state == "cancelled"
                             || (task.state == "failed"
-                                && task.error.as_deref() == Some("mission_reply_timeout"))
+                                && matches!(
+                                    task.error.as_deref(),
+                                    Some(
+                                        "mission_reply_timeout"
+                                            | "remote_execution_ended"
+                                            | "unreachable"
+                                    )
+                                ))
                         {
                             if let Err(error) = settle_terminal_tracked_request(&mut st, task) {
                                 warn!("suivi de mission terminée non clôturé : {error}");
@@ -18780,6 +18903,130 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     if let Err(error) = st.delegation_store.save(&task) {
                         warn!("échec du démarrage distant non persisté: {error}");
                         continue;
+                    }
+                }
+            }
+            // Détection post-démarrage (reboot de l'hôte worker ou mort brutale du processus enfant) :
+            // lorsqu'une tâche en `mission_pending` ou `working` n'a plus de connexion enfant vivante,
+            // aucun résultat capturé (ni reçu `Deferred` en attente), et que le worker distant (ou le
+            // superviseur local) a formellement attesté la fin de l'instance exacte, clôturer la tâche
+            // sans attendre les 4 heures de `mission_reply_timeout`, afin de récolter immédiatement le
+            // rapport Git du worktree et de réveiller le parent.
+            if matches!(task.state.as_str(), "mission_pending" | "working") && task.result.is_none()
+            {
+                let child_live = st
+                    .router
+                    .get_agent(&task.child)
+                    .and_then(|route| st.conn_instances.get(&route.connection_id))
+                    == task.child_instance.as_ref();
+                if !child_live {
+                    if task.remote_placement.is_some() {
+                        let has_deferred_remote_result =
+                            task.remote_result_receipts.iter().any(|r| {
+                                r.identity.mission_id == task.mission
+                                    && r.identity.round == task.round_no()
+                                    && matches!(
+                                        r.disposition,
+                                        bridget_transport::protocol::RemoteResultDisposition::Deferred { .. }
+                                    )
+                            });
+                        let remote_ended = !has_deferred_remote_result
+                            && remote_command_identity(&st, &task).ok().is_some_and(|command| {
+                                !st.managed_spawns.contains_key(&command.command_id)
+                                    && (st.managed_terminal_instances.contains(&command.instance_id)
+                                        || st
+                                            .fleet
+                                            .desired_entry(&task.child)
+                                            .ok()
+                                            .flatten()
+                                            .is_some_and(|entry| {
+                                                entry.command_id == command.command_id
+                                                    && entry.generation == command.generation
+                                                    && entry.remote_placement
+                                                        == task.remote_placement
+                                                    && entry.lifecycle_state
+                                                        == DesiredLifecycleState::Stopped
+                                            }))
+                            });
+                        if remote_ended {
+                            let now_ts = unix_timestamp();
+                            if quota_enabled(&task) {
+                                if let Err(error) = fail_quota_task(
+                                    &mut st,
+                                    &mut task,
+                                    "remote_execution_ended",
+                                    now_ts,
+                                ) {
+                                    warn!("clôture quota fin distante non persistée: {error}");
+                                    continue;
+                                }
+                            } else {
+                                if let Err(error) =
+                                    close_lost_execution(&st, &task, "remote_execution_ended")
+                                {
+                                    warn!("clôture exécution distante terminée différée: {error}");
+                                    continue;
+                                }
+                                task.state = "failed".into();
+                                task.error = Some("remote_execution_ended".into());
+                                let _ = settle_terminal_tracked_request(&mut st, &task);
+                                if let Err(error) = st.delegation_store.save(&task) {
+                                    warn!("échec fin distante non persisté: {error}");
+                                    continue;
+                                }
+                                st.delegation_store.wait_epoch().bump();
+                            }
+                        }
+                    } else if let Some(child_inst) = task.child_instance.clone()
+                        && st.managed_terminal_instances.contains(&child_inst)
+                        && !st.recovery_commands.contains(&task.task_id)
+                        && !st
+                            .managed_spawns
+                            .values()
+                            .any(|r| r.lease.instance_id == child_inst)
+                    {
+                        let active_unpaused_exec = st
+                            .execution_store
+                            .latest_in_chain(&format!("execution-{}", task.mission))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|snap| {
+                                matches!(
+                                    snap.state.as_str(),
+                                    "queued"
+                                        | "starting"
+                                        | "running"
+                                        | "waiting_approval"
+                                        | "waiting_user_input"
+                                        | "interrupting"
+                                ) && !pause_covers(&st, &snap.execution_id, false).unwrap_or(false)
+                            });
+                        if active_unpaused_exec {
+                            let now_ts = unix_timestamp();
+                            if quota_enabled(&task) {
+                                if let Err(error) =
+                                    fail_quota_task(&mut st, &mut task, "unreachable", now_ts)
+                                {
+                                    warn!("clôture quota sortie enfant local non persistée: {error}");
+                                    continue;
+                                }
+                            } else {
+                                if let Err(error) =
+                                    close_lost_execution(&st, &task, "unreachable")
+                                {
+                                    warn!("clôture sortie enfant local différée: {error}");
+                                    continue;
+                                }
+                                task.state = "failed".into();
+                                task.error = Some("unreachable".into());
+                                let _ = settle_terminal_tracked_request(&mut st, &task);
+                                if let Err(error) = st.delegation_store.save(&task) {
+                                    warn!("échec sortie enfant local non persisté: {error}");
+                                    continue;
+                                }
+                                st.delegation_store.wait_epoch().bump();
+                            }
+                        }
                     }
                 }
             }
@@ -19652,7 +19899,10 @@ fn descendants_busy(st: &DaemonState, task: &Task) -> Result<bool, String> {
                                             == Some(link.child_instance_id.as_str())
                                         && (child.state == "cancelled"
                                             || (child.state == "failed"
-                                                && child.error.as_deref() == Some("unreachable")))
+                                                && matches!(
+                                                    child.error.as_deref(),
+                                                    Some("unreachable" | "remote_execution_ended")
+                                                )))
                                 })
                                 && st
                                     .execution_store
@@ -19842,17 +20092,19 @@ pub(super) fn cancel_remote_task(
         let Ok(command) = remote_command_identity(&st, &current) else {
             return failed();
         };
-        if st
-            .fleet
-            .desired_entry(&current.child)
-            .ok()
-            .flatten()
-            .is_some_and(|entry| {
-                entry.command_id == command.command_id
-                    && entry.generation == command.generation
-                    && entry.remote_placement == current.remote_placement
-                    && entry.lifecycle_state == DesiredLifecycleState::Stopped
-            })
+        if (!st.managed_spawns.contains_key(&command.command_id)
+            && st.managed_terminal_instances.contains(&command.instance_id))
+            || st
+                .fleet
+                .desired_entry(&current.child)
+                .ok()
+                .flatten()
+                .is_some_and(|entry| {
+                    entry.command_id == command.command_id
+                        && entry.generation == command.generation
+                        && entry.remote_placement == current.remote_placement
+                        && entry.lifecycle_state == DesiredLifecycleState::Stopped
+                })
         {
             return StopOutcome::Stopped;
         }
@@ -19904,16 +20156,18 @@ pub(super) fn cancel_remote_task(
                 .map(|candidate| candidate.lease)
         });
     let Some(lease) = lease else {
-        return if st
-            .fleet
-            .desired_entry(&task.child)
-            .ok()
-            .flatten()
-            .is_some_and(|entry| {
-                entry.command_id == command.command_id
-                    && entry.generation == command.generation
-                    && entry.lifecycle_state == DesiredLifecycleState::Stopped
-            }) {
+        return if st.managed_terminal_instances.contains(&command.instance_id)
+            || st
+                .fleet
+                .desired_entry(&task.child)
+                .ok()
+                .flatten()
+                .is_some_and(|entry| {
+                    entry.command_id == command.command_id
+                        && entry.generation == command.generation
+                        && entry.lifecycle_state == DesiredLifecycleState::Stopped
+                })
+        {
             StopOutcome::Stopped
         } else {
             failed()
