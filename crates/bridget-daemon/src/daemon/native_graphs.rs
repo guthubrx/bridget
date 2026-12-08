@@ -18755,4 +18755,109 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn spec474_class_routing_prefers_online_machines_over_offline_ones() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-spec474-online-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg_path = dir.join("agents.json");
+        let reg_json = json!({
+            "agents": {
+                "codex-ines": {
+                    "command": "/bin/sh",
+                    "protocol": "codex_app_server",
+                    "forbidden_env": [],
+                    "pass_env": []
+                },
+                "antigravity-cartae": {
+                    "command": "/bin/sh",
+                    "protocol": "acp",
+                    "forbidden_env": [],
+                    "pass_env": []
+                }
+            },
+            "machines": {
+                "cartae": {
+                    "worker_id": "worker-cartae",
+                    "enabled": true,
+                    "provisioning_revision": 1,
+                    "credential_fingerprint": "0000000000000000000000000000000000000000000000000000000000000001",
+                    "allowed_agent_types": ["antigravity-cartae"],
+                    "mappings": {}
+                },
+                "ines": {
+                    "worker_id": "worker-ines",
+                    "enabled": true,
+                    "provisioning_revision": 1,
+                    "credential_fingerprint": "0000000000000000000000000000000000000000000000000000000000000002",
+                    "allowed_agent_types": ["codex-ines"],
+                    "mappings": {}
+                }
+            },
+            "routing_policy": {
+                "version": 2,
+                "revision": 1,
+                "enabled": true,
+                "machine_policies": {
+                    "cartae": { "enabled": true },
+                    "ines": { "enabled": true }
+                },
+                "connections": [
+                    {
+                        "connection_id": "conn-codex-ines",
+                        "machine_id": "ines",
+                        "engine": "codex",
+                        "agent_type": "codex-ines",
+                        "enabled": true
+                    },
+                    {
+                        "connection_id": "antigravity-cartae",
+                        "machine_id": "cartae",
+                        "engine": "antigravity",
+                        "agent_type": "antigravity-cartae",
+                        "enabled": true
+                    }
+                ],
+                "model_catalog": {
+                    "conn-codex-ines": [
+                        { "model": "gpt-6.2-sol", "supported_efforts": ["high"], "default_effort": "high", "provenance": "declared" }
+                    ],
+                    "antigravity-cartae": [
+                        { "model": "gemini-4-carbon-high", "supported_efforts": [], "default_effort": null, "provenance": "declared" }
+                    ]
+                }
+            }
+        });
+        std::fs::write(&reg_path, serde_json::to_string(&reg_json).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&reg_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        let (mut st, _cfg) = super::presence_tests::state_with_registered_agent("spec474");
+        st.host = "cartae".into();
+        st.registry = crate::registry::AgentRegistry::load_from_path(reg_path).unwrap();
+        // `ines` n'est PAS dans st.remote_workers (hors ligne), tandis que `cartae` == st.host (en ligne).
+        // Meme si `conn-codex-ines` est classe avant `antigravity-cartae` et dispose d'un quota inconnu/100 %,
+        // la machine en ligne (`cartae` / `antigravity`) doit l'emporter.
+        let mut del = sample_auto("Lot classe A sans machine_id");
+        del.machine_id = None;
+        del.engine = None;
+        del.model = None;
+        let found = super::native_delegation::resolve_capability_class_excluding_pub(
+            &st,
+            &mut del,
+            bridget_transport::protocol::CapabilityClass::A,
+            &[],
+        );
+        assert!(found);
+        assert_eq!(del.engine.as_deref(), Some("antigravity"));
+        assert_eq!(del.model.as_deref(), Some("gemini-4-carbon-high"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
