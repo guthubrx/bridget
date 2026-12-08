@@ -7293,6 +7293,50 @@ pub(crate) fn sync_convergence_step_from_tasks(
             match task.state.as_str() {
                 "result_available" => {
                     let parsed = parse_convergence_verdict(task.result.as_deref().unwrap_or(""));
+                    // Un vérificateur qui finit son tour sans ligne de verdict n'a jugé
+                    // ni le producteur ni la porte : relancer la vérification (bornée),
+                    // sur une autre famille de modèles si le choix est libre et possible.
+                    if matches!(parsed, ParsedVerdict::Unparseable)
+                        && cs.verifier_start_retries < MAX_VERIFIER_START_RETRIES
+                    {
+                        let fam = super::native_delegation::effective_engine_family(
+                            Some(&task.definition.command),
+                            task_effective_model(&task),
+                        );
+                        let free = step.convergence.as_ref().is_some_and(|c| {
+                            c.verify.engine.is_none() && c.verify.model.is_none()
+                        });
+                        if free
+                            && !fam.is_empty()
+                            && !cs.verifier_exhausted_families.iter().any(|f| f == fam)
+                        {
+                            let mut excluded: Vec<&str> = cs
+                                .verifier_exhausted_families
+                                .iter()
+                                .map(String::as_str)
+                                .collect();
+                            excluded.push(fam);
+                            let target = step
+                                .convergence
+                                .as_ref()
+                                .and_then(|c| c.verify.machine_id.as_deref());
+                            if super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
+                                st, &excluded, target,
+                            )
+                            .is_some()
+                            {
+                                cs.verifier_exhausted_families.push(fam.to_string());
+                            }
+                        }
+                        if let Some(iter_rec) = cs.iterations.last_mut() {
+                            iter_rec.verdict = Some("unparseable_retried".into());
+                        }
+                        cs.verifier_start_retries = cs.verifier_start_retries.saturating_add(1);
+                        cs.verifier_retry_after = Some(now.saturating_add(2));
+                        cs.verifier_task_id = None;
+                        cs.phase = "pending_verify".into();
+                        return (true, Vec::new());
+                    }
                     apply_verifier_verdict(step, parsed, now);
                     (true, Vec::new())
                 }
@@ -17536,6 +17580,213 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn spec486_unparseable_verdict_relaunches_verifier_on_other_family_then_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-spec486-unparseable-{}-{}",
+            std::process::id(),
+            unix_timestamp()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = DaemonConfig {
+            db_path: dir.join("bridget.db"),
+            socket_path: dir.join("bridget.sock"),
+            ..DaemonConfig::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = DaemonState::new(&config, tx).unwrap();
+        let now = unix_timestamp();
+        let mut catalogues = std::collections::HashMap::new();
+        for eng in ["claude", "codex", "antigravity"] {
+            catalogues.insert(
+                eng.to_string(),
+                super::native_provider_catalogue::CachedCatalogue {
+                    sequence: 1,
+                    received: std::time::Instant::now(),
+                    received_at: now,
+                    value: bridget_transport::provider_catalogue::ProviderCatalogue {
+                        connection_id: format!("{eng}-mon"),
+                        definition_digest: "d".into(),
+                        observed_at: now,
+                        state: bridget_transport::provider_catalogue::CatalogueState::Observed,
+                        account_scope: None,
+                        models: Vec::new(),
+                        cause: None,
+                    },
+                },
+            );
+        }
+        st.remote_workers.insert(
+            "monordinateur".into(),
+            super::RemoteWorkerConnection {
+                identity: bridget_transport::protocol::WorkerIdentity {
+                    worker_id: "worker-monordinateur".into(),
+                    machine_id: "monordinateur".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "conn-mon".into(),
+                epoch: "epoch-test".into(),
+                capabilities: Vec::new(),
+                catalogues,
+                catalogue_refresh_id: "epoch-test".into(),
+                catalogue_refresh_at: None,
+                contact: bridget_transport::protocol::WorkerContactState::Connected,
+                last_contact: std::time::Instant::now(),
+                last_contact_at: now,
+            },
+        );
+
+        let mut prod = crate::delegation::lineage_test_task(
+            "t-prod-455",
+            "owner-parix",
+            "inst-owner",
+            "inst-owner",
+            "child-prod-455",
+            None,
+            "result_available",
+            now - 120,
+        );
+        prod.definition.command = "claude".into();
+        st.delegation_store.insert(&prod, "req-prod-455", b"c1").unwrap();
+
+        let mut verif = crate::delegation::lineage_test_task(
+            "t-verif-455",
+            "owner-parix",
+            "inst-owner",
+            "inst-owner",
+            "child-verif-455",
+            None,
+            "result_available",
+            now - 10,
+        );
+        verif.definition.command = "cursor-agent".into();
+        verif.result = Some(
+            "Vérification terminée : je formalise le verdict à partir des preuves lues.".into(),
+        );
+        st.delegation_store.insert(&verif, "req-verif-455", b"c2").unwrap();
+
+        // Cas 1 : verificateur orthogonal auto-choisi -> bascule vers codex en preservant le commit.
+        let mut verify_del = sample_auto("verify");
+        verify_del.engine = None;
+        verify_del.machine_id = Some("monordinateur".into());
+        let mut step = NativeGraphStepRecord {
+            step_id: "monuments-uv".into(),
+            depends_on: Vec::new(),
+            when: GraphStepCondition::AllSucceeded,
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            model_tier: None,
+                    owned_paths: Vec::new(),
+                    merge_from_steps: Vec::new(),
+                    git_join_only: false,
+                    joined_commit: None,
+            base_from_step: None,
+            origin_base_commit: None,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            delegation: sample_auto("produce"),
+            state: "running".into(),
+            task_id: Some("t-verif-455".into()),
+            error: None,
+            error_detail: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(now - 200),
+            finished_at: None,
+            convergence: Some(GraphConvergenceLoop {
+                max_iterations: 3,
+                verify: verify_del,
+                different_provider: true,
+                stop_on_stagnation: true,
+                gate: None,
+                escalation: None,
+                pre_verify: None,
+            }),
+            convergence_state: Some(NativeGraphConvergenceState {
+                current_iteration: 2,
+                max_iterations: 3,
+                total_max_iterations: 3,
+                stop_on_stagnation: true,
+                phase: "verifying".into(),
+                escalation_tier: 0,
+                tier_escalated: false,
+                escalated_from_reason: None,
+                producer_task_id: Some("t-prod-455".into()),
+                prior_producer_task_ids: Vec::new(),
+                producer_expected_round: 2,
+                verifier_task_id: Some("t-verif-455".into()),
+                last_producer_commit: Some("77354b7f40eb01d704c70c748dbc550b03fb1ef0".into()),
+                last_blocking_fingerprint: None,
+                seen_commits: Vec::new(),
+                seen_blocking_fingerprints: Vec::new(),
+                gate_runs: 2,
+                gate_failures: 0,
+                gate_saved_verifier_calls: 0,
+                stagnation_saved_iterations: 0,
+                metrics_recorded: false,
+                outcome: None,
+                iterations: Vec::new(),
+                escalation_candidates: Vec::new(),
+                winning_candidate_id: None,
+                candidates_cancelled: 0,
+                verifier_start_retries: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+                            pre_verify_completed_iteration: 0,
+                            pre_verify_active: false,
+            }),
+            map: None,
+            map_state: None,
+            metrics_recorded: false,
+        };
+
+        let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
+        assert!(changed);
+        assert_eq!(step.state, "running", "un verdict illisible ne fait pas échouer l'étape");
+        let cs = step.convergence_state.as_ref().unwrap();
+        assert_eq!(cs.phase, "pending_verify");
+        assert_eq!(cs.verifier_start_retries, 1);
+        assert!(cs.verifier_task_id.is_none());
+        assert_eq!(cs.verifier_exhausted_families.len(), 1, "famille du vérificateur muet écartée");
+        assert_eq!(
+            cs.last_producer_commit.as_deref(),
+            Some("77354b7f40eb01d704c70c748dbc550b03fb1ef0")
+        );
+        for expected_retries in [2u8] {
+            let cs_mut = step.convergence_state.as_mut().unwrap();
+            cs_mut.phase = "verifying".into();
+            cs_mut.verifier_task_id = Some("t-verif-455".into());
+            let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
+            assert!(changed);
+            assert_eq!(step.state, "running");
+            assert_eq!(
+                step.convergence_state.as_ref().unwrap().verifier_start_retries,
+                expected_retries
+            );
+        }
+        {
+            let cs_mut = step.convergence_state.as_mut().unwrap();
+            cs_mut.phase = "verifying".into();
+            cs_mut.verifier_task_id = Some("t-verif-455".into());
+        }
+        let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
+        assert!(changed);
+        assert_eq!(step.state, "failed");
+        assert!(
+            step.error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("convergence_verdict_unparseable")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn spec326_graph_admission_rejects_parallel_owned_paths_overlap_and_accepts_git_join() {
