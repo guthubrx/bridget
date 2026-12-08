@@ -222,6 +222,67 @@ pub(crate) fn strip_ansi(input: &str) -> String {
     out
 }
 
+/// Lit localement le registre maître de fédération (`$BRIDGET_HOME/agents.json` ou
+/// `$HOME/.cache/bridget-core/agents.json`) lorsque le processus tourne déjà sur le maître
+/// (`cartae`), car `crate::registry::config_path()` pointe sur le registre worker local
+/// (`~/.config/bridget/agents.json`) qui ne contient que `cartae`.
+fn read_local_master_registry(local_path: &Path) -> Option<(PathBuf, String)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(home_dir) = std::env::var("BRIDGET_HOME")
+        && !home_dir.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(home_dir.trim()).join("agents.json"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        candidates.push(
+            PathBuf::from(home.trim())
+                .join(".cache")
+                .join("bridget-core")
+                .join("agents.json"),
+        );
+    }
+    for path in candidates {
+        if path == local_path || !path.is_file() {
+            continue;
+        }
+        if let Ok(raw) = crate::registry::read_private_registry(&path) {
+            return Some((path, raw));
+        }
+    }
+    None
+}
+
+fn load_master_registry_into_fleet(
+    master_path: &Path,
+    master_raw: &str,
+    local_machine: &str,
+    known_machines: &mut BTreeSet<String>,
+    remote_machines: &mut Vec<String>,
+) -> Vec<ConnectionTarget> {
+    if let Ok(reg) = AgentRegistry::from_json(master_raw, master_path) {
+        for name in reg.machines().keys() {
+            if name != "local" && valid_machine_id(name) {
+                known_machines.insert(name.clone());
+            }
+            if name != local_machine
+                && name != "local"
+                && valid_machine_id(name)
+                && !remote_machines.iter().any(|m| m == name)
+            {
+                remote_machines.push(name.clone());
+            }
+        }
+    }
+    let targets =
+        extract_connections_from_registry(master_raw, master_path, "cartae", local_machine, None);
+    for t in &targets {
+        known_machines.insert(t.machine_id.clone());
+    }
+    targets
+}
+
 fn read_remote_home_file(machine: &str, rel_path: &str) -> Option<(PathBuf, String)> {
     if !valid_machine_id(machine) {
         return None;
@@ -380,32 +441,21 @@ pub(crate) fn load_fleet_connections_with_machines(
         known_machines.insert("cartae".to_string());
     }
 
-    // Si on n'est pas sur cartae, lire la liste complète des machines depuis cartae.
+    // Lire la liste complète des machines et connexions de la fédération depuis le registre
+    // maître de cartae (en local si l'on tourne déjà sur cartae, sinon par SSH).
+    let master_source = if local_machine == "cartae" {
+        read_local_master_registry(&local_path)
+    } else {
+        read_remote_home_file("cartae", ".cache/bridget-core/agents.json")
+    };
     let mut master_connections = Vec::new();
-    if local_machine != "cartae"
-        && let Some((cartae_path, cartae_raw)) =
-            read_remote_home_file("cartae", ".cache/bridget-core/agents.json")
-    {
-        if let Ok(reg) = AgentRegistry::from_json(&cartae_raw, &cartae_path) {
-            for name in reg.machines().keys() {
-                if name != "local" && valid_machine_id(name) {
-                    known_machines.insert(name.clone());
-                }
-                if name != &local_machine
-                    && name != "local"
-                    && valid_machine_id(name)
-                    && !remote_machines.iter().any(|m| m == name)
-                {
-                    remote_machines.push(name.clone());
-                }
-            }
-        }
-        master_connections = extract_connections_from_registry(
-            &cartae_raw,
+    if let Some((cartae_path, cartae_raw)) = master_source {
+        master_connections = load_master_registry_into_fleet(
             &cartae_path,
-            "cartae",
+            &cartae_raw,
             &local_machine,
-            None,
+            &mut known_machines,
+            &mut remote_machines,
         );
     }
     for target in master_connections {
@@ -413,6 +463,18 @@ pub(crate) fn load_fleet_connections_with_machines(
         by_key
             .entry((target.machine_id.clone(), target.connection_id.clone()))
             .or_insert(target);
+    }
+
+    // Sur une machine cliente (ex. monordinateur), lire en parallèle le registre worker privé
+    // des hôtes distants en SSH pour récupérer les chemins locaux réels.
+    // Sur cartae (maître), le registre maître local contient déjà toute la flotte et les Macs
+    // connectés derrière NAT ne sont pas joignables en SSH sortant depuis cartae.
+    if local_machine == "cartae" {
+        return Ok((
+            local_machine,
+            known_machines.into_iter().collect(),
+            by_key.into_values().collect(),
+        ));
     }
 
     // Lire en parallèle le registre worker privé de chaque machine distante (Linux ou macOS)
@@ -1858,5 +1920,62 @@ mod tests {
             "4/0AeanS0a1234567890abcdefghijklmnopqrstuvwxyz"
         ));
         assert!(!looks_like_oauth_clipboard_code("gemini", "short"));
+    }
+
+    #[test]
+    fn spec479_master_cartae_registry_populates_all_fleet_machines_and_connections() {
+        let master_json = serde_json::json!({
+            "agents": {
+                "claude": { "command": "/home/moi/.local/bin/claude", "args": [], "protocol": "claude_stream_json" },
+                "claude-mac": { "command": "/Users/moi/.local/bin/claude", "args": [], "protocol": "claude_stream_json" }
+            },
+            "machines": {
+                "cartae": { "enabled": true, "worker_id": "worker-cartae", "credential_fingerprint": "0".repeat(64), "allowed_agent_types": ["claude"], "provisioning_revision": 1, "mappings": {} },
+                "monordinateur": { "enabled": true, "worker_id": "worker-monordinateur", "credential_fingerprint": "1".repeat(64), "allowed_agent_types": ["claude-mac"], "provisioning_revision": 1, "mappings": {} },
+                "macbook-m1": { "enabled": true, "worker_id": "worker-macbook-m1", "credential_fingerprint": "2".repeat(64), "allowed_agent_types": ["claude-mac"], "provisioning_revision": 1, "mappings": {} }
+            },
+            "routing_policy": {
+                "version": 2,
+                "revision": 1,
+                "enabled": true,
+                "connections": [
+                    { "connection_id": "claude-cartae", "agent_type": "claude", "machine_id": "cartae", "engine": "claude", "enabled": true },
+                    { "connection_id": "claude-mac", "agent_type": "claude-mac", "machine_id": "monordinateur", "engine": "claude", "enabled": true },
+                    { "connection_id": "claude-macbook-m1", "agent_type": "claude-mac", "machine_id": "macbook-m1", "engine": "claude", "enabled": true }
+                ],
+                "model_catalog": {
+                    "claude-cartae": [{"model": "claude-sonnet-5-5", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": null}],
+                    "claude-mac": [{"model": "claude-sonnet-5-5", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": null}],
+                    "claude-macbook-m1": [{"model": "claude-sonnet-5-5", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": null}]
+                },
+                "machine_policies": {
+                    "cartae": {"enabled": true},
+                    "monordinateur": {"enabled": true},
+                    "macbook-m1": {"enabled": true}
+                }
+            }
+        })
+        .to_string();
+        AgentRegistry::from_json(
+            &master_json,
+            Path::new("/home/moi/.cache/bridget-core/agents.json"),
+        )
+        .expect("fixture registre maître valide");
+
+        let mut known = BTreeSet::from(["cartae".to_string()]);
+        let mut remote = Vec::new();
+        let targets = load_master_registry_into_fleet(
+            Path::new("/home/moi/.cache/bridget-core/agents.json"),
+            &master_json,
+            "cartae",
+            &mut known,
+            &mut remote,
+        );
+        assert!(known.contains("cartae"));
+        assert!(known.contains("monordinateur"));
+        assert!(known.contains("macbook-m1"));
+        assert!(targets.iter().any(|t| t.connection_id == "claude-mac" && t.machine_id == "monordinateur" && !t.is_local));
+        assert!(targets.iter().any(|t| t.connection_id == "claude-macbook-m1" && t.machine_id == "macbook-m1" && !t.is_local));
+        assert!(targets.iter().any(|t| t.connection_id == "claude-cartae" && t.machine_id == "cartae" && t.is_local));
     }
 }
