@@ -10,13 +10,238 @@
 
 use crate::cli_table::table_println as println;
 use crate::registry::AgentRegistry;
+use bridget_transport::protocol::{DaemonToWrapper, WrapperToDaemon};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FederationMaster {
+    pub host: String,
+    pub core_dir: PathBuf,
+    pub is_local: bool,
+}
+
+impl FederationMaster {
+    pub(crate) fn registry_path(&self) -> PathBuf {
+        self.core_dir.join("agents.json")
+    }
+
+    pub(crate) fn arbitrage_path(&self) -> PathBuf {
+        self.core_dir.join("account-arbitrage.json")
+    }
+
+    pub(crate) fn db_path(&self) -> PathBuf {
+        self.core_dir.join("bridget.db")
+    }
+
+    pub(crate) fn is_master_host(&self, machine_id: &str) -> bool {
+        self.host == machine_id
+    }
+}
+
+/// Dossier core local (`$BRIDGET_HOME`, sinon `$HOME/.cache/bridget-core`).
+pub(crate) fn local_core_dir() -> Option<PathBuf> {
+    if let Ok(home_dir) = std::env::var("BRIDGET_HOME")
+        && !home_dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(home_dir.trim()));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return Some(PathBuf::from(home.trim()).join(".cache").join("bridget-core"));
+    }
+    None
+}
+
+/// Déduit le dossier utilisateur (`home_prefix`) depuis un chemin de registre
+/// (ex. `/Users/alice/.cache/bridget-core/...` -> `/Users/alice`,
+/// `/home/bob/.config/bridget/agents.json` -> `/home/bob`), sans nom d'utilisateur en dur.
+pub(crate) fn derive_home_prefix_from_path(registry_path: &str) -> Option<String> {
+    for marker in ["/.cache/", "/.config/"] {
+        if let Some((prefix, _)) = registry_path.split_once(marker)
+            && !prefix.is_empty()
+        {
+            return Some(prefix.to_string());
+        }
+    }
+    None
+}
+
+fn query_live_daemon_identity() -> Option<(String, Option<PathBuf>)> {
+    if cfg!(test) {
+        return None;
+    }
+    let ns = crate::environment::Namespace::from_environment().ok()?;
+    let mut conn = crate::communication::client::DaemonConnection::connect_until(
+        &ns.socket,
+        Instant::now() + Duration::from_millis(1200),
+    )
+    .ok()?;
+    match conn.exchange(&WrapperToDaemon::DaemonIdentityRequest).ok()? {
+        DaemonToWrapper::DaemonIdentityReport { host, db_path, .. }
+            if bridget_core::host_is_attested(&host) && valid_machine_id(&host) =>
+        {
+            let dir = Path::new(&db_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            Some((host, dir))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_federation_master_from_parts(
+    local_machine: &str,
+    env_master: Option<&str>,
+    env_core_dir: Option<&str>,
+    daemon_identity: Option<(String, Option<PathBuf>)>,
+    local_dir: Option<PathBuf>,
+    local_has_master_store: bool,
+) -> Option<FederationMaster> {
+    if let Some(host) = env_master
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && valid_machine_id(h))
+    {
+        let is_local = host == local_machine;
+        let core_dir = env_core_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                if is_local {
+                    local_dir.clone()
+                } else {
+                    daemon_identity
+                        .as_ref()
+                        .filter(|(h, _)| h == host)
+                        .and_then(|(_, d)| d.clone())
+                }
+            })
+            .unwrap_or_else(|| PathBuf::from(".cache/bridget-core"));
+        return Some(FederationMaster {
+            host: host.to_string(),
+            core_dir,
+            is_local,
+        });
+    }
+    if let Some((host, dir)) = daemon_identity {
+        let is_local = host == local_machine;
+        let core_dir = dir
+            .or_else(|| if is_local { local_dir.clone() } else { None })
+            .unwrap_or_else(|| PathBuf::from(".cache/bridget-core"));
+        return Some(FederationMaster {
+            host,
+            core_dir,
+            is_local,
+        });
+    }
+    if local_has_master_store
+        && let Some(core_dir) = local_dir
+        && valid_machine_id(local_machine)
+    {
+        return Some(FederationMaster {
+            host: local_machine.to_string(),
+            core_dir,
+            is_local: true,
+        });
+    }
+    None
+}
+
+/// Résout dynamiquement le maître de fédération courant sans aucun nom de machine en dur :
+/// 1) variable `BRIDGET_MASTER_HOST` (et `BRIDGET_MASTER_CORE_DIR` optionnelle),
+/// 2) identité attestée du daemon connecté sur `bridget.sock` (`DaemonIdentityReport`),
+/// 3) détection locale si `bridget.db` + `agents.json` sont présents sur cette machine.
+/// Retourne `None` en mode autonome hors fédération.
+pub(crate) fn resolve_federation_master() -> Option<FederationMaster> {
+    const CACHE_TTL_SECS: u64 = 15;
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<FederationMaster>)>>> = OnceLock::new();
+
+    if cfg!(test) {
+        let env_master = std::env::var("BRIDGET_MASTER_HOST").ok();
+        let env_core = std::env::var("BRIDGET_MASTER_CORE_DIR").ok();
+        if env_master.is_none() {
+            return None;
+        }
+        let local_machine = local_machine_name();
+        return resolve_federation_master_from_parts(
+            &local_machine,
+            env_master.as_deref(),
+            env_core.as_deref(),
+            None,
+            local_core_dir(),
+            false,
+        );
+    }
+
+    if let Ok(env_master) = std::env::var("BRIDGET_MASTER_HOST")
+        && !env_master.trim().is_empty()
+    {
+        let local_machine = local_machine_name();
+        let env_core = std::env::var("BRIDGET_MASTER_CORE_DIR").ok();
+        let local_dir = local_core_dir();
+        let daemon_identity = if env_core.is_none() {
+            query_live_daemon_identity()
+        } else {
+            None
+        };
+        return resolve_federation_master_from_parts(
+            &local_machine,
+            Some(&env_master),
+            env_core.as_deref(),
+            daemon_identity,
+            local_dir,
+            false,
+        );
+    }
+
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock()
+        && let Some((at, cached)) = guard.as_ref()
+        && at.elapsed() < Duration::from_secs(CACHE_TTL_SECS)
+    {
+        return cached.clone();
+    }
+
+    let local_machine = local_machine_name();
+    let local_dir = local_core_dir();
+    let local_has_master_store = local_dir.as_ref().is_some_and(|d| {
+        d.join("bridget.db").is_file()
+            && d.join("agents.json").is_file()
+            && !d
+                .join(format!("worker-{local_machine}-agents.json"))
+                .is_file()
+    });
+    let daemon_identity = query_live_daemon_identity();
+    let resolved = resolve_federation_master_from_parts(
+        &local_machine,
+        None,
+        None,
+        daemon_identity,
+        local_dir,
+        local_has_master_store,
+    );
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((Instant::now(), resolved.clone()));
+    }
+    resolved
+}
+
+pub(crate) fn is_local_federation_master(local_machine: &str) -> bool {
+    resolve_federation_master().is_some_and(|m| m.is_local || m.host == local_machine)
+}
+
+pub(crate) fn is_master_host(machine_id: &str) -> bool {
+    resolve_federation_master().is_some_and(|m| m.is_master_host(machine_id))
+}
 
 const PROBE_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_SSH_CONNECT_TIMEOUT: &str = "4";
@@ -223,25 +448,30 @@ pub(crate) fn strip_ansi(input: &str) -> String {
 }
 
 /// Lit localement le registre maître de fédération (`$BRIDGET_HOME/agents.json` ou
-/// `$HOME/.cache/bridget-core/agents.json`) lorsque le processus tourne déjà sur le maître
-/// (`cartae`), car `crate::registry::config_path()` pointe sur le registre worker local
-/// (`~/.config/bridget/agents.json`) qui ne contient que `cartae`.
-fn read_local_master_registry() -> Option<(PathBuf, String)> {
+/// `$HOME/.cache/bridget-core/agents.json`) lorsque le processus tourne déjà sur le maître.
+fn read_local_master_registry(master: Option<&FederationMaster>) -> Option<(PathBuf, String)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(home_dir) = std::env::var("BRIDGET_HOME")
-        && !home_dir.trim().is_empty()
+    if let Some(m) = master
+        && m.is_local
     {
-        candidates.push(PathBuf::from(home_dir.trim()).join("agents.json"));
+        candidates.push(m.registry_path());
+    }
+    if let Some(dir) = local_core_dir() {
+        let p = dir.join("agents.json");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
     }
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        candidates.push(
-            PathBuf::from(home.trim())
-                .join(".cache")
-                .join("bridget-core")
-                .join("agents.json"),
-        );
+        let p = PathBuf::from(home.trim())
+            .join(".cache")
+            .join("bridget-core")
+            .join("agents.json");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
     }
     for path in candidates {
         if !path.is_file() {
@@ -257,6 +487,7 @@ fn read_local_master_registry() -> Option<(PathBuf, String)> {
 fn load_master_registry_into_fleet(
     master_path: &Path,
     master_raw: &str,
+    master_host: &str,
     local_machine: &str,
     known_machines: &mut BTreeSet<String>,
     remote_machines: &mut Vec<String>,
@@ -276,7 +507,7 @@ fn load_master_registry_into_fleet(
         }
     }
     let targets =
-        extract_connections_from_registry(master_raw, master_path, "cartae", local_machine, None);
+        extract_connections_from_registry(master_raw, master_path, master_host, local_machine, None);
     for t in &targets {
         known_machines.insert(t.machine_id.clone());
     }
@@ -427,7 +658,7 @@ pub(crate) fn load_fleet_connections_with_machines(
         ));
     }
 
-    // Découvrir les machines de la fédération depuis le registre local et/ou cartae.
+    // Découvrir les machines de la fédération depuis le registre local et/ou le maître attesté.
     let mut remote_machines: Vec<String> = Vec::new();
     if let Ok(reg) = AgentRegistry::from_json(&local_raw, &local_path) {
         for name in reg.machines().keys() {
@@ -436,23 +667,35 @@ pub(crate) fn load_fleet_connections_with_machines(
             }
         }
     }
-    if local_machine != "cartae" && !remote_machines.iter().any(|m| m == "cartae") {
-        remote_machines.push("cartae".to_string());
-        known_machines.insert("cartae".to_string());
+    let master = resolve_federation_master();
+    let master_host = master.as_ref().map(|m| m.host.clone());
+    let running_on_master = master
+        .as_ref()
+        .is_some_and(|m| m.is_local || m.host == local_machine);
+    if let Some(ref mh) = master_host
+        && !running_on_master
+        && !remote_machines.iter().any(|m| m == mh)
+    {
+        remote_machines.push(mh.clone());
+        known_machines.insert(mh.clone());
     }
 
     // Lire la liste complète des machines et connexions de la fédération depuis le registre
-    // maître de cartae (en local si l'on tourne déjà sur cartae, sinon par SSH).
-    let master_source = if local_machine == "cartae" {
-        read_local_master_registry()
+    // maître (en local si l'on tourne déjà sur le maître, sinon par SSH vers le maître résolu).
+    let master_source = if running_on_master {
+        read_local_master_registry(master.as_ref())
+    } else if let Some(ref mh) = master_host {
+        read_remote_home_file(mh, ".cache/bridget-core/agents.json")
     } else {
-        read_remote_home_file("cartae", ".cache/bridget-core/agents.json")
+        None
     };
     let mut master_connections = Vec::new();
-    if let Some((cartae_path, cartae_raw)) = master_source {
+    if let Some((master_path, master_raw)) = master_source {
+        let mh_label = master_host.as_deref().unwrap_or(&local_machine);
         master_connections = load_master_registry_into_fleet(
-            &cartae_path,
-            &cartae_raw,
+            &master_path,
+            &master_raw,
+            mh_label,
             &local_machine,
             &mut known_machines,
             &mut remote_machines,
@@ -465,11 +708,9 @@ pub(crate) fn load_fleet_connections_with_machines(
             .or_insert(target);
     }
 
-    // Sur une machine cliente (ex. monordinateur), lire en parallèle le registre worker privé
-    // des hôtes distants en SSH pour récupérer les chemins locaux réels.
-    // Sur cartae (maître), le registre maître local contient déjà toute la flotte et les Macs
-    // connectés derrière NAT ne sont pas joignables en SSH sortant depuis cartae.
-    if local_machine == "cartae" {
+    // Sur le serveur maître lui-même, le registre maître local contient déjà toute la flotte
+    // et les postes workers derrière NAT ne sont pas joignables en SSH sortant depuis le maître.
+    if running_on_master {
         return Ok((
             local_machine,
             known_machines.into_iter().collect(),
@@ -483,8 +724,9 @@ pub(crate) fn load_fleet_connections_with_machines(
         .into_iter()
         .map(|machine| {
             let local_m = local_machine.clone();
+            let is_master_target = master_host.as_deref() == Some(machine.as_str());
             std::thread::spawn(move || {
-                let candidates = if machine == "cartae" {
+                let candidates = if is_master_target {
                     vec![
                         ".cache/bridget-core/agents.json",
                         ".config/bridget/agents.json",
@@ -1968,6 +2210,7 @@ mod tests {
             Path::new("/home/moi/.cache/bridget-core/agents.json"),
             &master_json,
             "cartae",
+            "cartae",
             &mut known,
             &mut remote,
         );
@@ -1977,5 +2220,87 @@ mod tests {
         assert!(targets.iter().any(|t| t.connection_id == "claude-mac" && t.machine_id == "monordinateur" && !t.is_local));
         assert!(targets.iter().any(|t| t.connection_id == "claude-macbook-m1" && t.machine_id == "macbook-m1" && !t.is_local));
         assert!(targets.iter().any(|t| t.connection_id == "claude-cartae" && t.machine_id == "cartae" && t.is_local));
+    }
+
+    #[test]
+    fn spec481_resolve_federation_master_is_generic_for_any_host_and_user() {
+        // 1. Daemon distant arbitraire ("vps-paris", utilisateur "alice").
+        let remote = resolve_federation_master_from_parts(
+            "laptop-bob",
+            None,
+            None,
+            Some((
+                "vps-paris".to_string(),
+                Some(PathBuf::from("/home/alice/.cache/bridget-core")),
+            )),
+            Some(PathBuf::from("/Users/bob/.cache/bridget-core")),
+            false,
+        )
+        .expect("maître distant résolu");
+        assert_eq!(remote.host, "vps-paris");
+        assert!(!remote.is_local);
+        assert_eq!(
+            remote.registry_path(),
+            PathBuf::from("/home/alice/.cache/bridget-core/agents.json")
+        );
+        assert_eq!(
+            remote.arbitrage_path(),
+            PathBuf::from("/home/alice/.cache/bridget-core/account-arbitrage.json")
+        );
+        assert!(remote.is_master_host("vps-paris"));
+        assert!(!remote.is_master_host("laptop-bob"));
+
+        // 2. Même machine locale qui héberge le maître (bridget.db + agents.json locaux).
+        let local_master = resolve_federation_master_from_parts(
+            "vps-paris",
+            None,
+            None,
+            None,
+            Some(PathBuf::from("/home/alice/.cache/bridget-core")),
+            true,
+        )
+        .expect("maître local résolu");
+        assert_eq!(local_master.host, "vps-paris");
+        assert!(local_master.is_local);
+        assert_eq!(
+            local_master.db_path(),
+            PathBuf::from("/home/alice/.cache/bridget-core/bridget.db")
+        );
+
+        // 3. Override explicite par BRIDGET_MASTER_HOST + BRIDGET_MASTER_CORE_DIR.
+        let env_master = resolve_federation_master_from_parts(
+            "worker-01",
+            Some("hub-lyon"),
+            Some("/srv/bridget"),
+            None,
+            None,
+            false,
+        )
+        .expect("maître env résolu");
+        assert_eq!(env_master.host, "hub-lyon");
+        assert!(!env_master.is_local);
+        assert_eq!(env_master.registry_path(), PathBuf::from("/srv/bridget/agents.json"));
+
+        // 4. Mode autonome sans maître.
+        let standalone = resolve_federation_master_from_parts(
+            "solo-host",
+            None,
+            None,
+            None,
+            Some(PathBuf::from("/home/solo/.cache/bridget-core")),
+            false,
+        );
+        assert!(standalone.is_none());
+
+        // 5. Extraction générique du préfixe utilisateur sans nom en dur.
+        assert_eq!(
+            derive_home_prefix_from_path("/Users/alice/.cache/bridget-core/worker-mac-agents.json"),
+            Some("/Users/alice".to_string())
+        );
+        assert_eq!(
+            derive_home_prefix_from_path("/home/bob/.config/bridget/agents.json"),
+            Some("/home/bob".to_string())
+        );
+        assert_eq!(derive_home_prefix_from_path("agents.json"), None);
     }
 }

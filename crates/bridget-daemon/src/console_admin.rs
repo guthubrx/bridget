@@ -1909,7 +1909,7 @@ pub(crate) async fn route_api_machines_get(
             if let Ok(mut item) = h.join() {
                 let id = item["machine_id"].as_str().unwrap_or_default().to_owned();
                 item["in_federation"] = json!(federation.contains(&id));
-                item["is_master"] = json!(id == FEDERATION_MASTER);
+                item["is_master"] = json!(crate::accounts_connect::is_master_host(&id));
                 if let Some(vr) = vault_records.get(&id) {
                     item["deployment_mode"] = json!(vr.mode.as_str());
                     item["deployment_mode_label"] = json!(vr.mode.label_fr());
@@ -2961,7 +2961,13 @@ pub(crate) struct MachineRemoveRequest {
     pub remove_ssh_config: bool,
 }
 
-const FEDERATION_MASTER: &str = "cartae";
+fn remote_bridget_home_expr(master: &crate::accounts_connect::FederationMaster) -> String {
+    if master.core_dir.is_absolute() {
+        crate::accounts_connect::sh_quote(&master.core_dir.display().to_string())
+    } else {
+        "\"$HOME/.cache/bridget-core\"".to_string()
+    }
+}
 
 fn local_ssh_config_path() -> Option<PathBuf> {
     std::env::var("HOME")
@@ -2972,14 +2978,18 @@ fn local_ssh_config_path() -> Option<PathBuf> {
 /// Exécute `bridget fleet remove-machine` sur le maître : localement si la console
 /// y tourne, sinon par SSH avec le namespace du daemon maître.
 fn run_fleet_remove(args: &[String]) -> Result<Value, String> {
-    let output = if local_machine_name() == FEDERATION_MASTER {
+    let master = crate::accounts_connect::resolve_federation_master().ok_or_else(|| {
+        "master_unconfigured : aucun maître de fédération détecté. Démarrez le daemon maître ou définissez BRIDGET_MASTER_HOST.".to_owned()
+    })?;
+    let output = if master.is_local {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         Command::new(exe).arg("fleet").arg("remove-machine").args(args).stdin(Stdio::null()).output()
     } else {
         let quoted = args.iter().map(|a| crate::accounts_connect::sh_quote(a)).collect::<Vec<_>>().join(" ");
-        let cmd = format!("BRIDGET_HOME=\"$HOME/.cache/bridget-core\" \"$HOME/.local/bin/bridget\" fleet remove-machine {quoted}");
+        let home_expr = remote_bridget_home_expr(&master);
+        let cmd = format!("BRIDGET_HOME={home_expr} \"$HOME/.local/bin/bridget\" fleet remove-machine {quoted}");
         Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", FEDERATION_MASTER, &cmd])
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", &master.host, &cmd])
             .stdin(Stdio::null())
             .output()
     }
@@ -2987,7 +2997,8 @@ fn run_fleet_remove(args: &[String]) -> Result<Value, String> {
     let text = String::from_utf8_lossy(&output.stdout);
     let value: Value = serde_json::from_str(text.trim()).map_err(|_| {
         format!(
-            "master_unreachable : le maître {FEDERATION_MASTER} n'a pas rendu de réponse lisible. Vérifiez qu'il répond en SSH et qu'il exécute Bridget 0.8.54 ou plus récent ; aucune modification n'est confirmée."
+            "master_unreachable : le maître {} n'a pas rendu de réponse lisible. Vérifiez qu'il répond en SSH et qu'il exécute Bridget 0.8.54 ou plus récent ; aucune modification n'est confirmée.",
+            master.host
         )
     })?;
     match value["error"].as_str() {
@@ -3116,9 +3127,6 @@ pub(crate) async fn route_api_machines_remove_apply(
     machines_remove(state, headers, req, true).await
 }
 
-const MASTER_REGISTRY_PATH: &str = "/home/moi/.cache/bridget-core/agents.json";
-const MASTER_ARBITRAGE_PATH: &str = "/home/moi/.cache/bridget-core/account-arbitrage.json";
-
 fn run_bridget_accounts_on_host(
     host: &str,
     local_machine: &str,
@@ -3172,16 +3180,20 @@ fn run_bridget_accounts_on_host(
 
 fn load_master_arbitrage(local_machine: &str) -> crate::account_yield::AccountArbitrageFile {
     let local_path = crate::account_yield::default_arbitrage_path();
-    if local_machine == FEDERATION_MASTER {
-        return crate::account_yield::load_arbitrage_file(Path::new(MASTER_ARBITRAGE_PATH));
+    let Some(master) = crate::accounts_connect::resolve_federation_master() else {
+        return crate::account_yield::load_arbitrage_file(&local_path);
+    };
+    let master_arb = master.arbitrage_path();
+    if master.is_local || local_machine == master.host {
+        return crate::account_yield::load_arbitrage_file(&master_arb);
     }
     if let Ok(val) = run_bridget_accounts_on_host(
-        FEDERATION_MASTER,
+        &master.host,
         local_machine,
         &[
             "arbitrage-get".into(),
             "--path".into(),
-            MASTER_ARBITRAGE_PATH.into(),
+            master_arb.display().to_string(),
         ],
     ) && let Ok(parsed) = serde_json::from_value::<crate::account_yield::AccountArbitrageFile>(val)
     {
@@ -3195,18 +3207,20 @@ fn load_master_model_stats(
     local_machine: &str,
     arb: &crate::account_yield::AccountArbitrageFile,
 ) -> Vec<crate::account_yield::ModelEmpiricalStats> {
-    if let Ok(val) = run_bridget_accounts_on_host(
-        FEDERATION_MASTER,
-        local_machine,
-        &[
-            "model-stats".into(),
-            "--registry".into(),
-            MASTER_REGISTRY_PATH.into(),
-            "--path".into(),
-            MASTER_ARBITRAGE_PATH.into(),
-        ],
-    ) && let Ok(stats) =
-        serde_json::from_value::<Vec<crate::account_yield::ModelEmpiricalStats>>(val)
+    if let Some(master) = crate::accounts_connect::resolve_federation_master()
+        && let Ok(val) = run_bridget_accounts_on_host(
+            &master.host,
+            local_machine,
+            &[
+                "model-stats".into(),
+                "--registry".into(),
+                master.registry_path().display().to_string(),
+                "--path".into(),
+                master.arbitrage_path().display().to_string(),
+            ],
+        )
+        && let Ok(stats) =
+            serde_json::from_value::<Vec<crate::account_yield::ModelEmpiricalStats>>(val)
     {
         return stats;
     }
@@ -3333,6 +3347,12 @@ pub(crate) async fn route_api_accounts_switch(
             .ok_or_else(|| format!("mode invalide : {}", req.mode))?;
         let local_machine = crate::accounts_connect::local_machine_name();
 
+        let master = crate::accounts_connect::resolve_federation_master().ok_or_else(|| {
+            "Aucun maître de fédération détecté pour enregistrer la bascule.".to_string()
+        })?;
+        let master_arb = master.arbitrage_path().display().to_string();
+        let master_reg = master.registry_path().display().to_string();
+
         // 1. Mettre à jour account-arbitrage.json sur le maître (et miroir local).
         let mut arb_args = vec![
             "arbitrage-set".to_string(),
@@ -3341,7 +3361,7 @@ pub(crate) async fn route_api_accounts_switch(
             "--mode".to_string(),
             parsed_mode.as_str().to_string(),
             "--path".to_string(),
-            MASTER_ARBITRAGE_PATH.to_string(),
+            master_arb,
         ];
         if let Some(pin) = req.pinned_account.as_deref() {
             arb_args.push("--pinned".to_string());
@@ -3354,7 +3374,7 @@ pub(crate) async fn route_api_accounts_switch(
             arb_args.push("--relay".to_string());
             arb_args.push(req.relay_order.join(","));
         }
-        let _ = run_bridget_accounts_on_host(FEDERATION_MASTER, &local_machine, &arb_args)?;
+        let _ = run_bridget_accounts_on_host(&master.host, &local_machine, &arb_args)?;
         // Miroir local immédiat.
         let local_arb = crate::account_yield::default_arbitrage_path();
         let mut local_file = crate::account_yield::load_arbitrage_file(&local_arb);
@@ -3372,7 +3392,7 @@ pub(crate) async fn route_api_accounts_switch(
             "--engine".to_string(),
             eng.clone(),
             "--registry".to_string(),
-            MASTER_REGISTRY_PATH.to_string(),
+            master_reg,
         ];
         if !req.machines.is_empty() {
             switch_args.push("--machines".to_string());
@@ -3387,7 +3407,7 @@ pub(crate) async fn route_api_accounts_switch(
             switch_args.push(req.target_connection_ids.join(","));
         }
         let switch_res =
-            run_bridget_accounts_on_host(FEDERATION_MASTER, &local_machine, &switch_args)?;
+            run_bridget_accounts_on_host(&master.host, &local_machine, &switch_args)?;
 
         Ok(json!({
             "status": "ok",
@@ -3417,24 +3437,18 @@ pub(crate) async fn route_api_accounts_switch(
 }
 
 /// Résout le chemin réel du `--registry-file` du worker d'une machine donnée,
-/// distinct du registre maître `/home/moi/.cache/bridget-core/agents.json`.
+/// distinct du registre maître (`~/.cache/bridget-core/agents.json`).
 pub(crate) fn worker_registry_path_for_machine(
     machine: &str,
     home_prefix: &str,
     src_registry_path: &str,
 ) -> String {
-    if machine == FEDERATION_MASTER {
-        return format!("{home_prefix}/.config/bridget/agents.json");
-    }
-    if machine == "monordinateur" {
-        return "/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json".to_string();
-    }
     let trimmed = src_registry_path.trim();
-    if !trimmed.is_empty()
-        && trimmed != MASTER_REGISTRY_PATH
-        && !trimmed.ends_with("/.cache/bridget-core/agents.json")
-    {
+    if !trimmed.is_empty() && !trimmed.ends_with("/.cache/bridget-core/agents.json") {
         return trimmed.to_string();
+    }
+    if home_prefix.starts_with("/Users/") && !crate::accounts_connect::is_master_host(machine) {
+        return format!("{home_prefix}/.cache/bridget-core/worker-{machine}-agents.json");
     }
     format!("{home_prefix}/.config/bridget/agents.json")
 }
@@ -3469,6 +3483,10 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
             return Err("Sélectionnez au moins un serveur.".into());
         }
         let local_machine = crate::accounts_connect::local_machine_name();
+        let master = crate::accounts_connect::resolve_federation_master().ok_or_else(|| {
+            "Aucun maître de fédération détecté pour préparer ce compte.".to_string()
+        })?;
+        let master_registry_str = master.registry_path().display().to_string();
         let (_, _, targets) =
             crate::accounts_connect::load_fleet_connections_with_machines(reg.as_deref())?;
 
@@ -3487,17 +3505,32 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
                 continue;
             };
             let full_slot = format!("{eng}-{slot_clean}-{machine}");
-            let home_prefix = if src.registry_path.starts_with("/Users/") {
-                "/Users/moi"
-            } else {
-                "/home/moi"
+            let Some(home_prefix) =
+                crate::accounts_connect::derive_home_prefix_from_path(&src.registry_path)
+                    .or_else(|| {
+                        if *machine == local_machine {
+                            std::env::var("HOME").ok().filter(|h| !h.trim().is_empty())
+                        } else if master.is_master_host(machine) {
+                            crate::accounts_connect::derive_home_prefix_from_path(
+                                &master_registry_str,
+                            )
+                        } else {
+                            None
+                        }
+                    })
+            else {
+                errors.push(format!(
+                    "{machine} : dossier utilisateur introuvable depuis le registre « {} »",
+                    src.registry_path
+                ));
+                continue;
             };
             let profile_dir = format!(
                 "{home_prefix}/.cache/bridget-core/provider-accounts/{full_slot}/{eng}"
             );
 
-            // 1. Préparer dans le registre maître (`cartae`).
-            let create_on_master = machine == FEDERATION_MASTER;
+            // 1. Préparer dans le registre du maître de fédération.
+            let create_on_master = master.is_master_host(machine);
             let mut master_args = vec![
                 "prepare-slot".to_string(),
                 "--slot".to_string(),
@@ -3509,19 +3542,19 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
                 "--profile-dir".to_string(),
                 profile_dir.clone(),
                 "--registry".to_string(),
-                MASTER_REGISTRY_PATH.to_string(),
+                master_registry_str.clone(),
             ];
             if create_on_master {
                 master_args.push("--create-dir".to_string());
             }
-            match run_bridget_accounts_on_host(FEDERATION_MASTER, &local_machine, &master_args) {
+            match run_bridget_accounts_on_host(&master.host, &local_machine, &master_args) {
                 Ok(mres) => {
                     // 2. Synchroniser aussi le registre `--registry-file` du worker de la machine
-                    //    cible (y compris sur `cartae`, dont le worker lit `~/.config/bridget/agents.json`
+                    //    cible (y compris sur le maître, dont le worker lit `~/.config/bridget/agents.json`
                     //    et non `~/.cache/bridget-core/agents.json`).
                     let worker_reg =
-                        worker_registry_path_for_machine(machine, home_prefix, &src.registry_path);
-                    if worker_reg != MASTER_REGISTRY_PATH {
+                        worker_registry_path_for_machine(machine, &home_prefix, &src.registry_path);
+                    if worker_reg != master_registry_str {
                         let worker_args = vec![
                             "prepare-slot".to_string(),
                             "--slot".to_string(),
@@ -3539,15 +3572,16 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
                         if let Err(we) =
                             run_bridget_accounts_on_host(machine, &local_machine, &worker_args)
                         {
-                            let hint = if local_machine == FEDERATION_MASTER
-                                && machine != FEDERATION_MASTER
+                            let hint = if master.is_local
+                                && !master.is_master_host(machine)
                                 && (we.contains("Could not resolve hostname")
                                     || we.contains("Connection refused")
                                     || we.contains("timed out")
                                     || we.contains("Permission denied"))
                             {
                                 format!(
-                                    "{machine} : enregistré sur le maître cartae, mais cartae ne peut pas ouvrir de connexion SSH sortante vers {machine} ({we}). Ouvrez la console locale sur votre Mac (`bridget ui`) pour finaliser et connecter ce compte sur {machine}."
+                                    "{machine} : enregistré sur le maître {}, mais {} ne peut pas ouvrir de connexion SSH sortante vers {machine} ({we}). Ouvrez la console locale sur {machine} (`bridget ui`) pour finaliser et connecter ce compte.",
+                                    master.host, master.host
                                 )
                             } else {
                                 format!("{machine} (worker) : {we}")
@@ -3600,9 +3634,12 @@ pub(crate) async fn route_api_accounts_tier_set(
             return Err("Modèle ou palier (1..3) invalide.".into());
         }
         let local_machine = crate::accounts_connect::local_machine_name();
+        let master = crate::accounts_connect::resolve_federation_master().ok_or_else(|| {
+            "Aucun maître de fédération détecté pour enregistrer le palier.".to_string()
+        })?;
         let tier_str = req.tier.to_string();
         let master_res = run_bridget_accounts_on_host(
-            FEDERATION_MASTER,
+            &master.host,
             &local_machine,
             &[
                 "tier-set".into(),
@@ -3611,7 +3648,7 @@ pub(crate) async fn route_api_accounts_tier_set(
                 "--tier".into(),
                 tier_str.clone(),
                 "--path".into(),
-                MASTER_ARBITRAGE_PATH.into(),
+                master.arbitrage_path().display().to_string(),
             ],
         )?;
         // Miroir local.
@@ -3670,6 +3707,9 @@ pub(crate) async fn route_api_accounts_profile_set(
             return Err("Fournisseur et compte requis.".into());
         }
         let local_machine = crate::accounts_connect::local_machine_name();
+        let master = crate::accounts_connect::resolve_federation_master().ok_or_else(|| {
+            "Aucun maître de fédération détecté pour enregistrer ce forfait.".to_string()
+        })?;
         let mut args = vec![
             "profile-set".to_string(),
             "--engine".to_string(),
@@ -3677,7 +3717,7 @@ pub(crate) async fn route_api_accounts_profile_set(
             "--account".to_string(),
             acct.clone(),
             "--path".to_string(),
-            MASTER_ARBITRAGE_PATH.to_string(),
+            master.arbitrage_path().display().to_string(),
         ];
         if let Some(p) = req.plan_label.as_deref() {
             args.push("--plan".into());
@@ -3695,7 +3735,7 @@ pub(crate) async fn route_api_accounts_profile_set(
             args.push("--reset-url".into());
             args.push(url.trim().to_string());
         }
-        let master_res = run_bridget_accounts_on_host(FEDERATION_MASTER, &local_machine, &args)?;
+        let master_res = run_bridget_accounts_on_host(&master.host, &local_machine, &args)?;
         // Miroir local immédiat.
         let local_arb = crate::account_yield::default_arbitrage_path();
         let mut local_file = crate::account_yield::load_arbitrage_file(&local_arb);
@@ -3748,7 +3788,10 @@ pub(crate) struct MacosVaultSaveRequest {
 /// Verifie en lecture seule dans `bridget.db` si une delegation Antigravity non terminale
 /// est actuellement assignee a `machine_id`.
 fn active_master_antigravity_task_on_machine(machine_id: &str) -> Option<String> {
-    let db_path = Path::new("/home/moi/.cache/bridget-core/bridget.db");
+    let db_path = crate::accounts_connect::resolve_federation_master()
+        .filter(|m| m.is_local)
+        .map(|m| m.db_path())
+        .or_else(|| crate::accounts_connect::local_core_dir().map(|d| d.join("bridget.db")))?;
     if !db_path.is_file() {
         return None;
     }
@@ -3816,13 +3859,16 @@ pub(crate) async fn route_api_accounts_macos_vault_get(
                 .unwrap_or_else(|_| (local_machine.clone(), Vec::new(), Vec::new()));
         let mut candidates: Vec<String> = targets
             .iter()
-            .filter(|t| t.engine == "antigravity" && t.machine_id != FEDERATION_MASTER)
+            .filter(|t| {
+                t.engine == "antigravity"
+                    && !crate::accounts_connect::is_master_host(&t.machine_id)
+            })
             .map(|t| t.machine_id.clone())
             .collect();
         if candidates.is_empty() {
             candidates = known_machines
                 .into_iter()
-                .filter(|m| m != FEDERATION_MASTER)
+                .filter(|m| !crate::accounts_connect::is_master_host(m))
                 .collect();
         }
         candidates.sort();
@@ -3981,7 +4027,10 @@ pub(crate) async fn route_api_accounts_macos_vault_save(
 // =========================================================================
 
 fn run_master_bridget_json(subcmd: &[&str], args: &[String]) -> Result<Value, String> {
-    let output = if local_machine_name() == FEDERATION_MASTER {
+    let master = crate::accounts_connect::resolve_federation_master().ok_or_else(|| {
+        "master_unconfigured : aucun maître de fédération détecté. Démarrez le daemon maître ou définissez BRIDGET_MASTER_HOST.".to_owned()
+    })?;
+    let output = if master.is_local {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         Command::new(exe)
             .args(subcmd)
@@ -3995,8 +4044,9 @@ fn run_master_bridget_json(subcmd: &[&str], args: &[String]) -> Result<Value, St
             .map(|a| crate::accounts_connect::sh_quote(a))
             .collect::<Vec<_>>()
             .join(" ");
+        let home_expr = remote_bridget_home_expr(&master);
         let cmd = format!(
-            "BRIDGET_HOME=\"$HOME/.cache/bridget-core\" \"$HOME/.local/bin/bridget\" {sub} {quoted}"
+            "BRIDGET_HOME={home_expr} \"$HOME/.local/bin/bridget\" {sub} {quoted}"
         );
         Command::new("ssh")
             .args([
@@ -4004,7 +4054,7 @@ fn run_master_bridget_json(subcmd: &[&str], args: &[String]) -> Result<Value, St
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=10",
-                FEDERATION_MASTER,
+                &master.host,
                 &cmd,
             ])
             .stdin(Stdio::null())
@@ -4017,7 +4067,10 @@ fn run_master_bridget_json(subcmd: &[&str], args: &[String]) -> Result<Value, St
         if !err.is_empty() {
             format!("master_command_failed : {err}")
         } else {
-            format!("master_unreachable : le maître {FEDERATION_MASTER} n'a pas rendu de JSON lisible.")
+            format!(
+                "master_unreachable : le maître {} n'a pas rendu de JSON lisible.",
+                master.host
+            )
         }
     })?;
     match value["error"].as_str() {
@@ -4032,16 +4085,21 @@ fn load_fleet_vault_records()
     if let Ok(ns) = crate::environment::Namespace::from_environment() {
         map.extend(crate::ephemeral_vault::load_all_vault_records(&ns.root));
     }
-    if local_machine_name() != FEDERATION_MASTER {
-        let cmd = r#"for f in "$HOME/.cache/bridget-core/vaults"/*.json; do [ -f "$f" ] && cat "$f" && printf '\n---BRIDGET-VAULT-SEP---\n'; done"#;
+    if let Some(master) = crate::accounts_connect::resolve_federation_master()
+        && !master.is_local
+    {
+        let home_expr = remote_bridget_home_expr(&master);
+        let cmd = format!(
+            "for f in {home_expr}/vaults/*.json; do [ -f \"$f\" ] && cat \"$f\" && printf '\\n---BRIDGET-VAULT-SEP---\\n'; done"
+        );
         if let Ok(out) = Command::new("ssh")
             .args([
                 "-o",
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=4",
-                FEDERATION_MASTER,
-                cmd,
+                &master.host,
+                &cmd,
             ])
             .stdin(Stdio::null())
             .output()
@@ -4391,11 +4449,12 @@ pub(crate) async fn route_api_machines_install_worker(
         let dedicated = ded_override
             .or_else(|| bundle["dedicated_unix_user"].as_str().map(str::to_owned));
 
-        // Récupère un binaire Linux x86_64 qualifié depuis le maître (cartae) si besoin.
+        // Récupère un binaire Linux x86_64 qualifié depuis le maître de fédération si besoin.
         let mut tmp_linux_bin: Option<PathBuf> = None;
-        let local_linux_bin = if local_machine_name() == FEDERATION_MASTER {
+        let master = crate::accounts_connect::resolve_federation_master();
+        let local_linux_bin = if master.as_ref().is_some_and(|m| m.is_local) {
             std::env::current_exe().ok()
-        } else {
+        } else if let Some(master) = master.as_ref() {
             let tmp = std::env::temp_dir().join(format!(
                 "bridget-linux-install-{}",
                 uuid::Uuid::new_v4().simple()
@@ -4407,7 +4466,7 @@ pub(crate) async fn route_api_machines_install_worker(
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=10",
-                    &format!("{FEDERATION_MASTER}:.local/bin/bridget"),
+                    &format!("{}:.local/bin/bridget", master.host),
                     &tmp.display().to_string(),
                 ])
                 .stdin(Stdio::null())
@@ -4420,6 +4479,8 @@ pub(crate) async fn route_api_machines_install_worker(
                 let _ = fs::remove_file(&tmp);
                 None
             }
+        } else {
+            None
         };
 
         let result = crate::fleet_add::install_worker_remote(

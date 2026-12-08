@@ -1928,15 +1928,15 @@ async function handleManageUsageAccount(sub) {
   });
   if (exactMatches.length === 0 && hosts.size === 0 && emailLocal.length > 0) {
     // Compte hors session (remembered_account) : associer en priorite les emplacements
-    // isoles dont l'identifiant correspond au compte (ex. antigravity-marguerite-cartae),
-    // en privilegiant Linux (cartae) ou les profils cohabitent en parallele.
+    // isoles dont l'identifiant correspond au compte, en privilegiant Linux (/home/)
+    // ou les profils cohabitent en parallele.
     exactMatches = conns.filter((c) => {
       if (c.engine !== sub.engine) return false;
       const cidLow = String(c.connection_id || "").toLowerCase();
       return emailLocal.some((tok) => cidLow.includes(tok));
     });
     if (sub.engine === "antigravity") {
-      const linuxFirst = exactMatches.filter((c) => c.machine_id === "cartae");
+      const linuxFirst = exactMatches.filter((c) => String(c.registry_path || "").startsWith("/home/"));
       if (linuxFirst.length > 0) exactMatches = linuxFirst;
     }
   }
@@ -2014,7 +2014,7 @@ async function handleManageUsageAccount(sub) {
     : "";
   const verb = logoutFirst ? "Changer" : "Connecter";
   const offlineNote = hosts.size === 0
-    ? `<p class="row-sub u-mb-8">Ce compte est actuellement hors session. Choisissez l'emplacement où le reconnecter (sur <strong>cartae</strong>, les comptes Antigravity cohabitent en parallèle sans réauthentification).</p>`
+    ? `<p class="row-sub u-mb-8">Ce compte est actuellement hors session. Choisissez l'emplacement où le reconnecter (sur un serveur Linux, les comptes Antigravity cohabitent en parallèle sans réauthentification).</p>`
     : `<p class="row-sub u-mb-10-0">Cochez les machines à modifier : Bridget enchaîne la reconnexion l'une après l'autre dans une seule fenêtre.</p>`;
   const body = `${offlineNote}${vaultHtml}
     <div class="u-flex-end-mb8">

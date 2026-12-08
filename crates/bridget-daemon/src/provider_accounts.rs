@@ -1446,7 +1446,8 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
             let db_path = registry_path
                 .parent()
                 .map(|p| p.join("bridget.db"))
-                .unwrap_or_else(|| PathBuf::from("/home/moi/.cache/bridget-core/bridget.db"));
+                .or_else(|| crate::accounts_connect::local_core_dir().map(|d| d.join("bridget.db")))
+                .unwrap_or_else(|| PathBuf::from("bridget.db"));
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)

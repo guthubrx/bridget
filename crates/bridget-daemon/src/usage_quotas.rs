@@ -689,14 +689,13 @@ pub(crate) fn maybe_spawn_background_refresh(registry_path: PathBuf) {
     }
 }
 
-/// Lance un fil d'arriere-plan dans un worker distant (hors maitre `cartae`) qui sonde
+/// Lance un fil d'arriere-plan dans un worker distant (hors maitre) qui sonde
 /// uniquement ses propres comptes locaux a 0 jeton toutes les 5 minutes et pousse les
-/// quotas frais vers le maitre via `bridget usage --merge-stdin`.
-/// Cela permet au routeur sur `cartae` de connaitre en continu les pools (ex. Antigravity
-/// 3p-weekly vs gemini-weekly, Codex, Claude, Cursor) des Mac derriere NAT.
+/// quotas frais vers le maitre via `bridget.sock` (ou `bridget usage --merge-stdin`).
+/// Cela permet au routeur du maitre de connaitre en continu les pools des workers derriere NAT.
 pub(crate) fn spawn_worker_local_usage_reporter(machine_id: String, registry_path: PathBuf) {
     if cfg!(test)
-        || machine_id == "cartae"
+        || crate::accounts_connect::is_local_federation_master(&machine_id)
         || std::env::var("BRIDGET_DISABLE_USAGE_BG_PROBE")
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
     {
@@ -3976,17 +3975,27 @@ fn fetch_remote_cache_if_useful(
     local_machine: &str,
     machines: &[String],
 ) -> Option<UsageCacheFile> {
-    if local_machine == "cartae" || !machines.iter().any(|m| m == "cartae") {
+    let master = crate::accounts_connect::resolve_federation_master()?;
+    if master.is_local
+        || master.host == local_machine
+        || !machines.iter().any(|m| m == &master.host)
+    {
         return None;
     }
+    let remote_cache = if master.core_dir.is_absolute() {
+        shell_single_quote(&master.core_dir.join("usage-quotas.json").display().to_string())
+    } else {
+        "~/.cache/bridget-core/usage-quotas.json".to_string()
+    };
+    let cmd = format!("cat {remote_cache} 2>/dev/null || true");
     let output = Command::new("ssh")
         .args([
             "-o",
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=3",
-            "cartae",
-            "cat ~/.cache/bridget-core/usage-quotas.json 2>/dev/null || true",
+            &master.host,
+            &cmd,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3999,20 +4008,25 @@ fn fetch_remote_cache_if_useful(
     serde_json::from_slice::<UsageCacheFile>(&output.stdout).ok()
 }
 
-/// Pousse les entrees locales fraiches de cette machine (ex. `monordinateur`, `macbook-m1`)
-/// vers le cache `usage-quotas.json` du maitre `cartae`.
+/// Pousse les entrees locales fraiches de cette machine vers le cache `usage-quotas.json` du maitre.
 /// 1) Passe d'abord par le socket natif federe `bridget.sock` (fonctionne sur toutes les
-///    machines enrolees, meme sans alias `Host cartae` dans `~/.ssh/config`, ~10 ms).
-/// 2) En repli best-effort (ex. maitre ancien pendant un rollback), tente `ssh cartae`.
+///    machines enrolees, meme sans alias SSH vers le maitre, ~10 ms).
+/// 2) En repli best-effort (ex. maitre ancien pendant un rollback), tente SSH vers le maitre resolu.
 fn push_local_cache_to_master_if_useful(
     local_machine: &str,
     machines: &[String],
     cache: &UsageCacheFile,
     force_push_to_master: bool,
 ) {
+    let master = crate::accounts_connect::resolve_federation_master();
     if cfg!(test)
-        || local_machine == "cartae"
-        || (!force_push_to_master && !machines.iter().any(|m| m == "cartae"))
+        || master
+            .as_ref()
+            .is_some_and(|m| m.is_local || m.host == local_machine)
+        || (!force_push_to_master
+            && master
+                .as_ref()
+                .is_some_and(|m| !machines.iter().any(|h| h == &m.host)))
     {
         return;
     }
@@ -4038,6 +4052,9 @@ fn push_local_cache_to_master_if_useful(
     {
         return;
     }
+    let Some(master) = master.filter(|m| !m.is_local && m.host != local_machine) else {
+        return;
+    };
     let payload = payload_str.as_bytes();
     let Ok(mut child) = Command::new("ssh")
         .args([
@@ -4045,7 +4062,7 @@ fn push_local_cache_to_master_if_useful(
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=3",
-            "cartae",
+            &master.host,
             "\"$HOME/.local/bin/bridget\" usage --merge-stdin",
         ])
         .stdin(Stdio::piped())
@@ -6432,7 +6449,9 @@ fn collect_usage_targeted_inner(
     if cache_dirty && let Some(path) = cpath.as_deref() {
         let _ = save_cache_merging_disk(path, &mut cache);
     }
-    if local_machine != "cartae" && (cache_dirty || local_only) {
+    if !crate::accounts_connect::is_local_federation_master(&local_machine)
+        && (cache_dirty || local_only)
+    {
         push_local_cache_to_master_if_useful(&local_machine, &machines, &cache, local_only);
     }
 
