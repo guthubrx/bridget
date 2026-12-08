@@ -214,6 +214,49 @@ pub(crate) fn push_usage_quota_cache(
     }
 }
 
+/// Échange court sur le socket fédéré `bridget.sock` pour le relais presse-papiers OAuth
+/// en mémoire (`arm`, `clear`, `poll`, `submit`, `take`).
+pub(crate) fn oauth_clipboard_relay(
+    socket: &Path,
+    action: &str,
+    session_id: Option<String>,
+    engine: Option<String>,
+    code: Option<String>,
+    ttl_secs: Option<u64>,
+) -> Result<serde_json::Value, ClientError> {
+    let mut connection = DaemonConnection::connect_until(
+        socket,
+        std::time::Instant::now() + std::time::Duration::from_millis(1200),
+    )?;
+    match connection.exchange(&WrapperToDaemon::RoleHandshake {
+        role: ConnectionRole::Client,
+    })? {
+        DaemonToWrapper::RoleAccepted {
+            role: ConnectionRole::Client,
+        } => {}
+        other => return unexpected_response(other),
+    }
+    match connection.exchange(&WrapperToDaemon::OAuthClipboardRelay {
+        action: action.to_string(),
+        session_id,
+        engine,
+        code,
+        ttl_secs,
+    })? {
+        DaemonToWrapper::Ack { id, .. } => serde_json::from_str(&id).map_err(|e| {
+            ClientError::Technical {
+                code: "oauth_clipboard_relay_invalid_json",
+                message: e.to_string(),
+            }
+        }),
+        DaemonToWrapper::Nack { reason, .. } => Err(ClientError::Technical {
+            code: "oauth_clipboard_relay_rejected",
+            message: reason,
+        }),
+        other => unexpected_response(other),
+    }
+}
+
 pub(crate) fn observation_request(
     identity: &str,
     instance_id: &str,

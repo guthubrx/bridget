@@ -3394,6 +3394,176 @@ pub(super) fn on_usage_quota_cache_merge(
     }
 }
 
+#[derive(Default)]
+struct OAuthClipboardRelayState {
+    active_watch: Option<OAuthClipboardWatchEntry>,
+    pending_codes: std::collections::HashMap<String, (String, Instant)>,
+}
+
+struct OAuthClipboardWatchEntry {
+    session_id: String,
+    engine: String,
+    expires_at: Instant,
+}
+
+impl OAuthClipboardRelayState {
+    fn purge_expired(&mut self, now: Instant) {
+        if self
+            .active_watch
+            .as_ref()
+            .is_some_and(|w| w.expires_at <= now)
+        {
+            self.active_watch = None;
+        }
+        self.pending_codes.retain(|_, (_, exp)| *exp > now);
+    }
+}
+
+fn oauth_clipboard_relay_store() -> &'static Mutex<OAuthClipboardRelayState> {
+    static STORE: std::sync::OnceLock<Mutex<OAuthClipboardRelayState>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(OAuthClipboardRelayState::default()))
+}
+
+pub(crate) fn apply_oauth_clipboard_relay(
+    action: &str,
+    session_id: Option<String>,
+    engine: Option<String>,
+    code: Option<String>,
+    ttl_secs: Option<u64>,
+) -> Result<String, String> {
+    let now = Instant::now();
+    let mut store = oauth_clipboard_relay_store().lock().recover_poison();
+    store.purge_expired(now);
+    match action {
+        "arm" => {
+            let sid = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .ok_or_else(|| "session_id_required".to_string())?
+                .to_string();
+            let eng = engine
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| matches!(*e, "claude" | "antigravity" | "gemini"))
+                .ok_or_else(|| "unsupported_engine".to_string())?
+                .to_string();
+            let ttl = ttl_secs.unwrap_or(300).clamp(15, 360);
+            store.pending_codes.remove(&sid);
+            store.active_watch = Some(OAuthClipboardWatchEntry {
+                session_id: sid,
+                engine: eng,
+                expires_at: now + Duration::from_secs(ttl),
+            });
+            Ok(serde_json::json!({ "armed": true }).to_string())
+        }
+        "clear" => {
+            if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if store
+                    .active_watch
+                    .as_ref()
+                    .is_some_and(|w| w.session_id == sid)
+                {
+                    store.active_watch = None;
+                }
+                store.pending_codes.remove(sid);
+            }
+            Ok(serde_json::json!({ "cleared": true }).to_string())
+        }
+        "poll" => {
+            if let Some(w) = store.active_watch.as_ref() {
+                Ok(serde_json::json!({
+                    "active": true,
+                    "session_id": w.session_id,
+                    "engine": w.engine,
+                })
+                .to_string())
+            } else {
+                Ok(serde_json::json!({ "active": false }).to_string())
+            }
+        }
+        "submit" => {
+            let sid = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .ok_or_else(|| "session_id_required".to_string())?;
+            let raw_code = code
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| "code_required".to_string())?;
+            let Some(watch) = store.active_watch.as_ref() else {
+                return Ok(serde_json::json!({ "accepted": false, "reason": "no_active_watch" }).to_string());
+            };
+            if watch.session_id != sid {
+                return Ok(serde_json::json!({ "accepted": false, "reason": "session_mismatch" }).to_string());
+            }
+            if !crate::accounts_connect::looks_like_oauth_clipboard_code(&watch.engine, raw_code) {
+                return Err("invalid_oauth_clipboard_code".to_string());
+            }
+            let sid_owned = sid.to_string();
+            let code_owned = raw_code.to_string();
+            store.active_watch = None;
+            store
+                .pending_codes
+                .insert(sid_owned, (code_owned, now + Duration::from_secs(45)));
+            Ok(serde_json::json!({ "accepted": true }).to_string())
+        }
+        "take" => {
+            let sid = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .ok_or_else(|| "session_id_required".to_string())?;
+            if let Some((found, exp)) = store.pending_codes.remove(sid)
+                && exp > now
+            {
+                Ok(serde_json::json!({ "code": found }).to_string())
+            } else {
+                Ok(serde_json::json!({}).to_string())
+            }
+        }
+        _ => Err("unknown_oauth_clipboard_action".to_string()),
+    }
+}
+
+pub(super) fn on_oauth_clipboard_relay(
+    action: String,
+    session_id: Option<String>,
+    engine: Option<String>,
+    code: Option<String>,
+    ttl_secs: Option<u64>,
+    conn_id: &str,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Option<DaemonToWrapper> {
+    {
+        let st = state.lock().recover_poison();
+        if st.connection_roles.get(conn_id) != Some(&ConnectionRole::Client) {
+            return Some(DaemonToWrapper::Nack {
+                id: "oauth-clipboard".into(),
+                reason: "client_role_required".into(),
+            });
+        }
+        if st.peer_uids.get(conn_id).copied() != Some(bridget_transport::fsutil::effective_uid()) {
+            return Some(DaemonToWrapper::Nack {
+                id: "oauth-clipboard".into(),
+                reason: "peer_uid_mismatch".into(),
+            });
+        }
+    }
+    match apply_oauth_clipboard_relay(&action, session_id, engine, code, ttl_secs) {
+        Ok(payload) => Some(DaemonToWrapper::Ack {
+            id: payload,
+            project_warnings: Vec::new(),
+        }),
+        Err(reason) => Some(DaemonToWrapper::Nack {
+            id: "oauth-clipboard".into(),
+            reason,
+        }),
+    }
+}
+
 pub(super) fn on_directory_scoped(
     scope: bridget_transport::protocol::CommunicationDirectoryScope,
     conn_id: &str,
@@ -3676,6 +3846,7 @@ pub(super) fn service_refusal(
                 | WrapperToDaemon::ChildRequestClosed { .. }
                 | WrapperToDaemon::UserInput { .. }
                 | WrapperToDaemon::UsageQuotaCacheMerge { .. }
+                | WrapperToDaemon::OAuthClipboardRelay { .. }
                 | WrapperToDaemon::NativeDelegation { .. }
                 | WrapperToDaemon::NativeDelegationT3 { .. }
                 | WrapperToDaemon::RequestWait { .. }
@@ -3823,7 +3994,8 @@ pub(super) fn client_refusal(
         }
         Some(ConnectionRole::Client) => match &msg {
                 WrapperToDaemon::UserInput { .. }
-                | WrapperToDaemon::UsageQuotaCacheMerge { .. } => None,
+                | WrapperToDaemon::UsageQuotaCacheMerge { .. }
+                | WrapperToDaemon::OAuthClipboardRelay { .. } => None,
                 WrapperToDaemon::AgentTracking { .. } | WrapperToDaemon::Specialists { .. } | WrapperToDaemon::MobileAdministration { .. } | WrapperToDaemon::MobileOperation { .. } => Some(ClientRefusal::MessageOutsideClientRole),
                 WrapperToDaemon::WorkerHello { .. }
                 | WrapperToDaemon::WorkerHelloWithCapabilities { .. }

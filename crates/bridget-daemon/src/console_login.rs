@@ -21,6 +21,7 @@ use std::time::Duration;
 const MAX_SESSION_LOG_BYTES: usize = 256 * 1024;
 
 pub(crate) struct LoginSession {
+    session_id: String,
     owner_session_id: String,
     engine: String,
     log: String,
@@ -86,32 +87,225 @@ pub(crate) struct PrepareRequest {
     new_id: String,
 }
 
-#[cfg(target_os = "macos")]
-fn read_local_clipboard() -> Option<String> {
-    let output = Command::new("/usr/bin/pbpaste")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+fn has_system_clipboard() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::path::Path::new("/usr/bin/pbpaste").is_file()
     }
-    String::from_utf8(output.stdout).ok()
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+    }
 }
 
-#[cfg(target_os = "macos")]
+fn read_local_clipboard() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/bin/pbpaste")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if !has_system_clipboard() {
+            return None;
+        }
+        for (bin, args) in [
+            ("wl-paste", &["-n"][..]),
+            ("xclip", &["-o", "-selection", "clipboard"][..]),
+            ("xsel", &["-ob"][..]),
+        ] {
+            if let Ok(output) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && output.status.success()
+                && let Ok(text) = String::from_utf8(output.stdout)
+            {
+                return Some(text);
+            }
+        }
+        None
+    }
+}
+
 fn clipboard_fingerprint(text: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-#[cfg(target_os = "macos")]
-fn start_clipboard_watcher(session: Arc<Mutex<LoginSession>>, initial_fp: Option<String>) {
+fn local_daemon_socket_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::environment::Namespace::from_environment()
+        .ok()
+        .map(|ns| ns.socket)
+}
+
+fn arm_federated_oauth_clipboard(session_id: String, engine: String) {
+    let Some(sock) = local_daemon_socket_path() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _ = crate::communication::client::oauth_clipboard_relay(
+            &sock,
+            "arm",
+            Some(session_id),
+            Some(engine),
+            None,
+            Some(300),
+        );
+    });
+}
+
+fn clear_federated_oauth_clipboard(session_id: String) {
+    let Some(sock) = local_daemon_socket_path() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _ = crate::communication::client::oauth_clipboard_relay(
+            &sock,
+            "clear",
+            Some(session_id),
+            None,
+            None,
+            None,
+        );
+    });
+}
+
+fn inject_auto_oauth_code(session: &Arc<Mutex<LoginSession>>, raw_code: &str) -> bool {
+    let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.running || guard.code_sent {
+        return false;
+    }
+    let eol = if guard.engine == "gemini" { "\r" } else { "\n" };
+    let payload = format!("{}{eol}", raw_code.trim());
+    if let Some(stdin) = guard.stdin.as_mut()
+        && stdin
+            .write_all(payload.as_bytes())
+            .and_then(|_| stdin.flush())
+            .is_ok()
+    {
+        guard.code_sent = true;
+        guard.code_auto_sent = true;
+        guard.log.push_str(
+            "\n[Bridget] Code OAuth détecté dans le presse-papiers et envoyé automatiquement.\n",
+        );
+        return true;
+    }
+    false
+}
+
+/// Fil d'arrière-plan lancé dans les workers de postes disposant d'un presse-papiers
+/// système (macOS `pbpaste`, Linux desktop `wl-paste`/`xclip`/`xsel`).
+/// Au repos (aucune session OAuth armée sur le maître), le presse-papiers n'est jamais lu.
+/// Dès qu'une session OAuth est armée par la console (locale ou distante), ce pont surveille
+/// les changements du presse-papiers et ne transmet que les chaînes validées localement
+/// par `looks_like_oauth_clipboard_code`.
+pub(crate) fn spawn_worker_oauth_clipboard_bridge(master_socket: std::path::PathBuf) {
+    if cfg!(test) || !has_system_clipboard() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("bridget-worker-oauth-clipboard".to_string())
+        .spawn(move || {
+            use crate::accounts_connect::looks_like_oauth_clipboard_code;
+            let mut tracked_sid: Option<String> = None;
+            let mut last_fp: Option<String> = None;
+            let mut submitted_for_sid = false;
+            loop {
+                let poll_res = crate::communication::client::oauth_clipboard_relay(
+                    &master_socket,
+                    "poll",
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let Ok(val) = poll_res else {
+                    tracked_sid = None;
+                    last_fp = None;
+                    submitted_for_sid = false;
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                };
+                let active = val.get("active").and_then(Value::as_bool).unwrap_or(false);
+                if !active {
+                    tracked_sid = None;
+                    last_fp = None;
+                    submitted_for_sid = false;
+                    std::thread::sleep(Duration::from_millis(800));
+                    continue;
+                }
+                let sid = val
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let eng = val
+                    .get("engine")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if sid.is_empty() || eng.is_empty() {
+                    std::thread::sleep(Duration::from_millis(800));
+                    continue;
+                }
+                if tracked_sid.as_deref() != Some(sid.as_str()) {
+                    tracked_sid = Some(sid.clone());
+                    last_fp = read_local_clipboard().map(|c| clipboard_fingerprint(&c));
+                    submitted_for_sid = false;
+                } else if !submitted_for_sid
+                    && let Some(clip) = read_local_clipboard()
+                {
+                    let fp = clipboard_fingerprint(&clip);
+                    if last_fp.as_deref() != Some(fp.as_str()) {
+                        last_fp = Some(fp);
+                        if looks_like_oauth_clipboard_code(&eng, &clip)
+                            && crate::communication::client::oauth_clipboard_relay(
+                                &master_socket,
+                                "submit",
+                                Some(sid),
+                                Some(eng),
+                                Some(clip.trim().to_string()),
+                                None,
+                            )
+                            .is_ok()
+                        {
+                            submitted_for_sid = true;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(350));
+            }
+        });
+}
+
+fn start_clipboard_watcher(
+    session: Arc<Mutex<LoginSession>>,
+    session_id: String,
+    initial_fp: Option<String>,
+) {
     use crate::accounts_connect::looks_like_oauth_clipboard_code;
+    let relay_sock = local_daemon_socket_path();
+    let watch_local = has_system_clipboard();
+    if !watch_local && relay_sock.is_none() {
+        return;
+    }
     std::thread::spawn(move || {
         let mut last_fp = initial_fp;
-        for _ in 0..500 {
-            std::thread::sleep(Duration::from_millis(600));
+        for _ in 0..860 {
+            std::thread::sleep(Duration::from_millis(350));
             let (running, code_sent, engine) = {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 (guard.running, guard.code_sent, guard.engine.clone())
@@ -119,41 +313,40 @@ fn start_clipboard_watcher(session: Arc<Mutex<LoginSession>>, initial_fp: Option
             if !running || code_sent {
                 break;
             }
-            let Some(clip) = read_local_clipboard() else {
-                continue;
-            };
-            let fp = clipboard_fingerprint(&clip);
-            if last_fp.as_deref() == Some(fp.as_str()) {
-                continue;
+            if let Some(sock) = relay_sock.as_deref()
+                && let Ok(val) = crate::communication::client::oauth_clipboard_relay(
+                    sock,
+                    "take",
+                    Some(session_id.clone()),
+                    None,
+                    None,
+                    None,
+                )
+                && let Some(code) = val
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.trim().is_empty())
+                && looks_like_oauth_clipboard_code(&engine, code)
+                && inject_auto_oauth_code(&session, code)
+            {
+                break;
             }
-            last_fp = Some(fp);
-            if looks_like_oauth_clipboard_code(&engine, &clip) {
-                let eol = if engine == "gemini" { "\r" } else { "\n" };
-                let payload = format!("{}{eol}", clip.trim());
-                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                if !guard.running || guard.code_sent {
-                    break;
+            if watch_local && let Some(clip) = read_local_clipboard() {
+                let fp = clipboard_fingerprint(&clip);
+                if last_fp.as_deref() == Some(fp.as_str()) {
+                    continue;
                 }
-                if let Some(stdin) = guard.stdin.as_mut()
-                    && stdin
-                        .write_all(payload.as_bytes())
-                        .and_then(|_| stdin.flush())
-                        .is_ok()
+                last_fp = Some(fp);
+                if looks_like_oauth_clipboard_code(&engine, &clip)
+                    && inject_auto_oauth_code(&session, &clip)
                 {
-                    guard.code_sent = true;
-                    guard.code_auto_sent = true;
-                    guard.log.push_str(
-                        "\n[Bridget] Code OAuth détecté dans le presse-papiers et envoyé automatiquement.\n",
-                    );
+                    clear_federated_oauth_clipboard(session_id);
                     break;
                 }
             }
         }
     });
 }
-
-#[cfg(not(target_os = "macos"))]
-fn start_clipboard_watcher(_session: Arc<Mutex<LoginSession>>, _initial_fp: Option<String>) {}
 
 fn host_authority_is_loopback(raw: &str) -> bool {
     let trimmed = raw.trim().to_ascii_lowercase();
@@ -387,11 +580,16 @@ fn pump_stream<R: std::io::Read>(reader: R, session: Arc<Mutex<LoginSession>>) {
                 }
                 if let Some(url) = url_to_open {
                     if watch_engine {
-                        #[cfg(target_os = "macos")]
-                        let initial_fp = read_local_clipboard().map(|c| clipboard_fingerprint(&c));
-                        #[cfg(not(target_os = "macos"))]
-                        let initial_fp = None;
-                        start_clipboard_watcher(session.clone(), initial_fp);
+                        let initial_fp = if has_system_clipboard() {
+                            read_local_clipboard().map(|c| clipboard_fingerprint(&c))
+                        } else {
+                            None
+                        };
+                        let sid = {
+                            let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.session_id.clone()
+                        };
+                        start_clipboard_watcher(session.clone(), sid, initial_fp);
                     }
                     if open_via_os {
                         open_browser(&url);
@@ -500,7 +698,15 @@ pub(crate) async fn route_api_login_start(
     let child_handle = Arc::new(Mutex::new(Some(child)));
 
     let session_id = uuid::Uuid::new_v4().to_string();
+    let needs_oauth_clipboard = matches!(
+        target.engine.as_str(),
+        "antigravity" | "claude" | "gemini"
+    );
+    if needs_oauth_clipboard {
+        arm_federated_oauth_clipboard(session_id.clone(), target.engine.clone());
+    }
     let session = Arc::new(Mutex::new(LoginSession {
+        session_id: session_id.clone(),
         owner_session_id: state.session_id_ref().to_string(),
         engine: target.engine.clone(),
         log: format!(
@@ -544,6 +750,7 @@ pub(crate) async fn route_api_login_start(
     }
     {
         let s = session.clone();
+        let clear_sid = session_id.clone();
         std::thread::spawn(move || {
             let exit = loop {
                 let maybe_status = {
@@ -568,6 +775,7 @@ pub(crate) async fn route_api_login_start(
                 }
                 std::thread::sleep(Duration::from_millis(80));
             };
+            clear_federated_oauth_clipboard(clear_sid);
             let enable_target = {
                 let mut guard = s.lock().unwrap_or_else(|e| e.into_inner());
                 let effective_exit = if guard.auth_confirmed { 0 } else { exit };
@@ -732,6 +940,7 @@ pub(crate) async fn route_api_login_input(
     }
     if !guard.keychain_locked {
         guard.code_sent = true;
+        clear_federated_oauth_clipboard(guard.session_id.clone());
     }
     json_with_headers(StatusCode::OK, json!({ "status": "sent" }))
 }
@@ -774,6 +983,7 @@ pub(crate) async fn route_api_login_cancel(
                 .status();
         }
     }
+    clear_federated_oauth_clipboard(req.session_id);
     json_with_headers(StatusCode::OK, json!({ "status": "cancelled" }))
 }
 
@@ -813,5 +1023,84 @@ mod tests {
             HeaderValue::from_static("https://bridget.example.org"),
         );
         assert!(!request_browser_is_local_from_headers(&remote_domain, true));
+    }
+
+    #[test]
+    fn spec491_federated_oauth_clipboard_relay_arm_poll_submit_take_clear() {
+        use crate::daemon::apply_oauth_clipboard_relay;
+
+        // 1. Armement pour une session Claude.
+        let armed: Value = serde_json::from_str(
+            &apply_oauth_clipboard_relay(
+                "arm",
+                Some("sess-491-a".into()),
+                Some("claude".into()),
+                None,
+                Some(60),
+            )
+            .expect("arm"),
+        )
+        .unwrap();
+        assert_eq!(armed["armed"], true);
+
+        // 2. Le worker desktop voit la veille active.
+        let polled: Value = serde_json::from_str(
+            &apply_oauth_clipboard_relay("poll", None, None, None, None).expect("poll"),
+        )
+        .unwrap();
+        assert_eq!(polled["active"], true);
+        assert_eq!(polled["session_id"], "sess-491-a");
+        assert_eq!(polled["engine"], "claude");
+
+        // 3. Un texte non-OAuth (ex. mot de passe) est strictement refusé.
+        let rejected = apply_oauth_clipboard_relay(
+            "submit",
+            Some("sess-491-a".into()),
+            Some("claude".into()),
+            Some("mon-mot-de-passe-prive".into()),
+            None,
+        );
+        assert!(rejected.is_err());
+
+        // 4. Un vrai code OAuth Claude (format réel de platform.claude.com) est accepté et désarme la veille.
+        let real_code = "EiAmswBlAtGqzBNPC1U6keMPBq0lMi0HOLqstl1oCRKzgte8#_rk7M2TMXuw128okLyix_aoEjhxN4WHl-jft13cW5Qw";
+        let submitted: Value = serde_json::from_str(
+            &apply_oauth_clipboard_relay(
+                "submit",
+                Some("sess-491-a".into()),
+                Some("claude".into()),
+                Some(real_code.into()),
+                None,
+            )
+            .expect("submit"),
+        )
+        .unwrap();
+        assert_eq!(submitted["accepted"], true);
+
+        // 5. La veille est immédiatement désarmée après réception du code.
+        let polled_after: Value = serde_json::from_str(
+            &apply_oauth_clipboard_relay("poll", None, None, None, None).expect("poll2"),
+        )
+        .unwrap();
+        assert_eq!(polled_after["active"], false);
+
+        // 6. La console consomme le code en lecture unique (`take`), puis le second `take` est vide.
+        let taken: Value = serde_json::from_str(
+            &apply_oauth_clipboard_relay("take", Some("sess-491-a".into()), None, None, None)
+                .expect("take"),
+        )
+        .unwrap();
+        assert_eq!(taken["code"], real_code);
+
+        let taken_again: Value = serde_json::from_str(
+            &apply_oauth_clipboard_relay("take", Some("sess-491-a".into()), None, None, None)
+                .expect("take2"),
+        )
+        .unwrap();
+        assert!(taken_again.get("code").is_none());
+
+        // 7. `clear` nettoie proprement.
+        let _ = apply_oauth_clipboard_relay("clear", Some("sess-491-a".into()), None, None, None)
+            .expect("clear");
     }
 }

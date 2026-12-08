@@ -1888,8 +1888,7 @@ pub(crate) fn find_target(
     }
 }
 
-/// Reconnaît strictement un code ou une URL de retour OAuth pour Antigravity ou Claude.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+/// Reconnaît strictement un code ou une URL de retour OAuth pour Antigravity, Gemini ou Claude.
 pub(crate) fn looks_like_oauth_clipboard_code(engine: &str, raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.len() < 24 || trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {

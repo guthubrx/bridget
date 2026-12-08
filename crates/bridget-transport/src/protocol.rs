@@ -6303,6 +6303,20 @@ pub enum WrapperToDaemon {
     UsageQuotaCacheMerge {
         payload_json: String,
     },
+    /// Relais ephemere en memoire (0 ecriture disque) permettant a un worker desktop
+    /// connecte de transmettre un code OAuth strictement filtre vers une session de
+    /// connexion ouverte sur la console distante.
+    OAuthClipboardRelay {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
     NativeDelegation {
         request: NativeDelegationRequest,
     },
