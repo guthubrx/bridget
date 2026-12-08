@@ -5000,19 +5000,22 @@ fn admit_auto_routing_with_producer(
         let mut recovered_via_same_class_switch = false;
         let is_quota_exhausted =
             code == "provider_quota_exhausted" || code.starts_with("provider_quota_exhausted:");
-        // Une demande par classe `tier` sans `pin` mandate deja Bridget pour choisir
+        let has_soft_pin = request.pin.as_ref().is_some_and(|p| !p.strict);
+        // Une demande par classe `tier` sans `pin` strict mandate deja Bridget pour choisir
         // n'importe quel fournisseur sain de cette classe, meme si `producer_quota_policy`
         // vaut `propose` (qui protege les modeles explicitement epingles sans `tier`).
-        let is_tier_flex_request = request.tier.is_some() && request.pin.is_none();
-        if is_quota_exhausted
+        let is_tier_flex_request =
+            request.tier.is_some() && request.pin.as_ref().is_none_or(|p| !p.strict);
+        if (is_quota_exhausted || (has_soft_pin && code == "routing_candidate_unavailable"))
             && request.pin.as_ref().is_none_or(|p| !p.strict)
-            && (request.model.is_some() || request.engine.is_some())
+            && (request.model.is_some() || request.engine.is_some() || has_soft_pin)
         {
             let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
             let resolved = settings.resolve_for_project(request.project_id.as_deref());
             let role = AffinityRole::for_request(request);
             let policy = effective_quota_exhaustion_policy(request, &resolved.effective, role);
             if is_tier_flex_request
+                || has_soft_pin
                 || matches!(
                     policy,
                     bridget_transport::protocol::QuotaExhaustionPolicy::SwitchAndReport
@@ -5031,6 +5034,10 @@ fn admit_auto_routing_with_producer(
                 widened.model = None;
                 widened.effort = None;
                 widened.connection_id = None;
+                if has_soft_pin {
+                    widened.machine_id = None;
+                    widened.pin = None;
+                }
                 widened.tier = Some(target_class);
                 if let Ok(mut widened_plan) =
                     routing_admission_plan(&registry, &coordinator, &widened)
@@ -5078,6 +5085,7 @@ fn admit_auto_routing_with_producer(
                 ) {
                     view["quota_question_error"] = json!(code);
                 }
+                attach_mapped_alternative_machines_guidance(&st, conn, request, &mut view);
                 Ok(view)
             } else {
                 Err(code)
@@ -21754,6 +21762,74 @@ pub(super) fn classify_catalog_model_tier(
         .to_legacy_graph_tier()
 }
 
+pub(super) fn mapped_online_alternative_machines(
+    st: &DaemonState,
+    origin_host: &str,
+    cwd: &str,
+    excluded_machine: &str,
+) -> Vec<String> {
+    let cwd_path = std::path::Path::new(cwd);
+    let mut alts = Vec::new();
+    for (machine_id, provision) in st.registry.machines() {
+        if !provision.enabled || machine_id == excluded_machine {
+            continue;
+        }
+        let online = machine_id == &st.host || st.remote_workers.contains_key(machine_id);
+        if !online {
+            continue;
+        }
+        if st
+            .registry
+            .select_project_mapping(machine_id, None, origin_host, cwd_path)
+            .is_ok()
+        {
+            alts.push(machine_id.clone());
+        }
+    }
+    alts
+}
+
+fn attach_mapped_alternative_machines_guidance(
+    st: &DaemonState,
+    conn: &str,
+    request: &AutoDelegateV2,
+    view: &mut Value,
+) {
+    let imposed = request
+        .pin
+        .as_ref()
+        .and_then(|p| p.machine_id.as_deref())
+        .or(request.machine_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(imposed_machine) = imposed else {
+        return;
+    };
+    let Some((owner, _)) = live_connection_identity(st, conn) else {
+        return;
+    };
+    let Ok(origin_host) = super::origin_proof::host_for_owner(st, &owner) else {
+        return;
+    };
+    let alts = mapped_online_alternative_machines(st, &origin_host, &request.cwd, imposed_machine);
+    if alts.is_empty() {
+        return;
+    }
+    let alts_joined = alts.join(", ");
+    let hint = format!(
+        " Ce depot est deja mappe et disponible sur : {alts_joined}. Si cette tache n'exige pas materiellement '{imposed_machine}', omettez machine_id (ou passez pin.strict=false) pour laisser Bridget basculer automatiquement."
+    );
+    if let Some(detail) = view.get_mut("detail").and_then(Value::as_object_mut) {
+        detail.insert("mapped_alternative_machines".into(), json!(alts));
+        if let Some(msg) = detail.get("message").and_then(Value::as_str) {
+            detail.insert("message".into(), json!(format!("{msg}{hint}")));
+        }
+    }
+    if let Some(msg) = view.get("message").and_then(Value::as_str) {
+        view["message"] = json!(format!("{msg}{hint}"));
+    }
+}
+
 pub(super) fn resolve_capability_class_pub(
     st: &DaemonState,
     delegation: &mut AutoDelegateV2,
@@ -21768,7 +21844,9 @@ pub(super) fn resolve_capability_class_excluding_pub(
     target_class: bridget_transport::protocol::CapabilityClass,
     excluded_families: &[&str],
 ) -> bool {
-    if let Some(ref pin) = delegation.pin {
+    if let Some(ref pin) = delegation.pin
+        && pin.strict
+    {
         if delegation.model.is_none() && pin.model.is_some() {
             delegation.model = pin.model.clone();
         }

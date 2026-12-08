@@ -206,6 +206,7 @@ fn spec200_auto_type_refuse_avant_connexion_et_schema_sans_champ_interdit() {
         &identity,
         "bridget_auto_delegate",
         &json!({"request_id":"same200","task":"lecture","cwd":"/source","machine_id":"sysle2","engine":"codex",
+                "pin":{"machine_id":"sysle2","reason":"Test transport spec200 sur sysle2"},
                 "expected_base_commit":"a".repeat(40),"workspace":{"strategy":"worktree","base_ref":"a".repeat(40)}}),
         Path::new("/missing/never-connected200.sock"),
         None,
@@ -1697,6 +1698,60 @@ fn spec326_mcp_tier_pin_and_graph_parallel_fields_parsed() {
         "def-2".into(),
     );
     assert!(bad_pin.is_err());
+
+    // Spec 475 : `machine_id` nu sans `pin.reason` (>= 12 car.) est refuse a 0 jeton,
+    // et `pin.strict` vaut `false` par defaut (preference souple).
+    assert!(!parsed_auto.pin.as_ref().unwrap().strict);
+    let bare_machine = parse_auto_delegate_object(
+        &json!({
+            "request_id": "req-475-bare",
+            "cwd": "/tmp",
+            "task": "test",
+            "machine_id": "monordinateur"
+        }),
+        "delegation",
+        "def-475".into(),
+    );
+    let err_msg = match bare_machine {
+        Err(ClientError::InvalidParams(m)) => m,
+        other => panic!("machine_id nu sans pin.reason doit etre refuse : {other:?}"),
+    };
+    assert!(err_msg.contains("pin.reason"), "{err_msg}");
+    assert!(err_msg.contains("omettez machine_id"), "{err_msg}");
+
+    let short_reason = parse_auto_delegate_object(
+        &json!({
+            "request_id": "req-475-short",
+            "cwd": "/tmp",
+            "task": "test",
+            "pin": { "machine_id": "monordinateur", "reason": "trop court" }
+        }),
+        "delegation",
+        "def-475-s".into(),
+    );
+    assert!(short_reason.is_err());
+
+    let justified_strict = parse_auto_delegate_object(
+        &json!({
+            "request_id": "req-475-ok",
+            "cwd": "/tmp",
+            "task": "Verifier rendu WebGL",
+            "pin": {
+                "machine_id": "monordinateur",
+                "reason": "Chrome Metal GPU local requis pour le rendu 3D",
+                "strict": true
+            }
+        }),
+        "delegation",
+        "def-475-ok".into(),
+    )
+    .unwrap();
+    assert!(justified_strict.pin.as_ref().unwrap().strict);
+    assert!(
+        justified_strict
+            .task
+            .starts_with("[Justification machine (monordinateur) : Chrome Metal GPU local requis")
+    );
 
     // 2) bridget_delegate_graph accepte `tier`, `owned_paths`, `merge_from_steps`, `git_join_only`, `pre_verify` et `on_approve_land`.
     let sha = "a".repeat(40);

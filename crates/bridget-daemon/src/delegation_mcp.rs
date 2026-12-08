@@ -365,6 +365,38 @@ fn enforce_tier_s_justification(
     Ok(())
 }
 
+fn enforce_machine_pin_justification(
+    machine_id: Option<&str>,
+    pin: Option<&bridget_transport::protocol::DelegationPin>,
+    prefix: &str,
+    task: &mut String,
+) -> Result<(), ClientError> {
+    let imposed_machine = machine_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            pin.and_then(|p| p.machine_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(machine) = imposed_machine else {
+        return Ok(());
+    };
+    let effective_reason = pin
+        .map(|p| p.reason.trim())
+        .filter(|r| r.chars().count() >= TIER_S_REASON_MIN_CHARS);
+    let Some(reason) = effective_reason else {
+        return Err(ClientError::InvalidParams(format!(
+            "{prefix} : imposer machine_id='{machine}' exige une justification explicite dans pin.reason ({TIER_S_REASON_MIN_CHARS} a {TIER_S_REASON_MAX_CHARS} caracteres expliquant la contrainte materielle reelle, ex. Chrome GPU ou outil local absent ailleurs). Par defaut, omettez machine_id et utilisez tier=\"A\"|\"B\"|\"C\" pour laisser Bridget choisir la machine en ligne ayant le plus de marge de quota (ex. cartae, macbook-m1) et traduire le depot via son mapping. Pour une contrainte reelle, utilisez pin={{\"machine_id\":\"{machine}\",\"reason\":\"...\",\"strict\":true}} (ou strict=false pour une preference souple)."
+        )));
+    };
+    let marker = format!("[Justification machine ({machine}) : {reason}]\n\n");
+    if !task.starts_with("[Justification machine (") && task.len() + marker.len() <= 65_536 {
+        task.insert_str(0, &marker);
+    }
+    Ok(())
+}
+
 fn parse_capability_class_field(
     raw: &Value,
     prefix: &str,
@@ -424,7 +456,7 @@ fn parse_delegation_pin(
         })?
         .to_string();
     let strict = match obj.get("strict") {
-        None | Some(Value::Null) => true,
+        None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         _ => {
             return Err(ClientError::InvalidParams(format!(
@@ -846,6 +878,16 @@ fn parse_auto_delegate_object(
         prefix,
         &mut built.task,
     )?;
+    // Note : pour une etape de graphe, la justification pin peut aussi etre portee par steps[i].pin
+    // (verifie juste apres dans parse_graph_step). Pour tout autre contexte (ex. verify), controle ici.
+    if !prefix.ends_with(".delegation") {
+        enforce_machine_pin_justification(
+            built.machine_id.as_deref(),
+            built.pin.as_ref(),
+            prefix,
+            &mut built.task,
+        )?;
+    }
     Ok(built)
 }
 
@@ -1807,6 +1849,12 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
             &format!("steps[{idx}]"),
             &mut delegation.task,
         )?;
+        enforce_machine_pin_justification(
+            delegation.machine_id.as_deref(),
+            step_pin.as_ref().or(delegation.pin.as_ref()),
+            &format!("steps[{idx}]"),
+            &mut delegation.task,
+        )?;
         let convergence = match step_obj.get("convergence") {
             None | Some(Value::Null) => None,
             Some(raw_conv) => Some(parse_convergence_loop(
@@ -2088,7 +2136,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
             "engine":{"type":"string","minLength":1,"maxLength":256},
             "machine_id":{"type":"string","minLength":1,"maxLength":256},
             "reason":{"type":"string","minLength":1,"maxLength":240},
-            "strict":{"type":"boolean","default":true}
+            "strict":{"type":"boolean","default":false,"description":"false par defaut (preference souple : Bridget bascule automatiquement vers une autre machine/compte en ligne si la cible est epuisee ou indisponible). Passer true uniquement en cas de contrainte materielle absolue."}
         },
         "required":["reason"],
         "additionalProperties":false
@@ -2646,14 +2694,26 @@ fn execute_with_proof(
                     Some(v) => Some(parse_capability_class_field(v, "tier")?),
                 };
                 let tr = parse_tier_reason_opt(args.get("tier_reason"), "tier_reason")?;
-                let pr = args
-                    .get("pin")
-                    .and_then(|v| parse_delegation_pin(v, "pin").ok())
-                    .map(|p| p.reason);
+                let parsed_pin = match args.get("pin") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(parse_delegation_pin(v, "pin")?),
+                };
+                let pr = parsed_pin.as_ref().map(|p| p.reason.as_str());
                 enforce_tier_s_justification(
                     parsed_t == Some(bridget_transport::protocol::CapabilityClass::S),
                     tr.as_deref(),
-                    pr.as_deref(),
+                    pr,
+                    "bridget_auto_delegate",
+                    &mut t_str,
+                )?;
+                let req_machine = args
+                    .get("machine_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                enforce_machine_pin_justification(
+                    req_machine,
+                    parsed_pin.as_ref(),
                     "bridget_auto_delegate",
                     &mut t_str,
                 )?;
