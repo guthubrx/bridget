@@ -250,8 +250,67 @@ const AUTO_DELEGATE_ALLOWED_FIELDS: &[&str] = &[
     "deliverable",
     "roadmap_ref",
     "tier",
+    "tier_reason",
     "pin",
 ];
+
+const TIER_S_REASON_MIN_CHARS: usize = 12;
+const TIER_S_REASON_MAX_CHARS: usize = 240;
+
+fn parse_tier_reason_opt(
+    raw: Option<&Value>,
+    prefix: &str,
+) -> Result<Option<String>, ClientError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let s = val.as_str().ok_or_else(|| {
+        ClientError::InvalidParams(format!(
+            "{prefix} doit etre une chaine non vide ({TIER_S_REASON_MIN_CHARS} a {TIER_S_REASON_MAX_CHARS} caracteres)."
+        ))
+    })?;
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count < TIER_S_REASON_MIN_CHARS
+        || count > TIER_S_REASON_MAX_CHARS
+        || trimmed.chars().any(bridget_core::is_disallowed_control)
+    {
+        return Err(ClientError::InvalidParams(format!(
+            "{prefix} doit contenir entre {TIER_S_REASON_MIN_CHARS} et {TIER_S_REASON_MAX_CHARS} caracteres sans caractere de controle."
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn enforce_tier_s_justification(
+    is_tier_s: bool,
+    tier_reason: Option<&str>,
+    pin_reason: Option<&str>,
+    prefix: &str,
+    task: &mut String,
+) -> Result<(), ClientError> {
+    if !is_tier_s {
+        return Ok(());
+    }
+    let effective = tier_reason.or_else(|| {
+        pin_reason
+            .map(str::trim)
+            .filter(|r| r.chars().count() >= TIER_S_REASON_MIN_CHARS)
+    });
+    let Some(reason) = effective else {
+        return Err(ClientError::InvalidParams(format!(
+            "{prefix} : la classe S (modeles les plus couteux) exige une justification explicite dans tier_reason ({TIER_S_REASON_MIN_CHARS} a {TIER_S_REASON_MAX_CHARS} caracteres expliquant pourquoi la classe A ne suffit pas : algorithme/architecture critique, bug complexe ou reprise apres echec de A). Par defaut, utilisez tier=\"A\" (ou \"B\" pour taches simples/verificateurs) et laissez convergence.escalation monter en S uniquement en cas de blocage."
+        )));
+    };
+    let marker = format!("[Justification classe S : {reason}]\n\n");
+    if !task.starts_with("[Justification classe S : ") && task.len() + marker.len() <= 65_536 {
+        task.insert_str(0, &marker);
+    }
+    Ok(())
+}
 
 fn parse_capability_class_field(
     raw: &Value,
@@ -360,6 +419,11 @@ fn parse_graph_pre_verify(
         None | Some(Value::Null) => bridget_transport::protocol::CapabilityClass::B,
         Some(v) => parse_capability_class_field(v, &format!("steps[{idx}].convergence.pre_verify.tier"))?,
     };
+    if tier == bridget_transport::protocol::CapabilityClass::S {
+        return Err(ClientError::InvalidParams(format!(
+            "steps[{idx}].convergence.pre_verify : le pre-verificateur rapide n'accepte pas la classe S ; utilisez tier=\"B\" (defaut) ou \"C\"."
+        )));
+    }
     let reply_timeout_secs = match obj.get("reply_timeout_secs") {
         None | Some(Value::Null) => 180,
         Some(Value::Number(n)) if n.as_u64().is_some_and(|v| (30..=600).contains(&v)) => {
@@ -598,7 +662,17 @@ fn parse_auto_delegate_object(
             "{prefix} : strategy=commit_view exige posture=discovery et expected_base_commit (SHA complet 40 hex). {GRAPH_LOCAL_REFUSAL_FOOTER}"
         )));
     }
-    Ok(AutoDelegateV2 {
+    let parsed_tier = match obj.get("tier") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_capability_class_field(v, &format!("{prefix}.tier"))?),
+    };
+    let parsed_pin = match obj.get("pin") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_delegation_pin(v, &format!("{prefix}.pin"))?),
+    };
+    let parsed_tier_reason =
+        parse_tier_reason_opt(obj.get("tier_reason"), &format!("{prefix}.tier_reason"))?;
+    let mut built = AutoDelegateV2 {
         quota_fallback_authorized: obj
             .get("quota_fallback_authorized")
             .map(|v| {
@@ -709,15 +783,17 @@ fn parse_auto_delegate_object(
             None | Some(Value::Null) => None,
             Some(v) => Some(parse_roadmap_ref(v, &format!("{prefix}.roadmap_ref"))?),
         },
-        tier: match obj.get("tier") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(parse_capability_class_field(v, &format!("{prefix}.tier"))?),
-        },
-        pin: match obj.get("pin") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(parse_delegation_pin(v, &format!("{prefix}.pin"))?),
-        },
-    })
+        tier: parsed_tier,
+        pin: parsed_pin,
+    };
+    enforce_tier_s_justification(
+        built.tier == Some(bridget_transport::protocol::CapabilityClass::S),
+        parsed_tier_reason.as_deref(),
+        built.pin.as_ref().map(|p| p.reason.as_str()),
+        prefix,
+        &mut built.task,
+    )?;
+    Ok(built)
 }
 
 fn parse_convergence_gate(raw: &Value, idx: usize) -> Result<GraphDeterministicGate, ClientError> {
@@ -1372,6 +1448,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
                     | "when_outcomes"
                     | "model_tier"
                     | "tier"
+                    | "tier_reason"
                     | "pin"
                     | "owned_paths"
                     | "merge_from_steps"
@@ -1384,7 +1461,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
                     | "map"
             ) {
                 return Err(ClientError::InvalidParams(format!(
-                    "steps[{idx}] : champ inconnu '{k}'. Champs acceptés : step_id, depends_on, base_from_step, pass_dependency_results, when, when_outcomes, model_tier, tier, pin, owned_paths, merge_from_steps, git_join_only, blackboard_reads, blackboard_writes, roadmap_ref, delegation, convergence, map. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                    "steps[{idx}] : champ inconnu '{k}'. Champs acceptés : step_id, depends_on, base_from_step, pass_dependency_results, when, when_outcomes, model_tier, tier, tier_reason, pin, owned_paths, merge_from_steps, git_join_only, blackboard_reads, blackboard_writes, roadmap_ref, delegation, convergence, map. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
                 )));
             }
         }
@@ -1392,6 +1469,8 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
             None | Some(Value::Null) => None,
             Some(v) => Some(parse_capability_class_field(v, &format!("steps[{idx}].tier"))?),
         };
+        let step_tier_reason =
+            parse_tier_reason_opt(step_obj.get("tier_reason"), &format!("steps[{idx}].tier_reason"))?;
         let step_pin = match step_obj.get("pin") {
             None | Some(Value::Null) => None,
             Some(v) => Some(parse_delegation_pin(v, &format!("steps[{idx}].pin"))?),
@@ -1653,10 +1732,27 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         } else {
             raw_del
         };
-        let delegation = parse_auto_delegate_object(
+        let mut delegation = parse_auto_delegate_object(
             del_for_parse,
             &format!("steps[{idx}].delegation"),
             format!("{request_id}:{step_id}"),
+        )?;
+        let del_tier_reason = del_for_parse
+            .as_object()
+            .and_then(|o| o.get("tier_reason"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let step_needs_s = step_tier == Some(bridget_transport::protocol::CapabilityClass::S)
+            || model_tier == Some(GraphModelTier::Frontier);
+        enforce_tier_s_justification(
+            step_needs_s,
+            step_tier_reason.as_deref().or(del_tier_reason),
+            step_pin
+                .as_ref()
+                .map(|p| p.reason.as_str())
+                .or_else(|| delegation.pin.as_ref().map(|p| p.reason.as_str())),
+            &format!("steps[{idx}]"),
+            &mut delegation.task,
         )?;
         let convergence = match step_obj.get("convergence") {
             None | Some(Value::Null) => None,
@@ -1946,8 +2042,14 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
     });
     let tier_schema = json!({
         "type":"string",
-        "enum":["S","A","B","C","frontier","standard","light"],
-        "description":"Classe de capacité demandée (S, A, B, C ; alias rétrocompatibles frontier, standard, light)."
+        "enum":["A","B","C","S","standard","light","frontier"],
+        "description":"Classe de capacité demandée : A par défaut (développement, bugs, revues), B/C pour tâches rapides ou pré-vérifications, S réservé aux exceptions (algorithme/architecture critique ou reprise après échec de A) avec tier_reason obligatoire."
+    });
+    let tier_reason_schema = json!({
+        "type":"string",
+        "minLength":12,
+        "maxLength":240,
+        "description":"Justification obligatoire (12 à 240 caractères) dès que tier='S' (ou frontier), expliquant pourquoi la classe A ne suffit pas."
     });
     let land_policy_schema = json!({
         "type":"object",
@@ -1970,6 +2072,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
             "when_outcomes":{"type":"array","items":{"type":"string","enum":["failed","stagnated","max_iterations_reached","escalated","gate_unavailable","verdict_unparseable","budget_exhausted"]},"description":"Issues d'échec déclenchant l'étape lorsque when='on_outcome'."},
             "model_tier":{"type":"string","enum":["light","standard","frontier"],"description":"Palier de coût/capacité souhaité (light | standard | frontier) sans écraser un delegation.model explicite."},
             "tier":tier_schema.clone(),
+            "tier_reason":tier_reason_schema.clone(),
             "pin":pin_schema.clone(),
             "owned_paths":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Motifs glob restreignant les chemins modifiables par cette étape parallèle."},
             "merge_from_steps":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Étapes amont (dans depends_on) dont les commits sont fusionnés de façon déterministe à 0 jeton (git_join)."},
@@ -2008,6 +2111,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
     for tool in &mut definitions {
         if tool["name"] == "bridget_auto_delegate" {
             tool["inputSchema"]["properties"]["tier"] = tier_schema.clone();
+            tool["inputSchema"]["properties"]["tier_reason"] = tier_reason_schema.clone();
             tool["inputSchema"]["properties"]["pin"] = pin_schema.clone();
             tool["inputSchema"]["properties"]["resume_on_limit"] = json!({
                 "type":"boolean","default":false,
@@ -2232,6 +2336,7 @@ fn execute_with_proof(
             "deliverable",
             "roadmap_ref",
             "tier",
+            "tier_reason",
             "pin",
         ],
         "bridget_read_commit_file" => &["task_id", "path"],
@@ -2481,7 +2586,26 @@ fn execute_with_proof(
                     Some(value)
                 }
             },
-            task: string("task")?,
+            task: {
+                let mut t_str = string("task")?;
+                let parsed_t = match args.get("tier") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(parse_capability_class_field(v, "tier")?),
+                };
+                let tr = parse_tier_reason_opt(args.get("tier_reason"), "tier_reason")?;
+                let pr = args
+                    .get("pin")
+                    .and_then(|v| parse_delegation_pin(v, "pin").ok())
+                    .map(|p| p.reason);
+                enforce_tier_s_justification(
+                    parsed_t == Some(bridget_transport::protocol::CapabilityClass::S),
+                    tr.as_deref(),
+                    pr.as_deref(),
+                    "bridget_auto_delegate",
+                    &mut t_str,
+                )?;
+                t_str
+            },
             cwd: string("cwd")?,
             posture: match args.get("posture") {
                 None => None,

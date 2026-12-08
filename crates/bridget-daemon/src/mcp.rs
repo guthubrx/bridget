@@ -3138,10 +3138,10 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
             "Acquitter le résultat ou l'échec de tâches natives (task_ids) et annuler leurs avis en attente."
                 .to_owned()
         }
-        "bridget_auto_delegate" => "Flotte (tier S|A|B|C).".to_owned(),
+        "bridget_auto_delegate" => "Flotte (tier A|B|C).".to_owned(),
         "bridget_delegate" => "Déléguer (explicite).".to_owned(),
         "bridget_delegate_graph" => {
-            "DAG 1-16 étapes (map, git_join, convergence).".to_owned()
+            "DAG 1-16 étapes (tier A, map, git_join).".to_owned()
         }
         _ => truncate_compact_description(raw, 128),
     }

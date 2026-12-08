@@ -35,7 +35,7 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
 | Besoin | Outil Bridget | Points clés |
 |---|---|---|
 | Explorer les moteurs / machines | `bridget_capabilities` | **Toujours passer `compact: true`** (et `machine_id` / `engine` si connus) : réduit la réponse de ~300 Ko à quelques Ko. |
-| Une revue ou question ponctuelle isolée | `bridget_auto_delegate` | Préférer `tier: "S"\|"A"\|"B"\|"C"` (arbitrage flotte + cache chaud 5 min) plutôt qu'un `model` figé (`pin: {model, reason}` si spécialisé). |
+| Une revue ou question ponctuelle isolée | `bridget_auto_delegate` | Préférer `tier: "A"` par défaut (`"B"`/`"C"` pour tâches légères ; `"S"` uniquement sur exception motivée avec `tier_reason` obligatoire, jamais un `model` figé sauf `pin: {model, reason}`). |
 | Tout code, lots parallèles, liste répétitive (`map`) ou DAG `A + B -> join` | `bridget_delegate_graph` | **Un seul graphe multi-branches** (jamais N graphes à 1 étape) : `tier`, `owned_paths`, `map`, fusion 0 jeton `merge_from_steps` + `git_join_only: true`, `gate`, `verify`, `on_approve_land`. |
 | Veille périodique 0 jeton sur service / test / état | `bridget_wake` + `probe` | `probe: {argv, cwd?, timeout_secs?: 1..=60, trigger_on?: "nonzero"\|"change"\|"always"}` sans shell ; 0 réveil LLM tant que la sonde est verte ou inchangée. |
 | Consulter un résultat / un graphe | `bridget_task_status` / `bridget_graph_status` | Lecture pure sans polling ; `bridget_task_wait` attend sans boucle ; `bridget_task_ack` acquitte. |
@@ -50,9 +50,9 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
 - **Lien Kairn automatique (`roadmap_ref`)** : dès qu'une mission ou un graphe correspond à un lot pris en charge dans Kairn (`roadmap claim`), passer automatiquement `roadmap_ref: {"project_id": "<projet>", "item_id": "<lot>", "url": "https://.../#<projet>/graphe/<lot>"}` sur `bridget_auto_delegate` ou `bridget_delegate_graph` (au niveau du graphe, avec surcharge optionnelle par étape). Omettre `roadmap_ref` hors projet roadmap.
 - **Retour parent compact** : tout avis de résultat de tâche ou de graphe dépassant `2 Ko` est automatiquement compacté (`<= 2 Ko` avec SHA et extrait) pour préserver le contexte parent ; le rapport intégral est sauvegardé sur disque (`task-results/`) et reste intact dans `bridget_task_status` / `bridget_graph_status`.
 
-## Graphes de missions, parallélisme `map` / `git_join` et classes `S/A/B/C` (`bridget_delegate_graph`)
+## Graphes de missions, parallélisme `map` / `git_join` et classes `A/B/C/S` (`bridget_delegate_graph`)
 
-- **Règle d'engagement (0 rafale dispersée)** : dès que vous avez >= 2 lots indépendants, >= 2 fichiers/modules à traiter ou >= 2 avis parallèles sur un même dépôt, regroupez-les dans **un seul `bridget_delegate_graph`** (un seul réveil en fin de graphe, fusion Git vérifiée). Utilisez `tier: "S"` (architecture/3D complexe), `"A"` (développement standard), `"B"` (lots parallèles abondants, pré-revue) ou `"C"` (tri léger) plutôt qu'un `model` codé en dur ; réservez `pin: {"model": "...", "reason": "..."}` aux cas spécialisés motivés.
+- **Règle d'engagement (0 rafale dispersée) et sobriété des classes (`tier`)** : dès que vous avez >= 2 lots indépendants, >= 2 fichiers/modules à traiter ou >= 2 avis parallèles sur un même dépôt, regroupez-les dans **un seul `bridget_delegate_graph`** (un seul réveil en fin de graphe, fusion Git vérifiée). Utilisez **`tier: "A"` par défaut** (développement, bugs, finitions, revues standard), **`"B"`** (lots parallèles abondants, pré-revue `pre_verify`) ou **`"C"`** (tri léger) plutôt qu'un `model` codé en dur. Réservez **`tier: "S"` aux seules exceptions justifiées** (architecture/algorithme critique, problème perf/mémoire difficile ou reprise après échec de `A`, jamais en premier jet sur une finition ni sur un vérificateur standard) : **`tier_reason` (12 à 240 caractères) est obligatoire dès que `tier: "S"` est demandé** (refus immédiat à 0 jeton sinon). Privilégiez `tier: "A"` + `convergence.escalation`. Réservez `pin: {"model": "...", "reason": "..."}` aux cas spécialisés motivés.
 - **Parallélisme Git à 0 jeton (`owned_paths`, `merge_from_steps`, `git_join_only`, `on_approve_land`)** :
   - Sur chaque branche parallèle en écriture (`workspace: {"strategy": "worktree"}`), déclarez `owned_paths: ["src/mod_a/**"]` (les chevauchements entre branches concurrentes sont refusés dès l'admission, et 6 gardes mécaniques `< 50 ms` vérifient `dirty = 0` à 0 jeton).
   - Pour une liste répétitive (2 à 16 éléments), utilisez `steps[i].map: {"items": ["..."], "max_concurrency": 3, "reuse_workers": true}` en `worktree` (ou en `discovery` pour un audit parallèle).
@@ -123,6 +123,7 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
     {
       "step_id": "plan_b",
       "tier": "S",
+      "tier_reason": "Plan B apres stagnation ou echec des 3 tours de classe A",
       "depends_on": ["join_et_verifie"],
       "when": "on_outcome",
       "when_outcomes": ["stagnated", "max_iterations_reached"],
