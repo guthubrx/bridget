@@ -7617,3 +7617,65 @@ fn technical_result_guides_auxiliary_identity_unproven_without_double_wrapping()
         already_formatted
     );
 }
+
+#[test]
+fn hot_reload_relink_backoff_covers_only_readonly_tools_and_transient_causes() {
+    for readonly in [
+        "bridget_task_status",
+        "bridget_task_wait",
+        "bridget_graph_status",
+        "bridget_journal",
+        "bridget_who",
+        "bridget_read_artifact",
+        "bridget_read_commit_file",
+    ] {
+        assert!(
+            is_readonly_hot_reload_relink_tool(readonly),
+            "{readonly} doit beneficier de l'attente de re-attestation"
+        );
+    }
+    for mutating in [
+        "bridget_send",
+        "bridget_delegate",
+        "bridget_auto_delegate",
+        "bridget_delegate_graph",
+        "bridget_task_continue",
+        "bridget_task_cancel",
+        "bridget_graph_cancel",
+        "bridget_task_ack",
+        "bridget_cancel",
+    ] {
+        assert!(
+            !is_readonly_hot_reload_relink_tool(mutating),
+            "{mutating} est mutant et ne doit jamais etre rejoue automatiquement"
+        );
+    }
+
+    assert!(is_transient_hot_reload_relink_error(&ToolError::Technical {
+        code: "auxiliary_identity_unproven",
+        message: "auxiliary_identity_unproven : primary_absent".into(),
+    }));
+    assert!(is_transient_hot_reload_relink_error(&ToolError::Technical {
+        code: "auxiliary_identity_unproven",
+        message: "auxiliary_identity_unproven : primary_not_live".into(),
+    }));
+    assert!(is_transient_hot_reload_relink_error(&ToolError::Technical {
+        code: "native_delegation_refused",
+        message: "permission_attestation_unavailable {\"cause\":\"origin_binding_unavailable\"}".into(),
+    }));
+    assert!(is_transient_hot_reload_relink_error(&ToolError::Technical {
+        code: "native_delegation_refused",
+        message: "permission_attestation_unavailable {\"cause\":\"origin_proof_busy\"}".into(),
+    }));
+    assert!(!is_transient_hot_reload_relink_error(&ToolError::Technical {
+        code: "auxiliary_identity_unproven",
+        message: "auxiliary_identity_unproven : mismatch".into(),
+    }));
+    assert!(!is_transient_hot_reload_relink_error(&ToolError::Technical {
+        code: "auxiliary_identity_unproven",
+        message: "auxiliary_identity_unproven : revoked".into(),
+    }));
+    assert!(!is_transient_hot_reload_relink_error(&ToolError::InvalidParams(
+        "champ inconnu".into()
+    )));
+}

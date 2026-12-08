@@ -2965,8 +2965,11 @@ fn execute_with_proof(
             #[cfg(not(test))]
             const T3_READ_RELINK_BACKOFFS: &[Duration] = &[
                 Duration::from_millis(400),
-                Duration::from_millis(900),
-                Duration::from_millis(1800),
+                Duration::from_millis(800),
+                Duration::from_millis(1400),
+                Duration::from_millis(2000),
+                Duration::from_millis(2500),
+                Duration::from_millis(3000),
             ];
             #[cfg(test)]
             const T3_READ_RELINK_BACKOFFS: &[Duration] = &[
@@ -2982,7 +2985,12 @@ fn execute_with_proof(
                             && result["code"] == "permission_attestation_unavailable"
                             && matches!(
                                 result["detail"]["cause"].as_str(),
-                                Some("origin_binding_unavailable" | "origin_worker_unavailable")
+                                Some(
+                                    "origin_binding_unavailable"
+                                        | "origin_worker_unavailable"
+                                        | "origin_proof_unavailable"
+                                        | "origin_proof_busy"
+                                )
                             )
                 );
                 if !transient_origin_relink {
