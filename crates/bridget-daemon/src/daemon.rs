@@ -17137,6 +17137,9 @@ fn handle_wrapper_message_with_peer(
         WrapperToDaemon::DirectoryScoped { scope } => {
             wrapper_dispatch::on_directory_scoped(scope, conn_id, state)
         }
+        WrapperToDaemon::UsageQuotaCacheMerge { payload_json } => {
+            wrapper_dispatch::on_usage_quota_cache_merge(payload_json, conn_id, state)
+        }
         WrapperToDaemon::ObservationGap { dropped } => {
             wrapper_dispatch::on_observation_gap(dropped, conn_id, state)
         }

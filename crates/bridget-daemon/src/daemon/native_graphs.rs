@@ -6664,6 +6664,89 @@ fn terminal_workspace_report_ready_or_expired(task: &crate::delegation::Task, no
             >= TERMINAL_WORKSPACE_REPORT_GRACE_SECS
 }
 
+const MAX_STEP_QUOTA_FAILOVERS: u8 = 2;
+
+fn is_flex_tier_step(d: &AutoDelegateV2) -> bool {
+    d.tier.is_some()
+        && d.pin.is_none()
+        && d.engine.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && d.connection_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        && d.agent_type
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        && d.model.as_deref().map(str::trim).unwrap_or("").is_empty()
+}
+
+fn task_produced_no_commit(task: &crate::delegation::Task) -> bool {
+    let Some(ws) = task.workspace.as_ref() else {
+        return true;
+    };
+    ws.head_commit
+        .as_deref()
+        .is_none_or(|h| h == ws.base_commit.as_str())
+}
+
+fn current_quota_failover_count(request_id: &str) -> u8 {
+    let Some((_, tail)) = request_id.rsplit_once("-qfb") else {
+        return 0;
+    };
+    tail.parse::<u8>().unwrap_or(0)
+}
+
+fn next_quota_failover_request_id(request_id: &str, attempt: u8) -> String {
+    let base = match request_id.rsplit_once("-qfb") {
+        Some((prefix, tail)) if tail.parse::<u8>().is_ok() => prefix,
+        _ => request_id,
+    };
+    let suffix = format!("-qfb{attempt}");
+    if base.len() + suffix.len() <= 128 {
+        return format!("{base}{suffix}");
+    }
+    let keep = 128usize.saturating_sub(suffix.len());
+    let boundary = base.floor_char_boundary(keep);
+    format!("{}{suffix}", &base[..boundary])
+}
+
+/// Si une etape simple en mode flexible (`tier` sans `pin` ni fournisseur/modele fige)
+/// echoue sur quota epuise (`usage_limit`) sans avoir produit de commit, la replace en
+/// `waiting_dependencies` (au plus 2 fois) avec un nouveau `request_id` afin que le
+/// routeur choisisse un autre fournisseur sain de la meme classe.
+fn try_schedule_flex_step_quota_failover(
+    step: &mut NativeGraphStepRecord,
+    task: &crate::delegation::Task,
+) -> bool {
+    if !is_quota_exhausted_verifier_failure(task.error.as_deref())
+        || !is_flex_tier_step(&step.delegation)
+        || !task_produced_no_commit(task)
+    {
+        return false;
+    }
+    let base_req = if step.delegation.request_id.trim().is_empty() {
+        step.step_id.as_str()
+    } else {
+        step.delegation.request_id.as_str()
+    };
+    let count = current_quota_failover_count(base_req);
+    if count >= MAX_STEP_QUOTA_FAILOVERS {
+        return false;
+    }
+    let next_attempt = count.saturating_add(1);
+    step.delegation.request_id = next_quota_failover_request_id(base_req, next_attempt);
+    step.task_id = None;
+    step.error = None;
+    step.error_detail = None;
+    step.factual_summary = None;
+    step.finished_at = None;
+    step.state = "waiting_dependencies".into();
+    true
+}
+
 fn enrich_step_terminal_error(
     task: &crate::delegation::Task,
     fallback: impl FnOnce() -> String,
@@ -6797,13 +6880,17 @@ fn sync_steps_from_tasks(
                 changed = true;
             }
             "failed" if terminal_workspace_report_ready_or_expired(&task, now) => {
-                graph.steps[idx].state = "failed".into();
-                graph.steps[idx].finished_at = Some(now);
-                graph.steps[idx].error =
-                    Some(enrich_step_terminal_error(&task, || "task_failed".into()));
-                graph.steps[idx].factual_summary =
-                    Some(super::native_delegation::factual_summary(&task, None));
-                changed = true;
+                if try_schedule_flex_step_quota_failover(&mut graph.steps[idx], &task) {
+                    changed = true;
+                } else {
+                    graph.steps[idx].state = "failed".into();
+                    graph.steps[idx].finished_at = Some(now);
+                    graph.steps[idx].error =
+                        Some(enrich_step_terminal_error(&task, || "task_failed".into()));
+                    graph.steps[idx].factual_summary =
+                        Some(super::native_delegation::factual_summary(&task, None));
+                    changed = true;
+                }
             }
             "cancelled" if terminal_workspace_report_ready_or_expired(&task, now) => {
                 graph.steps[idx].state = "cancelled".into();
@@ -17982,5 +18069,96 @@ mod tests {
         assert!(msg.contains("merge_from_steps: ['map_lots']"), "{msg}");
         assert!(msg.contains("git_join_only: true"), "{msg}");
         assert!(!msg.contains('\u{2014}') && !msg.contains('\u{2013}'), "{msg}");
+    }
+
+    #[test]
+    fn incident470_flex_tier_step_retries_on_usage_limit_and_pinned_step_never_substitutes() {
+        let mut flex_step = NativeGraphStepRecord {
+            step_id: "v1_1_observatoire".into(),
+            depends_on: Vec::new(),
+            base_from_step: None,
+            origin_base_commit: None,
+            when: GraphStepCondition::default(),
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            model_tier: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: {
+                let mut d = sample_auto("Implémenter v1_1");
+                d.request_id = "graph-suprematie:v1_1".into();
+                d.tier = Some(bridget_transport::protocol::CapabilityClass::A);
+                d.engine = None;
+                d.agent_type = None;
+                d.model = None;
+                d.pin = None;
+                d
+            },
+            convergence: None,
+            convergence_state: None,
+            map: None,
+            map_state: None,
+            state: "running".into(),
+            task_id: Some("d0eb5ab7".into()),
+            error: None,
+            error_detail: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(1_796_722_645),
+            finished_at: None,
+        };
+        let mut failed_task = crate::delegation::lineage_test_task(
+            "d0eb5ab7",
+            "owner-parix",
+            "inst-owner",
+            "inst-owner",
+            "child-d0eb5ab7",
+            None,
+            "failed",
+            1_796_722_653,
+        );
+        failed_task.error = Some(r#"{"code":"usage_limit","limit_reset_at":1796724781}"#.into());
+
+        // 1er echec usage_limit sur etape flexible tier A sans commit -> bascule auto (-qfb1).
+        assert!(try_schedule_flex_step_quota_failover(
+            &mut flex_step,
+            &failed_task
+        ));
+        assert_eq!(flex_step.state, "waiting_dependencies");
+        assert_eq!(flex_step.task_id, None);
+        assert_eq!(flex_step.delegation.request_id, "graph-suprematie:v1_1-qfb1");
+
+        // 2e echec -> bascule auto (-qfb2).
+        flex_step.state = "running".into();
+        flex_step.task_id = Some("second-tid".into());
+        assert!(try_schedule_flex_step_quota_failover(
+            &mut flex_step,
+            &failed_task
+        ));
+        assert_eq!(flex_step.delegation.request_id, "graph-suprematie:v1_1-qfb2");
+
+        // 3e echec -> borne atteinte (MAX_STEP_QUOTA_FAILOVERS = 2), pas de boucle infinie.
+        flex_step.state = "running".into();
+        flex_step.task_id = Some("third-tid".into());
+        assert!(!try_schedule_flex_step_quota_failover(
+            &mut flex_step,
+            &failed_task
+        ));
+
+        // Etape avec moteur/modele epingle -> aucune substitution silencieuse.
+        let mut pinned_step = flex_step.clone();
+        pinned_step.delegation.request_id = "graph-suprematie:pinned".into();
+        pinned_step.delegation.model = Some("gpt-6.2-sol".into());
+        assert!(!try_schedule_flex_step_quota_failover(
+            &mut pinned_step,
+            &failed_task
+        ));
     }
 }

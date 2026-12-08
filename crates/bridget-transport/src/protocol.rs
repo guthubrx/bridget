@@ -6298,6 +6298,11 @@ pub enum WrapperToDaemon {
     UserInput {
         request: serde_json::Value,
     },
+    /// Remontee atomique des sondes locales `usage-quotas.json` d'une machine distante
+    /// vers le maitre via le socket federe `bridget.sock` (0 jeton LLM, sans alias SSH).
+    UsageQuotaCacheMerge {
+        payload_json: String,
+    },
     NativeDelegation {
         request: NativeDelegationRequest,
     },

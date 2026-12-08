@@ -3342,6 +3342,51 @@ pub(super) fn on_display_name_resolve(
     Some(DaemonToWrapper::DisplayNameResolved { outcome })
 }
 
+pub(super) fn on_usage_quota_cache_merge(
+    payload_json: String,
+    conn_id: &str,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Option<DaemonToWrapper> {
+    let (host, cache_path) = {
+        let st = state.lock().recover_poison();
+        if st.connection_roles.get(conn_id) != Some(&ConnectionRole::Client) {
+            return Some(DaemonToWrapper::Nack {
+                id: "usage-merge".into(),
+                reason: "client_role_required".into(),
+            });
+        }
+        if st.peer_uids.get(conn_id).copied() != Some(bridget_transport::fsutil::effective_uid()) {
+            return Some(DaemonToWrapper::Nack {
+                id: "usage-merge".into(),
+                reason: "peer_uid_mismatch".into(),
+            });
+        }
+        let cache_path = st
+            .registry
+            .source()
+            .parent()
+            .map(|dir| dir.join("usage-quotas.json"))
+            .or_else(|| crate::usage_quotas::cache_path().ok());
+        (st.host.clone(), cache_path)
+    };
+    let Some(path) = cache_path else {
+        return Some(DaemonToWrapper::Nack {
+            id: "usage-merge".into(),
+            reason: "usage_cache_path_unavailable".into(),
+        });
+    };
+    match crate::usage_quotas::merge_remote_entries_from_json(&path, &payload_json, &host) {
+        Ok(merged) => Some(DaemonToWrapper::Ack {
+            id: format!("usage-merge:{merged}"),
+            project_warnings: Vec::new(),
+        }),
+        Err(reason) => Some(DaemonToWrapper::Nack {
+            id: "usage-merge".into(),
+            reason,
+        }),
+    }
+}
+
 pub(super) fn on_directory_scoped(
     scope: bridget_transport::protocol::CommunicationDirectoryScope,
     conn_id: &str,
@@ -3623,6 +3668,7 @@ pub(super) fn service_refusal(
                 | WrapperToDaemon::ChildRequestAnswered { .. }
                 | WrapperToDaemon::ChildRequestClosed { .. }
                 | WrapperToDaemon::UserInput { .. }
+                | WrapperToDaemon::UsageQuotaCacheMerge { .. }
                 | WrapperToDaemon::NativeDelegation { .. }
                 | WrapperToDaemon::NativeDelegationT3 { .. }
                 | WrapperToDaemon::RequestWait { .. }
@@ -3769,7 +3815,8 @@ pub(super) fn client_refusal(
             Some(ClientRefusal::CapabilityNotNegotiated)
         }
         Some(ConnectionRole::Client) => match &msg {
-                WrapperToDaemon::UserInput { .. } => None,
+                WrapperToDaemon::UserInput { .. }
+                | WrapperToDaemon::UsageQuotaCacheMerge { .. } => None,
                 WrapperToDaemon::AgentTracking { .. } | WrapperToDaemon::Specialists { .. } | WrapperToDaemon::MobileAdministration { .. } | WrapperToDaemon::MobileOperation { .. } => Some(ClientRefusal::MessageOutsideClientRole),
                 WrapperToDaemon::WorkerHello { .. }
                 | WrapperToDaemon::WorkerHelloWithCapabilities { .. }

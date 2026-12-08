@@ -189,6 +189,31 @@ pub(crate) fn directory_request(
     }
 }
 
+/// Pousse les entrees locales `usage-quotas.json` vers le maitre via le socket federe
+/// `bridget.sock` en une requete courte (`ConnectionRole::Client`), sans alias SSH.
+pub(crate) fn push_usage_quota_cache(
+    socket: &Path,
+    payload_json: String,
+) -> Result<String, ClientError> {
+    let mut connection = DaemonConnection::connect(socket)?;
+    match connection.exchange(&WrapperToDaemon::RoleHandshake {
+        role: ConnectionRole::Client,
+    })? {
+        DaemonToWrapper::RoleAccepted {
+            role: ConnectionRole::Client,
+        } => {}
+        other => return unexpected_response(other),
+    }
+    match connection.exchange(&WrapperToDaemon::UsageQuotaCacheMerge { payload_json })? {
+        DaemonToWrapper::Ack { id, .. } => Ok(id),
+        DaemonToWrapper::Nack { reason, .. } => Err(ClientError::Technical {
+            code: "usage_quota_merge_rejected",
+            message: reason,
+        }),
+        other => unexpected_response(other),
+    }
+}
+
 pub(crate) fn observation_request(
     identity: &str,
     instance_id: &str,

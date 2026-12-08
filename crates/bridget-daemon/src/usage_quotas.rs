@@ -967,7 +967,7 @@ fn state_root_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".cache").join("bridget-core"))
 }
 
-fn cache_path() -> Result<PathBuf, String> {
+pub(crate) fn cache_path() -> Result<PathBuf, String> {
     Ok(state_root_dir()?.join("usage-quotas.json"))
 }
 
@@ -1521,6 +1521,20 @@ fn merge_remote_entries_into_cache_file(
         save_cache_to(path, &current)?;
     }
     Ok(merged)
+}
+
+pub(crate) fn merge_remote_entries_from_json(
+    path: &Path,
+    payload_json: &str,
+    local_machine: &str,
+) -> Result<usize, String> {
+    const MAX_MERGE_BYTES: usize = 2 * 1024 * 1024;
+    if payload_json.len() > MAX_MERGE_BYTES {
+        return Err("charge usage-quotas trop volumineuse (> 2 Mio)".to_string());
+    }
+    let incoming: UsageCacheFile = serde_json::from_str(payload_json)
+        .map_err(|e| format!("JSON usage-quotas invalide : {e}"))?;
+    merge_remote_entries_into_cache_file(path, &incoming, local_machine)
 }
 
 /// Sauvegarde `cache` en fusionnant d'abord toute mise a jour concurrente plus recente
@@ -3735,8 +3749,10 @@ fn fetch_remote_cache_if_useful(
 }
 
 /// Pousse les entrees locales fraiches de cette machine (ex. `monordinateur`, `macbook-m1`)
-/// vers le cache `usage-quotas.json` du maitre `cartae` via `bridget usage --merge-stdin`.
-/// Borne strictement a 4 secondes et silencieux en cas d'indisponibilite reseau.
+/// vers le cache `usage-quotas.json` du maitre `cartae`.
+/// 1) Passe d'abord par le socket natif federe `bridget.sock` (fonctionne sur toutes les
+///    machines enrolees, meme sans alias `Host cartae` dans `~/.ssh/config`, ~10 ms).
+/// 2) En repli best-effort (ex. maitre ancien pendant un rollback), tente `ssh cartae`.
 fn push_local_cache_to_master_if_useful(
     local_machine: &str,
     machines: &[String],
@@ -3762,9 +3778,16 @@ fn push_local_cache_to_master_if_useful(
     if subset.entries.is_empty() {
         return;
     }
-    let Ok(payload) = serde_json::to_vec(&subset) else {
+    let Ok(payload_str) = serde_json::to_string(&subset) else {
         return;
     };
+    if let Ok(ns) = crate::environment::Namespace::from_environment()
+        && crate::communication::client::push_usage_quota_cache(&ns.socket, payload_str.clone())
+            .is_ok()
+    {
+        return;
+    }
+    let payload = payload_str.as_bytes();
     let Ok(mut child) = Command::new("ssh")
         .args([
             "-o",
@@ -3782,7 +3805,7 @@ fn push_local_cache_to_master_if_useful(
         return;
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload);
+        let _ = stdin.write_all(payload);
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
     loop {
