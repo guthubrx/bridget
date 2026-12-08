@@ -1326,3 +1326,71 @@ fn native160_limits_hold_filtre_chaque_fenetre_avant_agregation() {
         "hors hold, aucune borne de cinq secondes ajoutée à157"
     );
 }
+
+#[test]
+fn spec477_fable_overage_rejection_blocks_only_fable_not_opus_or_sonnet() {
+    let mut limits = ProviderLimits::default();
+    let now = 1_796_734_000_i64;
+    limits.record_scoped(
+        "claude",
+        "inst-fable-1",
+        RateLimitFact {
+            credits: None,
+            window: "seven_day_overage_included".into(),
+            status: "rejected".into(),
+            resets_at: Some(now + 400_000),
+            used_percent: Some(100),
+        },
+        RateLimitSource::ClaudeStreamJson,
+        now - 10,
+    );
+    limits.bind_routing_instance(
+        "claude-cartae",
+        "claude",
+        "inst-fable-1",
+        "dig-1",
+        1,
+        "scope-1",
+    );
+    let live = std::collections::HashSet::from(["inst-fable-1".to_string()]);
+
+    let q_fable = limits
+        .quota_for_model("claude", Some("claude-fable-5-2"), now)
+        .expect("quota Fable présent");
+    assert!(q_fable.launch_blocked && q_fable.exhausted);
+
+    assert!(
+        limits
+            .quota_for_model("claude", Some("claude-opus-5-5"), now)
+            .is_none(),
+        "Opus ne doit pas être bloqué en mémoire par seven_day_overage_included"
+    );
+    assert!(
+        limits
+            .routing_quota_for_model(
+                "claude-cartae",
+                "dig-1",
+                1,
+                "scope-1",
+                &live,
+                Some("claude-sonnet-5-5"),
+                now,
+                30,
+            )
+            .is_none(),
+        "Sonnet ne doit pas être bloqué par routing_quota_for_model sur un rejet Fable"
+    );
+    let rq_fable = limits
+        .routing_quota_for_model(
+            "claude-cartae",
+            "dig-1",
+            1,
+            "scope-1",
+            &live,
+            Some("claude-fable-5-2"),
+            now,
+            30,
+        )
+        .expect("routing_quota Fable bloqué");
+    assert!(rq_fable.launch_blocked);
+}

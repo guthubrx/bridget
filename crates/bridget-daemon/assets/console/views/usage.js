@@ -357,15 +357,17 @@ function shortAccountHandle(label) {
 }
 
 function trajDisplayName(t) {
+  const wLow = `${t.window || ""} ${t.pool || ""}`.toLowerCase();
   const eng = t.engine === "antigravity"
-    ? (String(t.window || "").toLowerCase().includes("gemini") ? "Gemini" : "AG Claude/GPT")
-    : (t.engine === "claude" ? "Claude" : (t.engine === "codex" ? "Codex" : t.engine));
+    ? (wLow.includes("gemini") ? "Gemini" : "AG Claude/GPT")
+    : (t.engine === "claude" ? (wLow.includes("fable") || wLow.includes("overage_included") ? "Claude Fable" : "Claude") : (t.engine === "codex" ? "Codex" : t.engine));
   return `${eng} · ${shortAccountHandle(t.account_label)}`;
 }
 
 function trajPoolTag(t) {
+  const w = `${t.window || ""} ${t.pool || ""} ${t.window_label || ""}`.toLowerCase();
+  if (t.engine === "claude") return (w.includes("fable") || w.includes("overage_included")) ? "Fable (50 %)" : "Global 7j";
   if (t.engine !== "antigravity") return "";
-  const w = `${t.window || ""} ${t.window_label || ""}`.toLowerCase();
   if (w.includes("gemini")) return "Gemini";
   if (w.includes("3p") || w.includes("claude") || w.includes("gpt")) return "Claude/GPT";
   return t.window_label || "";
