@@ -109,6 +109,7 @@ mod fleet_add;
 mod fleet_remove;
 mod console_login;
 mod console_ui;
+mod macos_agy_vault;
 mod provider_accounts;
 mod updates;
 pub(crate) mod usage_quotas;

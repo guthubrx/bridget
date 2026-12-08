@@ -566,7 +566,18 @@ pub(crate) fn run(args: &[String]) {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("switch" | "prepare-slot" | "arbitrage-get" | "arbitrage-set" | "tier-set" | "model-stats" | "profile-set")
+        Some(
+            "switch"
+                | "prepare-slot"
+                | "arbitrage-get"
+                | "arbitrage-set"
+                | "tier-set"
+                | "model-stats"
+                | "profile-set"
+                | "vault-list"
+                | "vault-save"
+                | "vault-switch"
+        )
     ) {
         match execute_fleet_subcommand(args) {
             Ok(view) => println!("{view}"),
@@ -1247,6 +1258,8 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
     let mut monthly_price: Option<u32> = None;
     let mut currency = String::new();
     let mut reset_url = String::new();
+    let mut email = String::new();
+    let mut force = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1260,10 +1273,14 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                 create_dir = true;
                 i += 1;
             }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
             k @ ("--registry" | "--path" | "--engine" | "--machines" | "--targets" | "--slot"
             | "--from" | "--machine" | "--profile-dir" | "--mode" | "--pinned" | "--relay"
             | "--model" | "--tier" | "--account" | "--plan" | "--price" | "--currency"
-            | "--reset-url") => {
+            | "--reset-url" | "--email") => {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| format!("argument manquant pour {k}"))?
@@ -1314,6 +1331,7 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                     }
                     "--currency" => currency = val,
                     "--reset-url" => reset_url = val,
+                    "--email" => email = val,
                     _ => {}
                 }
                 i += 2;
@@ -1468,6 +1486,17 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                 "key": key,
                 "profile": meta,
             }))
+        }
+        "vault-list" => crate::macos_agy_vault::vault_list(),
+        "vault-save" => {
+            let opt = (!email.trim().is_empty()).then_some(email.as_str());
+            crate::macos_agy_vault::vault_save(opt)
+        }
+        "vault-switch" => {
+            if email.trim().is_empty() {
+                return Err("--email requis".to_string());
+            }
+            crate::macos_agy_vault::vault_switch(&email, force)
         }
         _ => Err(format!("sous-commande inconnue : {sub}")),
     }

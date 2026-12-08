@@ -1881,24 +1881,79 @@ async function handleManageUsageAccount(sub) {
   if (!state.data) await loadStatus();
   const conns = (state.data && state.data.connections) || [];
   const cids = new Set(sub.connection_ids || []);
-  const hosts = new Set((sub.machines && sub.machines.length) ? sub.machines : [sub.machine_id]);
-  const exactMatches = conns.filter((c) => {
+  const rawHosts = (sub.machines && sub.machines.length)
+    ? sub.machines
+    : (sub.machine_id ? [sub.machine_id] : []);
+  const realHosts = rawHosts.filter((m) => m && m !== "Hors session active" && m !== "Offline");
+  const hosts = new Set(realHosts);
+  const emailLocal = String(sub.account_email || sub.account_label || "")
+    .toLowerCase()
+    .split("@")[0]
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length >= 4);
+
+  let exactMatches = conns.filter((c) => {
     const cidHit = cids.has(c.connection_id) || (c.covered_connections || []).some((cc) => cids.has(cc));
-    return hosts.has(c.machine_id) && cidHit;
+    if (!cidHit) return false;
+    return hosts.size === 0 || hosts.has(c.machine_id);
   });
+  if (exactMatches.length === 0 && hosts.size === 0 && emailLocal.length > 0) {
+    // Compte hors session (remembered_account) : associer en priorite les emplacements
+    // isoles dont l'identifiant correspond au compte (ex. antigravity-marguerite-cartae),
+    // en privilegiant Linux (cartae) ou les profils cohabitent en parallele.
+    exactMatches = conns.filter((c) => {
+      if (c.engine !== sub.engine) return false;
+      const cidLow = String(c.connection_id || "").toLowerCase();
+      return emailLocal.some((tok) => cidLow.includes(tok));
+    });
+    if (sub.engine === "antigravity") {
+      const linuxFirst = exactMatches.filter((c) => c.machine_id === "cartae");
+      if (linuxFirst.length > 0) exactMatches = linuxFirst;
+    }
+  }
   const exactIds = new Set(exactMatches.map((c) => `${c.machine_id}:${c.connection_id}`));
   const otherMatches = conns.filter((c) =>
-    hosts.has(c.machine_id) && c.engine === sub.engine && !exactIds.has(`${c.machine_id}:${c.connection_id}`)
+    (hosts.size === 0 || hosts.has(c.machine_id))
+    && c.engine === sub.engine
+    && !exactIds.has(`${c.machine_id}:${c.connection_id}`)
   );
   const primaryList = exactMatches.length ? exactMatches : otherMatches;
   const extraList = exactMatches.length ? otherMatches : [];
   const allList = [...primaryList, ...extraList];
   const logoutFirst = sub.logged_in !== false;
   if (allList.length === 0) {
-    selectView("all");
+    handleOpenPrepareFleetModal(sub.engine || "antigravity");
     return;
   }
-  if (primaryList.length === 1 && extraList.length === 0) {
+  // Pour Antigravity, interroger le coffre du Trousseau macOS pour proposer
+  // la bascule instantanee sans navigateur sur les Mac qui possedent deja ce compte.
+  let macVaultEntries = [];
+  if (sub.engine === "antigravity") {
+    try {
+      const vData = await apiRequest("/api/accounts/macos-vault");
+      const targetEmail = String(sub.account_email || sub.account_label || "").trim().toLowerCase();
+      if (vData && Array.isArray(vData.machines)) {
+        macVaultEntries = vData.machines
+          .filter((m) => m && m.supported)
+          .map((m) => {
+            const saved = Array.isArray(m.accounts) ? m.accounts.map((a) => String(a).toLowerCase()) : [];
+            const active = String(m.active_email || "").toLowerCase();
+            return {
+              machine_id: m.machine_id,
+              has_account: Boolean(targetEmail && saved.includes(targetEmail)),
+              is_active: Boolean(targetEmail && active === targetEmail),
+              busy: Boolean(m.busy),
+              accounts: m.accounts || [],
+              active_email: m.active_email || "",
+            };
+          });
+      }
+    } catch (_) {
+      macVaultEntries = [];
+    }
+  }
+  const instantVaultTargets = macVaultEntries.filter((m) => m.has_account && !m.is_active);
+  if (primaryList.length === 1 && extraList.length === 0 && instantVaultTargets.length === 0) {
     handleLogin(primaryList[0], logoutFirst, false);
     return;
   }
@@ -1918,12 +1973,21 @@ async function handleManageUsageAccount(sub) {
   const primaryHtml = primaryList.map((c, idx) => renderPickRow(c, idx, true)).join("");
   const extraHtml = extraList.length
     ? `<details class="pick-conn-extra">
-        <summary>Autres profils ${esc(sub.engine)} sur ces machines (${extraList.length} · autre compte)</summary>
+        <summary>Autres profils ${esc(sub.engine)} disponibles (${extraList.length})</summary>
         <div class="pick-conn-list u-mt-8">${extraList.map((c, idx) => renderPickRow(c, primaryList.length + idx, false)).join("")}</div>
       </details>`
     : "";
+  const vaultHtml = instantVaultTargets.length
+    ? `<div class="u-mt-8 u-mb-10-0">
+        <p class="row-sub u-mb-6"><strong>Bascule instantanée Trousseau macOS</strong> (sans repasser par Google) :</p>
+        <div class="u-flex-row-wrap-5">${instantVaultTargets.map((m) => `<button class="btn sm" type="button" data-vault-switch-mac="${esc(m.machine_id)}" ${m.busy ? "disabled" : ""} title="${m.busy ? "Une tâche Antigravity est en cours sur ce Mac" : "Restaurer ce compte depuis le Trousseau macOS"}">${m.busy ? `${esc(m.machine_id)} (occupé)` : `Basculer ${esc(m.machine_id)}`}</button>`).join("")}</div>
+      </div>`
+    : "";
   const verb = logoutFirst ? "Changer" : "Connecter";
-  const body = `<p class="row-sub u-mb-10-0">Cochez les machines à modifier : Bridget enchaîne la reconnexion l'une après l'autre dans une seule fenêtre.</p>
+  const offlineNote = hosts.size === 0
+    ? `<p class="row-sub u-mb-8">Ce compte est actuellement hors session. Choisissez l'emplacement où le reconnecter (sur <strong>cartae</strong>, les comptes Antigravity cohabitent en parallèle sans réauthentification).</p>`
+    : `<p class="row-sub u-mb-10-0">Cochez les machines à modifier : Bridget enchaîne la reconnexion l'une après l'autre dans une seule fenêtre.</p>`;
+  const body = `${offlineNote}${vaultHtml}
     <div class="u-flex-end-mb8">
       <button class="btn sm" type="button" id="pickConnToggleAll">Tout décocher</button>
     </div>
@@ -1946,6 +2010,28 @@ async function handleManageUsageAccount(sub) {
       },
     },
   ]);
+  for (const vb of document.querySelectorAll("[data-vault-switch-mac]")) {
+    vb.onclick = async () => {
+      const mac = vb.getAttribute("data-vault-switch-mac");
+      const targetEmail = String(sub.account_email || sub.account_label || "").trim();
+      if (!mac || !targetEmail) return;
+      vb.disabled = true;
+      vb.textContent = `Bascule ${mac}...`;
+      try {
+        await apiRequest("/api/accounts/macos-vault/switch", {
+          method: "POST",
+          body: JSON.stringify({ machine_id: mac, email: targetEmail }),
+        });
+        closeModal();
+        showFeedback("ok", "✓", `${mac} basculé sur ${targetEmail} via le Trousseau macOS (sans reconnexion).`);
+        await Promise.all([loadStatus(), loadUsage(true, true)]);
+      } catch (e) {
+        vb.disabled = false;
+        vb.textContent = `Basculer ${mac}`;
+        showFeedback("err", "✕", `Bascule Trousseau (${mac}) : ${e.message}`);
+      }
+    };
+  }
   const syncControls = () => {
     const boxes = Array.from(document.querySelectorAll("input[data-pick-conn]"));
     const checkedCount = boxes.filter((b) => b.checked).length;

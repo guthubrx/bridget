@@ -3717,6 +3717,252 @@ pub(crate) async fn route_api_accounts_profile_set(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct MacosVaultSwitchRequest {
+    pub machine_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct MacosVaultSaveRequest {
+    pub machine_id: String,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+/// Verifie en lecture seule dans `bridget.db` si une delegation Antigravity non terminale
+/// est actuellement assignee a `machine_id`.
+fn active_master_antigravity_task_on_machine(machine_id: &str) -> Option<String> {
+    let db_path = Path::new("/home/moi/.cache/bridget-core/bridget.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(400));
+    let mut stmt = conn
+        .prepare(
+            "SELECT task_id, json_extract(payload, '$.state'), \
+             COALESCE(json_extract(payload, '$.remote_placement.machine_id'), ''), \
+             COALESCE(json_extract(payload, '$.definition.protocol'), ''), \
+             COALESCE(json_extract(payload, '$.definition.command'), ''), \
+             COALESCE(json_extract(payload, '$.request.agent_type'), '') \
+             FROM native_delegations \
+             WHERE json_extract(payload, '$.state') NOT IN \
+               ('completed','failed','cancelled','canceled','timed_out','timeout','done','aborted') \
+             LIMIT 128",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, String>(3).unwrap_or_default(),
+                r.get::<_, String>(4).unwrap_or_default(),
+                r.get::<_, String>(5).unwrap_or_default(),
+            ))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        let (task_id, state, target_host, proto, cmd, agent_type) = row;
+        if target_host != machine_id {
+            continue;
+        }
+        let is_agy = proto.eq_ignore_ascii_case("acp")
+            || agent_type.to_ascii_lowercase().contains("antigravity")
+            || cmd.ends_with("/agy")
+            || cmd == "agy";
+        if is_agy {
+            return Some(format!(
+                "delegation Antigravity active ({task_id}, etat {state}) sur {machine_id}"
+            ));
+        }
+    }
+    None
+}
+
+pub(crate) async fn route_api_accounts_macos_vault_get(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let reg_override = state.registry_override_ref();
+    let res = tokio::task::spawn_blocking(move || -> Value {
+        let local_machine = crate::accounts_connect::local_machine_name();
+        let (_, known_machines, targets) =
+            crate::accounts_connect::load_fleet_connections_with_machines(reg_override.as_deref())
+                .unwrap_or_else(|_| (local_machine.clone(), Vec::new(), Vec::new()));
+        let mut candidates: Vec<String> = targets
+            .iter()
+            .filter(|t| t.engine == "antigravity" && t.machine_id != FEDERATION_MASTER)
+            .map(|t| t.machine_id.clone())
+            .collect();
+        if candidates.is_empty() {
+            candidates = known_machines
+                .into_iter()
+                .filter(|m| m != FEDERATION_MASTER)
+                .collect();
+        }
+        candidates.sort();
+        candidates.dedup();
+        let handles: Vec<_> = candidates
+            .into_iter()
+            .filter(|m| valid_machine_id(m))
+            .map(|host| {
+                let lm = local_machine.clone();
+                std::thread::spawn(move || {
+                    let master_busy = active_master_antigravity_task_on_machine(&host);
+                    match run_bridget_accounts_on_host(&host, &lm, &["vault-list".to_string()]) {
+                        Ok(mut val) => {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("machine_id".into(), json!(host));
+                                obj.insert("reachable".into(), json!(true));
+                                if let Some(reason) = master_busy {
+                                    obj.insert("busy".into(), json!(true));
+                                    obj.insert("busy_reason".into(), json!(reason));
+                                }
+                            }
+                            val
+                        }
+                        Err(_) => json!({
+                            "machine_id": host,
+                            "supported": false,
+                            "reachable": false,
+                            "accounts": [],
+                            "active_email": null,
+                            "busy": master_busy.is_some(),
+                            "busy_reason": master_busy,
+                        }),
+                    }
+                })
+            })
+            .collect();
+        let mut machines = Vec::new();
+        for h in handles {
+            if let Ok(item) = h.join() {
+                machines.push(item);
+            }
+        }
+        json!({ "machines": machines })
+    })
+    .await;
+    match res {
+        Ok(val) => json_with_headers(StatusCode::OK, val),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "macos_vault_interrupted",
+            &e.to_string(),
+            "Lecture du coffre macOS interrompue",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_accounts_macos_vault_switch(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MacosVaultSwitchRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, &'static str, String)> {
+        let host = req.machine_id.trim().to_string();
+        if !valid_machine_id(&host) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_machine_id",
+                format!("Identifiant machine invalide : {host}"),
+            ));
+        }
+        let email = crate::macos_agy_vault::validate_email(&req.email).map_err(|e| {
+            (StatusCode::BAD_REQUEST, "invalid_email", e)
+        })?;
+        if !req.force
+            && let Some(reason) = active_master_antigravity_task_on_machine(&host)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "macos_vault_busy",
+                format!("Bascule refusee : {reason}"),
+            ));
+        }
+        let local_machine = crate::accounts_connect::local_machine_name();
+        let mut args = vec!["vault-switch".to_string(), "--email".to_string(), email];
+        if req.force {
+            args.push("--force".to_string());
+        }
+        run_bridget_accounts_on_host(&host, &local_machine, &args).map_err(|e| {
+            if e.contains("macos_vault_busy") {
+                (StatusCode::CONFLICT, "macos_vault_busy", e)
+            } else {
+                (StatusCode::BAD_REQUEST, "macos_vault_switch_failed", e)
+            }
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err((status, code, msg))) => {
+            error_response(status, code, &msg, &format!("Bascule refusée : {msg}"))
+        }
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "macos_vault_switch_interrupted",
+            &e.to_string(),
+            "Bascule Trousseau interrompue",
+        ),
+    }
+}
+
+pub(crate) async fn route_api_accounts_macos_vault_save(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MacosVaultSaveRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let host = req.machine_id.trim().to_string();
+        if !valid_machine_id(&host) {
+            return Err(format!("Identifiant machine invalide : {host}"));
+        }
+        let mut args = vec!["vault-save".to_string()];
+        if let Some(raw_email) = req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let valid = crate::macos_agy_vault::validate_email(raw_email)?;
+            args.push("--email".to_string());
+            args.push(valid);
+        }
+        let local_machine = crate::accounts_connect::local_machine_name();
+        run_bridget_accounts_on_host(&host, &local_machine, &args)
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "macos_vault_save_failed",
+            &e,
+            &format!("Sauvegarde refusée : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "macos_vault_save_interrupted",
+            &e.to_string(),
+            "Sauvegarde Trousseau interrompue",
+        ),
+    }
+}
+
 // =========================================================================
 // Spec 322 : Enrôlement unifié de serveur, coffre éphémère & reload à chaud
 // =========================================================================
