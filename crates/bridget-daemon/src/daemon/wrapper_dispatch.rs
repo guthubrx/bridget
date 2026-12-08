@@ -891,6 +891,13 @@ pub(super) fn on_register(
     {
         presence.queue_fallback = queue_fallback;
     }
+    if let DaemonToWrapper::Registered {
+        agent_id: final_agent_id,
+        ..
+    } = &response
+    {
+        st.hot_reload_grace_sessions.remove(final_agent_id);
+    }
     if let (
         Some(instance_id),
         DaemonToWrapper::Registered {

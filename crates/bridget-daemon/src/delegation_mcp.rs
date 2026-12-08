@@ -90,6 +90,59 @@ fn pre_dispatch_reference(args: &Value) -> String {
         .unwrap_or_else(|| "les identifiants des tâches de cet appel".into())
 }
 
+fn extract_wait_timeout_from_message(msg: &WrapperToDaemon) -> Option<u64> {
+    match msg {
+        WrapperToDaemon::NativeDelegation {
+            request: NativeDelegationRequest::Wait { wait_timeout, .. },
+        }
+        | WrapperToDaemon::NativeDelegationT3 {
+            request: NativeDelegationRequest::Wait { wait_timeout, .. },
+            ..
+        } => Some(wait_timeout.unwrap_or(WAIT_TIMEOUT_DEFAULT_SECS)),
+        _ => None,
+    }
+}
+
+fn with_remaining_wait_timeout(msg: &WrapperToDaemon, remaining_secs: u64) -> WrapperToDaemon {
+    let mut cloned = msg.clone();
+    match &mut cloned {
+        WrapperToDaemon::NativeDelegation {
+            request: NativeDelegationRequest::Wait { wait_timeout, .. },
+        }
+        | WrapperToDaemon::NativeDelegationT3 {
+            request: NativeDelegationRequest::Wait { wait_timeout, .. },
+            ..
+        } => {
+            *wait_timeout = Some(remaining_secs.max(1));
+        }
+        _ => {}
+    }
+    cloned
+}
+
+fn is_resumable_wait_disruption(response: &Result<DaemonToWrapper, ClientError>) -> bool {
+    match response {
+        Err(ClientError::Technical {
+            code: "daemon_unreachable" | "outcome_unknown",
+            ..
+        }) => true,
+        Ok(DaemonToWrapper::NativeDelegationResult { result }) => {
+            result["status"] == "refused"
+                && result["code"] == "permission_attestation_unavailable"
+                && matches!(
+                    result["detail"]["cause"].as_str(),
+                    Some(
+                        "origin_binding_unavailable"
+                            | "origin_worker_unavailable"
+                            | "origin_proof_unavailable"
+                            | "origin_proof_busy"
+                    )
+                )
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn format_auxiliary_identity_unproven(
     raw_message: &str,
     stage: Option<&str>,
@@ -2960,8 +3013,75 @@ fn execute_with_proof(
         // une coupure. Conserver cette incertitude sans les rejouer ici.
         connection.send_then_wait(&message)
     } else {
+        let wait_started = Instant::now();
+        let orig_wait_secs = extract_wait_timeout_from_message(&message);
         let mut response = connection.exchange(&message);
-        if matches!(&message, WrapperToDaemon::NativeDelegationT3 { .. }) {
+        if let Some(total_wait_secs) = orig_wait_secs {
+            // Reprise transparente de bridget_task_wait en cas de bascule a chaud en plein
+            // milieu d'une attente : on reconnecte et on attend exactement le temps restant.
+            #[cfg(not(test))]
+            const WAIT_RESUME_BACKOFFS: &[Duration] = &[
+                Duration::from_millis(800),
+                Duration::from_millis(1500),
+                Duration::from_millis(2500),
+                Duration::from_millis(3500),
+            ];
+            #[cfg(test)]
+            const WAIT_RESUME_BACKOFFS: &[Duration] = &[
+                Duration::from_millis(10),
+                Duration::from_millis(15),
+            ];
+            for delay in WAIT_RESUME_BACKOFFS {
+                if !is_resumable_wait_disruption(&response) {
+                    break;
+                }
+                let remaining =
+                    Duration::from_secs(total_wait_secs).saturating_sub(wait_started.elapsed());
+                if remaining < Duration::from_secs(2) {
+                    break;
+                }
+                crate::mcp::sleep_interruptible_mcp(*delay)?;
+                let remaining_after =
+                    Duration::from_secs(total_wait_secs).saturating_sub(wait_started.elapsed());
+                if remaining_after.as_secs() == 0 {
+                    break;
+                }
+                let mut retry_conn = match registered_connection(
+                    &identity.name,
+                    &identity.instance_id,
+                    socket,
+                ) {
+                    Ok(c) => c,
+                    Err(ClientError::Technical {
+                        code: "daemon_unreachable",
+                        ..
+                    }) => continue,
+                    Err(ClientError::Technical {
+                        code: "auxiliary_identity_unproven",
+                        message: ref msg,
+                    }) if msg.contains("primary_absent") || msg.contains("primary_not_live") => {
+                        continue;
+                    }
+                    Err(err) => {
+                        response = Err(pre_dispatch_failure(
+                            err,
+                            "raccordement de cette session",
+                            args,
+                        ));
+                        break;
+                    }
+                };
+                retry_conn.set_deadline(
+                    Instant::now()
+                        + crate::communication::client::DAEMON_BUDGET
+                        + attestation_budget
+                        + remaining_after,
+                );
+                let resumed_msg =
+                    with_remaining_wait_timeout(&message, remaining_after.as_secs().max(1));
+                response = retry_conn.exchange(&resumed_msg);
+            }
+        } else if matches!(&message, WrapperToDaemon::NativeDelegationT3 { .. }) {
             #[cfg(not(test))]
             const T3_READ_RELINK_BACKOFFS: &[Duration] = &[
                 Duration::from_millis(400),
@@ -4794,5 +4914,48 @@ mod workspace_text321_tests {
         }))
         .expect("base_from_step doit satisfaire la pre-validation worktree");
         assert_eq!(parsed.steps[1].base_from_step.as_deref(), Some("etape-1"));
+    }
+
+    #[test]
+    fn spec472_wait_resume_helpers_preserve_remaining_budget_and_filter_disruptions() {
+        let msg = WrapperToDaemon::NativeDelegation {
+            request: NativeDelegationRequest::Wait {
+                task_ids: vec!["t-1".into()],
+                wait_timeout: Some(120),
+            },
+        };
+        assert_eq!(extract_wait_timeout_from_message(&msg), Some(120));
+        let resumed = with_remaining_wait_timeout(&msg, 47);
+        assert_eq!(extract_wait_timeout_from_message(&resumed), Some(47));
+
+        let status_msg = WrapperToDaemon::NativeDelegation {
+            request: NativeDelegationRequest::Status {
+                task_id: "t-1".into(),
+            },
+        };
+        assert_eq!(extract_wait_timeout_from_message(&status_msg), None);
+
+        assert!(is_resumable_wait_disruption(&Err(ClientError::Technical {
+            code: "daemon_unreachable",
+            message: "socket fermee".into(),
+        })));
+        assert!(is_resumable_wait_disruption(&Err(ClientError::Technical {
+            code: "outcome_unknown",
+            message: "EOF".into(),
+        })));
+        assert!(is_resumable_wait_disruption(&Ok(
+            DaemonToWrapper::NativeDelegationResult {
+                result: json!({
+                    "status": "refused",
+                    "code": "permission_attestation_unavailable",
+                    "detail": {"cause": "origin_binding_unavailable"}
+                })
+            }
+        )));
+        assert!(!is_resumable_wait_disruption(&Ok(
+            DaemonToWrapper::NativeDelegationResult {
+                result: json!({"status": "working"})
+            }
+        )));
     }
 }
