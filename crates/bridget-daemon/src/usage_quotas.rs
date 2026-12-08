@@ -2626,6 +2626,34 @@ fn parse_antigravity_probe_output(raw: &str, now: i64) -> Result<AgyProbeResult,
     Ok(parsed)
 }
 
+fn build_antigravity_probe_cmd(command: &str, profile: &str) -> String {
+    let cmd_q = shell_single_quote(command);
+    if profile.is_empty() {
+        format!("{cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?")
+    } else {
+        let p_q = shell_single_quote(profile);
+        // Sur macOS (Darwin), `agy` accede toujours a `$HOME/Library/Keychains/login.keychain-db`
+        // via Security.framework : ne JAMAIS le lancer avec un `HOME` temporaire vide, sinon
+        // macOS affiche la boite de dialogue modale « Keychain Not Found ».
+        format!(
+            "if [ \"$(uname -s)\" = \"Darwin\" ]; then \
+               printf '{{\"status\":\"ISOLATED_KEYCHAIN_ONLY\"}}'; _rc=0; \
+             else \
+               _td=''; for _cand in {p_q}/antigravity-bridget {p_q}/antigravity-cli {p_q}; do \
+                if [ -r \"$_cand/antigravity-oauth-token\" ]; then _td=\"$_cand\"; break; fi; done; \
+               if [ -n \"$_td\" ]; then \
+                 _th=$(mktemp -d 2>/dev/null || echo \"/tmp/bridget-agy-home.$$\"); \
+                 mkdir -p \"$_th/.gemini\" && ln -s \"$_td\" \"$_th/.gemini/antigravity-cli\"; \
+                 HOME=\"$_th\" {cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?; \
+                 rm -rf \"$_th\"; \
+               else \
+                 printf '{{\"status\":\"ISOLATED_KEYCHAIN_ONLY\"}}'; _rc=0; \
+               fi; \
+             fi"
+        )
+    }
+}
+
 fn probe_antigravity_usage(
     command: &str,
     profile_dir: Option<&str>,
@@ -2634,32 +2662,15 @@ fn probe_antigravity_usage(
     now: i64,
 ) -> Result<AgyProbeResult, String> {
     let profile = profile_dir.filter(|s| !s.trim().is_empty()).unwrap_or("");
-    let cmd_q = shell_single_quote(command);
     // `agy -p /usage` ignore `ANTIGRAVITY_HOME` et lit toujours `$HOME/.gemini/antigravity-cli`.
     // Pour un profil isolé (`provider-accounts/<slot>/antigravity`) :
     // - Sur Linux, le jeton OAuth est dans `<profile>/antigravity-bridget/antigravity-oauth-token` :
     //   un `HOME` temporaire avec lien symbolique `.gemini/antigravity-cli` sonde le VRAI quota (0 jeton).
-    // - Sur macOS (trousseau sans fichier jeton), on ne retombe JAMAIS sur le compte par défaut
-    //   (cela attribuerait le quota du compte principal à l'email du compte isolé) ; on renvoie
+    // - Sur macOS (trousseau sans isolation disque), on ne lance JAMAIS `agy` sous un faux `HOME`
+    //   (cela déclenche le popup système « Keychain Not Found ») ; on renvoie immédiatement
     //   `ISOLATED_KEYCHAIN_ONLY` + l'email réel du profil afin que l'agrégation flotte le fusionne
     //   avec la sonde Linux du même compte Google.
-    let probe_cmd = if profile.is_empty() {
-        format!("{cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?")
-    } else {
-        let p_q = shell_single_quote(profile);
-        format!(
-            "_td=''; for _cand in {p_q}/antigravity-bridget {p_q}/antigravity-cli {p_q}; do \
-             if [ -r \"$_cand/antigravity-oauth-token\" ]; then _td=\"$_cand\"; break; fi; done; \
-             if [ -n \"$_td\" ]; then \
-               _th=$(mktemp -d 2>/dev/null || echo \"/tmp/bridget-agy-home.$$\"); \
-               mkdir -p \"$_th/.gemini\" && ln -s \"$_td\" \"$_th/.gemini/antigravity-cli\"; \
-               HOME=\"$_th\" {cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?; \
-               rm -rf \"$_th\"; \
-             else \
-               printf '{{\"status\":\"ISOLATED_KEYCHAIN_ONLY\"}}'; _rc=0; \
-             fi"
-        )
-    };
+    let probe_cmd = build_antigravity_probe_cmd(command, profile);
     // Un seul script local ou distant : la même lecture de l'email réel partout
     // (jeton Linux ou journaux log/*.log sur macOS), jamais le fichier de Gemini CLI.
     let script = format!(
@@ -9491,5 +9502,27 @@ __BRIDGET_AGY_RC__0
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incident_macos_isolated_antigravity_probe_never_uses_fake_home() {
+        let default_cmd = build_antigravity_probe_cmd("/Users/moi/.local/bin/agy", "");
+        assert!(!default_cmd.contains("HOME="));
+        assert!(default_cmd.contains("-p /usage --output-format json"));
+
+        let isolated_cmd = build_antigravity_probe_cmd(
+            "/Users/moi/.local/bin/agy",
+            "/Users/moi/.cache/bridget-core/provider-accounts/antigravity-gmail-monordinateur/antigravity",
+        );
+        let darwin_pos = isolated_cmd
+            .find("if [ \"$(uname -s)\" = \"Darwin\" ]; then")
+            .expect("garde Darwin obligatoire avant tout HOME temporaire");
+        let fake_home_pos = isolated_cmd
+            .find("HOME=\"$_th\"")
+            .expect("branche Linux avec HOME temporaire attendue");
+        assert!(
+            darwin_pos < fake_home_pos,
+            "sur macOS (Darwin), la branche ISOLATED_KEYCHAIN_ONLY doit court-circuiter avant HOME=\"$_th\""
+        );
     }
 }
