@@ -203,9 +203,249 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             first_seen_at INTEGER NOT NULL,
             last_seen_at INTEGER NOT NULL,
             starts_count INTEGER NOT NULL DEFAULT 1
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS usage_attribution (
+            agent_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL DEFAULT '',
+            request_id TEXT NOT NULL DEFAULT '',
+            build_id TEXT NOT NULL DEFAULT '',
+            project TEXT NOT NULL DEFAULT '',
+            machine TEXT NOT NULL DEFAULT '',
+            graph_id TEXT NOT NULL DEFAULT '',
+            step_id TEXT NOT NULL DEFAULT '',
+            roadmap_project TEXT NOT NULL DEFAULT '',
+            roadmap_item TEXT NOT NULL DEFAULT '',
+            task_state TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            base_commit TEXT NOT NULL DEFAULT '',
+            head_commit TEXT NOT NULL DEFAULT '',
+            commit_subject TEXT NOT NULL DEFAULT '',
+            commits_count INTEGER NOT NULL DEFAULT 0,
+            first_seen_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_usage_attribution_build
+            ON usage_attribution(build_id);
+        CREATE INDEX IF NOT EXISTS idx_usage_attribution_commit
+            ON usage_attribution(head_commit);
+        CREATE INDEX IF NOT EXISTS idx_usage_attribution_updated
+            ON usage_attribution(updated_at);",
     )?;
     ensure_raw_columns(conn)
+}
+
+/// Synchronise et rattrape de facon 100 % procedurale (0 IA) la table permanente
+/// `usage_attribution` depuis `native_delegations`, `native_delegation_graph_tasks`
+/// et `native_delegation_graphs`. Les lignes survivent a la purge 7 j de
+/// `native_delegations` et se mettent a jour au fil de l'eau (travaux en cours -> commits).
+pub fn sync_usage_attribution_from_delegations(conn: &Connection, now: i64) -> usize {
+    if !table_exists(conn, "native_delegations") {
+        return 0;
+    }
+    if !table_exists(conn, "usage_attribution") && ensure_schema(conn).is_err() {
+        return 0;
+    }
+    // 1) Carte optionnelle graph_id -> (roadmap_project, roadmap_item).
+    let mut graph_roadmap: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    if table_exists(conn, "native_delegation_graphs")
+        && let Ok(mut gstmt) = conn.prepare(
+            "SELECT graph_id,
+                    COALESCE(json_extract(payload, '$.roadmap_ref.project_id'), json_extract(payload, '$.roadmap_ref.project'), ''),
+                    COALESCE(json_extract(payload, '$.roadmap_ref.item_id'), json_extract(payload, '$.roadmap_ref.item'), '')
+             FROM native_delegation_graphs",
+        )
+        && let Ok(rows) = gstmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+    {
+        for (gid, rp, ri) in rows.flatten() {
+            graph_roadmap.insert(gid, (rp, ri));
+        }
+    }
+    // 2) Carte task_id -> (graph_id, step_id).
+    let mut task_graph: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    if table_exists(conn, "native_delegation_graph_tasks")
+        && let Ok(mut tstmt) =
+            conn.prepare("SELECT task_id, graph_id, step_id FROM native_delegation_graph_tasks")
+        && let Ok(rows) = tstmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+    {
+        for (tid, gid, sid) in rows.flatten() {
+            task_graph.insert(tid, (gid, sid));
+        }
+    }
+
+    let has_build_col = conn
+        .prepare("PRAGMA table_info(native_delegations)")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get::<_, String>(1))
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).any(|c| c == "bridget_build_id"))
+        })
+        .unwrap_or(false);
+    let build_expr = if has_build_col {
+        "COALESCE(bridget_build_id, '')"
+    } else {
+        "''"
+    };
+    let sql = format!(
+        "SELECT task_id,
+                COALESCE(request_id, ''),
+                {build_expr},
+                COALESCE(json_extract(payload, '$.child'), ''),
+                COALESCE(json_extract(payload, '$.remote_placement.machine_id'), ''),
+                COALESCE(json_extract(payload, '$.cwd'), ''),
+                COALESCE(json_extract(payload, '$.state'), ''),
+                COALESCE(json_extract(payload, '$.workspace.branch'), ''),
+                COALESCE(json_extract(payload, '$.workspace.base_commit'), ''),
+                COALESCE(json_extract(payload, '$.workspace.head_commit'), json_extract(payload, '$.workspace.branch_commit'), ''),
+                COALESCE(json_extract(payload, '$.workspace.commits[0].subject'), ''),
+                COALESCE(CAST(json_extract(payload, '$.workspace.commit_count') AS INTEGER), 0),
+                COALESCE(CAST(json_extract(payload, '$.created_at') AS INTEGER), 0),
+                COALESCE(CAST(json_extract(payload, '$.updated_at') AS INTEGER), 0)
+         FROM native_delegations
+         WHERE COALESCE(json_extract(payload, '$.child'), '') != ''
+         ORDER BY rowid ASC"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return 0;
+    };
+    let Ok(mut upsert) = conn.prepare(
+        "INSERT INTO usage_attribution (
+            agent_id, task_id, request_id, build_id, project, machine,
+            graph_id, step_id, roadmap_project, roadmap_item,
+            task_state, branch, base_commit, head_commit, commit_subject,
+            commits_count, first_seen_at, updated_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18
+         )
+         ON CONFLICT(agent_id) DO UPDATE SET
+            task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE usage_attribution.task_id END,
+            request_id = CASE WHEN excluded.request_id != '' THEN excluded.request_id ELSE usage_attribution.request_id END,
+            build_id = CASE WHEN excluded.build_id != '' THEN excluded.build_id ELSE usage_attribution.build_id END,
+            project = CASE WHEN excluded.project != '' THEN excluded.project ELSE usage_attribution.project END,
+            machine = CASE WHEN excluded.machine != '' THEN excluded.machine ELSE usage_attribution.machine END,
+            graph_id = CASE WHEN excluded.graph_id != '' THEN excluded.graph_id ELSE usage_attribution.graph_id END,
+            step_id = CASE WHEN excluded.step_id != '' THEN excluded.step_id ELSE usage_attribution.step_id END,
+            roadmap_project = CASE WHEN excluded.roadmap_project != '' THEN excluded.roadmap_project ELSE usage_attribution.roadmap_project END,
+            roadmap_item = CASE WHEN excluded.roadmap_item != '' THEN excluded.roadmap_item ELSE usage_attribution.roadmap_item END,
+            task_state = CASE WHEN excluded.task_state != '' THEN excluded.task_state ELSE usage_attribution.task_state END,
+            branch = CASE WHEN excluded.branch != '' THEN excluded.branch ELSE usage_attribution.branch END,
+            base_commit = CASE WHEN excluded.base_commit != '' THEN excluded.base_commit ELSE usage_attribution.base_commit END,
+            head_commit = CASE WHEN excluded.head_commit != '' THEN excluded.head_commit ELSE usage_attribution.head_commit END,
+            commit_subject = CASE WHEN excluded.commit_subject != '' THEN excluded.commit_subject ELSE usage_attribution.commit_subject END,
+            commits_count = MAX(usage_attribution.commits_count, excluded.commits_count),
+            first_seen_at = CASE WHEN usage_attribution.first_seen_at > 0 AND excluded.first_seen_at > 0
+                THEN MIN(usage_attribution.first_seen_at, excluded.first_seen_at)
+                ELSE MAX(usage_attribution.first_seen_at, excluded.first_seen_at) END,
+            updated_at = MAX(usage_attribution.updated_at, excluded.updated_at)",
+    ) else {
+        return 0;
+    };
+
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, i64>(11)?,
+            r.get::<_, i64>(12)?,
+            r.get::<_, i64>(13)?,
+        ))
+    }) else {
+        return 0;
+    };
+
+    let mut synced = 0usize;
+    for (
+        task_id,
+        request_id,
+        build_id,
+        agent_id,
+        machine,
+        cwd,
+        task_state,
+        branch,
+        base_commit,
+        head_commit,
+        commit_subject,
+        commits_count,
+        created_at,
+        updated_at,
+    ) in rows.flatten()
+    {
+        let proj = short_project_name(&cwd);
+        let (gid, sid) = task_graph
+            .get(&task_id)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), String::new()));
+        let (rp, ri) = if !gid.is_empty() {
+            graph_roadmap
+                .get(&gid)
+                .cloned()
+                .unwrap_or_else(|| (String::new(), String::new()))
+        } else {
+            (String::new(), String::new())
+        };
+        let eff_first = if created_at > 0 { created_at } else { now };
+        let eff_upd = if updated_at > 0 { updated_at } else { eff_first };
+        let eff_commits = if commits_count > 0 {
+            commits_count
+        } else if !head_commit.is_empty() {
+            1
+        } else {
+            0
+        };
+        if upsert
+            .execute(params![
+                agent_id,
+                task_id,
+                request_id,
+                build_id,
+                proj,
+                machine,
+                gid,
+                sid,
+                rp,
+                ri,
+                task_state,
+                branch,
+                base_commit,
+                head_commit,
+                commit_subject,
+                eff_commits,
+                eff_first,
+                eff_upd,
+            ])
+            .is_ok()
+        {
+            synced += 1;
+        }
+    }
+    synced
 }
 
 /// Enregistre l'observation d'un build Bridget au démarrage du daemon (journal des versions déployées).
@@ -229,6 +469,7 @@ pub fn record_build_seen(
             starts_count = bridget_build_history.starts_count + 1",
         params![bid, package_version.trim(), now],
     )?;
+    let _ = sync_usage_attribution_from_delegations(conn, now);
     Ok(())
 }
 
@@ -1495,8 +1736,128 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
                 "fast_usd": 0.0,
                 "fast_premium_usd": 0.0
             },
-            "buckets": []
+            "buckets": [],
+            "burn_rate": {
+                "bucket_secs": if window == 1 { 3600 } else if window <= 7 { 21600 } else { 86400 },
+                "since_ts": since_ts,
+                "now": now,
+                "buckets": []
+            },
+            "deliveries": [],
+            "delivery_usage": [],
+            "by_commit": [],
+            "attribution_coverage": {
+                "total_tokens": 0,
+                "delivery_tokens": 0,
+                "task_tokens": 0,
+                "commit_or_wip_tokens": 0,
+                "commit_tokens": 0
+            }
         }));
+    }
+
+    // 0) Synchronisation procedurale incrementale (0 IA) vers la table permanente `usage_attribution`.
+    let _ = sync_usage_attribution_from_delegations(conn, now);
+
+    #[derive(Clone, Default)]
+    struct AttrRow {
+        task_id: String,
+        request_id: String,
+        build_id: String,
+        project: String,
+        machine: String,
+        step_id: String,
+        roadmap_item: String,
+        task_state: String,
+        branch: String,
+        base_commit: String,
+        head_commit: String,
+        commit_subject: String,
+    }
+    let mut attr_map: std::collections::HashMap<String, AttrRow> = std::collections::HashMap::new();
+    if table_exists(conn, "usage_attribution")
+        && let Ok(mut astmt) = conn.prepare(
+            "SELECT agent_id, task_id, request_id, build_id, project, machine,
+                    step_id, roadmap_item, task_state, branch, base_commit,
+                    head_commit, commit_subject
+             FROM usage_attribution",
+        )
+        && let Ok(rows) = astmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                AttrRow {
+                    task_id: r.get::<_, String>(1)?,
+                    request_id: r.get::<_, String>(2)?,
+                    build_id: r.get::<_, String>(3)?,
+                    project: r.get::<_, String>(4)?,
+                    machine: r.get::<_, String>(5)?,
+                    step_id: r.get::<_, String>(6)?,
+                    roadmap_item: r.get::<_, String>(7)?,
+                    task_state: r.get::<_, String>(8)?,
+                    branch: r.get::<_, String>(9)?,
+                    base_commit: r.get::<_, String>(10)?,
+                    head_commit: r.get::<_, String>(11)?,
+                    commit_subject: r.get::<_, String>(12)?,
+                },
+            ))
+        })
+    {
+        for (aid, row) in rows.flatten() {
+            attr_map.insert(aid, row);
+        }
+    }
+
+    // Historique complet des livraisons Bridget ordonne chronologiquement (pour barres verticales
+    // et attribution par horodatage a 100 % sans IA).
+    struct BuildEntry {
+        build_id: String,
+        package_version: String,
+        first_seen_at: i64,
+        starts_count: i64,
+    }
+    let mut build_timeline: Vec<BuildEntry> = Vec::new();
+    if table_exists(conn, "bridget_build_history")
+        && let Ok(mut bstmt) = conn.prepare(
+            "SELECT build_id, package_version, first_seen_at, starts_count
+             FROM bridget_build_history
+             ORDER BY first_seen_at ASC",
+        )
+        && let Ok(rows) = bstmt.query_map([], |r| {
+            Ok(BuildEntry {
+                build_id: r.get::<_, String>(0)?,
+                package_version: r.get::<_, String>(1)?,
+                first_seen_at: r.get::<_, i64>(2)?,
+                starts_count: r.get::<_, i64>(3)?,
+            })
+        })
+    {
+        build_timeline.extend(rows.flatten());
+    }
+    let find_build_at = |ts: i64| -> Option<&BuildEntry> {
+        let idx = build_timeline.partition_point(|b| b.first_seen_at <= ts);
+        if idx > 0 {
+            build_timeline.get(idx - 1)
+        } else {
+            None
+        }
+    };
+    let build_meta_map: std::collections::HashMap<&str, &BuildEntry> = build_timeline
+        .iter()
+        .map(|b| (b.build_id.as_str(), b))
+        .collect();
+    // Duree active de chaque livraison dans la fenetre [since_ts, now] (pour le burn rate par livraison).
+    let mut build_active_secs: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    for (idx, b) in build_timeline.iter().enumerate() {
+        let start = b.first_seen_at.max(since_ts);
+        let next_start = build_timeline
+            .get(idx + 1)
+            .map(|n| n.first_seen_at)
+            .unwrap_or(now)
+            .min(now);
+        if next_start > start {
+            *build_active_secs.entry(b.build_id.clone()).or_insert(0) += next_start - start;
+        }
     }
 
     // 1) Enrichissement en une passe depuis native_delegations (child -> machine, project, service_tier).
@@ -1544,6 +1905,68 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
         cache_savings_usd: f64,
         fast_premium_usd: f64,
     }
+
+    #[derive(Default)]
+    struct BurnBucketAcc {
+        samples: u64,
+        processed_tokens: u64,
+        uncached_tokens: u64,
+        output_tokens: u64,
+        total_usd: f64,
+    }
+    #[derive(Default)]
+    struct CommitAcc {
+        kind: String,
+        commit_sha: String,
+        subject: String,
+        branch: String,
+        project: String,
+        step_id: String,
+        roadmap_item: String,
+        build_id: String,
+        task_state: String,
+        provider: String,
+        machine: String,
+        top_provider_tokens: u64,
+        processed_tokens: u64,
+        uncached_tokens: u64,
+        output_tokens: u64,
+        total_usd: f64,
+        priced: bool,
+        agents: std::collections::BTreeSet<String>,
+        last_seen_at: i64,
+    }
+    #[derive(Default)]
+    struct DeliveryUsageAcc {
+        samples: u64,
+        agents: std::collections::BTreeSet<String>,
+        commits: std::collections::BTreeSet<String>,
+        processed_tokens: u64,
+        uncached_tokens: u64,
+        output_tokens: u64,
+        total_usd: f64,
+        priced: bool,
+    }
+
+    let burn_bucket_secs: i64 = if window == 1 {
+        3_600
+    } else if window <= 7 {
+        21_600
+    } else {
+        86_400
+    };
+    let mut burn_buckets: std::collections::BTreeMap<(i64, String, String), BurnBucketAcc> =
+        std::collections::BTreeMap::new();
+    let mut by_commit_map: std::collections::BTreeMap<String, CommitAcc> =
+        std::collections::BTreeMap::new();
+    let mut delivery_usage_map: std::collections::BTreeMap<
+        (String, String, String),
+        DeliveryUsageAcc,
+    > = std::collections::BTreeMap::new();
+    let mut cov_delivery_tokens: u64 = 0;
+    let mut cov_task_tokens: u64 = 0;
+    let mut cov_commit_or_wip_tokens: u64 = 0;
+    let mut cov_commit_tokens: u64 = 0;
 
     let mut buckets: std::collections::BTreeMap<
         (String, String, String, String, String, String),
@@ -1606,10 +2029,15 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
             raw_model.trim().to_string()
         };
         let meta = del_meta.get(&agent);
-        let del_machine = meta.map(|m| m.0.as_str()).filter(|s| !s.is_empty());
+        let attr = attr_map.get(&agent);
+        let del_machine = meta
+            .map(|m| m.0.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| attr.map(|a| a.machine.as_str()).filter(|s| !s.is_empty()));
         let project = meta
             .map(|m| m.1.clone())
             .filter(|s| !s.is_empty())
+            .or_else(|| attr.map(|a| a.project.clone()).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "hors-projet".into());
         let tier = meta.and_then(|m| m.2.as_deref());
         let speed = if tier
@@ -1650,6 +2078,137 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
                 .saturating_add(out)
                 .saturating_add(cw)
                 .saturating_add(cr);
+        }
+
+        let processed_sample = inp
+            .saturating_add(out)
+            .saturating_add(cw)
+            .saturating_add(cr);
+        let uncached_sample = inp.saturating_add(out).saturating_add(cw);
+        let sample_usd = if cb.priced { cb.total_usd } else { 0.0 };
+
+        // Burn rate buckets (pas fin : 1 h / 6 h / 24 h selon la fenetre).
+        let bucket_ts = if obs > 0 {
+            (obs / burn_bucket_secs) * burn_bucket_secs
+        } else {
+            (since_ts / burn_bucket_secs) * burn_bucket_secs
+        };
+        let bb = burn_buckets
+            .entry((bucket_ts, provider.clone(), machine.clone()))
+            .or_default();
+        bb.samples += 1;
+        bb.processed_tokens = bb.processed_tokens.saturating_add(processed_sample);
+        bb.uncached_tokens = bb.uncached_tokens.saturating_add(uncached_sample);
+        bb.output_tokens = bb.output_tokens.saturating_add(out);
+        bb.total_usd += sample_usd;
+
+        // Attribution procedurale (0 IA) : livraison + commit / travail en cours.
+        let eff_build_id = attr
+            .map(|a| a.build_id.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| find_build_at(obs).map(|b| b.build_id.as_str()))
+            .unwrap_or("")
+            .to_string();
+        if !eff_build_id.is_empty() {
+            cov_delivery_tokens = cov_delivery_tokens.saturating_add(processed_sample);
+            let du = delivery_usage_map
+                .entry((eff_build_id.clone(), provider.clone(), machine.clone()))
+                .or_default();
+            du.samples += 1;
+            if !agent.is_empty() {
+                du.agents.insert(agent.clone());
+            }
+            if let Some(a) = attr
+                && !a.head_commit.is_empty()
+            {
+                du.commits.insert(a.head_commit.clone());
+            }
+            du.processed_tokens = du.processed_tokens.saturating_add(processed_sample);
+            du.uncached_tokens = du.uncached_tokens.saturating_add(uncached_sample);
+            du.output_tokens = du.output_tokens.saturating_add(out);
+            du.total_usd += sample_usd;
+            du.priced |= cb.priced;
+        }
+        if let Some(a) = attr {
+            cov_task_tokens = cov_task_tokens.saturating_add(processed_sample);
+            let (ckey, ckind) = if !a.head_commit.is_empty() {
+                cov_commit_tokens = cov_commit_tokens.saturating_add(processed_sample);
+                cov_commit_or_wip_tokens = cov_commit_or_wip_tokens.saturating_add(processed_sample);
+                (a.head_commit.clone(), "commit")
+            } else if !a.branch.is_empty() || !a.base_commit.is_empty() {
+                cov_commit_or_wip_tokens = cov_commit_or_wip_tokens.saturating_add(processed_sample);
+                (
+                    format!(
+                        "wip:{}",
+                        if !a.task_id.is_empty() {
+                            a.task_id.as_str()
+                        } else {
+                            agent.as_str()
+                        }
+                    ),
+                    "wip",
+                )
+            } else {
+                (
+                    format!(
+                        "task:{}",
+                        if !a.task_id.is_empty() {
+                            a.task_id.as_str()
+                        } else {
+                            agent.as_str()
+                        }
+                    ),
+                    "task",
+                )
+            };
+            let ce = by_commit_map.entry(ckey).or_default();
+            if ce.kind.is_empty() || ckind == "commit" {
+                ce.kind = ckind.to_string();
+            }
+            if ce.commit_sha.is_empty() && !a.head_commit.is_empty() {
+                ce.commit_sha = a.head_commit.clone();
+            }
+            if ce.subject.is_empty() {
+                if !a.commit_subject.is_empty() {
+                    ce.subject = a.commit_subject.clone();
+                } else if !a.step_id.is_empty() {
+                    ce.subject = a.step_id.clone();
+                } else if !a.request_id.is_empty() {
+                    ce.subject = a.request_id.clone();
+                }
+            }
+            if ce.branch.is_empty() && !a.branch.is_empty() {
+                ce.branch = a.branch.clone();
+            }
+            if ce.project.is_empty() {
+                ce.project = project.clone();
+            }
+            if ce.step_id.is_empty() && !a.step_id.is_empty() {
+                ce.step_id = a.step_id.clone();
+            }
+            if ce.roadmap_item.is_empty() && !a.roadmap_item.is_empty() {
+                ce.roadmap_item = a.roadmap_item.clone();
+            }
+            if ce.build_id.is_empty() && !eff_build_id.is_empty() {
+                ce.build_id = eff_build_id.clone();
+            }
+            if !a.task_state.is_empty() {
+                ce.task_state = a.task_state.clone();
+            }
+            if processed_sample >= ce.top_provider_tokens || ce.provider.is_empty() {
+                ce.top_provider_tokens = processed_sample;
+                ce.provider = provider.clone();
+                ce.machine = machine.clone();
+            }
+            ce.processed_tokens = ce.processed_tokens.saturating_add(processed_sample);
+            ce.uncached_tokens = ce.uncached_tokens.saturating_add(uncached_sample);
+            ce.output_tokens = ce.output_tokens.saturating_add(out);
+            ce.total_usd += sample_usd;
+            ce.priced |= cb.priced;
+            if !agent.is_empty() {
+                ce.agents.insert(agent.clone());
+            }
+            ce.last_seen_at = ce.last_seen_at.max(obs);
         }
 
         let b = buckets
@@ -1747,6 +2306,98 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
         .saturating_add(tot_cw)
         .saturating_add(tot_cr);
 
+    let burn_bucket_list: Vec<Value> = burn_buckets
+        .into_iter()
+        .map(|((bucket_ts, provider, machine), bb)| {
+            json!({
+                "bucket_ts": bucket_ts,
+                "provider": provider,
+                "machine": machine,
+                "samples": bb.samples,
+                "processed_tokens": bb.processed_tokens,
+                "uncached_tokens": bb.uncached_tokens,
+                "output_tokens": bb.output_tokens,
+                "total_usd": round_usd4(bb.total_usd),
+            })
+        })
+        .collect();
+
+    let deliveries_list: Vec<Value> = build_timeline
+        .iter()
+        .filter(|b| b.first_seen_at >= since_ts && b.first_seen_at <= now)
+        .map(|b| {
+            let act_secs = build_active_secs.get(&b.build_id).copied().unwrap_or(0);
+            json!({
+                "build_id": b.build_id,
+                "package_version": b.package_version,
+                "deployed_at": b.first_seen_at,
+                "starts_count": b.starts_count,
+                "active_secs": act_secs,
+            })
+        })
+        .collect();
+
+    let delivery_usage_list: Vec<Value> = delivery_usage_map
+        .into_iter()
+        .map(|((build_id, provider, machine), du)| {
+            let meta = build_meta_map.get(build_id.as_str());
+            let deployed_at = meta.map(|m| m.first_seen_at).unwrap_or(0);
+            let pkg_ver = meta.map(|m| m.package_version.as_str()).unwrap_or("");
+            let act_secs = build_active_secs.get(&build_id).copied().unwrap_or(0);
+            json!({
+                "build_id": build_id,
+                "package_version": pkg_ver,
+                "deployed_at": deployed_at,
+                "active_secs": act_secs,
+                "provider": provider,
+                "machine": machine,
+                "samples": du.samples,
+                "sessions": du.agents.len(),
+                "commits_count": du.commits.len(),
+                "processed_tokens": du.processed_tokens,
+                "uncached_tokens": du.uncached_tokens,
+                "output_tokens": du.output_tokens,
+                "total_usd": if du.priced { round_usd4(du.total_usd) } else { 0.0 },
+                "priced": du.priced,
+            })
+        })
+        .collect();
+
+    let mut commit_rows: Vec<(String, CommitAcc)> = by_commit_map.into_iter().collect();
+    commit_rows.sort_by(|a, b| {
+        b.1.total_usd
+            .partial_cmp(&a.1.total_usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.processed_tokens.cmp(&a.1.processed_tokens))
+    });
+    commit_rows.truncate(120);
+    let by_commit_list: Vec<Value> = commit_rows
+        .into_iter()
+        .map(|(key, c)| {
+            json!({
+                "key": key,
+                "kind": c.kind,
+                "commit_sha": c.commit_sha,
+                "subject": c.subject,
+                "branch": c.branch,
+                "project": c.project,
+                "step_id": c.step_id,
+                "roadmap_item": c.roadmap_item,
+                "build_id": c.build_id,
+                "task_state": c.task_state,
+                "provider": c.provider,
+                "machine": c.machine,
+                "processed_tokens": c.processed_tokens,
+                "uncached_tokens": c.uncached_tokens,
+                "output_tokens": c.output_tokens,
+                "total_usd": if c.priced { round_usd4(c.total_usd) } else { 0.0 },
+                "priced": c.priced,
+                "sessions": c.agents.len(),
+                "last_seen_at": c.last_seen_at,
+            })
+        })
+        .collect();
+
     Ok(json!({
         "window_days": window,
         "since_ts": since_ts,
@@ -1774,6 +2425,22 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
             "fast_premium_usd": round_usd4(tot_fast_prem),
         },
         "buckets": bucket_list,
+        "burn_rate": {
+            "bucket_secs": burn_bucket_secs,
+            "since_ts": since_ts,
+            "now": now,
+            "buckets": burn_bucket_list,
+        },
+        "deliveries": deliveries_list,
+        "delivery_usage": delivery_usage_list,
+        "by_commit": by_commit_list,
+        "attribution_coverage": {
+            "total_tokens": processed_total,
+            "delivery_tokens": cov_delivery_tokens,
+            "task_tokens": cov_task_tokens,
+            "commit_or_wip_tokens": cov_commit_or_wip_tokens,
+            "commit_tokens": cov_commit_tokens,
+        },
     }))
 }
 
@@ -2669,5 +3336,153 @@ mod tests {
         assert_eq!(opus["machine"], "cartae");
         assert!(opus["fast_premium_usd"].as_f64().unwrap() > 0.0);
         assert!(analytics["totals"]["cache_savings_usd"].as_f64().unwrap() > 5.0);
+    }
+
+    #[test]
+    fn spec476_usage_analytics_burn_rate_deliveries_and_persistent_procedural_attribution() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent TEXT NOT NULL,
+                observed_at INTEGER NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+                source TEXT,
+                provider_kind TEXT,
+                model TEXT
+            );
+            CREATE TABLE native_delegations (
+                task_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL DEFAULT '',
+                bridget_build_id TEXT NOT NULL DEFAULT '',
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE native_delegation_graphs (
+                graph_id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE native_delegation_graph_tasks (
+                task_id TEXT PRIMARY KEY,
+                graph_id TEXT NOT NULL,
+                step_id TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+
+        let now = 1_796_730_000_i64;
+        // Deux livraisons dans la fenetre 24 h : b1 a now - 7200, b2 a now - 3600.
+        record_build_seen(&conn, "b11111111111", "0.8.55", now - 7_200).unwrap();
+        record_build_seen(&conn, "b22222222222", "0.8.55", now - 3_600).unwrap();
+
+        conn.execute(
+            "INSERT INTO native_delegation_graphs (graph_id, payload) VALUES (?1, ?2)",
+            params![
+                "g-476",
+                json!({"roadmap_ref": {"project_id": "parix", "item_id": "LOT-476"}}).to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native_delegation_graph_tasks (task_id, graph_id, step_id) VALUES (?1, ?2, ?3)",
+            params!["t-done", "g-476", "step_commit"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native_delegation_graph_tasks (task_id, graph_id, step_id) VALUES (?1, ?2, ?3)",
+            params!["t-wip", "g-476", "step_en_cours"],
+        )
+        .unwrap();
+
+        // Tache 1 : terminee avec commit SHA + sujet (sous b1).
+        conn.execute(
+            "INSERT INTO native_delegations (task_id, request_id, bridget_build_id, payload) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                "t-done",
+                "req-done",
+                "b11111111111",
+                json!({
+                    "child": "agent-done",
+                    "cwd": "/Users/moi/Nextcloud/10.Scripts/73.parix",
+                    "state": "result_available",
+                    "created_at": now - 6_500,
+                    "updated_at": now - 6_000,
+                    "remote_placement": {"machine_id": "cartae"},
+                    "workspace": {
+                        "branch": "bridget/t-done",
+                        "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "head_commit": "299c3b404f879577c543a08f4a7d55a290a4af11",
+                        "commit_count": 1,
+                        "commits": [{"sha": "299c3b404f879577c543a08f4a7d55a290a4af11", "subject": "perf(ombres): Compiler les enveloppes en WASM"}]
+                    }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+
+        // Tache 2 : en cours (branche ouverte, pas encore de commit, sous b2).
+        conn.execute(
+            "INSERT INTO native_delegations (task_id, request_id, bridget_build_id, payload) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                "t-wip",
+                "req-wip",
+                "b22222222222",
+                json!({
+                    "child": "agent-wip",
+                    "cwd": "/Users/moi/Nextcloud/10.Scripts/73.parix",
+                    "state": "working",
+                    "created_at": now - 2_000,
+                    "updated_at": now - 1_500,
+                    "remote_placement": {"machine_id": "cartae"},
+                    "workspace": {
+                        "branch": "bridget/t-wip",
+                        "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO usage_samples (agent, observed_at, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, source, provider_kind, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params!["agent-done", now - 6_100, 100_000, 50_000, 0, 5_000_000, "acp", "antigravity-cartae", "claude-sonnet-5-5-high"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_samples (agent, observed_at, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, source, provider_kind, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params!["agent-wip", now - 1_800, 200_000, 20_000, 0, 1_000_000, "claude-stream-json", "glm-cartae", "glm-5.4"],
+        )
+        .unwrap();
+
+        // 1) Premier appel : backfill procedural 0 IA + burn_rate (pas 1 h) + 2 livraisons + 2 items (commit + wip).
+        let an1 = query_usage_analytics(&conn, 1, now).unwrap();
+        assert_eq!(an1["burn_rate"]["bucket_secs"], 3600);
+        assert_eq!(an1["burn_rate"]["buckets"].as_array().unwrap().len(), 2);
+        assert_eq!(an1["deliveries"].as_array().unwrap().len(), 2);
+        assert_eq!(an1["delivery_usage"].as_array().unwrap().len(), 2);
+        let commits1 = an1["by_commit"].as_array().unwrap();
+        assert_eq!(commits1.len(), 2);
+        let c_done = commits1.iter().find(|c| c["kind"] == "commit").unwrap();
+        assert_eq!(c_done["commit_sha"], "299c3b404f879577c543a08f4a7d55a290a4af11");
+        assert_eq!(c_done["subject"], "perf(ombres): Compiler les enveloppes en WASM");
+        assert_eq!(c_done["roadmap_item"], "LOT-476");
+        let c_wip = commits1.iter().find(|c| c["kind"] == "wip").unwrap();
+        assert_eq!(c_wip["branch"], "bridget/t-wip");
+        assert_eq!(c_wip["task_state"], "working");
+        assert_eq!(an1["attribution_coverage"]["commit_or_wip_tokens"], an1["attribution_coverage"]["total_tokens"]);
+        assert_eq!(an1["attribution_coverage"]["delivery_tokens"], an1["attribution_coverage"]["total_tokens"]);
+
+        // 2) Simuler la purge 7 jours de `native_delegations` : `usage_attribution` doit tout conserver !
+        conn.execute("DELETE FROM native_delegations WHERE task_id = 't-done'", []).unwrap();
+        let an2 = query_usage_analytics(&conn, 1, now).unwrap();
+        let commits2 = an2["by_commit"].as_array().unwrap();
+        assert!(commits2.iter().any(|c| c["commit_sha"] == "299c3b404f879577c543a08f4a7d55a290a4af11"));
     }
 }
