@@ -21799,8 +21799,9 @@ pub(super) fn resolve_capability_class_excluding_pub(
     let cache_path = usage_cache_path_for_registry(&st.registry);
     let live_instances: HashSet<String> = st.conn_instances.values().cloned().collect();
 
-    // Tuple: (Reverse(quota_headroom), model_rank_in_class, Reverse(family_pref_rank), engine_token, model, efforts)
+    // Tuple: (Reverse(is_online), Reverse(quota_headroom), model_rank_in_class, Reverse(family_pref_rank), engine_token, model, efforts)
     let mut candidates: Vec<(
+        std::cmp::Reverse<bool>,
         std::cmp::Reverse<(u8, u8)>,
         usize,
         std::cmp::Reverse<u8>,
@@ -21944,7 +21945,10 @@ pub(super) fn resolve_capability_class_excluding_pub(
             let m_rank = settings.model_rank_in_class(target_class, &rc.model);
             let f_rank = settings.family_preference_rank(rank_fam);
             let headroom = routing_quota_headroom_score(merged.as_ref());
+            let is_online =
+                rc.machine_id == st.host || st.remote_workers.contains_key(&rc.machine_id);
             candidates.push((
+                std::cmp::Reverse(is_online),
                 std::cmp::Reverse(headroom),
                 m_rank,
                 std::cmp::Reverse(f_rank),
@@ -22032,6 +22036,7 @@ pub(super) fn resolve_capability_class_excluding_pub(
                         let f_rank = settings.family_preference_rank(rank_fam);
                         let headroom = routing_quota_headroom_score(cached.as_ref());
                         candidates.push((
+                            std::cmp::Reverse(true),
                             std::cmp::Reverse(headroom),
                             m_rank,
                             std::cmp::Reverse(f_rank),
@@ -22104,6 +22109,7 @@ pub(super) fn resolve_capability_class_excluding_pub(
                         let f_rank = settings.family_preference_rank(rank_fam);
                         let headroom = routing_quota_headroom_score(cached.as_ref());
                         candidates.push((
+                            std::cmp::Reverse(true),
                             std::cmp::Reverse(headroom),
                             m_rank,
                             std::cmp::Reverse(f_rank),
@@ -22122,8 +22128,9 @@ pub(super) fn resolve_capability_class_excluding_pub(
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| a.5.cmp(&b.5))
     });
-    if let Some((_, _, _, fam, model, efforts)) = candidates.into_iter().next() {
+    if let Some((_, _, _, _, fam, model, efforts)) = candidates.into_iter().next() {
         if delegation.engine.is_none() {
             delegation.engine = Some(fam);
         }
