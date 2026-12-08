@@ -51,7 +51,10 @@ fn spec297_published_auto_fields_reach_transport() {
         "workload":"general", "expected_base_commit":"a".repeat(40), "posture":"discovery",
         "reply_timeout":600, "workspace":{"strategy":"shared"}, "child_requests":"deny",
         "keep_alive_secs":60, "brief":{"objective":"lecture", "summary":"contexte"},
-        "urgent":false, "deliverable":"rapport"
+        "urgent":false, "deliverable":"rapport",
+        "roadmap_ref":{"project_id":"bridget","item_id":"LOT-297"},
+        "tier":"S", "tier_reason":"Test transport complet Spec 297 avec justification explicite",
+        "pin":{"model":"fixture","reason":"Test pin transport"}
     });
     if properties.contains_key("service_tier") {
         args["service_tier"] = json!("fixture");
@@ -1747,6 +1750,7 @@ fn spec326_mcp_tier_pin_and_graph_parallel_fields_parsed() {
                         "cwd": "/tmp",
                         "task": "audit",
                         "tier": "S",
+                        "tier_reason": "Audit securite critique apres fusion multi-branches",
                         "expected_base_commit": sha,
                         "posture": "discovery",
                         "workspace": { "strategy": "commit_view" }
@@ -1788,4 +1792,97 @@ fn spec326_mcp_tier_pin_and_graph_parallel_fields_parsed() {
         }]
     }));
     assert!(bad_merge.is_err());
+}
+
+#[test]
+fn spec326_tier_s_requires_explicit_tier_reason_and_guides_tier_a_default() {
+    let sha = "b".repeat(40);
+    // 1) Classe S sans tier_reason -> refuse a 0 jeton avec guidage vers tier="A".
+    let err_auto = parse_auto_delegate_object(
+        &json!({
+            "request_id": "req-s-no-reason",
+            "cwd": "/tmp",
+            "task": "corriger un bouton",
+            "tier": "S"
+        }),
+        "delegation",
+        "def-s1".into(),
+    )
+    .unwrap_err();
+    let msg = format!("{err_auto:?}");
+    assert!(msg.contains("tier_reason") && msg.contains("tier=\\\"A\\\"") || msg.contains("tier=\"A\""), "{msg}");
+    assert!(!msg.contains('\u{2014}') && !msg.contains('\u{2013}'), "{msg}");
+
+    // 2) Classe S avec tier_reason trop court -> refuse.
+    let err_short = parse_auto_delegate_object(
+        &json!({
+            "request_id": "req-s-short",
+            "cwd": "/tmp",
+            "task": "corriger un bouton",
+            "tier": "S",
+            "tier_reason": "important"
+        }),
+        "delegation",
+        "def-s2".into(),
+    );
+    assert!(err_short.is_err());
+
+    // 3) Classe S avec tier_reason explicite -> accepte et trace dans task.
+    let ok_s = parse_auto_delegate_object(
+        &json!({
+            "request_id": "req-s-ok",
+            "cwd": "/tmp",
+            "task": "optimiser routeur Rust",
+            "tier": "S",
+            "tier_reason": "Algorithme routeur horaire <= 90 us et fuite memoire +16 Go"
+        }),
+        "delegation",
+        "def-s3".into(),
+    )
+    .unwrap();
+    assert!(ok_s.task.starts_with("[Justification classe S : Algorithme routeur horaire <= 90 us"));
+
+    // 4) Dans un graphe, steps[0].tier="S" sans tier_reason est refuse ; tier="A" passe sans tier_reason.
+    let bad_graph_s = parse_delegate_graph(&json!({
+        "request_id": "g-s-bad",
+        "steps": [{
+            "step_id": "s1",
+            "tier": "S",
+            "delegation": { "request_id": "d1", "cwd": "/tmp", "task": "finition" }
+        }]
+    }));
+    assert!(bad_graph_s.is_err());
+
+    let ok_graph_a = parse_delegate_graph(&json!({
+        "request_id": "g-a-ok",
+        "steps": [{
+            "step_id": "s1",
+            "tier": "A",
+            "delegation": { "request_id": "d1", "cwd": "/tmp", "task": "finition" }
+        }]
+    }));
+    assert!(ok_graph_a.is_ok());
+
+    // 5) pre_verify refuse la classe S (reservee aux modeles couteux).
+    let bad_preverify_s = parse_delegate_graph(&json!({
+        "request_id": "g-pv-bad",
+        "steps": [{
+            "step_id": "s1",
+            "tier": "A",
+            "delegation": {
+                "request_id": "d1", "cwd": "/tmp", "task": "code",
+                "expected_base_commit": sha, "posture": "development",
+                "workspace": { "strategy": "worktree" }
+            },
+            "convergence": {
+                "pre_verify": { "tier": "S" },
+                "verify": {
+                    "request_id": "v1", "cwd": "/tmp", "task": "audit",
+                    "expected_base_commit": sha, "posture": "discovery",
+                    "workspace": { "strategy": "commit_view" }
+                }
+            }
+        }]
+    }));
+    assert!(bad_preverify_s.is_err());
 }
