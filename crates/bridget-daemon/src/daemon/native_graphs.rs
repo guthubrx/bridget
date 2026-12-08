@@ -8149,7 +8149,9 @@ fn admit_graph_delegation_with_retry(
     producer_source: Option<&super::native_delegation::GraphProducerCommitSource>,
     auto_orthogonal_fallback: bool,
 ) -> (DaemonToWrapper, bool) {
-    const PENDING_DELAYS_MS: &[u64] = &[400, 800, 1200, 1600, 2000, 2500, 3000, 3500];
+    // ~40 s au total : couvre aussi le retour des liaisons après un redémarrage du maître.
+    const PENDING_DELAYS_MS: &[u64] =
+        &[400, 800, 1200, 1600, 2000, 2500, 3000, 3500, 5000, 8000, 12000];
     const START_RECOVERY_DELAYS_MS: &[u64] = &[1500, 3000, 5000];
     let call_once_with_pending = |del: &AutoDelegateV2| -> DaemonToWrapper {
         let mut resp = super::native_delegation::handle_with_fact_and_producer_commit_pub(
@@ -8163,7 +8165,19 @@ fn admit_graph_delegation_with_retry(
             producer_source,
         );
         for &delay_ms in PENDING_DELAYS_MS {
-            if refusal_code(&resp) != Some("admission_pending") {
+            // Refus passagers : admission en cours, ou preuve/liaison d'origine pas
+            // encore revenue (redémarrage du maître). Rejeu strict de la même clé.
+            if !refusal_code(&resp).is_some_and(|c| {
+                matches!(
+                    c,
+                    "admission_pending"
+                        | "origin_proof_unavailable"
+                        | "origin_proof_busy"
+                        | "origin_binding_unavailable"
+                        | "origin_worker_unavailable"
+                        | "permission_attestation_unavailable"
+                )
+            }) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
