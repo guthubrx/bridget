@@ -983,6 +983,113 @@ impl Drop for FixtureRoot {
     }
 }
 
+const HOT_RELOAD_SESSION_GRACE_SECS: i64 = 60;
+const HOT_RELOAD_SESSIONS_FILE: &str = "hot-reload-sessions.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct HotReloadGraceSession {
+    agent_id: String,
+    instance_id: String,
+    credential: bridget_transport::protocol::IdentityCredential,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    communication_project: Option<bridget_transport::protocol::CommunicationProject>,
+    saved_at: i64,
+}
+
+fn save_hot_reload_grace_sessions(st: &DaemonState, state_root: &std::path::Path) {
+    let now = unix_timestamp();
+    let mut sessions = Vec::new();
+    for (conn_id, agent_id) in &st.conn_names {
+        if st.auxiliary_connections.contains(conn_id) || !st.connections.contains_key(conn_id) {
+            continue;
+        }
+        let Some(route) = st.router.get_agent(agent_id) else {
+            continue;
+        };
+        if route.connection_id != *conn_id {
+            continue;
+        }
+        let Some(instance_id) = st.conn_instances.get(conn_id) else {
+            continue;
+        };
+        let Some(credential) = st.identity_credentials.get(conn_id) else {
+            continue;
+        };
+        if !st.presences.get(instance_id).is_some_and(|p| {
+            p.name == *agent_id
+                && presence_within_retention(p)
+                && matches!(p.state.as_str(), "connected" | "busy")
+        }) {
+            continue;
+        }
+        sessions.push(HotReloadGraceSession {
+            agent_id: agent_id.clone(),
+            instance_id: instance_id.clone(),
+            credential: credential.clone(),
+            communication_project: st
+                .communication_projects
+                .get(conn_id)
+                .and_then(|fact| fact.0.clone()),
+            saved_at: now,
+        });
+    }
+    if sessions.is_empty() {
+        return;
+    }
+    let path = state_root.join(HOT_RELOAD_SESSIONS_FILE);
+    let tmp = state_root.join(format!(
+        ".{HOT_RELOAD_SESSIONS_FILE}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let Ok(bytes) = serde_json::to_vec(&sessions) else {
+        return;
+    };
+    use std::os::unix::fs::OpenOptionsExt;
+    let write_ok = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        })
+        .is_ok();
+    if write_ok {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn load_and_consume_hot_reload_grace_sessions(
+    st: &mut DaemonState,
+    state_root: &std::path::Path,
+) -> usize {
+    let path = state_root.join(HOT_RELOAD_SESSIONS_FILE);
+    let Ok(raw) = std::fs::read(&path) else {
+        return 0;
+    };
+    // Fichier a usage unique : retire immediatement apres lecture.
+    let _ = std::fs::remove_file(&path);
+    let Ok(sessions) = serde_json::from_slice::<Vec<HotReloadGraceSession>>(&raw) else {
+        return 0;
+    };
+    let now = unix_timestamp();
+    let mut loaded = 0usize;
+    for s in sessions {
+        if s.saved_at <= now + 5
+            && now.saturating_sub(s.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS
+            && !s.agent_id.trim().is_empty()
+            && !s.instance_id.trim().is_empty()
+        {
+            st.hot_reload_grace_sessions.insert(s.agent_id.clone(), s);
+            loaded += 1;
+        }
+    }
+    loaded
+}
+
 struct DaemonState {
     update_gate: Arc<crate::updates::Gate>,
     heavy_work_leases: crate::heavy_work::HeavyWorkLeaseManager,
@@ -1111,6 +1218,8 @@ struct DaemonState {
     auxiliary_connections: HashSet<String>,
     /// Secrets éphémères détenus par les seules connexions propriétaires.
     identity_credentials: HashMap<String, bridget_transport::protocol::IdentityCredential>,
+    /// Sessions primaires pre-attestees sur une fenetre de 60 s apres bascule a chaud.
+    hot_reload_grace_sessions: HashMap<String, HotReloadGraceSession>,
     /// Les clients attach négocient ce rôle explicite ; l'absence d'entrée
     /// reste un wrapper pour préserver les agents 007 déjà connectés.
     connection_roles: HashMap<String, ConnectionRole>,
@@ -5013,6 +5122,7 @@ impl DaemonState {
             graph_launching_steps: HashSet::new(),
             auxiliary_connections: HashSet::new(),
             identity_credentials: HashMap::new(),
+            hot_reload_grace_sessions: HashMap::new(),
             connection_roles: HashMap::new(),
             remote_workers: HashMap::new(),
             remote_native_ready: HashSet::new(),
@@ -6845,6 +6955,15 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
     let (managed_tx, managed_rx) = mpsc::channel();
     let (managed_event_tx, managed_event_rx) = mpsc::channel();
     let state = Arc::new(Mutex::new(DaemonState::new(&config, managed_tx.clone())?));
+    {
+        let mut st = state.lock().recover_poison();
+        let restored = load_and_consume_hot_reload_grace_sessions(&mut st, &state_root);
+        if restored > 0 {
+            info!(
+                "bascule a chaud : {restored} session(s) primaire(s) pre-attestee(s) pour {HOT_RELOAD_SESSION_GRACE_SECS}s"
+            );
+        }
+    }
     let native_identities = {
         let st = state.lock().recover_poison();
         native_delegation::restart_identities(&st)?
@@ -7317,6 +7436,7 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
             wake_pipe.drain();
             info!("shutdown demandé - notification des wrappers externes...");
             let st = state.lock().recover_poison();
+            save_hot_reload_grace_sessions(&st, &state_root);
             for (conn_id, writer) in &st.connections {
                 if !st.notify_wrapper_on_daemon_shutdown(conn_id) {
                     continue;
@@ -11012,7 +11132,16 @@ fn live_connection_identity(st: &DaemonState, conn_id: &str) -> Option<(String, 
     }
     let agent = st.conn_names.get(conn_id)?;
     let instance = st.conn_instances.get(conn_id)?;
-    let route = st.router.get_agent(agent)?;
+    let Some(route) = st.router.get_agent(agent) else {
+        if st.auxiliary_connections.contains(conn_id)
+            && let Some(grace) = st.hot_reload_grace_sessions.get(agent)
+            && grace.instance_id == *instance
+            && unix_timestamp().saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS
+        {
+            return Some((agent.clone(), instance.clone()));
+        }
+        return None;
+    };
     if !st.connections.contains_key(&route.connection_id)
         || st.conn_instances.get(&route.connection_id) != Some(instance)
         || (route.connection_id != conn_id && !st.auxiliary_connections.contains(conn_id))
@@ -11035,7 +11164,19 @@ fn connection_communication_project(
         return project.clone();
     }
     let owner = if let Some((agent, _)) = live_connection_identity(st, conn_id) {
-        st.router.get_agent(&agent)?.connection_id.as_str()
+        match st.router.get_agent(&agent) {
+            Some(route) => route.connection_id.as_str(),
+            None => {
+                return st
+                    .hot_reload_grace_sessions
+                    .get(&agent)
+                    .filter(|g| {
+                        unix_timestamp().saturating_sub(g.saved_at)
+                            <= HOT_RELOAD_SESSION_GRACE_SECS
+                    })
+                    .and_then(|g| g.communication_project.clone());
+            }
+        }
     } else if st.conn_names.contains_key(conn_id) {
         return None;
     } else {
@@ -11464,8 +11605,25 @@ fn register_auxiliary(
     instance_id: String,
     credential: bridget_transport::protocol::IdentityCredential,
 ) -> DaemonToWrapper {
+    let now = unix_timestamp();
     let refusal = match st.router.get_agent(&agent_id) {
-        None => Some("primary_absent"),
+        None => match st.hot_reload_grace_sessions.get(&agent_id) {
+            Some(grace)
+                if grace.saved_at <= now + 5
+                    && now.saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS =>
+            {
+                if st.conn_names.contains_key(conn_id) {
+                    Some("connection_already_registered")
+                } else if grace.credential != credential {
+                    Some("credential_mismatch")
+                } else if grace.instance_id != instance_id {
+                    Some("instance_mismatch")
+                } else {
+                    None
+                }
+            }
+            _ => Some("primary_absent"),
+        },
         Some(route) if route.connection_id == conn_id || st.conn_names.contains_key(conn_id) => {
             Some("connection_already_registered")
         }
@@ -20147,4 +20305,85 @@ fn spec322_registry_hot_reload_swaps_valid_and_preserves_on_invalid() {
     drop(shared);
     let _ = std::fs::remove_file(config.db_path);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn spec472_hot_reload_grace_sessions_accepts_matching_auxiliary_and_rejects_mismatch_or_expired() {
+    let dir = std::env::temp_dir().join(format!(
+        "bridget-hot-reload-grace-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let label = format!("hr472-{}", &uuid::Uuid::new_v4().to_string()[..4]);
+    let (mut old_state, _cfg) = presence_tests::state_with_registered_agent(&label);
+    let (conn_id, agent_id, instance_id, cred) = {
+        let (conn_id, aid) = old_state.conn_names.iter().next().unwrap();
+        (
+            conn_id.clone(),
+            aid.clone(),
+            old_state.conn_instances.get(conn_id).unwrap().clone(),
+            old_state.identity_credentials.get(conn_id).unwrap().clone(),
+        )
+    };
+    let _primary = spec094_live_test_connection(&mut old_state, &conn_id);
+    save_hot_reload_grace_sessions(&old_state, &dir);
+    assert!(dir.join(HOT_RELOAD_SESSIONS_FILE).is_file());
+
+    // Nouveau daemon apres redemarrage : etat primaire vide, grace 60 s chargee
+    // et fichier a usage unique supprime.
+    let label2 = format!("hr472b-{}", &uuid::Uuid::new_v4().to_string()[..4]);
+    let (mut new_state, _cfg2) = presence_tests::state_with_registered_agent(&label2);
+    new_state.router = Router::new();
+    new_state.conn_names.clear();
+    new_state.conn_instances.clear();
+    new_state.identity_credentials.clear();
+    new_state.presences.clear();
+    let restored = load_and_consume_hot_reload_grace_sessions(&mut new_state, &dir);
+    assert_eq!(restored, 1);
+    assert!(!dir.join(HOT_RELOAD_SESSIONS_FILE).exists());
+
+    // 1. Mauvais secret -> refuse credential_mismatch.
+    let bad_cred = bridget_transport::protocol::IdentityCredential::new(
+        "wrong-secret-0123456789abcdef0123456789abcdef".to_string(),
+    );
+    let r_bad = register_auxiliary(
+        &mut new_state,
+        "aux-bad",
+        agent_id.clone(),
+        instance_id.clone(),
+        bad_cred,
+    );
+    assert!(matches!(
+        r_bad,
+        DaemonToWrapper::Nack { ref reason, .. } if reason.ends_with("credential_mismatch")
+    ));
+
+    // 2. Bon secret + bonne instance -> accepte a t=0 sans primary_absent, et identite vivante.
+    let r_ok = register_auxiliary(
+        &mut new_state,
+        "aux-ok",
+        agent_id.clone(),
+        instance_id.clone(),
+        cred.clone(),
+    );
+    assert!(matches!(r_ok, DaemonToWrapper::Registered { .. }));
+    assert_eq!(
+        live_connection_identity(&new_state, "aux-ok"),
+        Some((agent_id.clone(), instance_id.clone()))
+    );
+
+    // 3. Apres expiration (> 60 s) -> refuse primary_absent et identite plus vivante.
+    new_state
+        .hot_reload_grace_sessions
+        .get_mut(&agent_id)
+        .unwrap()
+        .saved_at = unix_timestamp() - HOT_RELOAD_SESSION_GRACE_SECS - 5;
+    assert_eq!(live_connection_identity(&new_state, "aux-ok"), None);
+    let r_exp = register_auxiliary(&mut new_state, "aux-exp", agent_id, instance_id, cred);
+    assert!(matches!(
+        r_exp,
+        DaemonToWrapper::Nack { ref reason, .. } if reason.ends_with("primary_absent")
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
