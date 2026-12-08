@@ -1371,6 +1371,7 @@ fn is_acp_quota_exhausted_banner(response: &str) -> bool {
     normalized.starts_with("third-party quota reached")
         || normalized.starts_with("third party quota reached")
         || normalized.starts_with("model quota reached")
+        || normalized.starts_with("individual quota reached")
         || normalized.starts_with("quota reached")
         || normalized.starts_with("usage limit reached")
         || normalized.starts_with("rate limit reached")

@@ -2152,6 +2152,13 @@ while read remaining; do :; done
 }
 
 #[test]
+fn spec493_individual_quota_banner_is_recognized() {
+    assert!(is_acp_quota_exhausted_banner(
+        "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 97h48m18s."
+    ));
+}
+
+#[test]
 fn spec489_provider_eof_reason_survives_mission_stop() {
     let script = r#"
 read initialize
