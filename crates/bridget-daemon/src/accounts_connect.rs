@@ -876,7 +876,9 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                 script.push_str(&format!(
                     "if {missing}; then printf '%s\\tbinary_missing\\tbinaire absent\\n' {id}; else\n\
                      out=$({env_prefix} {cmd} auth status 2>&1 || true)\n\
-                     if printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false|not logged in|unauthenticated'; then\n\
+                     if [ \"$(uname -s)\" = Darwin ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 && printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false'; then\n\
+                       printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH : état Claude inconnu (déverrouiller ou retirer le verrouillage en veille)\\n' {id}\n\
+                     elif printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false|not logged in|unauthenticated'; then\n\
                        printf '%s\\tunauthenticated\\tnon connecte\\n' {id}\n\
                      elif printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*true|logged in|authenticated'; then\n\
                        email=$(printf '%s' \"$out\" | sed -n 's/.*\"email\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n\
