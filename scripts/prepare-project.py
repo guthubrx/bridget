@@ -426,6 +426,15 @@ def remote_inspect(request, registry_path):
                     "project_preparation_destination_occupied")
         missing = bool(request.get("commit") and not commit_present(root, request["commit"]))
         have = git(root, "rev-parse", "HEAD", check=False).stdout.decode().strip() if missing else None
+        # Base la plus proche connue de la cible parmi l'historique annoncé par la
+        # source : sinon un HEAD ancien de la cible imposait un paquet de plusieurs
+        # semaines, trop long à transférer (project_preparation_ssh_prepare_timeout).
+        if missing:
+            for candidate in request.get("have_candidates") or []:
+                if (isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", candidate)
+                        and commit_present(root, candidate)):
+                    have = candidate
+                    break
         base = request.get("bundle_base")
         if base is not None:
             require(isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base),
@@ -632,6 +641,23 @@ def ssh(link, request, operation, bundle=None):
     require(result.get("ok") is True, result.get("error", "project_preparation_remote_failed"))
     return result["result"]
 
+def have_candidates(source, commit):
+    """Commits de l'historique (premier parent) de `commit`, du plus récent au plus
+    ancien : 64 récents puis des sauts doublés jusqu'à ~8 000. O(80) au plus."""
+    if not commit:
+        return []
+    recent = git(source, "rev-list", "--first-parent", "--max-count=64", commit, check=False)
+    found = recent.stdout.decode().split() if recent.returncode == 0 else []
+    step = 128
+    while step <= 8192:
+        far = git(source, "rev-parse", "--verify", "--quiet", f"{commit}~{step}", check=False)
+        if far.returncode != 0:
+            break
+        found.append(far.stdout.decode().strip())
+        step *= 2
+    return [c for c in found if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", c)][:80]
+
+
 def export_bundle(source, commit, destination, have_commit=None):
     # Référence dans un dépôt temporaire : le dépôt parent reste en lecture seule.
     object_path = git(source, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.decode().strip()
@@ -797,6 +823,9 @@ def prepare(request):
     target_lock = registry_path.parent / (
         "project-preparation-target-" + digest(request["machine_id"].encode())[:16] + ".lock"
     )
+    candidates = have_candidates(source, commit)
+    if candidates:
+        request = dict(request, have_candidates=candidates)
     with locked(target_lock, wait=SOURCE_LOCK_WAIT_SECS):
         matches = []
         first_transport_failure = None
