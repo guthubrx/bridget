@@ -1252,7 +1252,7 @@ Description=Bridget worker {machine_id}
 After=network-online.target
 
 [Service]
-Environment="PATH=$HOME_DIR/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME_DIR/.cargo/bin"
+Environment="PATH=$HOME_DIR/.local/bin:$HOME_DIR/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Type=simple
 WorkingDirectory=$HOME_DIR
 ExecStart=$HOME_DIR/.local/bin/bridget worker --machine-id {machine_id} --worker-id worker-{machine_id} --provisioning-revision 1 --credential-file $HOME_DIR/.config/bridget/worker-{machine_id}.credential --state-root $HOME_DIR/.local/share/bridget-worker/{machine_id} --registry-file $HOME_DIR/.config/bridget/worker-{machine_id}-agents.json --master-socket $HOME_DIR/.cache/bridget-core/bridget.sock
