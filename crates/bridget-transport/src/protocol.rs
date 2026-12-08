@@ -2405,7 +2405,7 @@ pub struct DelegationPin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
     pub reason: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub strict: bool,
 }
 

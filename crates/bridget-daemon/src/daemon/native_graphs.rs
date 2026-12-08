@@ -18860,4 +18860,94 @@ mod tests {
         assert_eq!(del.model.as_deref(), Some("gemini-4-carbon-high"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn spec475_mapped_online_alternative_machines_lists_ready_hosts() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-spec475-alts-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg_path = dir.join("agents.json");
+        let reg_json = json!({
+            "agents": {
+                "antigravity": {
+                    "command": "/bin/sh",
+                    "protocol": "acp",
+                    "forbidden_env": [],
+                    "pass_env": []
+                }
+            },
+            "machines": {
+                "cartae": {
+                    "worker_id": "worker-cartae",
+                    "enabled": true,
+                    "provisioning_revision": 1,
+                    "credential_fingerprint": "0000000000000000000000000000000000000000000000000000000000000001",
+                    "allowed_agent_types": ["antigravity"],
+                    "mappings": {
+                        "auto-parix": {
+                            "source_host": "monordinateur",
+                            "source_root": "/Users/moi/Nextcloud/10.Scripts/73.parix",
+                            "remote_root": "/home/moi/.local/share/bridget-projects/auto-parix/repository",
+                            "expected_git_identity": "/home/moi/.local/share/bridget-projects/auto-parix/mirror.git",
+                            "mapping_revision": 1
+                        }
+                    }
+                },
+                "monordinateur": {
+                    "worker_id": "worker-monordinateur",
+                    "enabled": true,
+                    "provisioning_revision": 1,
+                    "credential_fingerprint": "0000000000000000000000000000000000000000000000000000000000000002",
+                    "allowed_agent_types": ["antigravity"],
+                    "mappings": {
+                        "auto-parix": {
+                            "source_host": "monordinateur",
+                            "source_root": "/Users/moi/Nextcloud/10.Scripts/73.parix",
+                            "remote_root": "/Users/moi/Nextcloud/10.Scripts/73.parix",
+                            "expected_git_identity": "https://github.com/guthubrx/parix.git",
+                            "mapping_revision": 1
+                        }
+                    }
+                },
+                "ines": {
+                    "worker_id": "worker-ines",
+                    "enabled": true,
+                    "provisioning_revision": 1,
+                    "credential_fingerprint": "0000000000000000000000000000000000000000000000000000000000000003",
+                    "allowed_agent_types": ["antigravity"],
+                    "mappings": {
+                        "auto-parix": {
+                            "source_host": "monordinateur",
+                            "source_root": "/Users/moi/Nextcloud/10.Scripts/73.parix",
+                            "remote_root": "/home/moi/parix",
+                            "expected_git_identity": "/home/moi/parix.git",
+                            "mapping_revision": 1
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(&reg_path, serde_json::to_string(&reg_json).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&reg_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        let (mut st, _cfg) = super::presence_tests::state_with_registered_agent("spec475");
+        st.host = "cartae".into();
+        st.registry = crate::registry::AgentRegistry::load_from_path(reg_path).unwrap();
+        // `cartae` == st.host (en ligne), `ines` hors ligne -> seule `cartae` est annoncee.
+        let alts = super::native_delegation::mapped_online_alternative_machines(
+            &st,
+            "monordinateur",
+            "/Users/moi/Nextcloud/10.Scripts/73.parix",
+            "monordinateur",
+        );
+        assert_eq!(alts, vec!["cartae".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
