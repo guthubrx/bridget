@@ -2014,24 +2014,39 @@ async function handleManageUsageAccount(sub) {
   const offlineNote = hosts.size === 0
     ? `<p class="row-sub u-mb-8">Ce compte est actuellement hors session. Choisissez l'emplacement où le reconnecter (sur un serveur Linux, les comptes Antigravity cohabitent en parallèle sans réauthentification).</p>`
     : `<p class="row-sub u-mb-10-0">Cochez les machines à modifier : Bridget enchaîne la reconnexion l'une après l'autre dans une seule fenêtre.</p>`;
+  // Machines sans ce compte : cochables ici même (profil isolé préparé puis connecté).
   const missingHosts = ((state.arbitrageData && state.arbitrageData.machines) || (state.data && state.data.known_machines) || []).filter((m) => !hosts.has(m));
-  const body = `${offlineNote}${missingHosts.length ? `<p class="row-sub u-mb-8">Ce compte n'est pas encore sur : <strong>${missingHosts.map(esc).join(", ")}</strong>. Bouton « Ajouter sur d'autres machines » en bas pour l'y connecter.</p>` : ""}${vaultHtml}
+  const addable = missingHosts.filter((m) => conns.some((c) => c.machine_id === m && c.engine === sub.engine && !c.managed && c.auth_state !== "machine_unreachable"));
+  const unreachable = missingHosts.filter((m) => !addable.includes(m));
+  const addHtml = addable.map((m) => `<label class="pick-conn-row"><input type="checkbox" data-add-machine="${esc(m)}" checked /><span class="pick-conn-main"><span class="pick-conn-top"><strong>${esc(m)}</strong> · <span class="pick-conn-kind">À ajouter</span></span><span class="pick-conn-id">nouveau profil isolé pour ce compte</span></span></label>`).join("");
+  const body = `${offlineNote}${vaultHtml}
     <div class="u-flex-end-mb8">
       <button class="btn sm" type="button" id="pickConnToggleAll">Tout décocher</button>
     </div>
-    <div class="pick-conn-list">${primaryHtml}</div>
+    <div class="pick-conn-list">${primaryHtml}${addHtml}</div>
+    ${unreachable.length ? `<p class="row-sub u-mt-8">Injoignable(s) pour l'instant : <strong>${unreachable.map(esc).join(", ")}</strong>.</p>` : ""}
     ${extraHtml}`;
   openModal(`${logoutFirst ? "Changer de compte" : "Connecter"} · ${sub.account_label}`, body, [
     { label: "Annuler", onClick: closeModal },
-    { label: "Ajouter sur d'autres machines", onClick: () => { closeModal(); handleOpenPrepareFleetModal(sub.engine, slotOf, [...hosts]); } },
     {
       label: `${verb} (${primaryList.length})`,
       primary: true,
-      onClick: () => {
+      onClick: async () => {
         const picked = [];
         for (const cb of document.querySelectorAll("input[data-pick-conn]:checked")) {
           const item = allList[Number(cb.getAttribute("data-pick-conn"))];
           if (item) picked.push(item);
+        }
+        const adds = [...document.querySelectorAll("input[data-add-machine]:checked")].map((el) => el.getAttribute("data-add-machine"));
+        if (adds.length) {
+          const slot = slotOf || String(sub.account_email || sub.account_label || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 24);
+          try {
+            const res = await apiRequest("/api/accounts/prepare-fleet", { method: "POST", body: JSON.stringify({ slot, engine: sub.engine, machines: adds }) });
+            await loadStatus();
+            const ids = new Set((res.prepared || []).map((x) => x.connection_id));
+            picked.push(...((state.data && state.data.connections) || []).filter((c) => ids.has(c.connection_id)));
+            if (res.errors && res.errors.length) showFeedback("warn", "▲", `Préparation partielle : ${res.errors.join(" ; ")}`);
+          } catch (e) { showFeedback("err", "✕", `Préparation : ${e.message}`); }
         }
         if (!picked.length) return;
         closeModal();
@@ -2063,7 +2078,7 @@ async function handleManageUsageAccount(sub) {
   }
   const syncControls = () => {
     const boxes = Array.from(document.querySelectorAll("input[data-pick-conn]"));
-    const checkedCount = boxes.filter((b) => b.checked).length;
+    const checkedCount = boxes.filter((b) => b.checked).length + document.querySelectorAll("input[data-add-machine]:checked").length;
     const submitBtn = document.querySelector("#modalFoot .btn.primary");
     if (submitBtn) {
       submitBtn.disabled = checkedCount === 0;
@@ -2076,7 +2091,7 @@ async function handleManageUsageAccount(sub) {
       toggleBtn.textContent = allPrimaryChecked ? "Tout décocher" : "Cocher ce compte";
     }
   };
-  for (const cb of document.querySelectorAll("input[data-pick-conn]")) {
+  for (const cb of document.querySelectorAll("input[data-pick-conn], input[data-add-machine]")) {
     cb.onchange = syncControls;
   }
   const toggleBtn = document.getElementById("pickConnToggleAll");
