@@ -1461,15 +1461,11 @@ pub(crate) fn build_login_shell_command_with_browser(
     let profile = target.profile_dir.as_deref().unwrap_or("");
     let env_prefix = env_prefix_for(&target.engine, profile);
     let body = match target.engine.as_str() {
-        "claude" => {
-            if logout_first {
-                format!(
-                    "{env_prefix} {cmd} auth logout >/dev/null 2>&1 || true; {env_prefix} {cmd} auth login"
-                )
-            } else {
-                format!("{env_prefix} {cmd} auth login")
-            }
-        }
+        // Incident inc-20261208-accb3184 : `auth logout` effaçait les identifiants
+        // dès l'ouverture de la fenêtre, coupant les tâches en cours sur ce profil
+        // et le laissant vide si la connexion était abandonnée. `auth login` remplace
+        // le compte à la réussite seulement (vérifié sur Claude Code 2.1.339).
+        "claude" => format!("{env_prefix} {cmd} auth login"),
         "codex" => {
             // Utiliser le callback local 127.0.0.1:1455 uniquement si le CLI et le navigateur
             // de l'utilisateur tournent sur la même machine. Dans tous les autres cas
@@ -2095,7 +2091,7 @@ mod tests {
         );
         assert!(claude_cmd.contains("CLAUDE_CONFIG_DIR='/tmp/acc/claude'"));
         assert!(claude_cmd.contains("ANTHROPIC_CONFIG_DIR='/tmp/acc/claude/anthropic'"));
-        assert!(claude_cmd.contains("auth logout"));
+        assert!(!claude_cmd.contains("auth logout"));
         assert!(claude_cmd.contains("auth login"));
 
         let codex_cmd = build_login_shell_command(
