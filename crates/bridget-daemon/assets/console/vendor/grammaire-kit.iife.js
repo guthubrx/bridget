@@ -826,6 +826,494 @@ function creerBarreActions(doc, options) {
     return barre;
 }
 
+/** Fabrique un jeton de filtre actif amovible avec bouton de retrait accessible (aria-label dédié). */
+function creerJetonFiltre(doc, jeton) {
+    const el = doc.createElement('span');
+    el.className = 'gk-jeton';
+    el.setAttribute('data-gk-element', 'jeton');
+    el.setAttribute('data-gk-filtre-groupe', jeton.groupe);
+    if (jeton.etatUniversel) {
+        const def = SOCLE_ETATS[jeton.etatUniversel];
+        el.setAttribute('data-gk-facette-statut', jeton.etatUniversel);
+        el.appendChild(creerIconeEtatSvg(doc, def.forme, def.teinte));
+    }
+    const txt = doc.createElement('span');
+    txt.className = 'gk-jeton-txt';
+    txt.textContent = `${jeton.groupe} : ${jeton.libelle}`;
+    el.appendChild(txt);
+    if (jeton.onRetirer) {
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'gk-jeton-retrait';
+        btn.setAttribute('data-gk-element', 'jeton-retrait');
+        btn.setAttribute('aria-label', `Retirer le filtre ${jeton.groupe} : ${jeton.libelle}`);
+        btn.textContent = '×';
+        btn.addEventListener('click', () => jeton.onRetirer?.());
+        el.appendChild(btn);
+    }
+    return el;
+}
+/**
+ * Fabrique une barre de filtres à jetons conforme :
+ * zéro compteur à 0 au repos, bouton Réinitialiser masqué quand aucun filtre n'est actif.
+ */
+function creerBarreFiltres(doc, options) {
+    const barre = doc.createElement('div');
+    barre.className = 'gk-filtres-barre';
+    barre.setAttribute('role', 'search');
+    barre.setAttribute('data-gk-element', 'barre-filtres');
+    if (options.libelleAria) {
+        barre.setAttribute('aria-label', options.libelleAria);
+    }
+    const nbActifs = options.jetons.length;
+    if (options.onBasculerPanneau) {
+        const decl = doc.createElement('button');
+        decl.type = 'button';
+        decl.className = 'gk-btn';
+        decl.setAttribute('data-gk-element', 'filtres-declencheur');
+        decl.setAttribute('aria-expanded', options.panneauOuvert ? 'true' : 'false');
+        const lbl = doc.createElement('span');
+        lbl.textContent = options.libelleDeclencheur?.trim() || 'Filtres';
+        decl.appendChild(lbl);
+        if (nbActifs > 0) {
+            const cnt = doc.createElement('span');
+            cnt.className = 'gk-compteur';
+            cnt.textContent = String(nbActifs);
+            decl.appendChild(cnt);
+        }
+        const chev = doc.createElement('span');
+        chev.setAttribute('aria-hidden', 'true');
+        chev.textContent = INVARIANTS_UNIVERSELS.chevronUniqueMenu;
+        decl.appendChild(chev);
+        decl.addEventListener('click', () => options.onBasculerPanneau?.());
+        barre.appendChild(decl);
+    }
+    const listeJetons = doc.createElement('div');
+    listeJetons.className = 'gk-jetons-liste';
+    for (const j of options.jetons) {
+        listeJetons.appendChild(creerJetonFiltre(doc, j));
+    }
+    barre.appendChild(listeJetons);
+    if (options.onReinitialiser) {
+        const reset = doc.createElement('button');
+        reset.type = 'button';
+        reset.className = 'gk-btn gk-filtres-reset';
+        reset.setAttribute('data-gk-element', 'filtres-reset');
+        reset.textContent = options.libelleReinitialiser?.trim() || 'Réinitialiser';
+        reset.hidden = nbActifs === 0;
+        reset.addEventListener('click', () => options.onReinitialiser?.());
+        barre.appendChild(reset);
+    }
+    return barre;
+}
+/**
+ * Fabrique un panneau de facettes croisées multi-colonnes (style Finder).
+ * Les options Statut reprennent les icônes du socle sans poser data-gk-etat (évite GK-VER-001).
+ * Une option non sélectionnée à 0 résultat est atténuée sans badge 0 ; une option active à 0 reste retirable.
+ */
+function creerPanneauFacettes(doc, options) {
+    const panneau = doc.createElement('div');
+    panneau.className = 'gk-facettes-panneau';
+    panneau.setAttribute('data-gk-element', 'panneau-facettes');
+    if (options.libelleAria) {
+        panneau.setAttribute('aria-label', options.libelleAria);
+    }
+    for (const col of options.colonnes) {
+        const section = doc.createElement('section');
+        section.className = 'gk-facette-col';
+        section.setAttribute('data-gk-facette-col', col.id);
+        const titre = doc.createElement('div');
+        titre.className = 'gk-facette-titre';
+        titre.textContent = col.titre;
+        section.appendChild(titre);
+        const liste = doc.createElement('div');
+        liste.className = 'gk-facette-liste';
+        liste.setAttribute('role', 'listbox');
+        liste.setAttribute('aria-multiselectable', 'true');
+        liste.setAttribute('aria-label', col.titre);
+        for (const opt of col.options) {
+            const actif = Boolean(opt.actif);
+            const videNonActif = !actif && typeof opt.compteur === 'number' && opt.compteur <= 0;
+            const btn = doc.createElement('button');
+            btn.type = 'button';
+            btn.className = actif ? 'gk-facette-opt is-active' : 'gk-facette-opt';
+            btn.setAttribute('role', 'option');
+            btn.setAttribute('aria-selected', actif ? 'true' : 'false');
+            if (videNonActif) {
+                btn.setAttribute('aria-disabled', 'true');
+            }
+            if (opt.etatUniversel) {
+                btn.setAttribute('data-gk-facette-statut', opt.etatUniversel);
+            }
+            const gauche = doc.createElement('span');
+            gauche.className = 'gk-facette-opt-l';
+            if (opt.etatUniversel) {
+                const def = SOCLE_ETATS[opt.etatUniversel];
+                gauche.appendChild(creerIconeEtatSvg(doc, def.forme, def.teinte));
+            }
+            const lbl = doc.createElement('span');
+            lbl.textContent = opt.libelle;
+            gauche.appendChild(lbl);
+            btn.appendChild(gauche);
+            if (typeof opt.compteur === 'number' && opt.compteur > 0) {
+                const cnt = doc.createElement('span');
+                cnt.className = 'gk-compteur';
+                cnt.textContent = String(opt.compteur);
+                btn.appendChild(cnt);
+            }
+            btn.addEventListener('click', () => {
+                if (videNonActif)
+                    return;
+                opt.onBasculer?.(!actif);
+            });
+            liste.appendChild(btn);
+        }
+        section.appendChild(liste);
+        panneau.appendChild(section);
+    }
+    return panneau;
+}
+
+let seqIdPeriodeGk = 0;
+/** Les 10 périodes rapides nommées validées pour toute la suite (Kairn, Publishr, Bridget, Revue). */
+const PERIODES_RAPIDES_DEFAUT = Object.freeze([
+    Object.freeze({ id: 'depuis_derniere_visite', libelle: 'Depuis ma dernière visite', libelleCourt: 'Dernière visite' }),
+    Object.freeze({ id: 'cette_nuit', libelle: 'Cette nuit', libelleCourt: 'Cette nuit' }),
+    Object.freeze({ id: 'aujourdhui', libelle: "Aujourd'hui", libelleCourt: "Aujourd'hui" }),
+    Object.freeze({ id: 'hier', libelle: 'Hier', libelleCourt: 'Hier' }),
+    Object.freeze({ id: 'cette_semaine', libelle: 'Cette semaine', libelleCourt: 'Cette semaine' }),
+    Object.freeze({ id: 'semaine_derniere', libelle: 'Semaine dernière', libelleCourt: 'Semaine dernière' }),
+    Object.freeze({ id: 'ce_mois', libelle: 'Ce mois-ci', libelleCourt: 'Ce mois-ci' }),
+    Object.freeze({ id: 'mois_dernier', libelle: 'Le mois dernier', libelleCourt: 'Mois dernier' }),
+    Object.freeze({ id: 'cette_annee', libelle: 'Cette année', libelleCourt: 'Cette année' }),
+    Object.freeze({ id: 'annee_derniere', libelle: "L'année dernière", libelleCourt: 'Année dernière' }),
+]);
+function debutJourLocalGk(d) {
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+}
+function finJourLocalGk(d) {
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999);
+}
+function debutLundiSemaineGk(d) {
+    const jour = d.getDay();
+    const decalage = jour === 0 ? -6 : 1 - jour;
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate() + decalage, 0, 0, 0, 0);
+}
+function parserDateIsoLocaleGk(chaine) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(chaine.trim());
+    if (!m)
+        return null;
+    const annee = Number(m[1]);
+    const mois = Number(m[2]) - 1;
+    const jour = Number(m[3]);
+    const date = new Date(annee, mois, jour, 0, 0, 0, 0);
+    if (date.getFullYear() !== annee || date.getMonth() !== mois || date.getDate() !== jour) {
+        return null;
+    }
+    return date;
+}
+/** Résout de manière déterministe les bornes (debut, fin) d'une des 10 périodes nommées. */
+function resoudrePlagePeriode(id, options = {}) {
+    const now = options.maintenant ? new Date(options.maintenant.getTime()) : new Date();
+    const def = PERIODES_RAPIDES_DEFAUT.find((p) => p.id === id);
+    if (!def) {
+        throw new Error(`Période rapide inconnue : « ${String(id)} ».`);
+    }
+    if (id === 'depuis_derniere_visite') {
+        if (!options.derniereVisite)
+            return null;
+        return { id, libelle: def.libelle, debut: new Date(options.derniereVisite.getTime()), fin: now };
+    }
+    if (id === 'cette_nuit') {
+        const debut = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 20, 0, 0, 0);
+        return { id, libelle: def.libelle, debut, fin: now };
+    }
+    if (id === 'aujourdhui') {
+        return { id, libelle: def.libelle, debut: debutJourLocalGk(now), fin: finJourLocalGk(now) };
+    }
+    if (id === 'hier') {
+        const hier = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+        return { id, libelle: def.libelle, debut: debutJourLocalGk(hier), fin: finJourLocalGk(hier) };
+    }
+    if (id === 'cette_semaine') {
+        const lundi = debutLundiSemaineGk(now);
+        const dimanche = new Date(lundi.getFullYear(), lundi.getMonth(), lundi.getDate() + 6);
+        return { id, libelle: def.libelle, debut: lundi, fin: finJourLocalGk(dimanche) };
+    }
+    if (id === 'semaine_derniere') {
+        const lundiCourant = debutLundiSemaineGk(now);
+        const lundiPrec = new Date(lundiCourant.getFullYear(), lundiCourant.getMonth(), lundiCourant.getDate() - 7);
+        const dimPrec = new Date(lundiCourant.getFullYear(), lundiCourant.getMonth(), lundiCourant.getDate() - 1);
+        return { id, libelle: def.libelle, debut: lundiPrec, fin: finJourLocalGk(dimPrec) };
+    }
+    if (id === 'ce_mois') {
+        const debut = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+        const fin = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+        return { id, libelle: def.libelle, debut, fin };
+    }
+    if (id === 'mois_dernier') {
+        const debut = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
+        const fin = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
+        return { id, libelle: def.libelle, debut, fin };
+    }
+    if (id === 'cette_annee') {
+        const debut = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
+        const fin = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999);
+        return { id, libelle: def.libelle, debut, fin };
+    }
+    const debut = new Date(now.getFullYear() - 1, 0, 1, 0, 0, 0, 0);
+    const fin = new Date(now.getFullYear() - 1, 11, 31, 23, 59, 59, 999);
+    return { id, libelle: def.libelle, debut, fin };
+}
+/**
+ * Fabrique le sélecteur de période nommée (10 presets) + tiroir Calendrier plage libre déplié par « ▾ ».
+ * Valide strictement debut <= fin avec message d'erreur explicite.
+ */
+function creerSelecteurPeriode(doc, options = {}) {
+    seqIdPeriodeGk += 1;
+    const tiroirId = `gk-periode-tiroir-${seqIdPeriodeGk}`;
+    const racine = doc.createElement('section');
+    racine.className = 'gk-periode';
+    racine.setAttribute('data-gk-element', 'selecteur-periode');
+    const liste = doc.createElement('div');
+    liste.className = 'gk-periode-liste';
+    liste.setAttribute('role', 'listbox');
+    liste.setAttribute('aria-label', 'Périodes rapides');
+    for (const p of PERIODES_RAPIDES_DEFAUT) {
+        if (p.id === 'depuis_derniere_visite' && !options.derniereVisite) {
+            continue;
+        }
+        const estActif = options.actif === p.id;
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = estActif ? 'gk-periode-opt is-active' : 'gk-periode-opt';
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', estActif ? 'true' : 'false');
+        btn.setAttribute('data-gk-periode-id', p.id);
+        btn.textContent = p.libelle;
+        btn.addEventListener('click', () => {
+            const plage = resoudrePlagePeriode(p.id, {
+                maintenant: options.maintenant,
+                derniereVisite: options.derniereVisite,
+            });
+            if (plage) {
+                options.onChoisirPeriode?.(plage);
+            }
+        });
+        liste.appendChild(btn);
+    }
+    racine.appendChild(liste);
+    const tiroirWrap = doc.createElement('div');
+    tiroirWrap.className = 'gk-periode-manuel-wrap';
+    tiroirWrap.setAttribute('data-gk-element', 'tiroir-periode');
+    const decl = doc.createElement('button');
+    decl.type = 'button';
+    decl.className = 'gk-btn gk-periode-trigger';
+    decl.setAttribute('aria-expanded', options.tiroirOuvert ? 'true' : 'false');
+    decl.setAttribute('aria-controls', tiroirId);
+    const lblDecl = doc.createElement('span');
+    lblDecl.textContent = options.libelleManuel?.trim() || 'Période manuelle...';
+    const chev = doc.createElement('span');
+    chev.className = 'gk-chev-rot';
+    chev.setAttribute('aria-hidden', 'true');
+    chev.textContent = INVARIANTS_UNIVERSELS.chevronUniqueMenu;
+    decl.appendChild(lblDecl);
+    decl.appendChild(chev);
+    const tiroir = doc.createElement('div');
+    tiroir.id = tiroirId;
+    tiroir.className = 'gk-periode-tiroir';
+    tiroir.hidden = !options.tiroirOuvert;
+    const champDebut = doc.createElement('label');
+    champDebut.className = 'gk-periode-champ';
+    const lblDebut = doc.createElement('span');
+    lblDebut.textContent = 'Du';
+    const inpDebut = doc.createElement('input');
+    inpDebut.type = 'date';
+    inpDebut.className = 'gk-periode-input';
+    inpDebut.value = options.dateDebut ?? '';
+    champDebut.appendChild(lblDebut);
+    champDebut.appendChild(inpDebut);
+    const champFin = doc.createElement('label');
+    champFin.className = 'gk-periode-champ';
+    const lblFin = doc.createElement('span');
+    lblFin.textContent = 'Au';
+    const inpFin = doc.createElement('input');
+    inpFin.type = 'date';
+    inpFin.className = 'gk-periode-input';
+    inpFin.value = options.dateFin ?? '';
+    champFin.appendChild(lblFin);
+    champFin.appendChild(inpFin);
+    const msgErr = doc.createElement('div');
+    msgErr.className = 'gk-periode-err';
+    msgErr.setAttribute('role', 'alert');
+    msgErr.hidden = true;
+    const btnAppliquer = doc.createElement('button');
+    btnAppliquer.type = 'button';
+    btnAppliquer.className = 'gk-btn';
+    btnAppliquer.textContent = 'Appliquer la plage';
+    btnAppliquer.addEventListener('click', () => {
+        const d1 = parserDateIsoLocaleGk(inpDebut.value);
+        const d2 = parserDateIsoLocaleGk(inpFin.value);
+        if (!d1 || !d2) {
+            msgErr.textContent = 'Veuillez renseigner une date de début et une date de fin valides.';
+            msgErr.hidden = false;
+            return;
+        }
+        if (d1.getTime() > d2.getTime()) {
+            msgErr.textContent = 'La date de fin doit être postérieure ou égale à la date de début.';
+            msgErr.hidden = false;
+            return;
+        }
+        msgErr.hidden = true;
+        msgErr.textContent = '';
+        options.onChoisirPeriode?.({
+            id: 'manuelle',
+            libelle: `Du ${inpDebut.value} au ${inpFin.value}`,
+            debut: debutJourLocalGk(d1),
+            fin: finJourLocalGk(d2),
+        });
+    });
+    decl.addEventListener('click', () => {
+        const ouvert = tiroir.hidden;
+        tiroir.hidden = !ouvert;
+        decl.setAttribute('aria-expanded', ouvert ? 'true' : 'false');
+    });
+    tiroir.appendChild(champDebut);
+    tiroir.appendChild(champFin);
+    tiroir.appendChild(msgErr);
+    tiroir.appendChild(btnAppliquer);
+    tiroirWrap.appendChild(decl);
+    tiroirWrap.appendChild(tiroir);
+    racine.appendChild(tiroirWrap);
+    return racine;
+}
+
+/** Fabrique un sélecteur segmenté accessible (remplace les copies locales de choixSegmente). */
+function creerChoixSegmente(doc, options) {
+    const groupe = doc.createElement('div');
+    groupe.className = 'gk-seg';
+    groupe.setAttribute('role', 'group');
+    groupe.setAttribute('data-gk-element', 'choix-segmente');
+    if (options.libelleAria) {
+        groupe.setAttribute('aria-label', options.libelleAria);
+    }
+    for (const opt of options.options) {
+        const actif = opt.id === options.actifId;
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = actif ? 'gk-seg-btn is-active' : 'gk-seg-btn';
+        btn.setAttribute('aria-pressed', actif ? 'true' : 'false');
+        btn.setAttribute('data-gk-seg-id', opt.id);
+        if (opt.desactive) {
+            btn.disabled = true;
+        }
+        btn.textContent = opt.libelle;
+        btn.addEventListener('click', () => opt.onChoisir?.());
+        groupe.appendChild(btn);
+    }
+    return groupe;
+}
+/** Fabrique un toast annulable conforme WCAG 4.1.3 (role=status polite ou role=alert assertive). */
+function creerToastAnnulable(doc, options) {
+    const estErr = options.ton === 'err';
+    const toast = doc.createElement('div');
+    toast.className = estErr ? 'gk-toast is-err' : 'gk-toast';
+    toast.setAttribute('data-gk-element', 'toast');
+    toast.setAttribute('role', estErr ? 'alert' : 'status');
+    toast.setAttribute('aria-live', estErr ? 'assertive' : 'polite');
+    toast.setAttribute('aria-atomic', 'true');
+    toast.hidden = options.visible === false;
+    if (estErr) {
+        toast.appendChild(creerIconeEtatSvg(doc, 'losange_croix', 'err'));
+    }
+    const msg = doc.createElement('span');
+    msg.className = 'gk-toast-msg';
+    msg.textContent = options.message;
+    toast.appendChild(msg);
+    if (options.libelleAction) {
+        const act = doc.createElement('button');
+        act.type = 'button';
+        act.className = 'gk-btn';
+        act.textContent = options.libelleAction;
+        act.addEventListener('click', () => options.onAction?.());
+        toast.appendChild(act);
+    }
+    const close = doc.createElement('button');
+    close.type = 'button';
+    close.className = 'gk-toast-close';
+    close.setAttribute('aria-label', 'Fermer la notification');
+    close.textContent = '×';
+    close.addEventListener('click', () => {
+        toast.hidden = true;
+        options.onFermer?.();
+    });
+    toast.appendChild(close);
+    return toast;
+}
+/** Fabrique un état vide guidé en étapes numérotées + action claire vers le déblocage. */
+function creerEtatVideGuide(doc, options) {
+    const bloc = doc.createElement('section');
+    bloc.className = 'gk-vide';
+    bloc.setAttribute('data-gk-element', 'etat-vide');
+    const titre = doc.createElement('strong');
+    titre.className = 'gk-vide-titre';
+    titre.textContent = options.titre;
+    bloc.appendChild(titre);
+    if (options.etapes.length > 0) {
+        const liste = doc.createElement('ol');
+        liste.className = 'gk-vide-etapes';
+        for (const etape of options.etapes) {
+            const li = doc.createElement('li');
+            li.textContent = etape;
+            liste.appendChild(li);
+        }
+        bloc.appendChild(liste);
+    }
+    if (options.libelleAction) {
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'gk-btn';
+        btn.textContent = options.libelleAction;
+        btn.addEventListener('click', () => options.onAction?.());
+        bloc.appendChild(btn);
+    }
+    return bloc;
+}
+/** Fabrique un accordéon natif (<details>/<summary>) thématisé sans style inline. */
+function creerAccordeon(doc, options) {
+    const details = doc.createElement('details');
+    details.className = 'gk-accordeon';
+    details.setAttribute('data-gk-element', 'accordeon');
+    if (options.id) {
+        details.id = options.id;
+    }
+    if (options.ouvert) {
+        details.open = true;
+    }
+    const summary = doc.createElement('summary');
+    summary.className = 'gk-accordeon-head';
+    const titre = doc.createElement('span');
+    titre.textContent = options.titre;
+    summary.appendChild(titre);
+    if (options.badge && options.badge.trim().length > 0) {
+        const badge = doc.createElement('span');
+        badge.className = 'gk-compteur';
+        badge.textContent = options.badge.trim();
+        summary.appendChild(badge);
+    }
+    details.appendChild(summary);
+    const corps = doc.createElement('div');
+    corps.className = 'gk-accordeon-body';
+    if (typeof options.contenu === 'string') {
+        corps.textContent = options.contenu;
+    }
+    else {
+        corps.appendChild(options.contenu);
+    }
+    details.appendChild(corps);
+    return details;
+}
+
 const REGEX_UUID_GK = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
 const REGEX_COMPTEUR_ZERO_GK = /\(\s*0\s*\)/;
 const CHEVRONS_OBSERVES_GK = ['⌄', '▾', '▼'];
@@ -1050,6 +1538,15 @@ function controlerStructureEtCoherenceGk(zone, etatsEnTete, anomalies) {
             pousserAnomalieGk(anomalies, 'GK-STR-001', 'Un menu regroupe des variantes de même portée', `Le menu mélange plusieurs portées : ${Array.from(porteesItems).join(', ')}.`, decrireElementGk(menu), 'Séparer les actions de portées différentes et réserver le menu aux variantes de même portée.');
         }
     }
+    for (const tiroir of Array.from(zone.querySelectorAll('[data-gk-element="tiroir-periode"]'))) {
+        const decl = tiroir.querySelector('button');
+        const txtDecl = decl ? (decl.textContent ?? '') : '';
+        const manqueAria = !decl || !decl.hasAttribute('aria-expanded');
+        const manqueChevron = !txtDecl.includes(INVARIANTS_UNIVERSELS.chevronUniqueMenu);
+        if (manqueAria || manqueChevron) {
+            pousserAnomalieGk(anomalies, 'GK-ACC-004', 'Tiroir calendrier accessible avec chevron unique', 'Le déclencheur du tiroir période doit porter aria-expanded et le chevron unique « ▾ ».', decrireElementGk(tiroir), 'Construire le sélecteur de période avec creerSelecteurPeriode.');
+        }
+    }
     const zoneValider = zone.querySelector('[data-gk-zone="valider"]');
     if (zoneValider && estVisibleGk(zoneValider) && (etatsEnTete.has('non_demarre') || etatsEnTete.has('bloque'))) {
         const txtPied = texteVisibleGk(zoneValider);
@@ -1144,9 +1641,8 @@ function controlerEcran(racine, options = {}) {
     return { ...base, resumeTexte: formaterRapportTexte(base) };
 }
 
-/** Génère la feuille CSS CSP stricte (zéro style inline) consommant les variables de @guthubrx/theme-kit. */
-function genererCssGrammaire() {
-    return `
+/** Base CSS CSP stricte de @guthubrx/grammaire-kit (tokens, pastilles, boutons, menus, bandeaux). */
+const CSS_GRAMMAIRE_BASE = `
 /* @guthubrx/grammaire-kit - CSS strict CSP, variables heritees de @guthubrx/theme-kit */
 [data-grammaire] {
   --gk-radius: 4px;
@@ -1381,13 +1877,305 @@ function genererCssGrammaire() {
 .gk-bandeau-etapes { margin: 0; padding-left: 18px; font-size: var(--gk-font-size); color: var(--gk-ink-2); }
 .gk-bandeau-pied { display: flex; align-items: center; gap: var(--gk-gap); flex-wrap: wrap; }
 .gk-lien-controle { color: var(--accent, #5aa4ff); font-size: var(--gk-font-size); font-weight: 600; }
+`.trim();
+
+/** Styles des composants v0.2.0 : filtres a jetons, facettes croisees, periode, segment, toast, vide, accordeon. */
+const CSS_GRAMMAIRE_COMPOSANTS = `
+/* Barre de filtres a jetons */
+.gk-filtres-barre {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--gk-gap);
+}
+.gk-jetons-liste {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.gk-jeton {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--gk-btn-h);
+  padding: 2px 6px 2px var(--gk-pad-x);
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--accent-border, rgba(37, 125, 225, 0.45));
+  background: var(--accent-soft, rgba(37, 125, 225, 0.14));
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+  font-weight: 600;
+}
+.gk-jeton-retrait {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: calc(var(--gk-radius) - 1px);
+  background: transparent;
+  color: var(--gk-ink-2);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.gk-jeton-retrait:hover,
+.gk-jeton-retrait:focus-visible {
+  background: var(--sub-hover, rgba(255, 255, 255, 0.12));
+  color: var(--gk-ink);
+  outline: none;
+}
+.gk-filtres-reset[hidden] { display: none; }
+
+/* Panneau de facettes croisees (colonnes Finder) */
+.gk-facettes-panneau {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface);
+}
+.gk-facette-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.gk-facette-titre {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--gk-muted);
+  padding: 2px 6px;
+}
+.gk-facette-liste {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gk-facette-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--gk-radius);
+  background: transparent;
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+  text-align: left;
+  cursor: pointer;
+}
+.gk-facette-opt:hover:not([aria-disabled="true"]),
+.gk-facette-opt:focus-visible {
+  background: var(--sub-hover, rgba(255, 255, 255, 0.08));
+  outline: none;
+}
+.gk-facette-opt.is-active {
+  background: var(--accent-soft, rgba(37, 125, 225, 0.14));
+  border-color: var(--accent-border, rgba(37, 125, 225, 0.45));
+  font-weight: 600;
+}
+.gk-facette-opt[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.gk-facette-opt-l {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* Selecteur de periode nommee + tiroir calendrier manuel */
+.gk-periode {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface);
+}
+.gk-periode-liste {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.gk-periode-opt {
+  height: var(--gk-btn-h);
+  padding: 0 var(--gk-pad-x);
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface-2);
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+  cursor: pointer;
+}
+.gk-periode-opt.is-active {
+  background: var(--accent-soft, rgba(37, 125, 225, 0.16));
+  border-color: var(--accent, #1f72d4);
+  font-weight: 600;
+}
+.gk-periode-manuel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.gk-periode-trigger { align-self: flex-start; }
+.gk-chev-rot {
+  display: inline-block;
+  transition: transform 140ms ease;
+}
+.gk-periode-trigger[aria-expanded="true"] .gk-chev-rot {
+  transform: rotate(180deg);
+}
+.gk-periode-tiroir {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--gk-border);
+}
+.gk-periode-tiroir[hidden] { display: none; }
+.gk-periode-champ {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--gk-muted);
+}
+.gk-periode-input {
+  height: var(--gk-btn-h);
+  padding: 0 8px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface-2);
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+}
+.gk-periode-err {
+  flex-basis: 100%;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--err, #f07171);
+}
+.gk-periode-err[hidden] { display: none; }
+
+/* Choix segmente */
+.gk-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface-2);
+  gap: 2px;
+}
+.gk-seg-btn {
+  height: calc(var(--gk-btn-h) - 4px);
+  padding: 0 var(--gk-pad-x);
+  border: 0;
+  border-radius: calc(var(--gk-radius) - 1px);
+  background: transparent;
+  color: var(--gk-ink-2);
+  font-size: var(--gk-font-size);
+  font-weight: 600;
+  cursor: pointer;
+}
+.gk-seg-btn.is-active {
+  background: var(--gk-surface);
+  color: var(--gk-ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+.gk-seg-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Toast annulable WCAG 4.1.3 */
+.gk-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface);
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+}
+.gk-toast[hidden] { display: none; }
+.gk-toast.is-err {
+  border-color: var(--err-border, rgba(224, 82, 82, 0.48));
+  background: var(--err-soft, rgba(224, 82, 82, 0.14));
+}
+.gk-toast-close {
+  border: 0;
+  background: transparent;
+  color: var(--gk-ink-2);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: var(--gk-radius);
+}
+.gk-toast-close:hover { background: var(--sub-hover, rgba(255, 255, 255, 0.1)); }
+
+/* Etat vide guide */
+.gk-vide {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 16px;
+  border-radius: var(--gk-radius);
+  border: 1px dashed var(--gk-border-strong);
+  background: var(--gk-surface);
+}
+.gk-vide-titre { font-size: calc(var(--gk-font-size) + 1px); color: var(--gk-ink); }
+.gk-vide-etapes { margin: 0; padding-left: 18px; color: var(--gk-ink-2); font-size: var(--gk-font-size); }
+
+/* Accordeon natif */
+.gk-accordeon {
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface);
+}
+.gk-accordeon-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: var(--gk-font-size);
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.gk-accordeon-head::-webkit-details-marker { display: none; }
+.gk-accordeon-body {
+  padding: 0 12px 10px;
+  color: var(--gk-ink-2);
+  font-size: var(--gk-font-size);
+}
 
 /* Respect accessibilite WCAG / EAA 2025 */
 @media (prefers-reduced-motion: reduce) {
-  .gk-btn { transition: none; }
+  .gk-btn,
+  .gk-chev-rot { transition: none; }
 }
 `.trim();
+/** Génère la feuille CSS CSP stricte (zéro style inline) consommant les variables de @guthubrx/theme-kit. */
+function genererCssGrammaire() {
+    return `${CSS_GRAMMAIRE_BASE}\n\n${CSS_GRAMMAIRE_COMPOSANTS}`;
 }
 
-  globalObj.GrammaireKit = { INVARIANTS_UNIVERSELS, ORDRE_STRUCTURE_VERTICAL, FAMILLES_ACTIONS, PORTEES_ACTIONS, NIVEAUX_ATTENTION, MOTS_BANNIS_DEFAUT, SOCLE_ETATS, ETATS_CYCLE_VIE, estEtatUniversel, validerDeclarationMetier, resoudreEtat, resoudreEtatEffectif, verifierFaitsEtat, verifierEngagement, transitionsAutorisees, transitionEstAutorisee, GRAMMAIRE_ATELIER, GRAMMAIRE_LECTURE, validerDeclinaisonGrammaire, creerRegistreGrammaires, appliquerGrammaire, creerIconeEtatSvg, creerPastilleEtat, creerBoutonAction, creerMenuVariantes, creerBandeauBlocage, creerBarreActions, decrireElementGk, estVisibleGk, texteVisibleGk, pousserAnomalieGk, controlerBaseZoneDomGk, controlerStructureEtCoherenceGk, formaterRapportTexte, controlerDeclaration, controlerEcran, genererCssGrammaire };
+  globalObj.GrammaireKit = { INVARIANTS_UNIVERSELS, ORDRE_STRUCTURE_VERTICAL, FAMILLES_ACTIONS, PORTEES_ACTIONS, NIVEAUX_ATTENTION, MOTS_BANNIS_DEFAUT, SOCLE_ETATS, ETATS_CYCLE_VIE, estEtatUniversel, validerDeclarationMetier, resoudreEtat, resoudreEtatEffectif, verifierFaitsEtat, verifierEngagement, transitionsAutorisees, transitionEstAutorisee, GRAMMAIRE_ATELIER, GRAMMAIRE_LECTURE, validerDeclinaisonGrammaire, creerRegistreGrammaires, appliquerGrammaire, creerIconeEtatSvg, creerPastilleEtat, creerBoutonAction, creerMenuVariantes, creerBandeauBlocage, creerBarreActions, creerJetonFiltre, creerBarreFiltres, creerPanneauFacettes, PERIODES_RAPIDES_DEFAUT, resoudrePlagePeriode, creerSelecteurPeriode, creerChoixSegmente, creerToastAnnulable, creerEtatVideGuide, creerAccordeon, decrireElementGk, estVisibleGk, texteVisibleGk, pousserAnomalieGk, controlerBaseZoneDomGk, controlerStructureEtCoherenceGk, formaterRapportTexte, controlerDeclaration, controlerEcran, CSS_GRAMMAIRE_BASE, genererCssGrammaire };
 })(typeof globalThis !== "undefined" ? globalThis : window);

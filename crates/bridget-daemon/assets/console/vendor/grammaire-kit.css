@@ -233,7 +233,293 @@
 .gk-bandeau-pied { display: flex; align-items: center; gap: var(--gk-gap); flex-wrap: wrap; }
 .gk-lien-controle { color: var(--accent, #5aa4ff); font-size: var(--gk-font-size); font-weight: 600; }
 
+/* Barre de filtres a jetons */
+.gk-filtres-barre {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--gk-gap);
+}
+.gk-jetons-liste {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.gk-jeton {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--gk-btn-h);
+  padding: 2px 6px 2px var(--gk-pad-x);
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--accent-border, rgba(37, 125, 225, 0.45));
+  background: var(--accent-soft, rgba(37, 125, 225, 0.14));
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+  font-weight: 600;
+}
+.gk-jeton-retrait {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: calc(var(--gk-radius) - 1px);
+  background: transparent;
+  color: var(--gk-ink-2);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.gk-jeton-retrait:hover,
+.gk-jeton-retrait:focus-visible {
+  background: var(--sub-hover, rgba(255, 255, 255, 0.12));
+  color: var(--gk-ink);
+  outline: none;
+}
+.gk-filtres-reset[hidden] { display: none; }
+
+/* Panneau de facettes croisees (colonnes Finder) */
+.gk-facettes-panneau {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface);
+}
+.gk-facette-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.gk-facette-titre {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--gk-muted);
+  padding: 2px 6px;
+}
+.gk-facette-liste {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gk-facette-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--gk-radius);
+  background: transparent;
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+  text-align: left;
+  cursor: pointer;
+}
+.gk-facette-opt:hover:not([aria-disabled="true"]),
+.gk-facette-opt:focus-visible {
+  background: var(--sub-hover, rgba(255, 255, 255, 0.08));
+  outline: none;
+}
+.gk-facette-opt.is-active {
+  background: var(--accent-soft, rgba(37, 125, 225, 0.14));
+  border-color: var(--accent-border, rgba(37, 125, 225, 0.45));
+  font-weight: 600;
+}
+.gk-facette-opt[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.gk-facette-opt-l {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* Selecteur de periode nommee + tiroir calendrier manuel */
+.gk-periode {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface);
+}
+.gk-periode-liste {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.gk-periode-opt {
+  height: var(--gk-btn-h);
+  padding: 0 var(--gk-pad-x);
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface-2);
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+  cursor: pointer;
+}
+.gk-periode-opt.is-active {
+  background: var(--accent-soft, rgba(37, 125, 225, 0.16));
+  border-color: var(--accent, #1f72d4);
+  font-weight: 600;
+}
+.gk-periode-manuel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.gk-periode-trigger { align-self: flex-start; }
+.gk-chev-rot {
+  display: inline-block;
+  transition: transform 140ms ease;
+}
+.gk-periode-trigger[aria-expanded="true"] .gk-chev-rot {
+  transform: rotate(180deg);
+}
+.gk-periode-tiroir {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--gk-border);
+}
+.gk-periode-tiroir[hidden] { display: none; }
+.gk-periode-champ {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--gk-muted);
+}
+.gk-periode-input {
+  height: var(--gk-btn-h);
+  padding: 0 8px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface-2);
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+}
+.gk-periode-err {
+  flex-basis: 100%;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--err, #f07171);
+}
+.gk-periode-err[hidden] { display: none; }
+
+/* Choix segmente */
+.gk-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface-2);
+  gap: 2px;
+}
+.gk-seg-btn {
+  height: calc(var(--gk-btn-h) - 4px);
+  padding: 0 var(--gk-pad-x);
+  border: 0;
+  border-radius: calc(var(--gk-radius) - 1px);
+  background: transparent;
+  color: var(--gk-ink-2);
+  font-size: var(--gk-font-size);
+  font-weight: 600;
+  cursor: pointer;
+}
+.gk-seg-btn.is-active {
+  background: var(--gk-surface);
+  color: var(--gk-ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+.gk-seg-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Toast annulable WCAG 4.1.3 */
+.gk-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface);
+  color: var(--gk-ink);
+  font-size: var(--gk-font-size);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+}
+.gk-toast[hidden] { display: none; }
+.gk-toast.is-err {
+  border-color: var(--err-border, rgba(224, 82, 82, 0.48));
+  background: var(--err-soft, rgba(224, 82, 82, 0.14));
+}
+.gk-toast-close {
+  border: 0;
+  background: transparent;
+  color: var(--gk-ink-2);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: var(--gk-radius);
+}
+.gk-toast-close:hover { background: var(--sub-hover, rgba(255, 255, 255, 0.1)); }
+
+/* Etat vide guide */
+.gk-vide {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 16px;
+  border-radius: var(--gk-radius);
+  border: 1px dashed var(--gk-border-strong);
+  background: var(--gk-surface);
+}
+.gk-vide-titre { font-size: calc(var(--gk-font-size) + 1px); color: var(--gk-ink); }
+.gk-vide-etapes { margin: 0; padding-left: 18px; color: var(--gk-ink-2); font-size: var(--gk-font-size); }
+
+/* Accordeon natif */
+.gk-accordeon {
+  border-radius: var(--gk-radius);
+  border: 1px solid var(--gk-border-strong);
+  background: var(--gk-surface);
+}
+.gk-accordeon-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: var(--gk-font-size);
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.gk-accordeon-head::-webkit-details-marker { display: none; }
+.gk-accordeon-body {
+  padding: 0 12px 10px;
+  color: var(--gk-ink-2);
+  font-size: var(--gk-font-size);
+}
+
 /* Respect accessibilite WCAG / EAA 2025 */
 @media (prefers-reduced-motion: reduce) {
-  .gk-btn { transition: none; }
+  .gk-btn,
+  .gk-chev-rot { transition: none; }
 }

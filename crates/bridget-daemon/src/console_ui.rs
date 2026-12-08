@@ -34,6 +34,12 @@ const INDEX_HTML: &str = include_str!("../assets/console/index.html");
 const STYLES_CSS: &str = include_str!("../assets/console/styles.css");
 const BOOTSTRAP_JS: &str = include_str!("../assets/console/bootstrap.js");
 const GRAMMAIRE_JS: &str = include_str!("../assets/console/grammaire.js");
+const THEME_KIT_CSS: &str = include_str!("../assets/console/vendor/theme-kit.css");
+const THEME_KIT_JS: &str = include_str!("../assets/console/vendor/theme-kit.iife.js");
+const SETTINGS_KIT_CSS: &str = include_str!("../assets/console/vendor/settings-kit.css");
+const SETTINGS_KIT_JS: &str = include_str!("../assets/console/vendor/settings-kit.iife.js");
+const APP_SHELL_KIT_CSS: &str = include_str!("../assets/console/vendor/app-shell-kit.css");
+const APP_SHELL_KIT_JS: &str = include_str!("../assets/console/vendor/app-shell-kit.iife.js");
 const GRAMMAIRE_KIT_CSS: &str = include_str!("../assets/console/vendor/grammaire-kit.css");
 const GRAMMAIRE_KIT_JS: &str = include_str!("../assets/console/vendor/grammaire-kit.iife.js");
 const APP_JS: &str = include_str!("../assets/console/app.js");
@@ -991,6 +997,51 @@ async fn route_grammaire_js(State(state): State<ConsoleState>, headers: HeaderMa
     .await
 }
 
+async fn route_theme_kit_css(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+    serve_asset(state, headers, "text/css; charset=utf-8", THEME_KIT_CSS).await
+}
+
+async fn route_theme_kit_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+    serve_asset(state, headers, "application/javascript; charset=utf-8", THEME_KIT_JS).await
+}
+
+async fn route_settings_kit_css(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_asset(state, headers, "text/css; charset=utf-8", SETTINGS_KIT_CSS).await
+}
+
+async fn route_settings_kit_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        SETTINGS_KIT_JS,
+    )
+    .await
+}
+
+async fn route_app_shell_kit_css(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_asset(state, headers, "text/css; charset=utf-8", APP_SHELL_KIT_CSS).await
+}
+
+async fn route_app_shell_kit_js(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        APP_SHELL_KIT_JS,
+    )
+    .await
+}
+
 async fn route_grammaire_kit_css(
     State(state): State<ConsoleState>,
     headers: HeaderMap,
@@ -1489,6 +1540,27 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route("/favicon.svg", get(route_bridget_logo_svg))
         .route("/favicon.ico", get(route_bridget_logo_svg))
         .route("/assets/bridget-logo.svg", get(route_bridget_logo_svg))
+        .route("/vendor/theme-kit.css", get(route_theme_kit_css))
+        .route("/vendor/theme-kit.iife.js", get(route_theme_kit_js))
+        .route("/assets/vendor/theme-kit.css", get(route_theme_kit_css))
+        .route("/assets/vendor/theme-kit.iife.js", get(route_theme_kit_js))
+        .route("/vendor/settings-kit.css", get(route_settings_kit_css))
+        .route("/vendor/settings-kit.iife.js", get(route_settings_kit_js))
+        .route("/assets/vendor/settings-kit.css", get(route_settings_kit_css))
+        .route(
+            "/assets/vendor/settings-kit.iife.js",
+            get(route_settings_kit_js),
+        )
+        .route("/vendor/app-shell-kit.css", get(route_app_shell_kit_css))
+        .route("/vendor/app-shell-kit.iife.js", get(route_app_shell_kit_js))
+        .route(
+            "/assets/vendor/app-shell-kit.css",
+            get(route_app_shell_kit_css),
+        )
+        .route(
+            "/assets/vendor/app-shell-kit.iife.js",
+            get(route_app_shell_kit_js),
+        )
         .route("/vendor/grammaire-kit.css", get(route_grammaire_kit_css))
         .route("/vendor/grammaire-kit.iife.js", get(route_grammaire_kit_js))
         .route(
