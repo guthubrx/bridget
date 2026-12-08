@@ -5608,6 +5608,7 @@ fn auto_terminal_refusal_code(code: &str) -> Option<&str> {
             | "referent_paused"
             | "reply_timeout_out_of_range"
             | "retention_saturated"
+            | "parent_execution_ambiguous"
             | "task_limit"
             | "workspace_path_unsafe"
             | "workspace_requires_development"

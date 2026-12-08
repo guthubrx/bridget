@@ -155,6 +155,17 @@ pub(super) fn maintain_stores(st: &mut DaemonState, now: i64) {
         }
     }
     native_delegation::maintain_retention(st, now);
+    // Une exécution restée « starting » sans aucune mise à jour pendant 6 h n'a jamais
+    // reçu de tour : la solder (injoignable), sinon elle bloque toute délégation de
+    // son agent (parent_execution_ambiguous). Un démarrage normal dure des minutes.
+    match st
+        .execution_store
+        .expire_starting_before(now.saturating_sub(STARTING_EXECUTION_EXPIRY_SECS), now)
+    {
+        Ok(0) => {}
+        Ok(count) => info!("entretien: {count} exécution(s) bloquée(s) au démarrage soldée(s)"),
+        Err(error) => warn!("entretien: exécutions bloquées au démarrage : {error}"),
+    }
     if let Err(error) = st.idempotency.purge_guidance_events(now) {
         warn!("entretien: purge du guidage : {error}");
     }
@@ -168,6 +179,8 @@ pub(super) fn maintain_stores(st: &mut DaemonState, now: i64) {
 /// échec est journalisé. Un retrait retenu refusé suspend les purges dépendantes.
 /// State couvre SQL et les notices historiques ; les remises normales restent
 /// différées hors State. Les fichiers sont traités hors verrou.
+const STARTING_EXECUTION_EXPIRY_SECS: i64 = 6 * 3600;
+
 pub(super) fn run_maintenance(state: &Arc<Mutex<DaemonState>>, root: &std::path::Path) {
     let Some(_update_activity) = update_activity(state) else {
         return;
