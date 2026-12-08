@@ -6,7 +6,7 @@ import {
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-const ENGINE_LABELS = { antigravity: "Antigravity", claude: "Claude", codex: "Codex", cursor: "Cursor", gemini: "Gemini" };
+const ENGINE_LABELS = { antigravity: "Antigravity", claude: "Claude", codex: "Codex", cursor: "Cursor", gemini: "Gemini", glm: "GLM" };
 
 function fmtGb(bytes) {
   const n = Number(bytes || 0);
