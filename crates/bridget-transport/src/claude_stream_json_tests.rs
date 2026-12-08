@@ -2481,3 +2481,77 @@ fn spec296_silent_client_timeout_is_not_business_progress() {
     }
     transport.stop();
 }
+
+#[test]
+fn spec478_server_error_assistant_frame_classifies_api_error_server_error_and_resets_on_recovery() {
+    let err_res = json!({"type":"result","terminal_reason":"api_error","is_error":true});
+    let t_srv = classify_claude_result_with_server_error(&err_res, false, false, true, None);
+    assert!(
+        matches!(&t_srv, ManagedTerminal::Failed { detail } if detail == "api_error:server_error")
+    );
+    let meta = claude_result_metadata(&err_res, &t_srv, false);
+    assert_eq!(meta["diagnostic_code"], json!("server_error"));
+
+    // Bout en bout : une trame assistant `error: "server_error"` suivie d'un terminal `api_error`
+    // produit `api_error:server_error`, sans jamais fuiter le texte brut du fournisseur.
+    let mut configured = options();
+    configured.args[1] = concat!(
+        "while IFS= read -r line; do ",
+        "printf '%s\\n' '{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"server_error\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"API Error: 500 [1234] secret-gateway\"}]}}'; ",
+        "printf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"terminal_reason\":\"api_error\",\"result\":\"\"}'; ",
+        "done"
+    )
+    .to_string();
+    let mut transport = ClaudeStreamJsonTransport::spawn(configured).unwrap();
+    transport.deliver(&message("srv478")).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut rejected_reason = None;
+    while Instant::now() < until {
+        for event in transport.drain_events() {
+            if let ManagedEventKind::DeliveryRejected { message_id, reason } = event.kind
+                && message_id == "srv478"
+            {
+                rejected_reason = Some(reason);
+                break;
+            }
+        }
+        if rejected_reason.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    transport.stop();
+    assert_eq!(rejected_reason.as_deref(), Some("api_error:server_error"));
+
+    // Coup d'apres : si une reponse assistant normale suit un server_error transitoire,
+    // un api_error ulterieur non classe ne doit pas etre reclassifie en server_error.
+    let mut recovered = options();
+    recovered.args[1] = concat!(
+        "while IFS= read -r line; do ",
+        "printf '%s\\n' '{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"server_error\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"API Error: 500\"}]}}'; ",
+        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}'; ",
+        "printf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"terminal_reason\":\"api_error\",\"result\":\"\"}'; ",
+        "done"
+    )
+    .to_string();
+    let mut t2 = ClaudeStreamJsonTransport::spawn(recovered).unwrap();
+    t2.deliver(&message("srv478-reset")).unwrap();
+    let until2 = Instant::now() + Duration::from_secs(5);
+    let mut rejected2 = None;
+    while Instant::now() < until2 {
+        for event in t2.drain_events() {
+            if let ManagedEventKind::DeliveryRejected { message_id, reason } = event.kind
+                && message_id == "srv478-reset"
+            {
+                rejected2 = Some(reason);
+                break;
+            }
+        }
+        if rejected2.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    t2.stop();
+    assert_eq!(rejected2.as_deref(), Some("api_error"));
+}

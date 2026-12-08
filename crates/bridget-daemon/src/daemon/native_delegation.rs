@@ -8086,6 +8086,7 @@ fn project_sender_and_prepare_refusals(task: &Task, view: &mut Value) {
 pub(super) fn provider_error_recovery(error: &str) -> Option<&'static str> {
     match error {
         "api_error:oauth_session_expired" => Some("Reconnectez la session Claude sur la machine de cette tâche, avec le compte existant : sa session OAuth a expiré et son renouvellement a échoué. Le code fournisseur api_error est conservé. Cette connexion doit être réauthentifiée ; ce constat ne prouve aucun arrêt global. Aucun fallback automatique ne relance un tour déjà démarré. Conservez la tâche, sa clé et ses fichiers. Ne rejouez pas une tâche failed et ne créez pas de remplacement avant la reconnexion, la confirmation de son arrêt natif et la vérification du dossier. Une suite distincte sur un autre moteur sain reste possible si elle est autorisée. Les autres travaux autorisés suivent leur propre état."),
+        "api_error:server_error" => Some("Le fournisseur d'inférence a renvoyé une erreur serveur temporaire (HTTP 5xx, code api_error:server_error) après ses tentatives internes. Le compte, les droits et les quotas ne sont pas en cause. Cette erreur ne prouve aucun arrêt global. Conservez la tâche et vérifiez l'état du dossier de travail, puis relancez une nouvelle tâche sous une nouvelle clé request_id ou basculez vers un autre moteur sain si autorisé. Les autres travaux autorisés suivent leur propre état."),
         "remote_execution_ended" => Some("Le processus enfant distant s'est arrêté avant de remettre sa réponse (par exemple après un redémarrage de la machine worker ou un arrêt brutal du processus). Le dossier de travail (worktree), les commits déjà enregistrés et les modifications non commitées sont conservés et décrits dans le rapport workspace de cette tâche. Inspectez ce dossier ou reprenez depuis son head_commit sous une nouvelle clé request_id. Les autres travaux autorisés suivent leur propre état."),
         _ => None,
     }
@@ -9444,6 +9445,7 @@ fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value,
                     | "terminal Codex: failed"
                     | "api_error"
                     | "api_error:oauth_session_expired"
+                    | "api_error:server_error"
                     | "terminal Codex: failed:cause=model_not_found"
                     | "terminal Claude inconnu"
                     | "error_during_execution"
@@ -9471,7 +9473,7 @@ fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value,
             "command_id":command.as_ref().map(|c|&c.command_id),
             "generation":command.as_ref().map(|c|c.generation),
             "command_identity_confirmed":command.is_some(),
-            "cause":match task.projected_error(){Some("terminal Codex: failed:cause=model_not_found")=>"model_not_found",Some("api_error:oauth_session_expired")=>"oauth_session_expired",_=>"unobserved"},
+            "cause":match task.projected_error(){Some("terminal Codex: failed:cause=model_not_found")=>"model_not_found",Some("api_error:oauth_session_expired")=>"oauth_session_expired",Some("api_error:server_error")=>"server_error",_=>"unobserved"},
             "verification":"Transmettez cette référence au responsable de la machine : retrouver le reçu natif lié à task_id, vérifier instance et génération, puis lire seulement le stderr de cette identité. Si command_identity_confirmed=false, la référence de commande reste à vérifier ; ne choisissez pas un journal par approximation ni un ancien slot. Ces identifiants n’autorisent aucune reprise et ne prouvent pas un état courant du fournisseur."});
     }
     if full && task.projected_error() == Some("terminal Codex: failed") {
@@ -9484,6 +9486,14 @@ fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value,
         view["detail"]["provider_failure"]["mission_id"] = json!(task.mission);
         view["detail"]["provider_failure"]["verification"] = json!(
             "Diagnostic OAuth exact observé pendant ce tour et corrélé à son terminal fournisseur api_error. Aucune lecture de secret ni nouveau journal n’est nécessaire pour connaître cette cause. Ne reclassifiez pas les anciens api_error sans leur propre preuve."
+        );
+    }
+    if full && task.projected_error() == Some("api_error:server_error") {
+        view["detail"]["provider_failure"]["provider_code"] = json!("api_error");
+        view["detail"]["provider_failure"]["round"] = json!(task.round);
+        view["detail"]["provider_failure"]["mission_id"] = json!(task.mission);
+        view["detail"]["provider_failure"]["verification"] = json!(
+            "Erreur serveur temporaire (HTTP 5xx, error=server_error) observée côté fournisseur d'inférence pendant ce tour et corrélée à son terminal api_error. Le compte et les quotas ne sont pas en cause ; vérifiez le dossier de travail puis relancez sous une nouvelle clé request_id ou un autre moteur sain."
         );
     }
     if full

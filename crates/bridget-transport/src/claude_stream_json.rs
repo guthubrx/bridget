@@ -176,6 +176,7 @@ struct ActiveTurn {
     permission_denied: bool,
     latest_assistant_rate_limited: bool,
     latest_assistant_api_error: bool,
+    latest_assistant_server_error: bool,
     structured_rate_limit_observed: bool,
     background_tasks: BackgroundTasks,
     /// Issue déjà signalée au fil de la mission : sa réponse lui appartient.
@@ -1228,6 +1229,7 @@ fn spawn_worker(
                 permission_denied: false,
                 latest_assistant_rate_limited: false,
                 latest_assistant_api_error: false,
+                latest_assistant_server_error: false,
                 structured_rate_limit_observed: false,
                 background_tasks: BackgroundTasks::default(),
                 terminal_sent: false,
@@ -1458,10 +1460,21 @@ fn known_claude_terminal_reason(reason: &str) -> Option<&str> {
     .then_some(reason)
 }
 
+#[cfg(test)]
 fn classify_claude_result(
     value: &Value,
     interrupted: bool,
     rate_limited: bool,
+    diagnostic: Option<&str>,
+) -> ManagedTerminal {
+    classify_claude_result_with_server_error(value, interrupted, rate_limited, false, diagnostic)
+}
+
+fn classify_claude_result_with_server_error(
+    value: &Value,
+    interrupted: bool,
+    rate_limited: bool,
+    server_error: bool,
     diagnostic: Option<&str>,
 ) -> ManagedTerminal {
     let reason = value.get("terminal_reason").and_then(Value::as_str);
@@ -1504,6 +1517,11 @@ fn classify_claude_result(
     {
         return ManagedTerminal::Failed {
             detail: "api_error:oauth_session_expired".into(),
+        };
+    }
+    if reason == Some("api_error") && value["is_error"].as_bool() == Some(true) && server_error {
+        return ManagedTerminal::Failed {
+            detail: "api_error:server_error".into(),
         };
     }
     if rate_limited {
@@ -1563,7 +1581,15 @@ fn claude_result_metadata(value: &Value, terminal: &ManagedTerminal, interrupted
         "permission_denial_count": value.get("permission_denials").and_then(Value::as_array)
             .map_or(0, |v| v.len().min(1_000_000)),
         "permission_interrupted": interrupted,
-        "diagnostic_code": if matches!(terminal,ManagedTerminal::Failed{detail} if detail=="api_error:oauth_session_expired") {Some("oauth_session_expired")} else {None},
+        "diagnostic_code": match terminal {
+            ManagedTerminal::Failed { detail } if detail == "api_error:oauth_session_expired" => {
+                Some("oauth_session_expired")
+            }
+            ManagedTerminal::Failed { detail } if detail == "api_error:server_error" => {
+                Some("server_error")
+            }
+            _ => None,
+        },
         "outcome": match terminal { ManagedTerminal::Completed => "completed",
             ManagedTerminal::Cancelled => "cancelled", ManagedTerminal::Failed { .. } => "failed" },
     })
@@ -1990,6 +2016,8 @@ fn spawn_reader(
                     active.latest_assistant_api_error = value.get("error").and_then(Value::as_str)
                         == Some("authentication_failed")
                         || (value.get("error").is_none_or(Value::is_null) && is_api_err);
+                    active.latest_assistant_server_error =
+                        value.get("error").and_then(Value::as_str) == Some("server_error");
                 }
                 drop(state);
                 // TOOL : le content_block_start arrive tôt avec name mais
@@ -2052,10 +2080,11 @@ fn spawn_reader(
                     let state = queue.0.lock().recover_poison();
                     let active = state.active.as_ref();
                     let interrupted = active.is_some_and(|active| active.permission_denied);
-                    let terminal = classify_claude_result(
+                    let terminal = classify_claude_result_with_server_error(
                         &value,
                         interrupted,
                         active.is_some_and(|active| active.latest_assistant_rate_limited),
+                        active.is_some_and(|active| active.latest_assistant_server_error),
                         active
                             .filter(|active| active.latest_assistant_api_error)
                             .map(|active| active.response.as_str()),
