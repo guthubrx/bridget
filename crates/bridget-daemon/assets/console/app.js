@@ -397,6 +397,7 @@ function loginWidgetsHtml(conn) {
     </div>
     <div id="loginCodeBox" class="code-row hidden">
       <input id="loginCodeInput" type="text" placeholder="Collez le code OAuth si la détection automatique ne l'a pas envoyé" autocomplete="off" />
+      <button class="btn" type="button" id="pasteCodeBtn">Coller et envoyer</button>
       <button class="btn primary" type="button" id="sendCodeBtn">Envoyer</button>
     </div>
     <details id="loginLogDetails" class="tech-log"><summary>Journal technique</summary><pre id="loginLog" class="log-pre"></pre></details>`;
@@ -421,6 +422,13 @@ function setModalFootClose() {
   foot.appendChild(btn);
 }
 
+function looksLikeOAuthClipboardCode(engine, raw) {
+  const s = String(raw || "").trim(), e = String(engine || "").toLowerCase(), p = s.split("#");
+  if (s.length < 24 || s.length > 2048 || /\s/.test(s)) return false;
+  if (e === "antigravity" || e === "gemini") return ((s.startsWith("4/0A") || s.startsWith("4/")) && s.length >= 30) || (s.startsWith("https://antigravity.google/oauth-callback?") && s.includes("code="));
+  return e === "claude" && ((s.startsWith("https://platform.claude.com/oauth/code/callback?") && s.includes("code=")) || (p.length === 2 && p[0].length >= 20 && p[1].length >= 20 && /^[A-Za-z0-9._-]+$/.test(p[0]) && /^[A-Za-z0-9._-]+$/.test(p[1])));
+}
+
 // Déroule une session de connexion dans les widgets `login*` de la fenêtre ouverte.
 // `keepPopup` garde la fenêtre OAuth ouverte pour la machine suivante d'un lot.
 function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false } = {}) {
@@ -428,13 +436,8 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
   const popup = loginCtx.popup && !loginCtx.popup.closed ? loginCtx.popup : null;
   loginCtx = { sessionId: null, pollTimer: null, offset: 0, authUrl: null, deviceCode: null, popup, running: true, abort: null };
   return new Promise(async (resolve) => {
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      loginCtx.abort = null;
-      resolve(result);
-    };
+    let settled = false, clipCleanup = () => {};
+    const finish = (result) => { if (settled) return; settled = true; clipCleanup(); loginCtx.abort = null; resolve(result); };
     loginCtx.abort = () => finish({ ok: false, cancelled: true, state: "Annulé" });
     try {
       const started = await apiRequest("/api/login/start", {
@@ -474,19 +477,19 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
           }
         };
       }
-      const sendBtn = document.getElementById("sendCodeBtn");
-      const inputEl = document.getElementById("loginCodeInput");
-      const sendCode = async () => {
-        if (!loginCtx.sessionId || !inputEl || !inputEl.value.trim()) return;
-        const text = inputEl.value;
-        inputEl.value = "";
-        try {
-          await apiRequest("/api/login/input", { method: "POST", body: JSON.stringify({ session_id: loginCtx.sessionId, text }) });
-          setLoginBanner("", "Code envoyé…", "Validation en cours sur la machine cible.");
-        } catch (e) { setLoginBanner("err", "Envoi impossible", e.message); }
-      };
+      const sendBtn = document.getElementById("sendCodeBtn"), pasteBtn = document.getElementById("pasteCodeBtn"), inputEl = document.getElementById("loginCodeInput");
+      let browserCodeSent = false, clipWatcherArmed = false, clipEngine = conn.engine || "", initialClip = null;
+      const submitOAuthCode = async (rawText, auto) => { const text = String(rawText || "").trim(); if (!loginCtx.sessionId || !text || browserCodeSent) return; browserCodeSent = true; if (inputEl) inputEl.value = ""; try { await apiRequest("/api/login/input", { method: "POST", body: JSON.stringify({ session_id: loginCtx.sessionId, text }) }); if (!keepPopup) closeLoginPopup(); const cb = document.getElementById("loginCodeBox"); if (cb) cb.classList.add("hidden"); setLoginBanner("", auto ? "Code détecté et envoyé automatiquement" : "Code envoyé…", `Finalisation de la session sur ${conn.machine_id}…`); } catch (e) { browserCodeSent = false; setLoginBanner("err", "Envoi impossible", e.message); } };
+      const sendCode = () => submitOAuthCode(inputEl && inputEl.value, false);
       if (sendBtn) sendBtn.onclick = sendCode;
       if (inputEl) inputEl.onkeydown = (ev) => { if (ev.key === "Enter") sendCode(); };
+      const tryBrowserClipboard = async (fromClick) => { if (settled || browserCodeSent || !loginCtx.sessionId || !navigator.clipboard || !navigator.clipboard.readText || (!fromClick && !clipWatcherArmed)) return; try { const clip = (await navigator.clipboard.readText() || "").trim(); if (!clip || (!fromClick && initialClip !== null && clip === initialClip)) return; if (looksLikeOAuthClipboardCode(clipEngine, clip)) await submitOAuthCode(clip, !fromClick); else if (fromClick && inputEl) { inputEl.value = clip; inputEl.focus(); setLoginBanner("warn", "Presse-papiers collé dans le champ", "Vérifiez le code puis cliquez sur « Envoyer »."); } } catch { if (fromClick && inputEl) { inputEl.focus(); setLoginBanner("warn", "Accès presse-papiers refusé par le navigateur", "Collez le code avec Cmd+V dans le champ ci-dessous puis appuyez sur Entrée."); } } };
+      if (pasteBtn) pasteBtn.onclick = () => tryBrowserClipboard(true);
+      const onClipWake = () => { if (!document.hidden && clipWatcherArmed && !browserCodeSent) tryBrowserClipboard(false); };
+      window.addEventListener("focus", onClipWake); document.addEventListener("visibilitychange", onClipWake);
+      const clipTimer = setInterval(() => { if (document.hasFocus()) onClipWake(); }, 1000);
+      clipCleanup = () => { clearInterval(clipTimer); window.removeEventListener("focus", onClipWake); document.removeEventListener("visibilitychange", onClipWake); };
+      if (navigator.clipboard && navigator.clipboard.readText && document.hasFocus()) navigator.clipboard.readText().then((t) => { initialClip = String(t || "").trim(); }).catch(() => {});
 
       const kcBtn = document.getElementById("sendKeychainBtn");
       const kcInput = document.getElementById("loginKeychainInput");
@@ -541,6 +544,7 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
             if (urlRow) urlRow.classList.remove("hidden");
             const isDeviceFlow = Boolean(res.device_code) || res.auth_url.includes("/device");
             const needsCode = res.engine !== "codex" && res.engine !== "cursor";
+            if (needsCode) { clipEngine = res.engine || clipEngine; clipWatcherArmed = true; }
             const codeBox = document.getElementById("loginCodeBox");
             if (codeBox) codeBox.classList.toggle("hidden", !needsCode);
             if (isDeviceFlow) {
@@ -562,6 +566,7 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
             setLoginBanner("", `Validez dans la fenêtre ouverte avec le code ci-dessous (${conn.machine_id})`, "Copiez le code à usage unique et collez-le sur la page OpenAI pour finaliser la connexion.");
           }
           if (res.running && res.code_auto_sent) {
+            browserCodeSent = true;
             if (!keepPopup) closeLoginPopup();
             setLoginBanner("", "Code détecté et envoyé automatiquement", `Finalisation de la session sur ${conn.machine_id}…`);
             const codeBox = document.getElementById("loginCodeBox");
