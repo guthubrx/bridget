@@ -1,41 +1,36 @@
 :root,
 html[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #111317; --sidebar-bg: #14171d; --surface: #171a20; --surface-hover: #212630;
-  --panel: var(--surface); --sub: #1c2028; --sub-hover: var(--surface-hover);
-  --border: #272c36; --border-strong: #373f4e;
-  --text: #eceff4; --text-2: #c5ccd8; --muted: #8b94a6;
-  --accent: #6c88e8; --accent-hover: #5875db; --accent-fg: #ffffff; --accent-ink: #ffffff;
-  --accent-soft: #1d2438; --accent-border: #33426b;
-  --ok: #59ad8a; --ok-solid: #479474; --ok-soft: rgba(89, 173, 138, 0.16); --ok-bg: #172721; --ok-border: #294d3f;
-  --warn: #d9a04d; --warn-solid: #c48b38; --warn-soft: rgba(217, 160, 77, 0.16); --warn-bg: #272015; --warn-border: #4d3d22;
-  --err: #d87878; --err-solid: #c25c5c; --err-soft: rgba(216, 120, 120, 0.16); --err-bg: #2a191a; --err-border: #522b2e; --err-text: #f3cfd3;
+  --sidebar-bg: var(--sidebar, #14171d); --surface: var(--panel, #171a20); --surface-hover: var(--sub-hover, #212630);
+  --accent-hover: var(--accent, #5875db); --accent-fg: var(--accent-ink, #ffffff);
+  --ok-solid: #479474; --ok-bg: #172721;
+  --warn-solid: #c48b38; --warn-bg: #272015;
+  --err-solid: #c25c5c; --err-bg: #2a191a; --err-text: #f3cfd3;
   --lag: #7aa2d4; --lag-hatch-a: rgba(122, 162, 212, 0.38); --lag-hatch-b: rgba(122, 162, 212, 0.12); --lag-border: rgba(122, 162, 212, 0.48);
-  --base-bar: #495569; --pill-bg: #1c2028; --focus: #6c88e8; --focus-bg: rgba(108, 136, 232, 0.12); --focus-border: #33426b;
-  --dot-color: rgba(148, 156, 170, 0.12); --svg-bg: #13161c; --svg-dot: #262c37;
+  --base-bar: #495569; --pill-bg: var(--sub, #1c2028); --focus: var(--accent, #6c88e8); --focus-bg: var(--accent-soft, rgba(108, 136, 232, 0.12)); --focus-border: var(--accent-border, #33426b);
+  --dot-color: rgba(148, 156, 170, 0.12); --svg-bg: var(--bg, #13161c); --svg-dot: var(--border, #262c37);
   --grid-line: rgba(139, 148, 166, 0.14); --future-shade: rgba(108, 136, 232, 0.06); --wall-band: rgba(216, 120, 120, 0.10);
-  --tooltip-bg: #181c24; --tooltip-border: #313847;
+  --tooltip-bg: var(--panel, #181c24); --tooltip-border: var(--border-strong, #313847);
   --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.28); --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.44);
 }
 
+html:not([data-dark-theme]):not([data-light-theme]) { --bg: #111317; --sidebar: #14171d; --panel: #171a20; --sub: #1c2028; --sub-hover: #212630; --border: #272c36; --border-strong: #373f4e; --text: #eceff4; --text-2: #c5ccd8; --muted: #8b94a6; --accent: #6c88e8; --accent-ink: #ffffff; --accent-soft: #1d2438; --accent-border: #33426b; --ok: #59ad8a; --ok-soft: rgba(89, 173, 138, 0.16); --ok-border: #294d3f; --warn: #d9a04d; --warn-soft: rgba(217, 160, 77, 0.16); --warn-border: #4d3d22; --err: #d87878; --err-soft: rgba(216, 120, 120, 0.16); --err-border: #522b2e; }
+
 html[data-theme="light"] {
   color-scheme: light;
-  --bg: #f6f6f3; --sidebar-bg: #efefe9; --surface: #ffffff; --surface-hover: #eaeae2;
-  --panel: var(--surface); --sub: #efefe9; --sub-hover: var(--surface-hover);
-  --border: #e1e2dc; --border-strong: #c9cbc2;
-  --text: #181b20; --text-2: #3d4450; --muted: #646c79;
-  --accent: #3655b3; --accent-hover: #2c4696; --accent-fg: #ffffff; --accent-ink: #ffffff;
-  --accent-soft: #eef2fc; --accent-border: #c5d2f2;
-  --ok: #267355; --ok-solid: #3a8c6c; --ok-soft: rgba(38, 115, 85, 0.14); --ok-bg: #edf7f2; --ok-border: #bddfcf;
-  --warn: #9f6314; --warn-solid: #c98627; --warn-soft: rgba(159, 99, 20, 0.14); --warn-bg: #fcf6ea; --warn-border: #ead2a5;
-  --err: #a83c3c; --err-solid: #c65353; --err-soft: rgba(168, 60, 60, 0.12); --err-bg: #fbf0f0; --err-border: #e8c2c2; --err-text: #7a242e;
+  --sidebar-bg: var(--sidebar, #efefe9); --surface: var(--panel, #ffffff); --surface-hover: var(--sub-hover, #eaeae2);
+  --accent-hover: var(--accent, #2c4696); --accent-fg: var(--accent-ink, #ffffff);
+  --ok-solid: #3a8c6c; --ok-bg: #edf7f2; --warn-solid: #c98627; --warn-bg: #fcf6ea;
+  --err-solid: #c65353; --err-bg: #fbf0f0; --err-text: #7a242e;
   --lag: #426da6; --lag-hatch-a: rgba(66, 109, 166, 0.34); --lag-hatch-b: rgba(66, 109, 166, 0.10); --lag-border: rgba(66, 109, 166, 0.45);
-  --base-bar: #8c96a6; --pill-bg: #efefe9; --focus: #3655b3; --focus-bg: #eef2fc; --focus-border: #c5d2f2;
-  --dot-color: rgba(24, 27, 32, 0.08); --svg-bg: #f2f2ee; --svg-dot: #d6d7d0;
+  --base-bar: #8c96a6; --pill-bg: var(--sub, #efefe9); --focus: var(--accent, #3655b3); --focus-bg: var(--accent-soft, #eef2fc); --focus-border: var(--accent-border, #c5d2f2);
+  --dot-color: rgba(24, 27, 32, 0.08); --svg-bg: var(--bg, #f2f2ee); --svg-dot: var(--border, #d6d7d0);
   --grid-line: rgba(24, 27, 32, 0.08); --future-shade: rgba(54, 85, 179, 0.05); --wall-band: rgba(168, 60, 60, 0.075);
-  --tooltip-bg: #ffffff; --tooltip-border: #c9cbc2;
+  --tooltip-bg: var(--panel, #ffffff); --tooltip-border: var(--border-strong, #c9cbc2);
   --shadow-md: 0 4px 14px rgba(17, 19, 24, 0.06); --shadow-lg: 0 12px 30px rgba(17, 19, 24, 0.12);
 }
+
+html[data-theme="light"]:not([data-light-theme]) { --bg: #f6f6f3; --sidebar: #efefe9; --panel: #ffffff; --sub: #efefe9; --sub-hover: #eaeae2; --border: #e1e2dc; --border-strong: #c9cbc2; --text: #181b20; --text-2: #3d4450; --muted: #646c79; --accent: #3655b3; --accent-ink: #ffffff; --accent-soft: #eef2fc; --accent-border: #c5d2f2; --ok: #267355; --ok-soft: rgba(38, 115, 85, 0.14); --ok-border: #bddfcf; --warn: #9f6314; --warn-soft: rgba(159, 99, 20, 0.14); --warn-border: #ead2a5; --err: #a83c3c; --err-soft: rgba(168, 60, 60, 0.12); --err-border: #e8c2c2; }
 
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 ::selection { background: var(--focus-bg); color: var(--text); }
@@ -51,17 +46,17 @@ code, .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, mon
 .ico { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
 .ico-sm { width: 13px; height: 13px; }
 
-/* ==================== SHELL & SIDEBAR ==================== */
-.shell { display: grid; grid-template-columns: 60px minmax(0, 1fr); min-height: 100vh; transition: grid-template-columns 0.15s ease; }
-.shell.rail-expanded { grid-template-columns: 246px minmax(0, 1fr); }
+/* ==================== SHELL & SIDEBAR (Option A via app-shell-kit) ==================== */
+.shell { min-height: 100vh; }
 .sidebar {
   background: var(--sidebar-bg); border-right: 1px solid var(--border);
-  padding: 13px 9px; display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 12px 9px; display: flex; flex-direction: column; align-items: center; gap: 6px;
   position: sticky; top: 0; height: 100vh; z-index: 30;
 }
-.sidebar.expanded { align-items: stretch; padding: 13px 12px; gap: 6px; }
-.brand-row { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 2px 2px 8px; }
-.sidebar.expanded .brand-row { justify-content: space-between; padding: 2px 4px 8px; }
+.sidebar.expanded { align-items: stretch; padding: 12px 10px; gap: 6px; }
+.brand-row { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 2px 2px 6px; }
+.sidebar.expanded .brand-row { justify-content: space-between; padding: 2px 4px 6px; }
+.sidebar:not(.expanded) .brand { display: none; }
 .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .brand-mark { width: 30px; height: 30px; border-radius: 7px; background: var(--surface); border: 1px solid var(--border); display: grid; place-items: center; flex-shrink: 0; }
 .brand-logo { width: 20px; height: 20px; display: block; }
@@ -141,7 +136,7 @@ code, .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, mon
 .hist-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .breadcrumbs { display: flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bc-link { height: 28px; display: inline-flex; align-items: center; color: var(--muted); font-weight: 500; padding: 0 6px; border-radius: 5px; background: none; border: 0; cursor: pointer; }
-.topbar-single .btn { height: 28px; padding-top: 0; padding-bottom: 0; }
+.topbar-single .btn, .topbar-single .mini-btn { height: 28px; padding-top: 0; padding-bottom: 0; }
 .bc-link:hover { background: var(--pill-bg); color: var(--text); }
 .bc-cur { color: var(--text); font-weight: 650; }
 .bc-sep { color: var(--border-strong); }
@@ -841,16 +836,14 @@ details.tech-log summary { cursor: pointer; padding: 7px 11px; font-size: 12px; 
 .empty-card { padding: 16px; border: 1px dashed var(--border); border-radius: 6px; color: var(--muted); font-size: 13px; text-align: center; }
 
 @media (max-width: 960px) {
-  .shell, .shell.rail-expanded { grid-template-columns: 1fr; }
-  .sidebar { position: static; height: auto; flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--border); }
-  .nav-group { flex-direction: row; width: auto; }
-  .sidebar-bottom { margin-top: 0; margin-left: auto; width: auto; flex-direction: row; border-top: 0; padding-top: 0; }
   .row { grid-template-columns: 1fr 1fr; } .row-actions { grid-column: span 2; justify-content: flex-start; }
   .u-row, .b3-grid, .s2a-pop-grid, .field-grid-2, .field-grid-3 { grid-template-columns: 1fr; }
 }
 
 /* Mode embarqué tiroir (?embed=drawer) pour volet latéral T3 Code */
 html[data-embed="drawer"] .sidebar,
+html[data-embed="drawer"] .as-resizer,
+html[data-embed="drawer"] .as-mobile-backdrop,
 html[data-embed="drawer"] .topbar-single { display: none !important; }
 html[data-embed="drawer"] .shell,
 html[data-embed="drawer"] .shell.rail-expanded { grid-template-columns: 1fr; min-height: 100vh; }

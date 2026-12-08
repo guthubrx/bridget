@@ -6,68 +6,72 @@
 <title>Bridget · Console</title>
 <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
 <script src="./assets/bootstrap.js"></script>
+<link rel="stylesheet" href="./vendor/theme-kit.css" />
+<link rel="stylesheet" href="./vendor/settings-kit.css" />
+<link rel="stylesheet" href="./vendor/app-shell-kit.css" />
 <link rel="stylesheet" href="./vendor/grammaire-kit.css" />
 <link rel="stylesheet" href="./assets/styles.css" />
 </head>
 <body>
-<div class="shell rail-expanded" id="appShell" data-gk-conforme="true">
-  <aside class="sidebar expanded" id="mainSidebar" aria-label="Navigation principale">
-    <div class="brand-row">
-      <div class="brand" title="Bridget Console">
+<div class="shell as-app as-sb-w-240 rail-expanded" id="appShell" data-gk-conforme="true">
+  <aside class="sidebar as-sidebar expanded" id="mainSidebar" aria-label="Navigation principale">
+    <div class="brand-row as-brand-row">
+      <div class="brand as-brand-id" title="Bridget Console">
         <span class="brand-mark" aria-hidden="true"><img class="brand-logo" src="./assets/bridget-logo.svg" alt="" /></span>
         <span class="brand-name nav-txt">Bridget</span>
       </div>
-      <div class="brand-tools nav-txt">
-        <button class="mini-btn" type="button" id="langToggleBtn" title="Changer la langue (FR / EN)" aria-label="Changer la langue">FR</button>
-        <button class="mini-btn" type="button" id="themeToggleBtn" title="Basculer Clair / Sombre" aria-label="Basculer entre le thème clair et le thème sombre">
-          <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-        </button>
-      </div>
+      <button class="as-rail-toggle as-tip-side" type="button" id="railCollapseBtn" data-tip="Replier le menu" title="Replier le menu" aria-label="Replier ou déplier la navigation" aria-expanded="true">
+        <svg class="ico ico-sm" viewBox="0 0 16 16" aria-hidden="true"><line x1="2.5" y1="4.2" x2="13.5" y2="4.2"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><line x1="2.5" y1="11.8" x2="13.5" y2="11.8"/></svg>
+      </button>
     </div>
 
-    <button class="search-btn nav-txt" type="button" id="cmdkOpenBtn" title="Recherche rapide (Cmd+K)">
-      <span class="search-btn-l"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span id="lblSearch">Rechercher...</span></span>
-      <span class="kbd">⌘K</span>
+    <button class="search-btn as-search-btn as-tip-side" type="button" id="cmdkOpenBtn" data-tip="Rechercher (⌘K)" title="Recherche rapide (Cmd+K)" aria-label="Recherche rapide">
+      <span class="search-btn-l"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span class="nav-txt" id="lblSearch">Rechercher...</span></span>
+      <span class="kbd nav-txt">⌘K</span>
     </button>
 
     <div class="nav-group-label nav-txt" id="lblWorkspaces">ESPACES</div>
     <nav class="nav-group">
-      <button class="nav-item" type="button" data-view="fleet" title="Flotte &amp; Serveurs">
+      <button class="nav-item as-tip-side" type="button" data-view="fleet" data-tip="Flotte &amp; Serveurs" title="Flotte &amp; Serveurs">
         <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg><span class="nav-txt" id="navLblFleet">Flotte &amp; Serveurs</span></span>
         <span class="nav-count hidden" id="countFleet"></span>
       </button>
-      <button class="nav-item" type="button" data-view="activity" title="Activité &amp; Graphes">
+      <button class="nav-item as-tip-side" type="button" data-view="activity" data-tip="Activité &amp; Graphes" title="Activité &amp; Graphes">
         <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span class="nav-txt" id="navLblActivity">Activité &amp; Graphes</span></span>
         <span class="nav-count hidden" id="countActivity"></span>
       </button>
-      <button class="nav-item" type="button" data-view="energy" title="Énergie &amp; Routage">
+      <button class="nav-item as-tip-side" type="button" data-view="energy" data-tip="Énergie &amp; Routage" title="Énergie &amp; Routage">
         <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span class="nav-txt" id="navLblEnergy">Énergie &amp; Routage</span></span>
         <span class="nav-count hidden" id="countUsage"></span>
       </button>
-      <button class="nav-item" type="button" data-view="actions" title="À vérifier">
+      <button class="nav-item as-tip-side" type="button" data-view="actions" data-tip="À vérifier" title="À vérifier">
         <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span class="nav-txt" id="navLblActions">À vérifier</span></span>
         <span class="nav-count hidden" id="countActions"></span>
       </button>
     </nav>
 
     <div class="sidebar-bottom">
-      <button class="nav-item" type="button" data-view="settings" title="Paramètres">
+      <button class="nav-item as-tip-side" type="button" data-view="settings" data-tip="Paramètres (⌘,)" title="Paramètres">
         <span class="nav-item-l"><svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="nav-txt" id="navLblSettings">Paramètres</span></span>
+        <span class="nav-count">⌘,</span>
       </button>
       <div class="host-row" id="hostRow" title="Hôte exécutant cette console">
         <span class="host-dot" aria-hidden="true"></span>
         <span class="nav-txt host-label" id="hostBadge">Console locale</span>
         <button class="mini-icon-btn nav-txt" type="button" id="resetUiPrefsBtn" title="Réinitialiser les vues, filtres et tris enregistrés dans ce navigateur" aria-label="Réinitialiser les préférences navigateur">↺</button>
       </div>
-      <button class="nav-item rail-toggle" type="button" id="railCollapseBtn" title="Replier le menu" aria-expanded="true">
-        <span class="nav-item-l"><svg class="nav-ico rail-chev" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span class="nav-txt" id="navLblCollapse">Replier le menu</span></span>
-      </button>
     </div>
   </aside>
 
-  <main class="main" id="mainPane">
+  <div class="as-resizer" id="sidebarResizer" role="separator" aria-orientation="vertical" aria-label="Ajuster la largeur de la barre latérale"></div>
+  <div class="as-mobile-backdrop" id="mobileNavBackdrop"></div>
+
+  <main class="main as-main-col" id="mainPane">
     <header class="topbar-single" id="mainTopbar">
       <div class="nav-left">
+        <button class="as-mobile-burger" type="button" id="mobileMenuBtn" aria-label="Ouvrir la navigation">
+          <svg class="ico ico-sm" viewBox="0 0 16 16" aria-hidden="true"><line x1="2.5" y1="4.2" x2="13.5" y2="4.2"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><line x1="2.5" y1="11.8" x2="13.5" y2="11.8"/></svg>
+        </button>
         <div class="hist-btns">
           <button class="hist-btn" type="button" id="histBackBtn" title="Précédent" aria-label="Précédent">←</button>
           <button class="hist-btn" type="button" id="histFwdBtn" title="Suivant" aria-label="Suivant">→</button>
@@ -81,6 +85,11 @@
         <button class="btn sm" type="button" id="copyLinkBtn" title="Copier le lien exact de cette vue">
           <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
           <span id="lblCopyLink">Copier le lien</span>
+        </button>
+        <span class="top-div"></span>
+        <button class="mini-btn" type="button" id="langToggleBtn" title="Changer la langue (FR / EN)" aria-label="Changer la langue">FR</button>
+        <button class="mini-btn" type="button" id="themeToggleBtn" title="Basculer Clair / Sombre" aria-label="Basculer entre le thème clair et le thème sombre">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
         </button>
       </div>
     </header>
@@ -119,6 +128,9 @@
   </div>
 </div>
 
+<script src="./vendor/theme-kit.iife.js"></script>
+<script src="./vendor/settings-kit.iife.js"></script>
+<script src="./vendor/app-shell-kit.iife.js"></script>
 <script src="./vendor/grammaire-kit.iife.js"></script>
 <script type="module" src="./assets/app.js"></script>
 </body>

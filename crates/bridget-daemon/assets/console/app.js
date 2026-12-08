@@ -181,23 +181,42 @@ function resolveTheme(pref) {
   return mediaDark && mediaDark.matches ? "dark" : "light";
 }
 
+let socleAtelier = null;
+let bridgetNavrailCtrl = null;
+let syncThemeKitEnCours = false;
+
+function initSocleAtelierBridget() {
+  if (!window.AppShellKit?.initialiserSocleAtelier) return;
+  try {
+    socleAtelier = window.AppShellKit.initialiserSocleAtelier({
+      cleStockageThemes: "bridget.themes",
+      themeDefaut: "kairn-classique",
+      modeDefaut: resolveTheme(state.themePref),
+      styleIconesDefaut: "equilibre",
+      surChangementTheme: (etat) => {
+        if (syncThemeKitEnCours) return;
+        document.documentElement.setAttribute("data-theme", etat.estSombre ? "dark" : "light");
+        if (state.activeView === "energy" && state.usageData && typeof render === "function") render();
+      },
+    });
+  } catch {}
+}
+
 function applyTheme(pref) {
   state.themePref = pref;
   const resolved = resolveTheme(pref);
   document.documentElement.setAttribute("data-theme-pref", pref);
   document.documentElement.setAttribute("data-theme", resolved);
+  if (socleAtelier?.themeCtrl?.definirMode) {
+    syncThemeKitEnCours = true;
+    try { socleAtelier.themeCtrl.definirMode(resolved); } finally { syncThemeKitEnCours = false; }
+  }
   for (const btn of document.querySelectorAll(".theme-opt[data-theme-value]")) {
     btn.setAttribute("aria-checked", String(btn.getAttribute("data-theme-value") === pref));
   }
   const lbl = document.getElementById("themeResolved");
-  if (lbl) {
-    lbl.textContent = pref === "system"
-      ? (resolved === "dark" ? "Système · Sombre actif" : "Système · Clair actif")
-      : "";
-  }
-  if (state.activeView === "energy" && state.usageData && typeof render === "function") {
-    render();
-  }
+  if (lbl) lbl.textContent = pref === "system" ? (resolved === "dark" ? "Système · Sombre actif" : "Système · Clair actif") : "";
+  if (state.activeView === "energy" && state.usageData && typeof render === "function") render();
 }
 
 async function setThemePref(value) {
@@ -252,10 +271,15 @@ function applySidebarState() {
   const sh = document.getElementById("appShell");
   const btn = document.getElementById("railCollapseBtn");
   if (sb) sb.classList.toggle("expanded", railExpanded);
-  if (sh) sh.classList.toggle("rail-expanded", railExpanded);
+  if (sh) {
+    sh.classList.toggle("rail-expanded", railExpanded);
+    sh.classList.toggle("is-navrail", !railExpanded);
+  }
   if (btn) {
     btn.setAttribute("aria-expanded", String(railExpanded));
-    btn.title = railExpanded ? "Replier le menu" : "Déplier le menu";
+    const tip = railExpanded ? "Replier le menu" : "Déplier le menu";
+    btn.title = tip;
+    btn.setAttribute("data-tip", tip);
   }
 }
 
@@ -3363,14 +3387,25 @@ function resetBrowserUiPrefs() {
 for (const btn of document.querySelectorAll(".sidebar [data-view]")) {
   btn.onclick = () => selectView(btn.getAttribute("data-view"));
 }
+initSocleAtelierBridget();
+const appShellEl = document.getElementById("appShell");
 const railBtn = document.getElementById("railCollapseBtn");
-if (railBtn) {
-  railBtn.onclick = () => {
-    railExpanded = !railExpanded;
-    saveBrowserUiPrefs();
-    applySidebarState();
-    applyLangChrome();
-  };
+if (appShellEl && window.AppShellKit?.creerControleurNavrail) {
+  bridgetNavrailCtrl = window.AppShellKit.creerControleurNavrail({
+    racineCoque: appShellEl,
+    boutonRepli: railBtn,
+    poigneeRedimension: document.getElementById("sidebarResizer"),
+    boutonMobile: document.getElementById("mobileMenuBtn"),
+    voileMobile: document.getElementById("mobileNavBackdrop"),
+    largeurDefautPx: 240,
+    stockage: {
+      lire: () => ({ railCompact: !railExpanded, largeurPx: Number(localStorage.getItem("bridget_sidebar_w") || 240) || 240 }),
+      ecrire: (e) => { try { localStorage.setItem("bridget_rail_expanded", e.railCompact ? "0" : "1"); localStorage.setItem("bridget_sidebar_w", String(e.largeurPx)); } catch {} },
+    },
+    surChangement: (etat) => { railExpanded = !etat.railCompact; saveBrowserUiPrefs(); applySidebarState(); applyLangChrome(); },
+  });
+} else if (railBtn) {
+  railBtn.onclick = () => { railExpanded = !railExpanded; saveBrowserUiPrefs(); applySidebarState(); applyLangChrome(); };
 }
 const langBtn = document.getElementById("langToggleBtn");
 if (langBtn) langBtn.onclick = () => setLangPref(state.lang === "en" ? "fr" : "en");
