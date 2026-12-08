@@ -23,6 +23,8 @@ mod origin_proof;
 mod specialist_requests;
 mod user_input;
 mod wrapper_dispatch;
+#[cfg(test)]
+pub(crate) use wrapper_dispatch::apply_oauth_clipboard_relay;
 
 use bridget_core::{CircuitBreaker, Deduplicator, EnvelopeGuard, Router, RouterAction};
 use bridget_transport::greffe_authorization::{
@@ -17298,6 +17300,15 @@ fn handle_wrapper_message_with_peer(
         WrapperToDaemon::UsageQuotaCacheMerge { payload_json } => {
             wrapper_dispatch::on_usage_quota_cache_merge(payload_json, conn_id, state)
         }
+        WrapperToDaemon::OAuthClipboardRelay {
+            action,
+            session_id,
+            engine,
+            code,
+            ttl_secs,
+        } => wrapper_dispatch::on_oauth_clipboard_relay(
+            action, session_id, engine, code, ttl_secs, conn_id, state,
+        ),
         WrapperToDaemon::ObservationGap { dropped } => {
             wrapper_dispatch::on_observation_gap(dropped, conn_id, state)
         }

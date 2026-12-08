@@ -11247,6 +11247,9 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
         runtime.identity.machine_id.clone(),
         runtime.config.registry_path.clone(),
     );
+    crate::console_login::spawn_worker_oauth_clipboard_bridge(
+        runtime.config.master_socket.clone(),
+    );
     let origin_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let origin_preparation_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Unique pour toutes les reconnexions ; aucune seconde lecture tant que
