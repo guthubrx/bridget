@@ -219,10 +219,62 @@ pub fn gate_failure_fingerprint(exit_code: Option<i32>, timed_out: bool, output:
     format!("{:x}", Sha256::digest(payload.as_bytes()))
 }
 
+/// Construit un `PATH` assaini pour les portes deterministes :
+/// conserve l'ordre du `PATH` courant du service, puis complete en fin de liste
+/// avec les dossiers d'outils utilisateur et systeme standards (`~/.local/bin`,
+/// `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`)
+/// afin qu'un LaunchAgent macOS ou un service systemd minimal trouve `node`,
+/// `cargo` ou `python3` sans jamais ajouter de chemin relatif ni de secret.
+pub(crate) fn build_sanitized_gate_path() -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: String| {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
+            return;
+        }
+        if !entries.iter().any(|existing| existing == trimmed) {
+            entries.push(trimmed.to_string());
+        }
+    };
+    if let Ok(current) = std::env::var("PATH") {
+        for part in current.split(':') {
+            push_unique(part.to_string());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+        && Path::new(home.trim()).is_absolute()
+    {
+        for rel in [".local/bin", ".cargo/bin"] {
+            let dir = Path::new(home.trim()).join(rel);
+            if dir.is_dir() {
+                push_unique(dir.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for sys_dir in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
+        if Path::new(sys_dir).is_dir()
+            || matches!(sys_dir, "/usr/local/bin" | "/usr/bin" | "/bin")
+        {
+            push_unique(sys_dir.to_string());
+        }
+    }
+    if entries.is_empty() {
+        "/usr/local/bin:/usr/bin:/bin".to_string()
+    } else {
+        entries.join(":")
+    }
+}
+
 fn sanitize_env_for_gate(cmd: &mut Command) {
     cmd.env_clear();
     const ALLOWED_KEYS: &[&str] = &[
-        "PATH",
         "HOME",
         "TMPDIR",
         "LANG",
@@ -239,9 +291,7 @@ fn sanitize_env_for_gate(cmd: &mut Command) {
             cmd.env(key, val);
         }
     }
-    if std::env::var_os("PATH").is_none() {
-        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
-    }
+    cmd.env("PATH", build_sanitized_gate_path());
 }
 
 fn git_head_sha(dir: &Path) -> Result<String, String> {
@@ -446,13 +496,25 @@ pub fn execute_gate_in_dir(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
+            let prog_display: String = argv[0].trim().chars().take(80).collect();
+            let reason = if error.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "gate_spawn_failed: executable '{}' introuvable dans le PATH de cette machine ({error}) ; dossier de travail present ; cibler une machine disposant de cet outil via machine_id ou installer '{}' dans ~/.local/bin ou /opt/homebrew/bin",
+                    prog_display, prog_display
+                )
+            } else {
+                format!(
+                    "gate_spawn_failed: lancement de '{}' impossible ({error})",
+                    prog_display
+                )
+            };
             return GateExecOutput {
                 passed: false,
                 exit_code: None,
                 timed_out: false,
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_excerpt: String::new(),
-                unavailable_reason: Some(format!("gate_spawn_failed:{error}")),
+                unavailable_reason: Some(reason),
             };
         }
     };
@@ -1068,5 +1130,46 @@ mod tests {
         assert_eq!(failed.exit_code, Some(2));
         assert!(failed.output_excerpt.contains("boom"));
         assert_ne!(failed.digest, first.digest);
+    }
+
+    #[test]
+    fn incident464_gate_spawn_not_found_explains_missing_executable_and_enriches_path() {
+        let (dir, sha) = init_temp_git_repo();
+        let res = execute_gate_in_dir(
+            dir.path(),
+            &sha,
+            &["outil-inexistant-bridget-464".into(), "--version".into()],
+            10,
+        );
+        assert!(!res.passed);
+        let reason = res
+            .unavailable_reason
+            .as_deref()
+            .expect("unavailable_reason attendu sur binaire absent");
+        assert!(reason.starts_with("gate_spawn_failed:"), "{reason}");
+        assert!(
+            reason.contains("outil-inexistant-bridget-464"),
+            "le diagnostic doit nommer l'executable manquant : {reason}"
+        );
+        assert!(
+            reason.contains("introuvable dans le PATH")
+                && reason.contains("dossier de travail present"),
+            "le diagnostic doit distinguer binaire absent et dossier de travail : {reason}"
+        );
+        assert!(
+            !reason.contains('\u{2014}') && !reason.contains('\u{2013}'),
+            "aucun tiret cadratin/demi-cadratin dans le refus : {reason}"
+        );
+
+        let sanitized = build_sanitized_gate_path();
+        let parts: Vec<&str> = sanitized.split(':').collect();
+        assert!(
+            parts.iter().all(|p| Path::new(p).is_absolute()),
+            "build_sanitized_gate_path ne doit jamais inclure de chemin relatif : {sanitized}"
+        );
+        assert!(
+            parts.contains(&"/usr/bin") && parts.contains(&"/bin"),
+            "chemins systeme essentiels requis : {sanitized}"
+        );
     }
 }

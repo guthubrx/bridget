@@ -485,7 +485,6 @@ fn run_bounded_argv_gate(wt_dir: &Path, argv: &[String], timeout_secs: u64) -> R
         .stderr(Stdio::null());
     cmd.env_clear();
     for key in [
-        "PATH",
         "HOME",
         "TMPDIR",
         "USER",
@@ -498,10 +497,20 @@ fn run_bounded_argv_gate(wt_dir: &Path, argv: &[String], timeout_secs: u64) -> R
             cmd.env(key, val);
         }
     }
+    cmd.env(
+        "PATH",
+        crate::deterministic_gate::build_sanitized_gate_path(),
+    );
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("lancement gate '{prog}' impossible : {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "lancement gate '{prog}' impossible : executable introuvable dans le PATH de cette machine ({e})"
+            )
+        } else {
+            format!("lancement gate '{prog}' impossible : {e}")
+        }
+    })?;
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(5, 600));
     loop {
         match child.try_wait() {

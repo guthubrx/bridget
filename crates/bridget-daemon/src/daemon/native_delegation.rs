@@ -22210,7 +22210,7 @@ pub(super) fn run_deterministic_gate_for_task_pub(
                 .map(|w| w.path.clone())
                 .filter(|p| !p.trim().is_empty())
                 .unwrap_or_else(|| task.cwd.clone());
-            Err(dir)
+            Err((dir, st.host.clone()))
         }
     };
 
@@ -22282,21 +22282,41 @@ pub(super) fn run_deterministic_gate_for_task_pub(
             if observed != execution {
                 return unavailable("gate_worker_execution_mismatch".into());
             }
+            let enriched_reason = reason.map(|r| {
+                if r.starts_with("gate_spawn_failed:") {
+                    format!(
+                        "{r} (machine={} ; commit producteur intact, les autres etapes independantes ne sont pas bloquees)",
+                        worker.machine_id
+                    )
+                } else {
+                    r
+                }
+            });
             crate::deterministic_gate::GateExecOutput {
                 passed,
                 exit_code,
                 timed_out,
                 duration_ms,
                 output_excerpt,
-                unavailable_reason: reason,
+                unavailable_reason: enriched_reason,
             }
         }
-        Err(local_dir) => crate::deterministic_gate::execute_gate_in_dir(
-            Path::new(&local_dir),
-            expected_commit,
-            argv,
-            timeout_secs,
-        ),
+        Err((local_dir, local_host)) => {
+            let mut out = crate::deterministic_gate::execute_gate_in_dir(
+                Path::new(&local_dir),
+                expected_commit,
+                argv,
+                timeout_secs,
+            );
+            if let Some(r) = out.unavailable_reason.as_mut()
+                && r.starts_with("gate_spawn_failed:")
+            {
+                *r = format!(
+                    "{r} (machine={local_host} ; commit producteur intact, les autres etapes independantes ne sont pas bloquees)"
+                );
+            }
+            out
+        }
     }
 }
 
