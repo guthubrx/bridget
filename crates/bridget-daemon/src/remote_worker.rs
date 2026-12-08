@@ -11243,6 +11243,10 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
         runtime.source.clone(),
     );
     let _catalogue_guard = crate::provider_catalogue::ServiceGuard(catalogues.clone());
+    crate::usage_quotas::spawn_worker_local_usage_reporter(
+        runtime.identity.machine_id.clone(),
+        runtime.config.registry_path.clone(),
+    );
     let origin_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let origin_preparation_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Unique pour toutes les reconnexions ; aucune seconde lecture tant que

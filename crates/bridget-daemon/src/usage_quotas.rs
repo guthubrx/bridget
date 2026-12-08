@@ -629,6 +629,37 @@ pub(crate) fn maybe_spawn_background_refresh(registry_path: PathBuf) {
     }
 }
 
+/// Lance un fil d'arriere-plan dans un worker distant (hors maitre `cartae`) qui sonde
+/// uniquement ses propres comptes locaux a 0 jeton toutes les 5 minutes et pousse les
+/// quotas frais vers le maitre via `bridget usage --merge-stdin`.
+/// Cela permet au routeur sur `cartae` de connaitre en continu les pools (ex. Antigravity
+/// 3p-weekly vs gemini-weekly, Codex, Claude, Cursor) des Mac derriere NAT.
+pub(crate) fn spawn_worker_local_usage_reporter(machine_id: String, registry_path: PathBuf) {
+    if cfg!(test)
+        || machine_id == "cartae"
+        || std::env::var("BRIDGET_DISABLE_USAGE_BG_PROBE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name(format!("bridget-worker-usage-{machine_id}"))
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            loop {
+                let _ = collect_usage_targeted_inner(
+                    None,
+                    None,
+                    false,
+                    Some(&registry_path),
+                    true,
+                    Some(&machine_id),
+                );
+                std::thread::sleep(Duration::from_secs(USAGE_CACHE_TTL_SECS));
+            }
+        });
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct QuotaWindow {
     pub window: String,
@@ -1324,6 +1355,200 @@ fn load_cache_from(path: &Path) -> UsageCacheFile {
         version: 1,
         ..Default::default()
     })
+}
+
+fn acquire_usage_cache_lock(path: &Path) -> Option<File> {
+    let parent = path.parent()?;
+    let _ = crate::environment::ensure_private_directory(parent);
+    let lock_path = parent.join(".usage-quotas.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .ok()?;
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc == 0 { Some(file) } else { None }
+}
+
+fn entry_switched_account(dst: &CachedQuotaEntry, src: &CachedQuotaEntry) -> bool {
+    if src.observed_at <= dst.observed_at {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (
+        dst.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        src.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) && a != b
+    {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (
+        dst.account_email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        src.account_email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) && !a.eq_ignore_ascii_case(b)
+    {
+        return true;
+    }
+    false
+}
+
+/// Fusionne une entree entrante dans une entree existante fenetre par fenetre selon
+/// `observed_at`, tout en remplaçant integralement l'entree si le compte actif de cette
+/// machine a change (ex. bascule Trousseau macOS).
+fn merge_cached_entry(dst: &mut CachedQuotaEntry, src: &CachedQuotaEntry) -> bool {
+    if entry_switched_account(dst, src) {
+        *dst = src.clone();
+        return true;
+    }
+    let mut changed = false;
+    for (wkey, sw) in &src.windows {
+        let take = match dst.windows.get(wkey) {
+            None => true,
+            Some(dw) => {
+                sw.observed_at > dw.observed_at
+                    || (sw.observed_at == dw.observed_at
+                        && ((dw.pool.is_none() && sw.pool.is_some())
+                            || (dw.used_percent.is_none() && sw.used_percent.is_some())))
+            }
+        };
+        if take {
+            dst.windows.insert(wkey.clone(), sw.clone());
+            changed = true;
+        }
+    }
+    let src_newer = src.observed_at > dst.observed_at;
+    if (src_newer || dst.account_id.as_deref().is_none_or(|s| s.trim().is_empty()))
+        && src.account_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && dst.account_id != src.account_id
+    {
+        dst.account_id = src.account_id.clone();
+        changed = true;
+    }
+    if (src_newer || dst.account_email.as_deref().is_none_or(|s| s.trim().is_empty()))
+        && src.account_email.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && dst.account_email != src.account_email
+    {
+        dst.account_email = src.account_email.clone();
+        changed = true;
+    }
+    if (src_newer || dst.logged_in.is_none())
+        && src.logged_in.is_some()
+        && dst.logged_in != src.logged_in
+    {
+        dst.logged_in = src.logged_in;
+        changed = true;
+    }
+    if (src_newer || dst.plan_type.is_none())
+        && src.plan_type.is_some()
+        && dst.plan_type != src.plan_type
+    {
+        dst.plan_type = src.plan_type.clone();
+        changed = true;
+    }
+    if (src_newer || dst.connection_id.is_none())
+        && src.connection_id.is_some()
+        && dst.connection_id != src.connection_id
+    {
+        dst.connection_id = src.connection_id.clone();
+        changed = true;
+    }
+    if src_newer {
+        if src.credits_balance.is_some() {
+            dst.credits_balance = src.credits_balance.clone();
+        }
+        if src.credits_unlimited {
+            dst.credits_unlimited = true;
+        }
+        if src.manual_resets_available.is_some() {
+            dst.manual_resets_available = src.manual_resets_available;
+            dst.manual_reset_expirations = src.manual_reset_expirations.clone();
+        }
+        if !src.source.is_empty() {
+            dst.source = src.source.clone();
+        }
+        if src.auth_checked_at.is_some() {
+            dst.auth_checked_at = src.auth_checked_at;
+        }
+        dst.observed_at = src.observed_at;
+        changed = true;
+    }
+    changed
+}
+
+/// Fusionne dans `usage-quotas.json` les entrees sondees localement sur un hote distant
+/// (sans jamais ecraser les entrees locales de la machine courante).
+fn merge_remote_entries_into_cache_file(
+    path: &Path,
+    incoming: &UsageCacheFile,
+    local_machine: &str,
+) -> Result<usize, String> {
+    let _lock = acquire_usage_cache_lock(path);
+    let mut current = load_cache_from(path);
+    current.version = 1;
+    let mut merged = 0usize;
+    for (k, entry) in &incoming.entries {
+        let mid = entry.machine_id.trim();
+        if mid.is_empty() || mid == local_machine {
+            continue;
+        }
+        match current.entries.get_mut(k) {
+            None => {
+                current.entries.insert(k.clone(), entry.clone());
+                merged += 1;
+            }
+            Some(existing) => {
+                if merge_cached_entry(existing, entry) {
+                    merged += 1;
+                }
+            }
+        }
+    }
+    for (k, rem) in &incoming.remembered_accounts {
+        let replace = current
+            .remembered_accounts
+            .get(k)
+            .is_none_or(|cur| cur.observed_at < rem.observed_at);
+        if replace {
+            current.remembered_accounts.insert(k.clone(), rem.clone());
+            merged += 1;
+        }
+    }
+    if merged > 0 {
+        save_cache_to(path, &current)?;
+    }
+    Ok(merged)
+}
+
+/// Sauvegarde `cache` en fusionnant d'abord toute mise a jour concurrente plus recente
+/// deja ecrite sur disque (ex. push recu d'un worker Mac pendant une sonde sur le maitre).
+fn save_cache_merging_disk(path: &Path, cache: &mut UsageCacheFile) -> Result<(), String> {
+    let _lock = acquire_usage_cache_lock(path);
+    let disk = load_cache_from(path);
+    for (k, disk_entry) in disk.entries {
+        match cache.entries.get_mut(&k) {
+            None => {
+                cache.entries.insert(k, disk_entry);
+            }
+            Some(cur) => {
+                let _ = merge_cached_entry(cur, &disk_entry);
+            }
+        }
+    }
+    for (k, disk_rem) in disk.remembered_accounts {
+        let replace = cache
+            .remembered_accounts
+            .get(&k)
+            .is_none_or(|cur| cur.observed_at < disk_rem.observed_at);
+        if replace {
+            cache.remembered_accounts.insert(k, disk_rem);
+        }
+    }
+    cache.version = 1;
+    save_cache_to(path, cache)
 }
 
 fn save_cache_to(path: &Path, cache: &UsageCacheFile) -> Result<(), String> {
@@ -3498,6 +3723,73 @@ fn fetch_remote_cache_if_useful(
     serde_json::from_slice::<UsageCacheFile>(&output.stdout).ok()
 }
 
+/// Pousse les entrees locales fraiches de cette machine (ex. `monordinateur`, `macbook-m1`)
+/// vers le cache `usage-quotas.json` du maitre `cartae` via `bridget usage --merge-stdin`.
+/// Borne strictement a 4 secondes et silencieux en cas d'indisponibilite reseau.
+fn push_local_cache_to_master_if_useful(
+    local_machine: &str,
+    machines: &[String],
+    cache: &UsageCacheFile,
+    force_push_to_master: bool,
+) {
+    if cfg!(test)
+        || local_machine == "cartae"
+        || (!force_push_to_master && !machines.iter().any(|m| m == "cartae"))
+    {
+        return;
+    }
+    let mut subset = UsageCacheFile {
+        version: 1,
+        entries: BTreeMap::new(),
+        remembered_accounts: BTreeMap::new(),
+    };
+    for (k, entry) in &cache.entries {
+        if entry.machine_id == local_machine && entry.observed_at > 0 {
+            subset.entries.insert(k.clone(), entry.clone());
+        }
+    }
+    if subset.entries.is_empty() {
+        return;
+    }
+    let Ok(payload) = serde_json::to_vec(&subset) else {
+        return;
+    };
+    let Ok(mut child) = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=3",
+            "cartae",
+            "\"$HOME/.local/bin/bridget\" usage --merge-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&payload);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn collect_live_daemon_rate_limits(now: i64) -> Vec<(String, String, Vec<CachedWindow>)> {
     let Ok(ns) = crate::environment::Namespace::from_environment() else {
         return Vec::new();
@@ -4635,6 +4927,24 @@ pub(crate) fn collect_usage_targeted(
     force_refresh: bool,
     registry_override: Option<&Path>,
 ) -> Result<UsageReport, String> {
+    collect_usage_targeted_inner(
+        provider_filter_raw,
+        target_subscription_id,
+        force_refresh,
+        registry_override,
+        false,
+        None,
+    )
+}
+
+fn collect_usage_targeted_inner(
+    provider_filter_raw: Option<&str>,
+    target_subscription_id: Option<&str>,
+    force_refresh: bool,
+    registry_override: Option<&Path>,
+    local_only: bool,
+    local_machine_override: Option<&str>,
+) -> Result<UsageReport, String> {
     let filter = match provider_filter_raw {
         Some(raw) => normalize_provider_alias(raw)?,
         None => None,
@@ -4650,7 +4960,7 @@ pub(crate) fn collect_usage_targeted(
             remembered_accounts: BTreeMap::new(),
         });
 
-    let (local_machine, machines, targets) =
+    let (detected_local_machine, machines, targets) =
         load_fleet_connections_with_machines(registry_override).unwrap_or_else(|_| {
             (
                 crate::accounts_connect::local_machine_name(),
@@ -4658,8 +4968,15 @@ pub(crate) fn collect_usage_targeted(
                 Vec::new(),
             )
         });
+    let local_machine = local_machine_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(detected_local_machine);
 
-    if let Some(remote_cache) = fetch_remote_cache_if_useful(&local_machine, &machines) {
+    if !local_only
+        && let Some(remote_cache) = fetch_remote_cache_if_useful(&local_machine, &machines)
+    {
         for (k, entry) in remote_cache.entries {
             if entry.engine == "codex" && entry.source != "codex_rpc_probe" {
                 continue;
@@ -4700,6 +5017,10 @@ pub(crate) fn collect_usage_targeted(
 
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for target in &targets {
+        let is_effective_local = target.is_local || target.machine_id == local_machine;
+        if local_only && !is_effective_local {
+            continue;
+        }
         let effective_engine = if target.engine == "claude" && is_glm_target(target) {
             "glm"
         } else {
@@ -4727,7 +5048,7 @@ pub(crate) fn collect_usage_targeted(
             machine_id: target.machine_id.clone(),
             profile_dir: prof.map(str::to_string),
             command: target.command.clone(),
-            is_local: target.is_local,
+            is_local: is_effective_local,
             account_label: if effective_engine == "glm" {
                 "GLM (gclaude)".to_string()
             } else {
@@ -5711,8 +6032,10 @@ pub(crate) fn collect_usage_targeted(
     }
 
     if cache_dirty && let Some(path) = cpath.as_deref() {
-        cache.version = 1;
-        let _ = save_cache_to(path, &cache);
+        let _ = save_cache_merging_disk(path, &mut cache);
+    }
+    if local_machine != "cartae" && (cache_dirty || local_only) {
+        push_local_cache_to_master_if_useful(&local_machine, &machines, &cache, local_only);
     }
 
     propagate_known_emails_by_account_id(&mut raw_subscriptions);
@@ -5743,8 +6066,7 @@ pub(crate) fn collect_usage_targeted(
     if update_remembered_accounts(&mut cache, &subscriptions, now)
         && let Some(path) = cpath.as_deref()
     {
-        cache.version = 1;
-        let _ = save_cache_to(path, &cache);
+        let _ = save_cache_merging_disk(path, &mut cache);
     }
     append_inactive_remembered_accounts(&cache, &mut subscriptions, filter, &engine_connections, now);
 
@@ -6670,6 +6992,7 @@ pub(crate) fn run_cli(args: &[String]) {
     let mut refresh = false;
     let mut as_json = false;
     let mut as_html = false;
+    let mut merge_stdin = false;
 
     for arg in args {
         match arg.as_str() {
@@ -6682,6 +7005,7 @@ pub(crate) fn run_cli(args: &[String]) {
             "--refresh" => refresh = true,
             "--json" => as_json = true,
             "--html" => as_html = true,
+            "--merge-stdin" => merge_stdin = true,
             other if other.starts_with('-') => {
                 eprintln!("option inconnue pour bridget usage : {other}");
                 crate::cli_table::exit(2);
@@ -6692,6 +7016,48 @@ pub(crate) fn run_cli(args: &[String]) {
                     crate::cli_table::exit(2);
                 }
                 provider = Some(other.to_string());
+            }
+        }
+    }
+
+    if merge_stdin {
+        use std::io::Read as _;
+        const MAX_MERGE_BYTES: usize = 2 * 1024 * 1024;
+        let mut buf = Vec::new();
+        let read_res = std::io::stdin()
+            .take((MAX_MERGE_BYTES + 1) as u64)
+            .read_to_end(&mut buf);
+        if let Err(e) = read_res {
+            eprintln!("lecture stdin impossible : {e}");
+            crate::cli_table::exit(1);
+        }
+        if buf.len() > MAX_MERGE_BYTES {
+            eprintln!("charge usage-quotas trop volumineuse (> 2 Mio)");
+            crate::cli_table::exit(1);
+        }
+        let incoming: UsageCacheFile = match serde_json::from_slice(&buf) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("JSON usage-quotas invalide : {e}");
+                crate::cli_table::exit(1);
+            }
+        };
+        let path = match cache_path() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("chemin cache usage-quotas indisponible : {e}");
+                crate::cli_table::exit(1);
+            }
+        };
+        let local = crate::accounts_connect::local_machine_name();
+        match merge_remote_entries_into_cache_file(&path, &incoming, &local) {
+            Ok(merged) => {
+                println!("{}", serde_json::json!({"status": "ok", "merged": merged}));
+                return;
+            }
+            Err(e) => {
+                eprintln!("fusion usage-quotas impossible : {e}");
+                crate::cli_table::exit(1);
             }
         }
     }
@@ -8778,7 +9144,7 @@ __BRIDGET_AGY_RC__0
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::environment::ensure_private_directory(&dir).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -8902,6 +9268,226 @@ __BRIDGET_AGY_RC__0
         assert_eq!(
             resolve_passive_used_percent(&fact_7d, Some(&prev_7d), now),
             Some(81)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incident_remote_mac_usage_merge_blocks_exhausted_3p_and_keeps_gemini_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-usage-remote-merge-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        crate::environment::ensure_private_directory(&dir).unwrap();
+        let path = dir.join("usage-quotas.json");
+        let now = 1_796_716_710i64;
+
+        // 1. Etat initial sur le maitre cartae : entree monordinateur sans email ni 3p-weekly
+        //    frais (vieille erreur unknown expiree), et entree locale cartae saine.
+        let mut master = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+            remembered_accounts: BTreeMap::new(),
+        };
+        master.entries.insert(
+            "antigravity:cartae:default".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "cartae".into(),
+                agent_type: "antigravity-cartae".into(),
+                connection_id: Some("antigravity-cartae".into()),
+                account_email: Some("fullflare@runbox.com".into()),
+                logged_in: Some(true),
+                source: "antigravity_cli_usage".into(),
+                observed_at: now - 10,
+                windows: BTreeMap::from([(
+                    "3p-weekly".into(),
+                    CachedWindow {
+                        window: "3p-weekly".into(),
+                        pool: Some("Claude/GPT".into()),
+                        used_percent: Some(23),
+                        resets_at: Some(now + 400_000),
+                        status: "available".into(),
+                        observed_at: now - 10,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        master.entries.insert(
+            "antigravity:monordinateur:default".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "monordinateur".into(),
+                agent_type: "antigravity-mac".into(),
+                connection_id: Some("antigravity-mac".into()),
+                source: "daemon_runtime_event".into(),
+                observed_at: now - 128_000,
+                windows: BTreeMap::from([(
+                    "unknown".into(),
+                    CachedWindow {
+                        window: "unknown".into(),
+                        pool: None,
+                        used_percent: Some(100),
+                        resets_at: None,
+                        status: "rate_limit_reached".into(),
+                        observed_at: now - 128_000,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        save_cache_to(&path, &master).unwrap();
+
+        // 2. Push montant de la sonde 0-jeton de monordinateur (et tentative ignoree de toucher cartae).
+        let mut incoming = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+            remembered_accounts: BTreeMap::new(),
+        };
+        incoming.entries.insert(
+            "antigravity:monordinateur:default".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "monordinateur".into(),
+                agent_type: "antigravity-mac".into(),
+                connection_id: Some("antigravity-mac".into()),
+                account_id: Some("agy:3p-weekly:1797029380|gemini-weekly:1797112468".into()),
+                account_email: Some("fullflare@gmail.com".into()),
+                logged_in: Some(true),
+                source: "antigravity_cli_usage".into(),
+                observed_at: now - 149,
+                windows: BTreeMap::from([
+                    (
+                        "3p-weekly".into(),
+                        CachedWindow {
+                            window: "3p-weekly".into(),
+                            pool: Some("Claude/GPT".into()),
+                            used_percent: Some(100),
+                            resets_at: Some(now + 312_000),
+                            status: "rejected".into(),
+                            observed_at: now - 149,
+                        },
+                    ),
+                    (
+                        "gemini-weekly".into(),
+                        CachedWindow {
+                            window: "gemini-weekly".into(),
+                            pool: Some("Gemini".into()),
+                            used_percent: Some(65),
+                            resets_at: Some(now + 395_000),
+                            status: "available".into(),
+                            observed_at: now - 149,
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+        );
+        // Une entree visant `cartae` venant d'un distant ne doit jamais ecraser le maitre.
+        incoming.entries.insert(
+            "antigravity:cartae:default".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "cartae".into(),
+                account_email: Some("spoof@example.com".into()),
+                observed_at: now + 5,
+                ..Default::default()
+            },
+        );
+
+        let merged = merge_remote_entries_into_cache_file(&path, &incoming, "cartae").unwrap();
+        assert_eq!(merged, 1);
+
+        let after = load_cache_from(&path);
+        assert_eq!(
+            after.entries["antigravity:cartae:default"]
+                .account_email
+                .as_deref(),
+            Some("fullflare@runbox.com"),
+            "le push distant ne doit jamais ecraser une entree du maitre"
+        );
+
+        // 3. Le routeur sur cartae bloque immediatement Claude/GPT (pool 3p) sur antigravity-mac
+        //    mais garde Gemini ouvert (65 % utilise = 35 % restant).
+        let q_claude = routing_quota_from_cache_for_model_at(
+            &path,
+            "antigravity-mac",
+            "antigravity",
+            "monordinateur",
+            None,
+            Some("claude-sonnet-5-5-high"),
+            now,
+        )
+        .expect("quota 3p attendu");
+        assert!(
+            q_claude.launch_blocked && q_claude.exhausted,
+            "claude-sonnet sur antigravity-mac doit etre bloque des la fusion du push Mac : {q_claude:?}"
+        );
+
+        let q_gemini = routing_quota_from_cache_for_model_at(
+            &path,
+            "antigravity-mac",
+            "antigravity",
+            "monordinateur",
+            None,
+            Some("gemini-4-carbon-high"),
+            now,
+        )
+        .expect("quota gemini attendu");
+        assert!(
+            !q_gemini.launch_blocked && !q_gemini.exhausted,
+            "gemini sur antigravity-mac doit rester disponible : {q_gemini:?}"
+        );
+
+        // 4. Si monordinateur bascule de compte (ex. coffre Trousseau vers marguerite),
+        //    les vieilles fenetres 3p-weekly=100% de l'ancien compte sont remplacees proprement.
+        let mut switched = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+            remembered_accounts: BTreeMap::new(),
+        };
+        switched.entries.insert(
+            "antigravity:monordinateur:default".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "monordinateur".into(),
+                agent_type: "antigravity-mac".into(),
+                connection_id: Some("antigravity-mac".into()),
+                account_id: Some("agy:3p-weekly:1797172300|gemini-weekly:1797112287".into()),
+                account_email: Some("marguerite.vergnais@gmail.com".into()),
+                logged_in: Some(true),
+                source: "antigravity_cli_usage".into(),
+                observed_at: now + 30,
+                windows: BTreeMap::from([(
+                    "3p-weekly".into(),
+                    CachedWindow {
+                        window: "3p-weekly".into(),
+                        pool: Some("Claude/GPT".into()),
+                        used_percent: Some(17),
+                        resets_at: Some(now + 455_000),
+                        status: "available".into(),
+                        observed_at: now + 30,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        merge_remote_entries_into_cache_file(&path, &switched, "cartae").unwrap();
+        let q_claude_after_switch = routing_quota_from_cache_for_model_at(
+            &path,
+            "antigravity-mac",
+            "antigravity",
+            "monordinateur",
+            None,
+            Some("claude-sonnet-5-5-high"),
+            now + 35,
+        )
+        .expect("quota 3p attendu apres bascule de compte");
+        assert!(
+            !q_claude_after_switch.launch_blocked && !q_claude_after_switch.exhausted,
+            "apres bascule de compte sur monordinateur, le pool 3p du nouveau compte doit etre ouvert"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
