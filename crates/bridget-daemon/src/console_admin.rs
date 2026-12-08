@@ -2947,6 +2947,25 @@ pub(crate) async fn route_api_updates_install(
 #[path = "console_admin_tests.rs"]
 mod tests;
 
+/// Dossier utilisateur réel d'une machine : local par `HOME`, distant par SSH. O(1).
+fn target_home_dir(machine: &str, local_machine: &str) -> Option<String> {
+    if machine == local_machine {
+        return std::env::var("HOME").ok().filter(|h| h.starts_with('/'));
+    }
+    if !valid_machine_id(machine) {
+        return None;
+    }
+    let out = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", machine, "printf %s \"$HOME\""])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let home = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && home.starts_with('/') && !home.contains(char::is_whitespace))
+        .then_some(home)
+}
+
 /// Spec 320 : retrait d'un serveur de la fédération, exécuté sur le maître.
 #[derive(Deserialize)]
 pub(crate) struct MachineRemoveRequest {
@@ -3505,8 +3524,10 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
                 continue;
             };
             let full_slot = format!("{eng}-{slot_clean}-{machine}");
-            let Some(home_prefix) =
-                crate::accounts_connect::derive_home_prefix_from_path(&src.registry_path)
+            // Le dossier utilisateur de la machine CIBLE : le registre source peut être
+            // celui du maître (Linux, /home/...) alors que la cible est un Mac (/Users/...).
+            let Some(home_prefix) = target_home_dir(machine, &local_machine)
+                .or_else(|| crate::accounts_connect::derive_home_prefix_from_path(&src.registry_path))
                     .or_else(|| {
                         if *machine == local_machine {
                             std::env::var("HOME").ok().filter(|h| !h.trim().is_empty())
