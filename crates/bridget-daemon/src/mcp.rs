@@ -735,6 +735,46 @@ fn identity_error_result(id: Value, identity_error: &crate::mcp_identity::Identi
     )
 }
 
+fn is_readonly_hot_reload_relink_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "bridget_task_status"
+            | "bridget_task_wait"
+            | "bridget_graph_status"
+            | "bridget_journal"
+            | "bridget_who"
+            | "bridget_status"
+            | "bridget_read_artifact"
+            | "bridget_read_commit_file"
+            | "bridget_ledger"
+            | "bridget_specialists"
+            | "bridget_capabilities"
+    )
+}
+
+fn is_transient_hot_reload_relink_error(err: &ToolError) -> bool {
+    match err {
+        ToolError::Technical {
+            code: "auxiliary_identity_unproven",
+            message,
+        } => message.contains("primary_absent") || message.contains("primary_not_live"),
+        ToolError::Technical {
+            code: "permission_attestation_unavailable" | "native_delegation_refused",
+            message,
+        } => {
+            message.contains("origin_binding_unavailable")
+                || message.contains("origin_worker_unavailable")
+                || message.contains("origin_proof_unavailable")
+                || message.contains("origin_proof_busy")
+        }
+        ToolError::Technical {
+            code: "daemon_unreachable",
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
 fn execute_tool(
     identity: &crate::mcp_identity::ResolvedIdentity,
     name: &str,
@@ -744,7 +784,37 @@ fn execute_tool(
         .as_object()
         .ok_or_else(|| ToolError::InvalidParams("arguments d'outil invalides".to_string()))?;
     let socket = crate::daemon::DaemonConfig::default().socket_path;
-    execute_tool_at_with_identity(identity, name, arguments, &socket)
+    let mut outcome = execute_tool_at_with_identity(identity, name, arguments, &socket);
+    if is_readonly_hot_reload_relink_tool(name) {
+        // Pendant une bascule a chaud du daemon ou d'un worker (~2 a 9 s), absorber
+        // silencieusement primary_absent / origin_binding_unavailable sur les seules
+        // lectures idempotentes, sans jamais rejouer une mutation.
+        #[cfg(not(test))]
+        const READONLY_HOT_RELOAD_BACKOFFS: &[std::time::Duration] = &[
+            std::time::Duration::from_millis(400),
+            std::time::Duration::from_millis(800),
+            std::time::Duration::from_millis(1400),
+            std::time::Duration::from_millis(2000),
+            std::time::Duration::from_millis(2500),
+        ];
+        #[cfg(test)]
+        const READONLY_HOT_RELOAD_BACKOFFS: &[std::time::Duration] = &[
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(15),
+        ];
+        for delay in READONLY_HOT_RELOAD_BACKOFFS {
+            let should_retry = outcome
+                .as_ref()
+                .err()
+                .is_some_and(is_transient_hot_reload_relink_error);
+            if !should_retry {
+                break;
+            }
+            sleep_interruptible_mcp(*delay)?;
+            outcome = execute_tool_at_with_identity(identity, name, arguments, &socket);
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]
