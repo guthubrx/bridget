@@ -4281,6 +4281,9 @@ fn update_remembered_accounts(
                     machine_id: s.machine_id.clone(),
                     account_id: s.account_id.clone(),
                     account_email: Some(email.to_string()),
+                    // Connexions où ce compte a été vu : relie le relevé mémorisé à sa
+                    // ligne quand le profil se déconnecte et perd son email.
+                    connection_id: Some(s.connection_ids.join(",")).filter(|c| !c.is_empty()),
                     logged_in: Some(false),
                     plan_type: s.plan_type.clone(),
                     source: "remembered_account".to_string(),
@@ -4361,6 +4364,35 @@ fn append_inactive_remembered_accounts(
         }
         let windows = materialize_remembered_windows(&entry.windows, now, &entry.engine);
         if windows.is_empty() {
+            continue;
+        }
+        // Ligne existante du même compte, devenue anonyme (profil déconnecté) :
+        // y fusionner l'email et le dernier relevé au lieu d'ajouter un doublon.
+        let seen: BTreeSet<&str> = entry
+            .connection_id
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .filter(|c| !c.is_empty())
+            .collect();
+        let compact: String = email
+            .to_ascii_lowercase()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        if let Some(sub) = subs.iter_mut().find(|s| {
+            s.engine == entry.engine
+                && s.account_email.as_deref().is_none_or(|e| e.trim().is_empty())
+                && s.connection_ids.iter().any(|c| {
+                    seen.contains(c.as_str()) || (compact.len() >= 6 && c.contains(&compact))
+                })
+        }) {
+            sub.account_label = email.to_string();
+            sub.account_email = Some(email.to_string());
+            if sub.windows.is_empty() {
+                sub.windows = windows;
+                sub.observed_at = Some(entry.observed_at);
+            }
             continue;
         }
         let conns = engine_connections
@@ -8801,6 +8833,66 @@ mod tests {
         assert!(runbox_gemini.launch_blocked, "runbox doit etre bloque sur Gemini");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec488_remembered_account_fills_its_disconnected_profile_instead_of_duplicating() {
+        let now = 1_795_954_000_i64;
+        let mut cache = UsageCacheFile {
+            version: 1,
+            ..Default::default()
+        };
+        let window = CachedWindow {
+            window: "seven_day".into(),
+            pool: None,
+            used_percent: Some(25),
+            resets_at: Some(now + 400_000),
+            status: "available".into(),
+            observed_at: now - 600,
+        };
+        // Relevé ancien, sans connexions mémorisées : rapprochement par le nom du profil.
+        cache.remembered_accounts.insert(
+            "claude:moi@cartae.app".into(),
+            CachedQuotaEntry {
+                engine: "claude".into(),
+                machine_id: "cartae".into(),
+                account_email: Some("moi@cartae.app".into()),
+                windows: BTreeMap::from([("seven_day".into(), window)]),
+                observed_at: now - 600,
+                ..Default::default()
+            },
+        );
+        let mut subs = vec![SubscriptionQuota {
+            id: "claude:cartae:slot".into(),
+            engine: "claude".into(),
+            provider_label: "Claude".into(),
+            account_label: "moicartaeapp".into(),
+            account_email: None,
+            logged_in: Some(false),
+            machine_id: "cartae".into(),
+            machines: vec!["cartae".into()],
+            account_id: None,
+            connection_ids: vec!["account-claude-moicartaeapp-cartae".into()],
+            plan_type: None,
+            source_state: "disconnected".into(),
+            source_label: String::new(),
+            windows: Vec::new(),
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            observed_at: None,
+            detail: None,
+        }];
+        let conns = BTreeMap::from([(
+            "claude".into(),
+            vec!["account-claude-moicartaeapp-cartae".into()],
+        )]);
+        append_inactive_remembered_accounts(&cache, &mut subs, Some("claude"), &conns, now);
+        assert_eq!(subs.len(), 1, "un seul compte, pas de doublon");
+        assert_eq!(subs[0].account_label, "moi@cartae.app");
+        assert_eq!(subs[0].machines, vec!["cartae".to_string()]);
+        assert!(!subs[0].windows.is_empty(), "dernier relevé conservé");
     }
 
     #[test]
