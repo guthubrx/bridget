@@ -7091,7 +7091,11 @@ fn is_recoverable_verifier_adapter_failure(err: Option<&str>) -> bool {
     let Some(code) = err.map(str::trim) else {
         return false;
     };
-    code.starts_with("acp_permission_denied") || code.starts_with("acp_empty_response")
+    code.starts_with("acp_permission_denied")
+        || code.starts_with("acp_empty_response")
+        // Programme du fournisseur fermé seul en plein tour (souvent préfixé par
+        // « livraison échouée: ») : basculer de vérificateur, garder le producteur.
+        || code.contains("acp_provider_exited")
 }
 
 /// Détermine si l'échec d'une tâche vérificatrice correspond à un incident transitoire
@@ -17377,6 +17381,9 @@ mod tests {
             "acp_empty_response : réponse vide (stop_reason=cancelled)"
         )));
         assert!(!is_recoverable_verifier_adapter_failure(Some("usage_limit")));
+        assert!(is_recoverable_verifier_adapter_failure(Some(
+            "livraison échouée: acp_provider_exited : le programme du fournisseur a fermé sa sortie"
+        )));
 
         let dir = std::env::temp_dir().join(format!(
             "bridget-spec455-acp-failover-{}-{}",

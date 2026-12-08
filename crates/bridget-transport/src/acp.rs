@@ -24,6 +24,8 @@ use std::time::{Duration, SystemTime};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Marqueur fermé : le programme a répondu par une erreur au choix du modèle.
 pub const MODEL_NOT_ACCEPTED: &str = "acp_model_not_accepted";
+/// Le programme du fournisseur s'est arrêté seul en plein tour.
+pub const PROVIDER_EXITED_REASON: &str = "acp_provider_exited : le programme du fournisseur a fermé sa sortie en plein tour (EOF ACP), sans transmettre de cause. Relancer la mission ou laisser Bridget choisir un autre moteur ; vérifier ce programme s'il récidive.";
 #[cfg(test)]
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
 #[cfg(not(test))]
@@ -241,6 +243,9 @@ struct QueueState {
     messages: VecDeque<BridgetMessage>,
     active: Option<ActiveTurn>,
     closed: bool,
+    /// Le programme du fournisseur a fermé sa sortie (EOF) : cause réelle à
+    /// conserver si l'arrêt de la mission annule ensuite le tour actif.
+    provider_eof: bool,
 }
 
 struct TurnWorker {
@@ -466,6 +471,7 @@ impl AcpTransport {
                 messages: VecDeque::new(),
                 active: None,
                 closed: false,
+                provider_eof: false,
             }),
             Condvar::new(),
         ));
@@ -729,7 +735,12 @@ impl AcpTransport {
                 .filter(|active| active.message_id == message_id)
             {
                 active.cancelled.store(true, Ordering::SeqCst);
-                let _ = active.cancellation.send(reason.to_string());
+                let reason = if queue.provider_eof {
+                    PROVIDER_EXITED_REASON.to_string()
+                } else {
+                    reason.to_string()
+                };
+                let _ = active.cancellation.send(reason);
                 return true;
             }
             let Some(index) = queue
@@ -1750,6 +1761,7 @@ fn spawn_reader(
         let (queue_state, wakeup) = &*queue;
         let mut queue_state = queue_state.lock().recover_poison();
         queue_state.closed = true;
+        queue_state.provider_eof = true;
         drain_queue(&mut queue_state, &events, "EOF ACP");
         wakeup.notify_all();
         fail_waiters(&waiters, "EOF ACP");

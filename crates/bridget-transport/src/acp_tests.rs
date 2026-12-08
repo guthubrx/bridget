@@ -98,6 +98,7 @@ fn queue() -> Arc<(Mutex<QueueState>, Condvar)> {
             messages: VecDeque::new(),
             active: None,
             closed: false,
+            provider_eof: false,
         }),
         Condvar::new(),
     ))
@@ -2148,6 +2149,59 @@ while read remaining; do :; done
     )
     .unwrap();
     transport.shutdown();
+}
+
+#[test]
+fn spec489_provider_eof_reason_survives_mission_stop() {
+    let script = r#"
+read initialize
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read session
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+read prompt
+exit 0
+"#;
+    let mut transport = AcpTransport::spawn(AcpOptions {
+        command: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        queue_capacity: 2,
+        permissions: "allow".into(),
+        notify_timeout_secs: 5,
+        provider_observation: None,
+    })
+    .unwrap();
+    transport.deliver(&message("msg-eof")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && transport.alive.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let active = {
+        let (queue, _) = &*transport.queue;
+        let queue = queue.lock().recover_poison();
+        assert!(queue.provider_eof, "fin de flux du programme enregistrée");
+        queue.active.is_some()
+    };
+    if active {
+        assert!(transport.cancel_delivery("msg-eof", "wrapper natif arrêté"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut reasons = Vec::new();
+    while Instant::now() < deadline {
+        for event in transport.drain_events() {
+            if let AcpEvent::DeliveryRejected { reason, .. } = event {
+                reasons.push(reason);
+            }
+        }
+        if !reasons.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    transport.shutdown();
+    assert!(
+        reasons.iter().all(|r| !r.contains("wrapper natif arrêté")),
+        "la cause réelle ne doit pas être masquée : {reasons:?}"
+    );
 }
 
 #[test]
