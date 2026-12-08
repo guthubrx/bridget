@@ -18161,4 +18161,157 @@ mod tests {
             &failed_task
         ));
     }
+
+    #[test]
+    fn incident471_resolve_capability_class_prefers_high_headroom_over_low_claude_max() {
+        let label = format!("i471-{}", &uuid::Uuid::new_v4().to_string()[..4]);
+        let (mut st, _config) = super::super::presence_tests::state_with_registered_agent(&label);
+        st.host = "cartae".into();
+        let now = unix_timestamp();
+        let cache_dir = st.registry.source().parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_path = cache_dir.join("usage-quotas.json");
+        // Scenario reel : Claude Max est en reserve basse (74 % utilise = 26 % restant),
+        // Antigravity Gemini est tres disponible (8 % utilise = 92 % restant),
+        // et Antigravity 3p (Claude Sonnet) est disponible (17 % utilise = 83 % restant).
+        let cache_json = json!({
+            "version": 1,
+            "entries": {
+                "claude:monordinateur:default": {
+                    "engine": "claude",
+                    "machine_id": "monordinateur",
+                    "agent_type": "claude-mac",
+                    "connection_id": "claude-mac",
+                    "account_email": "fullflare@runbox.com",
+                    "logged_in": true,
+                    "source": "claude_oauth_usage",
+                    "observed_at": now - 60,
+                    "windows": {
+                        "seven_day": {
+                            "window": "seven_day",
+                            "used_percent": 74,
+                            "resets_at": now + 400_000,
+                            "status": "allowed",
+                            "observed_at": now - 60
+                        }
+                    }
+                },
+                "antigravity:monordinateur:default": {
+                    "engine": "antigravity",
+                    "machine_id": "monordinateur",
+                    "agent_type": "antigravity-mac",
+                    "connection_id": "antigravity-mac",
+                    "account_email": "marguerite.vergnais@gmail.com",
+                    "logged_in": true,
+                    "source": "antigravity_cli_usage",
+                    "observed_at": now - 60,
+                    "windows": {
+                        "gemini-weekly": {
+                            "window": "gemini-weekly",
+                            "pool": "Gemini",
+                            "used_percent": 8,
+                            "resets_at": now + 400_000,
+                            "status": "available",
+                            "observed_at": now - 60
+                        },
+                        "3p-weekly": {
+                            "window": "3p-weekly",
+                            "pool": "Claude/GPT",
+                            "used_percent": 17,
+                            "resets_at": now + 400_000,
+                            "status": "available",
+                            "observed_at": now - 60
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(&cache_path, serde_json::to_vec_pretty(&cache_json).unwrap()).unwrap();
+
+        let mk_cat = |conn: &str, models: &[&str]| super::native_provider_catalogue::CachedCatalogue {
+            sequence: 1,
+            received: std::time::Instant::now(),
+            received_at: now,
+            value: bridget_transport::provider_catalogue::ProviderCatalogue {
+                connection_id: conn.into(),
+                definition_digest: "d".into(),
+                observed_at: now,
+                state: bridget_transport::provider_catalogue::CatalogueState::Observed,
+                account_scope: None,
+                models: models
+                    .iter()
+                    .map(|m| bridget_transport::provider_catalogue::CatalogueModel {
+                        service_tiers_unavailable: false,
+                        model: (*m).into(),
+                        supported_efforts: vec!["medium".into(), "high".into()],
+                        default_effort: Some("high".into()),
+                        service_tiers: Vec::new(),
+                        default_service_tier: None,
+                    })
+                    .collect(),
+                cause: None,
+            },
+        };
+        let mut mon_cats = std::collections::HashMap::new();
+        mon_cats.insert("claude".into(), mk_cat("claude-mac", &["claude-sonnet-5-5"]));
+        mon_cats.insert(
+            "antigravity".into(),
+            mk_cat(
+                "antigravity-mac",
+                &["gemini-4-carbon-high", "claude-sonnet-5-5-high"],
+            ),
+        );
+        st.remote_workers.insert(
+            "monordinateur".into(),
+            super::RemoteWorkerConnection {
+                identity: bridget_transport::protocol::WorkerIdentity {
+                    worker_id: "worker-monordinateur".into(),
+                    machine_id: "monordinateur".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "conn-mon".into(),
+                epoch: "epoch-mon".into(),
+                capabilities: Vec::new(),
+                catalogues: mon_cats,
+                catalogue_refresh_id: "epoch-mon".into(),
+                catalogue_refresh_at: None,
+                contact: bridget_transport::protocol::WorkerContactState::Connected,
+                last_contact: std::time::Instant::now(),
+                last_contact_at: now,
+            },
+        );
+
+        let mut del = sample_auto("Implémenter lot standard A");
+        del.machine_id = Some("monordinateur".into());
+        del.engine = None;
+        del.model = None;
+        let found = super::native_delegation::resolve_capability_class_excluding_pub(
+            &st,
+            &mut del,
+            bridget_transport::protocol::CapabilityClass::A,
+            &[],
+        );
+        assert!(found);
+        assert_eq!(
+            del.engine.as_deref(),
+            Some("antigravity"),
+            "Antigravity (92 % / 83 % restants) doit passer avant Claude Max (26 % restants) : {del:?}"
+        );
+        // En excluant la famille Gemini (relecture croisee), Antigravity Claude Sonnet (83 %)
+        // doit encore passer avant Claude Max (26 %).
+        let mut del_rev = sample_auto("Relecture croisee A");
+        del_rev.machine_id = Some("monordinateur".into());
+        del_rev.engine = None;
+        del_rev.model = None;
+        let found_rev = super::native_delegation::resolve_capability_class_excluding_pub(
+            &st,
+            &mut del_rev,
+            bridget_transport::protocol::CapabilityClass::A,
+            &["antigravity"],
+        );
+        assert!(found_rev);
+        assert_eq!(del_rev.engine.as_deref(), Some("antigravity"));
+        assert_eq!(del_rev.model.as_deref(), Some("claude-sonnet-5-5-high"));
+        let _ = std::fs::remove_file(&cache_path);
+    }
 }

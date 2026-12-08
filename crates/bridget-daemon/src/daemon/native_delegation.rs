@@ -21410,9 +21410,10 @@ fn routing_quota_headroom_score(quota: Option<&crate::provider_limits::Quota>) -
         }
     }
     match min_rem {
-        Some(rem) if rem > 15 => (3, rem),
+        Some(rem) if rem > 30 => (4, rem),
+        Some(rem) if rem > 15 => (2, rem),
         Some(rem) => (0, rem),
-        None => (2, 50),
+        None => (3, 50),
     }
 }
 
@@ -21798,11 +21799,11 @@ pub(super) fn resolve_capability_class_excluding_pub(
     let cache_path = usage_cache_path_for_registry(&st.registry);
     let live_instances: HashSet<String> = st.conn_instances.values().cloned().collect();
 
-    // Tuple: (model_rank_in_class, Reverse(family_pref_rank), Reverse(quota_headroom), engine_token, model, efforts)
+    // Tuple: (Reverse(quota_headroom), model_rank_in_class, Reverse(family_pref_rank), engine_token, model, efforts)
     let mut candidates: Vec<(
+        std::cmp::Reverse<(u8, u8)>,
         usize,
         std::cmp::Reverse<u8>,
-        std::cmp::Reverse<(u8, u8)>,
         String,
         String,
         Vec<String>,
@@ -21944,9 +21945,9 @@ pub(super) fn resolve_capability_class_excluding_pub(
             let f_rank = settings.family_preference_rank(rank_fam);
             let headroom = routing_quota_headroom_score(merged.as_ref());
             candidates.push((
+                std::cmp::Reverse(headroom),
                 m_rank,
                 std::cmp::Reverse(f_rank),
-                std::cmp::Reverse(headroom),
                 engine_norm.to_string(),
                 rc.model,
                 rc.supported_efforts,
@@ -22031,9 +22032,9 @@ pub(super) fn resolve_capability_class_excluding_pub(
                         let f_rank = settings.family_preference_rank(rank_fam);
                         let headroom = routing_quota_headroom_score(cached.as_ref());
                         candidates.push((
+                            std::cmp::Reverse(headroom),
                             m_rank,
                             std::cmp::Reverse(f_rank),
-                            std::cmp::Reverse(headroom),
                             fam.to_string(),
                             model,
                             cap.efforts,
@@ -22103,9 +22104,9 @@ pub(super) fn resolve_capability_class_excluding_pub(
                         let f_rank = settings.family_preference_rank(rank_fam);
                         let headroom = routing_quota_headroom_score(cached.as_ref());
                         candidates.push((
+                            std::cmp::Reverse(headroom),
                             m_rank,
                             std::cmp::Reverse(f_rank),
-                            std::cmp::Reverse(headroom),
                             fam.to_string(),
                             cap.model.clone(),
                             cap.supported_efforts.clone(),
