@@ -4424,6 +4424,55 @@ fn append_inactive_remembered_accounts(
     }
 }
 
+/// Profils isolés d'un même compte (`account-<moteur>-<nom>-<machine>`) encore non
+/// connectés : sans email, ils formaient une ligne à part. Les rattacher à la ligne
+/// du même nom de profil qui porte l'email. O(S x C), quelques dizaines au plus.
+fn merge_anonymous_slot_siblings(subs: &mut Vec<SubscriptionQuota>) {
+    let slot_prefixes = |s: &SubscriptionQuota| -> Vec<String> {
+        let head = format!("account-{}-", s.engine);
+        s.connection_ids
+            .iter()
+            .filter(|c| c.starts_with(&head))
+            .filter_map(|c| {
+                s.machines
+                    .iter()
+                    .find_map(|m| c.strip_suffix(&format!("-{m}")))
+                    .map(str::to_string)
+            })
+            .collect()
+    };
+    let mut i = 0;
+    while i < subs.len() {
+        let anonymous = subs[i].account_email.as_deref().is_none_or(|e| e.trim().is_empty());
+        let prefixes = if anonymous { slot_prefixes(&subs[i]) } else { Vec::new() };
+        let target = (!prefixes.is_empty())
+            .then(|| {
+                subs.iter().position(|t| {
+                    t.engine == subs[i].engine
+                        && t.account_email.as_deref().is_some_and(|e| !e.trim().is_empty())
+                        && slot_prefixes(t).iter().any(|p| prefixes.contains(p))
+                })
+            })
+            .flatten();
+        let Some(t) = target else {
+            i += 1;
+            continue;
+        };
+        let moved = subs.remove(i);
+        let t = if t > i { t - 1 } else { t };
+        for c in moved.connection_ids {
+            if !subs[t].connection_ids.contains(&c) {
+                subs[t].connection_ids.push(c);
+            }
+        }
+        for m in moved.machines {
+            if !subs[t].machines.contains(&m) {
+                subs[t].machines.push(m);
+            }
+        }
+    }
+}
+
 fn sort_machines_local_first(machines: &mut [String], local_machine: &str) {
     machines.sort_by(|a, b| {
         let a_loc = a == local_machine;
@@ -6529,6 +6578,7 @@ fn collect_usage_targeted_inner(
         let _ = save_cache_merging_disk(path, &mut cache);
     }
     append_inactive_remembered_accounts(&cache, &mut subscriptions, filter, &engine_connections, now);
+    merge_anonymous_slot_siblings(&mut subscriptions);
 
     // Enregistrer et annoter l'historique léger (tendance sur 1h) à 0 jeton.
     if let Ok(hpath) = history_path() {
@@ -8833,6 +8883,46 @@ mod tests {
         assert!(runbox_gemini.launch_blocked, "runbox doit etre bloque sur Gemini");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec492_unconnected_profiles_of_same_account_join_its_line() {
+        let mk = |label: &str, email: Option<&str>, machines: &[&str]| SubscriptionQuota {
+            id: label.into(),
+            engine: "claude".into(),
+            provider_label: "Claude".into(),
+            account_label: label.into(),
+            account_email: email.map(str::to_string),
+            logged_in: Some(false),
+            machine_id: machines[0].into(),
+            machines: machines.iter().map(|m| m.to_string()).collect(),
+            account_id: None,
+            connection_ids: machines
+                .iter()
+                .map(|m| format!("account-claude-moicartaeapp-{m}"))
+                .collect(),
+            plan_type: None,
+            source_state: "disconnected".into(),
+            source_label: String::new(),
+            windows: Vec::new(),
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            observed_at: None,
+            detail: None,
+        };
+        let mut subs = vec![
+            mk("moicartaeapp", None, &["ksstore", "macbook-m1", "monordinateur"]),
+            mk("moi@cartae.app", Some("moi@cartae.app"), &["cartae"]),
+            mk("autre", None, &["ines"]),
+        ];
+        subs[2].connection_ids = vec!["conn-claude-ines".into()];
+        merge_anonymous_slot_siblings(&mut subs);
+        assert_eq!(subs.len(), 2);
+        let line = subs.iter().find(|s| s.account_label == "moi@cartae.app").unwrap();
+        assert_eq!(line.machines.len(), 4);
+        assert_eq!(line.connection_ids.len(), 4);
     }
 
     #[test]
