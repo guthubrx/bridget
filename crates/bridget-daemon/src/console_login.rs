@@ -2,9 +2,10 @@
 //! pour la console locale `bridget accounts ui` (sous garde de session durcie).
 
 use crate::accounts_connect::{
-    ConnectionTarget, build_login_shell_command, build_ssh_login_args, enable_isolated_account,
-    extract_auth_url, extract_device_code, extract_logged_in_account, find_target,
-    load_fleet_connections, open_browser, prepare_isolated_account, strip_ansi, valid_machine_id,
+    ConnectionTarget, build_login_shell_command_with_browser, build_ssh_login_args,
+    enable_isolated_account, extract_auth_url, extract_device_code, extract_logged_in_account,
+    find_target, load_fleet_connections, local_host_has_browser, open_browser,
+    prepare_isolated_account, strip_ansi, valid_machine_id,
 };
 use crate::console_ui::{ConsoleState, check_private_auth, error_response, json_with_headers};
 use axum::extract::{Query, State};
@@ -154,8 +155,72 @@ fn start_clipboard_watcher(session: Arc<Mutex<LoginSession>>, initial_fp: Option
 #[cfg(not(target_os = "macos"))]
 fn start_clipboard_watcher(_session: Arc<Mutex<LoginSession>>, _initial_fp: Option<String>) {}
 
-fn spawn_pty_login(target: &ConnectionTarget, logout_first: bool) -> Result<Child, String> {
-    let login_cmd = build_login_shell_command(target, logout_first);
+fn host_authority_is_loopback(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(&trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Détermine si le navigateur appelant tourne sur la même machine que le serveur
+/// console (accès direct en boucle locale sans reverse proxy, sur un hôte avec navigateur).
+pub(crate) fn request_browser_is_local_from_headers(
+    headers: &HeaderMap,
+    host_has_browser: bool,
+) -> bool {
+    if !host_has_browser {
+        return false;
+    }
+    for proxy_header in [
+        "x-forwarded-host",
+        "x-forwarded-for",
+        "forwarded",
+        "x-real-ip",
+        "cf-connecting-ip",
+    ] {
+        if headers
+            .get(proxy_header)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return false;
+        }
+    }
+    let host_ok = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(host_authority_is_loopback);
+    if !host_ok {
+        return false;
+    }
+    if let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        && !origin.trim().is_empty()
+        && !host_authority_is_loopback(origin)
+    {
+        return false;
+    }
+    true
+}
+
+fn spawn_pty_login(
+    target: &ConnectionTarget,
+    logout_first: bool,
+    browser_is_local: bool,
+) -> Result<Child, String> {
+    let login_cmd = build_login_shell_command_with_browser(target, logout_first, browser_is_local);
     let mut command = if target.is_local {
         #[cfg(target_os = "macos")]
         {
@@ -416,7 +481,9 @@ pub(crate) async fn route_api_login_start(
         }
     };
 
-    let mut child = match spawn_pty_login(&target, req.logout_first) {
+    let browser_is_local =
+        request_browser_is_local_from_headers(&headers, local_host_has_browser());
+    let mut child = match spawn_pty_login(&target, req.logout_first, browser_is_local) {
         Ok(c) => c,
         Err(e) => {
             return error_response(
@@ -443,7 +510,7 @@ pub(crate) async fn route_api_login_start(
         auth_url: None,
         device_code: None,
         browser_opened: false,
-        open_in_browser: req.open_in_browser,
+        open_in_browser: req.open_in_browser && browser_is_local,
         code_sent: false,
         code_auto_sent: false,
         keychain_locked: false,
@@ -708,4 +775,43 @@ pub(crate) async fn route_api_login_cancel(
         }
     }
     json_with_headers(StatusCode::OK, json!({ "status": "cancelled" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderName, HeaderValue};
+
+    #[test]
+    fn spec482_request_browser_is_local_distinguishes_loopback_proxy_and_headless() {
+        let mut local_headers = HeaderMap::new();
+        local_headers.insert(axum::http::header::HOST, HeaderValue::from_static("127.0.0.1:43210"));
+        local_headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:43210"),
+        );
+        assert!(request_browser_is_local_from_headers(&local_headers, true));
+        // Même sur 127.0.0.1, un serveur Linux sans session graphique ne peut pas recevoir 1455.
+        assert!(!request_browser_is_local_from_headers(&local_headers, false));
+
+        // Derrière un reverse proxy (Caddy/nginx) qui réécrit Host en 127.0.0.1 : détecté distant.
+        let mut proxied = local_headers.clone();
+        proxied.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.10"),
+        );
+        assert!(!request_browser_is_local_from_headers(&proxied, true));
+
+        // Domaine public générique (ex. https://bridget.example.org) : détecté distant.
+        let mut remote_domain = HeaderMap::new();
+        remote_domain.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("bridget.example.org"),
+        );
+        remote_domain.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://bridget.example.org"),
+        );
+        assert!(!request_browser_is_local_from_headers(&remote_domain, true));
+    }
 }

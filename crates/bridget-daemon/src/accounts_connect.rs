@@ -1416,9 +1416,31 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Indique si la machine locale dispose d'une session graphique capable d'ouvrir
+/// un navigateur sur son propre `127.0.0.1` (faux en SSH ou sur un serveur Linux headless).
+pub(crate) fn local_host_has_browser() -> bool {
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+}
+
 /// Construit la commande shell de connexion (et optionnellement déconnexion préalable)
-/// pour un moteur et un profil donné.
-pub(crate) fn build_login_shell_command(target: &ConnectionTarget, logout_first: bool) -> String {
+/// pour un moteur et un profil donné, en tenant compte du fait que le navigateur de
+/// l'utilisateur tourne ou non sur la même machine que le processus CLI.
+pub(crate) fn build_login_shell_command_with_browser(
+    target: &ConnectionTarget,
+    logout_first: bool,
+    browser_is_local: bool,
+) -> String {
     let path_setup =
         "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH\"";
     let cmd = sh_quote(&target.command);
@@ -1435,9 +1457,11 @@ pub(crate) fn build_login_shell_command(target: &ConnectionTarget, logout_first:
             }
         }
         "codex" => {
-            // Sur une machine distante, utiliser --device-auth évite toute redirection TCP
-            // sur le port 1455 (bloquée par PermitOpen / AllowTcpForwarding sur les serveurs durcis).
-            let login = if target.is_local {
+            // Utiliser le callback local 127.0.0.1:1455 uniquement si le CLI et le navigateur
+            // de l'utilisateur tournent sur la même machine. Dans tous les autres cas
+            // (machine distante, console web HTTPS/reverse proxy, serveur Linux headless),
+            // `--device-auth` fonctionne depuis n'importe quel navigateur sans port 1455.
+            let login = if target.is_local && browser_is_local {
                 format!("{env_prefix} {cmd} login")
             } else {
                 format!("{env_prefix} {cmd} login --device-auth")
@@ -1512,6 +1536,13 @@ pub(crate) fn build_login_shell_command(target: &ConnectionTarget, logout_first:
         ""
     };
     format!("{path_setup}; {keychain_guard}{body}")
+}
+
+/// Construit la commande shell de connexion (compatibilité CLI) en détectant
+/// automatiquement si l'hôte courant dispose d'un navigateur local.
+pub(crate) fn build_login_shell_command(target: &ConnectionTarget, logout_first: bool) -> String {
+    let browser_is_local = target.is_local && (cfg!(test) || local_host_has_browser());
+    build_login_shell_command_with_browser(target, logout_first, browser_is_local)
 }
 
 fn bridget_bin_quoted(is_local: bool) -> String {
@@ -2302,5 +2333,41 @@ mod tests {
             Some("/home/bob".to_string())
         );
         assert_eq!(derive_home_prefix_from_path("agents.json"), None);
+    }
+
+    #[test]
+    fn spec482_codex_uses_device_auth_whenever_browser_is_remote_even_for_local_target() {
+        let local_target = ConnectionTarget {
+            connection_id: "codex-hub".into(),
+            machine_id: "vps-paris".into(),
+            engine: "codex".into(),
+            agent_type: "codex".into(),
+            enabled: true,
+            display_name: None,
+            managed: false,
+            command: "codex".into(),
+            profile_dir: None,
+            registry_path: "/home/alice/.cache/bridget-core/agents.json".into(),
+            is_local: true,
+        };
+        // Console distante ou serveur Linux sans navigateur -> --device-auth obligatoire.
+        let remote_browser_cmd =
+            build_login_shell_command_with_browser(&local_target, false, false);
+        assert!(
+            remote_browser_cmd.contains("login --device-auth"),
+            "cmd={remote_browser_cmd}"
+        );
+        // Navigateur sur le même poste local -> callback 127.0.0.1:1455 direct conservé.
+        let same_host_cmd = build_login_shell_command_with_browser(&local_target, false, true);
+        assert!(same_host_cmd.ends_with("login"), "cmd={same_host_cmd}");
+        assert!(!same_host_cmd.contains("--device-auth"));
+
+        // Vérification sur la sortie réelle de `codex login --device-auth`.
+        let sample = "1. Open this link in your browser and sign in to your account\n   https://auth.openai.com/codex/device\n\n2. Enter this one-time code (expires in 15 minutes)\n   QD30-EAZFJ\n";
+        assert_eq!(
+            extract_auth_url(sample).as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        assert_eq!(extract_device_code(sample).as_deref(), Some("QD30-EAZFJ"));
     }
 }
