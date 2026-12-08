@@ -1639,11 +1639,66 @@ fn pct_delta(before: i64, after: i64) -> Option<i64> {
     }
 }
 
+fn infer_machine_from_provider_kind(pk: &str, known_machines: &[String]) -> Option<String> {
+    let trimmed = pk.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let pk_tokens: Vec<&str> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for m in known_machines {
+        let m_low = m.to_ascii_lowercase();
+        if m_low.is_empty() {
+            continue;
+        }
+        if trimmed == m_low
+            || trimmed.ends_with(&format!("-{m_low}"))
+            || pk_tokens.contains(&m_low.as_str())
+        {
+            return Some(m.clone());
+        }
+    }
+    // Repli generique : extraire le suffixe apres un prefixe moteur connu
+    // (`claude-<host>`, `codex-<host>`, `account-<engine>-<slot>-<host>`).
+    for prefix in [
+        "claude-",
+        "codex-",
+        "cursor-",
+        "glm-",
+        "gclaude-",
+        "antigravity-",
+        "gemini-",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let candidate = rest.trim();
+            if !candidate.is_empty()
+                && !matches!(
+                    candidate,
+                    "local" | "default" | "cli" | "acp" | "stream" | "json" | "pro" | "max" | "mac"
+                )
+            {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    if trimmed.starts_with("account-")
+        && let Some(last) = trimmed.rsplit('-').next()
+        && !last.is_empty()
+        && !matches!(last, "local" | "default" | "mac")
+    {
+        return Some(last.to_string());
+    }
+    None
+}
+
 fn infer_provider_and_machine(
     provider_kind: &str,
     source: &str,
     model: &str,
     delegation_machine: Option<&str>,
+    known_machines: &[String],
 ) -> (String, String) {
     let pk = provider_kind.to_ascii_lowercase();
     let src = source.to_ascii_lowercase();
@@ -1667,21 +1722,10 @@ fn infer_provider_and_machine(
     } else {
         "other"
     };
-    let pk_tokens: Vec<&str> = pk
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
-    let has_pk_tok = |needle: &str| pk_tokens.contains(&needle);
     let machine = if let Some(m) = delegation_machine.filter(|s| !s.trim().is_empty()) {
         m.trim().to_string()
-    } else if has_pk_tok("monordinateur") || pk.ends_with("-mac") {
-        "monordinateur".into()
-    } else if pk.contains("macbook-m1") {
-        "macbook-m1".into()
-    } else if has_pk_tok("cartae") {
-        "cartae".into()
-    } else if has_pk_tok("ines") {
-        "ines".into()
+    } else if let Some(m) = infer_machine_from_provider_kind(&pk, known_machines) {
+        m
     } else {
         "flotte".into()
     };
@@ -1887,6 +1931,14 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
             del_meta.insert(child, (machine, proj, tier));
         }
     }
+    let mut known_machines: Vec<String> = del_meta
+        .values()
+        .map(|(m, _, _)| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    known_machines.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
     #[derive(Default)]
     struct BucketAcc {
@@ -2048,7 +2100,8 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
         } else {
             "standard".to_string()
         };
-        let (provider, machine) = infer_provider_and_machine(&pk, &source, &model, del_machine);
+        let (provider, machine) =
+            infer_provider_and_machine(&pk, &source, &model, del_machine, &known_machines);
         let (day_utc, _) = unix_to_utc_day_month(obs);
         let cb = estimate_tokens_cost_breakdown(&model, tier, inp, out, cw, cr);
 

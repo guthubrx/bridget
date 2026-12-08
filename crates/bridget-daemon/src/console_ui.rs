@@ -622,9 +622,12 @@ pub(crate) fn resolve_registry_authority(
         };
     }
     if !is_local {
-        if machine_id == "cartae"
-            && registry_path.to_string_lossy() == "/home/moi/.cache/bridget-core/agents.json"
-        {
+        let is_remote_master_registry = registry_path
+            .to_string_lossy()
+            .ends_with("/.cache/bridget-core/agents.json")
+            || crate::accounts_connect::resolve_federation_master()
+                .is_some_and(|m| m.is_master_host(machine_id) && m.registry_path() == registry_path);
+        if is_remote_master_registry {
             return RegistryAuthority {
                 owner_kind: "master_remote".to_string(),
                 owner_badge: "Maître distant · Lecture seule".to_string(),
