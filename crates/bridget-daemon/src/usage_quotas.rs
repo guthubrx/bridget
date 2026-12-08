@@ -3101,8 +3101,10 @@ fn probe_claude_auth(
             Some(dir) => format!("CLAUDE_CONFIG_DIR={} ", shell_single_quote(dir)),
             None => String::new(),
         };
+        // En SSH, le trousseau macOS est souvent inaccessible : `auth status` dirait
+        // « non connecté » à tort. Signaler l'état inconnu au lieu d'une déconnexion.
         let remote_cmd = format!(
-            "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} auth status 2>/dev/null || true",
+            "if [ \"$(uname -s)\" = Darwin ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; then echo BRIDGET_KEYCHAIN_LOCKED; else PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} auth status 2>/dev/null || true; fi",
             shell_single_quote(command)
         );
         Command::new("ssh")
@@ -3124,6 +3126,11 @@ fn probe_claude_auth(
     };
     let raw = run_command_with_timeout(child, CLAUDE_AUTH_PROBE_TIMEOUT_SECS)?;
     let trimmed = raw.trim();
+    if trimmed.contains("BRIDGET_KEYCHAIN_LOCKED") {
+        return Err(format!(
+            "trousseau macOS verrouillé en SSH sur {machine_id} : état de connexion Claude inconnu (dernier état conservé)"
+        ));
+    }
     if trimmed.is_empty() {
         return Err("machine hors ligne ou claude auth status vide".to_string());
     }
