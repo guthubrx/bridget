@@ -2014,7 +2014,8 @@ async function handleManageUsageAccount(sub) {
   const offlineNote = hosts.size === 0
     ? `<p class="row-sub u-mb-8">Ce compte est actuellement hors session. Choisissez l'emplacement où le reconnecter (sur un serveur Linux, les comptes Antigravity cohabitent en parallèle sans réauthentification).</p>`
     : `<p class="row-sub u-mb-10-0">Cochez les machines à modifier : Bridget enchaîne la reconnexion l'une après l'autre dans une seule fenêtre.</p>`;
-  const body = `${offlineNote}${vaultHtml}
+  const missingHosts = ((state.arbitrageData && state.arbitrageData.machines) || (state.data && state.data.known_machines) || []).filter((m) => !hosts.has(m));
+  const body = `${offlineNote}${missingHosts.length ? `<p class="row-sub u-mb-8">Ce compte n'est pas encore sur : <strong>${missingHosts.map(esc).join(", ")}</strong>. Bouton « Ajouter sur d'autres machines » en bas pour l'y connecter.</p>` : ""}${vaultHtml}
     <div class="u-flex-end-mb8">
       <button class="btn sm" type="button" id="pickConnToggleAll">Tout décocher</button>
     </div>
