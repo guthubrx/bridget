@@ -10454,6 +10454,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             "worker_unavailable"
                                                 | "origin_worker_unavailable"
                                                 | "origin_binding_unavailable"
+                                                | "origin_proof_unavailable"
+                                                | "origin_proof_busy"
                                                 | "permission_attestation_unavailable"
                                         )
                                         || code.starts_with("remote_start_failed"))
@@ -17622,6 +17624,100 @@ mod tests {
         assert!(found_ag, "antigravity pool gemini doit rester eligible malgre 3p epuise");
         assert_eq!(del_ag.engine.as_deref(), Some("antigravity"));
         assert_eq!(del_ag.model.as_deref(), Some("gemini-4-carbon"));
+    }
+
+    #[test]
+    fn incident465_offline_parent_graph_exec_uses_attested_origin_host_instead_of_master_disk() {
+        let label = format!("i465-{}", &uuid::Uuid::new_v4().to_string()[..4]);
+        let (mut st, _config) = super::super::presence_tests::state_with_registered_agent(&label);
+        st.host = "cartae".into();
+        let owner = "0caf843a-96fa-49b3-9bac-d4af07097d19";
+        let instance = "7a78b5a9-eaf0-41b0-9521-e779aed8426a";
+        let synth_conn = "graph-exec:graph-bc62:verify-t0-i1";
+        let comm_project = bridget_transport::protocol::CommunicationProject {
+            host: "monordinateur".into(),
+            root: "/Users/moi/Nextcloud/10.Scripts/73.parix/.git".into(),
+        };
+
+        // Simuler un redemarrage T3 Code : aucune route live dans st.router pour `owner`,
+        // mais l'execution de graphe est en cours avec `graph_exec_identities` atteste.
+        assert!(st.router.get_agent(owner).is_none());
+        st.graph_exec_identities.insert(
+            synth_conn.into(),
+            (owner.into(), instance.into(), Some(comm_project)),
+        );
+
+        assert_eq!(
+            super::super::origin_proof::foreign_host(&st, owner).unwrap(),
+            Some("monordinateur".to_string()),
+            "un parent de graphe hors ligne ne doit jamais retomber sur st.host (cartae)"
+        );
+        assert_eq!(
+            super::super::origin_proof::host_for_owner(&st, owner).unwrap(),
+            "monordinateur"
+        );
+
+        let parent: bridget_transport::protocol::ProviderPermissions = serde_json::from_value(
+            json!({
+                "version": 1,
+                "source": "provider_turn",
+                "run_id": "run:thread:49d1:7047",
+                "provider_session_id": "e1bf885e",
+                "provider_instance_id": "antigravity",
+                "revision": 3,
+                "driver": "acp",
+                "cwd": "/Users/moi/Nextcloud/10.Scripts/73.parix",
+                "runtime_mode": "full-access",
+                "interaction_mode": "default",
+                "provider_policy": { "kind": "acp", "permission_mode": "full-access" }
+            }),
+        )
+        .unwrap();
+        let source = bridget_transport::protocol::WorkerSourceBase {
+            cwd: "/Users/moi/Nextcloud/10.Scripts/73.parix".into(),
+            expected_base_commit: Some("6847a8cc6b2188dd9b970c03cb4e3d23fc7e42eb".into()),
+            workspace: Some(bridget_transport::protocol::WorkspaceRequest::CommitView {}),
+            workload: bridget_transport::protocol::AutoDelegateWorkload::General,
+        };
+
+        let state_arc = Arc::new(Mutex::new(st));
+        // Sans worker monordinateur connecte, origin_proof::sources doit renvoyer
+        // origin_worker_unavailable (transitoire, retente par ConvergenceVerify),
+        // jamais Ok(None) qui executerait canonicalize() sur le disque Linux de cartae.
+        let res = super::super::origin_proof::sources(
+            &state_arc,
+            owner,
+            &parent,
+            Some(source.clone()),
+            None,
+        );
+        assert_eq!(
+            res.err().as_deref(),
+            Some("origin_worker_unavailable"),
+            "la preuve source doit viser le worker monordinateur et jamais le disque du maitre"
+        );
+
+        // Si le parent est revoque, la preuve doit echouer fail-closed (origin_binding_unavailable).
+        {
+            let st_guard = state_arc.lock().unwrap();
+            st_guard
+                .delegation_store
+                .grant_agent(
+                    owner,
+                    instance,
+                    std::path::Path::new("/Users/moi/Nextcloud/10.Scripts/73.parix"),
+                    bridget_transport::protocol::SpawnPosture::Discovery,
+                    true,
+                )
+                .unwrap();
+        }
+        let revoked_res =
+            super::super::origin_proof::sources(&state_arc, owner, &parent, Some(source), None);
+        assert_eq!(
+            revoked_res.err().as_deref(),
+            Some("origin_binding_unavailable"),
+            "un parent revoque doit etre refuse fail-closed meme via graph_exec_identities"
+        );
     }
 
     #[test]

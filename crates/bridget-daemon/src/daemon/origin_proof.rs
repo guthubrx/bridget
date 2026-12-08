@@ -12,9 +12,34 @@ pub(super) struct Pending {
     worker: WorkerIdentity,
     reply: mpsc::SyncSender<OriginProofResult>,
 }
+/// Retourne l'identité synthétique d'un graphe actif (`prepare_exec_conn`) pour `owner`
+/// lorsque le parent est momentanément déconnecté (ex. redémarrage T3 Code).
+/// L'hôte provient uniquement du `communication_project` attesté à la soumission du graphe.
+fn attested_graph_exec_identity(
+    st: &DaemonState,
+    owner: &str,
+) -> Option<(String, String, Option<String>)> {
+    st.graph_exec_identities
+        .iter()
+        .find(|(_, (o, _, _))| o == owner)
+        .map(|(conn_id, (_, instance, project))| {
+            let host = project
+                .as_ref()
+                .map(|p| p.host.clone())
+                .filter(|h| bridget_core::host_is_attested(h));
+            (conn_id.clone(), instance.clone(), host)
+        })
+}
+
 /// L'hôte vient de la présence primaire, jamais du paramètre d'un outil.
+/// Si le parent est momentanément hors ligne pendant l'exécution d'un graphe déjà admis,
+/// conserver l'hôte attesté de `graph_exec_identities` évite d'exécuter par erreur un
+/// contrôle de chemin source sur le disque du maître (`st.host`).
 pub(super) fn foreign_host(st: &DaemonState, owner: &str) -> Result<Option<String>, String> {
     let Some(route) = st.router.get_agent(owner) else {
+        if let Some((_, _, Some(host))) = attested_graph_exec_identity(st, owner) {
+            return Ok((host != st.host).then_some(host));
+        }
         return Ok(None);
     };
     let Some(instance) = st.conn_instances.get(&route.connection_id) else {
@@ -759,6 +784,12 @@ pub(super) fn catalogue(
         _ => Err("origin_proof_unavailable".into()),
     }
 }
+#[derive(PartialEq, Eq)]
+enum ParentBindingKind {
+    LiveRoute { conn_id: String, instance: String },
+    GraphExec { conn_id: String, instance: String },
+}
+
 fn parent_operation(
     state: &Arc<Mutex<DaemonState>>,
     owner: &str,
@@ -774,15 +805,28 @@ fn parent_operation(
         if host == st.host {
             return Ok(None);
         }
-        let route = st
-            .router
-            .get_agent(owner)
-            .ok_or("origin_binding_unavailable")?;
-        let instance = st
-            .conn_instances
-            .get(&route.connection_id)
-            .cloned()
-            .ok_or("origin_binding_unavailable")?;
+        let kind = if let Some(route) = st.router.get_agent(owner) {
+            let instance = st
+                .conn_instances
+                .get(&route.connection_id)
+                .cloned()
+                .ok_or("origin_binding_unavailable")?;
+            ParentBindingKind::LiveRoute {
+                conn_id: route.connection_id.clone(),
+                instance,
+            }
+        } else if let Some((conn_id, instance, Some(attested_host))) =
+            attested_graph_exec_identity(&st, owner)
+            && attested_host == host
+            && !st.delegation_store.revoked_agent(owner)?
+            && !st.delegation_store.revoked(&instance)?
+        {
+            // Pendant un redémarrage du client parent (ex. T3 Code), un graphe déjà admis
+            // conserve son hôte d'origine attesté sans repli trompeur sur le disque du maître.
+            ParentBindingKind::GraphExec { conn_id, instance }
+        } else {
+            return Err("origin_binding_unavailable".into());
+        };
         let worker = st
             .delegation_store
             .for_child(owner)?
@@ -792,7 +836,7 @@ fn parent_operation(
                 worker_id: placement.worker_id,
                 provisioning_revision: placement.provisioning_revision,
             });
-        (host, route.connection_id.clone(), instance, worker)
+        (host, kind, worker)
     };
     let expected_kind = match &operation {
         OriginProofOperation::Sources { .. } => 0,
@@ -800,7 +844,7 @@ fn parent_operation(
         OriginProofOperation::Catalogue { .. } => 2,
         _ => return Err("origin_proof_unavailable".into()),
     };
-    let result = exchange(state, &binding.0, binding.3.as_ref(), operation, budget)?;
+    let result = exchange(state, &binding.0, binding.2.as_ref(), operation, budget)?;
     let st = state.lock().recover_poison();
     let current_worker = st
         .delegation_store
@@ -811,17 +855,28 @@ fn parent_operation(
             worker_id: placement.worker_id,
             provisioning_revision: placement.provisioning_revision,
         });
-    if st
-        .router
-        .get_agent(owner)
-        .is_none_or(|r| r.connection_id != binding.1)
-        || st.conn_instances.get(&binding.1) != Some(&binding.2)
+    let binding_valid = match &binding.1 {
+        ParentBindingKind::LiveRoute { conn_id, instance } => {
+            st.router
+                .get_agent(owner)
+                .is_some_and(|r| r.connection_id == *conn_id)
+                && st.conn_instances.get(conn_id) == Some(instance)
+        }
+        ParentBindingKind::GraphExec { conn_id, instance } => {
+            st.graph_exec_identities
+                .get(conn_id)
+                .is_some_and(|(o, inst, _)| o == owner && inst == instance)
+                && !st.delegation_store.revoked_agent(owner)?
+                && !st.delegation_store.revoked(instance)?
+        }
+    };
+    if !binding_valid
         || host_for_owner(&st, owner)? != binding.0
-        || current_worker != binding.3
+        || current_worker != binding.2
     {
         return Err("origin_binding_unavailable".into());
     }
-    if binding.3.as_ref().is_some_and(|expected| {
+    if binding.2.as_ref().is_some_and(|expected| {
         !worker_is_current(&st, &binding.0)
             || st
                 .remote_workers
