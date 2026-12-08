@@ -3539,7 +3539,20 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
                         if let Err(we) =
                             run_bridget_accounts_on_host(machine, &local_machine, &worker_args)
                         {
-                            errors.push(format!("{machine} (worker) : {we}"));
+                            let hint = if local_machine == FEDERATION_MASTER
+                                && machine != FEDERATION_MASTER
+                                && (we.contains("Could not resolve hostname")
+                                    || we.contains("Connection refused")
+                                    || we.contains("timed out")
+                                    || we.contains("Permission denied"))
+                            {
+                                format!(
+                                    "{machine} : enregistré sur le maître cartae, mais cartae ne peut pas ouvrir de connexion SSH sortante vers {machine} ({we}). Ouvrez la console locale sur votre Mac (`bridget ui`) pour finaliser et connecter ce compte sur {machine}."
+                                )
+                            } else {
+                                format!("{machine} (worker) : {we}")
+                            };
+                            errors.push(hint);
                         }
                     }
                     prepared.push(mres);

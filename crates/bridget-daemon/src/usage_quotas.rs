@@ -5711,7 +5711,11 @@ fn collect_usage_targeted_inner(
                 && e.observed_at > 0
                 && now.saturating_sub(e.observed_at) <= USAGE_CACHE_TTL_SECS as i64
         });
-        if !fresh && !claude_oauth_jobs.contains_key(&acc_key) {
+        let prefer_slot = match claude_oauth_jobs.get(&acc_key) {
+            None => true,
+            Some((_, prev_is_local, _)) => group.is_local && !prev_is_local,
+        };
+        if !fresh && prefer_slot {
             claude_oauth_jobs.insert(
                 acc_key,
                 (
