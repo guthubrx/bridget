@@ -1069,6 +1069,19 @@ fn friendly_account_label(t: &ConnectionTarget) -> String {
     }
 }
 
+/// GLM tourne par Claude Code (`gclaude`) et reste déclaré `engine: claude` pour
+/// le lancement. Exposé tel quel, il apparaissait comme un profil Claude dans les
+/// fenêtres de connexion de la console. L'interface reçoit donc `glm` ; le login
+/// relit toujours la cible dans le registre.
+fn exposed_engine(t: &ConnectionTarget) -> String {
+    let base = Path::new(&t.command).file_name().and_then(|n| n.to_str());
+    if t.engine == "claude" && base == Some("gclaude") {
+        "glm".to_string()
+    } else {
+        t.engine.clone()
+    }
+}
+
 fn primary_connection_rank(t: &ConnectionTarget) -> (u8, usize, String) {
     let penalty = if t.connection_id.ends_with("-haiku213")
         || t.connection_id.ends_with("-terra213")
@@ -1232,10 +1245,11 @@ fn probe_machine(
                 )
             };
             let account_label = friendly_account_label(&t);
+            let engine = exposed_engine(&t);
             ConnectionStatus {
                 connection_id: t.connection_id,
                 machine_id: t.machine_id,
-                engine: t.engine,
+                engine,
                 agent_type: t.agent_type,
                 enabled: any_enabled,
                 display_name: t.display_name,
@@ -1933,6 +1947,25 @@ pub(crate) fn extract_logged_in_account(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spec483_glm_via_gclaude_is_exposed_as_glm_not_claude() {
+        let target = |command: &str| ConnectionTarget {
+            connection_id: "x".into(),
+            machine_id: "srv".into(),
+            engine: "claude".into(),
+            agent_type: "x".into(),
+            enabled: true,
+            display_name: None,
+            managed: false,
+            command: command.into(),
+            profile_dir: None,
+            registry_path: String::new(),
+            is_local: false,
+        };
+        assert_eq!(exposed_engine(&target("/home/u/.local/bin/gclaude")), "glm");
+        assert_eq!(exposed_engine(&target("/home/u/.local/bin/claude")), "claude");
+    }
 
     #[test]
     fn probe_output_reads_optional_email_column() {
