@@ -280,6 +280,11 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "Conserver la mission et son reçu. Attendre le retour attesté si une heure est connue ; sinon faire préciser cette observation. Ne pas transposer le quota d’un autre compte, changer la connexion ou lancer une mission de remplacement sans choix autorisé.",
             None,
         ),
+        "parent_execution_ambiguous" => (
+            "Faire solder par le mainteneur Bridget les exécutions de cet agent restées bloquées au démarrage.",
+            "Bridget a trouvé plus d'une exécution en cours pour l'agent parent et ne sait pas à laquelle rattacher la mission. C'est en général une exécution restée en démarrage sans jamais recevoir de tour, que l'entretien solde après 6 heures sans mise à jour. Ce refus ne vient ni du changement de modèle ni des paramètres de la demande. Conserver request_id ; rejouer à l'identique une fois l'exécution soldée. Ne pas créer de remplacement.",
+            None,
+        ),
         "retention_saturated" | "task_limit" => (
             "Faire vérifier les missions et les conservations qui occupent les places de cette admission.",
             "Lire les tâches et leurs états de clôture avec le responsable Bridget. Libérer seulement les conservations réellement terminées et vérifiées par le parcours natif. Ne pas supprimer de fichiers, de reçus ou de travaux vivants pour récupérer une place ; signaler un plafond sans lien avec la capacité réelle.",
