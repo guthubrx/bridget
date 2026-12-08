@@ -1982,10 +1982,8 @@ async function handleManageUsageAccount(sub) {
     }
   }
   const instantVaultTargets = macVaultEntries.filter((m) => m.has_account && !m.is_active);
-  if (primaryList.length === 1 && extraList.length === 0 && instantVaultTargets.length === 0) {
-    handleLogin(primaryList[0], logoutFirst, false);
-    return;
-  }
+  const slotConn = allList.find((c) => String(c.connection_id || "").startsWith(`account-${sub.engine}-`));
+  const slotOf = slotConn ? slotConn.connection_id.slice(9 + sub.engine.length, -(slotConn.machine_id.length + 1)) : "";
   const kindLabel = (c) => (c.managed || String(c.connection_id || "").startsWith("account-"))
     ? "Profil isolé"
     : "Profil par défaut";
@@ -2024,6 +2022,7 @@ async function handleManageUsageAccount(sub) {
     ${extraHtml}`;
   openModal(`${logoutFirst ? "Changer de compte" : "Connecter"} · ${sub.account_label}`, body, [
     { label: "Annuler", onClick: closeModal },
+    { label: "Ajouter sur d'autres machines", onClick: () => { closeModal(); handleOpenPrepareFleetModal(sub.engine, slotOf, [...hosts]); } },
     {
       label: `${verb} (${primaryList.length})`,
       primary: true,
@@ -3106,13 +3105,13 @@ function handleTriggerBankedReset({ engine, subscriptionId, account }) {
   ]);
 }
 
-function handleOpenPrepareFleetModal(defaultEngine) {
+function handleOpenPrepareFleetModal(defaultEngine, presetSlot = "", hosted = []) {
   const machines = (state.arbitrageData && state.arbitrageData.machines)
     || (state.data && (state.data.known_machines || state.data.machines))
     || [];
   const eng = defaultEngine || "antigravity";
   const checks = machines.map((m) =>
-    `<label class="u-label-inline-chk"><input type="checkbox" name="pfMach" value="${esc(m)}" checked />${esc(m)}</label>`
+    `<label class="u-label-inline-chk"><input type="checkbox" name="pfMach" value="${esc(m)}" ${hosted.includes(m) ? "" : "checked"} />${esc(m)}${hosted.includes(m) ? " (déjà connecté)" : ""}</label>`
   ).join("");
   const body = `<p>Prépare un profil isolé dédié sur les serveurs cochés (aucune copie de secrets, le compte principal reste intact), puis lance la connexion groupée OAuth.</p>
     <div class="u-flex-col-10-mt8">
@@ -3121,7 +3120,7 @@ function handleOpenPrepareFleetModal(defaultEngine) {
         <option value="claude" ${eng === "claude" ? "selected" : ""}>Claude</option>
         <option value="codex" ${eng === "codex" ? "selected" : ""}>Codex</option>
       </select></label>
-      <label>Nom court du compte (ex. perso, compte-b)<br/><input id="pfSlot" type="text" placeholder="compte-b" class="u-input-full-mt4" /></label>
+      <label>Nom court du compte (ex. perso, compte-b)<br/><input id="pfSlot" type="text" placeholder="compte-b" value="${esc(presetSlot)}" class="u-input-full-mt4" /></label>
       <div><div class="u-mb-4">Serveurs cibles</div><div>${checks}</div></div>
       <div id="pfStatus" class="row-sub"></div>
     </div>`;
