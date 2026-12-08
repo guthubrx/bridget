@@ -194,8 +194,9 @@ pub(super) fn apply(
             .map_err(|_| "workspace_repair_destination_changed")?;
         crate::workspace_git::report_repair(&original, &anchor, true)?;
         let mut args = native_args.to_vec();
-        crate::native_permissions::apply_child_arguments(
+        crate::native_permissions::apply_child_arguments_for_command(
             &definition.protocol,
+            Some(definition.command.as_str()),
             &prepared.child_policy,
             &mut args,
         )?;
