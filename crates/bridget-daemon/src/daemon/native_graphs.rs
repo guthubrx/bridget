@@ -9361,6 +9361,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             {
                                 pv_excluded.push(prod_fam_for_verify.as_str());
                             }
+                            // Le pré-vérificateur doit répondre en quelques minutes (180 s par
+                            // défaut) ; GLM met en moyenne ~22 min par mission sur la flotte et
+                            // échouait toujours à l'échéance, en gaspillant un tour.
+                            if !pv_excluded.contains(&"glm") {
+                                pv_excluded.push("glm");
+                            }
                             if super::native_delegation::resolve_capability_class_excluding_pub(
                                 &st,
                                 &mut pv_probe,
