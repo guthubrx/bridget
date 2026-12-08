@@ -772,6 +772,10 @@ pub(crate) fn save_arbitrage_file(path: &Path, file: &AccountArbitrageFile) -> R
 }
 
 pub(crate) fn pool_for_model(engine: &str, model: Option<&str>) -> &'static str {
+    if engine.eq_ignore_ascii_case("claude") {
+        let is_fable = model.is_some_and(|s| s.to_ascii_lowercase().contains("fable"));
+        return if is_fable { "fable" } else { "default" };
+    }
     if !engine.eq_ignore_ascii_case("antigravity") {
         return "default";
     }
@@ -798,9 +802,13 @@ pub(crate) fn pool_display_label(engine: &str, pool: &str) -> String {
             "3p" => "Claude/GPT".to_string(),
             _ => "Gemini".to_string(),
         }
+    } else if engine.eq_ignore_ascii_case("claude") {
+        match pool {
+            "fable" => "Claude · Fable (max 50 %)".to_string(),
+            _ => "Claude".to_string(),
+        }
     } else {
         match engine.to_ascii_lowercase().as_str() {
-            "claude" => "Claude".to_string(),
             "codex" => "Codex".to_string(),
             "cursor" => "Cursor".to_string(),
             other => other.to_string(),
@@ -841,7 +849,35 @@ fn plan_value_weight(engine: &str, plan_type: Option<&str>, monthly_price: Optio
     }
 }
 
+fn is_claude_fable_yield_window(win: &YieldWindowSample) -> bool {
+    let w = win.window.to_ascii_lowercase();
+    let p = win
+        .pool
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    w == "seven_day_fable"
+        || w == "seven_day_overage_included"
+        || w.contains("fable")
+        || p == "fable"
+}
+
 fn window_matches_pool(engine: &str, pool: &str, win: &YieldWindowSample) -> bool {
+    if engine.eq_ignore_ascii_case("claude") {
+        let w = win.window.to_ascii_lowercase();
+        let p = win
+            .pool
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_fable = is_claude_fable_yield_window(win);
+        let is_other_scoped = matches!(w.as_str(), "seven_day_opus" | "seven_day_sonnet")
+            || matches!(p.as_str(), "opus" | "sonnet");
+        return match pool {
+            "fable" => !is_other_scoped,
+            _ => !is_fable && !is_other_scoped,
+        };
+    }
     if !engine.eq_ignore_ascii_case("antigravity") {
         return true;
     }
@@ -967,7 +1003,14 @@ pub(crate) fn score_account_snapshots(
                 } else if reset_5h.is_none() {
                     reset_5h = future_reset;
                 }
-            } else if is_long_window(win) || rem_7d.is_none() {
+            } else if is_long_window(win) {
+                if rem_7d.is_none_or(|prev| rem < prev) {
+                    rem_7d = Some(rem);
+                    reset_7d = future_reset;
+                } else if reset_7d.is_none() {
+                    reset_7d = future_reset;
+                }
+            } else if rem_7d.is_none() {
                 rem_7d = Some(rem);
                 reset_7d = future_reset;
             }
@@ -1373,8 +1416,14 @@ pub(crate) fn recommendations_from_subscriptions(
             })
             .collect();
 
+        let has_claude_fable_pool = engine == "claude"
+            && inputs
+                .iter()
+                .any(|inp| inp.windows.iter().any(is_claude_fable_yield_window));
         let pools: &[&str] = if engine == "antigravity" {
             &["gemini", "3p"]
+        } else if has_claude_fable_pool {
+            &["default", "fable"]
         } else {
             &["default"]
         };
@@ -2111,5 +2160,82 @@ mod tests {
         assert_eq!(default_model_tier("gpt-6-luna"), ModelTier::Tier3);
         assert_eq!(default_model_tier("composer-2.5"), ModelTier::Tier2);
         assert_eq!(default_model_tier("composer-1"), ModelTier::Tier3);
+    }
+
+    #[test]
+    fn spec477_claude_fable_pool_isolated_in_arbitrage_and_pool_mapping() {
+        use crate::usage_quotas::{QuotaWindow, SubscriptionQuota};
+        assert_eq!(pool_for_model("claude", Some("claude-fable-5-2")), "fable");
+        assert_eq!(pool_for_model("claude", Some("claude-opus-5-5")), "default");
+        assert_eq!(pool_for_model("claude", Some("claude-sonnet-5-5")), "default");
+        assert_eq!(pool_for_model("claude", Some("claude-haiku-5-5")), "default");
+
+        let now = 1_796_734_000_i64;
+        let sub = SubscriptionQuota {
+            id: "claude:account:fullflare@runbox.com".into(),
+            engine: "claude".into(),
+            provider_label: "Claude".into(),
+            account_label: "fullflare@runbox.com".into(),
+            account_email: Some("fullflare@runbox.com".into()),
+            logged_in: Some(true),
+            machine_id: "cartae".into(),
+            machines: vec!["cartae".into()],
+            account_id: None,
+            connection_ids: vec!["claude-cartae".into()],
+            plan_type: Some("Max 20x".into()),
+            source_state: "live_probe".into(),
+            source_label: "Sonde OAuth Claude (0 jeton)".into(),
+            windows: vec![
+                QuotaWindow {
+                    window: "five_hour".into(),
+                    label: "5h".into(),
+                    pool: None,
+                    used_percent: Some(0),
+                    remaining_percent: Some(100),
+                    resets_at: None,
+                    status: "idle".into(),
+                    delta_1h: None,
+                },
+                QuotaWindow {
+                    window: "seven_day".into(),
+                    label: "7j".into(),
+                    pool: None,
+                    used_percent: Some(74),
+                    remaining_percent: Some(26),
+                    resets_at: Some(now + 400_000),
+                    status: "available".into(),
+                    delta_1h: None,
+                },
+                QuotaWindow {
+                    window: "seven_day_fable".into(),
+                    label: "Fable · 7j (50 %)".into(),
+                    pool: Some("fable".into()),
+                    used_percent: Some(100),
+                    remaining_percent: Some(0),
+                    resets_at: Some(now + 400_000),
+                    status: "rejected".into(),
+                    delta_1h: None,
+                },
+            ],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: Some(0),
+            manual_reset_expirations: vec![],
+            observed_at: Some(now),
+            detail: None,
+        };
+        let recs = recommendations_from_subscriptions(&[sub], &AccountArbitrageFile::default(), now);
+        let rec_default = recs
+            .iter()
+            .find(|r| r.engine == "claude" && r.pool == "default")
+            .expect("arbitrage Claude global");
+        let rec_fable = recs
+            .iter()
+            .find(|r| r.engine == "claude" && r.pool == "fable")
+            .expect("arbitrage Claude Fable");
+        assert!(rec_default.ranking[0].eligible, "Claude global doit rester éligible (26 %)");
+        assert_eq!(rec_default.ranking[0].remaining_7d_percent, Some(26));
+        assert!(!rec_fable.ranking[0].eligible, "Claude Fable doit être épuisé (0 %)");
+        assert_eq!(rec_fable.ranking[0].remaining_7d_percent, Some(0));
     }
 }

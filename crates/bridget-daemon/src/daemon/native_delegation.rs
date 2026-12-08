@@ -2348,12 +2348,13 @@ fn observe_routing_candidates_for_project(
                         let scope = registry
                             .routing_connection_scope(&candidate.connection_id)
                             .unwrap_or_default();
-                        let quota = st.provider_limits.routing_quota(
+                        let quota = st.provider_limits.routing_quota_for_model(
                             &candidate.connection_id,
                             &definition.digest,
                             st.coordinator_epoch,
                             &scope,
                             &live_instances,
+                            Some(candidate.model.as_str()),
                             now,
                             ttl,
                         );
@@ -2811,12 +2812,13 @@ fn observe_routing_candidates_for_project(
                             .registry
                             .routing_connection_scope(connection)
                             .unwrap_or_default();
-                        let quota = st.provider_limits.routing_quota(
+                        let quota = st.provider_limits.routing_quota_for_model(
                             connection,
                             &definition_digest,
                             st.coordinator_epoch,
                             &scope,
                             &live,
+                            Some(model.as_str()),
                             received_at,
                             ttl,
                         );
@@ -16632,6 +16634,10 @@ fn persist_usage_limit_exhaustion(
         } else {
             "gemini-weekly"
         }
+    } else if engine_name == "claude"
+        && crate::account_yield::pool_for_model("claude", task_model) == "fable"
+    {
+        "seven_day_fable"
     } else {
         "unknown"
     };
@@ -21460,11 +21466,11 @@ fn healthy_family_picks_for_routing(
                 .to_string();
             let in_mem_blocked = st
                 .provider_limits
-                .quota(&cand.agent_type, now)
+                .quota_for_model(&cand.agent_type, Some(cand.model.as_str()), now)
                 .is_some_and(|q| q.launch_blocked || q.exhausted)
                 || st
                     .provider_limits
-                    .quota(fam, now)
+                    .quota_for_model(fam, Some(cand.model.as_str()), now)
                     .is_some_and(|q| q.launch_blocked || q.exhausted);
             let scope = st
                 .registry
@@ -21475,12 +21481,13 @@ fn healthy_family_picks_for_routing(
                 .resolved_definition(&cand.agent_type)
                 .map(|d| d.digest)
                 .unwrap_or_default();
-            let rq = st.provider_limits.routing_quota(
+            let rq = st.provider_limits.routing_quota_for_model(
                 &cand.connection_id,
                 &def_digest,
                 st.coordinator_epoch,
                 &scope,
                 &live_instances,
+                Some(cand.model.as_str()),
                 now,
                 30,
             );
@@ -21938,16 +21945,16 @@ pub(super) fn resolve_capability_class_excluding_pub(
             let pool = crate::account_yield::pool_for_model(&base_eng, Some(&rc.model));
             let in_mem_blocked = st
                 .provider_limits
-                .quota(&rc.agent_type, now)
+                .quota_for_model(&rc.agent_type, Some(rc.model.as_str()), now)
                 .is_some_and(|q| q.launch_blocked || q.exhausted)
                 || st
                     .provider_limits
-                    .quota(&rc.connection_id, now)
+                    .quota_for_model(&rc.connection_id, Some(rc.model.as_str()), now)
                     .is_some_and(|q| q.launch_blocked || q.exhausted)
                 || (!eff_fam.is_empty()
                     && st
                         .provider_limits
-                        .quota(eff_fam, now)
+                        .quota_for_model(eff_fam, Some(rc.model.as_str()), now)
                         .is_some_and(|q| q.launch_blocked || q.exhausted));
             let scope = st
                 .registry
@@ -21958,12 +21965,13 @@ pub(super) fn resolve_capability_class_excluding_pub(
                 .resolved_definition(&rc.agent_type)
                 .map(|d| d.digest)
                 .unwrap_or_default();
-            let rq = st.provider_limits.routing_quota(
+            let rq = st.provider_limits.routing_quota_for_model(
                 &rc.connection_id,
                 &def_digest,
                 st.coordinator_epoch,
                 &scope,
                 &live_instances,
+                Some(rc.model.as_str()),
                 now,
                 30,
             );

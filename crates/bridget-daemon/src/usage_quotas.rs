@@ -104,20 +104,54 @@ fn normalized_profile_key(profile_dir: Option<&str>) -> Option<&str> {
         .filter(|s| !s.is_empty() && *s != "default")
 }
 
+/// Détermine si une fenêtre correspond au sous-quota Claude Fable (plafonné à 50 % du 7j).
+pub(crate) fn is_claude_fable_window_key(window_key: &str, window_pool: Option<&str>) -> bool {
+    let key_lower = window_key.to_ascii_lowercase();
+    let pool_lower = window_pool.unwrap_or("").to_ascii_lowercase();
+    key_lower == "seven_day_fable"
+        || key_lower == "seven_day_overage_included"
+        || key_lower.contains("fable")
+        || pool_lower == "fable"
+}
+
+/// Détermine si une fenêtre Claude est un sous-plafond spécifique à un modèle (Fable, Opus ou Sonnet)
+/// qui ne doit jamais bloquer les autres modèles du même abonnement.
+fn is_claude_scoped_model_window(window_key: &str, window_pool: Option<&str>) -> bool {
+    if is_claude_fable_window_key(window_key, window_pool) {
+        return true;
+    }
+    let key_lower = window_key.to_ascii_lowercase();
+    let pool_lower = window_pool.unwrap_or("").to_ascii_lowercase();
+    matches!(key_lower.as_str(), "seven_day_opus" | "seven_day_sonnet")
+        || matches!(pool_lower.as_str(), "opus" | "sonnet")
+}
+
 /// Détermine si une fenêtre de quota du cache correspond au pool demandé pour un moteur donné.
-/// Sur Antigravity, les pools `gemini` (`gemini-5h`, `gemini-weekly`) et `3p` (`3p-5h`, `3p-weekly`,
-/// Claude/GPT) sont indépendants : un épuisement sur `gemini` ne doit jamais bloquer `3p` ni inversement.
+/// - Sur Antigravity, les pools `gemini` et `3p` (Claude/GPT) sont indépendants.
+/// - Sur Claude, le sous-compteur Fable (`seven_day_fable` / `seven_day_overage_included`,
+///   plafonné à 50 % de l'abonnement hebdomadaire) s'applique uniquement au pool `fable`
+///   en plus des fenêtres globales (`five_hour`, `seven_day`). Un épuisement de Fable
+///   ne bloque jamais Opus, Sonnet ni Haiku (`default`).
 fn window_matches_routing_pool(
     engine: &str,
     window_key: &str,
     window_pool: Option<&str>,
     target_pool: &str,
 ) -> bool {
+    let key_lower = window_key.to_ascii_lowercase();
+    let pool_lower = window_pool.unwrap_or("").to_ascii_lowercase();
+    if engine == "claude" {
+        return match target_pool {
+            "fable" => {
+                !matches!(key_lower.as_str(), "seven_day_opus" | "seven_day_sonnet")
+                    && !matches!(pool_lower.as_str(), "opus" | "sonnet")
+            }
+            _ => !is_claude_scoped_model_window(window_key, window_pool),
+        };
+    }
     if engine != "antigravity" || target_pool == "default" {
         return true;
     }
-    let key_lower = window_key.to_ascii_lowercase();
-    let pool_lower = window_pool.unwrap_or("").to_ascii_lowercase();
     match target_pool {
         "gemini" => key_lower.starts_with("gemini") || pool_lower.contains("gemini"),
         "3p" => {
@@ -301,14 +335,20 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
     let mut best_windows: BTreeMap<&str, (&CachedWindow, &CachedQuotaEntry)> = BTreeMap::new();
     for entry in &matched {
         for (wkey, win) in &entry.windows {
-            if let Some(pool) = target_pool
-                && !window_matches_routing_pool(
+            if let Some(pool) = target_pool {
+                if !window_matches_routing_pool(
                     &target_engine,
                     wkey,
                     win.pool.as_deref(),
                     pool,
-                )
+                ) {
+                    continue;
+                }
+            } else if target_engine == "claude"
+                && is_claude_scoped_model_window(wkey, win.pool.as_deref())
             {
+                // Sans modèle explicite, un sous-plafond propre à Fable ne doit pas bloquer
+                // toute la connexion Claude (Opus, Sonnet et Haiku restent utilisables).
                 continue;
             }
             if win.observed_at <= 0 || win.observed_at > now + 60 {
@@ -330,9 +370,24 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
     }
 
     // Une observation hebdomadaire fraîche non épuisée (ou un tour Claude réussi `unknown=allowed`)
-    // qui est strictement plus récente qu'un rejet hebdomadaire (ex. `seven_day_overage_included`
-    // avant une recharge ou un reset manuel) prouve la reprise du compte et lève l'ancien blocage.
-    // Une fenêtre 5h ne lève jamais un blocage hebdomadaire.
+    // qui est strictement plus récente qu'un rejet global (`unknown` ou `seven_day`) prouve la reprise
+    // du pool global. En revanche, un `seven_day` sain (ex. 74 % utilisé) ne lève jamais un blocage
+    // spécifique à Fable (`seven_day_fable` / `seven_day_overage_included`, plafonné à 50 % du 7j) :
+    // seule une sonde fraîche de Fable (< 100 %) ou le reset hebdomadaire lève le blocage Fable.
+    let newest_fable_recovery_at = best_windows
+        .iter()
+        .filter_map(|(wkey, (win, _))| {
+            if !is_claude_fable_window_key(wkey, win.pool.as_deref()) {
+                return None;
+            }
+            let is_ex = matches!(win.status.as_str(), "rejected" | "rate_limit_reached")
+                || win.used_percent.is_some_and(|p| p >= 100);
+            if is_ex || now.saturating_sub(win.observed_at) > ROUTING_POSITIVE_CACHE_MAX_AGE_SECS {
+                return None;
+            }
+            Some(win.observed_at)
+        })
+        .max();
     let newest_weekly_recovery_at = best_windows
         .iter()
         .filter_map(|(wkey, (win, _))| {
@@ -367,7 +422,12 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
         };
         let is_exhausted = matches!(win.status.as_str(), "rejected" | "rate_limit_reached")
             || effective_used_percent.is_some_and(|p| p >= 100);
-        if is_exhausted
+        let is_fable_win = is_claude_fable_window_key(wkey, win.pool.as_deref());
+        if is_exhausted && is_fable_win {
+            if newest_fable_recovery_at.is_some_and(|rec_at| rec_at > win.observed_at) {
+                continue;
+            }
+        } else if is_exhausted
             && (*wkey == "unknown" || is_weekly_window_key(wkey))
             && newest_weekly_recovery_at.is_some_and(|rec_at| rec_at > win.observed_at)
         {
@@ -1279,6 +1339,15 @@ pub(crate) fn format_window_label(window: &str) -> String {
     {
         return "5h".to_string();
     }
+    if lower == "seven_day_fable" || lower == "seven_day_overage_included" {
+        return "Fable · 7j (50 %)".to_string();
+    }
+    if lower == "seven_day_opus" {
+        return "Opus · 7j".to_string();
+    }
+    if lower == "seven_day_sonnet" {
+        return "Sonnet · 7j".to_string();
+    }
     if lower == "seven_day"
         || lower.contains("seven_day")
         || lower == "weekly"
@@ -1417,6 +1486,34 @@ fn merge_cached_entry(dst: &mut CachedQuotaEntry, src: &CachedQuotaEntry) -> boo
         };
         if take {
             dst.windows.insert(wkey.clone(), sw.clone());
+            changed = true;
+        }
+    }
+    if dst.engine == "claude" {
+        if let Some(fable_obs) = dst.windows.get("seven_day_fable").map(|w| w.observed_at)
+            && dst
+                .windows
+                .get("seven_day_overage_included")
+                .is_some_and(|w| w.observed_at <= fable_obs)
+        {
+            dst.windows.remove("seven_day_overage_included");
+            changed = true;
+        }
+        if let Some(w7_obs) = dst
+            .windows
+            .get("seven_day")
+            .filter(|w| w.used_percent.is_some_and(|p| p < 100))
+            .map(|w| w.observed_at)
+            && dst
+                .windows
+                .get("five_hour")
+                .is_none_or(|w| w.used_percent.is_none_or(|p| p < 100))
+            && dst
+                .windows
+                .get("unknown")
+                .is_some_and(|w| w.observed_at <= w7_obs)
+        {
+            dst.windows.remove("unknown");
             changed = true;
         }
     }
@@ -2182,20 +2279,34 @@ pub(crate) fn record_passive_observation(
         }) {
             meaningful_change = true;
         }
+        let passive_pool = if engine.eq_ignore_ascii_case("claude") {
+            if is_claude_fable_window_key(&fact.window, None) {
+                Some("fable".to_string())
+            } else if fact.window.eq_ignore_ascii_case("seven_day_opus") {
+                Some("opus".to_string())
+            } else if fact.window.eq_ignore_ascii_case("seven_day_sonnet") {
+                Some("sonnet".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         entry.windows.insert(
             fact.window.clone(),
             CachedWindow {
                 window: fact.window.clone(),
-                pool: None,
+                pool: passive_pool,
                 used_percent: effective_used,
                 resets_at: fact.resets_at,
                 status: fact.status.clone(),
                 observed_at: now,
             },
         );
-        // Si une observation fraîche non épuisée arrive sur la fenêtre hebdomadaire (ou un tour
-        // Claude réussi `unknown=allowed`), purger les anciens rejets de sous-fenêtres hebdomadaires
-        // (ex. `seven_day_overage_included`) devenus obsolètes après une recharge/reset manuel.
+        // Si une observation fraîche non épuisée arrive sur la fenêtre hebdomadaire globale (ou un tour
+        // Claude réussi `unknown=allowed`), purger les anciens rejets globaux (`unknown` ou `seven_day`),
+        // mais jamais un sous-plafond modèle spécifique (`seven_day_fable` / `seven_day_overage_included`)
+        // qui reste actif jusqu'au reset ou à une sonde OAuth confirmant la reprise de Fable.
         let is_healthy_weekly_recovery = !matches!(
             fact.status.as_str(),
             "rejected" | "rate_limit_reached"
@@ -2207,12 +2318,15 @@ pub(crate) fn record_passive_observation(
         if is_healthy_weekly_recovery {
             let before_len = entry.windows.len();
             entry.windows.retain(|k, w| {
-                if k == &fact.window || !k.starts_with("seven_day") {
+                if k == &fact.window {
                     return true;
                 }
-                let stale_rejected =
-                    matches!(w.status.as_str(), "rejected" | "rate_limit_reached")
-                        && w.observed_at <= now;
+                if is_claude_scoped_model_window(k, w.pool.as_deref()) {
+                    return true;
+                }
+                let stale_rejected = (k == "unknown" || k == "seven_day")
+                    && matches!(w.status.as_str(), "rejected" | "rate_limit_reached")
+                    && w.observed_at <= now;
                 !stale_rejected
             });
             if entry.windows.len() != before_len {
@@ -3019,14 +3133,17 @@ fn probe_claude_auth(
 }
 
 /// Parse la réponse officielle OAuth Anthropic `/api/oauth/usage?cedar_ember=1&skip_spend=1`
-/// (0 jeton LLM : fenêtres `five_hour` / `seven_day` et crédits de reset `cedar_ember.grants`).
+/// (0 jeton LLM : fenêtres `five_hour`, `seven_day`, sous-plafonds par modèle tels que
+/// `seven_day_fable` plafonné à 50 % du 7j via `limits[]` / `weekly_scoped_shares[]`,
+/// et crédits de reset `cedar_ember.grants`).
 fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAuthUsageResult> {
     let mut windows = Vec::new();
 
-    let parse_win = |obj: &Value, name: &str| -> Option<CachedWindow> {
+    let parse_win = |obj: &Value, name: &str, pool: Option<&str>| -> Option<CachedWindow> {
         let util = obj
             .get("utilization")
             .and_then(Value::as_f64)
+            .or_else(|| obj.get("percent_precise").and_then(Value::as_f64))
             .or_else(|| obj.get("percent").and_then(Value::as_f64))?;
         let used = util.round().clamp(0.0, 100.0) as u8;
         let resets_at = obj
@@ -3040,7 +3157,7 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
         };
         Some(CachedWindow {
             window: name.to_string(),
-            pool: None,
+            pool: pool.map(str::to_string),
             used_percent: Some(used),
             resets_at,
             status,
@@ -3051,7 +3168,7 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
     let seven_day = val
         .get("seven_day")
         .filter(|v| v.is_object())
-        .and_then(|v| parse_win(v, "seven_day"))
+        .and_then(|v| parse_win(v, "seven_day", None))
         .or_else(|| {
             val.get("limits")
                 .and_then(Value::as_array)
@@ -3059,13 +3176,16 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
                     arr.iter()
                         .find(|l| l.get("kind").and_then(Value::as_str) == Some("weekly_all"))
                 })
-                .and_then(|v| parse_win(v, "seven_day"))
+                .and_then(|v| parse_win(v, "seven_day", None))
         });
 
     let five_hour = val
         .get("five_hour")
         .filter(|v| v.is_object())
-        .and_then(|v| parse_win(v, "five_hour"));
+        .and_then(|v| parse_win(v, "five_hour", None));
+
+    let global_seven_day_used = seven_day.as_ref().and_then(|w| w.used_percent);
+    let global_seven_day_reset = seven_day.as_ref().and_then(|w| w.resets_at);
 
     if let Some(w5) = five_hour {
         windows.push(w5);
@@ -3082,6 +3202,137 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
     }
     if let Some(w7) = seven_day {
         windows.push(w7);
+    }
+
+    // Sous-compteurs hebdomadaires par modèle (`limits[kind="weekly_scoped"]` + `weekly_scoped_shares`).
+    // Règle Anthropic Claude Fable (Max / Ultra / Team Premium) : sous-plafond inclus jusqu'à 50 %
+    // de l'abonnement hebdomadaire (part incluse, non additive : bornée à la fois par le plafond Fable
+    // et par la marge restante du pool global `seven_day`).
+    let mut saw_fable = false;
+    let mut saw_opus = false;
+    let mut saw_sonnet = false;
+    let shares = val
+        .get("weekly_scoped_shares")
+        .and_then(Value::as_array);
+    if let Some(limits) = val.get("limits").and_then(Value::as_array) {
+        for (idx, lim) in limits.iter().enumerate() {
+            if lim.get("kind").and_then(Value::as_str) != Some("weekly_scoped") {
+                continue;
+            }
+            let model_name = lim
+                .get("scope")
+                .and_then(|s| s.get("model"))
+                .and_then(|m| {
+                    m.get("display_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| m.get("id").and_then(Value::as_str))
+                })
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (win_key, pool_key, default_share_pct) = if model_name.contains("fable") {
+                saw_fable = true;
+                ("seven_day_fable", "fable", 50.0_f64)
+            } else if model_name.contains("opus") {
+                saw_opus = true;
+                ("seven_day_opus", "opus", 100.0_f64)
+            } else if model_name.contains("sonnet") {
+                saw_sonnet = true;
+                ("seven_day_sonnet", "sonnet", 100.0_f64)
+            } else {
+                continue;
+            };
+            let share_entry = shares.and_then(|arr| {
+                arr.iter()
+                    .find(|s| s.get("limit_index").and_then(Value::as_u64) == Some(idx as u64))
+            });
+            let allowance_of_weekly = share_entry
+                .and_then(|s| s.get("allowance_percent_of_weekly").and_then(Value::as_f64))
+                .filter(|v| *v > 0.0 && *v <= 100.0)
+                .unwrap_or(default_share_pct);
+            let raw_used_f64 = lim
+                .get("percent_precise")
+                .and_then(Value::as_f64)
+                .or_else(|| lim.get("percent").and_then(Value::as_f64))
+                .or_else(|| lim.get("utilization").and_then(Value::as_f64))
+                .or_else(|| {
+                    share_entry
+                        .and_then(|s| s.get("used_percent_of_weekly").and_then(Value::as_f64))
+                        .map(|u| (u / allowance_of_weekly) * 100.0)
+                });
+            let Some(raw_used) = raw_used_f64 else {
+                continue;
+            };
+            let raw_used = raw_used.clamp(0.0, 100.0);
+            // Contrainte imbriquée : Fable ne peut jamais dépasser ce qui reste dans `seven_day`.
+            let effective_used = if let Some(g_used) = global_seven_day_used {
+                let global_rem_weekly = (100.0 - f64::from(g_used)).max(0.0);
+                let scoped_rem_weekly = ((100.0 - raw_used) * allowance_of_weekly / 100.0).max(0.0);
+                let usable_weekly = scoped_rem_weekly.min(global_rem_weekly);
+                let eff_rem_pct = ((usable_weekly / allowance_of_weekly) * 100.0).clamp(0.0, 100.0);
+                (100.0 - eff_rem_pct).round().clamp(0.0, 100.0) as u8
+            } else {
+                raw_used.round().clamp(0.0, 100.0) as u8
+            };
+            let resets_at = lim
+                .get("resets_at")
+                .and_then(Value::as_str)
+                .and_then(parse_iso8601_utc)
+                .or(global_seven_day_reset);
+            let status = if effective_used >= 100 {
+                "rejected".to_string()
+            } else {
+                "available".to_string()
+            };
+            windows.push(CachedWindow {
+                window: win_key.to_string(),
+                pool: Some(pool_key.to_string()),
+                used_percent: Some(effective_used),
+                resets_at,
+                status,
+                observed_at: now,
+            });
+        }
+    }
+    if !saw_opus
+        && let Some(w) = val
+            .get("seven_day_opus")
+            .filter(|v| v.is_object())
+            .and_then(|v| parse_win(v, "seven_day_opus", Some("opus")))
+    {
+        windows.push(w);
+    }
+    if !saw_sonnet
+        && let Some(w) = val
+            .get("seven_day_sonnet")
+            .filter(|v| v.is_object())
+            .and_then(|v| parse_win(v, "seven_day_sonnet", Some("sonnet")))
+    {
+        windows.push(w);
+    }
+    if !saw_fable
+        && val
+            .get("cedar_ember")
+            .and_then(|ce| ce.get("exhausted"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str() == Some("seven_day_overage_included"))
+            })
+    {
+        let resets_at = val
+            .get("cedar_ember")
+            .and_then(|ce| ce.get("weekly_resets_at"))
+            .and_then(Value::as_str)
+            .and_then(parse_iso8601_utc)
+            .or(global_seven_day_reset);
+        windows.push(CachedWindow {
+            window: "seven_day_fable".to_string(),
+            pool: Some("fable".to_string()),
+            used_percent: Some(100),
+            resets_at,
+            status: "rejected".to_string(),
+            observed_at: now,
+        });
     }
 
     let mut manual_resets_available: Option<u32> = None;
@@ -4135,6 +4386,20 @@ fn sort_windows_for_engine(engine: &str, windows: &mut [QuotaWindow]) {
                 .cmp(&rank(&b.window))
                 .then_with(|| a.label.cmp(&b.label))
         });
+    } else if engine == "claude" {
+        let rank = |w: &str| match w {
+            "five_hour" => 0,
+            "seven_day" => 1,
+            "seven_day_fable" | "seven_day_overage_included" => 2,
+            "seven_day_opus" => 3,
+            "seven_day_sonnet" => 4,
+            _ => 5,
+        };
+        windows.sort_by(|a, b| {
+            rank(&a.window)
+                .cmp(&rank(&b.window))
+                .then_with(|| a.window.cmp(&b.window))
+        });
     } else {
         let rank = |lbl: &str| match lbl {
             "5h" => 0,
@@ -4149,18 +4414,39 @@ fn sort_windows_for_engine(engine: &str, windows: &mut [QuotaWindow]) {
     }
 }
 
+fn canonical_merge_window_key<'a>(engine: &str, window: &'a str) -> &'a str {
+    if engine == "claude" && window == "seven_day_overage_included" {
+        "seven_day_fable"
+    } else {
+        window
+    }
+}
+
 fn merge_quota_windows(target: &mut Vec<QuotaWindow>, incoming: Vec<QuotaWindow>, engine: &str) {
     for w in incoming {
-        if let Some(existing) = target
-            .iter_mut()
-            .find(|e| e.window == w.window || e.label == w.label)
-        {
-            let prefer_new = (w.remaining_percent.is_some()
-                && existing.remaining_percent.is_none())
-                || (w.status != "reset_elapsed" && existing.status == "reset_elapsed")
-                || (w.remaining_percent.is_some()
-                    && existing.remaining_percent.is_some()
-                    && w.resets_at.unwrap_or(0) >= existing.resets_at.unwrap_or(0));
+        let w_canon = canonical_merge_window_key(engine, &w.window);
+        if let Some(existing) = target.iter_mut().find(|e| {
+            canonical_merge_window_key(engine, &e.window) == w_canon
+                || (engine != "claude" && e.label == w.label)
+        }) {
+            // Sur Claude, la sonde OAuth canonique `seven_day_fable` prime toujours sur l'ancien alias passif.
+            let existing_is_canonical_fable = engine == "claude"
+                && existing.window == "seven_day_fable"
+                && w.window == "seven_day_overage_included";
+            let incoming_is_canonical_fable = engine == "claude"
+                && w.window == "seven_day_fable"
+                && existing.window == "seven_day_overage_included";
+            let prefer_new = if existing_is_canonical_fable {
+                false
+            } else if incoming_is_canonical_fable {
+                true
+            } else {
+                (w.remaining_percent.is_some() && existing.remaining_percent.is_none())
+                    || (w.status != "reset_elapsed" && existing.status == "reset_elapsed")
+                    || (w.remaining_percent.is_some()
+                        && existing.remaining_percent.is_some()
+                        && w.resets_at.unwrap_or(0) >= existing.resets_at.unwrap_or(0))
+            };
             if prefer_new {
                 *existing = w;
             }
@@ -4783,7 +5069,7 @@ fn build_provider_totals(subs: &[SubscriptionQuota]) -> Vec<ProviderTotal> {
         }
     }
 
-    // 3. Claude : si au moins un abonnement a un pourcentage réel (sonde OAuth ou StatusLine).
+    // 3. Claude : capacité globale 7j (Opus/Sonnet/Haiku) + sous-plafond Fable (50 % du 7j) s'il est exposé.
     let claude_pct: Vec<_> = subs
         .iter()
         .filter(|s| {
@@ -4800,7 +5086,18 @@ fn build_provider_totals(subs: &[SubscriptionQuota]) -> Vec<ProviderTotal> {
             let primary = s
                 .windows
                 .iter()
-                .find(|w| w.label == "7j" && w.remaining_percent.is_some())
+                .find(|w| w.window == "seven_day" && w.remaining_percent.is_some())
+                .or_else(|| {
+                    s.windows
+                        .iter()
+                        .find(|w| w.label == "7j" && w.remaining_percent.is_some())
+                })
+                .or_else(|| {
+                    s.windows.iter().find(|w| {
+                        !is_claude_scoped_model_window(&w.window, w.pool.as_deref())
+                            && w.remaining_percent.is_some()
+                    })
+                })
                 .or_else(|| s.windows.iter().find(|w| w.remaining_percent.is_some()));
             let rem = primary.and_then(|w| w.remaining_percent).unwrap_or(0);
             sum += rem as u32;
@@ -4824,6 +5121,42 @@ fn build_provider_totals(subs: &[SubscriptionQuota]) -> Vec<ProviderTotal> {
             next_reset_at: next_reset,
             segments,
         });
+
+        let mut fable_sum = 0u32;
+        let mut fable_count = 0usize;
+        let mut fable_reset: Option<i64> = None;
+        let mut fable_segments = Vec::new();
+        for s in &claude_pct {
+            if let Some(w) = s.windows.iter().find(|w| {
+                is_claude_fable_window_key(&w.window, w.pool.as_deref())
+                    && w.remaining_percent.is_some()
+            }) && let Some(rem) = w.remaining_percent
+            {
+                fable_count += 1;
+                fable_sum += rem as u32;
+                if let Some(rst) = w.resets_at {
+                    fable_reset = Some(fable_reset.map_or(rst, |cur| cur.min(rst)));
+                }
+                fable_segments.push(ProviderSegment {
+                    label: s.account_label.clone(),
+                    remaining_percent: Some(rem),
+                    tone: tone_for_remaining(rem),
+                });
+            }
+        }
+        if fable_count > 0 {
+            totals.push(ProviderTotal {
+                key: "claude-fable".to_string(),
+                engine: "claude".to_string(),
+                label: "Claude · Fable".to_string(),
+                credentials_count: fable_count,
+                window_label: "Plafond 50 % du 7j".to_string(),
+                remaining_sum: fable_sum,
+                capacity_max: (fable_count as u32) * 100,
+                next_reset_at: fable_reset,
+                segments: fable_segments,
+            });
+        }
     }
 
     // 4. Cursor : fenêtre mensuelle (30j) si sonde active.
@@ -5430,8 +5763,35 @@ fn collect_usage_targeted_inner(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| group.id.clone());
         if let Some(Ok(usage)) = claude_oauth_results.get(&acc_key) {
+            let has_fable_win = usage.windows.iter().any(|w| w.window == "seven_day_fable");
+            let global_7d_ok = usage
+                .windows
+                .iter()
+                .find(|w| w.window == "seven_day")
+                .is_some_and(|w| w.used_percent.is_some_and(|p| p < 100));
+            let global_5h_ok = usage
+                .windows
+                .iter()
+                .find(|w| w.window == "five_hour")
+                .is_none_or(|w| w.used_percent.is_none_or(|p| p < 100));
             for w in &usage.windows {
                 entry.windows.insert(w.window.clone(), w.clone());
+            }
+            if has_fable_win {
+                // La sonde OAuth expose directement `seven_day_fable` : retirer l'ancien alias passif.
+                entry.windows.remove("seven_day_overage_included");
+            }
+            if global_7d_ok && global_5h_ok {
+                // La sonde OAuth fait foi sur les fenêtres globales (5h + 7j) : un ancien rejet
+                // non typé `unknown` (souvent provoqué par le sous-plafond Fable) ne doit plus
+                // bloquer Opus, Sonnet ni Haiku.
+                if entry
+                    .windows
+                    .get("unknown")
+                    .is_some_and(|w| w.observed_at <= now)
+                {
+                    entry.windows.remove("unknown");
+                }
             }
             entry.manual_resets_available = usage.manual_resets_available;
             entry.manual_reset_expirations = usage.manual_reset_expirations.clone();
@@ -9547,5 +9907,216 @@ __BRIDGET_AGY_RC__0
             darwin_pos < fake_home_pos,
             "sur macOS (Darwin), la branche ISOLATED_KEYCHAIN_ONLY doit court-circuiter avant HOME=\"$_th\""
         );
+    }
+
+    #[test]
+    fn spec477_claude_fable_50_percent_cap_parsed_isolated_and_nested() {
+        let now = 1_796_734_000_i64;
+        // 1) Payload réel Anthropic Max 20x : 7j global à 74 % (26 % restant), Fable à 100 % de son plafond 50 %.
+        let raw = serde_json::json!({
+            "five_hour": null,
+            "seven_day": {
+                "utilization": 74.0,
+                "resets_at": "2026-12-14T06:00:00.472401+00:00"
+            },
+            "limits": [
+                {
+                    "group": "weekly",
+                    "kind": "weekly_all",
+                    "percent": 74,
+                    "percent_precise": 74.0,
+                    "resets_at": "2026-12-14T06:00:00.472401+00:00",
+                    "scope": null
+                },
+                {
+                    "group": "weekly",
+                    "kind": "weekly_scoped",
+                    "percent": 100,
+                    "percent_precise": 100.0,
+                    "resets_at": "2026-12-14T06:00:00.472596+00:00",
+                    "scope": { "model": { "display_name": "Fable", "id": null } }
+                }
+            ],
+            "weekly_scoped_shares": [
+                {
+                    "allowance_percent_of_weekly": 50,
+                    "limit_index": 1,
+                    "used_percent_of_weekly": 50
+                }
+            ],
+            "cedar_ember": {
+                "at_limit": true,
+                "exhausted": ["seven_day_overage_included"],
+                "grants": []
+            }
+        });
+        let parsed = parse_claude_oauth_usage_response(&raw, now).expect("OAuth Claude parsé");
+        let w7 = parsed
+            .windows
+            .iter()
+            .find(|w| w.window == "seven_day")
+            .expect("fenêtre globale seven_day");
+        let wf = parsed
+            .windows
+            .iter()
+            .find(|w| w.window == "seven_day_fable")
+            .expect("sous-fenêtre Fable");
+        assert_eq!(w7.used_percent, Some(74));
+        assert_eq!(w7.status, "available");
+        assert_eq!(wf.used_percent, Some(100));
+        assert_eq!(wf.status, "rejected");
+        assert_eq!(wf.pool.as_deref(), Some("fable"));
+
+        // 2) Contrainte imbriquée (part non additive) : si seven_day est à 90 % (10 % global restant)
+        // et Fable à 20 % de son sous-plafond (40 % du 7j encore dans le plafond Fable),
+        // Fable ne peut dépenser que min(40, 10) = 10 % du 7j, soit 20 % de son sous-plafond (80 % utilisé).
+        let nested_raw = serde_json::json!({
+            "seven_day": { "utilization": 90.0, "resets_at": "2026-12-14T06:00:00+00:00" },
+            "limits": [
+                { "kind": "weekly_all", "percent": 90, "resets_at": "2026-12-14T06:00:00+00:00" },
+                { "kind": "weekly_scoped", "percent": 20, "resets_at": "2026-12-14T06:00:00+00:00",
+                  "scope": { "model": { "display_name": "Fable" } } }
+            ],
+            "weekly_scoped_shares": [
+                { "allowance_percent_of_weekly": 50, "limit_index": 1, "used_percent_of_weekly": 10 }
+            ]
+        });
+        let nested = parse_claude_oauth_usage_response(&nested_raw, now).expect("nested parsé");
+        let wf_nested = nested
+            .windows
+            .iter()
+            .find(|w| w.window == "seven_day_fable")
+            .expect("Fable imbriqué");
+        assert_eq!(
+            wf_nested.used_percent,
+            Some(80),
+            "Fable doit être borné par la marge restante du pool global seven_day"
+        );
+
+        // 3) Routage : Fable épuisé ne bloque PAS Opus, Sonnet ni Haiku ; mais bloque claude-fable-5-2.
+        let dir = std::env::temp_dir().join(format!("bridget-spec477-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::environment::ensure_private_directory(&dir).unwrap();
+        let path = dir.join("usage-quotas.json");
+        let mut cache = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+            remembered_accounts: BTreeMap::new(),
+        };
+        cache.entries.insert(
+            "claude:cartae:default:claude-cartae".into(),
+            CachedQuotaEntry {
+                engine: "claude".into(),
+                machine_id: "cartae".into(),
+                agent_type: "claude".into(),
+                connection_id: Some("claude-cartae".into()),
+                account_email: Some("fullflare@runbox.com".into()),
+                logged_in: Some(true),
+                plan_type: Some("Max 20x".into()),
+                source: "claude_oauth_usage".into(),
+                windows: parsed
+                    .windows
+                    .iter()
+                    .map(|w| (w.window.clone(), w.clone()))
+                    .collect(),
+                observed_at: now,
+                ..Default::default()
+            },
+        );
+        save_cache_to(&path, &cache).unwrap();
+
+        let q_fable = routing_quota_from_cache_for_model_at(
+            &path,
+            "claude-cartae",
+            "claude",
+            "cartae",
+            None,
+            Some("claude-fable-5-2"),
+            now,
+        )
+        .expect("quota Fable");
+        assert!(q_fable.launch_blocked && q_fable.exhausted, "claude-fable-5-2 doit être bloqué");
+
+        for m in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+            let q_std = routing_quota_from_cache_for_model_at(
+                &path,
+                "claude-cartae",
+                "claude",
+                "cartae",
+                None,
+                Some(m),
+                now,
+            )
+            .expect("quota standard");
+            assert!(
+                !q_std.launch_blocked && !q_std.exhausted,
+                "{m} ne doit PAS être bloqué quand seul le sous-plafond Fable est atteint"
+            );
+        }
+
+        // 4) Fusion de fenêtres multi-machines : `seven_day_overage_included` ne doit jamais écraser `seven_day`.
+        let mut merged_wins = vec![QuotaWindow {
+            window: "seven_day".into(),
+            label: format_window_label("seven_day"),
+            pool: None,
+            used_percent: Some(74),
+            remaining_percent: Some(26),
+            resets_at: Some(now + 400_000),
+            status: "available".into(),
+            delta_1h: None,
+        }];
+        merge_quota_windows(
+            &mut merged_wins,
+            vec![QuotaWindow {
+                window: "seven_day_overage_included".into(),
+                label: format_window_label("seven_day_overage_included"),
+                pool: Some("fable".into()),
+                used_percent: Some(100),
+                remaining_percent: Some(0),
+                resets_at: Some(now + 400_000),
+                status: "rejected".into(),
+                delta_1h: None,
+            }],
+            "claude",
+        );
+        assert_eq!(merged_wins.len(), 2);
+        assert_eq!(merged_wins[0].window, "seven_day");
+        assert_eq!(merged_wins[0].remaining_percent, Some(26));
+        assert_eq!(merged_wins[1].window, "seven_day_overage_included");
+        assert_eq!(merged_wins[1].remaining_percent, Some(0));
+
+        // 5) Provider totals : carte Claude globale (26 %) + carte dédiée Claude · Fable (0 %).
+        let sub = SubscriptionQuota {
+            id: "claude:account:fullflare@runbox.com".into(),
+            engine: "claude".into(),
+            provider_label: "Claude".into(),
+            account_label: "fullflare@runbox.com".into(),
+            account_email: Some("fullflare@runbox.com".into()),
+            logged_in: Some(true),
+            machine_id: "cartae".into(),
+            machines: vec!["cartae".into()],
+            account_id: None,
+            connection_ids: vec!["claude-cartae".into()],
+            plan_type: Some("Max 20x".into()),
+            source_state: "live_probe".into(),
+            source_label: "Sonde OAuth Claude (0 jeton)".into(),
+            windows: merged_wins,
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: Some(0),
+            manual_reset_expirations: vec![],
+            observed_at: Some(now),
+            detail: None,
+        };
+        let totals = build_provider_totals(&[sub]);
+        let t_global = totals.iter().find(|t| t.key == "claude").expect("total Claude");
+        let t_fable = totals
+            .iter()
+            .find(|t| t.key == "claude-fable")
+            .expect("total Claude Fable");
+        assert_eq!(t_global.remaining_sum, 26);
+        assert_eq!(t_fable.remaining_sum, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

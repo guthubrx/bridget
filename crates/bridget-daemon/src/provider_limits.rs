@@ -351,10 +351,26 @@ impl ProviderLimits {
         );
     }
 
+    fn window_applies_to_model(window: &str, model: Option<&str>) -> bool {
+        let w = window.to_ascii_lowercase();
+        let is_fable_win =
+            w == "seven_day_fable" || w == "seven_day_overage_included" || w.contains("fable");
+        if is_fable_win {
+            return model.is_some_and(|m| m.to_ascii_lowercase().contains("fable"));
+        }
+        if w == "seven_day_opus" {
+            return model.is_some_and(|m| m.to_ascii_lowercase().contains("opus"));
+        }
+        if w == "seven_day_sonnet" {
+            return model.is_some_and(|m| m.to_ascii_lowercase().contains("sonnet"));
+        }
+        true
+    }
+
     /// O(log C + log I + F), F<=8. Un refus reste jusqu'au retour attesté
     /// ou à une réponse acceptée ; sans retour, réévaluation après cinq minutes.
     /// Les faits positifs gardent définition, présence et TTL ; aucune date inventée.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn routing_quota(
         &self,
         connection_id: &str,
@@ -362,6 +378,30 @@ impl ProviderLimits {
         coordinator_epoch: i64,
         connection_scope: &str,
         live_instances: &std::collections::HashSet<String>,
+        now: i64,
+        max_age_secs: u64,
+    ) -> Option<Quota> {
+        self.routing_quota_for_model(
+            connection_id,
+            definition_digest,
+            coordinator_epoch,
+            connection_scope,
+            live_instances,
+            None,
+            now,
+            max_age_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn routing_quota_for_model(
+        &self,
+        connection_id: &str,
+        definition_digest: &str,
+        coordinator_epoch: i64,
+        connection_scope: &str,
+        live_instances: &std::collections::HashSet<String>,
+        model: Option<&str>,
         now: i64,
         max_age_secs: u64,
     ) -> Option<Quota> {
@@ -391,6 +431,9 @@ impl ProviderLimits {
             .into_iter()
             .flat_map(|v| v.values())
         {
+            if !Self::window_applies_to_model(&seen.fact.window, model) {
+                continue;
+            }
             let claude_rejection = seen.source == RateLimitSource::ClaudeStreamJson
                 && seen.fact.status == "rejected"
                 && seen.fact.resets_at.map_or_else(
@@ -453,7 +496,7 @@ impl ProviderLimits {
         if !instance_live && !claude_rejected && !codex_rejected {
             return None;
         }
-        let mut quota = filtered.quota_with_credits(&binding.agent_type, now, true)?;
+        let mut quota = filtered.quota_with_credits_for_model(&binding.agent_type, model, now, true)?;
         quota.limit_reached |= claude_rejected || codex_rejected;
         quota.launch_blocked |= claude_rejected || codex_rejected;
         Some(quota)
@@ -527,10 +570,29 @@ impl ProviderLimits {
     /// O(log p+B), au plus8 fenêtres et B octets de projection ; lecture seule.
     /// Le statut Codex est global ; seul un retour futur atteste une fenêtre épuisée.
     pub(crate) fn quota(&self, agent_type: &str, now: i64) -> Option<Quota> {
-        self.quota_with_credits(agent_type, now, false)
+        self.quota_with_credits_for_model(agent_type, None, now, false)
+    }
+
+    pub(crate) fn quota_for_model(
+        &self,
+        agent_type: &str,
+        model: Option<&str>,
+        now: i64,
+    ) -> Option<Quota> {
+        self.quota_with_credits_for_model(agent_type, model, now, false)
     }
 
     fn quota_with_credits(&self, agent_type: &str, now: i64, scoped: bool) -> Option<Quota> {
+        self.quota_with_credits_for_model(agent_type, None, now, scoped)
+    }
+
+    fn quota_with_credits_for_model(
+        &self,
+        agent_type: &str,
+        model: Option<&str>,
+        now: i64,
+        scoped: bool,
+    ) -> Option<Quota> {
         let known = self.by_agent_type.get(agent_type);
         let current_credits = self.codex_credits.get(agent_type).filter(|_| scoped);
         let mut windows = Vec::new();
@@ -543,6 +605,9 @@ impl ProviderLimits {
         let mut observed_at = current_credits.map(|(_, at)| *at);
         for seen in known.into_iter().flat_map(|windows| windows.values()) {
             let fact = &seen.fact;
+            if !Self::window_applies_to_model(&fact.window, model) {
+                continue;
+            }
             if fact.resets_at.is_some_and(|at| at <= now) {
                 continue;
             }
