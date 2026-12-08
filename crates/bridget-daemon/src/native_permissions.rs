@@ -2776,14 +2776,24 @@ pub(crate) fn apply_child_arguments(
     policy: &Value,
     args: &mut Vec<String>,
 ) -> Result<(), String> {
+    apply_child_arguments_for_command(protocol, None, policy, args)
+}
+
+pub(crate) fn apply_child_arguments_for_command(
+    protocol: &str,
+    command: Option<&str>,
+    policy: &Value,
+    args: &mut Vec<String>,
+) -> Result<(), String> {
     let mut operation = PermissionReadOperation::default();
-    apply_child_arguments_in_operation(protocol, policy, args, &mut operation)?;
+    apply_child_arguments_in_operation_for_command(protocol, command, policy, args, &mut operation)?;
     operation.finish()?;
     Ok(())
 }
 
-pub(crate) fn apply_child_arguments_in_operation(
+pub(crate) fn apply_child_arguments_in_operation_for_command(
     protocol: &str,
+    command: Option<&str>,
     policy: &Value,
     args: &mut Vec<String>,
     operation: &mut PermissionReadOperation,
@@ -2991,7 +3001,16 @@ pub(crate) fn apply_child_arguments_in_operation(
         }
         "acp" => {
             if policy["permission_mode"] == "full-access" {
-                kept.push("--dangerously-skip-permissions".into());
+                let cmd_base = Path::new(command.unwrap_or(""))
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(cmd_base.as_str(), "cursor-agent" | "agent" | "gemini") {
+                    kept.push("--yolo".into());
+                } else {
+                    kept.push("--dangerously-skip-permissions".into());
+                }
             } else if policy["permission_mode"] != "plan" {
                 return Err("permission_mapping_unavailable".into());
             }

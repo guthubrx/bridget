@@ -1594,8 +1594,9 @@ impl AgentRegistry {
         } else {
             "deny".into()
         };
-        crate::native_permissions::apply_child_arguments_in_operation(
+        crate::native_permissions::apply_child_arguments_in_operation_for_command(
             &definition.protocol,
+            Some(definition.command.as_str()),
             policy,
             &mut definition.args,
             operation,

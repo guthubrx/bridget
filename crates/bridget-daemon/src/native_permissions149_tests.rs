@@ -2714,6 +2714,33 @@ fn acp_permissions_bidirectional_translation_and_arguments_preserve_ceiling() {
         ("deny".to_string(), Some("plan".to_string()))
     );
 
+    // 7. spec480 : cursor-agent et gemini (ACP) recoivent --yolo en full-access, jamais --dangerously-skip-permissions
+    let cursor_reg = crate::registry::AgentRegistry::from_json(
+        r#"{"agents":{"cursor-mac":{"command":"/Users/moi/.local/bin/cursor-agent","args":["--model","auto","acp"],"protocol":"acp","permissions":"allow","capabilities":{"execution_paths":["acp"],"models":{"composer-2.5":{"efforts":[]},"auto":{"efforts":[]}}}},"gemini":{"command":"/Users/moi/.local/bin/gemini","args":["--acp"],"protocol":"acp","permissions":"allow","capabilities":{"execution_paths":["acp"],"models":{"gemini-4-neon":{"efforts":[]}}}}}}"#,
+        "/tmp/agents-acp480.json",
+    )
+    .unwrap();
+    let cur_dev = cursor_reg
+        .for_inherited_delegation("cursor-mac", "composer-2.5", None, &to_acp_dev)
+        .unwrap();
+    let cur_dev_def = cur_dev.get("cursor-mac").unwrap();
+    assert!(cur_dev_def.args.iter().any(|a| a == "--yolo"));
+    assert!(!cur_dev_def.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert!(cur_dev_def.args.windows(2).any(|w| w == ["--model", "composer-2.5"]));
+
+    let cur_ro = cursor_reg
+        .for_inherited_delegation("cursor-mac", "composer-2.5", None, &to_acp_ro)
+        .unwrap();
+    let cur_ro_def = cur_ro.get("cursor-mac").unwrap();
+    assert!(!cur_ro_def.args.iter().any(|a| a == "--yolo" || a == "--dangerously-skip-permissions"));
+
+    let gem_dev = cursor_reg
+        .for_inherited_delegation("gemini", "gemini-4-neon", None, &to_acp_dev)
+        .unwrap();
+    let gem_dev_def = gem_dev.get("gemini").unwrap();
+    assert!(gem_dev_def.args.iter().any(|a| a == "--yolo"));
+    assert!(!gem_dev_def.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+
     fs::remove_dir_all(root).unwrap();
 }
 
