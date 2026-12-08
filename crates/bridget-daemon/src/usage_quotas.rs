@@ -1517,6 +1517,9 @@ fn merge_cached_entry(dst: &mut CachedQuotaEntry, src: &CachedQuotaEntry) -> boo
         }
     }
     let src_newer = src.observed_at > dst.observed_at;
+    // L'identité du compte suit la vérification de connexion la plus récente,
+    // indépendamment de l'âge des fenêtres de quota.
+    let auth_newer = src.auth_checked_at > dst.auth_checked_at;
     if (src_newer || dst.account_id.as_deref().is_none_or(|s| s.trim().is_empty()))
         && src.account_id.as_deref().is_some_and(|s| !s.trim().is_empty())
         && dst.account_id != src.account_id
@@ -1524,14 +1527,14 @@ fn merge_cached_entry(dst: &mut CachedQuotaEntry, src: &CachedQuotaEntry) -> boo
         dst.account_id = src.account_id.clone();
         changed = true;
     }
-    if (src_newer || dst.account_email.as_deref().is_none_or(|s| s.trim().is_empty()))
+    if (src_newer || auth_newer || dst.account_email.as_deref().is_none_or(|s| s.trim().is_empty()))
         && src.account_email.as_deref().is_some_and(|s| !s.trim().is_empty())
         && dst.account_email != src.account_email
     {
         dst.account_email = src.account_email.clone();
         changed = true;
     }
-    if (src_newer || dst.logged_in.is_none())
+    if (src_newer || auth_newer || dst.logged_in.is_none())
         && src.logged_in.is_some()
         && dst.logged_in != src.logged_in
     {
@@ -1570,6 +1573,9 @@ fn merge_cached_entry(dst: &mut CachedQuotaEntry, src: &CachedQuotaEntry) -> boo
             dst.auth_checked_at = src.auth_checked_at;
         }
         dst.observed_at = src.observed_at;
+        changed = true;
+    } else if auth_newer {
+        dst.auth_checked_at = src.auth_checked_at;
         changed = true;
     }
     changed
@@ -4036,7 +4042,12 @@ fn push_local_cache_to_master_if_useful(
         remembered_accounts: BTreeMap::new(),
     };
     for (k, entry) in &cache.entries {
-        if entry.machine_id == local_machine && entry.observed_at > 0 {
+        // Une entrée Claude n'a souvent qu'une vérification de connexion (email, sans
+        // fenêtre de quota) : la transmettre aussi, sinon le maître ignore l'email
+        // et affiche le nom de la connexion comme un compte distinct.
+        if entry.machine_id == local_machine
+            && (entry.observed_at > 0 || entry.auth_checked_at.is_some())
+        {
             subset.entries.insert(k.clone(), entry.clone());
         }
     }
@@ -7535,6 +7546,35 @@ pub(crate) fn usage_api_payload_targeted(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn spec484_auth_only_worker_entry_brings_email_and_follows_account_switch() {
+        // Maître : faits passifs de sessions, sans email.
+        let mut master = CachedQuotaEntry {
+            engine: "claude".into(),
+            machine_id: "laptop".into(),
+            observed_at: 500,
+            ..Default::default()
+        };
+        // Worker : vérification de connexion seule (aucune fenêtre de quota).
+        let mut probe = CachedQuotaEntry {
+            engine: "claude".into(),
+            machine_id: "laptop".into(),
+            account_email: Some("a@example.org".into()),
+            logged_in: Some(true),
+            auth_checked_at: Some(1000),
+            observed_at: 0,
+            ..Default::default()
+        };
+        assert!(merge_cached_entry(&mut master, &probe));
+        assert_eq!(master.account_email.as_deref(), Some("a@example.org"));
+        assert_eq!(master.observed_at, 500, "les quotas du maître restent intacts");
+        assert!(!merge_cached_entry(&mut master, &probe), "même vérification : aucune réécriture");
+        probe.account_email = Some("b@example.org".into());
+        probe.auth_checked_at = Some(2000);
+        assert!(merge_cached_entry(&mut master, &probe));
+        assert_eq!(master.account_email.as_deref(), Some("b@example.org"));
+    }
 
     #[test]
     fn spec342_provider_aliases_normalize_cleanly() {
