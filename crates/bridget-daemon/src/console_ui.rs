@@ -1589,6 +1589,18 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             post(crate::console_admin::route_api_accounts_profile_set),
         )
         .route(
+            "/api/accounts/macos-vault",
+            get(crate::console_admin::route_api_accounts_macos_vault_get),
+        )
+        .route(
+            "/api/accounts/macos-vault/switch",
+            post(crate::console_admin::route_api_accounts_macos_vault_switch),
+        )
+        .route(
+            "/api/accounts/macos-vault/save",
+            post(crate::console_admin::route_api_accounts_macos_vault_save),
+        )
+        .route(
             "/api/prepare",
             post(crate::console_login::route_api_prepare),
         )

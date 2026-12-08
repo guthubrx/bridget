@@ -1153,7 +1153,10 @@ pub(crate) fn build_login_shell_command(target: &ConnectionTarget, logout_first:
                 ));
             }
             flags.push_str(" --login");
-            format!("{env_prefix} {cmd} {flags}")
+            let bridget_bin = bridget_bin_quoted(target.is_local);
+            format!(
+                "{env_prefix} {cmd} {flags} && (if [ \"$(uname -s)\" = \"Darwin\" ]; then {bridget_bin} accounts vault-save >/dev/null 2>&1 || true; fi)"
+            )
         }
         "cursor" => {
             if logout_first {
