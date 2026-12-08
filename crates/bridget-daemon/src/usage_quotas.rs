@@ -3104,7 +3104,7 @@ fn probe_claude_auth(
         // En SSH, le trousseau macOS est souvent inaccessible : `auth status` dirait
         // « non connecté » à tort. Signaler l'état inconnu au lieu d'une déconnexion.
         let remote_cmd = format!(
-            "if [ \"$(uname -s)\" = Darwin ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; then echo BRIDGET_KEYCHAIN_LOCKED; else PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} auth status 2>/dev/null || true; fi",
+            "_o=$(PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} auth status 2>/dev/null || true); if [ \"$(uname -s)\" = Darwin ] && printf '%s' \"$_o\" | grep -qE '\"loggedIn\"[[:space:]]*:[[:space:]]*false' && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; then echo BRIDGET_KEYCHAIN_LOCKED; else printf '%s' \"$_o\"; fi",
             shell_single_quote(command)
         );
         Command::new("ssh")
