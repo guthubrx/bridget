@@ -226,7 +226,7 @@ pub(crate) fn strip_ansi(input: &str) -> String {
 /// `$HOME/.cache/bridget-core/agents.json`) lorsque le processus tourne déjà sur le maître
 /// (`cartae`), car `crate::registry::config_path()` pointe sur le registre worker local
 /// (`~/.config/bridget/agents.json`) qui ne contient que `cartae`.
-fn read_local_master_registry(local_path: &Path) -> Option<(PathBuf, String)> {
+fn read_local_master_registry() -> Option<(PathBuf, String)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(home_dir) = std::env::var("BRIDGET_HOME")
         && !home_dir.trim().is_empty()
@@ -244,7 +244,7 @@ fn read_local_master_registry(local_path: &Path) -> Option<(PathBuf, String)> {
         );
     }
     for path in candidates {
-        if path == local_path || !path.is_file() {
+        if !path.is_file() {
             continue;
         }
         if let Ok(raw) = crate::registry::read_private_registry(&path) {
@@ -444,7 +444,7 @@ pub(crate) fn load_fleet_connections_with_machines(
     // Lire la liste complète des machines et connexions de la fédération depuis le registre
     // maître de cartae (en local si l'on tourne déjà sur cartae, sinon par SSH).
     let master_source = if local_machine == "cartae" {
-        read_local_master_registry(&local_path)
+        read_local_master_registry()
     } else {
         read_remote_home_file("cartae", ".cache/bridget-core/agents.json")
     };
