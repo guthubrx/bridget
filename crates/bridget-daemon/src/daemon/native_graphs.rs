@@ -1387,6 +1387,130 @@ fn resolve_convergence_producer_commit_source(
     None
 }
 
+/// Résout la source distante (`machine_id`, `project_id`, `origin_base_commit`)
+/// d'un `joined_commit` produit par `execute_git_join` sur une étape ayant
+/// `merge_from_steps`. Contrairement à une étape productrice classique, une
+/// étape `git_join_only: true` (ou avant son premier producteur) n'a pas de
+/// `producer_task_id` propre : son commit fusionné vit dans le dépôt distant
+/// commun aux tâches productrices amont attestées du même `graph_owner`.
+fn resolve_joined_commit_source_for_step(
+    steps: &[NativeGraphStepRecord],
+    store: &crate::delegation::DelegationStore,
+    graph_owner: &str,
+    step: &NativeGraphStepRecord,
+    origin_base_override: Option<&str>,
+    commit: Option<&str>,
+    target_delegation: &mut AutoDelegateV2,
+) -> Option<super::native_delegation::GraphProducerCommitSource> {
+    let sha = commit.filter(|s| is_valid_git_sha40(s))?;
+    let joined_sha = step
+        .joined_commit
+        .as_deref()
+        .filter(|s| is_valid_git_sha40(s))?;
+    if sha != joined_sha || step.merge_from_steps.is_empty() {
+        return None;
+    }
+
+    let mut stack: Vec<&str> = step.merge_from_steps.iter().map(String::as_str).collect();
+    let mut visited_steps: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut visited_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut common_remote: Option<(String, String, Option<String>)> = None;
+
+    while let Some(src_id) = stack.pop() {
+        if !visited_steps.insert(src_id) {
+            continue;
+        }
+        let Some(src) = steps.iter().find(|s| s.step_id == src_id) else {
+            continue;
+        };
+        if !src.merge_from_steps.is_empty() {
+            for upstream_id in &src.merge_from_steps {
+                stack.push(upstream_id.as_str());
+            }
+        }
+        let mut task_ids: Vec<&str> = Vec::new();
+        if let Some(ref ms) = src.map_state {
+            for item in &ms.items {
+                if let Some(tid) = item.task_id.as_deref() {
+                    task_ids.push(tid);
+                }
+            }
+        }
+        if let Some(ref cs) = src.convergence_state {
+            if let Some(tid) = cs.producer_task_id.as_deref() {
+                task_ids.push(tid);
+            }
+            for tid in cs.prior_producer_task_ids.iter().rev() {
+                task_ids.push(tid.as_str());
+            }
+            for it in cs.iterations.iter().rev() {
+                if let Some(tid) = it.producer_task_id.as_deref() {
+                    task_ids.push(tid);
+                }
+            }
+        }
+        if let Some(tid) = src.task_id.as_deref() {
+            task_ids.push(tid);
+        }
+        for tid in task_ids {
+            if !visited_tasks.insert(tid.to_string()) {
+                continue;
+            }
+            let Some(task) = store.get(tid).ok().flatten() else {
+                continue;
+            };
+            if task.owner != graph_owner {
+                continue;
+            }
+            if let Some(placement) = task.remote_placement.as_ref() {
+                match &common_remote {
+                    None => {
+                        common_remote = Some((
+                            placement.machine_id.clone(),
+                            placement.project_id.clone(),
+                            placement
+                                .base_commit
+                                .as_deref()
+                                .filter(|s| is_valid_git_sha40(s))
+                                .map(str::to_owned),
+                        ));
+                    }
+                    Some((mid, pid, _)) => {
+                        if mid != &placement.machine_id || pid != &placement.project_id {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (machine_id, project_id, placement_base) = common_remote?;
+    if target_delegation.machine_id.is_none() {
+        target_delegation.machine_id = Some(machine_id.clone());
+    }
+    if target_delegation.machine_id.as_deref() != Some(machine_id.as_str()) {
+        return None;
+    }
+    let origin_base_commit = origin_base_override
+        .filter(|s| is_valid_git_sha40(s))
+        .map(str::to_owned)
+        .or_else(|| {
+            step.origin_base_commit
+                .as_deref()
+                .filter(|s| is_valid_git_sha40(s))
+                .map(str::to_owned)
+        })
+        .or_else(|| step_origin_base_commit(&step.delegation))
+        .or(placement_base);
+    Some(super::native_delegation::GraphProducerCommitSource {
+        machine_id,
+        project_id,
+        origin_base_commit,
+        produced_commit: joined_sha.to_string(),
+    })
+}
+
 #[cfg(test)]
 fn resolve_graph_producer_commit_source(
     store: &crate::delegation::DelegationStore,
@@ -1538,6 +1662,17 @@ fn resolve_step_base_from_parent(
                 target_delegation,
             )
         })
+    })
+    .or_else(|| {
+        resolve_joined_commit_source_for_step(
+            steps,
+            store,
+            graph_owner,
+            parent,
+            root_origin.as_deref(),
+            Some(&parent_commit),
+            target_delegation,
+        )
     });
     Ok((parent_commit, root_origin, producer_source))
 }
@@ -8720,6 +8855,22 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     continue;
                                 }
                             }
+                        } else if graph.steps[idx].joined_commit.is_some() {
+                            let joined = graph.steps[idx].joined_commit.clone();
+                            let ps = resolve_joined_commit_source_for_step(
+                                &graph.steps,
+                                &st.delegation_store,
+                                &graph.owner,
+                                &graph.steps[idx],
+                                graph.steps[idx].origin_base_commit.as_deref(),
+                                joined.as_deref(),
+                                &mut delegation,
+                            );
+                            if ps.is_some() {
+                                graph.steps[idx].delegation.machine_id =
+                                    delegation.machine_id.clone();
+                            }
+                            producer_source = ps;
                         }
                         resolve_graph_step_tier_or_pin(
                             &st,
@@ -9121,7 +9272,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 &cs,
                                 None,
                                 &mut pv_probe,
-                            );
+                            )
+                            .or_else(|| {
+                                resolve_joined_commit_source_for_step(
+                                    &graph.steps,
+                                    &st.delegation_store,
+                                    &graph.owner,
+                                    &graph.steps[idx],
+                                    graph.steps[idx].origin_base_commit.as_deref(),
+                                    cs.last_producer_commit.as_deref(),
+                                    &mut pv_probe,
+                                )
+                            });
                             pv_probe.model = None;
                             pv_probe.tier = None;
                             pv_probe.reply_timeout = Some(pv.reply_timeout_secs.clamp(30, 300));
@@ -9236,7 +9398,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             &cs,
                             None,
                             &mut verify_del,
-                        );
+                        )
+                        .or_else(|| {
+                            resolve_joined_commit_source_for_step(
+                                &graph.steps,
+                                &st.delegation_store,
+                                &graph.owner,
+                                &graph.steps[idx],
+                                graph.steps[idx].origin_base_commit.as_deref(),
+                                cs.last_producer_commit.as_deref(),
+                                &mut verify_del,
+                            )
+                        });
                         // Vérificateur orthogonal (`different_provider: true`) ou bascule après
                         // épuisement de quota (`verifier_exhausted_families`) : respecter la famille
                         // effective `(engine, model)` (ex. `claude/glm-5.4` = famille `"glm"`) et
@@ -9453,7 +9626,25 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             &cs,
                             None,
                             &mut fallback_del,
-                        );
+                        )
+                        .or_else(|| {
+                            resolve_joined_commit_source_for_step(
+                                &graph.steps,
+                                &st.delegation_store,
+                                &graph.owner,
+                                &graph.steps[idx],
+                                graph.steps[idx].origin_base_commit.as_deref(),
+                                cs.last_producer_commit.as_deref(),
+                                &mut fallback_del,
+                            )
+                        });
+                        if fallback_del.engine.is_none() && fallback_del.model.is_none() {
+                            resolve_graph_step_tier_or_pin(
+                                &st,
+                                graph.steps[idx].model_tier,
+                                &mut fallback_del,
+                            );
+                        }
                         fallback_del.task = build_producer_revision_task(
                             &step_id,
                             cs.escalation_tier,
@@ -9708,7 +9899,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         &cs,
                                         None,
                                         &mut cand_del,
-                                    );
+                                    )
+                                    .or_else(|| {
+                                        resolve_joined_commit_source_for_step(
+                                            &graph.steps,
+                                            &st.delegation_store,
+                                            &graph.owner,
+                                            &graph.steps[idx],
+                                            graph.steps[idx].origin_base_commit.as_deref(),
+                                            cs.last_producer_commit.as_deref(),
+                                            &mut cand_del,
+                                        )
+                                    });
                                     cand_del.request_id = convergence_step_request_id(
                                         &graph.request_id,
                                         &step_id,
@@ -18313,5 +18515,244 @@ mod tests {
         assert_eq!(del_rev.engine.as_deref(), Some("antigravity"));
         assert_eq!(del_rev.model.as_deref(), Some("claude-sonnet-5-5-high"));
         let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[test]
+    fn spec473_git_join_remote_commit_source_covers_produce_verify_and_downstream_base_from_step() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-spec473-git-join-remote-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = DelegationStore::open(&dir.join("bridget.db")).unwrap();
+
+        let owner = "7a7ef2f2-0e3f-48c6-abae-4dbd03882a86";
+        let sha_origin = "b09d7a932a68e0012accf0710ae9d162500ea4fc";
+        let sha_up1 = "312a4315b8588f5053ecc5b0e520006cfcfa77e9";
+        let sha_up2 = "299c3b404f879577c543a08f4a7d55a290a4af11";
+        let sha_joined = "176c666a8d1a88e9e0b7b51ec2048ae8167b9391";
+        let project_id = "auto-54c0347616de987c5493e28c7690a30a";
+
+        let make_remote_task = |tid: &str, req: &str, head: &str, machine: &str| {
+            let mut t = crate::delegation::lineage_test_task(
+                tid,
+                owner,
+                "inst-parent",
+                "inst-parent",
+                &format!("child-{tid}"),
+                Some(&format!("cinst-{tid}")),
+                "result_available",
+                100,
+            );
+            t.remote_placement = Some(bridget_transport::protocol::RemotePlacement {
+                machine_id: machine.into(),
+                worker_id: format!("worker-{machine}"),
+                provisioning_revision: 1,
+                project_id: project_id.into(),
+                mapping_revision: 1,
+                origin_host: "monordinateur".into(),
+                origin_cwd: "/Users/moi/Nextcloud/10.Scripts/73.parix".into(),
+                source_root_identity: format!(
+                    "/home/moi/.local/share/bridget-projects/{project_id}/mirror.git"
+                ),
+                relative_cwd: ".".into(),
+                execution_cwd: format!(
+                    "/home/moi/.local/share/bridget-projects/{project_id}/repository/.worktrees/{tid}"
+                ),
+                base_commit: Some(sha_origin.into()),
+                definition_digest: "def".into(),
+                permission_digest: "perm".into(),
+            });
+            t.workspace = Some(crate::delegation::WorkspaceRecord {
+                strategy: crate::delegation::WorkspaceStrategy::Worktree,
+                commit_view: None,
+                state: crate::delegation::WorkspaceState::Kept,
+                toplevel: format!(
+                    "/home/moi/.local/share/bridget-projects/{project_id}/repository"
+                ),
+                path: format!(
+                    "/home/moi/.local/share/bridget-projects/{project_id}/repository/.worktrees/{tid}"
+                ),
+                branch: format!("bridget/{tid}"),
+                base_commit: sha_origin.into(),
+                head_commit: Some(head.into()),
+                branch_commit: Some(head.into()),
+                head_on_branch: Some(true),
+                commit_count: Some(1),
+                commits: vec![],
+                truncated: false,
+                dirty: Some(false),
+            });
+            store.insert(&t, req, req.as_bytes()).unwrap();
+            t
+        };
+
+        let t1 = make_remote_task("04221dd9-f5a5-453c-9b26-e3050fa5a29b", "req-v1-2", sha_up1, "cartae");
+        let t2 = make_remote_task("c1e99f56-eef8-4ecc-a159-a28893cae1bc", "req-v1-4", sha_up2, "cartae");
+
+        let make_step = |step_id: &str, tid: Option<String>| NativeGraphStepRecord {
+            step_id: step_id.into(),
+            depends_on: Vec::new(),
+            base_from_step: None,
+            origin_base_commit: Some(sha_origin.into()),
+            when: GraphStepCondition::default(),
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            model_tier: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: {
+                let mut d = sample_auto(step_id);
+                d.cwd = "/Users/moi/Nextcloud/10.Scripts/73.parix".into();
+                d.machine_id = Some("cartae".into());
+                d.expected_base_commit = Some(sha_origin.into());
+                d.workspace = Some(WorkspaceRequest::Worktree {
+                    base_ref: Some(sha_origin.into()),
+                    branch: None,
+                });
+                d
+            },
+            convergence: None,
+            convergence_state: None,
+            map: None,
+            map_state: None,
+            state: "completed".into(),
+            task_id: tid,
+            error: None,
+            error_detail: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(100),
+            finished_at: Some(200),
+        };
+
+        let s1 = make_step("v1_2_60fps_ultrawide", Some(t1.task_id.clone()));
+        let s2 = make_step("v1_4_ombres_proxies_wasm", Some(t2.task_id.clone()));
+        let mut s_join = make_step("join_v1_2_et_v1_4", None);
+        s_join.depends_on = vec![s1.step_id.clone(), s2.step_id.clone()];
+        s_join.merge_from_steps = vec![s1.step_id.clone(), s2.step_id.clone()];
+        s_join.git_join_only = true;
+        s_join.joined_commit = Some(sha_joined.into());
+        s_join.state = "running".into();
+        apply_commit_to_delegation(&mut s_join.delegation, Some(sha_joined));
+
+        let steps = vec![s1, s2, s_join.clone()];
+
+        // 1) Reprise produce-new apres echec de gate (incident exact Sentinelles 3D) :
+        //    aucune producer_task_id, mais la source distante est retrouvee via merge_from_steps.
+        let mut prod_new = s_join.delegation.clone();
+        apply_commit_to_delegation(&mut prod_new, Some(sha_joined));
+        let src_prod = resolve_joined_commit_source_for_step(
+            &steps,
+            &store,
+            owner,
+            &steps[2],
+            steps[2].origin_base_commit.as_deref(),
+            Some(sha_joined),
+            &mut prod_new,
+        )
+        .expect("source distante attendue pour produce-new apres git_join_only");
+        assert_eq!(src_prod.machine_id, "cartae");
+        assert_eq!(src_prod.project_id, project_id);
+        assert_eq!(src_prod.origin_base_commit.as_deref(), Some(sha_origin));
+        assert_eq!(src_prod.produced_commit, sha_joined);
+        let val_prod = super::native_delegation::routing_source_base_for_validation(
+            &prod_new,
+            Some(&src_prod),
+        )
+        .unwrap();
+        assert_eq!(val_prod.expected_base_commit.as_deref(), Some(sha_origin));
+        assert!(super::native_delegation::skip_project_preparation_for_producer(
+            &prod_new,
+            "cartae",
+            Some(project_id),
+            Some(&src_prod),
+        ));
+
+        // 2) Verificateur (CommitView) sans machine_id explicite : epingle automatiquement cartae.
+        let mut verify_del = sample_auto("verify-join");
+        verify_del.cwd = s_join.delegation.cwd.clone();
+        verify_del.machine_id = None;
+        verify_del.workspace = Some(WorkspaceRequest::CommitView {});
+        apply_commit_to_delegation(&mut verify_del, Some(sha_joined));
+        let src_ver = resolve_joined_commit_source_for_step(
+            &steps,
+            &store,
+            owner,
+            &steps[2],
+            steps[2].origin_base_commit.as_deref(),
+            Some(sha_joined),
+            &mut verify_del,
+        )
+        .expect("source distante attendue pour le verificateur de git_join_only");
+        assert_eq!(verify_del.machine_id.as_deref(), Some("cartae"));
+        assert_eq!(src_ver.origin_base_commit.as_deref(), Some(sha_origin));
+
+        // 3) Autre machine imposee par l'appelant -> respectee (renvoie None).
+        let mut verify_other = sample_auto("verify-other");
+        verify_other.cwd = s_join.delegation.cwd.clone();
+        verify_other.machine_id = Some("macbook-m1".into());
+        verify_other.workspace = Some(WorkspaceRequest::CommitView {});
+        apply_commit_to_delegation(&mut verify_other, Some(sha_joined));
+        assert!(resolve_joined_commit_source_for_step(
+            &steps,
+            &store,
+            owner,
+            &steps[2],
+            steps[2].origin_base_commit.as_deref(),
+            Some(sha_joined),
+            &mut verify_other,
+        )
+        .is_none());
+
+        // 4) Etape aval chainee avec base_from_step vers le git_join_only -> retrouve sha_joined et cartae.
+        let mut downstream = sample_auto("after-join");
+        downstream.cwd = s_join.delegation.cwd.clone();
+        downstream.machine_id = None;
+        downstream.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: None,
+            branch: None,
+        });
+        let (p_commit, p_origin, p_src) = resolve_step_base_from_parent(
+            &steps,
+            &store,
+            owner,
+            "after_join",
+            "join_v1_2_et_v1_4",
+            &mut downstream,
+        )
+        .expect("base_from_step sur git_join_only doit reussir");
+        assert_eq!(p_commit, sha_joined);
+        assert_eq!(p_origin.as_deref(), Some(sha_origin));
+        assert_eq!(downstream.machine_id.as_deref(), Some("cartae"));
+        assert_eq!(
+            p_src.expect("source distante aval attendue").produced_commit,
+            sha_joined
+        );
+
+        // 5) Deux taches amont sur deux machines differentes -> conflit propre (None).
+        let t3 = make_remote_task("99999999-eef8-4ecc-a159-a28893cae1bc", "req-other-m", sha_up2, "macbook-m1");
+        let mut mixed_steps = steps.clone();
+        mixed_steps[1].task_id = Some(t3.task_id);
+        let mut mixed_del = s_join.delegation.clone();
+        assert!(resolve_joined_commit_source_for_step(
+            &mixed_steps,
+            &store,
+            owner,
+            &mixed_steps[2],
+            mixed_steps[2].origin_base_commit.as_deref(),
+            Some(sha_joined),
+            &mut mixed_del,
+        )
+        .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
