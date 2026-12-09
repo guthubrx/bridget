@@ -1188,7 +1188,18 @@ export function renderUsageView(ctx) {
       : (isActive
           ? (lang === "en" ? "Primary active account on this machine" : "Compte actif en priorité sur cette machine")
           : (lang === "en" ? "Connected in standby on this machine" : "Compte connecté en réserve sur cette machine"));
-    const chips = `<div class="u-chips">${hosts.map((m) => `<span class="u-chip${isActive ? " active" : ""}" title="${esc(chipTitle)}">${isActive ? "● " : ""}${esc(m)}</span>`).join("")}</div>`;
+    // État réel par machine (sonde de connexion), et compte par défaut de la machine
+    // (profil principal, utilisé par `claude` lancé à la main) distingué des profils isolés.
+    const subConns = ((statusData && statusData.connections) || []).filter((c) => (s.connection_ids || []).some((id) => id === c.connection_id || (c.covered_connections || []).includes(id)));
+    const chipFor = (m) => {
+      const c = subConns.find((x) => x.machine_id === m);
+      const st = !c ? "unk" : (c.auth_state === "authenticated" ? "ok" : (c.auth_state === "unauthenticated" ? "err" : "unk"));
+      const lbl = { ok: "connecté", err: "non connecté", unk: "état inconnu" }[st];
+      const isDefault = c && !c.managed && !String(c.connection_id || "").startsWith("account-");
+      const tip = `${m} : ${lbl}${c && c.detail ? ` (${c.detail})` : ""}. ${isDefault ? "Compte par défaut de cette machine (profil principal)." : "Profil isolé, utilisé seulement par les missions Bridget."}`;
+      return `<span class="u-chip u-chip-${st}" title="${esc(tip)}">${{ ok: "✓", err: "✗", unk: "?" }[st]} ${esc(m)}${isDefault ? " · défaut" : ""}</span>`;
+    };
+    const chips = `<div class="u-chips" title="${esc(chipTitle)}">${hosts.map(chipFor).join("")}</div>`;
 
     let gauges = `<div class="u-muted">${esc(s.source_label || "-")}</div>`;
     const wins = s.windows || [];

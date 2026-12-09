@@ -405,6 +405,7 @@ code, .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, mon
 .u-chips { display: flex; gap: 4px; flex-wrap: wrap; }
 .u-chip { font-family: "SF Mono", ui-monospace, monospace; font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--pill-bg); border: 1px solid var(--border); color: var(--muted); }
 .u-chip.active { color: var(--accent); border-color: var(--accent-border); background: var(--surface); font-weight: 600; }
+.u-chip-ok { color: var(--ok); border-color: var(--ok-border); } .u-chip-err { color: var(--err); border-color: var(--err-border); }
 .pick-conn-list { display: flex; flex-direction: column; gap: 8px; }
 .pick-conn-row { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); cursor: pointer; }
 .pick-conn-row:hover { border-color: var(--accent-border); }

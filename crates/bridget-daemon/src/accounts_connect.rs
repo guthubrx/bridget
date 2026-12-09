@@ -244,7 +244,7 @@ pub(crate) fn is_master_host(machine_id: &str) -> bool {
 }
 
 const PROBE_TIMEOUT_SECS: u64 = 15;
-const DEFAULT_SSH_CONNECT_TIMEOUT: &str = "4";
+const DEFAULT_SSH_CONNECT_TIMEOUT: &str = "12";
 
 const CLEAR_AUTH_ENV: &[&str] = &[
     "OPENAI_API_KEY",
@@ -873,10 +873,19 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
         let env_prefix = env_prefix_for(&t.engine, profile);
         match t.engine.as_str() {
             "claude" => {
+                // Fichier de compte du profil : `<profil>/.claude.json`, ou `~/.claude.json`.
+                let cj = if profile.is_empty() {
+                    "\"$HOME/.claude.json\"".to_string()
+                } else {
+                    sh_quote(&format!("{profile}/.claude.json"))
+                };
                 script.push_str(&format!(
                     "if {missing}; then printf '%s\\tbinary_missing\\tbinaire absent\\n' {id}; else\n\
                      out=$({env_prefix} {cmd} auth status 2>&1 || true)\n\
-                     if [ \"$(uname -s)\" = Darwin ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 && printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false'; then\n\
+                     _cj={cj}\n\
+                     if [ \"$(uname -s)\" = Darwin ] && printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false' && [ -r \"$_cj\" ] && ! grep -q '\"oauthAccount\"' \"$_cj\"; then\n\
+                       printf '%s\\tunauthenticated\\tnon connecte (aucun compte dans ce profil)\\n' {id}\n\
+                     elif [ \"$(uname -s)\" = Darwin ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 && printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false'; then\n\
                        printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH : état Claude inconnu (déverrouiller ou retirer le verrouillage en veille)\\n' {id}\n\
                      elif printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false|not logged in|unauthenticated'; then\n\
                        printf '%s\\tunauthenticated\\tnon connecte\\n' {id}\n\
