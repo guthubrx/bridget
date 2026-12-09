@@ -764,8 +764,37 @@ fn load_tasks_and_usage(
     start_ts: i64,
 ) -> (Vec<TaskRow>, HashMap<String, (f64, u64, u64)>) {
     // 1. Admissions (mode: automatic / fallback / explicit)
+    // Distingue le routage deterministe normal sur le premier candidat (`mode=fallback`,
+    // `candidate_id=c001`, `reason=""`) d'un vrai repli vers un candidat secondaire (`c002+`)
+    // ou motive par un motif d'echec/indisponibilite.
     let mut aar_mode_by_task: HashMap<String, String> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
+        "SELECT task_id, mode, candidate_id, reason FROM auto_admission_receipts WHERE created_at >= ?1 AND task_id IS NOT NULL",
+    ) {
+        if let Ok(rows) = stmt.query_map([start_ts], |r| {
+            Ok((
+                sql_text(r, 0),
+                sql_text(r, 1),
+                sql_text(r, 2),
+                sql_text(r, 3),
+            ))
+        }) {
+            for (tid, mode, cand, reason) in rows.flatten() {
+                if tid.is_empty() || mode.is_empty() {
+                    continue;
+                }
+                let normalized = if mode == "fallback"
+                    && cand.trim() == "c001"
+                    && reason.trim().is_empty()
+                {
+                    "automatic".to_string()
+                } else {
+                    mode
+                };
+                aar_mode_by_task.insert(tid, normalized);
+            }
+        }
+    } else if let Ok(mut stmt) = conn.prepare(
         "SELECT task_id, mode FROM auto_admission_receipts WHERE created_at >= ?1 AND task_id IS NOT NULL",
     ) {
         if let Ok(rows) = stmt.query_map([start_ts], |r| Ok((sql_text(r, 0), sql_text(r, 1)))) {
@@ -2486,5 +2515,53 @@ mod tests {
             classify_failure_category(&json!({"failure_reason": "usage_limit"}), "result_available"),
             None
         );
+    }
+
+    #[test]
+    fn deterministic_c001_without_reason_is_not_counted_as_fallback() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE auto_admission_receipts (task_id TEXT, mode TEXT, candidate_id TEXT, reason TEXT, created_at INTEGER);
+             CREATE TABLE native_delegations (task_id TEXT, request_id TEXT, canonical TEXT, payload TEXT);",
+        )
+        .unwrap();
+        let now = 1_796_824_800i64;
+        for (idx, (tid, mode, cand, reason)) in [
+            ("t1", "fallback", "c001", ""),
+            ("t2", "fallback", "c002", ""),
+            ("t3", "fallback", "c001", "quota_primary"),
+            ("t4", "automatic", "c001", ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = now - 100 + idx as i64;
+            conn.execute(
+                "INSERT INTO auto_admission_receipts VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![tid, mode, cand, reason, ts],
+            )
+            .unwrap();
+            let payload = json!({
+                "state": "result_available",
+                "created_at": ts,
+                "completed_at": ts + 10,
+                "request": { "Delegate": { "agent_type": "claude", "model": "claude-sonnet-5-5" } }
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO native_delegations VALUES (?1, ?2, '', ?3)",
+                rusqlite::params![tid, format!("req-{tid}"), payload],
+            )
+            .unwrap();
+        }
+        let (tasks, _) = load_tasks_and_usage(&conn, &InstanceSettings::default(), now - 3600);
+        let by_ts: HashMap<i64, &str> = tasks
+            .iter()
+            .map(|t| (t.created_at, t.aar_mode.as_str()))
+            .collect();
+        assert_eq!(by_ts.get(&(now - 100)), Some(&"automatic"));
+        assert_eq!(by_ts.get(&(now - 99)), Some(&"fallback"));
+        assert_eq!(by_ts.get(&(now - 98)), Some(&"fallback"));
+        assert_eq!(by_ts.get(&(now - 97)), Some(&"automatic"));
     }
 }

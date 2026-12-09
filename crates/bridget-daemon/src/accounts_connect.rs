@@ -1013,31 +1013,99 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
     script
 }
 
-fn wait_child_output_bounded(
+/// Plafond mémoire par flux (stdout / stderr) pour `wait_child_output_bounded` (4 Mio).
+const MAX_CHILD_STREAM_BYTES: usize = 4 * 1024 * 1024;
+
+fn drain_stream_bounded<R: std::io::Read + Send + 'static>(
+    mut stream: R,
+    max_bytes: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() < max_bytes {
+                        let keep = n.min(max_bytes - out.len());
+                        out.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        out
+    })
+}
+
+/// Attend un sous-processus avec délai borné en drainant `stdout` et `stderr` en
+/// parallèle (évite tout interblocage de pipe au-delà de 64 Kio) et en bornant
+/// chaque flux à 4 Mio.
+pub(crate) fn wait_child_output_bounded(
     mut child: Child,
     stdin_payload: Option<&[u8]>,
     timeout_secs: u64,
 ) -> std::io::Result<std::process::Output> {
-    if let Some(payload) = stdin_payload
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| drain_stream_bounded(s, MAX_CHILD_STREAM_BYTES));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| drain_stream_bounded(s, MAX_CHILD_STREAM_BYTES));
+    let stdin_handle = if let Some(payload) = stdin_payload
         && let Some(mut stdin) = child.stdin.take()
     {
-        let _ = stdin.write_all(payload);
-    }
+        let owned = payload.to_vec();
+        Some(std::thread::spawn(move || {
+            let _ = stdin.write_all(&owned);
+        }))
+    } else {
+        drop(child.stdin.take());
+        None
+    };
+
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "délai dépassé",
             ));
         }
         std::thread::sleep(Duration::from_millis(25));
+    };
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
     }
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn account_group_key(t: &ConnectionTarget) -> (String, String, String) {
@@ -2410,5 +2478,22 @@ mod tests {
             Some("https://auth.openai.com/codex/device")
         );
         assert_eq!(extract_device_code(sample).as_deref(), Some("QD30-EAZFJ"));
+    }
+
+    #[test]
+    fn wait_child_output_bounded_drains_large_stdout_and_stderr_without_deadlock() {
+        let child = Command::new("python3")
+            .args([
+                "-c",
+                "import sys; sys.stdout.write('A'*262144); sys.stderr.write('B'*131072)",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python3");
+        let out = wait_child_output_bounded(child, None, 10).expect("no deadlock on >64KiB pipes");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 262_144);
+        assert_eq!(out.stderr.len(), 131_072);
     }
 }
