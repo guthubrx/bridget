@@ -18672,6 +18672,23 @@ fn recover_auto_admissions(state: &Arc<Mutex<DaemonState>>) {
     };
     for receipt in receipts {
         let result = (|| -> Result<(), String> {
+            {
+                // Étape de graphe déjà close sans tâche : le parent a reçu l'échec.
+                // La reprise ne doit pas lancer une mission orpheline en double.
+                let st = state.lock().recover_poison();
+                if super::native_graphs::graph_step_closed_without_task(
+                    &st.delegation_store,
+                    &receipt.owner,
+                    &receipt.request_id,
+                )? {
+                    st.delegation_store.refuse_auto_admission(
+                        &receipt,
+                        "graph_step_closed",
+                        unix_timestamp(),
+                    )?;
+                    return Ok(());
+                }
+            }
             if receipt.metadata_version == 2 {
                 return recover_routing_admission(&receipt, state);
             }
