@@ -3798,7 +3798,8 @@ pub(crate) fn build_graph_orchestration_hint(
             .unwrap_or_default()
             .into_iter()
             .filter(|g| {
-                g.graph_id != graph.graph_id
+                g.state == "running"
+                    && g.graph_id != graph.graph_id
                     && g.owner == graph.owner
                     && g.steps.len() == 1
             })
@@ -8762,9 +8763,16 @@ fn maybe_send_graph_terminal_notice(
     if matches!(
         outcome,
         DaemonToWrapper::IdempotencyResult {
-            issue: IdempotencyIssue::Accepted { .. } | IdempotencyIssue::OutcomeUnknown { .. },
+            issue: IdempotencyIssue::Accepted { .. }
+                | IdempotencyIssue::OutcomeUnknown { .. },
             ..
         }
+    ) || matches!(
+        &outcome,
+        DaemonToWrapper::IdempotencyResult {
+            issue: IdempotencyIssue::Rejected { category, .. },
+            ..
+        } if category == "information_id_conflict"
     ) {
         graph.notice_sent = true;
         true
@@ -16338,6 +16346,112 @@ mod tests {
         );
         assert_eq!(graph_terminal_notice_intent("completed"), None);
         assert_eq!(graph_terminal_notice_intent("failed"), None);
+    }
+
+    #[test]
+    fn spec502_cancelled_graph_terminal_notice_stores_via_send_as_and_clears_active_graphs() {
+        let (mut st, config) =
+            super::super::presence_tests::state_with_registered_agent("spec502-cancel-notice");
+        let (writer, _reader) =
+            super::super::presence_tests::control_socket("spec502-cancel-notice");
+        st.connections.insert("conn-1".into(), writer);
+        let owner = "89000000-0000-4000-8000-000000000102".to_string();
+        let owner_instance = st.conn_instances["conn-1"].clone();
+        let make_graph = |gid: &str, state: &str, notice_sent: bool| NativeGraphRecord {
+            graph_id: gid.into(),
+            owner: owner.clone(),
+            owner_instance: owner_instance.clone(),
+            request_id: format!("req-{gid}"),
+            title: Some(format!("Graphe {gid}")),
+            roadmap_ref: None,
+            bridget_build_id: String::new(),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
+            blackboard: BTreeMap::new(),
+            state: state.into(),
+            topological_order: vec!["A".into()],
+            steps: vec![NativeGraphStepRecord {
+                step_id: "A".into(),
+                depends_on: vec![],
+                base_from_step: None,
+                origin_base_commit: None,
+                pass_dependency_results: true,
+                when: GraphStepCondition::AllSucceeded,
+                when_outcomes: Vec::new(),
+                model_tier: None,
+                owned_paths: Vec::new(),
+                merge_from_steps: Vec::new(),
+                git_join_only: false,
+                joined_commit: None,
+                blackboard_reads: Vec::new(),
+                blackboard_writes: Vec::new(),
+                blackboard_reads_injected: 0,
+                blackboard_writes_applied: 0,
+                metrics_recorded: false,
+                delegation: sample_auto("A"),
+                convergence: None,
+                convergence_state: None,
+                map: None,
+                map_state: None,
+                state: state.into(),
+                task_id: None,
+                error: None,
+                error_detail: None,
+                result_excerpt: None,
+                factual_summary: None,
+                started_at: Some(10),
+                finished_at: (state != "running").then_some(20),
+            }],
+            attested_permissions: None,
+            parent_thread: None,
+            communication_project: None,
+            notice_sent,
+            canonical: b"{}".to_vec(),
+            created_at: unix_timestamp(),
+            updated_at: unix_timestamp(),
+        };
+
+        let mut cancelled = make_graph("graph-cancelled-502", "cancelled", false);
+        st.delegation_store.save_graph(&cancelled).unwrap();
+        let running = make_graph("graph-running-502", "running", false);
+        st.delegation_store.save_graph(&running).unwrap();
+
+        // Même avant que la notice du graphe annulé ne soit déposée, le conseil
+        // d'orchestration ne doit JAMAIS compter les graphes terminaux (`cancelled`).
+        let hint_before = build_graph_orchestration_hint(&st, &running);
+        assert!(
+            hint_before
+                .as_ref()
+                .is_none_or(|h| h["kind"] != "bundle_parallel_single_step_graphs"),
+            "un graphe annulé ne doit pas être compté comme actif en parallèle : {hint_before:?}"
+        );
+
+        // L'envoi de la notice silencieuse (`StoreOnly`) via `send_as` doit désormais
+        // réussir (SendInformationV1 négociée) sans aucun réveil (`controls` vide).
+        let mut controls = Vec::new();
+        assert!(
+            maybe_send_graph_terminal_notice(&mut st, &mut cancelled, &mut controls),
+            "la notice StoreOnly d'un graphe annulé doit aboutir dès le premier tick"
+        );
+        assert!(cancelled.notice_sent);
+        assert!(
+            controls.is_empty(),
+            "une notice de graphe annulé ne doit déclencher aucun réveil"
+        );
+        st.delegation_store.save_graph(&cancelled).unwrap();
+
+        // Après persistance, seul le graphe encore `running` reste dans `active_graphs()`.
+        let active = st.delegation_store.active_graphs().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].graph_id, "graph-running-502");
+
+        let _ = std::fs::remove_file(config.db_path);
     }
 
     #[test]

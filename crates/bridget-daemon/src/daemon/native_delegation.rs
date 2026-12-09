@@ -15881,12 +15881,16 @@ fn send_as_with_result_authority(
     st.conn_names.insert(conn.clone(), owner.into());
     st.conn_instances.insert(conn.clone(), instance.into());
     st.auxiliary_connections.insert(conn.clone());
+    let mut capabilities = vec![ClientCapability::SendIdempotent];
+    if message.intent == Some(bridget_core::MessageIntent::StoreOnly) {
+        capabilities.push(ClientCapability::SendInformationV1);
+    }
     st.client_negotiations.insert(
         conn.clone(),
         NegotiatedClient {
             version: CLIENT_CONTRACT_VERSION,
             issuer_scope: crate::communication::issuer_scope(task_scope),
-            capabilities: vec![ClientCapability::SendIdempotent],
+            capabilities,
         },
     );
     let response = handle_idempotent_send_with_result_authority(
