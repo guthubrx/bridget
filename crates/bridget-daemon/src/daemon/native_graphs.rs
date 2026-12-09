@@ -6856,8 +6856,10 @@ fn try_schedule_flex_step_quota_failover(
     step: &mut NativeGraphStepRecord,
     task: &crate::delegation::Task,
 ) -> bool {
+    // Un pin souple (`strict=false`) autorise lui aussi un autre fournisseur sain.
+    let soft_pinned = step.delegation.pin.as_ref().is_some_and(|p| !p.strict);
     if !is_quota_exhausted_verifier_failure(task.error.as_deref())
-        || !is_flex_tier_step(&step.delegation)
+        || !(is_flex_tier_step(&step.delegation) || soft_pinned)
         || !task_produced_no_commit(task)
     {
         return false;
@@ -6873,6 +6875,15 @@ fn try_schedule_flex_step_quota_failover(
     }
     let next_attempt = count.saturating_add(1);
     step.delegation.request_id = next_quota_failover_request_id(base_req, next_attempt);
+    if soft_pinned {
+        // Lever la préférence de moteur et de modèle, garder la machine et le reste.
+        step.delegation.engine = None;
+        step.delegation.model = None;
+        step.delegation.effort = None;
+        step.delegation.connection_id = None;
+        step.delegation.agent_type = None;
+        step.delegation.pin = None;
+    }
     step.task_id = None;
     step.error = None;
     step.error_detail = None;
@@ -18549,6 +18560,58 @@ mod tests {
         assert!(msg.contains("merge_from_steps: ['map_lots']"), "{msg}");
         assert!(msg.contains("git_join_only: true"), "{msg}");
         assert!(!msg.contains('\u{2014}') && !msg.contains('\u{2013}'), "{msg}");
+    }
+
+    #[test]
+    fn spec497_soft_pinned_step_fails_over_to_another_engine_on_usage_limit() {
+        let mut task = crate::delegation::lineage_test_task(
+            "t-497", "o", "i", "i", "c-497", None, "failed", 10,
+        );
+        task.error = Some("usage_limit".into());
+        let mk = |d: &AutoDelegateV2| NativeGraphStepRecord {
+            step_id: "v1_1_observatoire".into(),
+            depends_on: Vec::new(),
+            base_from_step: None,
+            origin_base_commit: None,
+            when: GraphStepCondition::default(),
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            model_tier: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: d.clone(),
+            convergence: None,
+            convergence_state: None,
+            map: None,
+            map_state: None,
+            state: "running".into(),
+            task_id: Some("d0eb5ab7".into()),
+            error: None,
+            error_detail: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(1_796_722_645),
+            finished_at: None,
+        };
+        let mut d = sample_auto("Lot");
+        d.engine = Some("codex".into());
+        d.tier = None;
+        d.pin = serde_json::from_value(serde_json::json!({"model":"gpt-5","reason":"préférence du lot","strict":false})).ok();
+        assert!(d.pin.is_some(), "pin souple construit");
+        let mut step = mk(&d);
+        assert!(try_schedule_flex_step_quota_failover(&mut step, &task));
+        assert_eq!(step.state, "waiting_dependencies");
+        assert!(step.delegation.engine.is_none() && step.delegation.pin.is_none());
+        d.pin = serde_json::from_value(serde_json::json!({"model":"gpt-5","reason":"exigence matérielle","strict":true})).ok();
+        let mut strict = mk(&d);
+        assert!(!try_schedule_flex_step_quota_failover(&mut strict, &task));
     }
 
     #[test]
