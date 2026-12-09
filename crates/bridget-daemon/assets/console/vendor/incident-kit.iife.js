@@ -1527,6 +1527,7 @@ function creerSectionIncidents(port, options = {}) {
                     inHook.value = r.webhookAlerte;
                     fHook.appendChild(lHook);
                     fHook.appendChild(inHook);
+                    const ton = creerChampTonReponse(doc, r);
                     const appairage = port.appairerKairn
                         ? {
                             etat: etatPont,
@@ -1555,6 +1556,7 @@ function creerSectionIncidents(port, options = {}) {
                     form.appendChild(fMo);
                     form.appendChild(fMots);
                     form.appendChild(fHook);
+                    form.appendChild(ton.champ);
                     form.appendChild(acts);
                     // Les deux boutons enregistrent l'ensemble : réglages de collecte et liaison Kairn.
                     function enregistrer(bouton) {
@@ -1569,6 +1571,7 @@ function creerSectionIncidents(port, options = {}) {
                                 .map((x) => x.trim().toLowerCase())
                                 .filter((x) => x.length >= 2),
                             webhookAlerte: inHook.value.trim(),
+                            tonReponse: ton.lire(),
                             ...pont.lire(),
                         };
                         bouton.disabled = true;
@@ -1906,6 +1909,30 @@ function creerCarteLiaisonKairn(doc, r, appairage, surEnregistrer) {
     carte.append(titre, grille);
     return { carte, lire: champs.lire };
 }
+const TONS_REPONSE_UI = [
+    ['vouvoiement', 'Vouvoiement'],
+    ['tutoiement', 'Tutoiement'],
+    ['neutre', 'Neutre'],
+];
+/** Sélecteur « Ton des réponses aux utilisateurs », transmis à Kairn pour la rédaction des brouillons. */
+function creerChampTonReponse(doc, r) {
+    const champ = doc.createElement('label');
+    champ.className = 'ik-field';
+    const libelle = doc.createElement('span');
+    libelle.className = 'ik-label';
+    libelle.textContent = 'Ton des réponses aux utilisateurs';
+    const choix = doc.createElement('select');
+    choix.className = 'ik-select';
+    for (const [valeur, texte] of TONS_REPONSE_UI) {
+        const option = doc.createElement('option');
+        option.value = valeur;
+        option.textContent = texte;
+        choix.appendChild(option);
+    }
+    choix.value = TONS_REPONSE_UI.some(([v]) => v === r.tonReponse) ? String(r.tonReponse) : 'vouvoiement';
+    champ.append(libelle, choix);
+    return { champ, lire: () => choix.value };
+}
 
-  globalObj.IncidentKit = { MASQUE_SECRET, masquerSecrets, masquerTexteSecrets, serialiserBorneSecrets, tronquerTexteIncident, creerCollecteurContexte, OPTIONS_CATEGORIE_IK, OPTIONS_PRIORITE_IK, OPTIONS_STATUT_IK, creerIconeIncident, creerBadgeMetaIncident, creerMenuChoixIncident, genererCssIncidents, creerAnnotateurCapture, creerPanneauIncident, creerSectionIncidents, creerBadgeLiaisonRoadmap, creerBandeauBrouillon, creerChampsPontKairn, messageConnexionKairn, creerCarteLiaisonKairn };
+  globalObj.IncidentKit = { MASQUE_SECRET, masquerSecrets, masquerTexteSecrets, serialiserBorneSecrets, tronquerTexteIncident, creerCollecteurContexte, OPTIONS_CATEGORIE_IK, OPTIONS_PRIORITE_IK, OPTIONS_STATUT_IK, creerIconeIncident, creerBadgeMetaIncident, creerMenuChoixIncident, genererCssIncidents, creerAnnotateurCapture, creerPanneauIncident, creerSectionIncidents, creerBadgeLiaisonRoadmap, creerBandeauBrouillon, creerChampsPontKairn, messageConnexionKairn, creerCarteLiaisonKairn, creerChampTonReponse };
 })(typeof globalThis !== "undefined" ? globalThis : window);

@@ -2122,7 +2122,7 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     let origin_val = format!("http://127.0.0.1:{port}");
     let host_only = [("Host", host_val.as_str())];
 
-    // 1. Assets vendor incident-kit 1.3.1 servis en CSP stricte + boutons/onglets presents.
+    // 1. Assets vendor incident-kit 1.4.0 servis en CSP stricte + boutons/onglets presents.
     assert!(INDEX_HTML.contains("href=\"./vendor/incident-kit.css\""));
     assert!(INDEX_HTML.contains("src=\"./vendor/incident-kit.iife.js\""));
     assert!(INDEX_HTML.contains("id=\"reportIncidentBtn\""));
@@ -2259,7 +2259,7 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     let ping = raw_http(port, "GET", "/api/incidents/pont-kairn/ping", &kairn_headers, None).await;
     assert_eq!(ping.status, 200, "{}", ping.body);
     let ping_json: Value = serde_json::from_str(&ping.body).unwrap();
-    assert_eq!(ping_json, json!({"ok": true, "app": "bridget", "version": "1.3.1"}));
+    assert_eq!(ping_json, json!({"ok": true, "app": "bridget", "version": "1.4.0"}));
 
     let relay = raw_http(
         port,

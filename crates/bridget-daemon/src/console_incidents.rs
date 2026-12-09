@@ -1,4 +1,4 @@
-//! Integration serveur de `@guthubrx/incident-kit@1.3.1` dans la console web Bridget.
+//! Integration serveur de `@guthubrx/incident-kit@1.4.0` dans la console web Bridget.
 //!
 //! Fournit le stockage local prive (0700/0600, pieces images separees sans Base64 en JSON),
 //! le masquage des secrets, le pont sortant non bloquant (`kairn-incident-bridge-v1`) et
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
-pub(crate) const VERSION_INCIDENT_KIT: &str = "1.3.1";
+pub(crate) const VERSION_INCIDENT_KIT: &str = "1.4.0";
 pub(crate) const APP_NAME_INCIDENT_KIT: &str = "bridget";
 const PREFIXE_CODE_APPAIRAGE: &str = "kairn_pair_v1.";
 const MAX_CLES_BROUILLONS_VUES: usize = 50;
@@ -609,6 +609,8 @@ pub(crate) struct ReglagesIncidents {
     pub pont_kairn_jeton: String,
     #[serde(default)]
     pub pont_kairn_jeton_entrant_hash: String,
+    #[serde(default = "default_ton_reponse")]
+    pub ton_reponse: String,
 }
 
 fn default_true() -> bool {
@@ -622,6 +624,18 @@ fn default_taille_mo() -> u32 {
 }
 fn default_max_pieces() -> u32 {
     4
+}
+fn default_ton_reponse() -> String {
+    "vouvoiement".to_string()
+}
+
+pub(crate) fn normaliser_ton_reponse(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vouvoiement" => Some("vouvoiement"),
+        "tutoiement" => Some("tutoiement"),
+        "neutre" => Some("neutre"),
+        _ => None,
+    }
 }
 
 impl Default for ReglagesIncidents {
@@ -639,6 +653,7 @@ impl Default for ReglagesIncidents {
             pont_kairn_projet_id: String::new(),
             pont_kairn_jeton: String::new(),
             pont_kairn_jeton_entrant_hash: String::new(),
+            ton_reponse: default_ton_reponse(),
         }
     }
 }
@@ -658,6 +673,7 @@ pub(crate) struct ReglagesIncidentsPublics {
     pub pont_kairn_projet_id: String,
     pub pont_kairn_jeton_configure: bool,
     pub pont_kairn_jeton_entrant_configure: bool,
+    pub ton_reponse: String,
 }
 
 pub(crate) fn vers_reglages_publics(r: &ReglagesIncidents) -> ReglagesIncidentsPublics {
@@ -674,6 +690,9 @@ pub(crate) fn vers_reglages_publics(r: &ReglagesIncidents) -> ReglagesIncidentsP
         pont_kairn_projet_id: r.pont_kairn_projet_id.clone(),
         pont_kairn_jeton_configure: !r.pont_kairn_jeton.is_empty(),
         pont_kairn_jeton_entrant_configure: is_sha256_hex(&r.pont_kairn_jeton_entrant_hash),
+        ton_reponse: normaliser_ton_reponse(&r.ton_reponse)
+            .unwrap_or("vouvoiement")
+            .to_string(),
     }
 }
 
@@ -1004,6 +1023,7 @@ fn construire_charge_pont_kairn(
     inc: &IncidentRecord,
     base_url: &str,
     mots_sup: &[String],
+    ton_reponse: &str,
 ) -> Value {
     let route_raw = inc
         .contexte
@@ -1045,6 +1065,7 @@ fn construire_charge_pont_kairn(
             ),
             "auteurNom": truncate_chars(&inc.auteur_nom, 120),
             "pieces": pieces,
+            "tonReponse": normaliser_ton_reponse(ton_reponse).unwrap_or("vouvoiement"),
             "creeLe": inc.cree_le,
             "misAJourLe": inc.mis_a_jour_le,
         }
@@ -1083,7 +1104,12 @@ fn spawn_kairn_ingest_sync(base_dir: PathBuf, incident_id: String, base_url: Str
                 url_encode_component(projet_id)
             );
             let charge =
-                construire_charge_pont_kairn(&inc, &base_url, &reglages.mots_cles_masques_sup);
+                construire_charge_pont_kairn(
+                    &inc,
+                    &base_url,
+                    &reglages.mots_cles_masques_sup,
+                    &reglages.ton_reponse,
+                );
             let Ok(body) = serde_json::to_string(&charge) else {
                 return;
             };
@@ -1181,7 +1207,7 @@ pub(crate) struct IncidentsListQuery {
 }
 
 /// `GET /api/incidents`:
-/// - Avec `?source=support` : renvoie les tickets utilisateurs `@guthubrx/incident-kit@1.3.1`.
+/// - Avec `?source=support` : renvoie les tickets utilisateurs `@guthubrx/incident-kit@1.4.0`.
 /// - Sans `?source=support` : conserve la reponse sentinelle Bridget existante et ajoute `tickets`.
 pub(crate) async fn route_api_incidents_get_merged(
     State(state): State<ConsoleState>,
@@ -1618,6 +1644,7 @@ pub(crate) struct UpdateReglagesPayload {
     /// Absent ou vide = conserver l'actuel ; `null` explicite = effacer.
     #[serde(default, deserialize_with = "deserialize_double_option_string")]
     pub pont_kairn_jeton: Option<Option<String>>,
+    pub ton_reponse: Option<String>,
 }
 
 fn deserialize_double_option_string<'de, D>(
@@ -1697,6 +1724,19 @@ pub(crate) async fn route_api_incidents_reglages_put(
         }
         if let Some(proj) = body.pont_kairn_projet_id {
             r.pont_kairn_projet_id = truncate_chars(proj.trim(), 120);
+        }
+        if let Some(raw_ton) = body.ton_reponse {
+            match normaliser_ton_reponse(&raw_ton) {
+                Some(valid) => r.ton_reponse = valid.to_string(),
+                None => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_ton_reponse",
+                        "tonReponse invalide (attendu : vouvoiement, tutoiement ou neutre).",
+                        "Ton de reponse invalide",
+                    );
+                }
+            }
         }
         if let Some(opt_tok) = body.pont_kairn_jeton {
             match opt_tok {
@@ -1858,6 +1898,11 @@ pub(crate) async fn route_api_incidents_pont_kairn_appairer(
         store.reglages.pont_kairn_projet_id = decoded.projet_id;
         store.reglages.pont_kairn_jeton = jeton_sortant;
         store.reglages.pont_kairn_jeton_entrant_hash = jeton_entrant_hash;
+        if let Some(valid_ton) = ton_reponse.as_deref().and_then(normaliser_ton_reponse)
+            && store.reglages.ton_reponse.trim().is_empty()
+        {
+            store.reglages.ton_reponse = valid_ton.to_string();
+        }
         let publics = vers_reglages_publics(&store.reglages);
         if let Err(err) = save_store_unlocked(&base_dir, &store) {
             return error_response(
@@ -2393,5 +2438,49 @@ mod tests {
         let webp = b"RIFF\x24\x00\x00\x00WEBP";
         assert_eq!(detecter_mime_octets_magiques(webp), Some("image/webp"));
         assert_eq!(detecter_mime_octets_magiques(b"<svg></svg>"), None);
+    }
+
+    #[test]
+    fn incident_kit_140_ton_reponse_validation_and_kairn_payload() {
+        assert_eq!(normaliser_ton_reponse("vouvoiement"), Some("vouvoiement"));
+        assert_eq!(normaliser_ton_reponse(" Tutoiement "), Some("tutoiement"));
+        assert_eq!(normaliser_ton_reponse("NEUTRE"), Some("neutre"));
+        assert_eq!(normaliser_ton_reponse("familier"), None);
+
+        let inc = IncidentRecord {
+            id: "inc-140".into(),
+            numero: "INC-0042".into(),
+            version: 1,
+            titre: "Test ton reponse".into(),
+            description: "Description".into(),
+            categorie: "bug".into(),
+            priorite: "normale".into(),
+            statut: "nouveau".into(),
+            auteur_id: "admin".into(),
+            auteur_nom: "Francois".into(),
+            contexte: None,
+            pieces: Vec::new(),
+            reponses: Vec::new(),
+            cree_le: "2026-12-09T15:00:00Z".into(),
+            mis_a_jour_le: "2026-12-09T15:00:00Z".into(),
+            clos_le: None,
+            liaison_roadmap: None,
+            brouillon_reponse: None,
+            cles_brouillons_vues: Vec::new(),
+        };
+        let charge = construire_charge_pont_kairn(
+            &inc,
+            "https://bridget.cartae.app",
+            &[],
+            "tutoiement",
+        );
+        assert_eq!(charge["ticket"]["tonReponse"], json!("tutoiement"));
+        let charge_def = construire_charge_pont_kairn(
+            &inc,
+            "https://bridget.cartae.app",
+            &[],
+            "invalide",
+        );
+        assert_eq!(charge_def["ticket"]["tonReponse"], json!("vouvoiement"));
     }
 }

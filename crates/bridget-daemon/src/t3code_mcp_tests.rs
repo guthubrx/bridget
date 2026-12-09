@@ -31,6 +31,55 @@ fn incident171_attestation_preserves_closed_cause_without_body_or_authority_chan
 }
 
 #[test]
+fn incident_turn_handoff_retries_transient_parent_not_active_and_preserves_persistent_refusal() {
+    let mut calls = 0usize;
+    let ok_proof = attest_with_turn_handoff_retry(&[Duration::ZERO, Duration::ZERO], || {
+        calls += 1;
+        if calls < 3 {
+            Err(IdentityError::T3SessionUnavailableAt(
+                "parent_not_active : ce fournisseur ne possède plus le tour actif",
+            ))
+        } else {
+            Ok(SessionProof {
+                version: 1,
+                environment_id: "environment:a".into(),
+                thread_id: "thread-handoff".into(),
+                provider_session_id: "session:a".into(),
+                provider_instance_id: "claude".into(),
+                permissions: None,
+            })
+        }
+    })
+    .expect("transient parent_not_active must recover on bounded retry");
+    assert_eq!(calls, 3);
+    assert_eq!(ok_proof.thread_id, "thread-handoff");
+
+    // Un refus persistant reste strictement bloque apres les reessais bornes.
+    let mut persistent_calls = 0usize;
+    let err = attest_with_turn_handoff_retry(&[Duration::ZERO, Duration::ZERO], || {
+        persistent_calls += 1;
+        Err(IdentityError::T3SessionUnavailableAt(
+            "permission_attestation_unavailable : T3 refuse le fait de droits du tour courant",
+        ))
+    })
+    .unwrap_err();
+    assert_eq!(persistent_calls, 3);
+    assert_eq!(err.code(), "t3_session_unavailable");
+
+    // Une erreur de transport/non-handoff ne doit pas consommer les reessais handoff.
+    let mut unauth_calls = 0usize;
+    let unauth = attest_with_turn_handoff_retry(&[Duration::ZERO, Duration::ZERO], || {
+        unauth_calls += 1;
+        Err(IdentityError::T3SessionUnavailableAt(
+            "attestation_http_unauthorized : T3 refuse l’authentification",
+        ))
+    })
+    .unwrap_err();
+    assert_eq!(unauth_calls, 1);
+    assert_eq!(unauth.code(), "t3_session_unavailable");
+}
+
+#[test]
 fn endpoint_cannot_redirect_or_choose_another_runtime() {
     let runtime = ServerRuntime {
         port: 43123,
