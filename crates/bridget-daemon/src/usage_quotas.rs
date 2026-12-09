@@ -1868,39 +1868,68 @@ fn persist_quota_history_sqlite(history_path: &Path, new_pts: &[HistoryPoint], n
     if !db_path.exists() {
         return;
     }
-    let Ok(conn) = rusqlite::Connection::open(&db_path) else {
-        return;
+    let conn = match rusqlite::Connection::open(&db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("usage_quota_history: ouverture SQLite impossible : {e}");
+            return;
+        }
     };
-    let _ = conn.busy_timeout(Duration::from_millis(1000));
-    let _ = conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS usage_quota_history (
-            sub_id TEXT NOT NULL,
-            window TEXT NOT NULL,
-            ts INTEGER NOT NULL,
-            remaining_percent INTEGER NOT NULL,
-            PRIMARY KEY (sub_id, window, ts)
-        );
-        CREATE INDEX IF NOT EXISTS idx_usage_quota_history_ts
-            ON usage_quota_history(ts);",
-    );
-    if let Ok(mut stmt) = conn.prepare_cached(
-        "INSERT OR REPLACE INTO usage_quota_history (sub_id, window, ts, remaining_percent)
-         VALUES (?1, ?2, ?3, ?4)",
-    ) {
-        for pt in new_pts {
-            let _ = stmt.execute(rusqlite::params![
-                pt.sub_id,
-                pt.window,
-                pt.ts,
-                i64::from(pt.remaining_percent)
-            ]);
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    static LAST_PRUNE_AT: AtomicI64 = AtomicI64::new(0);
+    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE;") {
+        log::warn!("usage_quota_history: transaction impossible (verrou occupe ?) : {e}");
+        return;
+    }
+    let write_res: Result<(), rusqlite::Error> = (|| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS usage_quota_history (
+                sub_id TEXT NOT NULL,
+                window TEXT NOT NULL,
+                ts INTEGER NOT NULL,
+                remaining_percent INTEGER NOT NULL,
+                PRIMARY KEY (sub_id, window, ts)
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_quota_history_ts
+                ON usage_quota_history(ts);",
+        )?;
+        {
+            let mut stmt = conn.prepare_cached(
+                "INSERT OR REPLACE INTO usage_quota_history (sub_id, window, ts, remaining_percent)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for pt in new_pts {
+                stmt.execute(rusqlite::params![
+                    pt.sub_id,
+                    pt.window,
+                    pt.ts,
+                    i64::from(pt.remaining_percent)
+                ])?;
+            }
+        }
+        let prev_prune = LAST_PRUNE_AT.load(Ordering::Relaxed);
+        if now.saturating_sub(prev_prune) >= 3600 {
+            let cutoff = now.saturating_sub(HISTORY_MAX_AGE_SECS);
+            conn.execute(
+                "DELETE FROM usage_quota_history WHERE ts < ?1",
+                rusqlite::params![cutoff],
+            )?;
+            LAST_PRUNE_AT.store(now, Ordering::Relaxed);
+        }
+        Ok(())
+    })();
+    match write_res {
+        Ok(()) => {
+            if let Err(e) = conn.execute_batch("COMMIT;") {
+                log::warn!("usage_quota_history: commit impossible : {e}");
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+        }
+        Err(e) => {
+            log::warn!("usage_quota_history: ecriture echouee : {e}");
+            let _ = conn.execute_batch("ROLLBACK;");
         }
     }
-    let cutoff = now.saturating_sub(HISTORY_MAX_AGE_SECS);
-    let _ = conn.execute(
-        "DELETE FROM usage_quota_history WHERE ts < ?1",
-        rusqlite::params![cutoff],
-    );
 }
 
 fn update_history(path: &Path, subs: &[SubscriptionQuota], now: i64) -> Vec<HistoryPoint> {
@@ -4766,6 +4795,23 @@ fn canonical_merge_window_key<'a>(engine: &str, window: &'a str) -> &'a str {
 }
 
 fn merge_quota_windows(target: &mut Vec<QuotaWindow>, incoming: Vec<QuotaWindow>, engine: &str) {
+    merge_quota_windows_with_obs(target, incoming, engine, None, None);
+}
+
+/// Fusion commutative des fenetres de quota entre machines :
+/// 1) Un cycle de reset clairement posterieur (`resets_at` > +120 s) prime toujours.
+/// 2) Si `resets_at` manque d'un cote ou si un releve est nettement plus frais (`> 1800 s`,
+///    ex. une machine hors ligne depuis des heures), le releve le plus frais prime.
+/// 3) Entre deux releves contemporains du meme cycle, la valeur la plus restrictive
+///    (`remaining_percent` minimal) gagne de maniere deterministe et independante de l'ordre.
+fn merge_quota_windows_with_obs(
+    target: &mut Vec<QuotaWindow>,
+    incoming: Vec<QuotaWindow>,
+    engine: &str,
+    existing_obs: Option<i64>,
+    incoming_obs: Option<i64>,
+) {
+    const STALE_OBS_GAP_SECS: i64 = 1800;
     for w in incoming {
         let w_canon = canonical_merge_window_key(engine, &w.window);
         if let Some(existing) = target.iter_mut().find(|e| {
@@ -4793,13 +4839,25 @@ fn merge_quota_windows(target: &mut Vec<QuotaWindow>, incoming: Vec<QuotaWindow>
                 false
             } else if let (Some(w_rem), Some(e_rem)) = (w.remaining_percent, existing.remaining_percent)
             {
-                // Regle commutative et independante de l'ordre des machines :
-                // 1) Si un releve appartient clairement a un cycle de reset posterieur (> 120 s), il gagne.
-                // 2) Sur le meme cycle, la valeur la plus restrictive (remaining_percent minimal) gagne
-                //    pour eviter tout ping-pong 0 % / 32 % entre machines et proteger le routage.
+                let obs_delta = match (incoming_obs, existing_obs) {
+                    (Some(io), Some(eo)) => Some(io - eo),
+                    _ => None,
+                };
                 match (w.resets_at, existing.resets_at) {
                     (Some(wr), Some(er)) if wr > er + 120 => true,
                     (Some(wr), Some(er)) if er > wr + 120 => false,
+                    // Si un releve est beaucoup plus recent (> 30 min) et que l'autre n'a pas de resets_at
+                    // plus recent, on evite qu'une machine hors ligne bloque un quota fraichement renouvele.
+                    _ if obs_delta.is_some_and(|d| d > STALE_OBS_GAP_SECS) => true,
+                    _ if obs_delta.is_some_and(|d| d < -STALE_OBS_GAP_SECS) => false,
+                    // Quand resets_at manque d'un seul cote sur deux releves contemporains,
+                    // si l'un est frais apres reset (> 60 s plus recent), la fraicheur departage ;
+                    // sinon le plus restrictif gagne de facon commutative.
+                    (Some(_), None) | (None, Some(_))
+                        if obs_delta.is_some_and(|d| d.abs() > 300) =>
+                    {
+                        obs_delta.unwrap_or(0) > 0
+                    }
                     _ => {
                         let w_rej = matches!(w.status.as_str(), "rejected" | "rate_limit_reached");
                         let e_rej =
@@ -4947,7 +5005,13 @@ fn deduplicate_shared_accounts(
                 existing.logged_in = Some(true);
             }
             if sub.engine == "claude" {
-                merge_quota_windows(&mut existing.windows, sub.windows, "claude");
+                merge_quota_windows_with_obs(
+                    &mut existing.windows,
+                    sub.windows,
+                    "claude",
+                    existing.observed_at,
+                    sub.observed_at,
+                );
                 existing.observed_at = existing.observed_at.max(sub.observed_at);
                 if sub.manual_resets_available.is_some() {
                     existing.manual_resets_available = sub.manual_resets_available;
@@ -4966,7 +5030,13 @@ fn deduplicate_shared_accounts(
                     existing.source_label = "Connecté (via StatusLine)".to_string();
                 }
             } else if sub.engine == "cursor" {
-                merge_quota_windows(&mut existing.windows, sub.windows, "cursor");
+                merge_quota_windows_with_obs(
+                    &mut existing.windows,
+                    sub.windows,
+                    "cursor",
+                    existing.observed_at,
+                    sub.observed_at,
+                );
                 existing.observed_at = existing.observed_at.max(sub.observed_at);
                 if sub.source_state == "live_probe" || existing.source_state == "live_probe" {
                     existing.source_state = "live_probe".to_string();
@@ -4976,7 +5046,13 @@ fn deduplicate_shared_accounts(
                     existing.source_label = "Connecté".to_string();
                 }
             } else if sub.engine == "glm" {
-                merge_quota_windows(&mut existing.windows, sub.windows, "glm");
+                merge_quota_windows_with_obs(
+                    &mut existing.windows,
+                    sub.windows,
+                    "glm",
+                    existing.observed_at,
+                    sub.observed_at,
+                );
                 existing.observed_at = existing.observed_at.max(sub.observed_at);
                 if sub.source_state == "live_probe" || existing.source_state == "live_probe" {
                     existing.source_state = "live_probe".to_string();
@@ -4986,7 +5062,13 @@ fn deduplicate_shared_accounts(
                     existing.source_label = "Connecté".to_string();
                 }
             } else if matches!(sub.engine.as_str(), "antigravity" | "codex") {
-                merge_quota_windows(&mut existing.windows, sub.windows, &sub.engine);
+                merge_quota_windows_with_obs(
+                    &mut existing.windows,
+                    sub.windows,
+                    &sub.engine,
+                    existing.observed_at,
+                    sub.observed_at,
+                );
                 existing.observed_at = existing.observed_at.max(sub.observed_at);
                 if sub.source_state == "live_probe" || existing.source_state == "live_probe" {
                     existing.source_state = "live_probe".to_string();
@@ -10984,5 +11066,14 @@ __BRIDGET_AGY_RC__0
         assert_eq!(merged_ba[0].windows[0].remaining_percent, Some(0));
         assert_eq!(merged_ab[0].windows[0].status, "rejected");
         assert_eq!(merged_ba[0].windows[0].status, "rejected");
+
+        // Un releve frais (+1 h) apres reset sans resets_at ou plus recent ne doit pas etre bloque
+        // par un vieux releve hors ligne a 0 %.
+        let s_stale_offline = mk_sub("ksstore", 0, "rejected", 1_796_820_000);
+        let s_fresh_reset = mk_sub("cartae", 100, "available", 1_796_826_000);
+        let m1 = deduplicate_shared_accounts(vec![s_stale_offline.clone(), s_fresh_reset.clone()], "cartae");
+        let m2 = deduplicate_shared_accounts(vec![s_fresh_reset, s_stale_offline], "cartae");
+        assert_eq!(m1[0].windows[0].remaining_percent, Some(100));
+        assert_eq!(m2[0].windows[0].remaining_percent, Some(100));
     }
 }

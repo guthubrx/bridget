@@ -1091,7 +1091,7 @@ export function renderUsageView(ctx) {
     efficiencyData, efficiencyLoading, efficiencyStep, efficiencyProject,
     efficiencySimParams, efficiencySimResult, efficiencySimLoading,
     onUsageTab, onAnalyticsWindow, onAnalyticsMachine, onAnalyticsProvider, onAnalyticsBreakdown, onAnalyticsRetry,
-    onEfficiencyStep, onEfficiencyProject, onEfficiencyRetry, onRunSimulation, onOpenIntrospection,
+    onEfficiencyStep, onEfficiencyProject, onEfficiencyRetry, onUpdateSimParams, onRunSimulation, onOpenIntrospection,
     onFilter, onRefresh, onManageAccount, onManageCell, onEditProfile,
     onModelTierChange, onTriggerReset, onAccountsSwitch, onPrepareFleet,
     onSaveHeadroomPolicy, onSimulateSteer,
@@ -1123,6 +1123,7 @@ export function renderUsageView(ctx) {
       onEfficiencyStep,
       onEfficiencyProject,
       onEfficiencyRetry,
+      onUpdateSimParams,
       onRunSimulation,
       onOpenIntrospection,
     });

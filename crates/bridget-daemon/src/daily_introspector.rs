@@ -261,9 +261,7 @@ fn is_transient_infra_error(text: &str) -> bool {
 }
 
 fn normalize_project_slug(cwd_or_pid: &str) -> String {
-    let trimmed = cwd_or_pid.trim().trim_end_matches('/').trim_end_matches("/.git");
-    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    base.trim().to_string()
+    crate::efficiency_cockpit::normalize_project_slug(cwd_or_pid)
 }
 
 fn lexical_tokens(text: &str) -> BTreeSet<String> {
@@ -683,6 +681,10 @@ pub fn analyze_last_24h(
                     == Some(&crate::instance_settings::SettingSource::Project)
                     && resolved.effective.default_producer_class == CapabilityClass::A
                 {
+                    continue;
+                }
+                let target_ptr = format!("/projects/{proj}/default_producer_class");
+                if suggestions.iter().any(|s| s.target_pointer == target_ptr) {
                     continue;
                 }
                 let scope = format!("project:{proj}");

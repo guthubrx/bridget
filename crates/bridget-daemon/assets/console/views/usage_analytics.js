@@ -1178,17 +1178,25 @@ export function renderUsageModeBar({
     [90, lang === "en" ? "90 days" : "90 j"],
   ];
 
+  const machList = [...(machines || [])];
+  if (machineFilter && machineFilter !== "all" && !machList.includes(machineFilter)) {
+    machList.unshift(machineFilter);
+  }
+  const provList = [...(providers || [])];
+  if (providerFilter && providerFilter !== "all" && !provList.includes(providerFilter)) {
+    provList.unshift(providerFilter);
+  }
   const leftFilters = showAnalyticsFilters
     ? `<div class="ua-bar-filters">
         <label class="sr-only" for="uaMachineSelect">${lang === "en" ? "Machine" : "Machine"}</label>
         <select class="ua-select" id="uaMachineSelect">
           <option value="all"${machineFilter === "all" ? " selected" : ""}>${lang === "en" ? "All machines" : "Toutes les machines"}</option>
-          ${(machines || []).map((m) => `<option value="${esc(m)}"${machineFilter === m ? " selected" : ""}>${esc(m)}</option>`).join("")}
+          ${machList.map((m) => `<option value="${esc(m)}"${machineFilter === m ? " selected" : ""}>${esc(m)}</option>`).join("")}
         </select>
         <label class="sr-only" for="uaProviderSelect">${lang === "en" ? "Provider" : "Fournisseur"}</label>
         <select class="ua-select" id="uaProviderSelect">
           <option value="all"${providerFilter === "all" ? " selected" : ""}>${lang === "en" ? "All providers" : "Tous les fournisseurs"}</option>
-          ${(providers || []).map((p) => `<option value="${esc(p)}"${providerFilter === p ? " selected" : ""}>${esc(providerLabel(p, lang))}</option>`).join("")}
+          ${provList.map((p) => `<option value="${esc(p)}"${providerFilter === p ? " selected" : ""}>${esc(providerLabel(p, lang))}</option>`).join("")}
         </select>
       </div>`
     : `<div class="ua-bar-title">

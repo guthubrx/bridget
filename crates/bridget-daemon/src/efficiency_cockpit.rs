@@ -614,7 +614,7 @@ fn detect_project(attr_project: &str, cwd: &str, req_id: &str) -> String {
     "autre".into()
 }
 
-fn normalize_project_slug(raw: &str) -> String {
+pub(crate) fn normalize_project_slug(raw: &str) -> String {
     let trimmed = raw
         .trim()
         .trim_end_matches('/')
@@ -956,59 +956,66 @@ fn compute_quota_burn_rows(
             continue;
         }
 
-        // Passe anti-oscillation : si pts[i] fait un aller-retour (A -> B -> A en <= 600 s),
-        // on ignore ce rebond de capteur multi-machines.
+        // Passe anti-oscillation :
+        // 1) Eliminer les rebonds isoles A -> B -> A en <= 600 s.
+        // 2) Detecter et aplatir les sequences ping-pong repetees (ex. 0, 32, 0, 32, 0, 32 en <= 900 s)
+        //    sans JAMAIS confondre un vrai reset de cycle (ex. 15 % -> 100 % suivi d'une decroissance normale).
         let mut clean: Vec<(i64, f64)> = Vec::with_capacity(pts.len());
         let mut bounce_filtered: u32 = 0;
-        for i in 0..pts.len() {
-            if i > 0 && i + 1 < pts.len() {
-                let (t_prev, r_prev) = pts[i - 1];
-                let (t_cur, r_cur) = pts[i];
-                let (t_next, r_next) = pts[i + 1];
-                let is_bounce = (t_next - t_prev) <= 600
-                    && (r_prev - r_next).abs() <= 1.0
-                    && (r_cur - r_prev).abs() >= 5.0;
-                if is_bounce {
-                    bounce_filtered = bounce_filtered.saturating_add(1);
+        let mut i = 0usize;
+        while i < pts.len() {
+            // Detecter un run alternant A, B, A, B... (au moins 3 points alternes rapproches)
+            if i + 2 < pts.len() {
+                let (t0, r0) = pts[i];
+                let (_t1, r1) = pts[i + 1];
+                let (t2, r2) = pts[i + 2];
+                if (t2 - t0) <= 900 && (r0 - r2).abs() <= 1.0 && (r1 - r0).abs() >= 5.0 {
+                    // Avancer tant que la serie alterne entre r0 et r1 en intervalles courts
+                    let mut j = i + 2;
+                    while j + 1 < pts.len() {
+                        let (tn, rn) = pts[j + 1];
+                        let (tp, _) = pts[j];
+                        let expected = if (j + 1 - i) % 2 == 0 { r0 } else { r1 };
+                        if (tn - tp) <= 600 && (rn - expected).abs() <= 1.0 {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // Garder la borne basse deterministe sur debut et fin du run ping-pong
+                    let low = r0.min(r1);
+                    clean.push((pts[i].0, low));
+                    if j > i {
+                        clean.push((pts[j].0, low));
+                    }
+                    bounce_filtered = bounce_filtered.saturating_add((j - i) as u32);
+                    i = j + 1;
                     continue;
                 }
-                let _ = t_cur;
             }
             clean.push(pts[i]);
+            i += 1;
         }
         if clean.len() < 2 {
             continue;
         }
 
-        // Detecter oscillation persistante (si plus de 25 % des transitions sont des rebonds,
-        // calculer le burn net par mediane debut/fin de periode plutot que somme des deltas).
+        // Somme des baisses reelles sur chaque segment entre resets normaux :
+        // une remontee (ex. 15 % -> 100 % lors d'un reset 5 h ou 7 j) demarre simplement un nouveau segment
+        // et n'est PAS comptee comme oscillation.
         let span_secs = (clean.last().unwrap().0 - clean.first().unwrap().0).max(60) as f64;
         let span_hours = span_secs / 3600.0;
         let cur_rem = clean.last().unwrap().1;
 
-        let mut delta_burn = 0.0;
-        let mut oscillations = 0u32;
+        let mut net_burn = 0.0;
         for pair in clean.windows(2) {
-            let (t0, r0) = pair[0];
-            let (t1, r1) = pair[1];
+            let (_t0, r0) = pair[0];
+            let (_t1, r1) = pair[1];
             let d = r0 - r1;
-            if d > 0.0 && d < 80.0 {
-                delta_burn += d;
-            } else if d < -5.0 && (t1 - t0) <= 900 {
-                oscillations = oscillations.saturating_add(1);
+            if d > 0.0 && d < 95.0 {
+                net_burn += d;
             }
         }
-        let net_burn = if oscillations >= 3 {
-            // Repli robuste en cas de serie historique bruitee : ecart net median debut -> fin
-            let k = clean.len().min(3);
-            let mut head: Vec<f64> = clean[..k].iter().map(|p| p.1).collect();
-            let mut tail: Vec<f64> = clean[clean.len() - k..].iter().map(|p| p.1).collect();
-            head.sort_by(|a, b| a.total_cmp(b));
-            tail.sort_by(|a, b| a.total_cmp(b));
-            (head[head.len() / 2] - tail[tail.len() / 2]).max(0.0)
-        } else {
-            delta_burn
-        };
 
         let burn_per_hour = net_burn / span_hours;
         let burn_per_day = burn_per_hour * 24.0;
@@ -1036,7 +1043,7 @@ fn compute_quota_burn_rows(
             estimated_hours_left,
             coverage_hours: round1(span_hours),
             samples_count: clean.len() as u32,
-            bounce_filtered: bounce_filtered.saturating_add(oscillations),
+            bounce_filtered,
         });
     }
 
@@ -1810,7 +1817,9 @@ pub fn simulate_policy_on_history(
     }
 
     let total_tasks = filtered.len() as u32;
-    let saved_usd = (baseline_usd - simulated_usd).max(0.0);
+    // Conserver le signe reel : si une escalade tres elevee coute plus cher que le temoin,
+    // on renvoie une economie negative (surcout) plutot que de la masquer a 0.
+    let saved_usd = baseline_usd - simulated_usd;
     let saved_pct = if baseline_usd > 0.0 {
         round1(100.0 * saved_usd / baseline_usd)
     } else {
@@ -2165,5 +2174,44 @@ mod tests {
         assert!(sim.simulated_s_task_pct < sim.baseline_s_task_pct);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_burn_sums_across_normal_resets_and_filters_ping_pong_runs() {
+        let base = 1_796_800_000i64;
+        // 4 vrais cycles de reset 5h : 100->20 (80), 100->30 (70), 100->10 (90), 100->40 (60) => total 300 %
+        let mut pts = vec![
+            ("codex:account:acct1".into(), "primary/300m".into(), base, 100.0),
+            ("codex:account:acct1".into(), "primary/300m".into(), base + 3600, 20.0),
+            ("codex:account:acct1".into(), "primary/300m".into(), base + 4000, 100.0),
+            ("codex:account:acct1".into(), "primary/300m".into(), base + 7600, 30.0),
+            ("codex:account:acct1".into(), "primary/300m".into(), base + 8000, 100.0),
+            ("codex:account:acct1".into(), "primary/300m".into(), base + 11600, 10.0),
+            ("codex:account:acct1".into(), "primary/300m".into(), base + 12000, 100.0),
+            ("codex:account:acct1".into(), "primary/300m".into(), base + 15600, 40.0),
+        ];
+        // Serie ping-pong 0, 32, 0, 32, 0, 32 toutes les 60 s => burn net = 0 %
+        for k in 0..8 {
+            pts.push((
+                "antigravity:account:pingpong@gmail.com".into(),
+                "gemini-weekly".into(),
+                base + k * 60,
+                if k % 2 == 0 { 0.0 } else { 32.0 },
+            ));
+        }
+        let (rows, _) = compute_quota_burn_rows(&pts, None);
+        let codex = rows
+            .iter()
+            .find(|r| r.sub_id == "codex:account:acct1")
+            .expect("codex row");
+        assert!((codex.net_burn_pct - 300.0).abs() < 0.2, "got {}", codex.net_burn_pct);
+        assert_eq!(codex.bounce_filtered, 0);
+
+        let pp = rows
+            .iter()
+            .find(|r| r.sub_id == "antigravity:account:pingpong@gmail.com")
+            .expect("pingpong row");
+        assert_eq!(pp.net_burn_pct, 0.0);
+        assert!(pp.bounce_filtered >= 4);
     }
 }

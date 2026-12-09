@@ -84,9 +84,9 @@ function renderTimelineChart(series, step, lang, light) {
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  if (!series || !series.length) {
+  if (!series || !series.length || series.every((b) => (Number(b.total) || 0) === 0)) {
     lastTimelineState = null;
-    return `<div class="ua-muted-box">${lang === "en" ? "No task activity in this window." : "Aucune tâche sur cette fenêtre."}</div>`;
+    return `<section class="ef-card"><div class="ua-muted-box">${lang === "en" ? "No task activity in this window." : "Aucune tâche sur cette fenêtre."}</div></section>`;
   }
 
   const maxTot = Math.max(4, ...series.map((b) => Number(b.total) || 0));
@@ -209,7 +209,7 @@ function renderBurnChart(series, lang, light) {
     return `<div class="ua-muted-box">${lang === "en" ? "No API cost samples in this window." : "Aucun échantillon de coût API sur cette fenêtre."}</div>`;
   }
 
-  const maxUsd = Math.max(10, ...series.map((b) => Number(b.api_usd) || 0));
+  const maxUsd = Math.max(1, ...series.map((b) => Number(b.api_usd) || 0));
   const stepX = plotW / series.length;
   const barW = Math.max(2, Math.min(20, stepX * 0.68));
   const grid = [];
@@ -297,12 +297,16 @@ export function renderEfficiencyCockpitPanel({
     ["month", lang === "en" ? "Monthly" : "Mensuel"],
   ];
 
+  const projList = [...(avail.projects || [])];
+  if (projectFilter && projectFilter !== "all" && !projList.includes(projectFilter)) {
+    projList.unshift(projectFilter);
+  }
   const stepSubBar = `<div class="ef-controls-bar">
     <div class="ef-controls-left">
       <label class="ef-ctrl-lbl" for="efProjectSelect">${lang === "en" ? "Project" : "Projet"}</label>
       <select class="ua-select" id="efProjectSelect">
         <option value="all"${(projectFilter || "all") === "all" ? " selected" : ""}>${lang === "en" ? "All projects" : "Tous les projets"}</option>
-        ${(avail.projects || []).map((p) => `<option value="${esc(p)}"${projectFilter === p ? " selected" : ""}>${esc(p)}</option>`).join("")}
+        ${projList.map((p) => `<option value="${esc(p)}"${projectFilter === p ? " selected" : ""}>${esc(p)}</option>`).join("")}
       </select>
     </div>
     <div class="ef-controls-right">
@@ -506,15 +510,21 @@ export function renderEfficiencyCockpitPanel({
 
   // Simulateur hors-ligne
   const sp = simParams || { produce_s_to_a_pct: 80, standalone_s_to_a_pct: 50, verify_s_to_a_pct: 100, escalation_to_s_pct: 20, preverify_a_to_b: true };
+  const simSaved = simResult ? Number(simResult.saved_api_usd || 0) : 0;
+  const simSavedPct = simResult ? Number(simResult.saved_pct || 0) : 0;
+  const simDeltaCls = simSaved >= 0 ? "ua-kpi-ok" : "ef-kpi-bad";
+  const simDeltaTxt = simSaved >= 0
+    ? `-${fmtUsd(simSaved, lang)} (-${simSavedPct.toFixed(1)} %)`
+    : `+${fmtUsd(Math.abs(simSaved), lang)} (+${Math.abs(simSavedPct).toFixed(1)} % surcoût)`;
   const simOutHtml = simLoading
     ? `<div class="ef-sim-result">${lang === "en" ? "Simulating on historical tasks..." : "Simulation en cours sur l'historique réel..."}</div>`
     : simResult
       ? `<div class="ef-sim-result">
           <div class="ef-sim-kpis">
-            <div><span class="ef-muted">Coût actuel</span><strong class="mono">${fmtUsd(simResult.baseline_api_usd, lang)}</strong></div>
-            <div><span class="ef-muted">Coût simulé</span><strong class="mono ua-kpi-ok">${fmtUsd(simResult.simulated_api_usd, lang)}</strong></div>
-            <div><span class="ef-muted">Économie estimée</span><strong class="mono ua-kpi-ok">-${fmtUsd(simResult.saved_api_usd, lang)} (-${Number(simResult.saved_pct).toFixed(1)} %)</strong></div>
-            <div><span class="ef-muted">Part Classe S</span><strong class="mono">${Number(simResult.baseline_s_task_pct).toFixed(0)} % -> ${Number(simResult.simulated_s_task_pct).toFixed(0)} %</strong></div>
+            <div><span class="ef-muted">${lang === "en" ? "Current cost" : "Coût actuel"}</span><strong class="mono">${fmtUsd(simResult.baseline_api_usd, lang)}</strong></div>
+            <div><span class="ef-muted">${lang === "en" ? "Simulated cost" : "Coût simulé"}</span><strong class="mono ${simDeltaCls}">${fmtUsd(simResult.simulated_api_usd, lang)}</strong></div>
+            <div><span class="ef-muted">${simSaved >= 0 ? (lang === "en" ? "Estimated savings" : "Économie estimée") : (lang === "en" ? "Estimated extra cost" : "Surcoût estimé")}</span><strong class="mono ${simDeltaCls}">${esc(simDeltaTxt)}</strong></div>
+            <div><span class="ef-muted">${lang === "en" ? "Class S share" : "Part Classe S"}</span><strong class="mono">${Number(simResult.baseline_s_task_pct).toFixed(0)} % -> ${Number(simResult.simulated_s_task_pct).toFixed(0)} %</strong></div>
           </div>
           <div class="ef-sim-note">${esc(simResult.assumptions_note)} (${fmtInt(simResult.migrated_tasks_count, lang)} tâches migrées, ${fmtInt(simResult.escalated_back_to_s_count, lang)} escaladées vers S).</div>
         </div>`
@@ -627,8 +637,17 @@ export function wireEfficiencyCockpitHandlers(root, ctx) {
     const inp = root.querySelector(id);
     const lbl = root.querySelector(lblId);
     if (inp && lbl) {
-      inp.oninput = () => { lbl.textContent = `${inp.value} %`; };
+      inp.oninput = () => {
+        lbl.textContent = `${inp.value} %`;
+        if (typeof ctx.onUpdateSimParams === "function") ctx.onUpdateSimParams(readSliders());
+      };
     }
+  }
+  const preChk = root.querySelector("#efCheckPreverify");
+  if (preChk) {
+    preChk.onchange = () => {
+      if (typeof ctx.onUpdateSimParams === "function") ctx.onUpdateSimParams(readSliders());
+    };
   }
   const presets = {
     prudent: { produce_s_to_a_pct: 70, standalone_s_to_a_pct: 30, verify_s_to_a_pct: 80, escalation_to_s_pct: 25, preverify_a_to_b: true },
