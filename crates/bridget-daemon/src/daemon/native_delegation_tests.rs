@@ -14507,6 +14507,31 @@ fn native151_sc008_task_wait_select_calme_cinq_secondes() {
 }
 
 #[test]
+fn inc078a8a49_liaison_fil_perdue_pendant_attente_reste_reprenable() {
+    // Relance du pont T3 pendant une attente : la liaison du fil disparaît.
+    // L'attente ne doit pas répondre task_unavailable (« identifiant faux »).
+    let (mut st, config, _rx, _reader) = fixture("wait-binding-lost");
+    let task = tache_151(&mut st, "wait-binding");
+    let shared = Arc::new(Mutex::new(st));
+    let err = wait_tasks(
+        "conn-1",
+        std::slice::from_ref(&task.task_id),
+        Some(1),
+        Some("fil-t3-sans-liaison"),
+        &shared,
+        None,
+        Duration::from_millis(50),
+    )
+    .unwrap_err();
+    assert_eq!(err, "origin_binding_unavailable");
+    let refusal = wait_failure(&err);
+    assert_eq!(refusal["code"], "permission_attestation_unavailable");
+    assert_eq!(refusal["detail"]["cause"], "origin_binding_unavailable");
+    assert_eq!(wait_failure("task_unavailable")["code"], "task_unavailable");
+    cleanup(&config);
+}
+
+#[test]
 fn native151_attente_evenement_sans_filet_et_compteur_ecritures() {
     let (mut st, config, _rx, _reader) = fixture("wait-event");
     let mut task = tache_151(&mut st, "wait");
