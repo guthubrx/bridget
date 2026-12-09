@@ -5354,7 +5354,7 @@ fn admit_auto_routing_with_producer(
             false,
             producer_source,
         );
-        return attach_quota_switch_report(res, request, quota_switch_meta);
+        return persist_and_attach_quota_switch_report(state, res, request, quota_switch_meta);
     }
     let (client, permit) = {
         let st = state.lock().recover_poison();
@@ -5483,7 +5483,7 @@ fn admit_auto_routing_with_producer(
         false,
         producer_source,
     );
-    attach_quota_switch_report(res, request, quota_switch_meta)
+    persist_and_attach_quota_switch_report(state, res, request, quota_switch_meta)
 }
 
 fn frozen_auto_admission_plan(receipt: &AutoAdmissionReceipt) -> Result<AutoAdmissionPlan, String> {
@@ -23536,10 +23536,13 @@ struct QuotaSwitchMeta {
 }
 
 /// Indique si Bridget est autorise a changer de fournisseur/modele dans la meme classe
-/// apres epuisement du quota. Une demande par modele ou moteur explicite sans `tier`
-/// reste protegee par `policy == Propose` (jamais de substitution silencieuse) tant que
-/// l'appelant n'a pas autorise le repli (`quota_fallback_authorized=true`) ou active
-/// `switch_and_report`/`switch_silent`.
+/// apres epuisement du quota.
+/// - Un `pin` avec `engine` ou `model` explicite (meme `strict: false`, y compris en
+///   posture `discovery` / `commit_view` comme un siege de concile) interdit toute
+///   bascule vers un autre fournisseur sans `quota_fallback_authorized=true` : seules
+///   les passes 1 et 2 (autre compte ou autre machine du meme moteur/modele) s'appliquent.
+/// - Une demande par classe `tier` sans `pin` moteur/modele (ou un verificateur de
+///   convergence automatique sans `pin`) reste autorisee a basculer.
 fn cross_provider_quota_switch_allowed(
     request: &AutoDelegateV2,
     policy: bridget_transport::protocol::QuotaExhaustionPolicy,
@@ -23549,6 +23552,13 @@ fn cross_provider_quota_switch_allowed(
     }
     if request.quota_fallback_authorized == Some(true) {
         return true;
+    }
+    let has_pinned_model_or_engine = request
+        .pin
+        .as_ref()
+        .is_some_and(|p| p.model.is_some() || p.engine.is_some());
+    if has_pinned_model_or_engine {
+        return false;
     }
     if matches!(
         policy,
@@ -23560,12 +23570,7 @@ fn cross_provider_quota_switch_allowed(
     // Une demande par classe `tier` sans modele/moteur explicitement demande mandate deja
     // Bridget pour choisir tout fournisseur sain de cette classe (y compris avec un pin
     // souple portant uniquement sur `machine_id`).
-    let has_explicit_model_or_engine = request.model.is_some()
-        || request.engine.is_some()
-        || request
-            .pin
-            .as_ref()
-            .is_some_and(|p| p.model.is_some() || p.engine.is_some());
+    let has_explicit_model_or_engine = request.model.is_some() || request.engine.is_some();
     request.tier.is_some() && !has_explicit_model_or_engine
 }
 
@@ -23605,6 +23610,76 @@ fn record_rejected_model_from_task(
     limits.record_model_not_accepted(machine, agent_type, model, now);
 }
 
+fn build_quota_switch_substitution(
+    view: &Value,
+    request: &AutoDelegateV2,
+    meta: &QuotaSwitchMeta,
+) -> crate::delegation::Substitution {
+    let req_engine = request
+        .pin
+        .as_ref()
+        .and_then(|p| p.engine.as_deref())
+        .or(request.engine.as_deref())
+        .or(request.connection_id.as_deref())
+        .unwrap_or("auto");
+    let req_model = request
+        .pin
+        .as_ref()
+        .and_then(|p| p.model.as_deref())
+        .or(request.model.as_deref())
+        .unwrap_or("auto");
+    let req_machine = request
+        .pin
+        .as_ref()
+        .and_then(|p| p.machine_id.as_deref())
+        .or(request.machine_id.as_deref());
+    let exec_model = view
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+        .to_string();
+    let exec_machine = view
+        .pointer("/factual_summary/machine_id")
+        .and_then(Value::as_str);
+    let exec_agent_type = view
+        .pointer("/factual_summary/agent_type")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let req_label = match req_machine {
+        Some(m) => format!("{req_engine}@{m}"),
+        None => req_engine.to_string(),
+    };
+    let exec_label = match exec_machine {
+        Some(m) if meta.relaxed_axes.contains(&"machine_id") => format!("{exec_agent_type}@{m}"),
+        _ => exec_agent_type.to_string(),
+    };
+    let reason = format!("quota_switch:{}:{}", meta.kind, meta.relaxed_axes.join(","));
+    crate::delegation::Substitution {
+        requested: bridget_transport::protocol::FallbackTarget {
+            agent_type: req_label,
+            model: req_model.to_string(),
+            effort: request.effort.clone(),
+        },
+        selected: bridget_transport::protocol::FallbackTarget {
+            agent_type: exec_label,
+            model: exec_model,
+            effort: view
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        },
+        reason,
+        tried: vec![json!({
+            "requested_engine": req_engine,
+            "requested_model": req_model,
+            "requested_machine_id": req_machine,
+            "requested_connection_id": request.connection_id,
+            "relaxed_axes": meta.relaxed_axes,
+            "code": "provider_quota_exhausted",
+        })],
+    }
+}
+
 fn attach_quota_switch_report(
     res: Result<Value, String>,
     request: &AutoDelegateV2,
@@ -23616,6 +23691,7 @@ fn attach_quota_switch_report(
     if let Some(meta) = quota_switch_meta
         && meta.policy != bridget_transport::protocol::QuotaExhaustionPolicy::SwitchSilent
     {
+        let sub = build_quota_switch_substitution(&view, request, &meta);
         let exec_model = view.get("model").cloned().unwrap_or(Value::Null);
         let exec_machine = view
             .pointer("/factual_summary/machine_id")
@@ -23653,8 +23729,47 @@ fn attach_quota_switch_report(
             "executed_machine_id": exec_machine,
             "executed_agent_type": exec_agent_type,
         });
+        view["substitution"] = json!(&sub);
+        if let Some(fs) = view.get_mut("factual_summary").and_then(Value::as_object_mut) {
+            fs.insert(
+                "fallback".into(),
+                json!({
+                    "used": true,
+                    "reason": sub.reason,
+                    "requested_agent_type": sub.requested.agent_type,
+                    "requested_model": sub.requested.model,
+                    "selected_agent_type": sub.selected.agent_type,
+                    "selected_model": sub.selected.model,
+                }),
+            );
+        }
     }
     Ok(view)
+}
+
+fn persist_and_attach_quota_switch_report(
+    state: &Arc<Mutex<DaemonState>>,
+    res: Result<Value, String>,
+    request: &AutoDelegateV2,
+    quota_switch_meta: Option<QuotaSwitchMeta>,
+) -> Result<Value, String> {
+    let meta_for_store = quota_switch_meta.clone();
+    let attached = attach_quota_switch_report(res, request, quota_switch_meta);
+    if let Ok(ref view) = attached
+        && let Some(ref meta) = meta_for_store
+        && meta.policy != bridget_transport::protocol::QuotaExhaustionPolicy::SwitchSilent
+        && let Some(task_id) = view.get("task_id").and_then(Value::as_str)
+    {
+        let sub = build_quota_switch_substitution(view, request, meta);
+        let st = state.lock().recover_poison();
+        if let Ok(Some(mut task)) = st.delegation_store.get(task_id)
+            && task.substitution.is_none()
+        {
+            task.substitution = Some(sub);
+            let _ = st.delegation_store.save(&task);
+        }
+    }
+    attached
 }
 
 #[cfg(test)]
@@ -23927,9 +24042,20 @@ mod spec326_lot1_tests {
         ));
         req.quota_fallback_authorized = None;
 
-        // Si la politique projet autorise la bascule (`SwitchAndReport`), permis.
-        assert!(cross_provider_quota_switch_allowed(
+        // Meme sous `SwitchAndReport` (ex. defaut des taches `posture: discovery` / `commit_view`
+        // comme un siege de concile), un `pin` qui impose `engine` ou `model` ne bascule JAMAIS
+        // vers un autre fournisseur sans `quota_fallback_authorized=true`.
+        assert!(!cross_provider_quota_switch_allowed(
             &req,
+            QuotaExhaustionPolicy::SwitchAndReport
+        ));
+        // En revanche, sans `pin` moteur/modele (verificateur automatique), `SwitchAndReport` reste permis.
+        let mut unpinned_verifier = req.clone();
+        unpinned_verifier.pin = None;
+        unpinned_verifier.engine = None;
+        unpinned_verifier.model = None;
+        assert!(cross_provider_quota_switch_allowed(
+            &unpinned_verifier,
             QuotaExhaustionPolicy::SwitchAndReport
         ));
 
@@ -23986,6 +24112,12 @@ mod spec326_lot1_tests {
         assert_eq!(
             reported["quota_switch_report"]["executed_machine_id"],
             "monordinateur"
+        );
+        // La substitution doit etre visible aussi dans `substitution` et `factual_summary.fallback.used=true`.
+        assert_eq!(reported["factual_summary"]["fallback"]["used"], true);
+        assert_eq!(
+            reported["substitution"]["reason"],
+            "quota_switch:machine_relaxed:connection_id,machine_id"
         );
 
         let silent = attach_quota_switch_report(
@@ -24108,5 +24240,91 @@ mod spec326_lot1_tests {
             !merged2.launch_blocked && !merged2.exhausted,
             "une sonde plus fraiche sur la meme fenetre 7j saine doit lever le blocage"
         );
+    }
+
+    #[test]
+    fn lot508_council_soft_pin_never_switches_provider_in_discovery_and_marks_fallback_used() {
+        // Reproduction exacte de l'incident Parix (graph-218540beb26f4208a83ca9e1d4053ba4) :
+        // siege de concile en posture `discovery` + `commit_view`, `tier=A`, avec `pin` souple
+        // (`strict=false`) sur `engine=codex`, `model=gpt-6.2-astra`, `machine_id=monordinateur`.
+        let mut council_req = AutoDelegateV2 {
+            request_id: "concile-cerveau-20261209-r1-astra".into(),
+            quota_fallback_authorized: None,
+            resume_on_limit: None,
+            machine_id: None,
+            project_id: Some("parix".into()),
+            engine: None,
+            connection_id: None,
+            agent_type: None,
+            model: None,
+            effort: Some("high".into()),
+            service_tier: None,
+            workload: bridget_transport::protocol::AutoDelegateWorkload::General,
+            expected_base_commit: None,
+            task: "Siege Astra concile".into(),
+            cwd: "/tmp/parix".into(),
+            posture: Some(SpawnPosture::Discovery),
+            reply_timeout: Some(3000),
+            workspace: Some(WorkspaceRequest::CommitView {}),
+            keep_alive_secs: None,
+            brief: None,
+            child_requests: None,
+            urgent: None,
+            deliverable: None,
+            roadmap_ref: None,
+            tier: Some(CapabilityClass::A),
+            pin: Some(DelegationPin {
+                engine: Some("codex".into()),
+                model: Some("gpt-6.2-astra".into()),
+                machine_id: Some("monordinateur".into()),
+                reason: "diversite concile : siege Astra, fichiers sur le Mac".into(),
+                strict: false,
+            }),
+        };
+        // Meme si `AffinityRole::for_request` classe discovery/commit_view en `Verifier`
+        // (politique par defaut `SwitchAndReport`), le changement de fournisseur est INTERDIT
+        // sans `quota_fallback_authorized=true`.
+        assert!(!cross_provider_quota_switch_allowed(
+            &council_req,
+            QuotaExhaustionPolicy::SwitchAndReport
+        ));
+        assert!(!cross_provider_quota_switch_allowed(
+            &council_req,
+            QuotaExhaustionPolicy::Propose
+        ));
+        // Avec consentement explicite `quota_fallback_authorized=true`, la bascule est autorisee
+        // ET rend `factual_summary.fallback.used=true` + `substitution` durable.
+        council_req.quota_fallback_authorized = Some(true);
+        assert!(cross_provider_quota_switch_allowed(
+            &council_req,
+            QuotaExhaustionPolicy::SwitchAndReport
+        ));
+        let view = attach_quota_switch_report(
+            Ok(json!({
+                "task_id": "task-astra-sub",
+                "model": "sonnet",
+                "factual_summary": {
+                    "machine_id": "ksstore",
+                    "agent_type": "account-claude-moicartaeapp-ksstore",
+                    "fallback": { "used": false }
+                }
+            })),
+            &council_req,
+            Some(QuotaSwitchMeta {
+                policy: QuotaExhaustionPolicy::SwitchAndReport,
+                target_class: CapabilityClass::A,
+                kind: "provider_or_model_switched",
+                relaxed_axes: vec!["engine", "model", "machine_id"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(view["factual_summary"]["fallback"]["used"], true);
+        assert_eq!(view["substitution"]["requested"]["agent_type"], "codex@monordinateur");
+        assert_eq!(view["substitution"]["requested"]["model"], "gpt-6.2-astra");
+        assert_eq!(
+            view["substitution"]["selected"]["agent_type"],
+            "account-claude-moicartaeapp-ksstore@ksstore"
+        );
+        assert_eq!(view["substitution"]["selected"]["model"], "sonnet");
     }
 }
