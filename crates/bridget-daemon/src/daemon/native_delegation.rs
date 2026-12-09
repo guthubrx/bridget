@@ -12205,7 +12205,7 @@ fn remote_admission_outcome(
             }
         }
         task.error = Some(format!("remote_start_failed:{code}"));
-        record_rejected_model_from_task(&mut st.provider_limits, &task, unix_timestamp());
+        record_rejected_model_from_task(&mut st, &task, unix_timestamp());
         st.delegation_store.save(&task)?;
     }
     current_task_view(&st, &task, true)
@@ -19595,7 +19595,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 }
             }
             if task.state == "failed" {
-                record_rejected_model_from_task(&mut st.provider_limits, &task, unix_timestamp());
+                record_rejected_model_from_task(&mut st, &task, unix_timestamp());
                 if task.acknowledged_at.is_none()
                     && let Err(code) = quota_questions::ensure(&st, &task)
                 {
@@ -23582,7 +23582,7 @@ fn is_model_not_accepted_error(error: &str) -> bool {
 }
 
 fn record_rejected_model_from_task(
-    limits: &mut crate::provider_limits::ProviderLimits,
+    st: &mut DaemonState,
     task: &Task,
     now: i64,
 ) {
@@ -23607,7 +23607,8 @@ fn record_rejected_model_from_task(
         .map(|p| p.machine_id.as_str())
         .or(machine_id.as_deref())
         .unwrap_or("local");
-    limits.record_model_not_accepted(machine, agent_type, model, now);
+    st.provider_limits
+        .record_model_not_accepted_persisted(st.store.connection(), machine, agent_type, model, now);
 }
 
 fn build_quota_switch_substitution(

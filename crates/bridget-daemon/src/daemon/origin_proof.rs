@@ -40,6 +40,12 @@ pub(super) fn foreign_host(st: &DaemonState, owner: &str) -> Result<Option<Strin
         if let Some((_, _, Some(host))) = attested_graph_exec_identity(st, owner) {
             return Ok((host != st.host).then_some(host));
         }
+        if let Some(grace) = active_hot_reload_grace_session(st, owner)
+            && let Some(ref host) = grace.host
+            && bridget_core::host_is_attested(host)
+        {
+            return Ok((host != &st.host).then(|| host.clone()));
+        }
         return Ok(None);
     };
     let Some(instance) = st.conn_instances.get(&route.connection_id) else {
@@ -493,16 +499,26 @@ pub(super) fn reattest(
         let st = state.lock().recover_poison();
         let (owner, instance) = live_connection_identity(&st, connection)
             .ok_or("origin_binding_unavailable")?;
-        let route = st
-            .router
-            .get_agent(&owner)
-            .ok_or("origin_binding_unavailable")?;
-        let primary = route.connection_id.clone();
-        let thread = st
-            .t3_thread_bindings
-            .get(&primary)
-            .and_then(|t| t.clone())
-            .ok_or("origin_binding_unavailable")?;
+        let (primary_opt, thread) = if let Some(route) = st.router.get_agent(&owner) {
+            let primary = route.connection_id.clone();
+            if let Some(thread) = st.t3_thread_bindings.get(&primary).and_then(|t| t.clone()) {
+                (Some(primary), thread)
+            } else if let Some(grace) = active_hot_reload_grace_session(&st, &owner)
+                && grace.instance_id == instance
+                && let Some(thread) = grace.t3_thread_binding.clone()
+            {
+                (None, thread)
+            } else {
+                return Err("origin_binding_unavailable".into());
+            }
+        } else if let Some(grace) = active_hot_reload_grace_session(&st, &owner)
+            && grace.instance_id == instance
+            && let Some(thread) = grace.t3_thread_binding.clone()
+        {
+            (None, thread)
+        } else {
+            return Err("origin_binding_unavailable".into());
+        };
         let host = foreign_host(&st, &owner)?;
         if let Some(ref host_id) = host
             && !worker_is_current(&st, host_id)
@@ -517,7 +533,7 @@ pub(super) fn reattest(
                 _ => "permission_attestation_unavailable",
             },
         )?;
-        (owner, instance, primary, thread, host)
+        (owner, instance, primary_opt, thread, host)
     };
     let attested = match &binding.4 {
         None => {
@@ -549,11 +565,23 @@ pub(super) fn reattest(
     if attested.thread_id != binding.3 {
         return Err("permission_attestation_unavailable".into());
     }
-    if live_connection_identity(&st, connection) != Some((binding.0.clone(), binding.1.clone()))
-        || st
+    let primary_still_consistent = match &binding.2 {
+        Some(primary) => st
             .router
             .get_agent(&binding.0)
-            .is_none_or(|r| r.connection_id != binding.2)
+            .is_some_and(|r| r.connection_id == *primary),
+        None => {
+            active_hot_reload_grace_session(&st, &binding.0)
+                .is_some_and(|g| g.instance_id == binding.1)
+                || st
+                    .router
+                    .get_agent(&binding.0)
+                    .and_then(|r| st.conn_instances.get(&r.connection_id))
+                    .is_some_and(|inst| inst == &binding.1)
+        }
+    };
+    if live_connection_identity(&st, connection) != Some((binding.0.clone(), binding.1.clone()))
+        || !primary_still_consistent
         || foreign_host(&st, &binding.0)? != binding.4
     {
         return Err("origin_binding_unavailable".into());

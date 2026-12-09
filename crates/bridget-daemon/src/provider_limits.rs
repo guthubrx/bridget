@@ -89,6 +89,63 @@ impl ProviderLimits {
                         .insert(seen.fact.window.clone(), seen);
                 }
             }
+            // Lot 2 : restauration non invasive des tables additives si elles existent deja
+            // (creation paresseuse a la premiere ecriture pour preserver l'invariant spec245).
+            let has_table = |name: &str| -> rusqlite::Result<bool> {
+                db.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [name],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|c| c > 0)
+            };
+            if has_table("provider_rejected_models")? {
+                db.execute("DELETE FROM provider_rejected_models WHERE expires_at <= ?1", [now])?;
+                let mut stmt_rm = db.prepare(
+                    "SELECT machine_id, agent_type, model, expires_at FROM provider_rejected_models WHERE expires_at > ?1 ORDER BY expires_at DESC LIMIT ?2",
+                )?;
+                let rm_rows =
+                    stmt_rm.query_map(rusqlite::params![now, MAX_REJECTED_MODELS as i64], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })?;
+                for row in rm_rows {
+                    let (m, a, mo, exp) = row?;
+                    if !m.is_empty() && !a.is_empty() && !mo.is_empty() && exp > now {
+                        limits.rejected_models.insert((m, a, mo), exp);
+                    }
+                }
+            }
+            if has_table("provider_agent_refusals")? {
+                db.execute("DELETE FROM provider_agent_refusals WHERE expires_at <= ?1", [now])?;
+                let mut stmt_ar = db.prepare(
+                    "SELECT agent_type, fact FROM provider_agent_refusals WHERE expires_at > ?1",
+                )?;
+                let ar_rows = stmt_ar.query_map([now], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in ar_rows {
+                    let (agent_type, body) = row?;
+                    if agent_type.is_empty() || body.len() > 4096 {
+                        continue;
+                    }
+                    if let Ok(seen) = serde_json::from_str::<Seen>(&body)
+                        && seen.observed_at > 0
+                        && seen.observed_at <= now
+                        && Self::refusal_until244(&seen) > now
+                    {
+                        limits
+                            .by_agent_type
+                            .entry(agent_type)
+                            .or_default()
+                            .insert(seen.fact.window.clone(), seen);
+                    }
+                }
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -650,6 +707,114 @@ impl ProviderLimits {
             resets_at,
             observed_at: observed_at?,
         })
+    }
+
+    /// Persiste dans `bridget.db` un blocage ou un retablissement de quota multi-moteurs
+    /// (`Codex`, `Antigravity`, `Cursor`, `GLM`, `Claude`) afin de survivre au redemarrage.
+    pub(crate) fn persist_agent_rate_limit(
+        &self,
+        db: &rusqlite::Connection,
+        agent_type: &str,
+        fact: &RateLimitFact,
+        source: RateLimitSource,
+        now: i64,
+    ) {
+        let a = agent_type.trim();
+        let w = fact.window.trim();
+        if a.is_empty() || w.is_empty() || w == "account/credits" {
+            return;
+        }
+        let is_blocked = matches!(fact.status.as_str(), "rejected" | "rate_limit_reached")
+            || fact.used_percent.is_some_and(|p| p >= 100);
+        if is_blocked && fact.resets_at.is_none_or(|at| at > now) {
+            if db
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS provider_agent_refusals (
+                        agent_type TEXT NOT NULL,
+                        window TEXT NOT NULL,
+                        fact TEXT NOT NULL,
+                        expires_at INTEGER NOT NULL,
+                        PRIMARY KEY(agent_type, window)
+                    );",
+                )
+                .is_err()
+            {
+                return;
+            }
+            let seen = Seen {
+                fact: fact.clone(),
+                source,
+                observed_at: now,
+            };
+            if let Ok(body) = serde_json::to_string(&seen) {
+                let expires_at = Self::refusal_until244(&seen);
+                if db
+                    .execute(
+                        "INSERT INTO provider_agent_refusals(agent_type,window,fact,expires_at) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_type,window) DO UPDATE SET fact=excluded.fact, expires_at=excluded.expires_at",
+                        rusqlite::params![a, w, body, expires_at],
+                    )
+                    .is_err()
+                {
+                    log::warn!("blocage quota conserve en memoire ; cache durable indisponible");
+                }
+            }
+            let _ = db.execute(
+                "DELETE FROM provider_agent_refusals WHERE expires_at <= ?1",
+                [now],
+            );
+        } else if matches!(fact.status.as_str(), "allowed" | "available" | "idle")
+            && fact.used_percent.is_none_or(|p| p < 100)
+        {
+            let _ = db.execute(
+                "DELETE FROM provider_agent_refusals WHERE agent_type=?1 AND window=?2",
+                rusqlite::params![a, w],
+            );
+            let _ = db.execute(
+                "DELETE FROM provider_agent_refusals WHERE expires_at <= ?1",
+                [now],
+            );
+        }
+    }
+
+    /// Mémorise en mémoire et persiste dans `bridget.db` un modèle refusé (`model_not_accepted`).
+    pub(crate) fn record_model_not_accepted_persisted(
+        &mut self,
+        db: &rusqlite::Connection,
+        machine_id: &str,
+        agent_type: &str,
+        model: &str,
+        now: i64,
+    ) {
+        self.record_model_not_accepted(machine_id, agent_type, model, now);
+        let m = machine_id.trim();
+        let a = agent_type.trim();
+        let mo = model.trim();
+        if m.is_empty() || a.is_empty() || mo.is_empty() {
+            return;
+        }
+        if db
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS provider_rejected_models (
+                    machine_id TEXT NOT NULL,
+                    agent_type TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    PRIMARY KEY(machine_id, agent_type, model)
+                );",
+            )
+            .is_err()
+        {
+            return;
+        }
+        let expires_at = now.saturating_add(MODEL_NOT_ACCEPTED_TTL_SECS);
+        let _ = db.execute(
+            "INSERT INTO provider_rejected_models(machine_id,agent_type,model,expires_at) VALUES(?1,?2,?3,?4) ON CONFLICT(machine_id,agent_type,model) DO UPDATE SET expires_at=excluded.expires_at",
+            rusqlite::params![m, a, mo, expires_at],
+        );
+        let _ = db.execute(
+            "DELETE FROM provider_rejected_models WHERE expires_at <= ?1",
+            [now],
+        );
     }
 
     /// Mémorise en mémoire qu'une connexion (`machine_id`, `agent_type`) a refusé un modèle
