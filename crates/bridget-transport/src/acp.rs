@@ -2420,20 +2420,27 @@ const ACP_DISCOVERY_ALLOWED_BRIDGET_MCP_TOOLS: &[&str] = &[
 
 fn canonical_discovery_bridget_mcp_tool(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
+    let matches_tool = |candidate: &str, tool: &str| {
+        candidate == tool
+            || candidate.strip_prefix("mcp_bridget_") == Some(tool)
+            || candidate.strip_prefix("mcp__bridget__") == Some(tool)
+    };
     ACP_DISCOVERY_ALLOWED_BRIDGET_MCP_TOOLS
         .iter()
         .copied()
         .find(|tool| {
-            trimmed == *tool
-                || trimmed.strip_prefix("mcp_bridget_") == Some(*tool)
-                || trimmed.strip_prefix("mcp__bridget__") == Some(*tool)
-                || trimmed.strip_prefix("Run mcp_bridget_") == Some(*tool)
-                || trimmed.strip_prefix("Run mcp__bridget__") == Some(*tool)
-                || trimmed.strip_prefix("MCP: ").is_some_and(|rest| {
-                    rest == *tool
-                        || rest.strip_prefix("mcp_bridget_") == Some(*tool)
-                        || rest.strip_prefix("mcp__bridget__") == Some(*tool)
-                })
+            matches_tool(trimmed, tool)
+                || trimmed
+                    .strip_prefix("Run ")
+                    .is_some_and(|rest| {
+                        rest.strip_prefix("mcp_bridget_") == Some(*tool)
+                            || rest.strip_prefix("mcp__bridget__") == Some(*tool)
+                    })
+                || trimmed
+                    .strip_prefix("MCP: ")
+                    .or_else(|| trimmed.strip_prefix("MCP Tool "))
+                    .or_else(|| trimmed.strip_prefix("MCP Tool: "))
+                    .is_some_and(|rest| matches_tool(rest.trim(), tool))
                 || trimmed
                     .strip_prefix("bridget-")
                     .and_then(|rest| rest.strip_prefix(*tool))

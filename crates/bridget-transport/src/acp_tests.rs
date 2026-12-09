@@ -2634,6 +2634,51 @@ while read remaining; do :; done
 }
 
 #[test]
+fn lot507_discovery_allows_mcp_tool_prefix_for_bridget_read_commit_file() {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": "perm-507",
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "agy-507",
+            "toolCall": {
+                "toolCallId": "tc-507",
+                "kind": "other",
+                "title": "MCP Tool bridget_read_commit_file"
+            },
+            "options": [
+                {"optionId": "allow-1", "kind": "allow_once"},
+                {"optionId": "reject-1", "kind": "reject_once"}
+            ]
+        }
+    });
+    let (reply, payload) = permission_response(&req, "deny", false).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "allow-1");
+    assert!(!permission_was_denied(&payload));
+
+    let write_req = json!({
+        "jsonrpc": "2.0",
+        "id": "perm-507-write",
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "agy-507",
+            "toolCall": {
+                "toolCallId": "tc-507-w",
+                "kind": "other",
+                "title": "MCP Tool bridget_send"
+            },
+            "options": [
+                {"optionId": "allow-1", "kind": "allow_once"},
+                {"optionId": "reject-1", "kind": "reject_once"}
+            ]
+        }
+    });
+    let (reply_w, payload_w) = permission_response(&write_req, "deny", false).unwrap();
+    assert_eq!(reply_w["result"]["outcome"]["optionId"], "reject-1");
+    assert!(permission_was_denied(&payload_w));
+}
+
+#[test]
 fn spec454_discovery_allows_self_commit_view_read_with_parent_dir_and_rejects_escape_or_write() {
     let root = std::env::temp_dir().join(format!(
         "bridget-acp-454-{}",
