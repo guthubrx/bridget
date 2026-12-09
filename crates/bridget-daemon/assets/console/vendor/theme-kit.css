@@ -486,6 +486,168 @@ html[data-mode="dark"][data-dark-theme="carbone-craie"] body.dark {
   --scroll-thumb-hover: #e4e4e7;
 }
 
+/* Theme : Kiosk Boulevard (signature) */
+html[data-mode="light"][data-light-theme="kiosk-boulevard"],
+html[data-mode="light"][data-light-theme="kiosk-boulevard"] body {
+  --bg: #f5f2ea;
+  --sidebar: #ebe7dc;
+  --panel: #fdfcf8;
+  --panel-2: #ffffff;
+  --sub: #e9e4d7;
+  --sub-hover: #dfd8c7;
+  --border: #ddd7c9;
+  --border-strong: #c3bba8;
+  --text: #161d26;
+  --text-2: #3b4654;
+  --muted: #626c78;
+  --accent: #0f6b56;
+  --accent-hover: #0b5645;
+  --accent-ink: #ffffff;
+  --accent-soft: #e6f4ef;
+  --accent-border: #aad7c7;
+  --ok: #1b7858;
+  --ok-solid: #20a67e;
+  --ok-soft: #e8f6f0;
+  --ok-border: #b1decb;
+  --warn: #9a620b;
+  --warn-solid: #c9881b;
+  --warn-soft: #fdf4df;
+  --warn-border: #ebd096;
+  --err: #a33838;
+  --err-solid: #bf4b4b;
+  --err-soft: #fbf0f0;
+  --err-border: #e5bdbd;
+  --sim-hatch-a: rgba(47, 133, 100, 0.28);
+  --sim-hatch-b: rgba(47, 133, 100, 0.08);
+  --svg-bg: #f0ede4;
+  --svg-dot: #cfc8b8;
+  --term-bg: #171a21;
+  --term-fg: #d5deec;
+  --scroll-thumb: rgba(92, 100, 114, 0.24);
+  --scroll-thumb-hover: #0f6b56;
+}
+html[data-mode="dark"][data-dark-theme="kiosk-boulevard"],
+html[data-mode="dark"][data-dark-theme="kiosk-boulevard"] body,
+html[data-mode="dark"][data-dark-theme="kiosk-boulevard"] body.dark {
+  --bg: #0f1417;
+  --sidebar: #12191c;
+  --panel: #172024;
+  --panel-2: #1c272c;
+  --sub: #212d33;
+  --sub-hover: #2b3a42;
+  --border: #253339;
+  --border-strong: #354952;
+  --text: #f0eee7;
+  --text-2: #c4c9c5;
+  --muted: #869395;
+  --accent: #24b086;
+  --accent-hover: #2fc498;
+  --accent-ink: #071914;
+  --accent-soft: rgba(36, 176, 134, 0.16);
+  --accent-border: rgba(36, 176, 134, 0.42);
+  --ok: #3cc196;
+  --ok-solid: #2ea07b;
+  --ok-soft: rgba(60, 193, 150, 0.14);
+  --ok-border: rgba(60, 193, 150, 0.36);
+  --warn: #f0ba47;
+  --warn-solid: #d49d2a;
+  --warn-soft: rgba(240, 186, 71, 0.15);
+  --warn-border: rgba(240, 186, 71, 0.40);
+  --err: #e06c75;
+  --err-solid: #c9565f;
+  --err-soft: rgba(224, 108, 117, 0.15);
+  --err-border: rgba(224, 108, 117, 0.36);
+  --sim-hatch-a: rgba(89, 173, 138, 0.32);
+  --sim-hatch-b: rgba(89, 173, 138, 0.10);
+  --svg-bg: #0c1113;
+  --svg-dot: #202d32;
+  --term-bg: #0d1015;
+  --term-fg: #c8d3e6;
+  --scroll-thumb: rgba(160, 172, 194, 0.22);
+  --scroll-thumb-hover: #24b086;
+}
+
+/* Theme : Kiosk Presse (signature) */
+html[data-mode="light"][data-light-theme="kiosk-presse"],
+html[data-mode="light"][data-light-theme="kiosk-presse"] body {
+  --bg: #f8f5ec;
+  --sidebar: #f0ebde;
+  --panel: #fffdf7;
+  --panel-2: #ffffff;
+  --sub: #ede6d6;
+  --sub-hover: #e3dac5;
+  --border: #e2dac8;
+  --border-strong: #c8bda6;
+  --text: #151c33;
+  --text-2: #384366;
+  --muted: #646e88;
+  --accent: #1d357a;
+  --accent-hover: #162961;
+  --accent-ink: #ffffff;
+  --accent-soft: #eaeefa;
+  --accent-border: #bcc7ea;
+  --ok: #15755c;
+  --ok-solid: #20a67e;
+  --ok-soft: #e7f5f0;
+  --ok-border: #add8c9;
+  --warn: #9c6508;
+  --warn-solid: #c9881b;
+  --warn-soft: #fef4d9;
+  --warn-border: #ebd08f;
+  --err: #a33838;
+  --err-solid: #bf4b4b;
+  --err-soft: #fbf0f0;
+  --err-border: #e5bdbd;
+  --sim-hatch-a: rgba(47, 133, 100, 0.28);
+  --sim-hatch-b: rgba(47, 133, 100, 0.08);
+  --svg-bg: #f3efe3;
+  --svg-dot: #d6cdb9;
+  --term-bg: #171a21;
+  --term-fg: #d5deec;
+  --scroll-thumb: rgba(92, 100, 114, 0.24);
+  --scroll-thumb-hover: #1d357a;
+}
+html[data-mode="dark"][data-dark-theme="kiosk-presse"],
+html[data-mode="dark"][data-dark-theme="kiosk-presse"] body,
+html[data-mode="dark"][data-dark-theme="kiosk-presse"] body.dark {
+  --bg: #0e1320;
+  --sidebar: #111829;
+  --panel: #161f35;
+  --panel-2: #1c2742;
+  --sub: #212e4d;
+  --sub-hover: #2b3b61;
+  --border: #263352;
+  --border-strong: #374973;
+  --text: #f2efe8;
+  --text-2: #c5cbe0;
+  --muted: #8994b3;
+  --accent: #e8b035;
+  --accent-hover: #f5c14c;
+  --accent-ink: #141926;
+  --accent-soft: rgba(232, 176, 53, 0.16);
+  --accent-border: rgba(232, 176, 53, 0.44);
+  --ok: #29b58b;
+  --ok-solid: #1f9471;
+  --ok-soft: rgba(41, 181, 139, 0.15);
+  --ok-border: rgba(41, 181, 139, 0.38);
+  --warn: #e8844a;
+  --warn-solid: #cf6b32;
+  --warn-soft: rgba(232, 132, 74, 0.16);
+  --warn-border: rgba(232, 132, 74, 0.44);
+  --err: #e06c75;
+  --err-solid: #c9565f;
+  --err-soft: rgba(224, 108, 117, 0.15);
+  --err-border: rgba(224, 108, 117, 0.36);
+  --sim-hatch-a: rgba(89, 173, 138, 0.32);
+  --sim-hatch-b: rgba(89, 173, 138, 0.10);
+  --svg-bg: #0b101b;
+  --svg-dot: #202c47;
+  --term-bg: #0d1015;
+  --term-fg: #c8d3e6;
+  --scroll-thumb: rgba(160, 172, 194, 0.22);
+  --scroll-thumb-hover: #e8b035;
+}
+
 /* Theme : Nord (classique) */
 html[data-mode="light"][data-light-theme="nord"],
 html[data-mode="light"][data-light-theme="nord"] body {
@@ -1345,6 +1507,22 @@ html[data-mode="dark"][data-dark-theme="github"] body.dark {
 .tk-sw-carbone-craie-dark .tk-sw-top { background: #101010; }
 .tk-sw-carbone-craie-dark .tk-sw-bot { background: #222222; }
 .tk-sw-carbone-craie-dark .tk-sw-acc { background: #e4e4e7; }
+.tk-sw-kiosk-boulevard-light { background: #f5f2ea; }
+.tk-sw-kiosk-boulevard-light .tk-sw-top { background: #f5f2ea; }
+.tk-sw-kiosk-boulevard-light .tk-sw-bot { background: #ffffff; }
+.tk-sw-kiosk-boulevard-light .tk-sw-acc { background: #0f6b56; }
+.tk-sw-kiosk-boulevard-dark { background: #0f1417; }
+.tk-sw-kiosk-boulevard-dark .tk-sw-top { background: #0f1417; }
+.tk-sw-kiosk-boulevard-dark .tk-sw-bot { background: #1c272c; }
+.tk-sw-kiosk-boulevard-dark .tk-sw-acc { background: #24b086; }
+.tk-sw-kiosk-presse-light { background: #f8f5ec; }
+.tk-sw-kiosk-presse-light .tk-sw-top { background: #f8f5ec; }
+.tk-sw-kiosk-presse-light .tk-sw-bot { background: #ffffff; }
+.tk-sw-kiosk-presse-light .tk-sw-acc { background: #1d357a; }
+.tk-sw-kiosk-presse-dark { background: #0e1320; }
+.tk-sw-kiosk-presse-dark .tk-sw-top { background: #0e1320; }
+.tk-sw-kiosk-presse-dark .tk-sw-bot { background: #1c2742; }
+.tk-sw-kiosk-presse-dark .tk-sw-acc { background: #e8b035; }
 .tk-sw-nord-light { background: #eceff4; }
 .tk-sw-nord-light .tk-sw-top { background: #eceff4; }
 .tk-sw-nord-light .tk-sw-bot { background: #ffffff; }

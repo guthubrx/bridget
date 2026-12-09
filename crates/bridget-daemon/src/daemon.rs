@@ -10259,10 +10259,25 @@ fn issue_response_with_project(
                 | IdempotencyIssue::Orphaned { .. }
         )
         && let Ok(Some(envelope)) = st.idempotency.stored_send_message(key)
-        && let Some(frozen) = envelope.get("_project_warnings")
-        && let Ok(warnings) = serde_json::from_value(frozen.clone())
     {
-        *project_warnings = warnings;
+        if let Some(frozen) = envelope.get("_project_warnings")
+            && let Ok(warnings) = serde_json::from_value(frozen.clone())
+        {
+            *project_warnings = warnings;
+        }
+        if let Some(mode) = envelope
+            .get("_delivery_mode")
+            .and_then(serde_json::Value::as_str)
+            .filter(|mode| !mode.is_empty())
+        {
+            match issue {
+                IdempotencyIssue::Accepted { delivery_mode, .. }
+                | IdempotencyIssue::OutcomeUnknown { delivery_mode, .. } => {
+                    *delivery_mode = Some(mode.to_string());
+                }
+                _ => {}
+            }
+        }
     }
     response
 }
@@ -10282,6 +10297,7 @@ fn replay_issue(
             expires_at,
             retained_reason: Some(reason_code),
             retained_detail: Some(detail),
+            delivery_mode: None,
         }),
         LookupResult::Rejected {
             category,
@@ -10300,6 +10316,7 @@ fn replay_issue(
                 .map_err(|error| error.to_string())?
                 .filter(|delivery| matches!(delivery.phase.as_str(), "held" | "dispatching"))
                 .map(|delivery| delivery.delivery_id),
+            delivery_mode: None,
         }),
         LookupResult::Orphaned { expires_at, reason } => Ok(IdempotencyIssue::Orphaned {
             expires_at,
@@ -13047,6 +13064,7 @@ fn handle_idempotent_send_with_result_authority(
                                     matches!(delivery.phase.as_str(), "held" | "dispatching")
                                 })
                                 .map(|delivery| delivery.delivery_id),
+                            delivery_mode: None,
                         },
                     );
                 }
@@ -13204,6 +13222,7 @@ fn handle_idempotent_send_with_result_authority(
                     expires_at,
                     retained_reason: Some(category.to_string()),
                     retained_detail: Some(reason),
+                    delivery_mode: None,
                 },
             );
         }
@@ -13375,16 +13394,29 @@ fn handle_idempotent_send_with_result_authority(
             reason: error,
         });
     };
+    let steer_or_queue = message.intent == Some(bridget_core::MessageIntent::SteerCurrent)
+        && message
+            .references
+            .iter()
+            .any(|reference| reference == "steer-or-queue");
+    let native_target_protocol = st
+        .delegation_store
+        .for_child(&message.to)
+        .ok()
+        .flatten()
+        .filter(|task| task.child_instance.as_deref() == Some(recipient_instance_id.as_str()))
+        .map(|task| task.definition.protocol);
+    let target_protocol = native_target_protocol.clone().or_else(|| {
+        st.presences
+            .get(&recipient_instance_id)
+            .and_then(|presence| st.registry.get(&presence.agent_type).ok())
+            .map(|definition| definition.protocol.clone())
+    });
     if message.intent == Some(bridget_core::MessageIntent::SteerCurrent)
-        && st
-            .delegation_store
-            .for_child(&message.to)
-            .ok()
-            .flatten()
-            .is_some_and(|task| {
-                task.child_instance.as_deref() == Some(recipient_instance_id.as_str())
-                    && task.definition.protocol == "claude_stream_json"
-            })
+        && !steer_or_queue
+        && native_target_protocol
+            .as_deref()
+            .is_some_and(|protocol| matches!(protocol, "claude_stream_json" | "acp"))
     {
         if let Some(facts) = &guidance_admission {
             let _ = record_guidance_outcome(
@@ -13396,9 +13428,14 @@ fn handle_idempotent_send_with_result_authority(
             );
         }
         return reject_idempotent_send(st, &key, "steer_unavailable",
-            "Ce pilote natif ne prend pas en charge le guidage pendant un tour. Cette demande est refusée avant remise, sans interrompre l’agent. Pour attendre sa fin de tour, envoyer explicitement intent=queue ; aucun repli automatique n’a été effectué. Si une mission native est active, intent=interrupt ne l’annule pas et peut rendre mission_active. Si le travail est devenu périmé, son propriétaire peut demander bridget_task_cancel, vérifier la clôture et conserver ses fichiers avant une suite autorisée. Après résultat, task_continue exige un enfant encore gardé. Les autres travaux autorisés suivent leur propre état.")
+            "Ce pilote natif ne prend pas en charge le guidage strict pendant un tour. Cette demande est refusée avant remise, sans interrompre l’agent. Pour mettre la consigne en file pour le tour suivant dans la même session (sans perdre le contexte ni le worktree), relancer intent=steer sans strict_steer=true ou envoyer explicitement intent=queue ; aucun repli automatique n’a été effectué en mode strict. Sur une session persistante hors mission active, intent=interrupt coupe uniquement le tour en cours en conservant la session ; sur une mission native active, intent=interrupt ne l’annule pas et rend mission_active. Ne pas appeler bridget_task_cancel tant que le travail en cours reste utile ; si le travail est devenu périmé, son propriétaire peut demander bridget_task_cancel, vérifier la clôture et conserver ses fichiers avant une suite autorisée. Après résultat, task_continue exige un enfant encore gardé. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.")
             .unwrap_or_else(|reason| DaemonToWrapper::Nack { id: message.id.clone(), reason });
     }
+    let steer_delivery_mode = (steer_or_queue
+        && target_protocol
+            .as_deref()
+            .is_some_and(|protocol| matches!(protocol, "claude_stream_json" | "acp")))
+    .then(|| "queued_next_turn".to_string());
     // O(log N): messages mobiles retenus avant le porteur, même pour T3.
     let mobile_hold = scoped_mobile_human && message.intent.is_none()
         && st.presences.get(&recipient_instance_id).is_some_and(|p| p.turn_attest
@@ -13449,6 +13486,9 @@ fn handle_idempotent_send_with_result_authority(
         message_bytes: match serde_json::to_value(&message).and_then(|mut envelope| {
             if !prepared.project_warnings.is_empty() {
                 envelope["_project_warnings"] = serde_json::to_value(&prepared.project_warnings)?;
+            }
+            if let Some(mode) = &steer_delivery_mode {
+                envelope["_delivery_mode"] = serde_json::Value::String(mode.clone());
             }
             serde_json::to_vec(&envelope)
         }) {
@@ -13659,6 +13699,7 @@ fn handle_idempotent_send_with_result_authority(
         IdempotencyIssue::OutcomeUnknown {
             expires_at,
             delivery_id: Some(delivery.delivery_id),
+            delivery_mode: steer_delivery_mode,
         },
     );
     #[cfg(feature = "test-support")]

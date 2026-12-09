@@ -5735,11 +5735,22 @@ fn print_idempotency_issue(issue: &IdempotencyIssue, options: &IdempotentSendOpt
                 )
             );
         }
-        IdempotencyIssue::Accepted { expires_at, .. } => {
-            println!(
-                "OK: accepted id={} issued_at={} expires_at={expires_at}",
-                options.id, options.issued_at
-            );
+        IdempotencyIssue::Accepted {
+            expires_at,
+            delivery_mode,
+            ..
+        } => {
+            if delivery_mode.as_deref() == Some("queued_next_turn") {
+                println!(
+                    "OK: accepted (queued_next_turn) id={} issued_at={} expires_at={expires_at}",
+                    options.id, options.issued_at
+                );
+            } else {
+                println!(
+                    "OK: accepted id={} issued_at={} expires_at={expires_at}",
+                    options.id, options.issued_at
+                );
+            }
         }
         IdempotencyIssue::Rejected {
             category, reason, ..
@@ -5757,20 +5768,32 @@ fn print_idempotency_issue(issue: &IdempotencyIssue, options: &IdempotentSendOpt
         // nu : un `Some("")` imprimait « en vol » sur la sortie standard alors
         // que le code de sortie le refusait déjà en échec — la ligne disait
         // dépôt, le `rc` disait panne.
-        IdempotencyIssue::OutcomeUnknown { delivery_id, .. } => {
+        IdempotencyIssue::OutcomeUnknown {
+            delivery_id,
+            delivery_mode,
+            ..
+        } => {
             match crate::mcp::attestation_de_depot(delivery_id.as_deref()) {
                 // Une remise en vol n'est pas une panne : elle passe par la
                 // sortie standard, comme le succès dont elle est le premier
                 // temps.
-                Some(delivery_id) => println!(
-                    "DÉPÔT: {} (remise en vol) id={} issued_at={} delivery_id={delivery_id} — {}",
-                    crate::mcp::STATUT_IN_FLIGHT,
-                    options.id,
-                    options.issued_at,
-                    crate::mcp::REJEU_A_L_IDENTIQUE
-                ),
+                Some(delivery_id) => {
+                    let mode_suffix = if delivery_mode.as_deref() == Some("queued_next_turn") {
+                        " [queued_next_turn: mis en file pour le tour suivant]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "DÉPÔT: {} (remise en vol){} id={} issued_at={} delivery_id={delivery_id} - {}",
+                        crate::mcp::STATUT_IN_FLIGHT,
+                        mode_suffix,
+                        options.id,
+                        options.issued_at,
+                        crate::mcp::REJEU_A_L_IDENTIQUE
+                    );
+                }
                 None => eprintln!(
-                    "ISSUE: {} id={} issued_at={} — sort indéterminé ; {}",
+                    "ISSUE: {} id={} issued_at={} - sort indéterminé ; {}",
                     crate::mcp::STATUT_OUTCOME_UNKNOWN,
                     options.id,
                     options.issued_at,
@@ -9463,6 +9486,7 @@ mod depot_tests {
         assert!(send_deposited(&IdempotencyIssue::OutcomeUnknown {
             expires_at: 1_700_000_060,
             delivery_id: Some("livraison-1".to_string()),
+            delivery_mode: None,
         }));
         assert!(send_deposited(&IdempotencyIssue::accepted(
             1_700_000_060,
@@ -9477,6 +9501,7 @@ mod depot_tests {
         assert!(!send_deposited(&IdempotencyIssue::OutcomeUnknown {
             expires_at: 1_700_000_060,
             delivery_id: None,
+            delivery_mode: None,
         }));
     }
 
@@ -9492,6 +9517,7 @@ mod depot_tests {
                 !send_deposited(&IdempotencyIssue::OutcomeUnknown {
                     expires_at: 1_700_000_060,
                     delivery_id: Some(vide.to_string()),
+                    delivery_mode: None,
                 }),
                 "un delivery_id {vide:?} ne prouve aucune remise"
             );
@@ -9501,6 +9527,7 @@ mod depot_tests {
         assert!(send_deposited(&IdempotencyIssue::OutcomeUnknown {
             expires_at: 1_700_000_060,
             delivery_id: Some("livraison-2".to_string()),
+            delivery_mode: None,
         }));
     }
 

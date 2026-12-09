@@ -2047,6 +2047,7 @@ fn client_idempotency_messages_roundtrip_and_stay_outside_attach() {
         issue: IdempotencyIssue::OutcomeUnknown {
             expires_at: 123,
             delivery_id: Some("delivery-1".to_string()),
+            delivery_mode: None,
         },
     };
     assert!(matches!(
@@ -2057,6 +2058,7 @@ fn client_idempotency_messages_roundtrip_and_stay_outside_attach() {
             issue: IdempotencyIssue::OutcomeUnknown {
                 expires_at: 123,
                 delivery_id: Some(delivery_id),
+                delivery_mode: None,
             },
             ..
         } if operation_kind == "send" && idempotency_key == "message-1" && delivery_id == "delivery-1"
@@ -3110,6 +3112,7 @@ fn spec_079_contrat_ronde_projet_est_ferme_versionne_et_rejouable() {
         issue: Some(IdempotencyIssue::OutcomeUnknown {
             expires_at: 1_788_604_800,
             delivery_id: Some("delivery-079".to_string()),
+            delivery_mode: None,
         }),
         reason: None,
         observed_at: 1_788_000_001,
