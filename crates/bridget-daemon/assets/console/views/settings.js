@@ -695,7 +695,7 @@ export function renderSettingsView(ctx) {
   } else if (activeTab === "incidents") {
     paneHtml = `<section class="settings-card">
       <div class="machine-head">
-        <div class="machine-title"><h2>Incidents &amp; Support</h2><span class="machine-meta">Module incident-kit 1.3.0 · Collecte masquée et pont d'appairage Kairn</span></div>
+        <div class="machine-title"><h2>Incidents &amp; Support</h2><span class="machine-meta">Module incident-kit 1.3.1 · Collecte masquée et pont d'appairage Kairn</span></div>
       </div>
       <div id="incidentsKitHost" class="ik-host"></div>
     </section>`;

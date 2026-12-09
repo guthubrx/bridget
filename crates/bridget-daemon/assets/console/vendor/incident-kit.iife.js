@@ -840,6 +840,7 @@ function genererCssIncidents() {
   border: 1px solid var(--border, #2e2e2e);
   background: var(--panel, #1a1a1a);
 }
+.ik-pont-etat { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .ik-pont-manuel { grid-column: 1 / -1; }
 .ik-pont-manuel[hidden] { display: none; }
 .ik-liaison { text-decoration: none; }
@@ -1295,7 +1296,7 @@ function creerSectionIncidents(port, options = {}) {
                     await action();
                     if (detruit)
                         return;
-                    annoncer(succes, false);
+                    annoncer(typeof succes === 'function' ? succes() : succes, false);
                     contexte.rafraichirNavigation();
                 }
                 catch (err) {
@@ -1533,12 +1534,14 @@ function creerSectionIncidents(port, options = {}) {
                                 connecter: (code) => agir(async () => {
                                     await port.appairerKairn?.(code);
                                     etatPont.code = '';
-                                }, 'Connecté à Kairn.', 'Appairage refusé.'),
+                                }, () => messageConnexionKairn(port.lireReglages()), 'Appairage refusé.'),
                                 deconnecter: () => agir(() => port.deconnecterKairn?.(), 'Pont Kairn déconnecté.', 'Déconnexion refusée.'),
                             },
                         }
                         : undefined;
-                    const pont = creerChampsPontKairn(doc, r, appairage);
+                    // Liaison Kairn en tête d'onglet : l'état connecté et « Déconnecter » restent visibles sans défiler.
+                    const pont = creerCarteLiaisonKairn(doc, r, appairage, (bouton) => enregistrer(bouton));
+                    pile.appendChild(pont.carte);
                     const acts = doc.createElement('div');
                     acts.className = 'ik-actions is-full';
                     const btnSave = doc.createElement('button');
@@ -1552,11 +1555,9 @@ function creerSectionIncidents(port, options = {}) {
                     form.appendChild(fMo);
                     form.appendChild(fMots);
                     form.appendChild(fHook);
-                    for (const el of pont.elements)
-                        form.appendChild(el);
                     form.appendChild(acts);
-                    form.addEventListener('submit', (ev) => {
-                        ev.preventDefault();
+                    // Les deux boutons enregistrent l'ensemble : réglages de collecte et liaison Kairn.
+                    function enregistrer(bouton) {
                         const suivants = {
                             collecteContexteAuto: inAuto.checked,
                             captureEcranActive: inCap.checked,
@@ -1570,7 +1571,7 @@ function creerSectionIncidents(port, options = {}) {
                             webhookAlerte: inHook.value.trim(),
                             ...pont.lire(),
                         };
-                        btnSave.disabled = true;
+                        bouton.disabled = true;
                         void Promise.resolve(port.enregistrerReglages?.(suivants))
                             .then(() => {
                             if (detruit)
@@ -1589,8 +1590,12 @@ function creerSectionIncidents(port, options = {}) {
                         })
                             .finally(() => {
                             if (!detruit)
-                                btnSave.disabled = false;
+                                bouton.disabled = false;
                         });
+                    }
+                    form.addEventListener('submit', (ev) => {
+                        ev.preventDefault();
+                        enregistrer(btnSave);
                     });
                     carte.appendChild(form);
                     pile.appendChild(carte);
@@ -1758,10 +1763,13 @@ function creerBlocAppairage(doc, r, actions, etat) {
         etiquette.textContent = `Connecté à Kairn · ${r.pontKairnProjetId || 'projet'}`;
         const adresse = doc.createElement('span');
         adresse.className = 'ik-muted';
-        adresse.textContent = r.pontKairnUrl ?? '';
+        adresse.textContent = (r.pontKairnUrl ?? '').replace(/\/+$/, '');
+        const etatConnexion = doc.createElement('div');
+        etatConnexion.className = 'ik-pont-etat';
+        etatConnexion.append(etiquette, adresse);
         const deconnecter = bouton(doc, 'Déconnecter', 'ik-btn');
         deconnecter.addEventListener('click', () => verrouillerPendant([deconnecter], () => actions.deconnecter()));
-        ligne.append(etiquette, adresse, deconnecter);
+        ligne.append(etatConnexion, deconnecter);
         bloc.appendChild(ligne);
         if (!r.pontKairnActif) {
             const pause = doc.createElement('span');
@@ -1777,7 +1785,7 @@ function creerBlocAppairage(doc, r, actions, etat) {
     champ.saisie.placeholder = 'kairn_pair_v1...';
     const aide = doc.createElement('span');
     aide.className = 'ik-muted';
-    aide.textContent = 'Créez un code dans Kairn > Modules & Journal > Connecter une application.';
+    aide.textContent = 'Créez un code dans Kairn > Paramètres > Projets (puis choisissez le projet).';
     const connecter = bouton(doc, 'Connecter à Kairn', 'ik-btn is-primary');
     const lancer = () => {
         const code = champ.saisie.value.trim();
@@ -1807,8 +1815,10 @@ function creerBlocAppairage(doc, r, actions, etat) {
  * Champs « Pont vers Kairn » du formulaire de réglages. Le jeton actuel n'est jamais affiché.
  * Avec `appairage`, le code d'appairage passe en premier et les champs manuels vont dans un bloc repliable.
  */
-function creerChampsPontKairn(doc, r, appairage) {
+function creerChampsPontKairn(doc, r, appairage, piedManuel) {
     const manuel = creerChampsManuels(doc, r);
+    if (piedManuel)
+        manuel.elements.push(piedManuel);
     if (!appairage)
         return manuel;
     const blocManuel = doc.createElement('div');
@@ -1871,6 +1881,31 @@ function creerChampsManuels(doc, r) {
         },
     };
 }
+/** Message de confirmation après appairage, lu dans les réglages mis à jour. */
+function messageConnexionKairn(r) {
+    const adresse = (r.pontKairnUrl ?? '').replace(/\/+$/, '');
+    return adresse ? `Connecté à Kairn : ${adresse} (${r.pontKairnProjetId || 'projet'}).` : 'Connecté à Kairn.';
+}
+/** Carte « Liaison Kairn », placée en tête de l'onglet des réglages. Son bouton enregistre aussi les champs manuels. */
+function creerCarteLiaisonKairn(doc, r, appairage, surEnregistrer) {
+    const carte = doc.createElement('div');
+    carte.className = 'ik-card';
+    const titre = doc.createElement('span');
+    titre.className = 'ik-title';
+    titre.textContent = 'Liaison Kairn';
+    const enregistrer = bouton(doc, 'Enregistrer la liaison', 'ik-btn');
+    enregistrer.addEventListener('click', () => surEnregistrer(enregistrer));
+    const pied = doc.createElement('div');
+    pied.className = 'ik-actions is-full';
+    pied.appendChild(enregistrer);
+    const champs = creerChampsPontKairn(doc, r, appairage, pied);
+    const grille = doc.createElement('div');
+    grille.className = 'ik-grid';
+    for (const el of champs.elements)
+        grille.appendChild(el);
+    carte.append(titre, grille);
+    return { carte, lire: champs.lire };
+}
 
-  globalObj.IncidentKit = { MASQUE_SECRET, masquerSecrets, masquerTexteSecrets, serialiserBorneSecrets, tronquerTexteIncident, creerCollecteurContexte, OPTIONS_CATEGORIE_IK, OPTIONS_PRIORITE_IK, OPTIONS_STATUT_IK, creerIconeIncident, creerBadgeMetaIncident, creerMenuChoixIncident, genererCssIncidents, creerAnnotateurCapture, creerPanneauIncident, creerSectionIncidents, creerBadgeLiaisonRoadmap, creerBandeauBrouillon, creerChampsPontKairn };
+  globalObj.IncidentKit = { MASQUE_SECRET, masquerSecrets, masquerTexteSecrets, serialiserBorneSecrets, tronquerTexteIncident, creerCollecteurContexte, OPTIONS_CATEGORIE_IK, OPTIONS_PRIORITE_IK, OPTIONS_STATUT_IK, creerIconeIncident, creerBadgeMetaIncident, creerMenuChoixIncident, genererCssIncidents, creerAnnotateurCapture, creerPanneauIncident, creerSectionIncidents, creerBadgeLiaisonRoadmap, creerBandeauBrouillon, creerChampsPontKairn, messageConnexionKairn, creerCarteLiaisonKairn };
 })(typeof globalThis !== "undefined" ? globalThis : window);
