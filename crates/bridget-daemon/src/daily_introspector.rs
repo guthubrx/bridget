@@ -45,6 +45,14 @@ pub struct SuggestionMetricsSnapshot {
     pub quota_refusals: u32,
     #[serde(default)]
     pub infra_failures_excluded: u32,
+    #[serde(default)]
+    pub class_s_pct: u8,
+    #[serde(default)]
+    pub useful_yield_pct: u8,
+    #[serde(default)]
+    pub fallback_pct: u8,
+    #[serde(default)]
+    pub wasted_api_usd_cents: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,6 +440,12 @@ pub fn analyze_last_24h(
                 as u8;
     }
 
+    let eff24 = crate::efficiency_cockpit::summarize_efficiency_24h(db_path, settings, now);
+    metrics.class_s_pct = eff24.class_s_pct;
+    metrics.useful_yield_pct = eff24.useful_yield_pct;
+    metrics.fallback_pct = eff24.fallback_pct;
+    metrics.wasted_api_usd_cents = eff24.wasted_api_usd_cents;
+
     let mut suggestions = Vec::new();
 
     if settings.introspection.enabled {
@@ -651,6 +665,109 @@ pub fn analyze_last_24h(
                         });
                     }
                 }
+            }
+        }
+
+        // Suggestion Categorie 5 : Sur-utilisation de la Classe S sur les producteurs (>= min_occ et >= 35 %)
+        if !persisted.banned_categories.contains("class_s_overuse") {
+            for (proj, (s_cnt, tot_prod, s_usd)) in &eff24.produce_s_by_project {
+                if *s_cnt < min_occ || *tot_prod == 0 {
+                    continue;
+                }
+                let s_pct = (u64::from(*s_cnt) * 100) / u64::from(*tot_prod);
+                if s_pct < 35 {
+                    continue;
+                }
+                let resolved = settings.resolve_for_project(Some(proj));
+                if resolved.sources.get("default_producer_class")
+                    == Some(&crate::instance_settings::SettingSource::Project)
+                    && resolved.effective.default_producer_class == CapabilityClass::A
+                {
+                    continue;
+                }
+                let scope = format!("project:{proj}");
+                let id = suggestion_stable_id("class_s_overuse", &scope, day_bucket);
+                if persisted.ignored_suggestion_ids.contains(&id) {
+                    continue;
+                }
+                suggestions.push(IntrospectionSuggestion {
+                    id,
+                    category: "class_s_overuse".into(),
+                    scope: scope.clone(),
+                    title: format!(
+                        "Fixer la Classe A par defaut sur les producteurs de '{proj}' (actuellement {s_pct} % en S)"
+                    ),
+                    occurrences: *s_cnt,
+                    evidence_summary: format!(
+                        "{s_cnt} producteurs sur {tot_prod} de '{proj}' ont tourne en Classe S en 24 h ({s_usd:.2} $ equiv. API). Demarrer en A avec escalade S reduit fortement le burn rate."
+                    ),
+                    evidence_examples: vec![format!(
+                        "{s_cnt}/{tot_prod} producteurs en Classe S ({s_usd:.2} $ equiv. API)"
+                    )],
+                    llm_rationale: None,
+                    config_diff_preview: format!(
+                        "projects.{proj}.default_producer_class = \"A\""
+                    ),
+                    target_pointer: format!("/projects/{proj}/default_producer_class"),
+                    proposed_value: json!(CapabilityClass::A.as_str()),
+                    patch: json!({
+                        "section": "quotas_cache",
+                        "scope": scope,
+                        "patch": {
+                            "default_producer_class": "A"
+                        }
+                    }),
+                });
+            }
+        }
+
+        // Suggestion Categorie 6 : Taux de repli (fallback) eleve (>= 35 % sur >= 10 admissions)
+        let already_has_quota_policy = suggestions
+            .iter()
+            .any(|s| s.category == "quota_refusal_policy_upgrade");
+        if !already_has_quota_policy
+            && !persisted.banned_categories.contains("high_fallback_rate")
+            && eff24.aar_total >= 10
+            && eff24.fallback_pct >= 35
+            && matches!(
+                settings.global.producer_quota_policy,
+                QuotaExhaustionPolicy::Forbid | QuotaExhaustionPolicy::Propose
+            )
+        {
+            let id = suggestion_stable_id("high_fallback_rate", "global", day_bucket);
+            if !persisted.ignored_suggestion_ids.contains(&id) {
+                suggestions.push(IntrospectionSuggestion {
+                    id,
+                    category: "high_fallback_rate".into(),
+                    scope: "global".into(),
+                    title: format!(
+                        "Reduire les replis ({} % en 24 h) en activant switch_and_report",
+                        eff24.fallback_pct
+                    ),
+                    occurrences: eff24.fallback_count,
+                    evidence_summary: format!(
+                        "{} admissions sur {} ont bascule en plan B en 24 h alors que producer_quota_policy est '{}'.",
+                        eff24.fallback_count,
+                        eff24.aar_total,
+                        settings.global.producer_quota_policy.as_str()
+                    ),
+                    evidence_examples: vec![format!(
+                        "Fallback : {}/{} ({} %)",
+                        eff24.fallback_count, eff24.aar_total, eff24.fallback_pct
+                    )],
+                    llm_rationale: None,
+                    config_diff_preview: "global.producer_quota_policy = \"switch_and_report\""
+                        .into(),
+                    target_pointer: "/global/producer_quota_policy".into(),
+                    proposed_value: json!("switch_and_report"),
+                    patch: json!({
+                        "section": "quotas_cache",
+                        "scope": "global",
+                        "patch": {
+                            "producer_quota_policy": "switch_and_report"
+                        }
+                    }),
+                });
             }
         }
     }

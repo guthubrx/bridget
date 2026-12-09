@@ -7,6 +7,10 @@ import {
   wireUsageAnalyticsHandlers,
   wireUsageModeBarHandlers,
 } from "./usage_analytics.js";
+import {
+  renderEfficiencyCockpitPanel,
+  wireEfficiencyCockpitHandlers,
+} from "./efficiency_cockpit.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -1084,7 +1088,10 @@ export function renderUsageView(ctx) {
     data, kairnCostsData, arbitrageData, statusData, instanceSettings, filter, refreshing, refreshingId, lang,
     usageTab, analyticsData, analyticsLoading, analyticsLoadedWindow, analyticsWindow, analyticsMachine,
     analyticsProvider, analyticsBreakdown,
+    efficiencyData, efficiencyLoading, efficiencyStep, efficiencyProject,
+    efficiencySimParams, efficiencySimResult, efficiencySimLoading,
     onUsageTab, onAnalyticsWindow, onAnalyticsMachine, onAnalyticsProvider, onAnalyticsBreakdown, onAnalyticsRetry,
+    onEfficiencyStep, onEfficiencyProject, onEfficiencyRetry, onRunSimulation, onOpenIntrospection,
     onFilter, onRefresh, onManageAccount, onManageCell, onEditProfile,
     onModelTierChange, onTriggerReset, onAccountsSwitch, onPrepareFleet,
     onSaveHeadroomPolicy, onSimulateSteer,
@@ -1093,7 +1100,34 @@ export function renderUsageView(ctx) {
   const banner = document.getElementById("alertBanner");
   if (banner) banner.classList.add("hidden");
 
-  const activeTab = (usageTab === "cost" || usageTab === "tokens") ? usageTab : "limits";
+  const activeTab = (usageTab === "cost" || usageTab === "tokens" || usageTab === "efficiency") ? usageTab : "limits";
+  if (activeTab === "efficiency") {
+    root.innerHTML = renderEfficiencyCockpitPanel({
+      efficiencyData,
+      efficiencyLoading,
+      windowDays: analyticsWindow || 7,
+      step: efficiencyStep || null,
+      machineFilter: analyticsMachine || "all",
+      providerFilter: analyticsProvider || "all",
+      projectFilter: efficiencyProject || "all",
+      simParams: efficiencySimParams,
+      simResult: efficiencySimResult,
+      simLoading: efficiencySimLoading,
+      lang,
+    });
+    wireEfficiencyCockpitHandlers(root, {
+      onUsageTab,
+      onAnalyticsWindow,
+      onAnalyticsMachine,
+      onAnalyticsProvider,
+      onEfficiencyStep,
+      onEfficiencyProject,
+      onEfficiencyRetry,
+      onRunSimulation,
+      onOpenIntrospection,
+    });
+    return;
+  }
   if (activeTab === "cost" || activeTab === "tokens") {
     root.innerHTML = renderUsageAnalyticsPanel({
       analyticsData,

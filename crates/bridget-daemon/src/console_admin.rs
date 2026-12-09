@@ -5835,3 +5835,137 @@ pub(crate) async fn route_api_introspection_action(
         ),
     }
 }
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UsageEfficiencyQuery {
+    #[serde(default)]
+    window_days: Option<u32>,
+    #[serde(default)]
+    step: Option<String>,
+    #[serde(default)]
+    machine: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    tz_offset_min: Option<i32>,
+}
+
+/// Route console `GET /api/usage/efficiency` : cockpit efficacite, classes S/A/B/C,
+/// routage et burn rate avec pas reglable (`hour` / `day` / `month`), 0 jeton LLM.
+pub(crate) async fn route_api_usage_efficiency(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<UsageEfficiencyQuery>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, false) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let settings_path = match resolve_console_settings_path(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_path_unavailable",
+                &e,
+                &format!("Refusé : {e}"),
+            );
+        }
+    };
+    let db_path = resolve_console_introspection_db_path(&state);
+    let hist_path = crate::efficiency_cockpit::default_history_jsonl_path(db_path.as_deref());
+    let filter = crate::efficiency_cockpit::EfficiencyFilter {
+        window_days: query.window_days.unwrap_or(7).clamp(1, 365),
+        step: query.step,
+        machine: query.machine,
+        provider: query.provider,
+        project: query.project,
+        tz_offset_min: query.tz_offset_min.unwrap_or(60),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (settings, _) = crate::instance_settings::load_settings_from_path(&settings_path)?;
+        let report = crate::efficiency_cockpit::compute_efficiency_report(
+            db_path.as_deref(),
+            hist_path.as_deref(),
+            &settings,
+            &filter,
+            now,
+        );
+        Ok(json!(report))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "efficiency_compute_failed",
+            &e,
+            &format!("Erreur calcul efficacité : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "efficiency_join_error",
+            &e.to_string(),
+            "Calcul efficacité interrompu",
+        ),
+    }
+}
+
+/// Route console `POST /api/usage/efficiency/simulate` : simulation hors-ligne d'une
+/// politique de classes sur l'historique reel (0 jeton LLM, aucune ecriture).
+pub(crate) async fn route_api_usage_efficiency_simulate(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<crate::efficiency_cockpit::PolicySimulationRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let settings_path = match resolve_console_settings_path(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_path_unavailable",
+                &e,
+                &format!("Refusé : {e}"),
+            );
+        }
+    };
+    let db_path = resolve_console_introspection_db_path(&state);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (settings, _) = crate::instance_settings::load_settings_from_path(&settings_path)?;
+        let result = crate::efficiency_cockpit::simulate_policy_on_history(
+            db_path.as_deref(),
+            &settings,
+            &req,
+            now,
+        );
+        Ok(json!(result))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "efficiency_simulate_failed",
+            &e,
+            &format!("Erreur simulation : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "efficiency_simulate_join_error",
+            &e.to_string(),
+            "Simulation interrompue",
+        ),
+    }
+}

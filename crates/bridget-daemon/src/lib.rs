@@ -26,6 +26,7 @@ pub mod deterministic_gate;
 pub mod disk_hygiene;
 pub mod disk_maintenance;
 pub mod doctor;
+pub(crate) mod efficiency_cockpit;
 pub mod environment;
 pub mod execution_store;
 mod reply_outbox;

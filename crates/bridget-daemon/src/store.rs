@@ -305,6 +305,15 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_usage_samples_agent_ts
                  ON usage_samples(agent, observed_at);
+             CREATE TABLE IF NOT EXISTS usage_quota_history (
+                 sub_id TEXT NOT NULL,
+                 window TEXT NOT NULL,
+                 ts INTEGER NOT NULL,
+                 remaining_percent INTEGER NOT NULL,
+                 PRIMARY KEY (sub_id, window, ts)
+             );
+             CREATE INDEX IF NOT EXISTS idx_usage_quota_history_ts
+                 ON usage_quota_history(ts);
              CREATE TABLE IF NOT EXISTS project_bindings (
                  project_id TEXT PRIMARY KEY,
                  canonical_root TEXT NOT NULL,

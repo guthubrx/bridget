@@ -45,8 +45,8 @@ const CLAUDE_AUTH_PROBE_TIMEOUT_SECS: u64 = 5;
 const CURSOR_PROBE_TIMEOUT_SECS: u64 = 6;
 const PASSIVE_FLUSH_MIN_INTERVAL_SECS: i64 = 10;
 const HISTORY_MIN_INTERVAL_SECS: i64 = 900;
-const HISTORY_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
-const HISTORY_MAX_LINES: usize = 16_384;
+const HISTORY_MAX_AGE_SECS: i64 = 90 * 24 * 3600;
+const HISTORY_MAX_LINES: usize = 131_072;
 const TRAJECTORY_MAX_POINTS: usize = 96;
 const LOW_QUOTA_ALERT_THRESHOLD_PCT: u8 = 15;
 
@@ -1858,9 +1858,55 @@ fn load_history(path: &Path, now: i64) -> Vec<HistoryPoint> {
         .collect()
 }
 
+fn persist_quota_history_sqlite(history_path: &Path, new_pts: &[HistoryPoint], now: i64) {
+    if new_pts.is_empty() {
+        return;
+    }
+    let Some(db_path) = history_path.parent().map(|p| p.join("bridget.db")) else {
+        return;
+    };
+    if !db_path.exists() {
+        return;
+    }
+    let Ok(conn) = rusqlite::Connection::open(&db_path) else {
+        return;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(1000));
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS usage_quota_history (
+            sub_id TEXT NOT NULL,
+            window TEXT NOT NULL,
+            ts INTEGER NOT NULL,
+            remaining_percent INTEGER NOT NULL,
+            PRIMARY KEY (sub_id, window, ts)
+        );
+        CREATE INDEX IF NOT EXISTS idx_usage_quota_history_ts
+            ON usage_quota_history(ts);",
+    );
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "INSERT OR REPLACE INTO usage_quota_history (sub_id, window, ts, remaining_percent)
+         VALUES (?1, ?2, ?3, ?4)",
+    ) {
+        for pt in new_pts {
+            let _ = stmt.execute(rusqlite::params![
+                pt.sub_id,
+                pt.window,
+                pt.ts,
+                i64::from(pt.remaining_percent)
+            ]);
+        }
+    }
+    let cutoff = now.saturating_sub(HISTORY_MAX_AGE_SECS);
+    let _ = conn.execute(
+        "DELETE FROM usage_quota_history WHERE ts < ?1",
+        rusqlite::params![cutoff],
+    );
+}
+
 fn update_history(path: &Path, subs: &[SubscriptionQuota], now: i64) -> Vec<HistoryPoint> {
     let mut pts = load_history(path, now);
     let mut changed = false;
+    let mut added: Vec<HistoryPoint> = Vec::new();
     for sub in subs {
         if !matches!(sub.source_state.as_str(), "live_probe" | "observed") {
             continue;
@@ -1881,15 +1927,20 @@ fn update_history(path: &Path, subs: &[SubscriptionQuota], now: i64) -> Vec<Hist
                 }
             };
             if should_record {
-                pts.push(HistoryPoint {
+                let pt = HistoryPoint {
                     ts: now,
                     sub_id: sub.id.clone(),
                     window: w.window.clone(),
                     remaining_percent: rem,
-                });
+                };
+                added.push(pt.clone());
+                pts.push(pt);
                 changed = true;
             }
         }
+    }
+    if !added.is_empty() {
+        persist_quota_history_sqlite(path, &added, now);
     }
     if pts.len() > HISTORY_MAX_LINES {
         let drop_n = pts.len() - HISTORY_MAX_LINES;
@@ -4732,12 +4783,38 @@ fn merge_quota_windows(target: &mut Vec<QuotaWindow>, incoming: Vec<QuotaWindow>
                 false
             } else if incoming_is_canonical_fable {
                 true
+            } else if w.remaining_percent.is_some() && existing.remaining_percent.is_none() {
+                true
+            } else if w.remaining_percent.is_none() && existing.remaining_percent.is_some() {
+                false
+            } else if w.status != "reset_elapsed" && existing.status == "reset_elapsed" {
+                true
+            } else if existing.status != "reset_elapsed" && w.status == "reset_elapsed" {
+                false
+            } else if let (Some(w_rem), Some(e_rem)) = (w.remaining_percent, existing.remaining_percent)
+            {
+                // Regle commutative et independante de l'ordre des machines :
+                // 1) Si un releve appartient clairement a un cycle de reset posterieur (> 120 s), il gagne.
+                // 2) Sur le meme cycle, la valeur la plus restrictive (remaining_percent minimal) gagne
+                //    pour eviter tout ping-pong 0 % / 32 % entre machines et proteger le routage.
+                match (w.resets_at, existing.resets_at) {
+                    (Some(wr), Some(er)) if wr > er + 120 => true,
+                    (Some(wr), Some(er)) if er > wr + 120 => false,
+                    _ => {
+                        let w_rej = matches!(w.status.as_str(), "rejected" | "rate_limit_reached");
+                        let e_rej =
+                            matches!(existing.status.as_str(), "rejected" | "rate_limit_reached");
+                        if w_rem != e_rem {
+                            w_rem < e_rem
+                        } else if w_rej != e_rej {
+                            w_rej
+                        } else {
+                            w.resets_at.is_some() && existing.resets_at.is_none()
+                        }
+                    }
+                }
             } else {
-                (w.remaining_percent.is_some() && existing.remaining_percent.is_none())
-                    || (w.status != "reset_elapsed" && existing.status == "reset_elapsed")
-                    || (w.remaining_percent.is_some()
-                        && existing.remaining_percent.is_some()
-                        && w.resets_at.unwrap_or(0) >= existing.resets_at.unwrap_or(0))
+                w.resets_at.unwrap_or(0) > existing.resets_at.unwrap_or(0)
             };
             if prefer_new {
                 *existing = w;
@@ -4908,6 +4985,33 @@ fn deduplicate_shared_accounts(
                     existing.source_state = "connected_no_quota".to_string();
                     existing.source_label = "Connecté".to_string();
                 }
+            } else if matches!(sub.engine.as_str(), "antigravity" | "codex") {
+                merge_quota_windows(&mut existing.windows, sub.windows, &sub.engine);
+                existing.observed_at = existing.observed_at.max(sub.observed_at);
+                if sub.source_state == "live_probe" || existing.source_state == "live_probe" {
+                    existing.source_state = "live_probe".to_string();
+                    if sub.source_state == "live_probe" && !sub.source_label.is_empty() {
+                        existing.source_label = sub.source_label;
+                    }
+                } else if sub.source_state == "observed" || existing.source_state == "observed" {
+                    existing.source_state = "observed".to_string();
+                }
+                if existing.detail.is_none() && sub.detail.is_some() {
+                    existing.detail = sub.detail;
+                }
+                if sub.plan_type.is_some() {
+                    existing.plan_type = sub.plan_type;
+                }
+                if sub.credits_balance.is_some() {
+                    existing.credits_balance = sub.credits_balance;
+                }
+                if sub.manual_resets_available.is_some() {
+                    existing.manual_resets_available = sub.manual_resets_available;
+                }
+                if !sub.manual_reset_expirations.is_empty() {
+                    existing.manual_reset_expirations = sub.manual_reset_expirations;
+                }
+                existing.credits_unlimited |= sub.credits_unlimited;
             } else if (existing.windows.is_empty() && !sub.windows.is_empty())
                 || sub.observed_at.unwrap_or(0) >= existing.observed_at.unwrap_or(0)
             {
@@ -10832,5 +10936,53 @@ __BRIDGET_AGY_RC__0
         drop(held);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_multimachine_merge_is_commutative_and_never_oscillates() {
+        let mk_sub = |machine: &str, rem: u8, status: &str, obs: i64| SubscriptionQuota {
+            id: format!("antigravity:{machine}:gmail"),
+            engine: "antigravity".into(),
+            provider_label: "Antigravity".into(),
+            machine_id: machine.into(),
+            machines: vec![machine.into()],
+            connection_ids: vec![format!("account-antigravity-gmail-{machine}")],
+            account_id: Some("agy:gmail".into()),
+            account_email: Some("fullflare@gmail.com".into()),
+            account_label: "fullflare@gmail.com".into(),
+            plan_type: None,
+            logged_in: Some(true),
+            source_state: "live_probe".into(),
+            source_label: "Sonde Antigravity".into(),
+            observed_at: Some(obs),
+            windows: vec![QuotaWindow {
+                window: "gemini-weekly".into(),
+                label: "Gemini 7j".into(),
+                used_percent: Some(100 - rem),
+                remaining_percent: Some(rem),
+                resets_at: Some(1_797_112_468),
+                status: status.into(),
+                delta_1h: None,
+                pool: None,
+            }],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            detail: None,
+        };
+
+        let s_cartae = mk_sub("cartae", 0, "rejected", 1_796_826_493);
+        let s_mac = mk_sub("monordinateur", 32, "available", 1_796_826_545);
+
+        let merged_ab = deduplicate_shared_accounts(vec![s_cartae.clone(), s_mac.clone()], "cartae");
+        let merged_ba = deduplicate_shared_accounts(vec![s_mac, s_cartae], "cartae");
+
+        assert_eq!(merged_ab.len(), 1);
+        assert_eq!(merged_ba.len(), 1);
+        assert_eq!(merged_ab[0].windows[0].remaining_percent, Some(0));
+        assert_eq!(merged_ba[0].windows[0].remaining_percent, Some(0));
+        assert_eq!(merged_ab[0].windows[0].status, "rejected");
+        assert_eq!(merged_ba[0].windows[0].status, "rejected");
     }
 }

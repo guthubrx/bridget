@@ -1168,6 +1168,7 @@ export function renderUsageModeBar({
   const modes = [
     ["cost", lang === "en" ? "Cost" : "Coûts"],
     ["tokens", lang === "en" ? "Tokens" : "Jetons"],
+    ["efficiency", lang === "en" ? "Efficiency" : "Efficacité"],
     ["limits", lang === "en" ? "Limits" : "Limites"],
   ];
   const windows = [

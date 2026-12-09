@@ -55,6 +55,8 @@ const VIEW_PROJECT_IDENTITY_JS: &str = include_str!("../assets/console/views/pro
 const VIEW_SETTINGS_JS: &str = include_str!("../assets/console/views/settings.js");
 const VIEW_USAGE_JS: &str = include_str!("../assets/console/views/usage.js");
 const VIEW_USAGE_ANALYTICS_JS: &str = include_str!("../assets/console/views/usage_analytics.js");
+const VIEW_EFFICIENCY_COCKPIT_JS: &str =
+    include_str!("../assets/console/views/efficiency_cockpit.js");
 
 const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
 const PREVIEW_TTL: Duration = Duration::from_secs(300);
@@ -1202,6 +1204,19 @@ async fn route_usage_analytics_js(State(state): State<ConsoleState>, headers: He
     .await
 }
 
+async fn route_efficiency_cockpit_js(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        VIEW_EFFICIENCY_COCKPIT_JS,
+    )
+    .await
+}
+
 async fn route_activity_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(
         state,
@@ -1644,6 +1659,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route("/assets/views/settings.js", get(route_settings_js))
         .route("/assets/views/usage.js", get(route_usage_js))
         .route("/assets/views/usage_analytics.js", get(route_usage_analytics_js))
+        .route(
+            "/assets/views/efficiency_cockpit.js",
+            get(route_efficiency_cockpit_js),
+        )
         .route("/api/status", get(route_api_status))
         .route(
             "/api/activity",
@@ -1672,6 +1691,14 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route(
             "/api/usage/analytics",
             get(crate::console_activity::route_api_usage_analytics),
+        )
+        .route(
+            "/api/usage/efficiency",
+            get(crate::console_admin::route_api_usage_efficiency),
+        )
+        .route(
+            "/api/usage/efficiency/simulate",
+            post(crate::console_admin::route_api_usage_efficiency_simulate),
         )
         .route("/api/usage", get(crate::console_admin::route_api_usage_get))
         .route(
