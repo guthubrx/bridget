@@ -1,5 +1,5 @@
 import { vendorLogoSvg } from "../logos.js";
-import { pastilleEtatHtml, pctLeftCls, pctWidthCls } from "../grammaire.js";
+import { bandeauBlocageHtml, pastilleEtatHtml, pctLeftCls, pctWidthCls } from "../grammaire.js";
 import { renderClassBadge, renderEntityBadge } from "./project_identity.js";
 import {
   renderUsageAnalyticsPanel,
@@ -186,17 +186,51 @@ function renderVendorModeControls(engine, arbitrageData, list, lang) {
   </div>`;
 }
 
+function isAccountExhausted(s) {
+  if (!s || s.logged_in === false) return false;
+  const longWins = (s.windows || []).filter((w) => !isFiveHourWindow(w) && (typeof w.remaining_percent === "number" || w.status === "rejected" || w.status === "rate_limit_reached"));
+  return longWins.length > 0 && longWins.every((w) => w.status === "rejected" || w.status === "rate_limit_reached" || w.remaining_percent === 0);
+}
+
+function renderEnergyAlertsBanner(subs, trajsBySub, lang) {
+  const risks = [], exhausted = [], disconnected = [];
+  for (const s of subs) {
+    if (s.source_state === "inactive_cached") continue;
+    const tag = `${s.provider_label || s.engine} (${s.account_label})`;
+    if (s.logged_in === false) { disconnected.push(tag); continue; }
+    if (isAccountExhausted(s)) { exhausted.push(tag); continue; }
+    const riskT = (trajsBySub.get(s.id) || []).find((t) => t.wall_status === "risk");
+    if (riskT) {
+      const rem = typeof riskT.remaining_percent === "number" ? `${Math.round(riskT.remaining_percent)} %` : "";
+      risks.push(`${tag}${rem ? ` : ${rem}` : ""}`);
+    }
+  }
+  const parts = [];
+  if (risks.length) parts.push(`${lang === "en" ? "Wall risk" : "Risque de mur"} : ${risks.join(", ")}`);
+  if (exhausted.length) parts.push(`${exhausted.length} ${lang === "en" ? "exhausted (auto-paused)" : (exhausted.length > 1 ? "comptes épuisés en pause auto" : "compte épuisé en pause auto")} (${exhausted.join(", ")})`);
+  if (disconnected.length) parts.push(`${disconnected.length} ${lang === "en" ? "to sign in" : "à connecter"} (${disconnected.join(", ")})`);
+  if (!parts.length) return "";
+  return `<div class="u-alert-band">${bandeauBlocageHtml({
+    titre: lang === "en" ? "To watch right now" : "À surveiller maintenant",
+    motif: parts.join(" · "),
+    bloquant: false,
+  })}</div>`;
+}
+
 function renderMachineCell(machineId, engine, cell, lang) {
   if (!cell) return `<td class="u-muted">-</td>`;
-  if (cell.status === "offline") return `<td class="u-muted">${lang === "en" ? "Offline" : "Hors ligne"}</td>`;
-  const dotCls = cell.tone === "danger" ? "err" : (cell.tone === "warn" ? "warn" : (cell.tone === "ok" ? "ok" : "off"));
-  const line = cell.account ? esc(cell.account) : `<span class="u-muted">${esc(cell.summary || (lang === "en" ? "Not signed in" : "Non connecté"))}</span>`;
+  if (cell.status === "offline") return `<td class="u-muted">${lang === "en" ? "Waiting" : "En attente"}</td>`;
+  const clickAttr = cell.connection_id ? ` class="u-mcell" data-mcell-machine="${esc(machineId)}" data-mcell-engine="${esc(engine)}" title="${lang === "en" ? "Click to connect or switch" : "Cliquer pour connecter ou changer le compte"}"` : "";
+  if (!cell.account) {
+    const lbl = cell.connection_id ? (lang === "en" ? "+ Connect" : "+ Connecter") : (cell.summary || "-");
+    return `<td${clickAttr}><span class="${cell.connection_id ? "u-madd" : "u-muted"}">${esc(lbl)}</span></td>`;
+  }
+  const toneCls = cell.tone === "danger" ? "is-err" : (cell.tone === "warn" ? "is-warn" : (cell.tone === "ok" ? "is-ok" : "is-mut"));
   const subParts = [];
-  if (cell.account && cell.summary) subParts.push(esc(cell.summary));
+  if (cell.summary) subParts.push(esc(cell.summary));
   if (cell.extra) subParts.push(esc(cell.extra));
   const subHtml = subParts.length ? `<div class="u-csub">${subParts.join(" · ")}</div>` : "";
-  const clickAttr = cell.connection_id ? ` class="u-mcell" data-mcell-machine="${esc(machineId)}" data-mcell-engine="${esc(engine)}" title="${lang === "en" ? "Click to connect or switch" : "Cliquer pour connecter ou changer le compte"}"` : "";
-  return `<td${clickAttr}><div class="u-cell"><div class="u-cline"><span class="dot ${dotCls}"></span>${line}</div>${subHtml}</div></td>`;
+  return `<td${clickAttr}><div class="u-cell"><span class="u-mpill ${toneCls}"><span class="dot ${toneCls === "is-err" ? "err" : (toneCls === "is-warn" ? "warn" : (toneCls === "is-ok" ? "ok" : "off"))}"></span><span>${esc(cell.account)}</span></span>${subHtml}</div></td>`;
 }
 
 function loadPinnedProviders() {
@@ -1132,7 +1166,7 @@ export function renderUsageView(ctx) {
       }).join("")}
     </div>
     <div class="badges">
-      <button class="btn sm" type="button" id="energyAddAccountBtn">+ ${lang === "en" ? "Add isolated account" : "Ajouter un compte"}</button>
+      <button class="btn sm primary" type="button" id="energyAddAccountBtn">+ ${lang === "en" ? "Add account" : "Ajouter un compte"}</button>
     </div>
   </div>`;
 
@@ -1164,8 +1198,9 @@ export function renderUsageView(ctx) {
 
   const renderRow = (s, withRefresh, engineMode) => {
     const ya = findYieldAccount(data, arbitrageData, s);
+    const exhausted = isAccountExhausted(s);
     const isRec = Boolean(ya && ya.is_recommended);
-    const isActive = isRec && s.logged_in !== false;
+    const isActive = isRec && s.logged_in !== false && !exhausted;
     const badge = s.logged_in === false
       ? pastilleEtatHtml({
           statut: "a_connecter",
@@ -1175,31 +1210,31 @@ export function renderUsageView(ctx) {
             actionDeblocage: "Cliquer sur Connecter pour rouvrir la session.",
           },
         })
-      : (isActive
-          ? pastilleEtatHtml({ statut: "actif", libelleOverride: lang === "en" ? "Active (primary)" : "Actif (prioritaire)" })
-          : pastilleEtatHtml({
-              statut: "reporte",
-              libelleOverride: lang === "en" ? "Standby" : "En réserve",
-              faits: { motif: "Compte connecté en réserve disponible pour l'arbitrage." },
-            }));
+      : (exhausted
+          ? pastilleEtatHtml({
+              statut: "quota_epuise",
+              libelleOverride: lang === "en" ? "Exhausted · paused" : "Épuisé · pause auto",
+              faits: {
+                motif: "Quota atteint sur la période en cours.",
+                actionDeblocage: "Bridget bascule automatiquement vers un autre compte disponible.",
+              },
+            })
+          : (isActive
+              ? pastilleEtatHtml({ statut: "actif", libelleOverride: lang === "en" ? "Primary" : "Prioritaire" })
+              : pastilleEtatHtml({
+                  statut: "reporte",
+                  libelleOverride: lang === "en" ? "Standby" : "En réserve",
+                  faits: { motif: "Compte connecté en réserve disponible pour l'arbitrage." },
+                })));
     const hosts = (s.machines && s.machines.length) ? s.machines : (s.machine_id ? [s.machine_id] : []);
-    const chipTitle = s.source_state === "disconnected"
-      ? (lang === "en" ? "Isolated profile ready, waiting for sign-in" : "Profil prêt, en attente de connexion")
-      : (isActive
-          ? (lang === "en" ? "Primary active account on this machine" : "Compte actif en priorité sur cette machine")
-          : (lang === "en" ? "Connected in standby on this machine" : "Compte connecté en réserve sur cette machine"));
-    // État réel par machine (sonde de connexion), et compte par défaut de la machine
-    // (profil principal, utilisé par `claude` lancé à la main) distingué des profils isolés.
     const subConns = ((statusData && statusData.connections) || []).filter((c) => (s.connection_ids || []).some((id) => id === c.connection_id || (c.covered_connections || []).includes(id)));
-    const chipFor = (m) => {
-      const c = subConns.find((x) => x.machine_id === m);
-      const st = !c ? "unk" : (c.auth_state === "authenticated" ? "ok" : (c.auth_state === "unauthenticated" ? "err" : "unk"));
-      const lbl = { ok: "connecté", err: "non connecté", unk: "état inconnu" }[st];
-      const isDefault = c && !c.managed && !String(c.connection_id || "").startsWith("account-");
-      const tip = `${m} : ${lbl}${c && c.detail ? ` (${c.detail})` : ""}. ${isDefault ? "Compte par défaut de cette machine (profil principal)." : "Profil isolé, utilisé seulement par les missions Bridget."}`;
-      return `<span class="u-chip u-chip-${st}" title="${esc(tip)}">${{ ok: "✓", err: "✗", unk: "?" }[st]} ${esc(m)}${isDefault ? " · défaut" : ""}</span>`;
-    };
-    const chips = `<div class="u-chips" title="${esc(chipTitle)}">${hosts.map(chipFor).join("")}</div>`;
+    const okHosts = hosts.filter((m) => { const c = subConns.find((x) => x.machine_id === m); return !c || c.auth_state === "authenticated"; });
+    const hostSummary = hosts.length
+      ? `${okHosts.length}/${hosts.length} ${hosts.length > 1 ? "machines" : "machine"} (${hosts.join(", ")})`
+      : (lang === "en" ? "No machine connected" : "Aucune machine");
+    const chips = hosts.length
+      ? `<button type="button" class="u-mjump" data-jump-matrix="1" title="${esc(hostSummary)}">${hosts.length} ${hosts.length > 1 ? "machines" : "machine"} · ${lang === "en" ? "see matrix ↓" : "voir la matrice ↓"}</button>`
+      : `<span class="u-muted">${esc(hostSummary)}</span>`;
 
     let gauges = `<div class="u-muted">${esc(s.source_label || "-")}</div>`;
     const wins = s.windows || [];
@@ -1248,7 +1283,7 @@ export function renderUsageView(ctx) {
         }).join("")}</div>`
       : "";
 
-    return `<div class="u-row${isActive ? " is-active" : ""}${subTrajs.length ? " has-spark" : ""}">
+    return `<div class="u-row${isActive ? " is-active" : ""}${exhausted ? " is-exhausted" : ""}${subTrajs.length ? " has-spark" : ""}">
       <div class="u-who">
         <div class="u-flex-row-wrap-5"><span class="u-email">${esc(s.account_label)}</span>${badge}${renderPlanBtn(s)}</div>
         ${chips}
@@ -1261,10 +1296,11 @@ export function renderUsageView(ctx) {
   };
 
   const sections = [];
+  const compactOtherSections = [];
   const vendorDefs = [
+    ["claude", "Claude", true],
     ["antigravity", "Antigravity", true],
     ["codex", "Codex", true],
-    ["claude", "Claude", true],
     ["cursor", "Cursor", true],
     ["glm", "GLM (gclaude)", true],
   ];
@@ -1290,28 +1326,47 @@ export function renderUsageView(ctx) {
     const hasProvChart = groupByEngine.has(eng);
     const provPinHtml = hasProvChart ? renderPinButton(eng, isProviderPinned(eng, allProviderIds), lang, true) : "";
     const modeCtrls = isOtherEng ? "" : renderVendorModeControls(eng, arbitrageData, list, lang);
-    sections.push(`<section class="u-vendor">
+    const cardHtml = `<section class="u-vendor">
       <div class="u-vhead">
         <div class="u-vhead-l"><span class="u-vname">${vendorLogoSvg(eng, 16)}<span>${esc(title)}</span></span><span class="u-vmeta">${meta}</span></div>
         <div class="u-vhead-r">${provPinHtml}${modeCtrls}</div>
       </div>
       ${list.map((s) => renderRow(s, canRefresh, engMode)).join("")}
       ${recNote}
-    </section>`);
+    </section>`;
+    if (isOtherEng && activeFilter === "all" && list.length === 1) {
+      compactOtherSections.push(cardHtml);
+    } else {
+      sections.push(cardHtml);
+    }
+  }
+  if (compactOtherSections.length) {
+    sections.push(`<div class="u-compact-pair">${compactOtherSections.join("")}</div>`);
   }
 
   const machines = activeFilter === "all" ? (data.machines || []) : [];
   if (machines.length) {
+    const glmSubs = vendorSubs(subs, "glm");
+    const glmCellFor = (m) => {
+      if (m.glm) return m.glm;
+      if (!m.online) return { status: "offline" };
+      const match = glmSubs.find((s) => (s.machines || []).includes(m.machine_id));
+      if (!match) return { status: "missing", account: null, summary: "-" };
+      const w = (match.windows || [])[0];
+      const rem = w && typeof w.remaining_percent === "number" ? `${Math.round(w.remaining_percent)} %` : (match.plan_type || "OK");
+      return { status: "connected", tone: match.logged_in === false ? "warn" : "ok", account: match.account_label || "GLM", summary: rem };
+    };
     const tbody = machines.map((m) => `<tr${m.online ? "" : ' class="u-off"'}>
-      <td class="u-m">${renderEntityBadge("machine", m.machine_id, instanceSettings)}</td>
+      <td class="u-m">${renderEntityBadge("machine", m.machine_id, instanceSettings)}${m.online ? "" : ` ${pastilleEtatHtml({ statut: "hors_ligne" })}`}</td>
+      ${renderMachineCell(m.machine_id, "claude", m.claude, lang)}
       ${renderMachineCell(m.machine_id, "antigravity", m.antigravity, lang)}
       ${renderMachineCell(m.machine_id, "codex", m.codex, lang)}
-      ${renderMachineCell(m.machine_id, "claude", m.claude, lang)}
       ${renderMachineCell(m.machine_id, "cursor", m.cursor, lang)}
+      ${renderMachineCell(m.machine_id, "glm", glmCellFor(m), lang)}
     </tr>`).join("");
-    sections.push(`<section class="u-vendor">
-      <div class="u-vhead"><span class="u-vname">${lang === "en" ? "Accounts by machine (click a cell to sign in or switch)" : "Comptes par machine (cliquez sur une case pour connecter ou changer)"}</span></div>
-      <table class="u-table"><thead><tr><th>Machine</th><th>${vendorLogoSvg("antigravity", 13)} Antigravity</th><th>${vendorLogoSvg("codex", 13)} Codex</th><th>${vendorLogoSvg("claude", 13)} Claude</th><th>${vendorLogoSvg("cursor", 13)} Cursor</th></tr></thead><tbody>${tbody}</tbody></table>
+    sections.push(`<section class="u-vendor" id="usageMachineMatrix">
+      <div class="u-vhead"><div class="u-vhead-l"><span class="u-vname">${lang === "en" ? "2. Which account is connected on which machine" : "2. Qui est connecté sur quelle machine"}</span><span class="u-vmeta">${lang === "en" ? "Click a cell to connect or switch" : "Cliquez sur une case pour connecter ou changer"}</span></div></div>
+      <table class="u-table"><thead><tr><th>Machine</th><th>${vendorLogoSvg("claude", 13)} Claude</th><th>${vendorLogoSvg("antigravity", 13)} Antigravity</th><th>${vendorLogoSvg("codex", 13)} Codex</th><th>${vendorLogoSvg("cursor", 13)} Cursor</th><th>${vendorLogoSvg("glm", 13)} GLM</th></tr></thead><tbody>${tbody}</tbody></table>
     </section>`);
   }
 
@@ -1349,8 +1404,10 @@ export function renderUsageView(ctx) {
   const kairnSection = renderKairnCostsSection(kairnCostsData, lang);
   if (kairnSection) sections.push(kairnSection);
 
+  const alertsBanner = renderEnergyAlertsBanner(subs, trajsBySub, lang);
+  const stage1Head = `<div class="u-stage-head"><h2>${lang === "en" ? "1. My accounts and consumption" : "1. Mes comptes et consommation"}</h2></div>`;
   const trajSection = renderTrajectorySection(providerGroups, allProviderIds, colorByKey, now, lang, activeFilter);
-  root.innerHTML = limitsModeBar + renderHeadroomCard(data, lang, refreshing) + trajSection + toolbar + paceLegend + `<div class="u-wrap">${sections.length ? sections.join("") : `<div class="empty-box">${lang === "en" ? "No subscriptions for this filter." : "Aucun abonnement pour ce filtre."}</div>`}</div>`;
+  root.innerHTML = limitsModeBar + alertsBanner + renderHeadroomCard(data, lang, refreshing) + trajSection + stage1Head + toolbar + paceLegend + `<div class="u-wrap">${sections.length ? sections.join("") : `<div class="empty-box">${lang === "en" ? "No subscriptions for this filter." : "Aucun abonnement pour ce filtre."}</div>`}</div>`;
   wireUsageModeBarHandlers(root, { onUsageTab });
 
   const wireTrajControls = () => {
@@ -1484,6 +1541,9 @@ export function renderUsageView(ctx) {
   if (addAccBtn && onPrepareFleet) addAccBtn.onclick = () => onPrepareFleet(activeFilter !== "all" && activeFilter !== "other" ? activeFilter : "antigravity");
   for (const rb of root.querySelectorAll("[data-refresh-sub]")) rb.onclick = () => onRefresh(true, rb.getAttribute("data-refresh-sub"));
   for (const mb of root.querySelectorAll("[data-manage-sub]")) mb.onclick = () => { const s = subById.get(mb.getAttribute("data-manage-sub")); if (s && onManageAccount) onManageAccount(s); };
+  for (const jb of root.querySelectorAll("[data-jump-matrix]")) {
+    jb.onclick = () => { const el = document.getElementById("usageMachineMatrix"); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); };
+  }
   const byMachine = new Map(machines.map((m) => [m.machine_id, m]));
   for (const td of root.querySelectorAll("[data-mcell-machine]")) {
     td.onclick = () => { const mid = td.getAttribute("data-mcell-machine"), eng = td.getAttribute("data-mcell-engine"), row = byMachine.get(mid); if (row && row[eng] && onManageCell) onManageCell(mid, eng, row[eng]); };
