@@ -1480,10 +1480,12 @@ pub(crate) fn registered_connection_until(
     socket: &Path,
     deadline: Instant,
 ) -> Result<DaemonConnection, ClientError> {
-    // L'inscription n'émet aucune commande métier. Reprendre une coupure
-    // précoce une fois, dans l'échéance du caller, sans rejouer sa mutation.
-    // Un délai entièrement consommé ou un refus d'identité reste terminal.
-    let mut retried = false;
+    // L'inscription n'émet aucune commande métier. Reprendre jusqu'à deux
+    // coupures transitoires (ex. micro-coupure tunnel socat ou redémarrage bref)
+    // avec une courte temporisation bornée dans l'échéance du caller, sans
+    // jamais rejouer sa mutation. Un délai consommé ou un refus d'identité reste terminal.
+    const BACKOFF_MS: [u64; 2] = [150, 350];
+    let mut attempt: usize = 0;
     loop {
         let result = (|| {
             let mut connection = DaemonConnection::connect_until(socket, deadline)?;
@@ -1494,10 +1496,17 @@ pub(crate) fn registered_connection_until(
             Err(ClientError::Technical {
                 code: "daemon_unreachable",
                 ..
-            }) if !retried && Instant::now() < deadline => retried = true,
+            }) if attempt < BACKOFF_MS.len() && Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait = Duration::from_millis(BACKOFF_MS[attempt]).min(remaining);
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+                attempt += 1;
+            }
             Ok(connection) => {
-                if retried {
-                    eprintln!("bridget_registration_recovered attempts=2");
+                if attempt > 0 {
+                    eprintln!("bridget_registration_recovered attempts={}", attempt + 1);
                 }
                 return Ok(connection);
             }
