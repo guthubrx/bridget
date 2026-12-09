@@ -1612,7 +1612,7 @@ html[data-theme="light"] .utraj-sw-other-0 { background: #5b6575; } html[data-th
   padding: 10px 14px;
   border-radius: 8px;
   border: 1px solid var(--border);
-  background: var(--card);
+  background: var(--surface);
 }
 .ef-alert-warn { border-left: 3px solid var(--warn, #f59e0b); }
 .ef-alert-bad { border-left: 3px solid var(--err, #ef4444); }
@@ -1624,7 +1624,7 @@ html[data-theme="light"] .utraj-sw-other-0 { background: #5b6575; } html[data-th
 .ef-kpi-warn { color: var(--warn, #f59e0b); }
 .ef-kpi-bad { color: var(--err, #ef4444); }
 .ef-card {
-  background: var(--card);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 14px 16px;
@@ -1658,11 +1658,16 @@ html[data-theme="light"] .utraj-sw-other-0 { background: #5b6575; } html[data-th
   font-size: 11px;
   color: var(--muted);
 }
-.ef-leg {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
+.ef-leg { display: inline-flex; align-items: center; gap: 4px; }
+.ef-leg-head { display: inline-flex; align-items: center; gap: 4px; }
+.ef-leg-help { position: relative; cursor: help; border-bottom: 1px dotted color-mix(in srgb, var(--muted) 55%, transparent); padding-bottom: 1px; outline: none; }
+.ef-leg-help:focus-visible { border-bottom-color: var(--accent, #4f7cff); color: var(--text); }
+.ef-tip-pop { display: none; position: absolute; right: 0; top: calc(100% + 7px); z-index: 40; width: 276px; max-width: min(276px, 78vw); padding: 9px 11px; border-radius: 8px; border: 1px solid var(--tooltip-border, var(--border)); background: var(--tooltip-bg, var(--surface)); color: var(--text); box-shadow: 0 10px 26px rgba(0, 0, 0, 0.24); font-size: 11.5px; line-height: 1.45; text-align: left; pointer-events: none; white-space: normal; }
+.ef-subhead .ef-tip-pop { left: 0; right: auto; }
+.ef-tip-pop strong { display: block; font-size: 11.5px; font-weight: 600; color: var(--text); margin-bottom: 3px; }
+.ef-tip-pop span { display: block; color: var(--muted); font-weight: 400; }
+.ef-leg-help:hover .ef-tip-pop, .ef-leg-help:focus .ef-tip-pop, .ef-leg-help:focus-visible .ef-tip-pop { display: block; }
+@media (max-width: 900px) { .ef-tip-pop { left: 0; right: auto; } }
 .ef-svg-main {
   display: block;
   width: 100%;
@@ -1679,7 +1684,7 @@ html[data-theme="light"] .utraj-sw-other-0 { background: #5b6575; } html[data-th
 .ef-axis-lbl { font-size: 10px; fill: var(--muted); }
 .ef-axis-ok { font-size: 10px; fill: var(--ok, #4ade80); }
 .ef-build-lbl { font-size: 9px; font-weight: 600; }
-.ef-yield-dot { fill: var(--card); stroke-width: 1.8; }
+.ef-yield-dot { fill: var(--surface); stroke-width: 1.8; }
 .ef-crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
 .ef-hitbox { cursor: crosshair; }
 .ef-two-col {

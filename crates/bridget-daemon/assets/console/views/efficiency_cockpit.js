@@ -59,6 +59,121 @@ function svgDot(color, size = 8) {
   return `<svg class="ua-dot" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true"><circle cx="${c}" cy="${c}" r="${r.toFixed(1)}" fill="${esc(color)}"/></svg>`;
 }
 
+function renderLegendItem(color, label, title, desc, size = 8) {
+  return `<span class="ef-leg ef-leg-help" tabindex="0">
+    <span class="ef-leg-head">${svgDot(color, size)}<span>${esc(label)}</span></span>
+    <span class="ef-tip-pop" role="tooltip"><strong>${esc(title)}</strong><span>${esc(desc)}</span></span>
+  </span>`;
+}
+
+function selectNonOverlappingXLabels(series, padL, plotW, approxLabelW, minGap = 12, maxLabels = 12) {
+  const n = series.length;
+  if (n === 0) return [];
+  const stepX = plotW / n;
+  const cxOf = (i) => padL + i * stepX + stepX / 2;
+  const half = approxLabelW / 2;
+  const placed = [];
+
+  // Premiere etiquette (ancree a gauche si trop proche du bord)
+  const firstCx = cxOf(0);
+  const firstStart = firstCx - half < padL;
+  const firstBox = firstStart
+    ? { i: 0, x: padL, anchor: "start", left: padL, right: padL + approxLabelW }
+    : { i: 0, x: firstCx, anchor: "middle", left: firstCx - half, right: firstCx + half };
+  placed.push(firstBox);
+
+  // Derniere etiquette (ancree a droite si trop proche du bord droit)
+  let lastBox = null;
+  if (n > 1) {
+    const lastCx = cxOf(n - 1);
+    const lastEnd = lastCx + half > padL + plotW;
+    const cand = lastEnd
+      ? { i: n - 1, x: padL + plotW, anchor: "end", left: padL + plotW - approxLabelW, right: padL + plotW }
+      : { i: n - 1, x: lastCx, anchor: "middle", left: lastCx - half, right: lastCx + half };
+    if (cand.left >= firstBox.right + minGap) {
+      lastBox = cand;
+    }
+  }
+
+  const labelEvery = Math.max(1, Math.ceil(n / maxLabels));
+  let prevRight = firstBox.right;
+  for (let i = labelEvery; i < n - 1; i += labelEvery) {
+    const cx = cxOf(i);
+    const left = cx - half;
+    const right = cx + half;
+    if (left < prevRight + minGap) continue;
+    if (lastBox && right + minGap > lastBox.left) continue;
+    placed.push({ i, x: cx, anchor: "middle", left, right });
+    prevRight = right;
+  }
+  if (lastBox) placed.push(lastBox);
+  return placed;
+}
+
+function renderDeployMarkers(series, padL, plotW, padT, plotH, buildColor) {
+  const stepX = plotW / series.length;
+  const deploySlots = [];
+  series.forEach((b, i) => {
+    if (Array.isArray(b.builds_deployed) && b.builds_deployed.length > 0) {
+      const shortIds = b.builds_deployed.map((m) => String(m.build_id || "").slice(0, 8)).filter(Boolean);
+      if (shortIds.length) {
+        deploySlots.push({
+          i,
+          cx: padL + i * stepX + stepX / 2,
+          shortIds,
+          text: shortIds.length > 1 ? `${shortIds[shortIds.length - 1]} +${shortIds.length - 1}` : shortIds[0],
+        });
+      }
+    }
+  });
+  if (!deploySlots.length) return [];
+
+  const dense = deploySlots.length > 12;
+  const lineOpacity = dense ? "0.35" : "0.70";
+  const out = [];
+  for (const s of deploySlots) {
+    out.push(`<line x1="${s.cx.toFixed(1)}" x2="${s.cx.toFixed(1)}" y1="${padT - 5}" y2="${padT + plotH}" stroke="${buildColor}" stroke-opacity="${lineOpacity}" stroke-width="1.2" stroke-dasharray="3 3"/>`);
+    out.push(`<circle cx="${s.cx.toFixed(1)}" cy="${padT - 5}" r="2" fill="${buildColor}" fill-opacity="0.85"/>`);
+  }
+
+  // Placement sans recouvrement des etiquettes de build (priorite au plus recent, puis au plus ancien, puis de droite a gauche)
+  const placedBoxes = [];
+  const minGap = 10;
+  const tryPlace = (s) => {
+    const w = Math.max(46, s.text.length * 5.6 + 6);
+    const half = w / 2;
+    let x = s.cx;
+    let anchor = "middle";
+    let left = x - half;
+    let right = x + half;
+    if (right > padL + plotW) {
+      x = Math.min(padL + plotW, Math.max(padL + w, s.cx));
+      anchor = "end";
+      right = x;
+      left = x - w;
+    } else if (left < padL) {
+      x = Math.max(padL, s.cx);
+      anchor = "start";
+      left = x;
+      right = x + w;
+    }
+    for (const b of placedBoxes) {
+      if (!(right + minGap <= b.left || left >= b.right + minGap)) {
+        return;
+      }
+    }
+    placedBoxes.push({ left, right });
+    out.push(`<text x="${x.toFixed(1)}" y="${padT - 11}" text-anchor="${anchor}" fill="${buildColor}" class="ef-build-lbl">${esc(s.text)}</text>`);
+  };
+
+  tryPlace(deploySlots[deploySlots.length - 1]);
+  if (deploySlots.length > 1) tryPlace(deploySlots[0]);
+  for (let k = deploySlots.length - 2; k >= 1; k -= 1) {
+    tryPlace(deploySlots[k]);
+  }
+  return out;
+}
+
 function svgDualBar(pctTasks, pctCost, colTasks, colCost) {
   const wt = Math.max(pctTasks > 0 ? 1.5 : 0, Math.min(100, Number(pctTasks) || 0));
   const wc = Math.max(pctCost > 0 ? 1.5 : 0, Math.min(100, Number(pctCost) || 0));
@@ -107,11 +222,7 @@ function renderTimelineChart(series, step, lang, light) {
   }
 
   const bars = [];
-  const xLabels = [];
   const yieldPts = [];
-  const buildLines = [];
-  const maxLabels = 12;
-  const labelEvery = Math.max(1, Math.ceil(series.length / maxLabels));
 
   series.forEach((b, i) => {
     const cx = padL + i * stepX + stepX / 2;
@@ -132,21 +243,16 @@ function renderTimelineChart(series, step, lang, light) {
         acc += cnt;
       }
     }
-    if (i % labelEvery === 0 || i === series.length - 1) {
-      xLabels.push(`<text x="${cx.toFixed(1)}" y="${padT + plotH + 16}" text-anchor="middle" class="ef-axis-lbl">${esc(b.label)}</text>`);
-    }
     if (b.yield_pct !== null && b.yield_pct !== undefined) {
       const py = padT + plotH - (Math.max(0, Math.min(100, Number(b.yield_pct))) / 100) * plotH;
       yieldPts.push({ i, cx, py, yld: Number(b.yield_pct) });
     }
-    if (Array.isArray(b.builds_deployed) && b.builds_deployed.length > 0) {
-      const shortIds = b.builds_deployed.map((m) => String(m.build_id || "").slice(0, 8)).filter(Boolean);
-      buildLines.push(`<line x1="${cx.toFixed(1)}" x2="${cx.toFixed(1)}" y1="${padT - 8}" y2="${padT + plotH}" stroke="${cols.build}" stroke-width="1.3" stroke-dasharray="3 3"/>`);
-      if (shortIds.length) {
-        buildLines.push(`<text x="${cx.toFixed(1)}" y="${padT - 11}" text-anchor="middle" fill="${cols.build}" class="ef-build-lbl">${esc(shortIds[0])}</text>`);
-      }
-    }
   });
+
+  const buildLines = renderDeployMarkers(series, padL, plotW, padT, plotH, cols.build);
+  const xLabels = selectNonOverlappingXLabels(series, padL, plotW, 64, 14, 10).map(
+    (p) => `<text x="${p.x.toFixed(1)}" y="${padT + plotH + 16}" text-anchor="${p.anchor}" class="ef-axis-lbl">${esc(series[p.i].label)}</text>`,
+  );
 
   // Ligne de rendement utile reliant uniquement les creneaux non vides
   let pathD = "";
@@ -164,20 +270,21 @@ function renderTimelineChart(series, step, lang, light) {
     : step === "month"
       ? (lang === "en" ? "Monthly" : "Mensuel")
       : (lang === "en" ? "Daily" : "Quotidien");
+  const en = lang === "en";
 
   return `<section class="ef-card">
     <div class="ef-card-head">
       <div>
-        <h3 class="ua-section-title">${lang === "en" ? `Activity by class & useful yield (${stepLabel})` : `Activité par classe et rendement utile (${stepLabel})`}</h3>
-        <div class="ef-readout mono" id="efTimelineReadout">${lang === "en" ? "Hover a slot for details" : "Survolez un créneau pour le détail"}</div>
+        <h3 class="ua-section-title">${en ? `Activity by class & useful yield (${stepLabel})` : `Activité par classe et rendement utile (${stepLabel})`}</h3>
+        <div class="ef-readout mono" id="efTimelineReadout">${en ? "Hover a slot for details" : "Survolez un créneau pour le détail"}</div>
       </div>
       <div class="ef-legend">
-        <span class="ef-leg">${svgDot(cols.S, 8)}Classe S</span>
-        <span class="ef-leg">${svgDot(cols.A, 8)}Classe A</span>
-        <span class="ef-leg">${svgDot(cols.B, 8)}Classe B</span>
-        <span class="ef-leg">${svgDot(cols.C, 8)}Classe C</span>
-        <span class="ef-leg">${svgDot(cols.ok, 8)}${lang === "en" ? "Useful yield %" : "Rendement utile %"}</span>
-        <span class="ef-leg">${svgDot(cols.build, 8)}${lang === "en" ? "Build deploy" : "Déploiement"}</span>
+        ${renderLegendItem(cols.S, en ? "Class S" : "Classe S", en ? "Class S (top models)" : "Classe S (modèles les plus puissants)", en ? "Reserved for critical or complex work, or retries after failure. Highest cost per task." : "Modèles les plus puissants et les plus coûteux, réservés aux tâches critiques, complexes ou aux reprises après échec.")}
+        ${renderLegendItem(cols.A, en ? "Class A" : "Classe A", en ? "Class A (default models)" : "Classe A (modèles par défaut)", en ? "Recommended default for development, bug fixes and standard reviews. Best balance of quality and cost." : "Modèles principaux recommandés par défaut pour le développement, les corrections et les revues courantes. Meilleur équilibre qualité et coût.")}
+        ${renderLegendItem(cols.B, en ? "Class B" : "Classe B", en ? "Class B (fast models)" : "Classe B (modèles rapides)", en ? "Lightweight models for simple tasks, repetitive batches and pre-checks." : "Modèles rapides et légers pour les tâches simples, les lots répétitifs et les pré-vérifications.")}
+        ${renderLegendItem(cols.C, en ? "Class C" : "Classe C", en ? "Class C (economy models)" : "Classe C (modèles très économiques)", en ? "Ultra-light models for quick, basic checks." : "Modèles très économiques réservés aux vérifications rapides et opérations basiques.")}
+        ${renderLegendItem(cols.ok, en ? "Useful yield %" : "Rendement utile %", en ? "Useful yield" : "Rendement utile", en ? "Share of finished tasks that delivered a usable result instead of failing or being cancelled. Running tasks are excluded until finished." : "Part des tâches terminées qui ont livré un résultat exploitable, par opposition aux tâches en échec ou annulées. Les tâches encore en cours ne sont pas comptées tant qu'elles ne sont pas finies.")}
+        ${renderLegendItem(cols.build, en ? "Build deploy" : "Déploiement", en ? "Bridget deployment" : "Mise en production Bridget", en ? "Vertical dashed line marking a new Bridget release so you can compare yield right before and after. Hover any slot to list all builds deployed there." : "Trait vertical indiquant la mise en production d'une nouvelle version de Bridget. Permet de voir si une livraison a amélioré ou dégradé le rendement juste après. Survolez un créneau pour lister tous les builds posés.")}
       </div>
     </div>
     <svg id="efTimelineSvg" class="ef-svg-main" viewBox="0 0 ${W} ${H}" role="img" aria-label="Activité et rendement">
@@ -196,17 +303,18 @@ function renderTimelineChart(series, step, lang, light) {
 function renderBurnChart(series, lang, light) {
   const cols = classColors(light);
   const W = 440;
-  const H = 188;
+  const H = 194;
   const padL = 44;
-  const padR = 10;
+  const padR = 36;
   const padT = 14;
   const padB = 26;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
+  const en = lang === "en";
 
   if (!series || !series.length) {
     lastBurnChartState = null;
-    return `<div class="ua-muted-box">${lang === "en" ? "No API cost samples in this window." : "Aucun échantillon de coût API sur cette fenêtre."}</div>`;
+    return `<div class="ua-muted-box">${en ? "No API cost samples in this window." : "Aucun échantillon de coût API sur cette fenêtre."}</div>`;
   }
 
   const maxUsd = Math.max(1, ...series.map((b) => Number(b.api_usd) || 0));
@@ -220,10 +328,13 @@ function renderBurnChart(series, lang, light) {
     grid.push(`<line x1="${padL}" x2="${padL + plotW}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" class="ef-grid-line"/>`);
     grid.push(`<text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" class="ef-axis-lbl">${lbl}</text>`);
   }
+  for (const pct of [0, 50, 100]) {
+    const y = padT + plotH - (pct / 100) * plotH;
+    grid.push(`<text x="${padL + plotW + 5}" y="${(y + 3).toFixed(1)}" text-anchor="start" class="ef-axis-ok">${pct}%</text>`);
+  }
 
   const bars = [];
-  const xLabels = [];
-  const labelEvery = Math.max(1, Math.ceil(series.length / 7));
+  const yieldPts = [];
   series.forEach((b, i) => {
     const cx = padL + i * stepX + stepX / 2;
     const x = cx - barW / 2;
@@ -233,28 +344,45 @@ function renderBurnChart(series, lang, light) {
     const uh = (u / maxUsd) * plotH;
     const wh = (w / maxUsd) * plotH;
     if (u > 0) {
-      bars.push(`<rect x="${x.toFixed(1)}" y="${(padT + plotH - uh).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, uh).toFixed(1)}" rx="1.2" fill="${cols.A}" fill-opacity="0.88"/>`);
+      bars.push(`<rect x="${x.toFixed(1)}" y="${(padT + plotH - uh).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, uh).toFixed(1)}" rx="1.2" fill="${cols.A}" fill-opacity="0.82"/>`);
     }
     if (w > 0) {
-      bars.push(`<rect x="${x.toFixed(1)}" y="${(padT + plotH - uh - wh).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.5, wh).toFixed(1)}" rx="1.2" fill="${cols.waste}" fill-opacity="0.92"/>`);
+      bars.push(`<rect x="${x.toFixed(1)}" y="${(padT + plotH - uh - wh).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.5, wh).toFixed(1)}" rx="1.2" fill="${cols.waste}" fill-opacity="0.90"/>`);
     }
-    if (i % labelEvery === 0 || i === series.length - 1) {
-      xLabels.push(`<text x="${cx.toFixed(1)}" y="${padT + plotH + 15}" text-anchor="middle" class="ef-axis-lbl">${esc(b.label)}</text>`);
+    if (b.yield_pct !== null && b.yield_pct !== undefined) {
+      const py = padT + plotH - (Math.max(0, Math.min(100, Number(b.yield_pct))) / 100) * plotH;
+      yieldPts.push({ cx, py });
     }
   });
+
+  let yieldPath = "";
+  const yieldDots = [];
+  yieldPts.forEach((pt, idx) => {
+    yieldPath += `${idx === 0 ? "M" : "L"}${pt.cx.toFixed(1)},${pt.py.toFixed(1)} `;
+    if (series.length <= 48) {
+      yieldDots.push(`<circle cx="${pt.cx.toFixed(1)}" cy="${pt.py.toFixed(1)}" r="2.2" class="ef-yield-dot" stroke="${cols.ok}"/>`);
+    }
+  });
+
+  const xLabels = selectNonOverlappingXLabels(series, padL, plotW, 56, 10, 6).map(
+    (p) => `<text x="${p.x.toFixed(1)}" y="${padT + plotH + 15}" text-anchor="${p.anchor}" class="ef-axis-lbl">${esc(series[p.i].label)}</text>`,
+  );
 
   lastBurnChartState = { series, W, padL, plotW, lang };
   return `<div>
     <div class="ef-subhead">
-      <span class="ef-readout mono" id="efBurnReadout">${lang === "en" ? "Hover a bar for API value & waste" : "Survolez une barre pour la valeur API et le gaspillage"}</span>
+      <span class="ef-readout mono" id="efBurnReadout">${en ? "Hover a bar for API value, waste & yield" : "Survolez une barre pour la dépense, le gaspillage et le rendement"}</span>
       <span class="ef-legend">
-        <span class="ef-leg">${svgDot(cols.A, 7)}${lang === "en" ? "Useful" : "Utile"}</span>
-        <span class="ef-leg">${svgDot(cols.waste, 7)}${lang === "en" ? "Wasted" : "Gaspillé"}</span>
+        ${renderLegendItem(cols.A, en ? "Useful" : "Utile", en ? "Useful spend" : "Dépense utile", en ? "Estimated API value of tasks that completed with a usable result, including tasks covered by your subscriptions." : "Valeur API estimée des tâches terminées avec un résultat exploitable (y compris lorsqu'elles sont absorbées par tes abonnements).", 7)}
+        ${renderLegendItem(cols.waste, en ? "Wasted" : "Gaspillé", en ? "Wasted spend" : "Dépense gaspillée", en ? "Estimated API value of tasks that failed or were cancelled without delivering a result (errors, quota hits, timeouts or cancellations)." : "Valeur API estimée des tâches terminées en échec ou annulées sans livrer de résultat. Elle mesure ce qui a été dépensé pour rien (erreurs, limites atteintes, délais dépassés ou annulations).", 7)}
+        ${renderLegendItem(cols.ok, en ? "Useful yield %" : "Rendement utile %", en ? "Profitability of burn" : "Rentabilité de la consommation", en ? "Share of finished tasks that succeeded in the same slot. Lets you tell a fast, productive burst (high line) from wasted spin (low line)." : "Part des tâches terminées qui ont réussi sur ce même créneau. Permet de voir tout de suite si une consommation rapide a été rentable (courbe haute) ou si elle a tourné à vide (courbe basse).", 7)}
       </span>
     </div>
-    <svg id="efBurnSvg" class="ef-svg-sub" viewBox="0 0 ${W} ${H}" role="img" aria-label="Burn rate API">
+    <svg id="efBurnSvg" class="ef-svg-sub" viewBox="0 0 ${W} ${H}" role="img" aria-label="Burn rate API et rendement utile">
       ${grid.join("")}
       ${bars.join("")}
+      ${yieldPath ? `<path d="${yieldPath}" fill="none" stroke="${cols.ok}" stroke-width="1.8"/>` : ""}
+      ${yieldDots.join("")}
       ${xLabels.join("")}
       <line id="efBurnCross" x1="${padL}" x2="${padL}" y1="${padT}" y2="${padT + plotH}" class="ef-crosshair" visibility="hidden"/>
       <rect id="efBurnHitbox" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" class="ef-hitbox"/>
@@ -572,7 +700,7 @@ export function renderEfficiencyCockpitPanel({
     <div class="ef-two-col">
       <section class="ef-card">
         <div class="ef-card-head">
-          <h3 class="ua-section-title">${lang === "en" ? "Burn rate (API value & quota %)" : "Burn rate (valeur API & % quotas)"}</h3>
+          <h3 class="ua-section-title">${lang === "en" ? "Burn rate (API value, waste & useful yield)" : "Burn rate (valeur API, gaspillage & rendement utile)"}</h3>
           <span class="ef-muted">${esc(qCovTxt)}</span>
         </div>
         ${burnChartHtml}
@@ -583,8 +711,8 @@ export function renderEfficiencyCockpitPanel({
         <div class="ef-card-head">
           <h3 class="ua-section-title">${lang === "en" ? "Class discipline & routing matrix" : "Discipline des classes et matrice de routage"}</h3>
           <span class="ef-legend">
-            <span class="ef-leg">${svgDot(cols.A, 7)}% tâches</span>
-            <span class="ef-leg">${svgDot(cols.S, 7)}% coût API</span>
+            ${renderLegendItem(cols.A, lang === "en" ? "% tasks" : "% tâches", lang === "en" ? "Share of tasks" : "Part des tâches", lang === "en" ? "Percentage of all tasks in this window handled by this model class." : "Pourcentage du nombre total de tâches confiées à cette classe sur la période.", 7)}
+            ${renderLegendItem(cols.S, lang === "en" ? "% API cost" : "% coût API", lang === "en" ? "Share of API cost" : "Part du coût API", lang === "en" ? "Percentage of estimated API spend absorbed by this class. If much higher than the task share, this class weighs heavily on budget." : "Pourcentage de la dépense API estimée absorbée par cette classe. Si cette barre dépasse nettement celle des tâches, cette classe pèse lourd dans le budget.", 7)}
           </span>
         </div>
         <div class="ef-cls-list">${classBarsHtml}</div>
@@ -722,7 +850,8 @@ export function wireEfficiencyCockpitHandlers(root, ctx) {
         cross.setAttribute("x1", cx.toFixed(1));
         cross.setAttribute("x2", cx.toFixed(1));
         cross.setAttribute("visibility", "visible");
-        out.textContent = `${b.label} : ${fmtUsd(b.api_usd, st.lang)} total · ${fmtUsd(b.wasted_usd, st.lang)} gaspillé`;
+        const yTxt = b.yield_pct !== null && b.yield_pct !== undefined ? `${Number(b.yield_pct).toFixed(0)} % utile` : "0 terminée";
+        out.textContent = `${b.label} : ${fmtUsd(b.api_usd, st.lang)} total · ${fmtUsd(b.wasted_usd, st.lang)} gaspillé · ${yTxt}`;
       };
       hit.onpointerleave = () => {
         cross.setAttribute("visibility", "hidden");
