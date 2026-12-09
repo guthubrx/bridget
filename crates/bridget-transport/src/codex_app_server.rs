@@ -20,7 +20,7 @@ use bridget_core::{BridgetMessage, MessageIntent, MessageOrigin};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -521,7 +521,7 @@ impl CodexAppServerTransport {
                 .stdout
                 .take()
                 .ok_or_else(|| TransportError::Io("stdout Codex absent".to_string()))?;
-            (Box::new(BufReader::new(stdout).lines()), Box::new(stdin))
+            (Box::new(crate::bounded_lines::BoundedLines::new(stdout)), Box::new(stdin))
         };
         let writer: Writer = Arc::new(Mutex::new(Some(output)));
         let waiters = Arc::new(Mutex::new(HashMap::new()));

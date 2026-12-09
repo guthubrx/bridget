@@ -13,7 +13,7 @@ use bridget_core::{BridgetMessage, MessageIntent, MessageOrigin};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1562,7 +1562,7 @@ fn spawn_reader(
         // autonome pour les consommateurs de replay.
         let mut tool_memory = HashMap::<String, ToolCallMemory>::new();
         let mut tool_memory_message = None;
-        for line in BufReader::new(stdout).lines() {
+        for line in crate::bounded_lines::BoundedLines::new(stdout) {
             let Ok(line) = line else {
                 break;
             };

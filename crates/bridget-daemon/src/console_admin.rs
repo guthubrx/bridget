@@ -223,19 +223,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn wait_child_bounded(mut child: Child, timeout_secs: u64) -> Result<std::process::Output, String> {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            return child.wait_with_output().map_err(|e| e.to_string());
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("délai dépassé".into());
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
+fn wait_child_bounded(child: Child, timeout_secs: u64) -> Result<std::process::Output, String> {
+    crate::accounts_connect::wait_child_output_bounded(child, None, timeout_secs)
+        .map_err(|e| e.to_string())
 }
 
 fn local_machine_name() -> String {

@@ -102,6 +102,8 @@ pub(crate) struct ConsoleState {
     expected_host: String,
     expected_origin: String,
     trusted_sso_origin: Option<String>,
+    sso_proxy_secret: Option<String>,
+    sso_allowed_users: Vec<String>,
     cookie_name: String,
     launch_token: Arc<Mutex<Option<String>>>,
     session_id: String,
@@ -155,6 +157,20 @@ impl ConsoleState {
     #[cfg(test)]
     pub(crate) fn with_trusted_sso_origin(mut self, origin: impl Into<String>) -> Self {
         self.trusted_sso_origin = Some(origin.into());
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn with_sso_guard(
+        mut self,
+        secret: Option<String>,
+        allowed_users: Vec<String>,
+    ) -> Self {
+        self.sso_proxy_secret = secret;
+        self.sso_allowed_users = allowed_users
+            .into_iter()
+            .map(|u| u.trim().to_ascii_lowercase())
+            .filter(|u| !u.is_empty())
+            .collect();
         self
     }
     #[cfg(test)]
@@ -481,19 +497,70 @@ fn validate_trusted_sso_origin(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn valid_sso_header_value(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || !trimmed.bytes().all(|b| b >= 0x20 && b != 0x7f)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 fn is_sso_authenticated(headers: &HeaderMap, state: &ConsoleState) -> bool {
     if state.trusted_sso_origin.is_none() {
         return false;
     }
-    let has_user = headers
+    if let Some(expected_secret) = state.sso_proxy_secret.as_deref() {
+        let Some(provided) = headers
+            .get("x-bridget-sso-secret")
+            .and_then(|v| v.to_str().ok())
+            .and_then(valid_sso_header_value)
+        else {
+            return false;
+        };
+        if !constant_time_eq_bytes(provided.as_bytes(), expected_secret.as_bytes()) {
+            return false;
+        }
+    }
+    let Some(user) = headers
         .get("x-authenticated-user")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_sub = headers
+        .and_then(valid_sso_header_value)
+    else {
+        return false;
+    };
+    let Some(sub) = headers
         .get("x-authenticated-sub")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| !s.trim().is_empty());
-    has_user && has_sub
+        .and_then(valid_sso_header_value)
+    else {
+        return false;
+    };
+    if !state.sso_allowed_users.is_empty() {
+        let u_low = user.to_ascii_lowercase();
+        let s_low = sub.to_ascii_lowercase();
+        if !state
+            .sso_allowed_users
+            .iter()
+            .any(|allowed| allowed == &u_low || allowed == &s_low)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn session_cookie_header(state: &ConsoleState) -> Option<HeaderValue> {
@@ -1988,6 +2055,8 @@ pub(crate) fn new_console_state(
         expected_host: format!("127.0.0.1:{port}"),
         expected_origin: format!("http://127.0.0.1:{port}"),
         trusted_sso_origin: None,
+        sso_proxy_secret: None,
+        sso_allowed_users: Vec::new(),
         cookie_name: format!("bridget_console_sid_{port}"),
         launch_token: Arc::new(Mutex::new(Some(launch_token))),
         session_id: uuid::Uuid::new_v4().simple().to_string(),
@@ -2199,6 +2268,19 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
             SESSION_TTL,
         );
         state.trusted_sso_origin = validated_sso;
+        state.sso_proxy_secret = std::env::var("BRIDGET_CONSOLE_SSO_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        state.sso_allowed_users = std::env::var("BRIDGET_CONSOLE_SSO_ALLOWED_USERS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|u| u.trim().to_ascii_lowercase())
+                    .filter(|u| !u.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         if let Some(saved) = persistent_session {
             state.session_id = saved.session_id;
             state.client_token = saved.client_token;

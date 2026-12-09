@@ -5,6 +5,7 @@
 pub mod acp;
 pub mod act_kind;
 pub mod agent_tracking;
+pub mod bounded_lines;
 pub mod claude_provider_session;
 pub mod claude_stream_json;
 pub mod codex_app_server;

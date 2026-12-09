@@ -24,7 +24,7 @@ use bridget_core::{BridgetMessage, MessageIntent, MessageOrigin};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
@@ -1110,21 +1110,22 @@ fn bootstrap_resume_in_reader(
     session_store: &SessionStoreHandle,
 ) -> (ChildStdout, Vec<String>) {
     let mut reader = BufReader::new(stdout);
-    let mut first_line = String::new();
-    let read = reader.read_line(&mut first_line);
+    let read = crate::bounded_lines::read_bounded_line(
+        &mut reader,
+        crate::bounded_lines::MAX_TRANSPORT_LINE_BYTES,
+    );
     let attempted_id = bootstrap.attempted_id.clone();
 
     match read {
-        Ok(0) => relaunch_after_resume_failure(
+        Ok(None) => relaunch_after_resume_failure(
             bootstrap,
             events,
             session_store,
             format!(
-                "reprise Claude impossible: conversation introuvable pour l'identifiant {attempted_id} — démarrage d'une session neuve (stdout vide après --resume)"
+                "reprise Claude impossible: conversation introuvable pour l'identifiant {attempted_id} - démarrage d'une session neuve (stdout vide après --resume)"
             ),
         ),
-        Ok(_) => {
-            let trimmed = first_line.trim_end_matches(['\r', '\n']).to_string();
+        Ok(Some(trimmed)) => {
             if let Ok(value) = serde_json::from_str::<Value>(&trimmed) {
                 if let Some(failure) = classify_resume_failure(&value, &attempted_id) {
                     return relaunch_after_resume_failure(
@@ -1713,7 +1714,7 @@ fn spawn_reader(
         let lines = prefetch
             .into_iter()
             .map(Ok)
-            .chain(BufReader::new(stdout).lines());
+            .chain(crate::bounded_lines::BoundedLines::new(stdout));
         let mut provider_session = None;
         let mut pending_writes = std::collections::HashMap::new();
         let observation_cwd = std::env::current_dir().ok();

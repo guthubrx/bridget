@@ -2475,3 +2475,37 @@ async fn spec512_efficiency_cockpit_routes_steps_and_simulator() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lot3_sso_guard_enforces_optional_proxy_secret_and_allowlist() {
+    let base = new_console_state(
+        4747,
+        "tok".into(),
+        None,
+        None,
+        PathBuf::from("/tmp/ui-prefs.json"),
+        SESSION_TTL,
+    )
+    .with_trusted_sso_origin("https://bridget.cartae.app");
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-authenticated-user", HeaderValue::from_static("moi@cartae.app"));
+    headers.insert("x-authenticated-sub", HeaderValue::from_static("sub-1"));
+
+    assert!(is_sso_authenticated(&headers, &base));
+
+    let guarded = base
+        .clone()
+        .with_sso_guard(Some("proxy-secret-42".into()), vec!["moi@cartae.app".into()]);
+    assert!(!is_sso_authenticated(&headers, &guarded));
+
+    headers.insert("x-bridget-sso-secret", HeaderValue::from_static("wrong-secret"));
+    assert!(!is_sso_authenticated(&headers, &guarded));
+
+    headers.insert("x-bridget-sso-secret", HeaderValue::from_static("proxy-secret-42"));
+    assert!(is_sso_authenticated(&headers, &guarded));
+
+    headers.insert("x-authenticated-user", HeaderValue::from_static("intrus@example.com"));
+    headers.insert("x-authenticated-sub", HeaderValue::from_static("sub-intrus"));
+    assert!(!is_sso_authenticated(&headers, &guarded));
+}
