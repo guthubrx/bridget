@@ -1668,25 +1668,41 @@ html[data-theme="light"] .utraj-sw-other-0 { background: #5b6575; } html[data-th
 .ef-tip-pop span { display: block; color: var(--muted); font-weight: 400; }
 .ef-leg-help:hover .ef-tip-pop, .ef-leg-help:focus .ef-tip-pop, .ef-leg-help:focus-visible .ef-tip-pop { display: block; }
 @media (max-width: 900px) { .ef-tip-pop { left: 0; right: auto; } }
-.ef-svg-main {
-  display: block;
-  width: 100%;
-  height: auto;
-  max-height: 250px;
-}
-.ef-svg-sub {
-  display: block;
-  width: 100%;
-  height: auto;
-  max-height: 205px;
-}
+.ef-svg-main { display: block; width: 100%; height: auto; max-height: 250px; }
+.ef-svg-sub { display: block; width: 100%; height: auto; max-height: 205px; }
+.ef-svg-mirror { display: block; width: 100%; height: auto; max-height: 310px; }
+.ef-mirror-ctrls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ef-mirror-legend { margin-bottom: 6px; }
+.ef-chart-stage { position: relative; }
 .ef-grid-line { stroke: var(--border); stroke-width: 1; }
+.ef-zero-line { stroke: var(--muted); stroke-width: 1.3; stroke-opacity: 0.65; }
 .ef-axis-lbl { font-size: 10px; fill: var(--muted); }
-.ef-axis-ok { font-size: 10px; fill: var(--ok, #4ade80); }
+.ef-axis-unit { font-size: 9.5px; fill: var(--muted); font-weight: 600; }
+.ef-axis-ok { font-size: 10px; fill: var(--ok, #4ade80); font-weight: 600; }
+.ef-axis-cost { font-size: 9.5px; fill: var(--warn, #d97706); font-weight: 600; }
 .ef-build-lbl { font-size: 9px; font-weight: 600; }
 .ef-yield-dot { fill: var(--surface); stroke-width: 1.8; }
-.ef-crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.ef-crosshair { stroke: var(--text); stroke-width: 1; stroke-dasharray: 3 3; stroke-opacity: 0.5; pointer-events: none; }
 .ef-hitbox { cursor: crosshair; }
+.ef-hover-pop { display: none; position: absolute; top: 8px; z-index: 35; width: 292px; max-width: min(292px, 82vw); padding: 10px 12px; border-radius: 9px; border: 1px solid var(--tooltip-border, var(--border)); background: var(--tooltip-bg, var(--surface)); color: var(--text); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24); pointer-events: none; font-size: 11.5px; }
+.ef-hover-pop.is-visible { display: block; }
+.ef-hover-pop.ef-hp-left { left: 52px; right: auto; }
+.ef-hover-pop.ef-hp-right { right: 50px; left: auto; }
+.ef-hp-head { display: flex; justify-content: space-between; align-items: baseline; font-weight: 650; margin-bottom: 5px; font-size: 12px; }
+.ef-hp-ok { color: var(--ok, #4ade80); }
+.ef-hp-warn { color: var(--warn, #f59e0b); }
+.ef-hp-bad { color: var(--err, #ef4444); }
+.ef-hp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; padding: 6px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.ef-hp-k { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif; font-size: 10.5px; display: block; }
+.ef-hp-diags { margin-top: 7px; display: flex; flex-direction: column; gap: 4px; }
+.ef-hp-diag { display: flex; align-items: flex-start; gap: 6px; font-size: 11px; line-height: 1.35; }
+.ef-hp-nominal { color: var(--ok, #4ade80); font-size: 11px; }
+.ef-diag-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); }
+.ef-diag-lbl { font-size: 11px; color: var(--muted); font-weight: 550; margin-right: 2px; }
+.ef-diag-pill { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); background: var(--sub, var(--surface)); color: var(--text); border-radius: 99px; padding: 3px 9px; font-size: 11px; cursor: pointer; }
+.ef-diag-pill:hover { border-color: var(--muted); }
+.ef-diag-pill.active { border-color: var(--accent, #4f7cff); background: var(--accent-soft, rgba(79, 124, 255, 0.14)); color: var(--accent, #4f7cff); font-weight: 600; }
+.ef-diag-cnt { font-size: 10.5px; opacity: 0.8; }
 .ef-two-col {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

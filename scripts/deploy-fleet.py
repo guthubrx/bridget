@@ -28,6 +28,8 @@ import shlex
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 from typing import Any
 
 
@@ -44,6 +46,9 @@ SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._@-]+$")
 INSTALL_ROOT_REL = ".local/lib/bridget-communication"
 ACTIVE_LINK_REL = ".local/bin/bridget"
 CACHE_DIR_REL = ".cache/bridget-core"
+MACOS_APP_DIR_REL = "Applications"
+MACOS_APP_NAME = "Bridget.app"
+MACOS_APP_EXEC_REL = "Applications/Bridget.app/Contents/MacOS/bridget"
 
 
 def validate_build_name(build_name: str) -> str:
@@ -196,12 +201,15 @@ class HostRunner:
         )
 
     def copy_binary(self, local_src: Path, remote_dest: str) -> None:
+        self.copy_file(local_src, remote_dest, mode=0o700)
+
+    def copy_file(self, local_src: Path, remote_dest: str, mode: int = 0o600) -> None:
         if self.is_local:
             dest_path = Path(os.path.expanduser(remote_dest))
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest_path.with_name(dest_path.name + ".tmp")
             tmp.write_bytes(local_src.read_bytes())
-            os.chmod(tmp, 0o700)
+            os.chmod(tmp, mode)
             os.replace(tmp, dest_path)
             return
         parent = os.path.dirname(remote_dest)
@@ -225,12 +233,13 @@ class HostRunner:
         )
         if scp.returncode != 0:
             raise RuntimeError(f"scp échoué vers {self.machine_id}: {scp.stderr.strip()}")
+        oct_mode = format(mode, "o")
         finalize = self.run(
-            f"chmod 700 {shlex.quote(remote_dest + '.tmp')} && mv -f {shlex.quote(remote_dest + '.tmp')} {shlex.quote(remote_dest)}"
+            f"chmod {oct_mode} {shlex.quote(remote_dest + '.tmp')} && mv -f {shlex.quote(remote_dest + '.tmp')} {shlex.quote(remote_dest)}"
         )
         if finalize.returncode != 0:
             raise RuntimeError(
-                f"finalisation binaire échouée sur {self.machine_id}: {finalize.stderr.strip()}"
+                f"finalisation fichier échouée sur {self.machine_id}: {finalize.stderr.strip()}"
             )
 
 
@@ -249,7 +258,7 @@ if [ -f "$HOME/.cache/bridget-core/update-host.json" ]; then
   HOST_CFG=$(cat "$HOME/.cache/bridget-core/update-host.json")
 fi
 python3 - "$OS" "$ARCH" "$HOME_DIR" "$ACTIVE" "$HOST_CFG" <<'PY'
-import json, sys
+import json, os, plistlib, sys
 os_name, arch, home_dir, active, cfg_raw = sys.argv[1:6]
 cfg = {}
 if cfg_raw.strip():
@@ -257,11 +266,30 @@ if cfg_raw.strip():
         cfg = json.loads(cfg_raw)
     except Exception:
         cfg = {}
+app_build_name = None
+if os_name == "Darwin":
+    plist_path = os.path.join(home_dir, "Applications", "Bridget.app", "Contents", "Info.plist")
+    if os.path.isfile(plist_path):
+        try:
+            with open(plist_path, "rb") as pf:
+                plist_data = plistlib.load(pf)
+            raw_bn = plist_data.get("BridgetBuildName")
+            if isinstance(raw_bn, str) and raw_bn.strip():
+                app_build_name = raw_bn.strip()
+        except Exception:
+            app_build_name = None
+prev_archive = active or None
+if os_name == "Darwin" and app_build_name and (not prev_archive or "/bridget-communication/" not in prev_archive):
+    cand = os.path.join(home_dir, ".local", "lib", "bridget-communication", app_build_name, "bin", "bridget")
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        prev_archive = cand
 print(json.dumps({
     "os": os_name,
     "arch": arch,
     "home": home_dir,
     "active_binary": active or None,
+    "app_build_name": app_build_name,
+    "previous_archive_binary": prev_archive,
     "update_host": cfg,
 }))
 PY
@@ -334,6 +362,10 @@ def build_activation_script(
     preserve_existing_rollback: bool,
     is_master: bool,
     drain_timeout_secs: int = 10,
+    macos_app_tar_remote: str | None = None,
+    macos_app_exec: str | None = None,
+    build_name: str | None = None,
+    expected_bin_sha: str | None = None,
 ) -> str:
     """Construit le script distant atomique d'activation sous flock, avec Gate natif et rollback auto."""
     validated_services = [validate_service_name(svc) for svc in services]
@@ -348,17 +380,24 @@ def build_activation_script(
         "preserve_existing_rollback": bool(preserve_existing_rollback),
         "is_master": bool(is_master),
         "drain_timeout_secs": max(0, int(drain_timeout_secs)),
+        "macos_app_tar_remote": macos_app_tar_remote,
+        "macos_app_exec": macos_app_exec,
+        "build_name": build_name,
+        "expected_bin_sha": expected_bin_sha,
     }
     payload_json = json.dumps(payload, ensure_ascii=False)
     return f"""set -e
 python3 - <<'PY'
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import uuid
 
@@ -372,6 +411,10 @@ rollback_target = cfg["rollback_target"]
 preserve_existing_rollback = cfg["preserve_existing_rollback"]
 is_master = cfg["is_master"]
 drain_timeout = cfg["drain_timeout_secs"]
+macos_app_tar_remote = cfg.get("macos_app_tar_remote")
+macos_app_exec = cfg.get("macos_app_exec")
+build_name = cfg.get("build_name")
+expected_bin_sha = cfg.get("expected_bin_sha")
 
 home = Path.home()
 cache = home / ".cache" / "bridget-core"
@@ -382,10 +425,21 @@ state_path = cache / "update-host-state.json"
 link_path = home / ".local" / "bin" / "bridget"
 link_path.parent.mkdir(parents=True, exist_ok=True)
 uid_num = os.getuid()
+use_macos_app = bool(os_name == "Darwin" and macos_app_tar_remote and macos_app_exec)
+apps_dir = home / "Applications"
+app_bundle_path = apps_dir / "Bridget.app"
 
 
 def run_cmd(cmd, timeout=20):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def sha256_path(path_obj):
+    h = hashlib.sha256()
+    with open(path_obj, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def switch_symlink(target):
@@ -398,9 +452,18 @@ def switch_symlink(target):
             tmp_link.unlink(missing_ok=True)
 
 
+def linux_services_with_optional_console():
+    svcs = list(services)
+    console_unit = home / ".config" / "systemd" / "user" / "bridget-console.service"
+    if console_unit.is_file() and "bridget-console.service" not in svcs:
+        svcs.append("bridget-console.service")
+    return svcs
+
+
 def restart_services():
     if os_name == "Linux":
-        cmd = ["systemctl", "--user", "restart", *services, "bridget-updates.service"]
+        svcs = linux_services_with_optional_console()
+        cmd = ["systemctl", "--user", "restart", *svcs, "bridget-updates.service"]
         res = run_cmd(cmd, timeout=45)
         if res.returncode != 0:
             raise RuntimeError(f"systemctl restart echoue: {{(res.stderr or res.stdout).strip()}}")
@@ -422,7 +485,7 @@ def restart_services():
 def verify_services(expected_bin):
     verified = []
     if os_name == "Linux":
-        for svc in services:
+        for svc in linux_services_with_optional_console():
             state = ""
             pid = ""
             exe = "?"
@@ -445,6 +508,20 @@ def verify_services(expected_bin):
                 raise RuntimeError(f"EXE_MISMATCH:{{svc}}:{{exe}}")
             verified.append(f"{{svc}}:{{state}}:{{pid}}:{{exe}}")
     else:
+        if use_macos_app:
+            cs = run_cmd(["codesign", "--verify", "--deep", "--strict", str(app_bundle_path)], timeout=15)
+            if cs.returncode != 0:
+                raise RuntimeError(f"APP_CODESIGN_INVALID:{{(cs.stderr or cs.stdout).strip()}}")
+            if build_name:
+                with open(app_bundle_path / "Contents" / "Info.plist", "rb") as pf:
+                    plist_data = plistlib.load(pf)
+                actual_bn = plist_data.get("BridgetBuildName")
+                if actual_bn != build_name:
+                    raise RuntimeError(f"APP_BUILD_MISMATCH:{{actual_bn}}!={{build_name}}")
+            if expected_bin_sha:
+                actual_sha = sha256_path(expected_bin)
+                if actual_sha != expected_bin_sha:
+                    raise RuntimeError(f"APP_SHA_MISMATCH:{{actual_sha}}!={{expected_bin_sha}}")
         time.sleep(2)
         for svc in services:
             pid = ""
@@ -522,6 +599,9 @@ with os.fdopen(lock_fd, "r+") as lf:
         print(f"GATE:{{gate_reason}}")
 
     switched = False
+    swapped_app = False
+    prev_app_backup = None
+    stage_dir = None
     state_backed_up = False
     bak_path = Path(str(state_path) + ".bak")
     try:
@@ -542,18 +622,54 @@ with os.fdopen(lock_fd, "r+") as lf:
         os.replace(tmp_state, state_path)
         os.chmod(state_path, 0o600)
 
-        switch_symlink(remote_bin)
+        if use_macos_app:
+            apps_dir.mkdir(parents=True, exist_ok=True)
+            stage_dir = apps_dir / f".Bridget.stage.{{uuid.uuid4().hex}}"
+            stage_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            with tarfile.open(macos_app_tar_remote, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.name.startswith("/") or ".." in Path(member.name).parts:
+                        raise RuntimeError(f"TAR_UNSAFE_PATH:{{member.name}}")
+                tf.extractall(stage_dir)
+            staged_app = stage_dir / "Bridget.app"
+            if not (staged_app / "Contents" / "MacOS" / "bridget").is_file():
+                raise RuntimeError("STAGED_APP_MISSING_BINARY")
+            cs_pre = run_cmd(["codesign", "--verify", "--deep", "--strict", str(staged_app)], timeout=15)
+            if cs_pre.returncode != 0:
+                raise RuntimeError(f"STAGED_APP_CODESIGN_INVALID:{{(cs_pre.stderr or cs_pre.stdout).strip()}}")
+            if app_bundle_path.exists() or app_bundle_path.is_symlink():
+                prev_app_backup = apps_dir / f".Bridget.app.prev.{{uuid.uuid4().hex}}"
+                os.rename(app_bundle_path, prev_app_backup)
+            os.rename(staged_app, app_bundle_path)
+            swapped_app = True
+            switch_symlink(macos_app_exec)
+            active_expected_bin = macos_app_exec
+        else:
+            switch_symlink(remote_bin)
+            active_expected_bin = remote_bin
         switched = True
         restart_services()
-        verified = verify_services(remote_bin)
+        verified = verify_services(active_expected_bin)
         mode = os.stat(state_path).st_mode & 0o777
         if mode != 0o600:
             raise RuntimeError(f"BAD_PERMS:{{oct(mode)}}")
+        if prev_app_backup and prev_app_backup.exists():
+            shutil.rmtree(prev_app_backup, ignore_errors=True)
         for line in verified:
             print(f"VERIFY:{{line}}")
     except Exception as exc:
         print(f"ACTIVATION_ERROR:{{exc}}", file=sys.stderr)
-        if switched and previous_bin and previous_bin != remote_bin and os.access(previous_bin, os.X_OK):
+        if swapped_app:
+            try:
+                if app_bundle_path.exists():
+                    failed_app = apps_dir / f".Bridget.app.failed.{{uuid.uuid4().hex}}"
+                    os.rename(app_bundle_path, failed_app)
+                    shutil.rmtree(failed_app, ignore_errors=True)
+                if prev_app_backup and prev_app_backup.exists():
+                    os.rename(prev_app_backup, app_bundle_path)
+            except Exception as app_rb_exc:
+                print(f"APP_ROLLBACK_FAILED:{{app_rb_exc}}", file=sys.stderr)
+        if switched and previous_bin and os.access(previous_bin, os.X_OK):
             try:
                 switch_symlink(previous_bin)
                 if state_backed_up and bak_path.exists():
@@ -565,10 +681,45 @@ with os.fdopen(lock_fd, "r+") as lf:
                 print(f"ROLLBACK_FAILED:{{rb_exc}}", file=sys.stderr)
         sys.exit(21)
     finally:
+        if stage_dir and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if macos_app_tar_remote:
+            try:
+                Path(macos_app_tar_remote).unlink(missing_ok=True)
+            except OSError:
+                pass
         if gate_acquired and link_path.exists():
             run_cmd([str(link_path), "updates", "finish", gate_token], timeout=8)
 PY
 """
+
+
+def prepare_macos_app_bundle_tar(
+    macos_bin: Path,
+    build_name: str,
+    work_dir: Path,
+) -> tuple[Path, Path, str]:
+    """Construit, signe et emballe Bridget.app localement pour distribution sur tous les Mac."""
+    import importlib.util as _ilu_cs
+
+    sign_script = Path(__file__).resolve().parent / "macos_codesign.py"
+    spec = _ilu_cs.spec_from_file_location("bridget_macos_codesign", sign_script)
+    assert spec and spec.loader
+    cs_mod = _ilu_cs.module_from_spec(spec)
+    spec.loader.exec_module(cs_mod)
+
+    staged_app = work_dir / MACOS_APP_NAME
+    cs_mod.build_and_sign_macos_app_bundle(
+        macos_bin,
+        staged_app,
+        build_name=build_name,
+    )
+    signed_exec = staged_app / "Contents" / "MacOS" / "bridget"
+    signed_sha = sha256_file(signed_exec)
+    tar_path = work_dir / f"bridget-app-{build_name}.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        tf.add(staged_app, arcname=MACOS_APP_NAME)
+    return tar_path, signed_exec, signed_sha
 
 
 def deploy_one_host(
@@ -583,12 +734,14 @@ def deploy_one_host(
     dry_run: bool,
     keep_db_backups: int | None = 3,
     drain_timeout_secs: int = 10,
+    macos_app_tar: Path | None = None,
 ) -> dict[str, Any]:
     build_name = validate_build_name(build_name)
     home_dir = info["home"]
     os_name = info["os"]
     remote_bin = f"{home_dir}/{INSTALL_ROOT_REL}/{build_name}/bin/bridget"
     previous_bin = info.get("active_binary")
+    previous_archive_bin = info.get("previous_archive_binary") or previous_bin
     raw_services = list((info.get("update_host") or {}).get("services") or [])
     if os_name == "Linux":
         if not raw_services:
@@ -608,6 +761,8 @@ def deploy_one_host(
         "services": services,
         "backup_db": bool(is_master and backup_db),
     }
+    if os_name == "Darwin" and macos_app_tar is not None:
+        plan["macos_app_bundle"] = f"{home_dir}/{MACOS_APP_DIR_REL}/{MACOS_APP_NAME}"
     if dry_run:
         plan["status"] = "dry_run"
         return plan
@@ -700,7 +855,7 @@ PY
         )
 
     # 3. Qualification du rollback (jamais de faux rollback incompatible).
-    preserve_existing_rollback = bool(previous_bin and previous_bin == remote_bin)
+    preserve_existing_rollback = bool(previous_archive_bin and previous_archive_bin == remote_bin)
     if rollback_policy == "null":
         rollback_target = None
         preserve_existing_rollback = False
@@ -708,11 +863,19 @@ PY
         rollback_target = None
     else:
         rollback_target = (
-            previous_bin
-            if check_remote_rollback_compatible(runner, previous_bin, remote_bin)
+            previous_archive_bin
+            if check_remote_rollback_compatible(runner, previous_archive_bin, remote_bin)
             else None
         )
     plan["rollback"] = "preserved" if preserve_existing_rollback else rollback_target
+
+    # 3b. Transfert du bundle signe Bridget.app sur macOS pour stabiliser les permissions TCC.
+    macos_app_tar_remote = None
+    macos_app_exec = None
+    if os_name == "Darwin" and macos_app_tar is not None:
+        macos_app_tar_remote = f"{home_dir}/{CACHE_DIR_REL}/.bridget-app-{build_name}.tar.gz"
+        macos_app_exec = f"{home_dir}/{MACOS_APP_EXEC_REL}"
+        runner.copy_file(macos_app_tar, macos_app_tar_remote, mode=0o600)
 
     # 4. Activation atomique sous flock + Gate natif + redémarrage + vérification + rollback auto.
     activate_script = build_activation_script(
@@ -724,6 +887,10 @@ PY
         preserve_existing_rollback=preserve_existing_rollback,
         is_master=is_master,
         drain_timeout_secs=drain_timeout_secs,
+        macos_app_tar_remote=macos_app_tar_remote,
+        macos_app_exec=macos_app_exec,
+        build_name=build_name,
+        expected_bin_sha=expected_sha,
     )
     act_res = runner.run(activate_script, timeout=90)
     if act_res.returncode != 0:
@@ -753,7 +920,7 @@ PY
 
     # 6. Nettoyage conservateur des anciens binaires inutilisés (garde actif + précédent + rollback + ouverts).
     keep_names = {build_name}
-    for kept_path in (previous_bin, rollback_target):
+    for kept_path in (previous_bin, previous_archive_bin, rollback_target):
         if kept_path:
             parts = Path(kept_path).parts
             if "bridget-communication" in parts:
@@ -922,7 +1089,23 @@ def main(argv: list[str] | None = None) -> int:
         "canary_ok": False,
     }
 
-    def run_phase(ids: list[str], phase: str) -> bool:
+    macos_app_bundle_cache: dict[str, Any] = {}
+
+    def ensure_macos_app_bundle(stage_root: Path) -> tuple[Path | None, Path, str]:
+        assert args.macos_bin is not None
+        assert macos_sha is not None
+        if sys.platform != "darwin" or args.dry_run:
+            return None, args.macos_bin, macos_sha
+        if "prepared" not in macos_app_bundle_cache:
+            tar_path, signed_exec, signed_sha = prepare_macos_app_bundle_tar(
+                args.macos_bin,
+                args.build_name,
+                stage_root,
+            )
+            macos_app_bundle_cache["prepared"] = (tar_path, signed_exec, signed_sha)
+        return macos_app_bundle_cache["prepared"]
+
+    def run_phase(ids: list[str], phase: str, stage_root: Path) -> bool:
         ok = True
         for mid in ids:
             runner = HostRunner(
@@ -942,22 +1125,29 @@ def main(argv: list[str] | None = None) -> int:
                     {"machine_id": mid, "os": info.get("os"), "arch": info.get("arch")}
                 )
                 continue
-            expected_sha = linux_sha if src == args.linux_bin else macos_sha
+            macos_app_tar: Path | None = None
+            if src == args.linux_bin:
+                expected_sha = linux_sha
+            else:
+                macos_app_tar, src, expected_sha = ensure_macos_app_bundle(stage_root)
             assert expected_sha is not None
             try:
-                result = deploy_one_host(
-                    runner=runner,
-                    info=info,
-                    src_binary=src,
-                    expected_sha=expected_sha,
-                    build_name=args.build_name,
-                    is_master=(mid == args.master),
-                    backup_db=args.backup_db,
-                    rollback_policy=args.rollback_policy,
-                    dry_run=args.dry_run,
-                    keep_db_backups=args.keep_db_backups,
-                    drain_timeout_secs=args.drain_timeout,
-                )
+                deploy_kwargs: dict[str, Any] = {
+                    "runner": runner,
+                    "info": info,
+                    "src_binary": src,
+                    "expected_sha": expected_sha,
+                    "build_name": args.build_name,
+                    "is_master": (mid == args.master),
+                    "backup_db": args.backup_db,
+                    "rollback_policy": args.rollback_policy,
+                    "dry_run": args.dry_run,
+                    "keep_db_backups": args.keep_db_backups,
+                    "drain_timeout_secs": args.drain_timeout,
+                }
+                if macos_app_tar is not None:
+                    deploy_kwargs["macos_app_tar"] = macos_app_tar
+                result = deploy_one_host(**deploy_kwargs)
                 result["phase"] = phase
                 report["activated"].append(result)
             except Exception as exc:
@@ -967,10 +1157,12 @@ def main(argv: list[str] | None = None) -> int:
                     return False
         return ok
 
-    canary_ok = run_phase(canary_ids, "canary")
-    report["canary_ok"] = canary_ok
-    if canary_ok and not args.canary_only:
-        run_phase(rest_ids, "fleet")
+    with tempfile.TemporaryDirectory(prefix="bridget-app-stage-") as stage_tmp:
+        stage_root = Path(stage_tmp)
+        canary_ok = run_phase(canary_ids, "canary", stage_root)
+        report["canary_ok"] = canary_ok
+        if canary_ok and not args.canary_only:
+            run_phase(rest_ids, "fleet", stage_root)
 
     run_hook = args.post_delivery or bool(args.notify_waiting) or bool(args.notify_info)
     if canary_ok and not report["failed"] and not args.dry_run and not args.canary_only and run_hook:

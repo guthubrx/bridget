@@ -104,6 +104,26 @@ class DeployFleetTests(unittest.TestCase):
                 is_master=False,
             )
 
+    def test_activation_script_darwin_app_bundle_swaps_and_verifies(self):
+        script = deploy_fleet.build_activation_script(
+            os_name="Darwin",
+            remote_bin="/Users/moi/.local/lib/bridget-communication/516/bin/bridget",
+            previous_bin="/Users/moi/.local/lib/bridget-communication/515/bin/bridget",
+            services=["com.bridget.worker.monordinateur"],
+            rollback_target="/Users/moi/.local/lib/bridget-communication/515/bin/bridget",
+            preserve_existing_rollback=False,
+            is_master=False,
+            macos_app_tar_remote="/Users/moi/.cache/bridget-core/.bridget-app-516.tar.gz",
+            macos_app_exec="/Users/moi/Applications/Bridget.app/Contents/MacOS/bridget",
+            build_name="516",
+            expected_bin_sha="a" * 64,
+        )
+        self.assertIn("STAGED_APP_CODESIGN_INVALID", script)
+        self.assertIn("switch_symlink(macos_app_exec)", script)
+        self.assertIn("BridgetBuildName", script)
+        self.assertIn("APP_ROLLBACK_FAILED", script)
+        self.assertLess(script.index("fcntl.flock("), script.index("os.rename(staged_app, app_bundle_path)"))
+
     def test_rollback_compatible_checks_subset_of_required_formats(self):
         base = {"workspace.worktree.v1", "delegation.model_options.v1"}
         extended = base | {"auto_admission.metadata_v2_512k.v1"}

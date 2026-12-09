@@ -73,6 +73,24 @@ pub struct BuildDeployMarker {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BucketDiagnostic {
+    pub code: String,
+    pub severity: String,
+    pub label: String,
+    pub count: u32,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PeriodDiagnosticSummary {
+    pub code: String,
+    pub severity: String,
+    pub label: String,
+    pub buckets_count: u32,
+    pub events_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct EfficiencyBucket {
     pub ts_start: i64,
     pub ts_end: i64,
@@ -97,6 +115,7 @@ pub struct EfficiencyBucket {
     pub explicit_count: u32,
     pub signals_count: u32,
     pub builds_deployed: Vec<BuildDeployMarker>,
+    pub diagnostics: Vec<BucketDiagnostic>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,6 +236,7 @@ pub struct EfficiencyReport {
     pub quota_burn: Vec<QuotaBurnRow>,
     pub quota_coverage_days: Option<f64>,
     pub drift_alerts: Vec<DriftAlert>,
+    pub period_diagnostics: Vec<PeriodDiagnosticSummary>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -289,6 +309,7 @@ struct TaskRow {
     api_usd: f64,
     output_tokens: u64,
     cache_read_tokens: u64,
+    failure_category: Option<&'static str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -479,6 +500,7 @@ fn build_empty_axis(
             explicit_count: 0,
             signals_count: 0,
             builds_deployed: Vec::new(),
+            diagnostics: Vec::new(),
         });
         let (ns, ne, nl) = bucket_bounds_for_ts(cur_end, step, tz_offset_min);
         if ns <= cur_start {
@@ -656,6 +678,61 @@ fn role_label_fr(role: &str) -> &'static str {
         "graphe_autre" => "Autre étape de graphe",
         _ => "Autre",
     }
+}
+
+fn classify_failure_category(p: &Value, state: &str) -> Option<&'static str> {
+    if !matches!(state, "failed" | "timeout" | "timed_out" | "cancelled") {
+        return None;
+    }
+    if matches!(state, "timeout" | "timed_out") {
+        return Some("timeout");
+    }
+    let mut text = String::new();
+    for key in [
+        "failure_reason",
+        "error",
+        "error_code",
+        "failure_code",
+        "cancel_reason",
+    ] {
+        if let Some(v) = p.get(key) {
+            if let Some(s) = v.as_str() {
+                text.push(' ');
+                text.push_str(s);
+            } else if !v.is_null() {
+                text.push(' ');
+                text.push_str(&v.to_string());
+            }
+        }
+    }
+    let low = text.to_ascii_lowercase();
+    if low.contains("usage_limit")
+        || low.contains("quota")
+        || low.contains("rate_limit")
+        || low.contains("oauth_session_expired")
+    {
+        return Some("quota");
+    }
+    if low.contains("acp_permission_denied") {
+        return Some("acp");
+    }
+    if low.contains("workerunavailable")
+        || low.contains("origin_worker_unavailable")
+        || low.contains("origin_binding_unavailable")
+        || low.contains("origin_proof_unavailable")
+    {
+        return Some("worker");
+    }
+    if low.contains("timeout") || low.contains("échéance") || low.contains("echeance") {
+        return Some("timeout");
+    }
+    if low.contains("model_not_accepted") || low.contains("remote_start_failed") {
+        return Some("model");
+    }
+    if low.contains("api_error") {
+        return Some("api_error");
+    }
+    None
 }
 
 fn open_db_readonly(db_path: &Path) -> Option<Connection> {
@@ -841,6 +918,7 @@ fn load_tasks_and_usage(
                     .get(&agent_id)
                     .copied()
                     .unwrap_or((0.0, 0, 0));
+                let failure_category = classify_failure_category(&p, &state);
 
                 tasks.push(TaskRow {
                     created_at: cts,
@@ -856,6 +934,7 @@ fn load_tasks_and_usage(
                     api_usd,
                     output_tokens,
                     cache_read_tokens,
+                    failure_category,
                 });
             }
         }
@@ -1249,10 +1328,11 @@ pub fn compute_efficiency_report(
         BTreeMap::new();
     // (project, role, model) -> (tasks, ok, term, api_usd)
     let mut s_consumers: BTreeMap<(String, String, String), (u32, u32, u32, f64)> = BTreeMap::new();
+    let mut bucket_fail_cats: Vec<HashMap<&'static str, u32>> = vec![HashMap::new(); series.len()];
 
     for t in &filtered {
         let is_ok = t.state == "result_available";
-        let is_fail = t.state == "failed";
+        let is_fail = matches!(t.state.as_str(), "failed" | "timeout" | "timed_out");
         let is_canc = t.state == "cancelled";
         let is_wasted = is_fail || is_canc;
         let wasted = if is_wasted { t.api_usd } else { 0.0 };
@@ -1315,6 +1395,9 @@ pub fn compute_efficiency_report(
                 b.fallback_count += 1;
             } else if is_exp {
                 b.explicit_count += 1;
+            }
+            if let Some(cat) = t.failure_category {
+                *bucket_fail_cats[idx].entry(cat).or_insert(0) += 1;
             }
         }
 
@@ -1379,8 +1462,35 @@ pub fn compute_efficiency_report(
         }
     }
 
-    // Finaliser arrondis et yield_pct sur la serie
-    for b in &mut series {
+    // Finaliser arrondis, yield_pct et diagnostics algorithmiques par creneau (0 jeton LLM)
+    let mut period_diag_map: HashMap<String, PeriodDiagnosticSummary> = HashMap::new();
+    let push_diag = |b: &mut EfficiencyBucket,
+                     pm: &mut HashMap<String, PeriodDiagnosticSummary>,
+                     code: &str,
+                     severity: &str,
+                     label: &str,
+                     count: u32,
+                     detail: String| {
+        b.diagnostics.push(BucketDiagnostic {
+            code: code.into(),
+            severity: severity.into(),
+            label: label.into(),
+            count,
+            detail,
+        });
+        let entry = pm
+            .entry(code.into())
+            .or_insert_with(|| PeriodDiagnosticSummary {
+                code: code.into(),
+                severity: severity.into(),
+                label: label.into(),
+                buckets_count: 0,
+                events_count: 0,
+            });
+        entry.buckets_count += 1;
+        entry.events_count += count;
+    };
+    for (idx, b) in series.iter_mut().enumerate() {
         let term = b.ok + b.failed + b.cancelled;
         b.yield_pct = if term > 0 {
             Some(round1(100.0 * f64::from(b.ok) / f64::from(term)))
@@ -1389,7 +1499,141 @@ pub fn compute_efficiency_report(
         };
         b.api_usd = round2(b.api_usd);
         b.wasted_usd = round2(b.wasted_usd);
+
+        let cats = &bucket_fail_cats[idx];
+        if let Some(&cnt) = cats.get("quota") {
+            let pl = if cnt > 1 { "tâches bloquées" } else { "tâche bloquée" };
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "quota",
+                "bad",
+                "Fin d'abonnement / quota",
+                cnt,
+                format!("{cnt} {pl} sur limite d'abonnement ou session expirée"),
+            );
+        }
+        if let Some(&cnt) = cats.get("acp") {
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "acp",
+                "bad",
+                "Droits ACP refusés",
+                cnt,
+                format!("{cnt} refus de lecture outil sur adaptateur ACP"),
+            );
+        }
+        if let Some(&cnt) = cats.get("model") {
+            let pl = if cnt > 1 { "démarrages refusés" } else { "démarrage refusé" };
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "model",
+                "bad",
+                "Démarrage / modèle refusé",
+                cnt,
+                format!("{cnt} {pl} (modèle non accepté ou échec d'ouverture)"),
+            );
+        }
+        if let Some(&cnt) = cats.get("api_error") {
+            let pl = if cnt > 1 { "erreurs" } else { "erreur" };
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "api_error",
+                "bad",
+                "Erreur API fournisseur",
+                cnt,
+                format!("{cnt} {pl} API fournisseur"),
+            );
+        }
+        if let Some(&cnt) = cats.get("worker") {
+            let pl = if cnt > 1 { "tâches touchées" } else { "tâche touchée" };
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "worker",
+                "warn",
+                "Coupure worker / lien",
+                cnt,
+                format!("{cnt} {pl} par une coupure worker ou lien T3"),
+            );
+        }
+        if let Some(&cnt) = cats.get("timeout") {
+            let pl = if cnt > 1 { "tâches coupées" } else { "tâche coupée" };
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "timeout",
+                "warn",
+                "Délai dépassé",
+                cnt,
+                format!("{cnt} {pl} avant la fin (délai dépassé)"),
+            );
+        }
+        if b.cancelled >= 3 && b.total > 0 && (b.cancelled * 100 / b.total) >= 20 {
+            let pct = (b.cancelled * 100) / b.total;
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "cancel",
+                "warn",
+                "Vague d'annulations",
+                b.cancelled,
+                format!("{} annulations ({pct} % du créneau)", b.cancelled),
+            );
+        }
+        if b.builds_deployed.len() >= 2 {
+            let cnt = b.builds_deployed.len() as u32;
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "deploys",
+                "info",
+                "Rafale de livraisons",
+                cnt,
+                format!("{cnt} versions Bridget déployées sur ce créneau"),
+            );
+        }
+        if b.total >= 4 && (b.cls_s * 100 / b.total) >= 40 {
+            let pct = (b.cls_s * 100) / b.total;
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "class_s",
+                "warn",
+                "Surpoids Classe S",
+                b.cls_s,
+                format!("{} tâches en Classe S ({pct} % du créneau)", b.cls_s),
+            );
+        }
+        if b.total >= 4 && (b.fallback_count * 100 / b.total) >= 40 {
+            let pct = (b.fallback_count * 100) / b.total;
+            push_diag(
+                b,
+                &mut period_diag_map,
+                "fallback",
+                "warn",
+                "Replis routeur élevés",
+                b.fallback_count,
+                format!("{} bascules en repli routeur ({pct} % du créneau)", b.fallback_count),
+            );
+        }
     }
+    let mut period_diagnostics: Vec<PeriodDiagnosticSummary> =
+        period_diag_map.into_values().collect();
+    period_diagnostics.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "bad" => 0u8,
+            "warn" => 1u8,
+            _ => 2u8,
+        };
+        rank(&a.severity)
+            .cmp(&rank(&b.severity))
+            .then_with(|| b.events_count.cmp(&a.events_count))
+            .then_with(|| a.code.cmp(&b.code))
+    });
 
     let total_tasks = filtered.len() as u32;
     let term_tot = ok_tot + fail_tot + canc_tot;
@@ -1696,6 +1940,7 @@ pub fn compute_efficiency_report(
         quota_burn,
         quota_coverage_days,
         drift_alerts,
+        period_diagnostics,
     }
 }
 
@@ -2213,5 +2458,33 @@ mod tests {
             .expect("pingpong row");
         assert_eq!(pp.net_burn_pct, 0.0);
         assert!(pp.bounce_filtered >= 4);
+    }
+
+    #[test]
+    fn algorithmic_bucket_diagnostics_classify_quota_acp_timeout_and_worker() {
+        assert_eq!(
+            classify_failure_category(&json!({"failure_reason": "{\"code\":\"usage_limit\"}"}), "failed"),
+            Some("quota")
+        );
+        assert_eq!(
+            classify_failure_category(&json!({"error": "acp_permission_denied : MCP Tool"}), "failed"),
+            Some("acp")
+        );
+        assert_eq!(
+            classify_failure_category(&json!({"failure_reason": "mission_reply_timeout"}), "failed"),
+            Some("timeout")
+        );
+        assert_eq!(
+            classify_failure_category(&json!({"failure_reason": "remote_start_failed:remote_parent_proof:WorkerUnavailable"}), "failed"),
+            Some("worker")
+        );
+        assert_eq!(
+            classify_failure_category(&json!({"failure_reason": "remote_start_failed:model_not_accepted:exit=1"}), "failed"),
+            Some("model")
+        );
+        assert_eq!(
+            classify_failure_category(&json!({"failure_reason": "usage_limit"}), "result_available"),
+            None
+        );
     }
 }
