@@ -1946,8 +1946,13 @@ async function handleManageUsageAccount(sub) {
     && c.engine === sub.engine
     && !exactIds.has(`${c.machine_id}:${c.connection_id}`)
   );
-  const primaryList = exactMatches.length ? exactMatches : otherMatches;
-  const extraList = exactMatches.length ? otherMatches : [];
+  // Une ligne par machine : le profil réservé à Bridget s'il existe, sinon le profil principal.
+  const isIso = (c) => c.managed || String(c.connection_id || "").startsWith("account-");
+  const byMachine = new Map();
+  for (const c of (exactMatches.length ? exactMatches : otherMatches)) { const cur = byMachine.get(c.machine_id); if (!cur || (isIso(c) && !isIso(cur))) byMachine.set(c.machine_id, c); }
+  const primaryList = [...byMachine.values()];
+  const extraList = [...exactMatches, ...otherMatches].filter((c) => !primaryList.includes(c));
+  const isDone = (c) => c.auth_state === "authenticated" && (!sub.account_email || String(c.account_email || "").toLowerCase() === String(sub.account_email).toLowerCase());
   const allList = [...primaryList, ...extraList];
   const logoutFirst = sub.logged_in !== false;
   if (allList.length === 0) {
@@ -1984,23 +1989,20 @@ async function handleManageUsageAccount(sub) {
   const instantVaultTargets = macVaultEntries.filter((m) => m.has_account && !m.is_active);
   const slotConn = allList.find((c) => String(c.connection_id || "").startsWith(`account-${sub.engine}-`));
   const slotOf = slotConn ? slotConn.connection_id.slice(9 + sub.engine.length, -(slotConn.machine_id.length + 1)) : "";
-  const kindLabel = (c) => (c.managed || String(c.connection_id || "").startsWith("account-"))
-    ? "Profil isolé"
-    : "Profil par défaut";
+  const kindLabel = (c) => (isIso(c) ? "Profil réservé à Bridget" : "Profil principal de la machine");
   const renderPickRow = (c, idx, checked) => {
     const emailTag = c.account_email ? `<span class="pick-conn-email">${esc(c.account_email)}</span>` : "";
     return `<label class="pick-conn-row">
       <input type="checkbox" data-pick-conn="${idx}" ${checked ? "checked" : ""} />
-      <span class="pick-conn-main">
-        <span class="pick-conn-top"><strong>${esc(c.machine_id)}</strong> · <span class="pick-conn-kind">${kindLabel(c)}</span>${emailTag}</span>
-        <span class="pick-conn-id" title="${esc(c.connection_id)}">${esc(c.connection_id)}</span>
+      <span class="pick-conn-main" title="${esc(kindLabel(c))} · ${esc(c.connection_id)}">
+        <span class="pick-conn-top"><strong>${esc(c.machine_id)}</strong> · ${isDone(c) ? '<span class="u-ok">✓ déjà connecté</span>' : '<span class="u-warn">✗ à connecter</span>'}${idx >= primaryList.length ? ` · <span class="pick-conn-kind">${kindLabel(c)}</span>${emailTag}` : ""}</span>
       </span>
     </label>`;
   };
-  const primaryHtml = primaryList.map((c, idx) => renderPickRow(c, idx, true)).join("");
+  const primaryHtml = primaryList.map((c, idx) => renderPickRow(c, idx, !isDone(c))).join("");
   const extraHtml = extraList.length
     ? `<details class="pick-conn-extra">
-        <summary>Autres profils ${esc(sub.engine)} disponibles (${extraList.length})</summary>
+        <summary>Avancé : autres profils ${esc(sub.engine)} de ces machines (${extraList.length})</summary>
         <div class="pick-conn-list u-mt-8">${extraList.map((c, idx) => renderPickRow(c, primaryList.length + idx, false)).join("")}</div>
       </details>`
     : "";
@@ -2013,7 +2015,7 @@ async function handleManageUsageAccount(sub) {
   const verb = logoutFirst ? "Changer" : "Connecter";
   const offlineNote = hosts.size === 0
     ? `<p class="row-sub u-mb-8">Ce compte est actuellement hors session. Choisissez l'emplacement où le reconnecter (sur un serveur Linux, les comptes Antigravity cohabitent en parallèle sans réauthentification).</p>`
-    : `<p class="row-sub u-mb-10-0">Cochez les machines à modifier : Bridget enchaîne la reconnexion l'une après l'autre dans une seule fenêtre.</p>`;
+    : `<p class="row-sub u-mb-10-0">Seules les machines « à connecter » sont cochées. Bridget les enchaîne dans une seule fenêtre.</p>`;
   // Machines sans ce compte : cochables ici même (profil isolé préparé puis connecté).
   const missingHosts = ((state.arbitrageData && state.arbitrageData.machines) || (state.data && state.data.known_machines) || []).filter((m) => !hosts.has(m));
   const addable = missingHosts.filter((m) => conns.some((c) => c.machine_id === m && c.engine === sub.engine && !c.managed && c.auth_state !== "machine_unreachable"));
