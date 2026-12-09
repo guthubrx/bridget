@@ -2820,6 +2820,39 @@ fn spec455_discovery_allows_nonexistent_commit_view_hash_typo_and_blocks_real_si
         permission_response_in_cwd(&escape_req, "deny", false, Some(&view_dir)).unwrap();
     assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
 
+    // 5b) Lot 505 : collage du prefixe `project_id` et du suffixe du hash de vue (sans
+    //     `.bridget-commit-views`) vers un dossier inexistant -> AUTORISE pour renvoyer ENOENT.
+    let projects_root = std::env::temp_dir().join(format!(
+        "bridget-acp-505-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&projects_root);
+    let proj_id = "auto-54c0347616de987c5493e28c7690a30a";
+    let view_key_505 = "34ab6db7ffa27a0e4044d2146096b6e3690f17ca43fab918f3e275aed2356fbe";
+    let spliced_dir = "auto-54c0347616de987c5493e28c7690f17ca43fab918f3e275aed2356fbe";
+    let view_505 = projects_root
+        .join(proj_id)
+        .join(".bridget-commit-views")
+        .join(view_key_505);
+    std::fs::create_dir_all(&view_505).unwrap();
+    let splice_req = make_req(json!({
+        "toolCallId": "tc-splice-505",
+        "kind": "read",
+        "title": format!("File ../../../{spliced_dir}/src/serveur/version-page.js")
+    }));
+    let (reply, payload) =
+        permission_response_in_cwd(&splice_req, "deny", false, Some(&view_505)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "allow-1");
+    assert!(!permission_was_denied(&payload));
+
+    // Si un vrai dossier existe sous ce nom dans projects_root -> STRICTEMENT REFUSE.
+    std::fs::create_dir_all(projects_root.join(spliced_dir)).unwrap();
+    let (reply_existing, payload_existing) =
+        permission_response_in_cwd(&splice_req, "deny", false, Some(&view_505)).unwrap();
+    assert_eq!(reply_existing["result"]["outcome"]["optionId"], "reject-1");
+    assert!(permission_was_denied(&payload_existing));
+    let _ = std::fs::remove_dir_all(&projects_root);
+
     // 6) Ecriture sur un hash begaye -> REFUSEE.
     let write_typo = make_req(json!({
         "toolCallId": "tc-write",

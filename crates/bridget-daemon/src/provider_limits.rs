@@ -25,7 +25,12 @@ pub(crate) struct ProviderLimits {
     by_instance: BTreeMap<(String, String), ProviderLimits>,
     routing_bindings: BTreeMap<String, RoutingQuotaBinding>,
     codex_credits: BTreeMap<String, (Option<bridget_transport::protocol::CodexCredits>, i64)>,
+    /// Modèles rejetés au démarrage (`model_not_accepted`) par `(machine_id, agent_type, model)` -> `expires_at`.
+    rejected_models: BTreeMap<(String, String, String), i64>,
 }
+
+const MODEL_NOT_ACCEPTED_TTL_SECS: i64 = 6 * 3600;
+const MAX_REJECTED_MODELS: usize = 256;
 
 #[derive(Debug, Clone)]
 struct RoutingQuotaBinding {
@@ -645,6 +650,53 @@ impl ProviderLimits {
             resets_at,
             observed_at: observed_at?,
         })
+    }
+
+    /// Mémorise en mémoire qu'une connexion (`machine_id`, `agent_type`) a refusé un modèle
+    /// au démarrage (`model_not_accepted`) pour éviter de le re-sélectionner automatiquement.
+    pub(crate) fn record_model_not_accepted(
+        &mut self,
+        machine_id: &str,
+        agent_type: &str,
+        model: &str,
+        now: i64,
+    ) {
+        let m = machine_id.trim();
+        let a = agent_type.trim();
+        let mo = model.trim();
+        if m.is_empty() || a.is_empty() || mo.is_empty() {
+            return;
+        }
+        self.rejected_models.retain(|_, exp| *exp > now);
+        if self.rejected_models.len() >= MAX_REJECTED_MODELS
+            && let Some(oldest_key) = self
+                .rejected_models
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+        {
+            self.rejected_models.remove(&oldest_key);
+        }
+        self.rejected_models.insert(
+            (m.to_string(), a.to_string(), mo.to_string()),
+            now.saturating_add(MODEL_NOT_ACCEPTED_TTL_SECS),
+        );
+    }
+
+    pub(crate) fn is_model_rejected(
+        &self,
+        machine_id: &str,
+        agent_type: &str,
+        model: &str,
+        now: i64,
+    ) -> bool {
+        self.rejected_models
+            .get(&(
+                machine_id.trim().to_string(),
+                agent_type.trim().to_string(),
+                model.trim().to_string(),
+            ))
+            .is_some_and(|exp| *exp > now)
     }
 }
 

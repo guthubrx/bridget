@@ -2140,7 +2140,7 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
     let readonly_note = if verify.posture == Some(SpawnPosture::Discovery)
         || matches!(verify.workspace, Some(WorkspaceRequest::CommitView { .. }))
     {
-        "- Vérification en lecture seule (`discovery` / `commit_view`) : l'absence de dépôt `.git`, de shell ou d'outil d'écriture est normale. Appuie-toi sur les fichiers de la vue, le diff attesté et le résultat de la porte `gate` fournis ci-dessous pour rendre `approve` ou `revise` ; n'utilise pas `escalate` pour ce seul motif.\n"
+        "- Vérification en lecture seule (`discovery` / `commit_view`) : l'absence de dépôt `.git`, de shell ou d'outil d'écriture est normale. Appuie-toi sur les fichiers de la vue, le diff attesté et le résultat de la porte `gate` fournis ci-dessous pour rendre `approve` ou `revise` ; n'utilise pas `escalate` pour ce seul motif. Lis les fichiers par chemin relatif au dossier courant (ex. `src/...`, sans `../` ni recopie du chemin de la vue) ; pour un fichier omis de la vue partielle, appelle l'outil MCP `bridget_read_commit_file` avec son chemin relatif exact puis lis le chemin renvoyé.\n"
     } else {
         ""
     };
@@ -2206,7 +2206,7 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
     let readonly_note = if verify.posture == Some(SpawnPosture::Discovery)
         || matches!(verify.workspace, Some(WorkspaceRequest::CommitView { .. }))
     {
-        "- Vérification en lecture seule (`discovery` / `commit_view`) : l'absence de dépôt `.git`, de shell ou d'outil d'écriture est normale. Appuie-toi sur les fichiers de la vue, le diff attesté et le résultat de la porte `gate` fournis ci-dessous pour rendre `approve` ou `revise` ; n'utilise pas `escalate` pour ce seul motif.\n"
+        "- Vérification en lecture seule (`discovery` / `commit_view`) : l'absence de dépôt `.git`, de shell ou d'outil d'écriture est normale. Appuie-toi sur les fichiers de la vue, le diff attesté et le résultat de la porte `gate` fournis ci-dessous pour rendre `approve` ou `revise` ; n'utilise pas `escalate` pour ce seul motif. Lis les fichiers par chemin relatif au dossier courant (ex. `src/...`, sans `../` ni recopie du chemin de la vue) ; pour un fichier omis de la vue partielle, appelle l'outil MCP `bridget_read_commit_file` avec son chemin relatif exact puis lis le chemin renvoyé.\n"
     } else {
         ""
     };

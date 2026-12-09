@@ -68,6 +68,10 @@ pub(crate) struct RegistryModelSyncOutcome {
     pub registry_path: String,
     pub added: BTreeMap<String, Vec<String>>,
     pub total_added: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removed: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub total_removed: usize,
     pub status: String,
 }
 
@@ -466,6 +470,128 @@ pub(crate) fn merge_discovered_models_into_registry_value(
     }
 
     added_by_conn
+}
+
+/// Retire du catalogue (`routing_policy.model_catalog.<cid>`) les modèles qui ne sont plus
+/// annoncés par une sonde live saine (`>= 2` modèles éligibles découverts pour cette connexion),
+/// puis nettoie `agents.<agent_type>.capabilities.models` pour les modèles qui ne sont plus
+/// référencés par aucune connexion utilisant cet `agent_type`.
+pub(crate) fn prune_retired_models_in_registry_value(
+    value: &mut Value,
+    discovered_by_connection: &BTreeMap<String, Vec<DiscoveredModel>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut removed_by_conn: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(connections) = value
+        .pointer("/routing_policy/connections")
+        .and_then(Value::as_array)
+        .cloned()
+    else {
+        return removed_by_conn;
+    };
+
+    let mut pruned_agent_types: BTreeSet<String> = BTreeSet::new();
+    let mut any_change = false;
+
+    for conn in &connections {
+        let Some(cid) = conn.get("connection_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(engine) = conn.get("engine").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(agent_type) = conn.get("agent_type").and_then(Value::as_str) else {
+            continue;
+        };
+        if !conn
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || is_legacy_alias_connection(cid)
+        {
+            continue;
+        }
+        let Some(discovered) = discovered_by_connection.get(cid) else {
+            continue;
+        };
+        let mut live_models: BTreeSet<String> = discovered
+            .iter()
+            .filter(|item| is_automanaged_model_eligible(engine, &item.model))
+            .map(|item| item.model.clone())
+            .collect();
+        // Ne jamais purger sur une sonde vide ou dégradée (< 2 modèles).
+        if live_models.len() < 2 {
+            continue;
+        }
+        if engine == "cursor" {
+            live_models.insert("auto".to_string());
+        }
+
+        let Some(catalog) = value
+            .pointer_mut(&format!("/routing_policy/model_catalog/{cid}"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let mut removed_here = Vec::new();
+        catalog.retain(|entry| {
+            let Some(m) = entry.get("model").and_then(Value::as_str) else {
+                return true;
+            };
+            if live_models.contains(m) {
+                true
+            } else {
+                removed_here.push(m.to_string());
+                false
+            }
+        });
+        if !removed_here.is_empty() {
+            any_change = true;
+            pruned_agent_types.insert(agent_type.to_string());
+            removed_by_conn.insert(cid.to_string(), removed_here);
+        }
+    }
+
+    // Ne retirer un modèle de `agents.<agent_type>.capabilities.models` que s'il n'est plus
+    // référencé par aucune connexion active utilisant cet `agent_type`.
+    for agent_type in &pruned_agent_types {
+        let mut still_used: BTreeSet<String> = BTreeSet::new();
+        for conn in &connections {
+            if conn.get("agent_type").and_then(Value::as_str) != Some(agent_type.as_str()) {
+                continue;
+            }
+            let Some(cid) = conn.get("connection_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(cat) = value
+                .pointer(&format!("/routing_policy/model_catalog/{cid}"))
+                .and_then(Value::as_array)
+            {
+                for entry in cat {
+                    if let Some(m) = entry.get("model").and_then(Value::as_str) {
+                        still_used.insert(m.to_string());
+                    }
+                }
+            }
+        }
+        if !still_used.is_empty()
+            && let Some(cap_models) = value
+                .pointer_mut(&format!("/agents/{agent_type}/capabilities/models"))
+                .and_then(Value::as_object_mut)
+        {
+            cap_models.retain(|m, _| still_used.contains(m));
+        }
+    }
+
+    if any_change
+        && let Some(rev) = value
+            .pointer("/routing_policy/revision")
+            .and_then(Value::as_u64)
+        && let Some(next_rev) = rev.checked_add(1)
+    {
+        value["routing_policy"]["revision"] = json!(next_rev);
+    }
+
+    removed_by_conn
 }
 
 /// Extrait les modèles live (`connection_catalogues` en état `reported_models`)
@@ -919,6 +1045,8 @@ fn sync_one_registry(
             registry_path: path_str,
             added: BTreeMap::new(),
             total_added: 0,
+            removed: BTreeMap::new(),
+            total_removed: 0,
             status: "parent_missing".into(),
         };
     };
@@ -937,6 +1065,8 @@ fn sync_one_registry(
                 registry_path: path_str,
                 added: BTreeMap::new(),
                 total_added: 0,
+                removed: BTreeMap::new(),
+                total_removed: 0,
                 status: format!("lock_error: {e}"),
             };
         }
@@ -947,6 +1077,8 @@ fn sync_one_registry(
             registry_path: path_str,
             added: BTreeMap::new(),
             total_added: 0,
+            removed: BTreeMap::new(),
+            total_removed: 0,
             status: "registry_busy".into(),
         };
     }
@@ -958,6 +1090,8 @@ fn sync_one_registry(
                 registry_path: path_str,
                 added: BTreeMap::new(),
                 total_added: 0,
+                removed: BTreeMap::new(),
+                total_removed: 0,
                 status: format!("read_error: {e}"),
             };
         }
@@ -969,17 +1103,23 @@ fn sync_one_registry(
                 registry_path: path_str,
                 added: BTreeMap::new(),
                 total_added: 0,
+                removed: BTreeMap::new(),
+                total_removed: 0,
                 status: format!("json_error: {e}"),
             };
         }
     };
     let added = merge_discovered_models_into_registry_value(&mut value, discovered);
+    let removed = prune_retired_models_in_registry_value(&mut value, discovered);
     let total_added: usize = added.values().map(Vec::len).sum();
-    if total_added == 0 {
+    let total_removed: usize = removed.values().map(Vec::len).sum();
+    if total_added == 0 && total_removed == 0 {
         return RegistryModelSyncOutcome {
             registry_path: path_str,
             added,
             total_added: 0,
+            removed,
+            total_removed: 0,
             status: "up_to_date".into(),
         };
     }
@@ -991,6 +1131,8 @@ fn sync_one_registry(
                 registry_path: path_str,
                 added: BTreeMap::new(),
                 total_added: 0,
+                removed: BTreeMap::new(),
+                total_removed: 0,
                 status: format!("serialize_error: {e}"),
             };
         }
@@ -1002,6 +1144,8 @@ fn sync_one_registry(
             registry_path: path_str,
             added: BTreeMap::new(),
             total_added: 0,
+            removed: BTreeMap::new(),
+            total_removed: 0,
             status: format!("validation_refused: {e}"),
         };
     }
@@ -1011,6 +1155,8 @@ fn sync_one_registry(
             registry_path: path_str,
             added,
             total_added,
+            removed,
+            total_removed,
             status: "dry_run".into(),
         };
     }
@@ -1028,12 +1174,16 @@ fn sync_one_registry(
             registry_path: path_str,
             added,
             total_added,
+            removed,
+            total_removed,
             status: "updated".into(),
         },
         Err(e) => RegistryModelSyncOutcome {
             registry_path: path_str,
             added: BTreeMap::new(),
             total_added: 0,
+            removed: BTreeMap::new(),
+            total_removed: 0,
             status: format!("write_error: {e}"),
         },
     }
@@ -1846,5 +1996,71 @@ mod tests {
             .unwrap();
         assert_eq!(fable["supported_efforts"], json!(["low", "medium", "high"]));
         assert_eq!(reg["routing_policy"]["revision"], json!(11));
+    }
+
+    #[test]
+    fn lot505_automanaged_prunes_retired_models_from_catalog_and_capabilities() {
+        let mut reg = json!({
+            "agents": {
+                "antigravity": {
+                    "command": "/home/moi/.local/bin/agy",
+                    "args": ["acp"],
+                    "protocol": "acp",
+                    "capabilities": {
+                        "execution_paths": ["acp"],
+                        "models": {
+                            "gemini-4-carbon-high": {"efforts": []},
+                            "gemini-4-neon-high": {"efforts": []},
+                            "gpt-oss-120b-medium": {"efforts": []}
+                        }
+                    }
+                }
+            },
+            "routing_policy": {
+                "version": 2,
+                "revision": 20,
+                "enabled": true,
+                "connections": [
+                    {"connection_id": "antigravity-ksstore", "machine_id": "ksstore", "engine": "antigravity", "agent_type": "antigravity", "enabled": true}
+                ],
+                "model_catalog": {
+                    "antigravity-ksstore": [
+                        {"model": "gemini-4-carbon-high", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": 100},
+                        {"model": "gemini-4-neon-high", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": 100},
+                        {"model": "gpt-oss-120b-medium", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": 100}
+                    ]
+                }
+            }
+        });
+        let mut by_conn = BTreeMap::new();
+        by_conn.insert(
+            "antigravity-ksstore".to_string(),
+            vec![
+                DiscoveredModel {
+                    model: "gemini-4-carbon-high".into(),
+                    supported_efforts: vec![],
+                    default_effort: None,
+                },
+                DiscoveredModel {
+                    model: "gemini-4-neon-high".into(),
+                    supported_efforts: vec![],
+                    default_effort: None,
+                },
+            ],
+        );
+        let removed = prune_retired_models_in_registry_value(&mut reg, &by_conn);
+        assert_eq!(
+            removed.get("antigravity-ksstore"),
+            Some(&vec!["gpt-oss-120b-medium".to_string()])
+        );
+        let cat = reg["routing_policy"]["model_catalog"]["antigravity-ksstore"]
+            .as_array()
+            .unwrap();
+        assert_eq!(cat.len(), 2);
+        assert!(
+            reg.pointer("/agents/antigravity/capabilities/models/gpt-oss-120b-medium")
+                .is_none()
+        );
+        assert_eq!(reg["routing_policy"]["revision"], json!(21));
     }
 }
