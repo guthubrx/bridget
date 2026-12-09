@@ -1,4 +1,4 @@
-//! Integration serveur de `@guthubrx/incident-kit@1.4.0` dans la console web Bridget.
+//! Integration serveur de `@guthubrx/incident-kit@1.5.0` dans la console web Bridget.
 //!
 //! Fournit le stockage local prive (0700/0600, pieces images separees sans Base64 en JSON),
 //! le masquage des secrets, le pont sortant non bloquant (`kairn-incident-bridge-v1`) et
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
-pub(crate) const VERSION_INCIDENT_KIT: &str = "1.4.0";
+pub(crate) const VERSION_INCIDENT_KIT: &str = "1.5.0";
 pub(crate) const APP_NAME_INCIDENT_KIT: &str = "bridget";
 const PREFIXE_CODE_APPAIRAGE: &str = "kairn_pair_v1.";
 const MAX_CLES_BROUILLONS_VUES: usize = 50;
@@ -1207,7 +1207,7 @@ pub(crate) struct IncidentsListQuery {
 }
 
 /// `GET /api/incidents`:
-/// - Avec `?source=support` : renvoie les tickets utilisateurs `@guthubrx/incident-kit@1.4.0`.
+/// - Avec `?source=support` : renvoie les tickets utilisateurs `@guthubrx/incident-kit@1.5.0`.
 /// - Sans `?source=support` : conserve la reponse sentinelle Bridget existante et ajoute `tickets`.
 pub(crate) async fn route_api_incidents_get_merged(
     State(state): State<ConsoleState>,
