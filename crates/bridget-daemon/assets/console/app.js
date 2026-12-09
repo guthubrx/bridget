@@ -2300,6 +2300,7 @@ function render() {
         render();
       },
       onEfficiencyRetry: () => loadUsageEfficiency(true),
+      onUpdateSimParams: (params) => { state.efficiencySimParams = { ...state.efficiencySimParams, ...params }; },
       onRunSimulation: (params) => runEfficiencySimulation(params),
       onOpenIntrospection: () => {
         state.settingsTab = "introspection";
@@ -2692,8 +2693,12 @@ async function loadUsageEfficiency(force = false) {
   }
 }
 
+let efficiencySimReqSeq = 0;
+
 async function runEfficiencySimulation(params) {
   state.efficiencySimParams = { ...state.efficiencySimParams, ...params };
+  efficiencySimReqSeq += 1;
+  const seq = efficiencySimReqSeq;
   state.efficiencySimLoading = true;
   if (state.activeView === "energy" && state.usageTab === "efficiency") render();
   try {
@@ -2709,12 +2714,16 @@ async function runEfficiencySimulation(params) {
       method: "POST",
       body: JSON.stringify(body),
     });
+    if (seq !== efficiencySimReqSeq) return;
     state.efficiencySimResult = res;
   } catch (e) {
+    if (seq !== efficiencySimReqSeq) return;
     showFeedback("err", "!", e.message || "Simulation impossible");
   } finally {
-    state.efficiencySimLoading = false;
-    if (state.activeView === "energy" && state.usageTab === "efficiency") render();
+    if (seq === efficiencySimReqSeq) {
+      state.efficiencySimLoading = false;
+      if (state.activeView === "energy" && state.usageTab === "efficiency") render();
+    }
   }
 }
 
