@@ -275,6 +275,31 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "Ce paramètre borne la disponibilité conservée de l’enfant ; il ne règle ni l’attente d’un appel ni la durée de sa mission. Corriger le champ seulement après lecture du sort de l’admission ; ne pas remplacer une tâche connue ou d’issue inconnue.",
             Some("keep_alive_secs"),
         ),
+        "keep_alive_not_enabled" => (
+            "Lancer une nouvelle mission distincte : la garde keep_alive n’était pas activée sur cette tâche.",
+            "bridget_task_continue exige keep_alive_secs dès l’admission initiale. Lire bridget_task_status pour récupérer le résultat, le commit ou le dossier de travail conservé (detail.execution.execution_cwd) avant d’ouvrir une nouvelle mission avec une nouvelle request_id.",
+            Some("task_id"),
+        ),
+        "keep_alive_ended" => (
+            "Relire bridget_task_status et inspecter le dossier de travail conservé avant une nouvelle mission.",
+            "Cette tâche ne peut plus recevoir de nouvelle ronde par bridget_task_continue : elle a été annulée, a échoué, ou sa fenêtre keep_alive est expirée (voir detail.task_state et detail.cancellation_source). Ses fichiers, modifications non commitées et commits éventuels restent conservés dans le dossier indiqué par detail.execution.execution_cwd. Sauvegardez ou vérifiez ce dossier avant d’ouvrir une nouvelle mission avec une nouvelle request_id.",
+            Some("task_id"),
+        ),
+        "round_in_progress" => (
+            "Attendre la fin de la ronde en cours avant d’appeler bridget_task_continue.",
+            "Une ronde est encore active sur cette tâche. Suivez son avancement avec bridget_task_status ou bridget_task_wait ; pour transmettre une précision pendant son exécution, utilisez bridget_send (intent=steer ou queue) plutôt que d’annuler la tâche.",
+            Some("task_id"),
+        ),
+        "result_delivery_pending" => (
+            "Relire bridget_task_status dans quelques instants avant de relancer bridget_task_continue.",
+            "Le résultat de la ronde précédente est enregistré mais sa remise au parent est encore en cours. Attendez sa réception puis réessayez bridget_task_continue.",
+            Some("task_id"),
+        ),
+        "remote_task_changed" => (
+            "Relire bridget_task_status : l’état ou le placement de cette tâche distante a changé pendant la vérification.",
+            "La tâche distante a changé d’état (ex. annulée, terminée ou garde libérée) pendant le contrôle distant. Lisez bridget_task_status et detail.execution pour vérifier son état réel et le chemin du worktree conservé avant toute décision ; ne dupliquez pas la mission sans vérification.",
+            Some("task_id"),
+        ),
         "provider_quota_exhausted" => (
             "Lire la fenêtre de quota et le retour annoncés pour le compte choisi.",
             "Conserver la mission et son reçu. Attendre le retour attesté si une heure est connue ; sinon faire préciser cette observation. Ne pas transposer le quota d’un autre compte, changer la connexion ou lancer une mission de remplacement sans choix autorisé.",

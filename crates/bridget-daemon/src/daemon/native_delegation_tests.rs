@@ -30182,3 +30182,79 @@ fn incident459_deferred_remote_result_is_never_clobbered_by_terminal_observation
     drop(state);
     cleanup(&config);
 }
+
+#[test]
+fn spec503_continue_remote_cancelled_task_returns_keep_alive_ended_with_worktree_detail() {
+    let mut payload = serde_json::to_value(request("spec503-remote-cancelled")).unwrap();
+    payload["keep_alive_secs"] = json!(600);
+    let (shared, config, id, _, _) =
+        parent_en_cours_150(serde_json::from_value(payload).unwrap(), 0);
+    let worktree_cwd = "/home/moi/.local/share/bridget-projects/auto-parix/repository/.worktrees/8469c103";
+    {
+        let st = shared.lock().unwrap();
+        let mut task = st.delegation_store.get(&id).unwrap().unwrap();
+        task.state = "cancelled".into();
+        task.guarded = true;
+        task.guard_released = true;
+        task.cleanup_done = true;
+        task.remote_placement = Some(bridget_transport::protocol::RemotePlacement {
+            machine_id: "ksstore".into(),
+            worker_id: "worker-ksstore".into(),
+            provisioning_revision: 1,
+            project_id: "auto-parix".into(),
+            mapping_revision: 1,
+            origin_host: "monordinateur".into(),
+            origin_cwd: "/Users/moi/Nextcloud/10.Scripts/73.parix".into(),
+            source_root_identity: "/home/moi/parix.git".into(),
+            relative_cwd: ".".into(),
+            execution_cwd: worktree_cwd.into(),
+            base_commit: Some("20304637da1a5834e6b33473a5a46afb920677a0".into()),
+            definition_digest: "0".repeat(64),
+            permission_digest: "1".repeat(64),
+        });
+        st.delegation_store.save(&task).unwrap();
+        let _ = st
+            .delegation_store
+            .human_cancel(OWNER, &id, "ae74e9ab-4517-4f9c-a9b4-f27e57500be4");
+    }
+    let DaemonToWrapper::NativeDelegationResult { result } = handle(
+        "conn-1",
+        NativeDelegationRequest::Continue {
+            task_id: id.clone(),
+            request_id: "spec503-continue-1".into(),
+            task: "Reprendre dans le dossier de travail".into(),
+            brief: None,
+        },
+        &shared,
+    ) else {
+        panic!("NativeDelegationResult attendu");
+    };
+    assert_eq!(result["status"], "refused");
+    assert_eq!(
+        result["code"], "keep_alive_ended",
+        "une tâche distante annulée doit rendre keep_alive_ended, pas remote_task_changed : {result}"
+    );
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("bridget_task_status"),
+        "message explicite attendu : {result}"
+    );
+    assert_eq!(result["detail"]["task_state"], "cancelled");
+    assert_eq!(result["detail"]["cancellation_source"], "human_cancel");
+    assert_eq!(result["detail"]["execution"]["machine_id"], "ksstore");
+    assert_eq!(result["detail"]["execution"]["execution_cwd"], worktree_cwd);
+
+    let fallback_refusal = failure("remote_task_changed");
+    assert_eq!(fallback_refusal["status"], "refused");
+    assert_eq!(fallback_refusal["code"], "remote_task_changed");
+    assert!(
+        fallback_refusal["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("bridget_task_status"),
+        "remote_task_changed doit aussi porter un diagnostic clair : {fallback_refusal}"
+    );
+    cleanup(&config);
+}
