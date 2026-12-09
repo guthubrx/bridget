@@ -2590,10 +2590,33 @@ fn looks_like_commit_view_key_typo(candidate: &str, actual_key: &str) -> bool {
     common_prefix >= min_match || common_suffix >= min_match
 }
 
+fn looks_like_project_and_view_splice(
+    candidate: &str,
+    project_dir: &str,
+    actual_key: &str,
+) -> bool {
+    if candidate == project_dir || candidate == actual_key || candidate.len() < 20 {
+        return false;
+    }
+    let common_prefix = candidate
+        .bytes()
+        .zip(project_dir.bytes())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    let common_suffix = candidate
+        .bytes()
+        .rev()
+        .zip(actual_key.bytes().rev())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    common_prefix >= 8 && common_suffix >= 8
+}
+
 /// En posture `discovery` dans une vue `commit_view`, lorsqu'un modèle recopie
 /// mal l'empreinte SHA-256 de 64 caractères du dossier courant dans `read_file`
-/// (par exemple en bégayant une tranche du hash), le chemin sort lexicalement
-/// de `cwd` mais pointe vers un dossier inexistant sous `.bridget-commit-views/`.
+/// (par exemple en bégayant une tranche du hash, ou en collant le préfixe du
+/// `project_id` et la fin du hash de vue sans `/.bridget-commit-views/`), le
+/// chemin sort lexicalement de `cwd` mais pointe vers un dossier inexistant.
 /// Laisser passer cette lecture seule sur un dossier inexistant évite que
 /// l'adaptateur ACP n'interrompe brutalement tout le tour sur `reject_once` :
 /// l'outil renvoie ENOENT et le modèle corrige son chemin dans le même tour.
@@ -2616,23 +2639,56 @@ fn path_is_nonexistent_commit_view_hash_typo(raw_path: &str, session_cwd: &Path)
         session_cwd.join(trimmed)
     };
     let cand_lex = normalize_lexical_path(&candidate);
-    let rel = cand_lex
+    if let Ok(rel) = cand_lex
         .strip_prefix(&views_root_lex)
-        .or_else(|_| cand_lex.strip_prefix(&views_root_canon));
-    let Ok(rel) = rel else {
+        .or_else(|_| cand_lex.strip_prefix(&views_root_canon))
+    {
+        let Some(std::path::Component::Normal(first)) = rel.components().next() else {
+            return false;
+        };
+        let Some(cand_view_dir) = first.to_str() else {
+            return false;
+        };
+        if !looks_like_commit_view_key_typo(cand_view_dir, &actual_key) {
+            return false;
+        }
+        return views_root_canon
+            .join(cand_view_dir)
+            .symlink_metadata()
+            .is_err();
+    }
+
+    // Cas réel (Gemini/Carbon sur commit_view) : collage du préfixe `project_id` et du suffixe
+    // du hash de vue sous `<projects_root>/<auto-...+hash_suffix>/...` sans `.bridget-commit-views`.
+    let Some(project_root_lex) = views_root_lex.parent() else {
         return false;
     };
-    let Some(std::path::Component::Normal(first)) = rel.components().next() else {
+    let Some(project_dir_name) = project_root_lex.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    let Some(cand_view_dir) = first.to_str() else {
+    let Some(projects_root_lex) = project_root_lex.parent() else {
         return false;
     };
-    if !looks_like_commit_view_key_typo(cand_view_dir, &actual_key) {
+    let Ok(projects_root_canon) = std::fs::canonicalize(projects_root_lex) else {
+        return false;
+    };
+    let rel_proj = cand_lex
+        .strip_prefix(projects_root_lex)
+        .or_else(|_| cand_lex.strip_prefix(&projects_root_canon));
+    let Ok(rel_proj) = rel_proj else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(first)) = rel_proj.components().next() else {
+        return false;
+    };
+    let Some(cand_proj_dir) = first.to_str() else {
+        return false;
+    };
+    if !looks_like_project_and_view_splice(cand_proj_dir, project_dir_name, &actual_key) {
         return false;
     }
-    views_root_canon
-        .join(cand_view_dir)
+    projects_root_canon
+        .join(cand_proj_dir)
         .symlink_metadata()
         .is_err()
 }

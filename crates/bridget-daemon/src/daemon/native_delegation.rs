@@ -2335,6 +2335,18 @@ fn observe_routing_candidates_for_project(
                 )) {
                     continue;
                 }
+                let auto_model_selection = request.model.is_none()
+                    && request.pin.as_ref().is_none_or(|p| p.model.is_none());
+                if auto_model_selection
+                    && st.provider_limits.is_model_rejected(
+                        &candidate.machine_id,
+                        &candidate.agent_type,
+                        &candidate.model,
+                        now,
+                    )
+                {
+                    continue;
+                }
                 let definition = registry.resolved_definition(&candidate.agent_type)?;
                 let ttl = routing_telemetry(plan, &candidate.machine_id)
                     .map_or(30, |policy| policy.max_age_secs);
@@ -2799,6 +2811,18 @@ fn observe_routing_candidates_for_project(
                 && routing_fact_fresh(received_at, unix_timestamp(), ttl)
             {
                 let (connection, engine, agent_type, model) = &candidate_connections[&candidate_id];
+                let auto_model_selection = request.model.is_none()
+                    && request.pin.as_ref().is_none_or(|p| p.model.is_none());
+                if auto_model_selection
+                    && state.lock().recover_poison().provider_limits.is_model_rejected(
+                        &machine,
+                        agent_type,
+                        model,
+                        received_at,
+                    )
+                {
+                    continue;
+                }
                 let candidate_pool = crate::account_yield::pool_for_model(
                     &engine.to_ascii_lowercase(),
                     Some(model.as_str()),
@@ -12069,7 +12093,7 @@ fn remote_admission_outcome(
     task_id: &str,
     outcome: Result<(), String>,
 ) -> Result<Value, String> {
-    let st = state.lock().recover_poison();
+    let mut st = state.lock().recover_poison();
     let Some(mut task) = st.delegation_store.get(task_id)? else {
         return Err(outcome.err().unwrap_or_else(|| "task_unavailable".into()));
     };
@@ -12093,6 +12117,7 @@ fn remote_admission_outcome(
             }
         }
         task.error = Some(format!("remote_start_failed:{code}"));
+        record_rejected_model_from_task(&mut st.provider_limits, &task, unix_timestamp());
         st.delegation_store.save(&task)?;
     }
     current_task_view(&st, &task, true)
@@ -19482,6 +19507,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 }
             }
             if task.state == "failed" {
+                record_rejected_model_from_task(&mut st.provider_limits, &task, unix_timestamp());
                 if task.acknowledged_at.is_none()
                     && let Err(code) = quota_questions::ensure(&st, &task)
                 {
@@ -23455,6 +23481,42 @@ fn cross_provider_quota_switch_allowed(
     request.tier.is_some() && !has_explicit_model_or_engine
 }
 
+fn is_model_not_accepted_error(error: &str) -> bool {
+    error == "model_not_accepted"
+        || error.starts_with("model_not_accepted:")
+        || error == "remote_start_failed:model_not_accepted"
+        || error.starts_with("remote_start_failed:model_not_accepted:")
+}
+
+fn record_rejected_model_from_task(
+    limits: &mut crate::provider_limits::ProviderLimits,
+    task: &Task,
+    now: i64,
+) {
+    let Some(error) = task.error.as_deref() else {
+        return;
+    };
+    if !is_model_not_accepted_error(error) {
+        return;
+    }
+    let NativeDelegationRequest::Delegate {
+        agent_type,
+        model,
+        machine_id,
+        ..
+    } = &task.request
+    else {
+        return;
+    };
+    let machine = task
+        .remote_placement
+        .as_ref()
+        .map(|p| p.machine_id.as_str())
+        .or(machine_id.as_deref())
+        .unwrap_or("local");
+    limits.record_model_not_accepted(machine, agent_type, model, now);
+}
+
 fn attach_quota_switch_report(
     res: Result<Value, String>,
     request: &AutoDelegateV2,
@@ -23850,5 +23912,36 @@ mod spec326_lot1_tests {
         )
         .unwrap();
         assert!(silent.get("quota_switch_report").is_none());
+    }
+
+    #[test]
+    fn lot505_model_not_accepted_is_recorded_and_expires() {
+        assert!(is_model_not_accepted_error("model_not_accepted"));
+        assert!(is_model_not_accepted_error(
+            "remote_start_failed:model_not_accepted:exit=1"
+        ));
+        assert!(!is_model_not_accepted_error("usage_limit"));
+        let mut limits = crate::provider_limits::ProviderLimits::default();
+        let now = 1_796_803_000_i64;
+        assert!(!limits.is_model_rejected("ksstore", "antigravity", "gpt-oss-120b-medium", now));
+        limits.record_model_not_accepted("ksstore", "antigravity", "gpt-oss-120b-medium", now);
+        assert!(limits.is_model_rejected(
+            "ksstore",
+            "antigravity",
+            "gpt-oss-120b-medium",
+            now + 60
+        ));
+        assert!(!limits.is_model_rejected(
+            "ksstore",
+            "antigravity",
+            "gemini-4-carbon-high",
+            now + 60
+        ));
+        assert!(!limits.is_model_rejected(
+            "ksstore",
+            "antigravity",
+            "gpt-oss-120b-medium",
+            now + 7 * 3600
+        ));
     }
 }
