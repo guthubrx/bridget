@@ -11626,7 +11626,7 @@ fn remote_parent_proof(
                 parent: parent.clone(),
                 expected_revision: parent.revision,
             },
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(15),
         )
         .map_err(|e| format!("remote_parent_proof:{e:?}"))?;
         let WorkerResponseOperation::ParentProof {
@@ -23546,12 +23546,13 @@ struct QuotaSwitchMeta {
 
 /// Indique si Bridget est autorise a changer de fournisseur/modele dans la meme classe
 /// apres epuisement du quota.
-/// - Un `pin` avec `engine` ou `model` explicite (meme `strict: false`, y compris en
-///   posture `discovery` / `commit_view` comme un siege de concile) interdit toute
-///   bascule vers un autre fournisseur sans `quota_fallback_authorized=true` : seules
-///   les passes 1 et 2 (autre compte ou autre machine du meme moteur/modele) s'appliquent.
-/// - Une demande par classe `tier` sans `pin` moteur/modele (ou un verificateur de
-///   convergence automatique sans `pin`) reste autorisee a basculer.
+/// - Tout filtre explicite de fournisseur (`pin.engine`, `pin.model`, `engine`, `model`
+///   ou `connection_id`, y compris via CLI `bridget auto-delegate --engine ... --model ...`
+///   ou `--connection-id ...` en posture `discovery` / `commit_view`) interdit toute bascule
+///   vers un autre fournisseur sans `quota_fallback_authorized=true` : seules les passes 1
+///   et 2 (autre compte ou autre machine du meme moteur/modele) s'appliquent.
+/// - Une demande par classe `tier` sans contrainte fournisseur explicite (ou un verificateur
+///   de convergence automatique) reste autorisee a basculer.
 fn cross_provider_quota_switch_allowed(
     request: &AutoDelegateV2,
     policy: bridget_transport::protocol::QuotaExhaustionPolicy,
@@ -23562,11 +23563,14 @@ fn cross_provider_quota_switch_allowed(
     if request.quota_fallback_authorized == Some(true) {
         return true;
     }
-    let has_pinned_model_or_engine = request
+    let has_explicit_provider_constraint = request
         .pin
         .as_ref()
-        .is_some_and(|p| p.model.is_some() || p.engine.is_some());
-    if has_pinned_model_or_engine {
+        .is_some_and(|p| p.model.is_some() || p.engine.is_some())
+        || request.model.is_some()
+        || request.engine.is_some()
+        || request.connection_id.is_some();
+    if has_explicit_provider_constraint {
         return false;
     }
     if matches!(
@@ -23576,11 +23580,10 @@ fn cross_provider_quota_switch_allowed(
     ) {
         return true;
     }
-    // Une demande par classe `tier` sans modele/moteur explicitement demande mandate deja
-    // Bridget pour choisir tout fournisseur sain de cette classe (y compris avec un pin
-    // souple portant uniquement sur `machine_id`).
-    let has_explicit_model_or_engine = request.model.is_some() || request.engine.is_some();
-    request.tier.is_some() && !has_explicit_model_or_engine
+    // Une demande par classe `tier` sans modele/moteur/connexion explicitement demande
+    // mandate deja Bridget pour choisir tout fournisseur sain de cette classe (y compris
+    // avec un pin souple portant uniquement sur `machine_id`).
+    request.tier.is_some()
 }
 
 fn is_model_not_accepted_error(error: &str) -> bool {
@@ -24059,13 +24062,37 @@ mod spec326_lot1_tests {
             &req,
             QuotaExhaustionPolicy::SwitchAndReport
         ));
-        // En revanche, sans `pin` moteur/modele (verificateur automatique), `SwitchAndReport` reste permis.
+        // En revanche, sans contrainte moteur/modele/connexion (verificateur automatique),
+        // `SwitchAndReport` reste permis.
         let mut unpinned_verifier = req.clone();
         unpinned_verifier.pin = None;
         unpinned_verifier.engine = None;
         unpinned_verifier.model = None;
+        unpinned_verifier.connection_id = None;
         assert!(cross_provider_quota_switch_allowed(
             &unpinned_verifier,
+            QuotaExhaustionPolicy::SwitchAndReport
+        ));
+
+        // Cas reel CLI (`bridget auto-delegate --engine codex --model gpt-6.2-astra` ou
+        // `--connection-id codex-cartae-normal`, sans `pin`) en `discovery`/`commit_view` :
+        // jamais de bascule silencieuse vers un autre fournisseur sans `quota_fallback_authorized`.
+        let mut cli_engine_model = unpinned_verifier.clone();
+        cli_engine_model.engine = Some("codex".into());
+        cli_engine_model.model = Some("gpt-6.2-astra".into());
+        assert!(!cross_provider_quota_switch_allowed(
+            &cli_engine_model,
+            QuotaExhaustionPolicy::SwitchAndReport
+        ));
+        let mut cli_connection_only = unpinned_verifier.clone();
+        cli_connection_only.connection_id = Some("codex-cartae-normal".into());
+        assert!(!cross_provider_quota_switch_allowed(
+            &cli_connection_only,
+            QuotaExhaustionPolicy::SwitchAndReport
+        ));
+        cli_connection_only.quota_fallback_authorized = Some(true);
+        assert!(cross_provider_quota_switch_allowed(
+            &cli_connection_only,
             QuotaExhaustionPolicy::SwitchAndReport
         ));
 
