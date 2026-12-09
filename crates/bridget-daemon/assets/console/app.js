@@ -105,8 +105,8 @@ let state = {
   })(),
   usageTab: (() => {
     const urlTab = initialUrlParams.get("tab");
-    if (["cost", "tokens", "limits"].includes(urlTab)) return urlTab;
-    if (["cost", "tokens", "limits"].includes(savedPrefs.usageTab)) return savedPrefs.usageTab;
+    if (["cost", "tokens", "efficiency", "limits"].includes(urlTab)) return urlTab;
+    if (["cost", "tokens", "efficiency", "limits"].includes(savedPrefs.usageTab)) return savedPrefs.usageTab;
     return "limits";
   })(),
   usageAnalyticsWindow: (() => {
@@ -121,6 +121,17 @@ let state = {
   usageAnalyticsData: null,
   usageAnalyticsLoading: false,
   usageAnalyticsLoadedWindow: null,
+  efficiencyStep: (() => {
+    const s = initialUrlParams.get("step");
+    return ["hour", "day", "month"].includes(s) ? s : null;
+  })(),
+  efficiencyProject: "all",
+  efficiencyData: null,
+  efficiencyLoading: false,
+  efficiencyLoadedKey: null,
+  efficiencySimParams: { produce_s_to_a_pct: 80, standalone_s_to_a_pct: 50, verify_s_to_a_pct: 100, escalation_to_s_pct: 20, preverify_a_to_b: true },
+  efficiencySimResult: null,
+  efficiencySimLoading: false,
   usageRefreshing: false,
   usageRefreshingId: null,
   activeView: "fleet",
@@ -1900,6 +1911,9 @@ function selectView(rawView, opts = {}) {
     if ((state.usageTab === "cost" || state.usageTab === "tokens") && (!state.usageAnalyticsData || state.usageAnalyticsLoadedWindow !== state.usageAnalyticsWindow)) {
       loadUsageAnalytics(state.usageAnalyticsWindow, false);
     }
+    if (state.usageTab === "efficiency") {
+      loadUsageEfficiency(false);
+    }
   }
   if (view === "actions") {
     loadSnoozes();
@@ -2224,30 +2238,73 @@ function render() {
       analyticsMachine: state.usageAnalyticsMachine,
       analyticsProvider: state.usageAnalyticsProvider,
       analyticsBreakdown: state.usageAnalyticsBreakdown,
+      efficiencyData: state.efficiencyData,
+      efficiencyLoading: state.efficiencyLoading,
+      efficiencyStep: state.efficiencyStep,
+      efficiencyProject: state.efficiencyProject,
+      efficiencySimParams: state.efficiencySimParams,
+      efficiencySimResult: state.efficiencySimResult,
+      efficiencySimLoading: state.efficiencySimLoading,
       refreshing: state.usageRefreshing,
       refreshingId: state.usageRefreshingId,
       lang: state.lang,
       onUsageTab: (tab) => {
-        if (!["cost", "tokens", "limits"].includes(tab)) return;
+        if (!["cost", "tokens", "efficiency", "limits"].includes(tab)) return;
         state.usageTab = tab;
         saveBrowserUiPrefs();
         if ((tab === "cost" || tab === "tokens") && (!state.usageAnalyticsData || state.usageAnalyticsLoadedWindow !== state.usageAnalyticsWindow)) {
           loadUsageAnalytics(state.usageAnalyticsWindow, false);
         }
+        if (tab === "efficiency") {
+          loadUsageEfficiency(false);
+        }
         render();
       },
       onAnalyticsWindow: (days) => {
         const w = [1, 7, 30, 90].includes(Number(days)) ? Number(days) : 30;
-        if (w === state.usageAnalyticsWindow && state.usageAnalyticsData && state.usageAnalyticsLoadedWindow === w) return;
+        const changed = w !== state.usageAnalyticsWindow;
         state.usageAnalyticsWindow = w;
         saveBrowserUiPrefs();
-        loadUsageAnalytics(w, true);
+        if (state.usageTab === "efficiency") {
+          // Reinitialiser le pas auto uniquement si l'utilisateur n'a pas epingle de pas ou si 24h -> horaire
+          if (w === 1 && state.efficiencyStep === "month") state.efficiencyStep = "hour";
+          state.efficiencySimResult = null;
+          loadUsageEfficiency(true);
+        } else if (changed || !state.usageAnalyticsData || state.usageAnalyticsLoadedWindow !== w) {
+          loadUsageAnalytics(w, true);
+        }
         render();
       },
-      onAnalyticsMachine: (m) => { state.usageAnalyticsMachine = m || "all"; render(); },
-      onAnalyticsProvider: (p) => { state.usageAnalyticsProvider = p || "all"; render(); },
+      onAnalyticsMachine: (m) => {
+        state.usageAnalyticsMachine = m || "all";
+        if (state.usageTab === "efficiency") { state.efficiencySimResult = null; loadUsageEfficiency(true); }
+        render();
+      },
+      onAnalyticsProvider: (p) => {
+        state.usageAnalyticsProvider = p || "all";
+        if (state.usageTab === "efficiency") { state.efficiencySimResult = null; loadUsageEfficiency(true); }
+        render();
+      },
       onAnalyticsBreakdown: (b) => { state.usageAnalyticsBreakdown = b || "model"; render(); },
       onAnalyticsRetry: () => loadUsageAnalytics(state.usageAnalyticsWindow, true),
+      onEfficiencyStep: (step) => {
+        if (!["hour", "day", "month"].includes(step)) return;
+        state.efficiencyStep = step;
+        loadUsageEfficiency(true);
+        render();
+      },
+      onEfficiencyProject: (proj) => {
+        state.efficiencyProject = proj || "all";
+        state.efficiencySimResult = null;
+        loadUsageEfficiency(true);
+        render();
+      },
+      onEfficiencyRetry: () => loadUsageEfficiency(true),
+      onRunSimulation: (params) => runEfficiencySimulation(params),
+      onOpenIntrospection: () => {
+        state.settingsTab = "introspection";
+        selectView("settings");
+      },
       onFilter: (f) => { state.usageFilter = f || "all"; saveBrowserUiPrefs(); updateBreadcrumbs(); render(); },
       onRefresh: (force, subId) => loadUsage(Boolean(force), false, subId || null),
       onManageAccount: handleManageUsageAccount,
@@ -2593,6 +2650,71 @@ async function loadUsageAnalytics(windowDays = state.usageAnalyticsWindow, force
       state.usageAnalyticsLoading = false;
       if (state.activeView === "energy" && (state.usageTab === "cost" || state.usageTab === "tokens")) render();
     }
+  }
+}
+
+let usageEfficiencyReqSeq = 0;
+
+async function loadUsageEfficiency(force = false) {
+  const w = [1, 7, 30, 90].includes(Number(state.usageAnalyticsWindow)) ? Number(state.usageAnalyticsWindow) : 7;
+  const step = state.efficiencyStep || (w <= 1 ? "hour" : (w <= 30 ? "day" : "month"));
+  const mach = state.usageAnalyticsMachine || "all";
+  const prov = state.usageAnalyticsProvider || "all";
+  const proj = state.efficiencyProject || "all";
+  const tzOffsetMin = -new Date().getTimezoneOffset();
+  const key = `${w}|${step}|${mach}|${prov}|${proj}|${tzOffsetMin}`;
+  if (!force && state.efficiencyData && state.efficiencyLoadedKey === key) return;
+  usageEfficiencyReqSeq += 1;
+  const seq = usageEfficiencyReqSeq;
+  state.efficiencyLoading = true;
+  if (state.activeView === "energy" && state.usageTab === "efficiency") render();
+  try {
+    const qs = new URLSearchParams({
+      window_days: String(w),
+      step,
+      machine: mach,
+      provider: prov,
+      project: proj,
+      tz_offset_min: String(tzOffsetMin),
+    });
+    const res = await apiRequest(`/api/usage/efficiency?${qs.toString()}`);
+    if (seq !== usageEfficiencyReqSeq) return;
+    state.efficiencyData = res;
+    state.efficiencyLoadedKey = key;
+  } catch (e) {
+    if (seq !== usageEfficiencyReqSeq) return;
+    state.efficiencyData = { error: e.message || "Erreur chargement cockpit efficacité" };
+  } finally {
+    if (seq === usageEfficiencyReqSeq) {
+      state.efficiencyLoading = false;
+      if (state.activeView === "energy" && state.usageTab === "efficiency") render();
+    }
+  }
+}
+
+async function runEfficiencySimulation(params) {
+  state.efficiencySimParams = { ...state.efficiencySimParams, ...params };
+  state.efficiencySimLoading = true;
+  if (state.activeView === "energy" && state.usageTab === "efficiency") render();
+  try {
+    const w = [1, 7, 30, 90].includes(Number(state.usageAnalyticsWindow)) ? Number(state.usageAnalyticsWindow) : 7;
+    const body = {
+      window_days: w,
+      machine: state.usageAnalyticsMachine || "all",
+      provider: state.usageAnalyticsProvider || "all",
+      project: state.efficiencyProject || "all",
+      ...state.efficiencySimParams,
+    };
+    const res = await apiRequest("/api/usage/efficiency/simulate", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    state.efficiencySimResult = res;
+  } catch (e) {
+    showFeedback("err", "!", e.message || "Simulation impossible");
+  } finally {
+    state.efficiencySimLoading = false;
+    if (state.activeView === "energy" && state.usageTab === "efficiency") render();
   }
 }
 
@@ -3495,6 +3617,7 @@ function refreshCurrentView() {
   if (state.activeView === "energy") {
     loadArbitrage(true);
     if (state.usageTab === "cost" || state.usageTab === "tokens") loadUsageAnalytics(state.usageAnalyticsWindow, true);
+    if (state.usageTab === "efficiency") loadUsageEfficiency(true);
     return loadUsage(true);
   }
   if (state.activeView === "fleet") { loadTailscalePeers(); return loadMachines(true); }

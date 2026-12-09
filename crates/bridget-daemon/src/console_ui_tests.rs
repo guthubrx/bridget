@@ -2008,6 +2008,7 @@ fn spec327_console_assets_enforce_grammaire_kit_v011_strict_csp_and_zero_dashes(
         ("views/settings.js", VIEW_SETTINGS_JS),
         ("views/usage.js", VIEW_USAGE_JS),
         ("views/usage_analytics.js", VIEW_USAGE_ANALYTICS_JS),
+        ("views/efficiency_cockpit.js", VIEW_EFFICIENCY_COCKPIT_JS),
         ("vendor/grammaire-kit.css", GRAMMAIRE_KIT_CSS),
     ];
 
@@ -2335,6 +2336,128 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     assert_eq!(disc.status, 200);
     let ping_after = raw_http(port, "GET", "/api/incidents/pont-kairn/ping", &kairn_headers, None).await;
     assert_eq!(ping_after.status, 401);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn spec512_efficiency_cockpit_routes_steps_and_simulator() {
+    let dir = temp_private_dir("spec512-eff");
+    let prefs = dir.join("ui-prefs.json");
+    let reg = dir.join("agents.json");
+    write_private_registry(&reg, true);
+    let db_path = dir.join("bridget.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE native_delegations (task_id TEXT PRIMARY KEY, owner_instance TEXT, request_id TEXT, canonical TEXT, payload TEXT, bridget_build_id TEXT);
+         CREATE TABLE auto_admission_receipts (task_id TEXT, mode TEXT, created_at INTEGER);
+         CREATE TABLE usage_attribution (agent_id TEXT, task_id TEXT, project TEXT, machine TEXT, graph_id TEXT);
+         CREATE TABLE usage_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT, observed_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_creation_input_tokens INTEGER, cache_read_input_tokens INTEGER, source TEXT, provider_kind TEXT, model TEXT);
+         CREATE TABLE ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, sender TEXT, target TEXT, body TEXT, conversation_key TEXT);
+         CREATE TABLE bridget_build_history (build_id TEXT PRIMARY KEY, package_version TEXT, first_seen_at INTEGER, last_seen_at INTEGER, starts_count INTEGER);
+         CREATE TABLE convergence_metrics_raw (graph_id TEXT, step_id TEXT, project TEXT, outcome TEXT, iterations_used INTEGER, finished_at INTEGER);
+         CREATE TABLE usage_quota_history (sub_id TEXT NOT NULL, window TEXT NOT NULL, ts INTEGER NOT NULL, remaining_percent INTEGER NOT NULL, PRIMARY KEY (sub_id, window, ts));",
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let payload = json!({
+        "created_at": now - 1800,
+        "updated_at": now - 1600,
+        "state": "result_available",
+        "model": "claude-opus-5-5",
+        "child_agent": "ag-1",
+        "remote_placement": { "machine_id": "cartae" }
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO native_delegations VALUES ('t1', 'owner', 'req:s1:produce', 'account-claude-cartae', ?1, '94ea25536c1b')",
+        [payload],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO auto_admission_receipts VALUES ('t1', 'fallback', ?1)",
+        [now - 1800],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO usage_attribution VALUES ('ag-1', 't1', 'parix', 'cartae', 'g1')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO usage_samples (agent, observed_at, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, source, provider_kind, model) VALUES ('ag-1', ?1, 2000, 30000, 0, 100000, 'test', 'claude', 'claude-opus-5-5')",
+        [now - 1700],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (port, launch_token, _state) =
+        spawn_test_server(Some(reg.clone()), Some(reg), prefs, Duration::from_secs(60)).await;
+    let host_val = format!("127.0.0.1:{port}");
+    let origin_val = format!("http://127.0.0.1:{port}");
+    let host_only = [("Host", host_val.as_str())];
+
+    let auth_resp = raw_http(port, "GET", &format!("/?token={launch_token}"), &host_only, None).await;
+    assert_eq!(auth_resp.status, 303);
+    let set_cookie = auth_resp
+        .headers
+        .get("set-cookie")
+        .expect("cookie session")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let sess = raw_http(
+        port,
+        "GET",
+        "/api/session",
+        &[("Host", host_val.as_str()), ("Cookie", set_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(sess.status, 200);
+    let sess_json: Value = serde_json::from_str(&sess.body).unwrap();
+    let client_token = sess_json["client_token"].as_str().unwrap().to_string();
+    let auth_headers = [
+        ("Host", host_val.as_str()),
+        ("Origin", origin_val.as_str()),
+        ("Cookie", set_cookie.as_str()),
+        ("x-bridget-token", client_token.as_str()),
+    ];
+
+    let asset = raw_http(port, "GET", "/assets/views/efficiency_cockpit.js", &host_only, None).await;
+    assert_eq!(asset.status, 200);
+    assert!(asset.body.contains("renderEfficiencyCockpitPanel"));
+
+    for (qs, expected_step) in [
+        ("window_days=1&step=hour&tz_offset_min=60", "hour"),
+        ("window_days=7&step=day&tz_offset_min=60", "day"),
+        ("window_days=30&step=month&tz_offset_min=60", "month"),
+    ] {
+        let resp = raw_http(port, "GET", &format!("/api/usage/efficiency?{qs}"), &auth_headers, None).await;
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let j: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(j["step"], expected_step);
+        assert_eq!(j["kpis"]["total_tasks"], 1);
+        assert_eq!(j["kpis"]["completed_ok"], 1);
+        assert!(j["series"].as_array().is_some_and(|a| !a.is_empty()));
+    }
+
+    let sim = raw_http(
+        port,
+        "POST",
+        "/api/usage/efficiency/simulate",
+        &auth_headers,
+        Some(r#"{"window_days":7,"produce_s_to_a_pct":100,"escalation_to_s_pct":20,"preverify_a_to_b":true}"#),
+    )
+    .await;
+    assert_eq!(sim.status, 200, "{}", sim.body);
+    let sj: Value = serde_json::from_str(&sim.body).unwrap();
+    assert_eq!(sj["total_tasks_analyzed"], 1);
+    assert!(sj["saved_api_usd"].as_f64().unwrap_or(0.0) > 0.0);
 
     let _ = fs::remove_dir_all(&dir);
 }
