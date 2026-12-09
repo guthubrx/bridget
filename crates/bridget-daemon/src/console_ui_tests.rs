@@ -773,8 +773,8 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 11_600,
-        "budget UI dépassé : {ui_lines} lignes (max 11600 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons, Spec 326 Paramètres rail, Spec 327 grammaire-kit + CSP stricte, refonte Énergie & Routage et cockpit Efficacité)"
+        ui_lines <= 11_800,
+        "budget UI dépassé : {ui_lines} lignes (max 11800 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons, Spec 326 Paramètres rail, Spec 327 grammaire-kit + CSP stricte, refonte Énergie & Routage, cockpit Efficacité et incident-kit 1.5.0 : pastille, boîte Mes incidents)"
     );
 }
 
@@ -2122,10 +2122,24 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     let origin_val = format!("http://127.0.0.1:{port}");
     let host_only = [("Host", host_val.as_str())];
 
-    // 1. Assets vendor incident-kit 1.4.0 servis en CSP stricte + boutons/onglets presents.
+    // 1. Assets vendor incident-kit 1.5.0 servis en CSP stricte + boutons/onglets presents.
     assert!(INDEX_HTML.contains("href=\"./vendor/incident-kit.css\""));
     assert!(INDEX_HTML.contains("src=\"./vendor/incident-kit.iife.js\""));
     assert!(INDEX_HTML.contains("id=\"reportIncidentBtn\""));
+    assert!(INDEX_HTML.contains("data-view=\"incidents\""));
+    // 1.5.0 : pastille ronde, boite Outlook et vue de reglages pure montees par app.js.
+    for api in ["creerPastilleIncident", "creerBoiteIncidents", "creerSectionReglagesIncidents"] {
+        assert!(INCIDENT_KIT_JS.contains(api), "vendor sans {api}");
+        assert!(APP_JS.contains(&format!("ik.{api}")), "app.js ne monte pas {api}");
+    }
+    assert!(APP_JS.contains("modeReglagesUniquement: true"));
+    assert!(!APP_JS.contains("creerSectionIncidents("));
+    // CSP stricte : aucun style en ligne ni .style.* dans le kit ni dans l'integration.
+    assert!(!INCIDENT_KIT_JS.contains(".style.") && !INCIDENT_KIT_JS.contains("style=\""));
+    assert!(!INDEX_HTML.contains("style=\""));
+    for src in [INCIDENT_KIT_JS, INCIDENT_KIT_CSS, APP_JS, INDEX_HTML] {
+        assert!(!src.contains('\u{2014}') && !src.contains('\u{2013}'), "tiret cadratin ou demi-cadratin");
+    }
     for path in ["/vendor/incident-kit.css", "/vendor/incident-kit.iife.js"] {
         let resp = raw_http(port, "GET", path, &host_only, None).await;
         assert_eq!(resp.status, 200, "route {path}");
@@ -2259,7 +2273,7 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     let ping = raw_http(port, "GET", "/api/incidents/pont-kairn/ping", &kairn_headers, None).await;
     assert_eq!(ping.status, 200, "{}", ping.body);
     let ping_json: Value = serde_json::from_str(&ping.body).unwrap();
-    assert_eq!(ping_json, json!({"ok": true, "app": "bridget", "version": "1.4.0"}));
+    assert_eq!(ping_json, json!({"ok": true, "app": "bridget", "version": "1.5.0"}));
 
     let relay = raw_http(
         port,
