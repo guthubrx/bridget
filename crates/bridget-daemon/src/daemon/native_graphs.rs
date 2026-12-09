@@ -1284,16 +1284,53 @@ fn step_origin_base_commit(delegation: &AutoDelegateV2) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Aligne la machine cible d'une délégation aval (`base_from_step`, `verify`,
+/// reprise de convergence, `git_join`) sur la machine qui détient réellement le
+/// commit produit amont.
+///
+/// - Si la délégation porte un `pin` souple (`strict == false`) vers une autre
+///   machine, retire cette préférence machine (et vide `pin` s'il ne reste
+///   aucun autre axe) pour éviter que `routing_admission_plan` ne redirige la
+///   tâche vers un hôte qui n'a pas le commit produit.
+/// - Si la délégation impose strictement une autre machine (`pin.strict == true`
+///   ou `machine_id` explicite différent), refuse l'écrasement et retourne la
+///   machine en conflit.
+fn align_delegation_machine_to_producer(
+    target_delegation: &mut AutoDelegateV2,
+    producer_machine: &str,
+) -> Result<(), String> {
+    if let Some(ref mut pin) = target_delegation.pin
+        && let Some(pinned_machine) = pin.machine_id.as_deref()
+        && pinned_machine != producer_machine
+    {
+        if pin.strict {
+            return Err(pinned_machine.to_string());
+        }
+        pin.machine_id = None;
+        if pin.engine.is_none() && pin.model.is_none() {
+            target_delegation.pin = None;
+        }
+    }
+    if let Some(existing_machine) = target_delegation.machine_id.as_deref()
+        && existing_machine != producer_machine
+    {
+        return Err(existing_machine.to_string());
+    }
+    target_delegation.machine_id = Some(producer_machine.to_string());
+    Ok(())
+}
+
 /// Si la tâche productrice de cette étape de convergence a produit `commit` sur
 /// un worker distant (`remote_placement.is_some()`), ce commit existe dans le
 /// dépôt distant du worker et pas dans le dépôt source de l'hôte parent.
 ///
-/// - Si `target_delegation.machine_id` n'est pas imposé, épingle la machine du
-///   producteur afin que le vérificateur/l'escalade lise le commit là où il vit.
+/// - Si `target_delegation.machine_id` n'est pas imposé (ou seulement suggéré
+///   par un `pin` souple `strict: false`), aligne la machine sur celle du
+///   producteur afin que le vérificateur/l'étape aval lise le commit là où il vit.
 /// - Si `target_delegation.machine_id` correspond au producteur, retourne la
 ///   preuve interne permettant de valider le commit d'origine sur l'hôte parent
 ///   et le commit produit sur le worker, sans jamais affaiblir les droits parent.
-/// - Si l'appelant a explicitement imposé une autre machine, respecte sa
+/// - Si l'appelant a imposé strictement une autre machine, respecte sa
 ///   contrainte et renvoie `None`.
 fn resolve_graph_producer_commit_source_with_origin(
     store: &crate::delegation::DelegationStore,
@@ -1318,10 +1355,7 @@ fn resolve_graph_producer_commit_source_with_origin(
     if !attested {
         return None;
     }
-    if target_delegation.machine_id.is_none() {
-        target_delegation.machine_id = Some(placement.machine_id.clone());
-    }
-    if target_delegation.machine_id.as_deref() != Some(placement.machine_id.as_str()) {
+    if align_delegation_machine_to_producer(target_delegation, &placement.machine_id).is_err() {
         return None;
     }
     let origin_base_commit = origin_base_override
@@ -1486,10 +1520,7 @@ fn resolve_joined_commit_source_for_step(
     }
 
     let (machine_id, project_id, placement_base) = common_remote?;
-    if target_delegation.machine_id.is_none() {
-        target_delegation.machine_id = Some(machine_id.clone());
-    }
-    if target_delegation.machine_id.as_deref() != Some(machine_id.as_str()) {
+    if align_delegation_machine_to_producer(target_delegation, &machine_id).is_err() {
         return None;
     }
     let origin_base_commit = origin_base_override
@@ -1674,6 +1705,61 @@ fn resolve_step_base_from_parent(
             target_delegation,
         )
     });
+    if producer_source.is_none() {
+        let mut probe = target_delegation.clone();
+        probe.machine_id = None;
+        probe.pin = None;
+        let actual_remote_source = resolve_graph_producer_commit_source_with_origin(
+            store,
+            graph_owner,
+            &parent.delegation,
+            root_origin.as_deref(),
+            parent_task_id,
+            Some(&parent_commit),
+            &mut probe,
+        )
+        .or_else(|| {
+            parent.convergence_state.as_ref().and_then(|cs| {
+                resolve_convergence_producer_commit_source(
+                    store,
+                    graph_owner,
+                    &parent.delegation,
+                    root_origin.as_deref(),
+                    cs,
+                    Some(&parent_commit),
+                    &mut probe,
+                )
+            })
+        })
+        .or_else(|| {
+            resolve_joined_commit_source_for_step(
+                steps,
+                store,
+                graph_owner,
+                parent,
+                root_origin.as_deref(),
+                Some(&parent_commit),
+                &mut probe,
+            )
+        });
+        if let Some(src) = actual_remote_source {
+            let requested_machine = target_delegation
+                .pin
+                .as_ref()
+                .filter(|p| p.strict)
+                .and_then(|p| p.machine_id.as_deref())
+                .or(target_delegation.machine_id.as_deref());
+            if let Some(req_machine) = requested_machine
+                && req_machine != src.machine_id
+            {
+                let short_sha = &parent_commit[..parent_commit.len().min(12)];
+                return Err(format!(
+                    "base_from_step_machine_conflict: l'étape parente '{parent_step_id}' a produit le commit {short_sha} sur '{}', alors que '{step_id}' impose '{req_machine}'. Ce commit n'existe pas sur '{req_machine}' (ni dans le dépôt source). Retirer strict=true ou pin.machine_id sur '{step_id}', épingler aussi '{parent_step_id}' sur '{req_machine}', ou intégrer d'abord {short_sha} dans le dépôt source.",
+                    src.machine_id
+                ));
+            }
+        }
+    }
     Ok((parent_commit, root_origin, producer_source))
 }
 
@@ -8982,6 +9068,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     );
                                     graph.steps[idx].delegation.machine_id =
                                         delegation.machine_id.clone();
+                                    graph.steps[idx].delegation.pin = delegation.pin.clone();
                                     producer_source = ps;
                                 }
                                 Err(err_msg) => {
@@ -9009,6 +9096,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             if ps.is_some() {
                                 graph.steps[idx].delegation.machine_id =
                                     delegation.machine_id.clone();
+                                graph.steps[idx].delegation.pin = delegation.pin.clone();
                             }
                             producer_source = ps;
                         }
@@ -19476,6 +19564,251 @@ mod tests {
             "monordinateur",
         );
         assert_eq!(alts, vec!["cartae".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec519_base_from_step_reconciles_soft_pin_and_rejects_strict_machine_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-spec519-base-from-step-pin-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = DelegationStore::open(&dir.join("bridget.db")).unwrap();
+
+        let owner = "10ba16ab-0d67-4f22-adea-6437e0177d2e";
+        let sha_origin = "56a53e01f1dfe24ab63180827a10954149416ffb";
+        let sha_parent = "0f6c32288ca2a854e50b5439e913f8d83292ae7b";
+        let project_id = "auto-54c0347616de987c5493e28c7690a30a";
+
+        let mut parent_task = crate::delegation::lineage_test_task(
+            "d2173156-98bf-415b-a091-92597cf0ae29",
+            owner,
+            "inst-parent",
+            "inst-parent",
+            "child-reunir-lots",
+            Some("cinst-reunir-lots"),
+            "result_available",
+            100,
+        );
+        parent_task.remote_placement = Some(bridget_transport::protocol::RemotePlacement {
+            machine_id: "cartae".into(),
+            worker_id: "worker-cartae".into(),
+            provisioning_revision: 1,
+            project_id: project_id.into(),
+            mapping_revision: 1,
+            origin_host: "monordinateur".into(),
+            origin_cwd: "/Users/moi/Nextcloud/10.Scripts/73.parix".into(),
+            source_root_identity: format!(
+                "/home/moi/.local/share/bridget-projects/{project_id}/mirror.git"
+            ),
+            relative_cwd: ".".into(),
+            execution_cwd: format!(
+                "/home/moi/.local/share/bridget-projects/{project_id}/repository/.worktrees/d2173156"
+            ),
+            base_commit: Some(sha_origin.into()),
+            definition_digest: "def".into(),
+            permission_digest: "perm".into(),
+        });
+        parent_task.workspace = Some(crate::delegation::WorkspaceRecord {
+            strategy: crate::delegation::WorkspaceStrategy::Worktree,
+            commit_view: None,
+            state: crate::delegation::WorkspaceState::Kept,
+            toplevel: format!("/home/moi/.local/share/bridget-projects/{project_id}/repository"),
+            path: format!(
+                "/home/moi/.local/share/bridget-projects/{project_id}/repository/.worktrees/d2173156"
+            ),
+            branch: "bridget/d2173156".into(),
+            base_commit: sha_origin.into(),
+            head_commit: Some(sha_parent.into()),
+            branch_commit: Some(sha_parent.into()),
+            head_on_branch: Some(true),
+            commit_count: Some(1),
+            commits: vec![],
+            truncated: false,
+            dirty: Some(false),
+        });
+        store
+            .insert(&parent_task, "req-reunir-lots", b"req-reunir-lots")
+            .unwrap();
+
+        let parent_step = NativeGraphStepRecord {
+            step_id: "reunir_lots".into(),
+            depends_on: Vec::new(),
+            base_from_step: None,
+            origin_base_commit: Some(sha_origin.into()),
+            when: GraphStepCondition::default(),
+            when_outcomes: Vec::new(),
+            pass_dependency_results: false,
+            model_tier: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
+            blackboard_reads: Vec::new(),
+            blackboard_writes: Vec::new(),
+            blackboard_reads_injected: 0,
+            blackboard_writes_applied: 0,
+            metrics_recorded: false,
+            delegation: {
+                let mut d = sample_auto("reunir_lots");
+                d.cwd = "/Users/moi/Nextcloud/10.Scripts/73.parix".into();
+                d.machine_id = None;
+                d.expected_base_commit = Some(sha_origin.into());
+                d.workspace = Some(WorkspaceRequest::Worktree {
+                    base_ref: Some(sha_origin.into()),
+                    branch: Some("sol-3d-reunion-2".into()),
+                });
+                d
+            },
+            convergence: None,
+            convergence_state: None,
+            map: None,
+            map_state: None,
+            state: "completed".into(),
+            task_id: Some(parent_task.task_id.clone()),
+            error: None,
+            error_detail: None,
+            result_excerpt: None,
+            factual_summary: None,
+            started_at: Some(100),
+            finished_at: Some(200),
+        };
+        let steps = vec![parent_step];
+
+        // 1) Pin souple (`strict: false`) vers `ksstore` alors que le parent a produit sur `cartae` :
+        //    retire le pin machine en conflit, aligne `machine_id = cartae` et retourne `producer_source`.
+        let mut soft_pin_del = sample_auto("formes_maillage");
+        soft_pin_del.cwd = "/Users/moi/Nextcloud/10.Scripts/73.parix".into();
+        soft_pin_del.machine_id = None;
+        soft_pin_del.pin = Some(bridget_transport::protocol::DelegationPin {
+            machine_id: Some("ksstore".into()),
+            engine: None,
+            model: None,
+            reason: "preference machine ksstore pour les donnees".into(),
+            strict: false,
+        });
+        soft_pin_del.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(sha_origin.into()),
+            branch: Some("sol-3d-formes".into()),
+        });
+        let (commit, origin, ps) = resolve_step_base_from_parent(
+            &steps,
+            &store,
+            owner,
+            "formes_maillage",
+            "reunir_lots",
+            &mut soft_pin_del,
+        )
+        .expect("pin souple doit se reconcilier sur la machine du parent");
+        assert_eq!(commit, sha_parent);
+        assert_eq!(origin.as_deref(), Some(sha_origin));
+        assert_eq!(soft_pin_del.machine_id.as_deref(), Some("cartae"));
+        assert!(
+            soft_pin_del.pin.is_none(),
+            "le pin machine seul doit etre vide pour rester valide"
+        );
+        let ps = ps.expect("producer_source attendu sur cartae");
+        assert_eq!(ps.machine_id, "cartae");
+        assert_eq!(ps.produced_commit, sha_parent);
+        assert_eq!(ps.origin_base_commit.as_deref(), Some(sha_origin));
+
+        // 2) Pin souple mixte (`machine_id: ksstore` + `model: claude-opus-5`) :
+        //    retire uniquement `pin.machine_id`, conserve `pin.model` valide et aligne `cartae`.
+        let mut mixed_soft_del = sample_auto("formes_maillage_mixte");
+        mixed_soft_del.cwd = "/Users/moi/Nextcloud/10.Scripts/73.parix".into();
+        mixed_soft_del.machine_id = None;
+        mixed_soft_del.pin = Some(bridget_transport::protocol::DelegationPin {
+            machine_id: Some("ksstore".into()),
+            engine: None,
+            model: Some("claude-opus-5".into()),
+            reason: "preference ksstore et modele opus".into(),
+            strict: false,
+        });
+        mixed_soft_del.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(sha_origin.into()),
+            branch: None,
+        });
+        let (_, _, ps_mixed) = resolve_step_base_from_parent(
+            &steps,
+            &store,
+            owner,
+            "formes_maillage_mixte",
+            "reunir_lots",
+            &mut mixed_soft_del,
+        )
+        .expect("pin souple mixte doit conserver le modele et aligner la machine");
+        assert_eq!(mixed_soft_del.machine_id.as_deref(), Some("cartae"));
+        let kept_pin = mixed_soft_del
+            .pin
+            .as_ref()
+            .expect("pin.model doit rester present");
+        assert!(kept_pin.validate().is_ok());
+        assert_eq!(kept_pin.machine_id, None);
+        assert_eq!(kept_pin.model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(ps_mixed.expect("producer_source mixte").machine_id, "cartae");
+
+        // 3) Pin strict (`strict: true`) vers `ksstore` alors que le parent a produit sur `cartae` :
+        //    refus explicite `base_from_step_machine_conflict` (pas de `workspace_base_unavailable`).
+        let mut strict_pin_del = sample_auto("formes_maillage_strict");
+        strict_pin_del.cwd = "/Users/moi/Nextcloud/10.Scripts/73.parix".into();
+        strict_pin_del.machine_id = None;
+        strict_pin_del.pin = Some(bridget_transport::protocol::DelegationPin {
+            machine_id: Some("ksstore".into()),
+            engine: None,
+            model: None,
+            reason: "contrainte materielle stricte sur ksstore".into(),
+            strict: true,
+        });
+        strict_pin_del.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(sha_origin.into()),
+            branch: None,
+        });
+        let err = resolve_step_base_from_parent(
+            &steps,
+            &store,
+            owner,
+            "formes_maillage_strict",
+            "reunir_lots",
+            &mut strict_pin_del,
+        )
+        .expect_err("pin strict en conflit doit refuser explicitement");
+        assert!(
+            err.starts_with("base_from_step_machine_conflict:"),
+            "erreur inattendue: {err}"
+        );
+        assert!(err.contains("cartae") && err.contains("ksstore"), "err={err}");
+        assert_eq!(
+            strict_pin_del
+                .pin
+                .as_ref()
+                .and_then(|p| p.machine_id.as_deref()),
+            Some("ksstore"),
+            "le pin strict ne doit pas etre ecrase"
+        );
+
+        // 4) `machine_id` explicite different sans pin -> refus explicite `base_from_step_machine_conflict`.
+        let mut explicit_other_del = sample_auto("formes_maillage_explicit");
+        explicit_other_del.cwd = "/Users/moi/Nextcloud/10.Scripts/73.parix".into();
+        explicit_other_del.machine_id = Some("ksstore".into());
+        explicit_other_del.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: Some(sha_origin.into()),
+            branch: None,
+        });
+        let err_explicit = resolve_step_base_from_parent(
+            &steps,
+            &store,
+            owner,
+            "formes_maillage_explicit",
+            "reunir_lots",
+            &mut explicit_other_del,
+        )
+        .expect_err("machine_id explicite different doit refuser explicitement");
+        assert!(
+            err_explicit.starts_with("base_from_step_machine_conflict:"),
+            "erreur inattendue: {err_explicit}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
