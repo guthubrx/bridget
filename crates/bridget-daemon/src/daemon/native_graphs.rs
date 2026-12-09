@@ -6927,8 +6927,14 @@ fn try_schedule_flex_step_quota_failover(
                     step.delegation.pin = None;
                 }
             }
+        } else if has_model_or_engine
+            && step.delegation.quota_fallback_authorized != Some(true)
+        {
+            // Jamais changer silencieusement de fournisseur/modele sur un pin moteur/modele
+            // sans autorisation explicite `quota_fallback_authorized=true`.
+            return false;
         } else {
-            // Toute la flotte a deja ete essayee pour ce modele : basculer vers un autre fournisseur sain.
+            // Toute la flotte a deja ete essayee pour ce modele et la bascule est autorisee.
             step.delegation.engine = None;
             step.delegation.model = None;
             step.delegation.effort = None;
