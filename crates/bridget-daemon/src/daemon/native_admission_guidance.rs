@@ -225,6 +225,11 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "Cette clé appartient déjà à une enveloppe différente. Changer le brief, le SHA, le cwd ou le workspace constitue une nouvelle demande. Une nouvelle clé est permise seulement après clarification de l’ancienne issue et absence de mission à doubler. Ne pas modifier le reçu ou recréer une tâche inconnue.",
             None,
         ),
+        "graph_step_closed" => (
+            "Soumettez une nouvelle étape sous une nouvelle clé si ce travail reste utile.",
+            "Le graphe parent a déjà classé cette étape en échec avant toute tâche. Cette admission est close : aucune mission ne sera lancée sous cette clé, et une nouvelle clé ne crée donc pas de doublon. Conserver l’ancienne clé pour l’historique.",
+            None,
+        ),
         "task_unavailable" => (
             "Utilisez l’identifiant réel renvoyé par l’admission, depuis son parent propriétaire.",
             "Cette session ne peut pas lire cette tâche avec cet identifiant : le suivi natif (bridget_task_status) est réservé au parent propriétaire et ne s’applique pas à la session exécutante. Ce refus ne distingue pas une tâche absente d’une tâche hors de ses droits. La session exécutante reçoit son budget de ronde dans sa carte de mission et une pré-alerte avant échéance pour les rondes d’au moins 5 min. Vérifier l’identifiant et la session propriétaire ; ne pas utiliser un identifiant fictif et ne pas demander à un autre agent de contourner la propriété. Ne pas relancer une mission pour tester la lecture.",
