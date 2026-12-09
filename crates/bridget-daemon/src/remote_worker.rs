@@ -5933,7 +5933,7 @@ struct WorkerRuntime {
     config: WorkerRuntimeConfig,
     identity: WorkerIdentity,
     credential: IdentityCredential,
-    store: WorkerStore,
+    store: Arc<WorkerStore>,
     markers: ManagedMarkerStore,
     source: crate::lifecycle::SourceEnvironment,
     prepared: BTreeMap<String, PreparedRuntime>,
@@ -8437,8 +8437,10 @@ impl WorkerRuntime {
 
     fn new(config: WorkerRuntimeConfig) -> Result<Self, String> {
         let (identity, credential, source) = read::inputs(&config)?;
-        let store = WorkerStore::open(&config.state_root.join("store"), identity.clone())
-            .map_err(|e| e.to_string())?;
+        let store = Arc::new(
+            WorkerStore::open(&config.state_root.join("store"), identity.clone())
+                .map_err(|e| e.to_string())?,
+        );
         private_dir(&store.root.join("markers")).map_err(|e| e.to_string())?;
         private_dir(&config.state_root.join("journals")).map_err(|e| e.to_string())?;
         let markers = ManagedMarkerStore::at_directory(store.root.join("markers"));
@@ -10629,61 +10631,9 @@ impl WorkerRuntime {
             WorkerRequestOperation::Cancel {
                 target: WorkerCancelScope::Command {},
             } => self.cancel(&request.command),
-            WorkerRequestOperation::ParentProof {
-                parent,
-                expected_revision,
-            } => {
-                let receipt = self.store.command(&request.command).map_err(refuse)?;
-                if !matches!(receipt.phase, WorkerCommandPhase::Released)
-                    || receipt.effective_placement().execution_cwd != parent.cwd
-                {
-                    return Err(WorkerRefusal::Unauthorized);
-                }
-                let permission_digest =
-                    crate::native_permissions::prove_parent_permissions(parent, *expected_revision)
-                        .map_err(|_| WorkerRefusal::PermissionsChanged)?;
-                Ok(WorkerResponseOperation::ParentProof {
-                    parent: parent.clone(),
-                    permission_digest,
-                })
-            }
-            WorkerRequestOperation::ParentSourceProof { parent, source } => {
-                let receipt = self.store.command(&request.command).map_err(refuse)?;
-                if receipt.phase != WorkerCommandPhase::Released
-                    || receipt.effective_placement().execution_cwd != parent.cwd
-                {
-                    return Err(WorkerRefusal::Unauthorized);
-                }
-                let permission_digest =
-                    crate::native_permissions::prove_parent_permissions(parent, parent.revision)
-                        .map_err(|_| WorkerRefusal::PermissionsChanged)?;
-                let source_error = (|| {
-                    let root = fs::canonicalize(&parent.cwd)
-                        .map_err(|_| "workspace_base_preflight_failed")?;
-                    let cwd = fs::canonicalize(&source.cwd)
-                        .map_err(|_| "workspace_base_preflight_failed")?;
-                    if !cwd.starts_with(&root) {
-                        return Err("cwd_outside_parent_project".to_owned());
-                    }
-                    let mut canonical_source = source.clone();
-                    canonical_source.cwd = cwd.to_string_lossy().into_owned();
-                    crate::lifecycle::validate_parent_source_base(parent, &canonical_source)
-                })()
-                .err()
-                .map(|mut code| {
-                    code.truncate(code.floor_char_boundary(1024));
-                    code
-                });
-                let after =
-                    crate::native_permissions::prove_parent_permissions(parent, parent.revision)
-                        .map_err(|_| WorkerRefusal::PermissionsChanged)?;
-                if after != permission_digest {
-                    return Err(WorkerRefusal::PermissionsChanged);
-                }
-                Ok(WorkerResponseOperation::ParentSourceProof {
-                    permission_digest,
-                    source_error,
-                })
+            WorkerRequestOperation::ParentProof { .. }
+            | WorkerRequestOperation::ParentSourceProof { .. } => {
+                handle_parent_proof_request(&self.store, request)
             }
             WorkerRequestOperation::JournalPage { after_seq, limit } => {
                 self.journal(&request.command, *after_seq, *limit)
@@ -10893,6 +10843,136 @@ fn send_catalogue_frame(
 
 /// Lectures d’origine bornées comme les attentes du maître, conservées au travers des reconnexions.
 /// Elles ne bloquent ni Release ni la maintenance du worker.
+const MAX_PARENT_PROOFS: usize = 8;
+
+fn handle_parent_proof_request(
+    store: &WorkerStore,
+    request: &WorkerRequest,
+) -> Result<WorkerResponseOperation, WorkerRefusal> {
+    match &request.request {
+        WorkerRequestOperation::ParentProof {
+            parent,
+            expected_revision,
+        } => {
+            let receipt = store.command(&request.command).map_err(refuse)?;
+            if !matches!(receipt.phase, WorkerCommandPhase::Released)
+                || receipt.effective_placement().execution_cwd != parent.cwd
+            {
+                return Err(WorkerRefusal::Unauthorized);
+            }
+            let permission_digest =
+                crate::native_permissions::prove_parent_permissions(parent, *expected_revision)
+                    .map_err(|_| WorkerRefusal::PermissionsChanged)?;
+            Ok(WorkerResponseOperation::ParentProof {
+                parent: parent.clone(),
+                permission_digest,
+            })
+        }
+        WorkerRequestOperation::ParentSourceProof { parent, source } => {
+            let receipt = store.command(&request.command).map_err(refuse)?;
+            if receipt.phase != WorkerCommandPhase::Released
+                || receipt.effective_placement().execution_cwd != parent.cwd
+            {
+                return Err(WorkerRefusal::Unauthorized);
+            }
+            let permission_digest =
+                crate::native_permissions::prove_parent_permissions(parent, parent.revision)
+                    .map_err(|_| WorkerRefusal::PermissionsChanged)?;
+            let source_error = (|| {
+                let root = fs::canonicalize(&parent.cwd)
+                    .map_err(|_| "workspace_base_preflight_failed")?;
+                let cwd = fs::canonicalize(&source.cwd)
+                    .map_err(|_| "workspace_base_preflight_failed")?;
+                if !cwd.starts_with(&root) {
+                    return Err("cwd_outside_parent_project".to_owned());
+                }
+                let mut canonical_source = source.clone();
+                canonical_source.cwd = cwd.to_string_lossy().into_owned();
+                crate::lifecycle::validate_parent_source_base(parent, &canonical_source)
+            })()
+            .err()
+            .map(|mut code| {
+                code.truncate(code.floor_char_boundary(1024));
+                code
+            });
+            let after =
+                crate::native_permissions::prove_parent_permissions(parent, parent.revision)
+                    .map_err(|_| WorkerRefusal::PermissionsChanged)?;
+            if after != permission_digest {
+                return Err(WorkerRefusal::PermissionsChanged);
+            }
+            Ok(WorkerResponseOperation::ParentSourceProof {
+                permission_digest,
+                source_error,
+            })
+        }
+        _ => Err(WorkerRefusal::InvalidEnvelope),
+    }
+}
+
+/// Traite ParentProof et ParentSourceProof hors de la boucle principale du worker afin
+/// qu'une preparation Git ou un demarrage CLI lent n'affame jamais la preuve parente.
+fn dispatch_parent_proof(
+    request: WorkerRequest,
+    store: Arc<WorkerStore>,
+    writer: Arc<Mutex<UnixStream>>,
+    disconnected: Arc<AtomicBool>,
+    slots: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let busy = slots
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_PARENT_PROOFS).then_some(n + 1)
+        })
+        .is_err();
+    let make_response = |op: WorkerResponseOperation| WorkerResponse {
+        version: REMOTE_WORKER_VERSION,
+        correlation_id: request.correlation_id.clone(),
+        connection_epoch: request.connection_epoch.clone(),
+        worker: request.worker.clone(),
+        command: request.command.clone(),
+        response: op,
+    };
+    if busy {
+        let response = make_response(WorkerResponseOperation::Rejected {
+            reason: WorkerRefusal::ResourceLimit,
+        });
+        let _ = send_worker_frame(&writer, &WrapperToDaemon::WorkerResponse { response });
+        return;
+    }
+    struct Permit(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let permit = Permit(slots);
+    std::thread::spawn(move || {
+        let _permit = permit;
+        if disconnected.load(Ordering::Acquire) {
+            return;
+        }
+        let op = match handle_parent_proof_request(&store, &request) {
+            Ok(response) => response,
+            Err(reason) => WorkerResponseOperation::Rejected { reason },
+        };
+        if disconnected.load(Ordering::Acquire) {
+            return;
+        }
+        let response = WorkerResponse {
+            version: REMOTE_WORKER_VERSION,
+            correlation_id: request.correlation_id,
+            connection_epoch: request.connection_epoch,
+            worker: request.worker,
+            command: request.command,
+            response: op,
+        };
+        if response.validate().is_err() {
+            return;
+        }
+        let _ = send_worker_frame(&writer, &WrapperToDaemon::WorkerResponse { response });
+    });
+}
+
 fn dispatch_origin_proof(
     request: bridget_transport::protocol::OriginProofRequest,
     writer: Arc<Mutex<UnixStream>>,
@@ -11252,6 +11332,7 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
     );
     let origin_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let origin_preparation_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let parent_proof_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Unique pour toutes les reconnexions ; aucune seconde lecture tant que
     // la précédente n'a pas effectivement terminé.
     let candidate_probe_slot = Arc::new(AtomicBool::new(false));
@@ -11405,6 +11486,8 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
         let writer_for_reader = writer.clone();
         let origin_slots = origin_slots.clone();
         let origin_preparation_slots = origin_preparation_slots.clone();
+        let parent_proof_slots = parent_proof_slots.clone();
+        let store_for_reader = runtime.store.clone();
         let origin_registry = runtime.config.registry_path.clone();
         let reader_thread = std::thread::spawn(move || {
             while !read_disconnected.load(Ordering::Acquire) {
@@ -11460,6 +11543,20 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
                                         | WorkerRequestOperation::FenceUnstarted { .. }
                                 )) =>
                         {
+                            if matches!(
+                                &request.request,
+                                WorkerRequestOperation::ParentProof { .. }
+                                    | WorkerRequestOperation::ParentSourceProof { .. }
+                            ) {
+                                dispatch_parent_proof(
+                                    request,
+                                    store_for_reader.clone(),
+                                    writer_for_reader.clone(),
+                                    read_disconnected.clone(),
+                                    parent_proof_slots.clone(),
+                                );
+                                continue;
+                            }
                             WorkerInbound::Request(request)
                         }
                         Ok(DaemonToWrapper::CandidateProbe { probe })
@@ -12550,6 +12647,118 @@ fn prune_stale_commit_view_without_record_and_orphan_worktree_salvaged() {
         git(&repo, &["show", "refs/bridget-salvage/orphan99:draft.txt"]),
         "sauvetage orphelin"
     );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(test)]
+#[test]
+fn dispatch_parent_proof_runs_out_of_band_and_bounds_slots() {
+    use bridget_transport::protocol::ProviderPermissions;
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("b-parent-proof-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = WorkerIdentity {
+        machine_id: "mac".into(),
+        worker_id: "worker-mac".into(),
+        provisioning_revision: 1,
+    };
+    let store = Arc::new(WorkerStore::open(&root.join("store"), worker.clone()).unwrap());
+    let (writer_end, reader_end) = UnixStream::pair().unwrap();
+    reader_end
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let writer = Arc::new(Mutex::new(writer_end));
+    let mut reader = BufReader::new(reader_end);
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let parent = ProviderPermissions {
+        version: 1,
+        source: "t3code".into(),
+        run_id: "run-1".into(),
+        provider_session_id: "sess-1".into(),
+        provider_instance_id: "inst-1".into(),
+        revision: 1,
+        driver: "claude".into(),
+        cwd: root.to_string_lossy().into_owned(),
+        runtime_mode: "full-access".into(),
+        interaction_mode: "default".into(),
+        provider_policy: serde_json::json!({}),
+    };
+    let make_req = |corr: &str| WorkerRequest {
+        version: REMOTE_WORKER_VERSION,
+        correlation_id: corr.into(),
+        connection_epoch: "epoch-1".into(),
+        worker: worker.clone(),
+        command: WorkerCommandIdentity {
+            command_id: "cmd-unknown".into(),
+            task_id: "task-unknown".into(),
+            instance_id: "inst-1".into(),
+            generation: 1,
+        },
+        request: WorkerRequestOperation::ParentProof {
+            parent: parent.clone(),
+            expected_revision: 1,
+        },
+    };
+
+    // 1. File de slots saturee : refus immediat ResourceLimit sans bloquer le reader.
+    let saturated = Arc::new(std::sync::atomic::AtomicUsize::new(MAX_PARENT_PROOFS));
+    dispatch_parent_proof(
+        make_req("corr-busy"),
+        store.clone(),
+        writer.clone(),
+        disconnected.clone(),
+        saturated.clone(),
+    );
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let frame: WrapperToDaemon = serde_json::from_str(line.trim()).unwrap();
+    assert!(matches!(
+        frame,
+        WrapperToDaemon::WorkerResponse {
+            response: WorkerResponse {
+                correlation_id,
+                response: WorkerResponseOperation::Rejected {
+                    reason: WorkerRefusal::ResourceLimit
+                },
+                ..
+            }
+        } if correlation_id == "corr-busy"
+    ));
+
+    // 2. Slot libre : execute hors-boucle, renvoie une reponse correlee et libere le slot.
+    let slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    dispatch_parent_proof(
+        make_req("corr-oob"),
+        store.clone(),
+        writer.clone(),
+        disconnected.clone(),
+        slots.clone(),
+    );
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let frame: WrapperToDaemon = serde_json::from_str(line.trim()).unwrap();
+    assert!(matches!(
+        frame,
+        WrapperToDaemon::WorkerResponse {
+            response: WorkerResponse {
+                correlation_id,
+                response: WorkerResponseOperation::Rejected {
+                    reason: WorkerRefusal::StoreUnavailable
+                },
+                ..
+            }
+        } if correlation_id == "corr-oob"
+    ));
+    for _ in 0..50 {
+        if slots.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(slots.load(Ordering::Acquire), 0);
 
     let _ = fs::remove_dir_all(root);
 }
