@@ -1526,10 +1526,12 @@ fn execute_send(
             "issued_at",
             "cross_project_reason",
             "intent",
+            "strict_steer",
         ],
     )?;
     // Refus de forme avant toute connexion, même celle de résolution UUID.
     let reply = optional_bool(arguments, "reply")?.unwrap_or(false);
+    let strict_steer = optional_bool(arguments, "strict_steer")?.unwrap_or(false);
     let requested_intent = match arguments.get("intent") {
         None => None,
         Some(Value::String(value))
@@ -1551,6 +1553,12 @@ fn execute_send(
         return Err(ToolError::Technical {
             code: "invalid_intent",
             message: "steer ne peut pas demander reply=true".into(),
+        });
+    }
+    if strict_steer && requested_intent != Some("steer") {
+        return Err(ToolError::Technical {
+            code: "invalid_intent",
+            message: "strict_steer est réservé à intent=steer".into(),
         });
     }
     let cross_project_reason = project_reason(arguments)?;
@@ -1622,7 +1630,12 @@ fn execute_send(
     message.cross_project_reason = cross_project_reason;
     message.intent = match requested_intent {
         Some("information") => Some(bridget_core::MessageIntent::StoreOnly),
-        Some("steer") => Some(bridget_core::MessageIntent::SteerCurrent),
+        Some("steer") => {
+            if !strict_steer {
+                message.references.push("steer-or-queue".to_string());
+            }
+            Some(bridget_core::MessageIntent::SteerCurrent)
+        }
         Some("interrupt") => Some(bridget_core::MessageIntent::InterruptAndStart),
         _ => None, // queue explicite et absence gardent les octets historiques.
     };
@@ -2830,8 +2843,18 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                 "Réponse conservée dans le ledger sans réveil du destinataire.".to_string()
             }),
         }),
-        IdempotencyIssue::Accepted { .. } => {
-            json!({ "status": "accepted", "id": id, "issued_at": issued_at, "hops": 4 })
+        IdempotencyIssue::Accepted { delivery_mode, .. } => {
+            let mut result =
+                json!({ "status": "accepted", "id": id, "issued_at": issued_at, "hops": 4 });
+            if delivery_mode.as_deref() == Some("queued_next_turn") {
+                result["delivery_mode"] = json!("queued_next_turn");
+                result["steer_fallback"] = json!(true);
+                result["effect"] = json!("queued_next_turn");
+                result["reason"] = json!(
+                    "Ce moteur ne prend pas en charge le guidage en plein tour : consigne mise en file pour le tour suivant dans la même session (sans perdre le contexte ni le worktree). Ne pas appeler bridget_task_cancel sauf si le travail en cours est devenu périmé."
+                );
+            }
+            result
         }
         IdempotencyIssue::Rejected {
             category, reason, ..
@@ -2848,23 +2871,36 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
         // sur la prose. Tant que le cas nominal s'annonçait `outcome_unknown`,
         // chaque agent revérifiait le ledger à la main — c'est le défaut mesuré
         // sur ~100 envois d'une seule journée.
-        IdempotencyIssue::OutcomeUnknown { delivery_id, .. } => {
-            match attestation_de_depot(delivery_id.as_deref()) {
-                Some(delivery_id) => json!({
+        IdempotencyIssue::OutcomeUnknown {
+            delivery_id,
+            delivery_mode,
+            ..
+        } => match attestation_de_depot(delivery_id.as_deref()) {
+            Some(delivery_id) => {
+                let mut result = json!({
                     "status": STATUT_IN_FLIGHT,
                     "id": id,
                     "issued_at": issued_at,
                     "delivery_id": delivery_id,
                     "reason": format!("{DIAGNOSTIC_REMISE_EN_VOL} ; {REJEU_A_L_IDENTIQUE}")
-                }),
-                None => json!({
-                    "status": STATUT_OUTCOME_UNKNOWN,
-                    "id": id,
-                    "issued_at": issued_at,
-                    "reason": format!("{DIAGNOSTIC_SORT_INDETERMINE} ; {REJEU_A_L_IDENTIQUE}")
-                }),
+                });
+                if delivery_mode.as_deref() == Some("queued_next_turn") {
+                    result["delivery_mode"] = json!("queued_next_turn");
+                    result["steer_fallback"] = json!(true);
+                    result["effect"] = json!("queued_next_turn");
+                    result["reason"] = json!(format!(
+                        "Ce moteur ne prend pas en charge le guidage en plein tour : consigne mise en file pour le tour suivant dans la même session (sans perdre le contexte ni le worktree). Ne pas appeler bridget_task_cancel sauf si le travail en cours est devenu périmé. ; {REJEU_A_L_IDENTIQUE}"
+                    ));
+                }
+                result
             }
-        }
+            None => json!({
+                "status": STATUT_OUTCOME_UNKNOWN,
+                "id": id,
+                "issued_at": issued_at,
+                "reason": format!("{DIAGNOSTIC_SORT_INDETERMINE} ; {REJEU_A_L_IDENTIQUE}")
+            }),
+        },
         IdempotencyIssue::Orphaned {
             delivery_id,
             reason,
@@ -3725,7 +3761,8 @@ pub(crate) fn tools() -> Vec<Value> {
                     "to": { "type": "string", "minLength": 1 },
                     "body": { "type": "string", "minLength": 1 },
                     "cross_project_reason": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Motif volontaire d'un échange hors projet ; 1–512 octets UTF-8 sans contrôles. Ne pas déduire le motif depuis body. Le warning est rendu hors corps." },
-                    "intent": { "type": "string", "enum": ["queue", "steer", "interrupt", "information"], "default": "queue", "description": "information : conserver au journal sans réveiller le modèle, sans reply ni in_reply_to. queue : remise normale, peut lancer un tour au repos. steer : guider le tour courant, avec reply absent ou false. interrupt : interrompre et lancer un tour, selon droits. Pour un agent ordinaire, ces deux guidages exigent un lien de parent vers son enfant dans le même projet ; les pairs sont refusés avec not_parent. Les contrôles humains et boucles autorisées gardent leurs droits propres. Un résultat attendu garde son parcours normal." },
+                    "intent": { "type": "string", "enum": ["queue", "steer", "interrupt", "information"], "default": "queue", "description": "information : conserver au journal sans réveiller le modèle, sans reply ni in_reply_to. queue : remise normale, peut lancer un tour au repos. steer : guider le tour courant (Codex) avec reply absent ou false ; sur les moteurs sans pilotage en plein tour (Claude, ACP), bascule automatiquement en file pour le tour suivant dans la même session (delivery_mode=queued_next_turn, sans annuler la mission ni perdre le worktree), sauf si strict_steer=true. interrupt : interrompre et lancer un tour, selon droits. Pour un agent ordinaire, ces deux guidages exigent un lien de parent vers son enfant dans le même projet ; les pairs sont refusés avec not_parent. Ne pas annuler une mission (bridget_task_cancel) au seul motif que le guidage en plein tour est indisponible. Les contrôles humains et boucles autorisées gardent leurs droits propres. Un résultat attendu garde son parcours normal." },
+                    "strict_steer": { "type": "boolean", "default": false, "description": "Réservé à intent=steer. Par défaut (false), si le moteur cible ne prend pas en charge le guidage en plein tour (Claude, ACP), Bridget met la consigne en file pour le tour suivant dans la même session et renvoie delivery_mode=queued_next_turn. Passer true pour exiger un refus steer_unavailable au lieu de la mise en file." },
                     "reply": { "type": "boolean", "default": false, "description": "Demander une réponse suivie. reply=true est incompatible avec steer. Pour une demande à un pair, utiliser queue avec reply=true." },
                     "reply_timeout": { "type": "integer", "minimum": 1, "description": "Délai de réponse en secondes, 60 si omis avec reply=true. Commence à l’admission et inclut l’attente en file ; choisir avant le premier envoi." },
                     "in_reply_to": { "type": "string", "minLength": 1, "description": "Identifiant de la demande Bridget à résoudre par cette réponse." },

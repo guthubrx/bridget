@@ -19460,6 +19460,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 && (task.result_sent || task.acknowledged_at.is_some())
                 && !task.cleanup_done
                 && task.idle_deadline_at.is_none()
+                && !has_pending_child_delivery(&st, &task.child)
             {
                 cleanups.push(task);
                 continue;
@@ -19923,6 +19924,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 && (task.result_sent || task.acknowledged_at.is_some())
                 && !task.cleanup_done
                 && task.idle_deadline_at.is_none()
+                && !has_pending_child_delivery(&st, &task.child)
             {
                 cleanups.push(task);
             }
@@ -19945,6 +19947,17 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     // seulement les reçus auto de l'incarnation précédente. Aucun appel de
     // décision n'est autorisé sur ce chemin d'entretien.
     recover_auto_admissions(state);
+}
+
+fn has_pending_child_delivery(st: &DaemonState, child: &str) -> bool {
+    st.store
+        .connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM send_deliveries WHERE recipient_agent = ?1 AND phase IN ('held', 'dispatching'))",
+            [child],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
 }
 
 fn descendants_busy(st: &DaemonState, task: &Task) -> Result<bool, String> {

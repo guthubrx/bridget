@@ -670,8 +670,79 @@ fn guidance156_mcp_steer_pose_steer_current() {
         message.intent,
         Some(bridget_core::MessageIntent::SteerCurrent)
     );
+    assert!(
+        message.references.iter().any(|r| r == "steer-or-queue"),
+        "steer souple par défaut pose steer-or-queue"
+    );
     assert_eq!(result["intent"], "steer");
     assert_eq!(result["effect"], "unconfirmed");
+}
+
+#[test]
+fn spec501_mcp_strict_steer_et_retour_queued_next_turn() {
+    let (wire, _result) = guidance156_capture_send(json!({
+        "to": "89000000-0000-4000-8000-000000000157",
+        "body": "guidage strict",
+        "id": "strict501",
+        "issued_at": 1_700_000_000,
+        "intent": "steer",
+        "strict_steer": true
+    }))
+    .unwrap();
+    let WrapperToDaemon::SendIdempotent { message, .. } = decode(&wire).unwrap() else {
+        panic!("SendIdempotent")
+    };
+    assert_eq!(
+        message.intent,
+        Some(bridget_core::MessageIntent::SteerCurrent)
+    );
+    assert!(
+        !message.references.iter().any(|r| r == "steer-or-queue"),
+        "strict_steer=true ne doit pas ajouter steer-or-queue"
+    );
+
+    let err = guidance156_capture_send(json!({
+        "to": "89000000-0000-4000-8000-000000000157",
+        "body": "invalide",
+        "id": "strict501-bad",
+        "issued_at": 1_700_000_000,
+        "intent": "queue",
+        "strict_steer": true
+    }))
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ToolError::Technical {
+            code: "invalid_intent",
+            ..
+        }
+    ));
+
+    let rendered = send_issue_result(
+        "steer501-msg",
+        1_700_000_000,
+        IdempotencyIssue::OutcomeUnknown {
+            expires_at: 1_700_000_060,
+            delivery_id: Some("del-501".to_string()),
+            delivery_mode: Some("queued_next_turn".to_string()),
+        },
+    );
+    assert_eq!(rendered["status"], "in_flight");
+    assert_eq!(rendered["delivery_mode"], "queued_next_turn");
+    assert_eq!(rendered["steer_fallback"], true);
+    assert_eq!(rendered["effect"], "queued_next_turn");
+    assert!(
+        rendered["reason"]
+            .as_str()
+            .unwrap()
+            .contains("tour suivant")
+    );
+    assert!(
+        rendered["reason"]
+            .as_str()
+            .unwrap()
+            .contains("bridget_task_cancel")
+    );
 }
 
 #[test]
@@ -5683,6 +5754,7 @@ fn une_remise_en_vol_ne_s_annonce_pas_comme_un_accuse_perdu() {
     let issue = IdempotencyIssue::OutcomeUnknown {
         expires_at: 1_700_000_060,
         delivery_id: Some("livraison-7".to_string()),
+        delivery_mode: None,
     };
     let rendered = send_issue_result("msg-1", 1_700_000_000, issue);
     assert_eq!(rendered["status"], "in_flight");
@@ -5759,6 +5831,7 @@ fn un_sort_indetermine_ne_promet_pas_une_remise() {
     let issue = IdempotencyIssue::OutcomeUnknown {
         expires_at: 1_700_000_060,
         delivery_id: None,
+        delivery_mode: None,
     };
     let rendered = send_issue_result("msg-2", 1_700_000_000, issue);
     assert_eq!(rendered["status"], "outcome_unknown");
@@ -5781,6 +5854,7 @@ fn la_remise_en_vol_et_le_sort_inconnu_ne_partagent_pas_leur_statut() {
         IdempotencyIssue::OutcomeUnknown {
             expires_at: 1_700_000_060,
             delivery_id: Some("livraison-8".to_string()),
+            delivery_mode: None,
         },
     );
     let inconnu = send_issue_result(
@@ -5789,6 +5863,7 @@ fn la_remise_en_vol_et_le_sort_inconnu_ne_partagent_pas_leur_statut() {
         IdempotencyIssue::OutcomeUnknown {
             expires_at: 1_700_000_060,
             delivery_id: None,
+            delivery_mode: None,
         },
     );
     assert_ne!(
@@ -5816,6 +5891,7 @@ fn le_statut_mcp_et_le_depot_du_binaire_ne_peuvent_pas_se_contredire() {
         let issue = IdempotencyIssue::OutcomeUnknown {
             expires_at: 1_700_000_060,
             delivery_id: delivery_id.map(str::to_string),
+            delivery_mode: None,
         };
         let rendu = send_issue_result("msg-4", 1_700_000_000, issue.clone());
         assert_eq!(
@@ -5990,6 +6066,7 @@ fn tracking230_mcp_retained_without_wakeup_preserves_honest_effect_and_model_wok
             retained_detail: Some(
                 "Réponse conservée dans le ledger sans réveil : bridget agents wake <UUID>".into(),
             ),
+            delivery_mode: None,
         },
     );
     assert_eq!(result["status"], "stored");
@@ -6053,6 +6130,7 @@ fn tracking230_mcp_retained_without_wakeup_preserves_honest_effect_and_model_wok
                     retained_detail: Some(
                         "Réponse conservée dans le ledger sans réveil : destinataire dormant".into(),
                     ),
+                    delivery_mode: None,
                 },
             },
         );
@@ -6098,6 +6176,7 @@ fn accuse_retarde_rend_un_statut_honnete_puis_le_rejeu_lit_le_sort_sans_duplique
             IdempotencyIssue::OutcomeUnknown {
                 expires_at: 1_700_000_060,
                 delivery_id: Some("livraison-differee".to_string()),
+                delivery_mode: None,
             },
             IdempotencyIssue::accepted(1_700_000_060),
         ] {

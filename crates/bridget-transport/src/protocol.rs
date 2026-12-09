@@ -1615,6 +1615,8 @@ pub enum IdempotencyIssue {
         retained_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retained_detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_mode: Option<String>,
     },
     Rejected {
         category: String,
@@ -1625,6 +1627,8 @@ pub enum IdempotencyIssue {
         expires_at: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_mode: Option<String>,
     },
     /// Destinataire purgé : le sort n'est PAS inconnu — la remise est orpheline.
     Orphaned {
@@ -1643,6 +1647,7 @@ impl IdempotencyIssue {
             expires_at,
             retained_reason: None,
             retained_detail: None,
+            delivery_mode: None,
         }
     }
 }

@@ -8413,6 +8413,110 @@ fn spec269_steer_claude_stream_refuse_durablement_avant_remise() {
 }
 
 #[test]
+fn spec501_steer_or_queue_claude_et_acp_natif_accepte_et_repond_queued_next_turn() {
+    for protocol in ["claude_stream_json", "acp"] {
+        let label = format!("steer501-{protocol}");
+        let (template_state, template_config, tasks) = control158_state_with_tasks(&label);
+        let mut task = tasks[1].clone();
+        drop(template_state);
+        let _ = std::fs::remove_file(template_config.db_path);
+        let (mut st, config) = state_with_registered_agent(&label);
+        let (writer, mut reader) = control_socket(&label);
+        st.connections.insert("conn-1".into(), writer);
+        let shared = Arc::new(Mutex::new(st));
+        negotiate_idempotent_client(
+            &shared,
+            "guidance-client",
+            &format!("012_scope_steer501_{protocol}"),
+            "89000000-0000-4000-8000-000000000200",
+        );
+        {
+            let mut st = shared.lock().unwrap();
+            guidance156_link_parent(&mut st, "guidance-client", "conn-1");
+            task.child = "89000000-0000-4000-8000-000000000102".into();
+            task.child_instance = Some(st.conn_instances["conn-1"].clone());
+            task.definition.protocol = protocol.into();
+            task.state = "working".into();
+            st.delegation_store
+                .insert(
+                    &task,
+                    &label,
+                    &serde_json::to_vec(&task.request).unwrap(),
+                )
+                .unwrap();
+        }
+        let mut soft = idempotent_message("contrainte cloudflare");
+        soft.intent = Some(bridget_core::MessageIntent::SteerCurrent);
+        soft.references.push("steer-or-queue".into());
+        let issued_at = unix_now_secs();
+        for pass in 0..2 {
+            let response = handle_wrapper_message(
+                "guidance-client",
+                WrapperToDaemon::SendIdempotent {
+                    message: soft.clone(),
+                    message_id: format!("soft501-{protocol}"),
+                    issued_at,
+                },
+                &shared,
+            )
+            .unwrap();
+            let DaemonToWrapper::IdempotencyResult {
+                issue:
+                    IdempotencyIssue::OutcomeUnknown {
+                        delivery_id: Some(_),
+                        delivery_mode,
+                        ..
+                    },
+                ..
+            } = response
+            else {
+                panic!("steer souple doit passer sur {protocol} (passe {pass}) : {response:?}")
+            };
+            assert_eq!(
+                delivery_mode.as_deref(),
+                Some("queued_next_turn"),
+                "mode honnête attendu sur {protocol} (passe {pass})"
+            );
+        }
+        let delivered = read_control(&mut reader);
+        assert!(
+            matches!(
+                delivered,
+                DaemonToWrapper::DeliverIdempotent { message, .. }
+                    if message.intent == Some(bridget_core::MessageIntent::SteerCurrent)
+                        && message.references.iter().any(|r| r == "steer-or-queue")
+            ),
+            "le transport {protocol} doit recevoir steer-or-queue"
+        );
+
+        let mut strict = idempotent_message("guidage strict refuse");
+        strict.intent = Some(bridget_core::MessageIntent::SteerCurrent);
+        let refused = handle_wrapper_message(
+            "guidance-client",
+            WrapperToDaemon::SendIdempotent {
+                message: strict,
+                message_id: format!("strict501-{protocol}"),
+                issued_at,
+            },
+            &shared,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                refused,
+                DaemonToWrapper::IdempotencyResult {
+                    issue: IdempotencyIssue::Rejected { ref category, .. },
+                    ..
+                } if category == "steer_unavailable"
+            ),
+            "steer strict doit rester refusé sur {protocol} : {refused:?}"
+        );
+        drop(shared);
+        let _ = std::fs::remove_file(config.db_path);
+    }
+}
+
+#[test]
 fn guidance156_send_interrupt_admet_execution() {
     let (mut st, config) = state_with_registered_agent("guidance156-interrupt");
     let (writer, mut reader) = control_socket("guidance156-interrupt");
