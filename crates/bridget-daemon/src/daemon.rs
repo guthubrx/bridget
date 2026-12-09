@@ -11584,7 +11584,11 @@ fn announce_communication_project_inner(
     } else {
         None
     };
-    if project.is_none()
+    // Armer le retry dès que la sonde n'a pas vérifié le projet (`!verified`),
+    // même si `project` a été préservé depuis `previous.0` (ex. grâce hot-reload
+    // ou annonce précédente) : sinon `t3_project_connections` et `t3_thread_bindings`
+    // restent définitivement absents après le retour du worker d'origine.
+    if !verified
         && unchanged
         && !conflicting
         && root.len() <= 4096
@@ -11681,9 +11685,15 @@ fn announce_communication_project_inner(
         }
     } else {
         st.t3_project_connections.remove(conn_id);
-        st.t3_thread_bindings.remove(conn_id);
+        let prior_thread_binding = st.t3_thread_bindings.remove(conn_id).flatten();
         if !st.native_project_retries.contains_key(conn_id) {
             st.pending_t3_thread_bindings.remove(conn_id);
+        } else if source == CommunicationProjectSource::T3
+            && let Some(thread_id) = prior_thread_binding
+        {
+            st.pending_t3_thread_bindings
+                .entry(conn_id.into())
+                .or_insert((announcement_sequence, thread_id));
         }
     }
     let retry_pending = st.native_project_retries.contains_key(conn_id);

@@ -1403,6 +1403,27 @@ fn spec291_failed_project_is_reannounced_with_binding_until_confirmed() {
         project_warnings: Vec::new(),
     });
     assert!(worker.project_retry_at.is_none());
+    // Même si le projet est renvoyé, un Nack `t3-thread-binding` (`binding_unavailable`)
+    // doit reprogrammer une reprise bornée pour rétablir la liaison T3 sans attendre un changement de dossier.
+    worker.handle_frame(DaemonToWrapper::Nack {
+        id: "t3-thread-binding".into(),
+        reason: "binding_unavailable".into(),
+    });
+    assert!(worker.project_retry_at.is_some());
+    worker.project_retry_at = Some(Instant::now());
+    worker.report_project_context(&current);
+    let nack_retry_frames = drain(&mut reader);
+    assert_eq!(nack_retry_frames.len(), 2);
+    assert_eq!(nack_retry_frames[0]["type"], "CommunicationProjectFact");
+    assert_eq!(nack_retry_frames[1]["type"], "T3ThreadBindingFact");
+    worker.handle_frame(DaemonToWrapper::ProjectContextResult {
+        project: Some(bridget_transport::protocol::CommunicationProject {
+            host: crate::wrapper::host_name(),
+            root: "/volume/project/.git".into(),
+        }),
+        project_warnings: Vec::new(),
+    });
+    assert!(worker.project_retry_at.is_none());
     worker.report_project_context(&current);
     assert!(drain(&mut reader).is_empty());
     worker.handle_frame(DaemonToWrapper::ProjectContextResult {
