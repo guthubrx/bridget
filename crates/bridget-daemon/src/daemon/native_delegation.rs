@@ -16933,7 +16933,7 @@ pub(super) fn rejected(
         fail_quota_task(st, &mut task, reason, unix_timestamp())?;
         return Ok(NativeRejection::NativeFailed);
     }
-    if reason.starts_with("acp_permission_denied") {
+    if reason.starts_with("acp_permission_denied") || reason.starts_with("acp_retriable_error") {
         fail_quota_task(st, &mut task, reason, unix_timestamp())?;
         return Ok(NativeRejection::NativeFailed);
     }
