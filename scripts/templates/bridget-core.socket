@@ -1,0 +1,13 @@
+[Unit]
+Description=Bridget core Unix socket (socket activation)
+PartOf=bridget-core.service
+
+[Socket]
+ListenStream=%h/.cache/bridget-core/bridget.sock
+SocketMode=0600
+DirectoryMode=0700
+Backlog=128
+RemoveOnStop=no
+
+[Install]
+WantedBy=sockets.target

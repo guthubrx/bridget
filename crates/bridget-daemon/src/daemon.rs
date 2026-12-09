@@ -994,8 +994,22 @@ struct HotReloadGraceSession {
     instance_id: String,
     credential: bridget_transport::protocol::IdentityCredential,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    t3_thread_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     communication_project: Option<bridget_transport::protocol::CommunicationProject>,
     saved_at: i64,
+}
+
+fn active_hot_reload_grace_session<'a>(
+    st: &'a DaemonState,
+    agent_id: &str,
+) -> Option<&'a HotReloadGraceSession> {
+    let grace = st.hot_reload_grace_sessions.get(agent_id)?;
+    let now = unix_timestamp();
+    (grace.saved_at <= now + 5 && now.saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS)
+        .then_some(grace)
 }
 
 fn save_hot_reload_grace_sessions(st: &DaemonState, state_root: &std::path::Path) {
@@ -1024,10 +1038,21 @@ fn save_hot_reload_grace_sessions(st: &DaemonState, state_root: &std::path::Path
         }) {
             continue;
         }
+        let attested_host = st
+            .presences
+            .get(instance_id)
+            .map(|p| p.host.clone())
+            .filter(|h| bridget_core::host_is_attested(h));
+        let t3_thread_binding = st
+            .t3_thread_bindings
+            .get(conn_id)
+            .and_then(|t| t.clone());
         sessions.push(HotReloadGraceSession {
             agent_id: agent_id.clone(),
             instance_id: instance_id.clone(),
             credential: credential.clone(),
+            host: attested_host,
+            t3_thread_binding,
             communication_project: st
                 .communication_projects
                 .get(conn_id)
@@ -7004,21 +7029,20 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    if config.socket_path.exists() {
-        if UnixStream::connect(&config.socket_path).is_ok() {
-            return Err("socket occupée : refus de remplacer un daemon actif".into());
-        }
-        std::fs::remove_file(&config.socket_path)?;
-    }
-    std::fs::create_dir_all(config.socket_path.parent().unwrap())?;
     // Les configurations MCP appartiennent aux wrappers, y compris avant leur
     // inscription. Le démon ne dispose pas d’une preuve autorisant leur retrait.
     // WARN disque synchrone (statvfs = O(1)). Le ramassage /tmp sort du chemin
-    // critique — thread détaché après readiness (bisect fable2).
+    // critique (thread détaché après readiness, bisect fable2).
     crate::disk_hygiene::warn_if_disk_low(std::path::Path::new("/"));
 
-    let listener = UnixListener::bind(&config.socket_path)?;
-    info!("bridget daemon écoute sur {}", config.socket_path.display());
+    let acquired = crate::socket_activation::acquire_daemon_listener(&config.socket_path)?;
+    let unlink_socket_on_shutdown = acquired.should_unlink_on_shutdown();
+    let listener = acquired.listener;
+    info!(
+        "bridget daemon écoute sur {} (mode={})",
+        config.socket_path.display(),
+        acquired.source.label()
+    );
 
     // Ne jamais balayer le /tmp partagé : seuls nos temporaires privés.
     let tmp_dir = state_root.join("tmp");
@@ -7498,7 +7522,9 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             drop(st);
-            if let Err(e) = std::fs::remove_file(&config.socket_path) {
+            if unlink_socket_on_shutdown
+                && let Err(e) = std::fs::remove_file(&config.socket_path)
+            {
                 log::warn!(
                     "Impossible de supprimer socket {}: {}",
                     config.socket_path.display(),
@@ -9364,12 +9390,20 @@ fn handle_rate_limit(
     log::debug!("limite de '{}' mise à jour par {}", presence.name, source);
     // Dernier usage de presence ci-dessus : la mémoire partagée ne garde pas son emprunt.
     if let Some(instance) = instance {
+        let now_rl = unix_timestamp();
         state.provider_limits.record_scoped(
             &agent_type,
             &instance,
             fact.clone(),
             source,
-            unix_timestamp(),
+            now_rl,
+        );
+        state.provider_limits.persist_agent_rate_limit(
+            state.store.connection(),
+            &agent_type,
+            &fact,
+            source,
+            now_rl,
         );
         // Le runtime doit réattester la définition exacte du lanceur. Une
         // observation sans cette preuve reste disponible au chemin legacy,
@@ -11232,14 +11266,18 @@ fn agent_communication_project(
     st: &DaemonState,
     agent: &str,
 ) -> Option<bridget_transport::protocol::CommunicationProject> {
-    let route = st.router.get_agent(routing_agent_id(agent))?;
-    if !st.connections.contains_key(&route.connection_id) {
-        return None;
+    let canonical = routing_agent_id(agent);
+    if let Some(route) = st.router.get_agent(canonical)
+        && st.connections.contains_key(&route.connection_id)
+        && live_connection_identity(st, &route.connection_id).is_some()
+        && let Some(project) = st
+            .communication_projects
+            .get(&route.connection_id)
+            .and_then(|fact| fact.0.clone())
+    {
+        return Some(project);
     }
-    live_connection_identity(st, &route.connection_id)?;
-    st.communication_projects
-        .get(&route.connection_id)
-        .and_then(|fact| fact.0.clone())
+    active_hot_reload_grace_session(st, canonical).and_then(|g| g.communication_project.clone())
 }
 
 fn project_resolution_diagnostic277(
@@ -20616,4 +20654,81 @@ fn lot1_forget_connection_clears_all_per_connection_tables() {
     assert!(!st.thread_notice_versions.contains_key(cid));
 
     let _ = std::fs::remove_file(cfg.db_path);
+}
+
+#[test]
+fn lot2_hot_reload_grace_preserves_host_thread_and_project() {
+    let dir = std::env::temp_dir().join(format!(
+        "bridget-lot2-grace-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let label = format!("lot2-gr-{}", &uuid::Uuid::new_v4().to_string()[..4]);
+    let (mut old_state, old_cfg) = presence_tests::state_with_registered_agent(&label);
+    let (conn_id, agent_id, instance_id) = {
+        let (cid, aid) = old_state.conn_names.iter().next().unwrap();
+        (
+            cid.clone(),
+            aid.clone(),
+            old_state.conn_instances.get(cid).unwrap().clone(),
+        )
+    };
+    let expected_project = bridget_transport::protocol::CommunicationProject {
+        host: "monordinateur".into(),
+        root: "/Users/moi/Nextcloud/10.Scripts/73.parix/.git".into(),
+    };
+    let _primary = spec094_live_test_connection(&mut old_state, &conn_id);
+    old_state
+        .presences
+        .get_mut(&instance_id)
+        .unwrap()
+        .host = "monordinateur".into();
+    old_state
+        .t3_thread_bindings
+        .insert(conn_id.clone(), Some("thread-parix-123".into()));
+    old_state.communication_projects.insert(
+        conn_id.clone(),
+        (
+            Some(expected_project.clone()),
+            Some(expected_project.clone()),
+            false,
+        ),
+    );
+    save_hot_reload_grace_sessions(&old_state, &dir);
+
+    let (mut new_state, new_cfg) = presence_tests::state_with_registered_agent("lot2-other");
+    new_state.router = Router::new();
+    new_state.conn_names.clear();
+    new_state.conn_instances.clear();
+    new_state.presences.clear();
+    new_state.host = "cartae".into();
+    let restored = load_and_consume_hot_reload_grace_sessions(&mut new_state, &dir);
+    assert_eq!(restored, 1);
+
+    // Sans connexion primaire encore revenue : host, thread T3 et projet restent accessibles.
+    let grace = active_hot_reload_grace_session(&new_state, &agent_id).unwrap();
+    assert_eq!(grace.host.as_deref(), Some("monordinateur"));
+    assert_eq!(grace.t3_thread_binding.as_deref(), Some("thread-parix-123"));
+    assert_eq!(
+        agent_communication_project(&new_state, &agent_id),
+        Some(expected_project)
+    );
+    assert_eq!(
+        origin_proof::foreign_host(&new_state, &agent_id).unwrap(),
+        Some("monordinateur".into())
+    );
+
+    // Apres expiration de la fenetre de grace, tout redevient vide/refuse proprement.
+    new_state
+        .hot_reload_grace_sessions
+        .get_mut(&agent_id)
+        .unwrap()
+        .saved_at = unix_timestamp() - HOT_RELOAD_SESSION_GRACE_SECS - 5;
+    assert!(active_hot_reload_grace_session(&new_state, &agent_id).is_none());
+    assert_eq!(agent_communication_project(&new_state, &agent_id), None);
+    assert_eq!(origin_proof::foreign_host(&new_state, &agent_id).unwrap(), None);
+
+    let _ = std::fs::remove_file(old_cfg.db_path);
+    let _ = std::fs::remove_file(new_cfg.db_path);
+    let _ = std::fs::remove_dir_all(&dir);
 }

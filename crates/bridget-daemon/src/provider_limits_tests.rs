@@ -1394,3 +1394,68 @@ fn spec477_fable_overage_rejection_blocks_only_fable_not_opus_or_sonnet() {
         .expect("routing_quota Fable bloqué");
     assert!(rq_fable.launch_blocked);
 }
+
+#[test]
+fn lot2_rejected_models_and_multi_engine_refusals_survive_restart() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let now = 1_796_812_000_i64;
+    let mut limits = ProviderLimits::restore_routing244(&conn, now);
+
+    // 1) Un modele refuse (`model_not_accepted`) est persiste et survit au redemarrage.
+    limits.record_model_not_accepted_persisted(
+        &conn,
+        "ksstore",
+        "antigravity",
+        "gpt-oss-120b-medium",
+        now,
+    );
+    // 2) Un blocage de quota non-Claude (`CodexAppServer`) est persiste et survit au redemarrage.
+    let blocked_fact = RateLimitFact {
+        window: "secondary/10080m".into(),
+        status: "rate_limit_reached".into(),
+        resets_at: Some(now + 7200),
+        used_percent: Some(100),
+        credits: None,
+    };
+    limits.persist_agent_rate_limit(
+        &conn,
+        "codex-cartae",
+        &blocked_fact,
+        RateLimitSource::CodexAppServer,
+        now,
+    );
+
+    // Simulation d'un redemarrage du daemon : nouveau ProviderLimits charge depuis SQLite.
+    let restored = ProviderLimits::restore_routing244(&conn, now + 30);
+    assert!(restored.is_model_rejected(
+        "ksstore",
+        "antigravity",
+        "gpt-oss-120b-medium",
+        now + 30
+    ));
+    let q = restored
+        .quota("codex-cartae", now + 30)
+        .expect("blocage Codex doit survivre au redemarrage");
+    assert!(q.exhausted && q.launch_blocked);
+
+    // 3) Une observation saine ulterieure purge le blocage persiste.
+    let healthy_fact = RateLimitFact {
+        window: "secondary/10080m".into(),
+        status: "available".into(),
+        resets_at: Some(now + 86_400),
+        used_percent: Some(15),
+        credits: None,
+    };
+    restored.persist_agent_rate_limit(
+        &conn,
+        "codex-cartae",
+        &healthy_fact,
+        RateLimitSource::CodexAppServer,
+        now + 60,
+    );
+    let restored_after = ProviderLimits::restore_routing244(&conn, now + 65);
+    assert!(
+        restored_after.quota("codex-cartae", now + 65).is_none(),
+        "une observation saine doit nettoyer le blocage persiste"
+    );
+}

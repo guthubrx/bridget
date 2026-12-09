@@ -63,6 +63,7 @@ pub(crate) mod mcp_scopes;
 pub mod memory;
 pub(crate) mod mobile;
 mod native_permission_observer;
+pub(crate) mod socket_activation;
 pub(crate) mod native_permissions;
 mod observation;
 pub mod project_compat;
