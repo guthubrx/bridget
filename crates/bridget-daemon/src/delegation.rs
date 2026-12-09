@@ -870,6 +870,88 @@ fn purge_auto_refusals_in(
     Ok(keys.len())
 }
 
+/// Purge atomiquement jusqu'à `limit` reçus `admitted` orphelins dont la tâche
+/// n'existe plus dans `native_delegations`, en posant ou rafraîchissant leur
+/// pierre tombale pour préserver le rejet de rejeu (`request_expired`).
+fn purge_orphan_auto_admitted_in(
+    tx: &Transaction<'_>,
+    now: i64,
+    limit: usize,
+    require_tombstone: bool,
+) -> Result<usize, String> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let limit_i64 = i64::try_from(limit).map_err(|_| "auto_admission_invalid")?;
+    let sql = if require_tombstone {
+        "SELECT receipt.owner, receipt.request_id
+         FROM auto_admission_receipts AS receipt
+         WHERE receipt.state = 'admitted'
+           AND (
+               receipt.task_id IS NULL
+               OR NOT EXISTS (
+                   SELECT 1 FROM native_delegations AS task
+                   WHERE task.task_id = receipt.task_id
+               )
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM native_delegations AS task
+               WHERE json_extract(task.payload, '$.owner') = receipt.owner
+                 AND task.request_id = receipt.request_id
+           )
+           AND EXISTS (
+               SELECT 1 FROM native_delegation_tombstones AS tomb
+               WHERE tomb.owner = receipt.owner
+                 AND tomb.request_id = receipt.request_id
+           )
+         ORDER BY receipt.updated_at, receipt.owner, receipt.request_id
+         LIMIT ?1"
+    } else {
+        "SELECT receipt.owner, receipt.request_id
+         FROM auto_admission_receipts AS receipt
+         WHERE receipt.state = 'admitted'
+           AND (
+               receipt.task_id IS NULL
+               OR NOT EXISTS (
+                   SELECT 1 FROM native_delegations AS task
+                   WHERE task.task_id = receipt.task_id
+               )
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM native_delegations AS task
+               WHERE json_extract(task.payload, '$.owner') = receipt.owner
+                 AND task.request_id = receipt.request_id
+           )
+         ORDER BY receipt.updated_at, receipt.owner, receipt.request_id
+         LIMIT ?1"
+    };
+    let keys: Vec<(String, String)> = {
+        let mut statement = tx.prepare(sql).map_err(|error| error.to_string())?;
+        statement
+            .query_map([limit_i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?
+    };
+    for (owner, request_id) in &keys {
+        tx.execute(
+            "INSERT INTO native_delegation_tombstones(owner,request_id,purged_at) VALUES(?1,?2,?3)
+             ON CONFLICT(owner,request_id) DO UPDATE SET purged_at=excluded.purged_at",
+            params![owner, request_id, now],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "DELETE FROM auto_admission_receipts
+             WHERE owner=?1 AND request_id=?2 AND state='admitted'",
+            params![owner, request_id],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(keys.len())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RoundRecord {
     pub round: u32,
@@ -2016,8 +2098,8 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
     }
 
     /// Sous pression, libère juste les clés sûres nécessaires à repasser sous
-    /// `bound`. Les refus vivent trente jours hors pression ; aucun autre état
-    /// auto n'est une cible de collecte.
+    /// `bound` : d'abord les reçus `admitted` orphelins dont la tâche a déjà été
+    /// purgée, puis les refus auto terminaux sans tâche.
     pub(crate) fn purge_auto_refusals_under_pressure(
         &self,
         now: i64,
@@ -2029,11 +2111,33 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let retained = retained_admission_keys_in(&tx)?;
-        let purged = if retained < bound {
-            0
-        } else {
-            purge_auto_refusals_in(&tx, now, retained - bound + 1, None)?
-        };
+        let mut purged = 0;
+        if retained >= bound {
+            let needed = retained - bound + 1;
+            purged += purge_orphan_auto_admitted_in(&tx, now, needed, false)?;
+            let remaining = needed.saturating_sub(purged);
+            if remaining > 0 {
+                purged += purge_auto_refusals_in(&tx, now, remaining, None)?;
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(purged)
+    }
+
+    /// Purge par lot borné (<= 512) les reçus `admitted` orphelins déjà couverts
+    /// par une pierre tombale (tâche déjà purgée par `delete_tree`), sans attendre
+    /// la fenêtre de 14 jours.
+    pub(crate) fn purge_tombstoned_orphan_auto_admitted(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> Result<usize, String> {
+        if !(1..=512).contains(&limit) {
+            return Err("auto_admission_invalid".into());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let purged = purge_orphan_auto_admitted_in(&tx, now, limit, true)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(purged)
     }
@@ -2656,7 +2760,12 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             return Err("task_limit".into());
         }
         if retained >= MAX_RETAINED_TASKS {
-            purge_auto_refusals_in(&tx, now, retained - MAX_RETAINED_TASKS + 1, None)?;
+            let needed = retained - MAX_RETAINED_TASKS + 1;
+            let freed_orphans = purge_orphan_auto_admitted_in(&tx, now, needed, false)?;
+            let remaining = needed.saturating_sub(freed_orphans);
+            if remaining > 0 {
+                purge_auto_refusals_in(&tx, now, remaining, None)?;
+            }
             retained = retained_admission_keys_in(&tx)?;
             if retained >= MAX_RETAINED_TASKS {
                 return Err("retention_saturated".into());

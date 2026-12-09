@@ -3168,3 +3168,116 @@ fn spec307_purge_abandoned_and_admitted_auto_admission_receipts() {
             .is_some()
     );
 }
+
+#[test]
+fn retention_517_delete_tree_union_bound_and_orphan_admitted_pressure() {
+    let store = DelegationStore::open(Path::new(":memory:")).unwrap();
+    let owner = "owner-ret-517";
+    let now = 2_000_000_000i64;
+    let old_ts = now - 10 * 24 * 3600;
+
+    // 1. Une tâche admise puis purgée via purge_trees doit supprimer son reçu admitted
+    //    dans la même transaction, sans laisser d'orphelin dans auto_admission_receipts.
+    let rec = auto_receipt163(owner, "tree-cleaned", 1, old_ts);
+    assert!(store.insert_auto_admission_receipt(&rec).unwrap());
+    let rec = store.start_auto_decision(&rec, old_ts).unwrap();
+    let rec = store
+        .choose_auto_admission(
+            owner,
+            "tree-cleaned",
+            &rec.canonical,
+            "c01".into(),
+            b"delegate-tree-cleaned".to_vec(),
+            AutoAdmissionMode::Automatic,
+            None,
+            old_ts,
+        )
+        .unwrap();
+    let mut task = legacy_task151();
+    task.owner = owner.into();
+    task.root_owner_agent_id = owner.into();
+    task.task_id = "51700000-0000-4000-8000-000000000001".into();
+    task.child = "51700000-0000-4000-8000-000000000002".into();
+    task.mission = "51700000-0000-4000-8000-000000000003".into();
+    task.state = "result_available".into();
+    task.cleanup_done = true;
+    task.delivery_acked = true;
+    task.completed_at = Some(old_ts);
+    task.updated_at = old_ts;
+    store
+        .admit_auto_task(&rec, &task, "tree-cleaned", b"delegate-tree-cleaned", old_ts)
+        .unwrap();
+    assert_eq!(store.purge_trees(now, None, 16, |_| true).unwrap(), 1);
+    assert_eq!(
+        store.admission_counts_for_owner(owner).unwrap().2,
+        0,
+        "delete_tree doit aussi supprimer le reçu admitted associé"
+    );
+    assert_eq!(
+        store.auto_admission_receipt(owner, "tree-cleaned").unwrap_err(),
+        "request_expired"
+    );
+
+    // 2. Reproduction exacte de la saturation prod : native_delegations < MAX_RETAINED_TASKS
+    //    mais UNION(native_delegations, auto_admission_receipts) == MAX_RETAINED_TASKS
+    //    à cause de reçus admitted orphelins (tâche déjà purgée).
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )
+    .unwrap();
+    for idx in 0..(MAX_RETAINED_TASKS - 1) {
+        let req_id = format!("orphan-adm-{idx:04}");
+        tx.execute(
+            "INSERT INTO auto_admission_receipts(owner,request_id,canonical,metadata,metadata_version,state,coordinator_epoch,revision,policy_revision,policy_digest,candidate_id,delegate_canonical,mode,reason,task_id,refusal_code,created_at,updated_at)
+             VALUES(?1,?2,X'01','{}',1,'admitted',1,1,1,'d','c01',X'02','automatic',NULL,?3,NULL,?4,?4)",
+            params![owner, req_id, format!("missing-task-{idx:04}"), old_ts + idx as i64],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    // Ajoute une tâche soldée récente (< 7j) pour atteindre exactement MAX_RETAINED_TASKS en UNION
+    // alors que native_delegations ne contient que 1 ligne (< 4096).
+    let mut recent_task = legacy_task151();
+    recent_task.owner = owner.into();
+    recent_task.root_owner_agent_id = owner.into();
+    recent_task.task_id = "51700000-0000-4000-8000-000000000010".into();
+    recent_task.child = "51700000-0000-4000-8000-000000000011".into();
+    recent_task.mission = "51700000-0000-4000-8000-000000000012".into();
+    recent_task.state = "result_available".into();
+    recent_task.cleanup_done = true;
+    recent_task.delivery_acked = true;
+    recent_task.completed_at = Some(now - 60);
+    recent_task.updated_at = now - 60;
+    store
+        .insert(&recent_task, "recent-settled", b"canonical-recent")
+        .unwrap();
+    assert_eq!(store.admission_counts_for_owner(owner).unwrap().2, MAX_RETAINED_TASKS);
+
+    // 2a. Sous pression, reserve_auto_admission_receipt évacue un reçu admitted orphelin
+    //     et admet la nouvelle clé au lieu de renvoyer retention_saturated.
+    let fresh = auto_receipt163("owner-new-517", "replay-unblocked", 1, now);
+    assert!(
+        store.reserve_auto_admission_receipt(&fresh, now).unwrap(),
+        "la réservation doit libérer un reçu admitted orphelin au lieu de refuser retention_saturated"
+    );
+    assert_eq!(
+        store.auto_admission_receipt(owner, "orphan-adm-0000").unwrap_err(),
+        "request_expired"
+    );
+
+    // 2b. purge_trees sous borne doit compter l'UNION (4096) et purger la tâche soldée
+    //     même quand native_delegations ne contient que 1 ligne (< 4096).
+    assert_eq!(
+        store
+            .purge_trees(now, Some(MAX_RETAINED_TASKS), 16, |_| true)
+            .unwrap(),
+        1,
+        "purge_trees doit évaluer sa borne sur l'UNION et non sur native_delegations seul"
+    );
+    assert_eq!(
+        store.admission_counts_for_owner(owner).unwrap().2,
+        MAX_RETAINED_TASKS - 1
+    );
+}

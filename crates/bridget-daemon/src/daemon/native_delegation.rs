@@ -19879,6 +19879,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         .unwrap_or(false)
                 {
                     task.failure_sent = true;
+                    task.delivery_acked = true;
                     let _ = st.delegation_store.save(&task);
                 } else if !task.failure_sent
                     && task.acknowledged_at.is_none()
@@ -20292,6 +20293,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     .unwrap_or(false)
                 {
                     task.result_sent = true;
+                    task.delivery_acked = true;
                     task.error = None;
                     if task.guarded
                         && !task.guard_released
@@ -21715,23 +21717,35 @@ pub(super) fn copy_delivery_acks(st: &DaemonState) -> Result<usize, String> {
         let scope = crate::communication::issuer_scope(&task.task_id);
         let mut proofs = 0;
         if !task.delivery_acked {
-            let message_id = match task.state.as_str() {
-                "result_available" if task.result_sent => Some(task.result_message_id()),
-                "failed" if task.failure_sent => Some(format!("native-failure-{}", task.task_id)),
-                _ => None,
-            };
-            if let Some(message_id) = message_id {
-                let key = IdempotencyKey::new(&scope, OperationKind::Send, &message_id)
-                    .map_err(|error| error.to_string())?;
-                if st
-                    .idempotency
-                    .send_delivery_phase(&key)
-                    .map_err(|error| error.to_string())?
-                    .as_deref()
-                    == Some("acked")
-                {
-                    task.delivery_acked = true;
-                    proofs += 1;
+            let graph_suppressed = st
+                .delegation_store
+                .graph_suppresses_step_notice(&task.task_id)
+                .unwrap_or(false);
+            if graph_suppressed
+                && ((task.state == "result_available" && task.result_sent)
+                    || (task.state == "failed" && task.failure_sent))
+            {
+                task.delivery_acked = true;
+                proofs += 1;
+            } else {
+                let message_id = match task.state.as_str() {
+                    "result_available" if task.result_sent => Some(task.result_message_id()),
+                    "failed" if task.failure_sent => Some(format!("native-failure-{}", task.task_id)),
+                    _ => None,
+                };
+                if let Some(message_id) = message_id {
+                    let key = IdempotencyKey::new(&scope, OperationKind::Send, &message_id)
+                        .map_err(|error| error.to_string())?;
+                    if st
+                        .idempotency
+                        .send_delivery_phase(&key)
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                        == Some("acked")
+                    {
+                        task.delivery_acked = true;
+                        proofs += 1;
+                    }
                 }
             }
         }
@@ -21810,6 +21824,14 @@ pub(super) fn maintain_retention(st: &mut DaemonState, now: i64) {
         Ok(0) => {}
         Ok(count) => info!("entretien: {count} admission(s) auto abandonnée(s) (> 24 h) purgée(s)"),
         Err(error) => warn!("entretien: admissions auto abandonnées : {error}"),
+    }
+    match st
+        .delegation_store
+        .purge_tombstoned_orphan_auto_admitted(now, 512)
+    {
+        Ok(0) => {}
+        Ok(count) => info!("entretien: {count} reçu(s) auto admitted orphelin(s) (tâche déjà purgée) purgé(s)"),
+        Err(error) => warn!("entretien: reçus auto admitted orphelins : {error}"),
     }
     match st
         .delegation_store
