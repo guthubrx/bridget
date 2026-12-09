@@ -105,6 +105,7 @@ pub(crate) mod account_yield;
 mod client_compatibility;
 mod console_activity;
 mod console_admin;
+mod console_incidents;
 mod ephemeral_vault;
 mod fleet_add;
 mod fleet_remove;

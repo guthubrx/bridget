@@ -16,10 +16,10 @@ use crate::cli_table::table_println as println;
 use crate::provider_accounts;
 use crate::registry::AgentRegistry;
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -42,6 +42,8 @@ const APP_SHELL_KIT_CSS: &str = include_str!("../assets/console/vendor/app-shell
 const APP_SHELL_KIT_JS: &str = include_str!("../assets/console/vendor/app-shell-kit.iife.js");
 const GRAMMAIRE_KIT_CSS: &str = include_str!("../assets/console/vendor/grammaire-kit.css");
 const GRAMMAIRE_KIT_JS: &str = include_str!("../assets/console/vendor/grammaire-kit.iife.js");
+const INCIDENT_KIT_CSS: &str = include_str!("../assets/console/vendor/incident-kit.css");
+const INCIDENT_KIT_JS: &str = include_str!("../assets/console/vendor/incident-kit.iife.js");
 const APP_JS: &str = include_str!("../assets/console/app.js");
 const API_JS: &str = include_str!("../assets/console/api.js");
 const LOGOS_JS: &str = include_str!("../assets/console/logos.js");
@@ -163,6 +165,28 @@ impl ConsoleState {
     }
     pub(crate) fn attested_default_registry_ref(&self) -> Option<PathBuf> {
         self.attested_default_registry.clone()
+    }
+    pub(crate) fn incidents_store_dir(&self) -> PathBuf {
+        self.prefs_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("incident-kit")
+    }
+    pub(crate) fn public_base_url(&self, headers: &HeaderMap) -> String {
+        if let Some(ref origin) = self.trusted_sso_origin
+            && !origin.trim().is_empty()
+        {
+            return origin.trim_end_matches('/').to_string();
+        }
+        if let Some(origin) = headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            && origin.starts_with("https://")
+        {
+            return origin.trim_end_matches('/').to_string();
+        }
+        self.expected_origin.trim_end_matches('/').to_string()
     }
     pub(crate) fn expected_origin_ref(&self) -> &str {
         &self.expected_origin
@@ -1065,6 +1089,26 @@ async fn route_grammaire_kit_js(
     .await
 }
 
+async fn route_incident_kit_css(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_asset(state, headers, "text/css; charset=utf-8", INCIDENT_KIT_CSS).await
+}
+
+async fn route_incident_kit_js(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        INCIDENT_KIT_JS,
+    )
+    .await
+}
+
 async fn route_app_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(
         state,
@@ -1574,6 +1618,16 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             "/assets/vendor/grammaire-kit.iife.js",
             get(route_grammaire_kit_js),
         )
+        .route("/vendor/incident-kit.css", get(route_incident_kit_css))
+        .route("/vendor/incident-kit.iife.js", get(route_incident_kit_js))
+        .route(
+            "/assets/vendor/incident-kit.css",
+            get(route_incident_kit_css),
+        )
+        .route(
+            "/assets/vendor/incident-kit.iife.js",
+            get(route_incident_kit_js),
+        )
         .route("/assets/bootstrap.js", get(route_bootstrap_js))
         .route("/assets/grammaire.js", get(route_grammaire_js))
         .route("/assets/styles.css", get(route_styles))
@@ -1718,7 +1772,51 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         )
         .route(
             "/api/incidents",
-            get(crate::console_admin::route_api_incidents_get),
+            get(crate::console_incidents::route_api_incidents_get_merged)
+                .post(crate::console_incidents::route_api_incidents_post)
+                .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route(
+            "/api/incidents/reglages",
+            get(crate::console_incidents::route_api_incidents_reglages_get)
+                .put(crate::console_incidents::route_api_incidents_reglages_put),
+        )
+        .route(
+            "/api/incidents/pont-kairn/appairer",
+            post(crate::console_incidents::route_api_incidents_pont_kairn_appairer),
+        )
+        .route(
+            "/api/incidents/pont-kairn/deconnecter",
+            post(crate::console_incidents::route_api_incidents_pont_kairn_deconnecter),
+        )
+        .route(
+            "/api/incidents/pont-kairn/ping",
+            get(crate::console_incidents::route_api_incidents_pont_kairn_ping),
+        )
+        .route(
+            "/api/incidents/{id}/statut",
+            patch(crate::console_incidents::route_api_incidents_statut_patch),
+        )
+        .route(
+            "/api/incidents/{id}/reponses",
+            post(crate::console_incidents::route_api_incidents_reponses_post)
+                .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route(
+            "/api/incidents/{id}/pieces/{piece_id}/relais",
+            get(crate::console_incidents::route_api_incidents_piece_relais),
+        )
+        .route(
+            "/api/incidents/{id}/brouillon",
+            post(crate::console_incidents::route_api_incidents_brouillon_post),
+        )
+        .route(
+            "/api/incidents/{id}/brouillon/valider",
+            post(crate::console_incidents::route_api_incidents_brouillon_valider),
+        )
+        .route(
+            "/api/incidents/{id}/brouillon/rejeter",
+            post(crate::console_incidents::route_api_incidents_brouillon_rejeter),
         )
         .route(
             "/api/incidents/pause",
