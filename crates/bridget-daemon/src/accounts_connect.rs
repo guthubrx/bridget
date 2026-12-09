@@ -885,6 +885,8 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                      _cj={cj}\n\
                      if [ \"$(uname -s)\" = Darwin ] && printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false' && [ -r \"$_cj\" ] && ! grep -q '\"oauthAccount\"' \"$_cj\"; then\n\
                        printf '%s\\tunauthenticated\\tnon connecte (aucun compte dans ce profil)\\n' {id}\n\
+                     elif [ \"$(uname -s)\" = Darwin ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 && printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false' && _ce=$(sed -n 's/.*\"emailAddress\"[[:space:]]*:[[:space:]]*\"\\([^\"]*@[^\"]*\\)\".*/\\1/p' \"$_cj\" 2>/dev/null | head -n 1) && [ -n \"$_ce\" ]; then\n\
+                       printf '%s\\tauthenticated\\t%s (compte enregistré ; trousseau verrouillé en SSH)\\t%s\\n' {id} \"$_ce\" \"$_ce\"\n\
                      elif [ \"$(uname -s)\" = Darwin ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 && printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false'; then\n\
                        printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH : état Claude inconnu (déverrouiller ou retirer le verrouillage en veille)\\n' {id}\n\
                      elif printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false|not logged in|unauthenticated'; then\n\
