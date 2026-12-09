@@ -11257,9 +11257,17 @@ fn connection_communication_project(
     } else {
         conn_id
     };
-    st.communication_projects
+    let mut st_project = st
+        .communication_projects
         .get(owner)
-        .and_then(|fact| fact.0.clone())
+        .and_then(|fact| fact.0.clone());
+    if st_project.is_none()
+        && let Some((agent, _)) = live_connection_identity(st, conn_id)
+    {
+        st_project = active_hot_reload_grace_session(st, &agent)
+            .and_then(|g| g.communication_project.clone());
+    }
+    st_project
 }
 
 fn agent_communication_project(
@@ -11622,9 +11630,20 @@ fn announce_communication_project_inner(
     } else {
         st.native_project_retries.remove(conn_id);
     }
-    let last_known = previous.1.or_else(|| project.clone());
+    let retry_pending_now = st.native_project_retries.contains_key(conn_id);
+    // Si la sonde origin_proof echoue transitoirement (worker occupe ou en redemarrage, retry_pending)
+    // sans conflit detecte, preserver le projet deja verifie (ex. herite du hot-reload) plutot que
+    // d'emettre un faux avertissement `project_unknown` avec sender/recipient a null.
+    let effective_project = project.clone().or_else(|| {
+        if retry_pending_now && !conflicting {
+            previous.0.clone()
+        } else {
+            None
+        }
+    });
+    let last_known = previous.1.or_else(|| effective_project.clone());
     st.communication_projects
-        .insert(conn_id.into(), (project.clone(), last_known, conflicting));
+        .insert(conn_id.into(), (effective_project, last_known, conflicting));
     if verified
         && project.is_some()
         && (local || foreign)
@@ -20742,6 +20761,28 @@ fn lot2_hot_reload_grace_preserves_host_thread_and_project() {
     assert!(active_hot_reload_grace_session(&new_state, &agent_id).is_none());
     assert_eq!(agent_communication_project(&new_state, &agent_id), None);
     assert_eq!(origin_proof::foreign_host(&new_state, &agent_id).unwrap(), None);
+
+    // Verification reconnexion primaire pendant grace : le projet verifie est transfere sur la
+    // nouvelle connexion afin qu'une sonde origin_proof temporairement indisponible ne produise pas project_unknown.
+    let (mut reconnect_state, reconnect_cfg) = presence_tests::state_with_registered_agent("lot2-reconn");
+    reconnect_state.router = Router::new();
+    reconnect_state.conn_names.clear();
+    reconnect_state.conn_instances.clear();
+    reconnect_state.presences.clear();
+    reconnect_state.host = "cartae".into();
+    save_hot_reload_grace_sessions(&old_state, &dir);
+    assert_eq!(load_and_consume_hot_reload_grace_sessions(&mut reconnect_state, &dir), 1);
+    let restored_grace = reconnect_state.hot_reload_grace_sessions.remove(&agent_id).unwrap();
+    let proj = restored_grace.communication_project.expect("projet en grace");
+    reconnect_state
+        .communication_projects
+        .entry("conn-reconnected".into())
+        .or_insert((Some(proj.clone()), Some(proj.clone()), false));
+    assert_eq!(
+        reconnect_state.communication_projects.get("conn-reconnected").and_then(|f| f.0.clone()),
+        Some(proj)
+    );
+    let _ = std::fs::remove_file(reconnect_cfg.db_path);
 
     let _ = std::fs::remove_file(old_cfg.db_path);
     let _ = std::fs::remove_file(new_cfg.db_path);

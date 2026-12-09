@@ -896,7 +896,18 @@ pub(super) fn on_register(
         ..
     } = &response
     {
-        st.hot_reload_grace_sessions.remove(final_agent_id);
+        if let Some(grace) = st.hot_reload_grace_sessions.remove(final_agent_id) {
+            let now = unix_timestamp();
+            let grace_fresh = grace.saved_at <= now + 5
+                && now.saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS;
+            if grace_fresh && let Some(proj) = grace.communication_project {
+                // Conserver le projet verifie avant redemarrage de bridget-core pendant que
+                // la nouvelle sonde origin_proof se re-etablit (evite project_unknown transitoire).
+                st.communication_projects
+                    .entry(conn_id.to_string())
+                    .or_insert((Some(proj.clone()), Some(proj), false));
+            }
+        }
     }
     if let (
         Some(instance_id),

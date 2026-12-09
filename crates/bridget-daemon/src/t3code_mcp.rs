@@ -160,7 +160,42 @@ fn validate_endpoint(
     Ok(format!("{}/mcp", runtime.base_url()))
 }
 
-fn attest_http(url: &str, authorization: &str) -> Result<SessionProof, IdentityError> {
+fn is_transient_turn_handoff_refusal(error: &IdentityError) -> bool {
+    matches!(
+        error,
+        IdentityError::T3SessionUnavailableAt(detail)
+            if detail.starts_with("parent_not_active :")
+                || detail.starts_with("permission_attestation_unavailable :")
+    )
+}
+
+fn attest_with_turn_handoff_retry<F>(
+    delays: &[Duration],
+    mut attempt: F,
+) -> Result<SessionProof, IdentityError>
+where
+    F: FnMut() -> Result<SessionProof, IdentityError>,
+{
+    let mut last_err = match attempt() {
+        Ok(proof) => return Ok(proof),
+        Err(err) => err,
+    };
+    for &delay in delays {
+        if !is_transient_turn_handoff_refusal(&last_err) {
+            return Err(last_err);
+        }
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        match attempt() {
+            Ok(proof) => return Ok(proof),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+fn attest_http_once(url: &str, authorization: &str) -> Result<SessionProof, IdentityError> {
     let mut session_id = None;
     let proof = attest(|body| post(url, authorization, &mut session_id, body));
     // Une session de transport par attestation. Ne jamais conserver le jeton
@@ -191,6 +226,18 @@ fn attest_http(url: &str, authorization: &str) -> Result<SessionProof, IdentityE
         }
     }
     proof
+}
+
+fn attest_http(url: &str, authorization: &str) -> Result<SessionProof, IdentityError> {
+    // Lors d'un changement automatique de tour T3 (ex. nouvelle ronde), T3 peut renvoyer
+    // transitoirement `parent_not_active` ou `permission_attestation_unavailable` pendant
+    // quelques centaines de millisecondes. Deux courts reessais bornes (250 ms puis 600 ms)
+    // absorbent la transition sans jamais affaiblir le refus strict si T3 refuse encore.
+    const HANDOFF_RETRY_DELAYS: [Duration; 2] =
+        [Duration::from_millis(250), Duration::from_millis(600)];
+    attest_with_turn_handoff_retry(&HANDOFF_RETRY_DELAYS, || {
+        attest_http_once(url, authorization)
+    })
 }
 
 fn post(
@@ -344,12 +391,12 @@ fn attestation_failure(response: &Value) -> IdentityError {
         match value.get("code").and_then(Value::as_str) {
             Some("permission_attestation_unavailable") => {
                 return IdentityError::T3SessionUnavailableAt(
-                    "permission_attestation_unavailable : T3 refuse le fait de droits du tour courant ; il est absent, modifié ou ne lui appartient plus",
+                    "permission_attestation_unavailable : T3 refuse le fait de droits du tour courant (portée : cet appel ; cause : transition de tour ou droits modifiés). Attendez l'activation du tour puis rejouez la lecture (bridget_graph_status / bridget_task_status) ; si cela persiste, vérifiez t3_code.bridget_session sans recréer de mission.",
                 );
             }
             Some("parent_not_active") => {
                 return IdentityError::T3SessionUnavailableAt(
-                    "parent_not_active : ce fournisseur ne possède plus le tour actif",
+                    "parent_not_active : ce fournisseur ne possède plus le tour actif (portée : cet appel ; cause : changement ou clôture de tour T3). Attendez l'ouverture du tour actif puis rejouez la lecture avec le même identifiant ; si cela persiste, vérifiez t3_code.bridget_session sans recréer de mission.",
                 );
             }
             _ => {}
