@@ -150,7 +150,7 @@ function renderHeadroomCard(data, lang, refreshing) {
       </div>
       <div class="badges">
         <button class="btn sm" type="button" id="simulateSteerBtn">${lang === "en" ? "Simulate steer alert" : "Simuler un avis steer"}</button>
-        <button class="btn primary sm" type="button" id="usageForceRefreshBtn" ${refreshing ? "disabled" : ""}>${refreshing ? '<span class="spinner"></span>' : "↻"} ${lang === "en" ? "Refresh (0 token)" : "Actualiser (0 jeton)"}</button>
+        <button class="btn sm" type="button" id="usageForceRefreshBtn" ${refreshing ? "disabled" : ""}>${refreshing ? '<span class="spinner"></span>' : "↻"} ${lang === "en" ? "Refresh (0 token)" : "Actualiser (0 jeton)"}</button>
       </div>
     </div>
     <div class="headroom-switches">
@@ -199,10 +199,12 @@ function renderEnergyAlertsBanner(subs, trajsBySub, lang) {
     const tag = `${s.provider_label || s.engine} (${s.account_label})`;
     if (s.logged_in === false) { disconnected.push(tag); continue; }
     if (isAccountExhausted(s)) { exhausted.push(tag); continue; }
-    const riskT = (trajsBySub.get(s.id) || []).find((t) => t.wall_status === "risk");
-    if (riskT) {
-      const rem = typeof riskT.remaining_percent === "number" ? `${Math.round(riskT.remaining_percent)} %` : "";
-      risks.push(`${tag}${rem ? ` : ${rem}` : ""}`);
+    const lowWin = (s.windows || []).find((w) => !isFiveHourWindow(w) && typeof w.remaining_percent === "number" && w.remaining_percent > 0 && w.remaining_percent <= 15);
+    const riskT = (trajsBySub.get(s.id) || []).find((t) => t.wall_status === "risk" && typeof t.remaining_percent === "number" && t.remaining_percent <= 35);
+    if (lowWin) {
+      risks.push(`${tag} : ${Math.round(lowWin.remaining_percent)} %`);
+    } else if (riskT) {
+      risks.push(`${tag} : ${Math.round(riskT.remaining_percent)} %`);
     }
   }
   const parts = [];
@@ -636,11 +638,21 @@ function renderSingleProviderCard(group, allProviderIds, colorByKey, now, lang) 
   const accBar = items.length > 1
     ? `<div class="utraj-acc-bar" role="toolbar" aria-label="${esc(group.title)}">
         <button type="button" class="utraj-acc-chip all-chip${allOn ? " active" : ""}" data-prov-all="${esc(group.engine)}">${lang === "en" ? "All" : "Tous"} (${items.length})</button>
-        ${items.map((t) => {
-          const on = !allOn && trajState.selectedByProvider[group.engine] instanceof Set && trajState.selectedByProvider[group.engine].has(t.key);
-          const swCls = swatchClassForColor(colorByKey.get(t.key));
-          return `<button type="button" class="utraj-acc-chip${on ? " active" : ""}" data-prov-acc="${esc(group.engine)}|${esc(t.key)}"><span class="utraj-swatch ${swCls}"></span><span>${esc(shortChipAccount(t, items))} (${t.used_percent} %)</span></button>`;
-        }).join("")}
+        ${(() => {
+          const seenLbl = new Map();
+          return items.map((t) => {
+            const on = !allOn && trajState.selectedByProvider[group.engine] instanceof Set && trajState.selectedByProvider[group.engine].has(t.key);
+            const swCls = swatchClassForColor(colorByKey.get(t.key));
+            const baseName = shortChipAccount(t, items);
+            const sameName = items.filter((x) => shortChipAccount(x, items) === baseName).length > 1;
+            const pTag = sameName ? trajPoolTag(t) : "";
+            let lbl = `${baseName}${pTag ? ` · ${pTag}` : ""} (${t.used_percent} %)`;
+            const n = (seenLbl.get(lbl) || 0) + 1;
+            seenLbl.set(lbl, n);
+            if (n > 1) lbl = `${baseName}${pTag ? ` · ${pTag}` : ""} #${n} (${t.used_percent} %)`;
+            return `<button type="button" class="utraj-acc-chip${on ? " active" : ""}" data-prov-acc="${esc(group.engine)}|${esc(t.key)}"><span class="utraj-swatch ${swCls}"></span><span>${esc(lbl)}</span></button>`;
+          }).join("");
+        })()}
       </div>`
     : `<div class="utraj-acc-bar">
         <span class="utraj-acc-static"><span class="utraj-swatch ${swatchClassForColor(colorByKey.get(items[0].key))}"></span><span>${esc(items[0].account_label)} (${items[0].used_percent} %)</span></span>
