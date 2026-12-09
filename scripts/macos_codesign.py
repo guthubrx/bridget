@@ -264,8 +264,12 @@ def build_and_sign_macos_app_bundle(
     installed_link: Path = DEFAULT_INSTALLED_LINK,
     installed_app: Path = DEFAULT_INSTALLED_APP,
     quiet: bool = False,
+    require_stable_identity: bool = False,
 ) -> dict[str, str | bool | None]:
     """Construit et signe un bundle macOS `Bridget.app` pour stabiliser les permissions TCC.
+
+    `require_stable_identity` refuse le repli ad-hoc : un déploiement signé ad-hoc
+    changerait l'identité TCC et ferait perdre toutes les autorisations macOS accordées.
 
     Contrairement a un binaire Mach-O isole (que macOS enregistre par chemin absolu
     dans TCC), un bundle `.app` muni d'un `Info.plist` et signe avec un certificat local
@@ -312,6 +316,14 @@ def build_and_sign_macos_app_bundle(
         previous_sig=previous_sig,
         available=available,
     )
+
+    if identity_hash is None and require_stable_identity:
+        raise RuntimeError(
+            "Signature stable de Bridget.app impossible : aucun certificat bridget-cert ou roadied-cert "
+            "dans le trousseau de cette machine. Une signature ad-hoc ferait perdre les autorisations "
+            "macOS (dossiers, réseau local) déjà accordées sur chaque Mac. Lancer le déploiement depuis "
+            "le Mac qui détient le certificat, ou définir BRIDGET_CODESIGN_IDENTITY."
+        )
 
     sign_target = identity_hash if identity_hash is not None else "-"
     if identity_hash is None and not quiet:

@@ -713,6 +713,7 @@ def prepare_macos_app_bundle_tar(
         macos_bin,
         staged_app,
         build_name=build_name,
+        require_stable_identity=True,
     )
     signed_exec = staged_app / "Contents" / "MacOS" / "bridget"
     signed_sha = sha256_file(signed_exec)

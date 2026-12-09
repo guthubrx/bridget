@@ -63,6 +63,29 @@ class TestMacosCodesign(unittest.TestCase):
         self.assertIsNone(sha)
         self.assertEqual(name, "ad-hoc")
 
+    def test_bundle_refuses_adhoc_when_stable_identity_required(self):
+        if sys.platform != "darwin":
+            self.skipTest("macOS uniquement")
+        orig = mc.list_keychain_identities
+        mc.list_keychain_identities = lambda: []
+        try:
+            with tempfile.TemporaryDirectory(prefix="bridget-app-test-") as tmp:
+                tmp_dir = Path(tmp)
+                copied = tmp_dir / "bridget"
+                copied.write_bytes(Path("/bin/echo").read_bytes())
+                with self.assertRaisesRegex(RuntimeError, "autorisations"):
+                    mc.build_and_sign_macos_app_bundle(
+                        copied,
+                        tmp_dir / "Bridget.app",
+                        build_name="999-unit-test",
+                        installed_link=tmp_dir / "absent-link",
+                        installed_app=tmp_dir / "absent.app",
+                        quiet=True,
+                        require_stable_identity=True,
+                    )
+        finally:
+            mc.list_keychain_identities = orig
+
     def test_render_app_info_plist_contains_bundle_identity_and_lsuielement(self):
         raw = mc.render_app_info_plist(build_name="516-test-app", short_version="1.2.3")
         parsed = plistlib.loads(raw)
