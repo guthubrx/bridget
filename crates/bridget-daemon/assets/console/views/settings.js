@@ -33,6 +33,7 @@ const RAIL_TABS = [
   ["quotas_cache", "Quotas & Cache"],
   ["guards_git", "Gardes & Git"],
   ["fleet_kairn", "Flotte & Kairn"],
+  ["incidents", "Incidents & Support"],
   ["introspection", "Introspection 24 h"],
 ];
 
@@ -152,6 +153,8 @@ export function renderSettingsView(ctx) {
     onSaveKairn,
     onTestKairn,
     onUnlinkKairn,
+    supportIncidentsCount = 0,
+    onMountIncidentsSection,
   } = ctx;
 
   const root = document.getElementById("accountsRoot");
@@ -228,7 +231,11 @@ export function renderSettingsView(ctx) {
     ${RAIL_TABS.map(([id, lbl]) => {
       const pill = (id === "classes" && unclassifiedCount > 0)
         ? `<span class="settings-rail-pill" title="Modèles découverts à classer">${unclassifiedCount}</span>`
-        : ((id === "introspection" && suggestionCount > 0) ? `<span class="settings-rail-pill">${suggestionCount}</span>` : "");
+        : ((id === "introspection" && suggestionCount > 0)
+          ? `<span class="settings-rail-pill">${suggestionCount}</span>`
+          : ((id === "incidents" && supportIncidentsCount > 0)
+            ? `<span class="settings-rail-pill" title="Tickets ouverts">${supportIncidentsCount}</span>`
+            : ""));
       return `<button type="button" class="settings-rail-btn${activeTab === id ? " active" : ""}" data-settings-tab="${id}"><span>${esc(lbl)}</span>${pill}</button>`;
     }).join("")}
   </nav>`;
@@ -684,6 +691,13 @@ export function renderSettingsView(ctx) {
         <div class="setting-row"><div><div class="row-label">Modèle léger optionnel de synthèse (Passe 2 expurgée)</div><div class="row-sub">Vide = 100 % 0 jeton. Si renseigné, ne reçoit que les agrégats chiffrés expurgés de tout chemin/secret.</div></div><input id="optIntroModel" class="compact-select mono" type="text" value="${esc(icfg.llm_summarizer_model || "")}" placeholder="Désactivé (0 jeton)" /></div>
       </div>
       <div class="settings-foot"><button class="btn primary" type="button" id="saveIntrospectCfgBtn">Enregistrer l'Observateur</button></div>
+    </section>`;
+  } else if (activeTab === "incidents") {
+    paneHtml = `<section class="settings-card">
+      <div class="machine-head">
+        <div class="machine-title"><h2>Incidents &amp; Support</h2><span class="machine-meta">Module incident-kit 1.3.0 · Collecte masquée et pont d'appairage Kairn</span></div>
+      </div>
+      <div id="incidentsKitHost" class="ik-host"></div>
     </section>`;
   } else {
     const subBar = `<div class="subpill-bar" role="tablist" aria-label="Sous-rubriques Flotte &amp; Kairn">
@@ -1223,5 +1237,9 @@ export function renderSettingsView(ctx) {
       connection_id: b.getAttribute("data-toggle-c"),
       enabled: b.getAttribute("data-next") === "true",
     });
+  }
+  if (activeTab === "incidents" && onMountIncidentsSection) {
+    const ikHost = document.getElementById("incidentsKitHost");
+    if (ikHost) onMountIncidentsSection(ikHost);
   }
 }

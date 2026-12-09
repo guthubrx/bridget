@@ -85,10 +85,12 @@ let state = {
   embedMode: initialEmbedMode,
   machinesData: null,
   incidentsData: null,
+  supportTickets: [],
+  supportReglages: null,
   settingsData: null,
   instanceSettingsData: null,
   introspectionData: null,
-  settingsTab: (initialUrlParams.get("view") === "settings" && initialUrlParams.get("sub")) || "appearance",
+  settingsTab: (initialUrlParams.get("view") === "settings" && (initialUrlParams.get("sub") || initialUrlParams.get("tab") || initialUrlParams.get("section"))) || "appearance",
   settingsFleetSub: "updates",
   settingsScope: "global",
   kairnTestResult: null,
@@ -2310,7 +2312,11 @@ function render() {
         appliquerDeclinaisonBridget(gid, document.documentElement);
         render();
       },
-      onSetSettingsTab: (tab) => { state.settingsTab = tab || "appearance"; selectView("settings", { sub: state.settingsTab, replace: true }); },
+      onSetSettingsTab: (tab) => {
+        state.settingsTab = tab || "appearance";
+        selectView("settings", { sub: state.settingsTab, replace: true });
+        if (state.settingsTab === "incidents") loadSupportIncidents(true);
+      },
       onSetSettingsFleetSub: (sub) => { state.settingsFleetSub = sub || "updates"; render(); },
       onSetSettingsScope: (sc) => { state.settingsScope = sc || "global"; render(); },
       onSaveInstanceSettings: handleSaveInstanceSettings,
@@ -2331,6 +2337,8 @@ function render() {
       onSaveKairn: handleSaveKairn,
       onTestKairn: handleTestKairn,
       onUnlinkKairn: handleUnlinkKairn,
+      supportIncidentsCount: (state.supportTickets || []).filter((x) => x.statut === "nouveau" || x.statut === "en_cours").length,
+      onMountIncidentsSection: mountIncidentsSection,
     });
     return;
   }
@@ -2359,6 +2367,175 @@ async function loadIncidents() {
     state.incidentsData = await apiRequest("/api/incidents");
     if (state.activeView === "actions") render();
   } catch {}
+}
+
+let incidentCollector = null;
+let incidentPanelCtrl = null;
+let incidentSectionCleanup = null;
+
+function defaultSupportReglages() {
+  return {
+    collecteContexteAuto: true,
+    captureEcranActive: true,
+    retentionPiecesJours: 90,
+    tailleMaxPieceMo: 5,
+    maxPiecesParTicket: 4,
+    motsClesMasquesSup: [],
+    webhookAlerte: "",
+    pontKairnActif: false,
+    pontKairnUrl: "",
+    pontKairnProjetId: "",
+    pontKairnJetonConfigure: false,
+    pontKairnJetonEntrantConfigure: false,
+  };
+}
+
+async function loadSupportIncidents(rerender = true) {
+  try {
+    const [listRes, regRes] = await Promise.all([
+      apiRequest("/api/incidents?source=support"),
+      apiRequest("/api/incidents/reglages"),
+    ]);
+    state.supportTickets = Array.isArray(listRes && listRes.tickets)
+      ? listRes.tickets
+      : (Array.isArray(listRes && listRes.incidents) ? listRes.incidents : []);
+    if (regRes && regRes.reglages) state.supportReglages = regRes.reglages;
+    if (rerender && state.activeView === "settings" && state.settingsTab === "incidents") {
+      render();
+    }
+  } catch {}
+}
+
+function ensureIncidentKitReady() {
+  const ik = window.IncidentKit;
+  if (!ik) return null;
+  if (!incidentCollector && typeof ik.creerCollecteurContexte === "function") {
+    incidentCollector = ik.creerCollecteurContexte({ ecran: () => state.activeView || "console" });
+  }
+  if (!incidentPanelCtrl) {
+    const monter = typeof ik.monterPanneauIncident === "function"
+      ? ik.monterPanneauIncident
+      : ik.creerPanneauIncident;
+    if (typeof monter === "function") {
+      incidentPanelCtrl = monter({
+        async envoyer(rapport) {
+          await apiRequest("/api/incidents", {
+            method: "POST",
+            body: JSON.stringify(rapport),
+          });
+          await loadSupportIncidents(true);
+        },
+        lireContexte() {
+          if (!incidentCollector) return undefined;
+          const ctx = incidentCollector.capturer ? incidentCollector.capturer() : undefined;
+          if (ctx) ctx.ecran = state.activeView || "console";
+          return ctx;
+        },
+        reglages() {
+          return state.supportReglages || defaultSupportReglages();
+        },
+      }, {
+        titre: "Signaler un incident",
+        sousTitre: "Contexte technique masqué automatiquement (mots de passe et jetons exclus).",
+        surSucces(msg) {
+          showFeedback("ok", "●", msg || "Incident enregistré.");
+        },
+      });
+    }
+  }
+  return ik;
+}
+
+function openIncidentReportPanel() {
+  ensureIncidentKitReady();
+  if (incidentPanelCtrl && typeof incidentPanelCtrl.ouvrir === "function") {
+    incidentPanelCtrl.ouvrir();
+  } else {
+    showFeedback("err", "!", "Module incident-kit non chargé.");
+  }
+}
+
+function mountIncidentsSection(host) {
+  if (!host) return;
+  if (typeof incidentSectionCleanup === "function") {
+    try { incidentSectionCleanup(); } catch {}
+    incidentSectionCleanup = null;
+  }
+  const ik = ensureIncidentKitReady();
+  if (!ik || typeof ik.creerSectionIncidents !== "function") {
+    host.textContent = "Module @guthubrx/incident-kit indisponible.";
+    return;
+  }
+  const section = ik.creerSectionIncidents({
+    lister: () => state.supportTickets || [],
+    lireReglages: () => state.supportReglages || defaultSupportReglages(),
+    async enregistrerReglages(reglages) {
+      const res = await apiRequest("/api/incidents/reglages", {
+        method: "PUT",
+        body: JSON.stringify(reglages),
+      });
+      if (res && res.reglages) state.supportReglages = res.reglages;
+    },
+    async changerStatut(id, statut) {
+      await apiRequest(`/api/incidents/${encodeURIComponent(id)}/statut`, {
+        method: "PATCH",
+        body: JSON.stringify({ statut }),
+      });
+      await loadSupportIncidents(false);
+    },
+    ouvrirDeclaration() {
+      openIncidentReportPanel();
+    },
+    async validerBrouillon(id, message) {
+      await apiRequest(`/api/incidents/${encodeURIComponent(id)}/brouillon/valider`, {
+        method: "POST",
+        body: JSON.stringify({ message }),
+      });
+      await loadSupportIncidents(false);
+    },
+    async rejeterBrouillon(id) {
+      await apiRequest(`/api/incidents/${encodeURIComponent(id)}/brouillon/rejeter`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await loadSupportIncidents(false);
+    },
+    async appairerKairn(code) {
+      const res = await apiRequest("/api/incidents/pont-kairn/appairer", {
+        method: "POST",
+        body: JSON.stringify({ code }),
+      });
+      if (res && res.reglages) state.supportReglages = res.reglages;
+    },
+    async deconnecterKairn() {
+      const res = await apiRequest("/api/incidents/pont-kairn/deconnecter", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (res && res.reglages) state.supportReglages = res.reglages;
+    },
+  }, {
+    id: "incidents",
+    titre: "Incidents & Support",
+    estAdmin: true,
+    surNotification(msg, isErr) {
+      showFeedback(isErr ? "err" : "ok", isErr ? "!" : "●", msg);
+    },
+  });
+  const handle = section.monter(host, {
+    rafraichirNavigation() {
+      if (state.activeView === "settings" && state.settingsTab === "incidents") {
+        loadSupportIncidents(false);
+      }
+    },
+  });
+  incidentSectionCleanup = () => {
+    if (handle && typeof handle.detruire === "function") handle.detruire();
+    else if (typeof handle === "function") handle();
+  };
+  if (!state.supportReglages) {
+    loadSupportIncidents(true);
+  }
 }
 
 async function handleToggleIncidentsPause(paused) {
@@ -3540,7 +3717,7 @@ if (state.embedMode === "drawer") document.documentElement.setAttribute("data-em
 const initialParamGraph = (initialUrlParams.get("graph") || "").trim();
 const initialParamTask = (initialUrlParams.get("task") || "").trim();
 const initialParamQuery = (initialUrlParams.get("q") || "").trim();
-const initialParamSub = (initialUrlParams.get("sub") || "").trim() || null;
+const initialParamSub = (initialUrlParams.get("sub") || initialUrlParams.get("tab") || initialUrlParams.get("section") || "").trim() || null;
 const initialParamLayer = (initialUrlParams.get("layer") || "").trim() || "health";
 if (initialParamQuery) state.activityQuery = initialParamQuery;
 
@@ -3574,5 +3751,11 @@ if (state.embedMode !== "drawer") {
   loadUsage(false, true);
   loadArbitrage(true);
   loadSnoozes();
+  loadSupportIncidents(false);
   apiRequest("/api/activity/watermark").then((wm) => { if (wm && wm.watermark) { state.activityWatermark = wm.watermark.token; updateActivityBadge(wm.watermark); } }).catch(() => {});
 }
+const reportIncidentBtn = document.getElementById("reportIncidentBtn");
+if (reportIncidentBtn) {
+  reportIncidentBtn.addEventListener("click", () => openIncidentReportPanel());
+}
+ensureIncidentKitReady();

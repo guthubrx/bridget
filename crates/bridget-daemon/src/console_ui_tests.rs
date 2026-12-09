@@ -2105,3 +2105,236 @@ async fn spec327_console_routes_serve_strict_csp_and_grammaire_kit_assets() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
+    use base64::Engine as _;
+
+    let dir = temp_private_dir("spec510-ik");
+    let prefs = dir.join("ui-prefs.json");
+    let reg = dir.join("agents.json");
+    write_private_registry(&reg, true);
+
+    let (port, launch_token, state) =
+        spawn_test_server(Some(reg.clone()), Some(reg), prefs, Duration::from_secs(60)).await;
+    let host_val = format!("127.0.0.1:{port}");
+    let origin_val = format!("http://127.0.0.1:{port}");
+    let host_only = [("Host", host_val.as_str())];
+
+    // 1. Assets vendor incident-kit 1.3.0 servis en CSP stricte + boutons/onglets presents.
+    assert!(INDEX_HTML.contains("href=\"./vendor/incident-kit.css\""));
+    assert!(INDEX_HTML.contains("src=\"./vendor/incident-kit.iife.js\""));
+    assert!(INDEX_HTML.contains("id=\"reportIncidentBtn\""));
+    for path in ["/vendor/incident-kit.css", "/vendor/incident-kit.iife.js"] {
+        let resp = raw_http(port, "GET", path, &host_only, None).await;
+        assert_eq!(resp.status, 200, "route {path}");
+        let csp = resp
+            .headers
+            .get("content-security-policy")
+            .cloned()
+            .unwrap_or_default();
+        assert!(csp.contains("script-src 'self'") && !csp.contains("unsafe-inline"));
+    }
+
+    // 2. Session authentifiee console.
+    let auth_resp = raw_http(port, "GET", &format!("/?token={launch_token}"), &host_only, None).await;
+    assert_eq!(auth_resp.status, 303);
+    let set_cookie = auth_resp
+        .headers
+        .get("set-cookie")
+        .expect("cookie session")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let sess = raw_http(
+        port,
+        "GET",
+        "/api/session",
+        &[("Host", host_val.as_str()), ("Cookie", set_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(sess.status, 200);
+    let sess_json: Value = serde_json::from_str(&sess.body).unwrap();
+    let client_token = sess_json["client_token"].as_str().unwrap().to_string();
+    let auth_headers = [
+        ("Host", host_val.as_str()),
+        ("Origin", origin_val.as_str()),
+        ("Cookie", set_cookie.as_str()),
+        ("x-bridget-token", client_token.as_str()),
+    ];
+
+    // 3. Creation ticket avec capture PNG + secret masque (zero Base64 dans state.json).
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52,
+    ];
+    let png_data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    );
+    let create_body = serde_json::to_string(&json!({
+        "titre": "Bug filtre token=supersecret123",
+        "description": "Bearer eyJabc.def ne passe pas",
+        "categorie": "bug",
+        "priorite": "haute",
+        "capturePngDataUrl": png_data_url,
+    }))
+    .unwrap();
+    let created = raw_http(port, "POST", "/api/incidents", &auth_headers, Some(&create_body)).await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    let created_json: Value = serde_json::from_str(&created.body).unwrap();
+    let inc_id = created_json["incident"]["id"].as_str().unwrap().to_string();
+    let piece_id = created_json["incident"]["pieces"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        created_json["incident"]["titre"]
+            .as_str()
+            .unwrap()
+            .contains("[masque]")
+    );
+    assert!(
+        !created_json["incident"]["titre"]
+            .as_str()
+            .unwrap()
+            .contains("supersecret123")
+    );
+    let state_raw = fs::read_to_string(state.incidents_store_dir().join("state.json")).unwrap();
+    assert!(!state_raw.contains("data:image/png"), "zero Base64 dans state.json");
+    assert!(!state_raw.contains("supersecret123"));
+
+    // 4. Liste support, reponse, statut, reglages publics (jeton jamais expose).
+    let listed = raw_http(port, "GET", "/api/incidents?source=support", &auth_headers, None).await;
+    assert_eq!(listed.status, 200);
+    let listed_json: Value = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(listed_json["tickets"].as_array().unwrap().len(), 1);
+
+    let rep_res = raw_http(
+        port,
+        "POST",
+        &format!("/api/incidents/{inc_id}/reponses"),
+        &auth_headers,
+        Some(r#"{"message":"Pris en compte"}"#),
+    )
+    .await;
+    assert_eq!(rep_res.status, 201, "{}", rep_res.body);
+
+    let reg_put = raw_http(
+        port,
+        "PUT",
+        "/api/incidents/reglages",
+        &auth_headers,
+        Some(r#"{"pontKairnUrl":"https://kairn.cartae.app","pontKairnProjetId":"bridget","pontKairnJeton":"secret_out_12345"}"#),
+    )
+    .await;
+    assert_eq!(reg_put.status, 200, "{}", reg_put.body);
+    assert!(!reg_put.body.contains("secret_out_12345"));
+    let reg_json: Value = serde_json::from_str(&reg_put.body).unwrap();
+    assert_eq!(reg_json["reglages"]["pontKairnJetonConfigure"], true);
+
+    // 5. Routes entrantes Kairn (ping, relais image sandbox CSP, brouillon idempotent) protegees par Bearer SHA-256.
+    let unauth_ping = raw_http(port, "GET", "/api/incidents/pont-kairn/ping", &host_only, None).await;
+    assert_eq!(unauth_ping.status, 401);
+
+    let incoming_token = "ik_srv_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut state_doc: Value = serde_json::from_str(
+        &fs::read_to_string(state.incidents_store_dir().join("state.json")).unwrap(),
+    )
+    .unwrap();
+    state_doc["reglages"]["pontKairnJetonEntrantHash"] =
+        json!(crate::console_incidents::hacher_jeton_entrant(incoming_token));
+    fs::write(
+        state.incidents_store_dir().join("state.json"),
+        serde_json::to_vec_pretty(&state_doc).unwrap(),
+    )
+    .unwrap();
+
+    let bearer_val = format!("Bearer {incoming_token}");
+    let kairn_headers = [("Host", host_val.as_str()), ("Authorization", bearer_val.as_str())];
+
+    let ping = raw_http(port, "GET", "/api/incidents/pont-kairn/ping", &kairn_headers, None).await;
+    assert_eq!(ping.status, 200, "{}", ping.body);
+    let ping_json: Value = serde_json::from_str(&ping.body).unwrap();
+    assert_eq!(ping_json, json!({"ok": true, "app": "bridget", "version": "1.3.0"}));
+
+    let relay = raw_http(
+        port,
+        "GET",
+        &format!("/api/incidents/{inc_id}/pieces/{piece_id}/relais"),
+        &kairn_headers,
+        None,
+    )
+    .await;
+    assert_eq!(relay.status, 200);
+    assert_eq!(
+        relay.headers.get("content-type").map(String::as_str),
+        Some("image/png")
+    );
+    assert_eq!(
+        relay.headers.get("content-security-policy").map(String::as_str),
+        Some("sandbox; default-src 'none'")
+    );
+
+    let draft_body = r#"{"cleIdempotence":"k-lot-1","source":"kairn_en_prod","message":"Corrige en production.","lotId":"lot-42","lotTitre":"Correction filtre"}"#;
+    let draft1 = raw_http(
+        port,
+        "POST",
+        &format!("/api/incidents/{inc_id}/brouillon"),
+        &kairn_headers,
+        Some(draft_body),
+    )
+    .await;
+    assert_eq!(draft1.status, 200, "{}", draft1.body);
+    let draft2 = raw_http(
+        port,
+        "POST",
+        &format!("/api/incidents/{inc_id}/brouillon"),
+        &kairn_headers,
+        Some(r#"{"cleIdempotence":"k-lot-1","source":"kairn_en_prod","message":"Tentative ecrasement"}"#),
+    )
+    .await;
+    assert_eq!(draft2.status, 200);
+    let d2_json: Value = serde_json::from_str(&draft2.body).unwrap();
+    assert_eq!(d2_json["idempotent"], true);
+    assert_eq!(
+        d2_json["incident"]["brouillonReponse"]["message"],
+        "Corrige en production."
+    );
+
+    // 6. Validation brouillon par admin (idempotente / anti double publication) + deconnexion Kairn.
+    let val1 = raw_http(
+        port,
+        "POST",
+        &format!("/api/incidents/{inc_id}/brouillon/valider"),
+        &auth_headers,
+        Some(r#"{"message":"Corrige et verifie en prod."}"#),
+    )
+    .await;
+    assert_eq!(val1.status, 200, "{}", val1.body);
+    let val2 = raw_http(
+        port,
+        "POST",
+        &format!("/api/incidents/{inc_id}/brouillon/valider"),
+        &auth_headers,
+        Some(r#"{}"#),
+    )
+    .await;
+    assert_eq!(val2.status, 409);
+
+    let disc = raw_http(
+        port,
+        "POST",
+        "/api/incidents/pont-kairn/deconnecter",
+        &auth_headers,
+        Some(r#"{}"#),
+    )
+    .await;
+    assert_eq!(disc.status, 200);
+    let ping_after = raw_http(port, "GET", "/api/incidents/pont-kairn/ping", &kairn_headers, None).await;
+    assert_eq!(ping_after.status, 401);
+
+    let _ = fs::remove_dir_all(&dir);
+}
