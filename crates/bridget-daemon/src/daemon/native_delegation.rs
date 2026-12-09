@@ -3066,27 +3066,57 @@ fn observe_routing_candidates_for_project(
                 &resolved.effective,
                 role,
             );
-            let alternatives = if policy == bridget_transport::protocol::QuotaExhaustionPolicy::Forbid {
-                Vec::new()
-            } else {
+            let pinned_machine = request
+                .pin
+                .as_ref()
+                .and_then(|p| p.machine_id.as_deref())
+                .or(request.machine_id.as_deref());
+            let (alternatives, exhausted_connections, earliest_resets_at, alt_tiers) = {
                 let st = state.lock().recover_poison();
-                suggest_available_quota_alternatives_for_class(
-                    &st.registry,
-                    &st.provider_limits,
-                    req_eng,
-                    req_mod,
-                    Some(target_class),
-                    now_ref,
-                )
+                let alts = if policy == bridget_transport::protocol::QuotaExhaustionPolicy::Forbid {
+                    Vec::new()
+                } else {
+                    suggest_available_quota_alternatives_for_class(
+                        &st.registry,
+                        &st.provider_limits,
+                        req_eng,
+                        req_mod,
+                        Some(target_class),
+                        now_ref,
+                    )
+                };
+                let (exhausted, earliest_reset) =
+                    collect_exhausted_connections(&plan.connections, &st.registry);
+                let tiers = pinned_machine
+                    .map(|m| {
+                        available_tiers_on_machine(
+                            &st.registry,
+                            &st.provider_limits,
+                            m,
+                            target_class,
+                            now_ref,
+                        )
+                    })
+                    .unwrap_or_default();
+                (alts, exhausted, earliest_reset, tiers)
             };
-            provider_quota_exhausted_refusal_with_policy(
-                &quota,
+            let mut effective_quota = quota.clone();
+            if effective_quota["resets_at"].is_null()
+                && let Some(ts) = earliest_resets_at
+            {
+                effective_quota["resets_at"] = json!(ts);
+            }
+            provider_quota_exhausted_refusal_detailed(
+                &effective_quota,
                 &plan.decision_notes,
                 req_eng,
                 req_mod,
                 &alternatives,
                 policy,
                 target_class,
+                pinned_machine,
+                &exhausted_connections,
+                &alt_tiers,
             )
         } else {
             "routing_candidate_unavailable".into()
@@ -3365,6 +3395,132 @@ fn provider_quota_exhausted_refusal_with_alternatives(
     )
 }
 
+fn collect_exhausted_connections(
+    connections: &[RoutingDecisionFact],
+    registry: &crate::registry::AgentRegistry,
+) -> (Vec<Value>, Option<i64>) {
+    let policy = registry.routing_policy();
+    let mut out = Vec::new();
+    let mut earliest_reset: Option<i64> = None;
+    let mut seen = HashSet::new();
+    for fact in connections {
+        let Ok(quota) = serde_json::from_str::<Value>(&fact.summary) else {
+            continue;
+        };
+        if quota["launch_blocked"] != true {
+            continue;
+        }
+        if !seen.insert(fact.id.clone()) {
+            continue;
+        }
+        let resets_at = quota["resets_at"].as_i64();
+        if let Some(ts) = resets_at {
+            earliest_reset = Some(match earliest_reset {
+                Some(prev) => prev.min(ts),
+                None => ts,
+            });
+        }
+        let conn_meta = policy
+            .and_then(|p| p.connections.iter().find(|c| c.connection_id == fact.id));
+        out.push(json!({
+            "connection_id": fact.id,
+            "engine": conn_meta.map(|c| c.engine.as_str()),
+            "machine_id": conn_meta.map(|c| c.machine_id.as_str()),
+            "resets_at": resets_at,
+        }));
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    (out, earliest_reset)
+}
+
+fn available_tiers_on_machine(
+    registry: &crate::registry::AgentRegistry,
+    limits: &crate::provider_limits::ProviderLimits,
+    machine_id: &str,
+    excluded_class: bridget_transport::protocol::CapabilityClass,
+    now: i64,
+) -> Vec<&'static str> {
+    let Some(policy) = registry.routing_policy() else {
+        return Vec::new();
+    };
+    if policy
+        .machine_policies
+        .get(machine_id)
+        .is_some_and(|mp| !mp.enabled)
+    {
+        return Vec::new();
+    }
+    let cache_path = usage_cache_path_for_registry(registry);
+    let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+    let all_catalog_models: Vec<String> = policy
+        .model_catalog
+        .values()
+        .flat_map(|list| list.iter().map(|m| m.model.clone()))
+        .collect();
+    let mut found = HashSet::new();
+    for conn in &policy.connections {
+        if !conn.enabled || conn.machine_id != machine_id {
+            continue;
+        }
+        if limits
+            .quota(&conn.agent_type, now)
+            .is_some_and(|q| q.launch_blocked)
+        {
+            continue;
+        }
+        let eng = conn.engine.to_ascii_lowercase();
+        let profile_dir = registry.get(&conn.agent_type).ok().and_then(|def| {
+            match eng.as_str() {
+                "codex" => def.codex_home.as_deref(),
+                "claude" => def.claude_config_dir.as_deref(),
+                "antigravity" => def.antigravity_home.as_deref(),
+                _ => None,
+            }
+            .map(str::to_string)
+        });
+        let Some(models) = policy.model_catalog.get(&conn.connection_id) else {
+            continue;
+        };
+        for m in models {
+            let Some(cls) = effective_routable_class_for_model(
+                &settings,
+                from_file,
+                &m.model,
+                &all_catalog_models,
+                None,
+                now,
+            ) else {
+                continue;
+            };
+            if cls == excluded_class {
+                continue;
+            }
+            let blocked_in_cache = cache_path.as_ref().is_some_and(|path| {
+                path.exists()
+                    && crate::usage_quotas::routing_quota_from_cache_for_model_at(
+                        path,
+                        &conn.connection_id,
+                        &eng,
+                        &conn.machine_id,
+                        profile_dir.as_deref(),
+                        Some(m.model.as_str()),
+                        now,
+                    )
+                    .is_some_and(|q| q.launch_blocked)
+            });
+            if !blocked_in_cache {
+                found.insert(cls.as_str());
+            }
+        }
+    }
+    ["A", "B", "C", "S"]
+        .into_iter()
+        .filter(|tier| found.contains(*tier))
+        .collect()
+}
+
 fn provider_quota_exhausted_refusal_with_policy(
     quota: &Value,
     decision_notes: &[String],
@@ -3373,6 +3529,33 @@ fn provider_quota_exhausted_refusal_with_policy(
     alternatives: &[Value],
     policy: bridget_transport::protocol::QuotaExhaustionPolicy,
     target_class: bridget_transport::protocol::CapabilityClass,
+) -> String {
+    provider_quota_exhausted_refusal_detailed(
+        quota,
+        decision_notes,
+        requested_engine,
+        requested_model,
+        alternatives,
+        policy,
+        target_class,
+        None,
+        &[],
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provider_quota_exhausted_refusal_detailed(
+    quota: &Value,
+    decision_notes: &[String],
+    requested_engine: Option<&str>,
+    requested_model: Option<&str>,
+    alternatives: &[Value],
+    policy: bridget_transport::protocol::QuotaExhaustionPolicy,
+    target_class: bridget_transport::protocol::CapabilityClass,
+    pinned_machine: Option<&str>,
+    exhausted_connections: &[Value],
+    available_tiers_on_machine: &[&'static str],
 ) -> String {
     let worker_rejected: Vec<Value> = decision_notes
         .iter()
@@ -3394,7 +3577,10 @@ fn provider_quota_exhausted_refusal_with_policy(
         (Some(e), Some(m)) => format!("{e}/{m}"),
         (Some(e), None) => e.to_string(),
         (None, Some(m)) => m.to_string(),
-        (None, None) => "la cible demandée".to_string(),
+        (None, None) => match pinned_machine {
+            Some(m) => format!("la Classe {} sur {m}", target_class.as_str()),
+            None => format!("la cible demandée (Classe {})", target_class.as_str()),
+        },
     };
     let mut message = if !worker_rejected.is_empty() {
         "Le quota d’une connexion compatible est épuisé et au moins une autre connexion déclarée sur le maître a été écartée par le worker cible (capability_unavailable : vérifier la synchronisation du registre --registry-file du worker).".to_string()
@@ -3410,8 +3596,42 @@ fn provider_quota_exhausted_refusal_with_policy(
             format_alternatives_summary(alternatives)
         )
     } else {
-        "Le quota d’une connexion compatible est épuisé ; aucune autre cible de même classe n’est disponible.".to_string()
+        format!(
+            "Le quota est épuisé sur {target_label} ; aucune autre cible de Classe {} n'est disponible.",
+            target_class.as_str()
+        )
     };
+    if !exhausted_connections.is_empty() {
+        let labels: Vec<String> = exhausted_connections
+            .iter()
+            .filter_map(|entry| {
+                let cid = entry["connection_id"].as_str()?;
+                let eng = entry["engine"].as_str();
+                Some(match eng {
+                    Some(e) => format!("{e} ({cid})"),
+                    None => cid.to_string(),
+                })
+            })
+            .collect();
+        if !labels.is_empty() {
+            message.push_str(&format!(" Connexions epuisees : {}.", labels.join(", ")));
+        }
+    }
+    if let Some(ts) = quota["resets_at"].as_i64() {
+        let (day, _) = crate::convergence_metrics::unix_to_utc_day_month(ts);
+        let secs = ts.rem_euclid(86_400);
+        let formatted = format!("{day} {:02}:{:02} UTC", secs / 3600, (secs % 3600) / 60);
+        message.push_str(&format!(" Retour de quota estime : {formatted}."));
+    }
+    if let Some(machine) = pinned_machine
+        && !available_tiers_on_machine.is_empty()
+    {
+        let joined = available_tiers_on_machine.join(", ");
+        let first = available_tiers_on_machine[0];
+        message.push_str(&format!(
+            " Classes encore disponibles sur {machine} : {joined}. Relancez avec une nouvelle request_id en choisissant tier=\"{first}\"."
+        ));
+    }
     if !worker_rejected.is_empty() && !alternatives.is_empty() {
         message.push_str(&format!(
             " Propositions disponibles maintenant (Classe {}) : {}.",
@@ -3424,6 +3644,15 @@ fn provider_quota_exhausted_refusal_with_policy(
         "quota_policy": policy.as_str(),
         "tier": target_class.as_str(),
     });
+    if let Some(machine) = pinned_machine {
+        detail["pinned_machine"] = json!(machine);
+    }
+    if !exhausted_connections.is_empty() {
+        detail["exhausted_connections"] = json!(exhausted_connections);
+    }
+    if !available_tiers_on_machine.is_empty() {
+        detail["available_tiers_on_machine"] = json!(available_tiers_on_machine);
+    }
     if !worker_rejected.is_empty() {
         detail["worker_rejected_candidates"] = json!(worker_rejected);
     }
@@ -7755,7 +7984,23 @@ fn failure(code: &str) -> Value {
         {
             let valid = match canonical_code {
                 "provider_quota_exhausted" => {
-                    detail.len() == 1
+                    const ALLOWED_KEYS: &[&str] = &[
+                        "resets_at",
+                        "quota_policy",
+                        "tier",
+                        "pinned_machine",
+                        "exhausted_connections",
+                        "available_tiers_on_machine",
+                        "worker_rejected_candidates",
+                        "exhausted_target",
+                        "alternatives",
+                        "same_class_alternatives",
+                    ];
+                    !detail.is_empty()
+                        && detail.len() <= ALLOWED_KEYS.len()
+                        && detail
+                            .keys()
+                            .all(|key| ALLOWED_KEYS.contains(&key.as_str()))
                         && detail
                             .get("resets_at")
                             .is_some_and(|value| value.is_null() || value.as_i64().is_some())
@@ -24363,5 +24608,53 @@ mod spec326_lot1_tests {
             "account-claude-moicartaeapp-ksstore@ksstore"
         );
         assert_eq!(view["substitution"]["selected"]["model"], "sonnet");
+    }
+
+    #[test]
+    fn lot509_provider_quota_exhausted_failure_preserves_message_reset_and_machine_tiers() {
+        use bridget_transport::protocol::{CapabilityClass, QuotaExhaustionPolicy};
+        let quota = json!({"launch_blocked": true, "resets_at": 1_797_228_000_i64});
+        let exhausted = vec![json!({
+            "connection_id": "cursor-ksstore",
+            "engine": "cursor",
+            "machine_id": "ksstore",
+            "resets_at": 1_797_228_000_i64,
+        })];
+        let raw = provider_quota_exhausted_refusal_detailed(
+            &quota,
+            &[],
+            None,
+            None,
+            &[],
+            QuotaExhaustionPolicy::Forbid,
+            CapabilityClass::B,
+            Some("ksstore"),
+            &exhausted,
+            &["A"],
+        );
+        // Passage reel dans `failure()` (chemin MCP/daemon) : message et detail doivent survivre.
+        let view = failure(&raw);
+        assert_eq!(view["status"], "refused");
+        assert_eq!(view["code"], "provider_quota_exhausted");
+        let msg = view["message"].as_str().expect("message non vide attendu");
+        assert!(msg.contains("cursor (cursor-ksstore)"), "{msg}");
+        assert!(msg.contains("2026-12-14 06:00 UTC"), "{msg}");
+        assert!(msg.contains("Classes encore disponibles sur ksstore : A"), "{msg}");
+        assert!(msg.contains("tier=\"A\""), "{msg}");
+        assert_eq!(view["detail"]["resets_at"], 1_797_228_000_i64);
+        assert_eq!(view["detail"]["tier"], "B");
+        assert_eq!(view["detail"]["pinned_machine"], "ksstore");
+        assert_eq!(view["detail"]["available_tiers_on_machine"], json!(["A"]));
+        assert_eq!(
+            view["detail"]["exhausted_connections"][0]["connection_id"],
+            "cursor-ksstore"
+        );
+
+        // Cle hors liste fermee : toujours rejetee par la forme fermee de `failure()`.
+        let forged = "provider_quota_exhausted:{\"message\":\"x\",\"detail\":{\"resets_at\":null,\"injected\":true}}";
+        let forged_view = failure(forged);
+        assert_eq!(forged_view["code"], "provider_quota_exhausted");
+        assert!(forged_view.get("message").is_none());
+        assert!(forged_view.get("detail").is_none());
     }
 }
