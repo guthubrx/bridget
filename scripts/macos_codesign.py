@@ -18,14 +18,20 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import plistlib
 import re
+import shutil
 import subprocess
 import sys
 
 
 BRIDGET_CODESIGN_IDENTIFIER = "com.bridget.cli"
+BRIDGET_APP_NAME = "Bridget.app"
+BRIDGET_APP_BUNDLE_REL = "Applications/Bridget.app"
+BRIDGET_APP_EXEC_REL = "Applications/Bridget.app/Contents/MacOS/bridget"
 DEFAULT_CERT_CANDIDATES = ("bridget-cert", "roadied-cert")
 DEFAULT_INSTALLED_LINK = Path.home() / ".local/bin/bridget"
+DEFAULT_INSTALLED_APP = Path.home() / BRIDGET_APP_BUNDLE_REL
 
 _IDENTITY_LINE_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"')
 _LEAF_HASH_RE = re.compile(r'certificate leaf = H"([0-9A-Fa-f]{40})"')
@@ -226,13 +232,162 @@ def sign_macos_binary(
     }
 
 
+def render_app_info_plist(
+    *,
+    build_name: str,
+    short_version: str = "0.1.0",
+    identifier: str = BRIDGET_CODESIGN_IDENTIFIER,
+) -> bytes:
+    """Genere un Info.plist XML valide pour Bridget.app (bundle sans icone Dock)."""
+    payload = {
+        "CFBundleExecutable": "bridget",
+        "CFBundleIdentifier": identifier,
+        "CFBundleName": "Bridget",
+        "CFBundleDisplayName": "Bridget",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": short_version,
+        "CFBundleVersion": build_name,
+        "LSMinimumSystemVersion": "14.0",
+        "LSUIElement": True,
+        "BridgetBuildName": build_name,
+    }
+    return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def build_and_sign_macos_app_bundle(
+    binary_path: Path,
+    app_bundle_path: Path,
+    *,
+    build_name: str,
+    short_version: str = "0.1.0",
+    identifier: str = BRIDGET_CODESIGN_IDENTIFIER,
+    installed_link: Path = DEFAULT_INSTALLED_LINK,
+    installed_app: Path = DEFAULT_INSTALLED_APP,
+    quiet: bool = False,
+) -> dict[str, str | bool | None]:
+    """Construit et signe un bundle macOS `Bridget.app` pour stabiliser les permissions TCC.
+
+    Contrairement a un binaire Mach-O isole (que macOS enregistre par chemin absolu
+    dans TCC), un bundle `.app` muni d'un `Info.plist` et signe avec un certificat local
+    stable (`bridget-cert` ou `roadied-cert`) est identifie par son `CFBundleIdentifier`
+    et son certificat a un chemin fixe (`~/Applications/Bridget.app`).
+    """
+    if sys.platform != "darwin":
+        return {"skipped": True, "reason": "non_darwin"}
+    binary_path = Path(binary_path)
+    app_bundle_path = Path(app_bundle_path)
+    if not binary_path.is_file():
+        raise FileNotFoundError(f"Binaire introuvable pour bundle : {binary_path}")
+
+    if app_bundle_path.exists() or app_bundle_path.is_symlink():
+        if app_bundle_path.is_dir() and not app_bundle_path.is_symlink():
+            shutil.rmtree(app_bundle_path)
+        else:
+            app_bundle_path.unlink()
+
+    macos_dir = app_bundle_path / "Contents" / "MacOS"
+    macos_dir.mkdir(parents=True, exist_ok=True)
+    exec_path = macos_dir / "bridget"
+    shutil.copyfile(binary_path, exec_path)
+    os.chmod(exec_path, 0o755)
+
+    info_plist_path = app_bundle_path / "Contents" / "Info.plist"
+    info_plist_path.write_bytes(
+        render_app_info_plist(
+            build_name=build_name,
+            short_version=short_version,
+            identifier=identifier,
+        )
+    )
+    os.chmod(info_plist_path, 0o644)
+
+    available = list_keychain_identities()
+    previous_sig = None
+    if installed_app.exists():
+        previous_sig = inspect_binary_signature(installed_app)
+    if (not previous_sig or not previous_sig.get("leaf_hash")) and installed_link.exists():
+        previous_sig = inspect_binary_signature(installed_link)
+    identity_hash, identity_label = resolve_codesign_identity(
+        env_identity=os.environ.get("BRIDGET_CODESIGN_IDENTITY"),
+        previous_sig=previous_sig,
+        available=available,
+    )
+
+    sign_target = identity_hash if identity_hash is not None else "-"
+    if identity_hash is None and not quiet:
+        print(
+            "[codesign Bridget] ATTENTION : aucun certificat local (bridget-cert / roadied-cert) trouve ; "
+            "repli en signature ad-hoc pour Bridget.app.",
+            file=sys.stderr,
+        )
+
+    sign_res = subprocess.run(
+        [
+            "codesign",
+            "--force",
+            "--sign",
+            sign_target,
+            "--identifier",
+            identifier,
+            str(app_bundle_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if sign_res.returncode != 0:
+        detail = (sign_res.stderr or sign_res.stdout or "").strip()
+        raise RuntimeError(f"Echec codesign bundle ({identity_label}) sur {app_bundle_path} : {detail}")
+
+    verify_res = subprocess.run(
+        ["codesign", "--verify", "--deep", "--strict", str(app_bundle_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    if verify_res.returncode != 0:
+        detail = (verify_res.stderr or verify_res.stdout or "").strip()
+        raise RuntimeError(f"codesign --verify --deep --strict refuse sur {app_bundle_path} : {detail}")
+
+    if not quiet:
+        print(
+            f"[codesign Bridget] Bundle signe : {app_bundle_path.name} "
+            f"(identifier={identifier}, identity={identity_label}, build={build_name})",
+            file=sys.stderr,
+        )
+    return {
+        "signed": True,
+        "identifier": identifier,
+        "identity": identity_label,
+        "leaf_hash": identity_hash,
+        "app_bundle": str(app_bundle_path),
+        "executable": str(exec_path),
+        "build_name": build_name,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Signe un binaire macOS Bridget avec identifiant fixe.")
-    parser.add_argument("binary", type=Path, help="Chemin du binaire macOS à signer")
+    parser = argparse.ArgumentParser(description="Signe un binaire ou un bundle Bridget.app macOS avec identifiant fixe.")
+    parser.add_argument("binary", type=Path, help="Chemin du binaire macOS a signer")
+    parser.add_argument("--app-bundle", type=Path, default=None, help="Si fourni, construit et signe un bundle .app a ce chemin")
+    parser.add_argument("--build-name", default="dev", help="Nom de build inscrit dans Info.plist (avec --app-bundle)")
+    parser.add_argument("--short-version", default="0.1.0", help="Version courte inscrite dans Info.plist")
     parser.add_argument("--identifier", default=BRIDGET_CODESIGN_IDENTIFIER)
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
-    sign_macos_binary(args.binary, identifier=args.identifier, quiet=args.quiet)
+    if args.app_bundle is not None:
+        build_and_sign_macos_app_bundle(
+            args.binary,
+            args.app_bundle,
+            build_name=args.build_name,
+            short_version=args.short_version,
+            identifier=args.identifier,
+            quiet=args.quiet,
+        )
+    else:
+        sign_macos_binary(args.binary, identifier=args.identifier, quiet=args.quiet)
     return 0
 
 

@@ -1535,10 +1535,23 @@ export function wireUsageAnalyticsHandlers(root, ctx) {
     readout.textContent = defaultReadout;
   };
 
-  hitbox.onpointermove = (ev) => {
+  const clientXToSvgX = (clientX) => {
+    if (typeof svg.createSVGPoint === "function" && typeof svg.getScreenCTM === "function") {
+      const ctm = svg.getScreenCTM();
+      if (ctm && typeof ctm.inverse === "function") {
+        const pt = svg.createSVGPoint();
+        pt.x = clientX;
+        pt.y = 0;
+        const local = pt.matrixTransform(ctm.inverse());
+        if (Number.isFinite(local.x)) return local.x;
+      }
+    }
     const rect = svg.getBoundingClientRect();
-    if (!rect.width) return;
-    const svgX = ((ev.clientX - rect.left) / rect.width) * st.W;
+    return rect.width ? ((clientX - rect.left) / rect.width) * st.W : 0;
+  };
+
+  hitbox.onpointermove = (ev) => {
+    const svgX = clientXToSvgX(ev.clientX);
     const ratio = Math.max(0, Math.min(1, (svgX - st.padL) / Math.max(1, st.plotW)));
     const idx = st.days.length <= 1 ? 0 : Math.round(ratio * (st.days.length - 1));
     const dayIso = st.days[idx];
@@ -1631,10 +1644,23 @@ function wireBurnRateHandlers(root) {
     }
     readout.textContent = defaultReadout;
   };
-  hitbox.onpointermove = (ev) => {
+  const clientXToSvgXSlot = (clientX) => {
+    if (typeof svg.createSVGPoint === "function" && typeof svg.getScreenCTM === "function") {
+      const ctm = svg.getScreenCTM();
+      if (ctm && typeof ctm.inverse === "function") {
+        const pt = svg.createSVGPoint();
+        pt.x = clientX;
+        pt.y = 0;
+        const local = pt.matrixTransform(ctm.inverse());
+        if (Number.isFinite(local.x)) return local.x;
+      }
+    }
     const rect = svg.getBoundingClientRect();
-    if (!rect.width) return;
-    const svgX = ((ev.clientX - rect.left) / rect.width) * st.W;
+    return rect.width ? ((clientX - rect.left) / rect.width) * st.W : 0;
+  };
+
+  hitbox.onpointermove = (ev) => {
+    const svgX = clientXToSvgXSlot(ev.clientX);
     const ratio = Math.max(0, Math.min(1, (svgX - st.padL) / Math.max(1, st.plotW)));
     const idx = st.slots.length <= 1 ? 0 : Math.min(st.slots.length - 1, Math.floor(ratio * st.slots.length));
     const slotTs = st.slots[idx];

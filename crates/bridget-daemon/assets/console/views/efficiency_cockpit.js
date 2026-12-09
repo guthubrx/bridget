@@ -49,8 +49,14 @@ function fmtDuration(secs) {
 
 function classColors(light) {
   return light
-    ? { S: "#3b5bdb", A: "#0ca678", B: "#e67700", C: "#7950f2", other: "#64748b", ok: "#15803d", waste: "#dc2626", build: "#0f766e" }
-    : { S: "#4f7cff", A: "#2dd4bf", B: "#f59e0b", C: "#a78bfa", other: "#94a3b8", ok: "#4ade80", waste: "#f87171", build: "#22d3ee" };
+    ? { S: "#3b5bdb", A: "#0ca678", B: "#e67700", C: "#7950f2", other: "#64748b", ok: "#15803d", waste: "#dc2626", cost: "#d97706", build: "#0f766e", info: "#0284c7", accent: "#3655b3" }
+    : { S: "#4f7cff", A: "#2dd4bf", B: "#f59e0b", C: "#a78bfa", other: "#94a3b8", ok: "#4ade80", waste: "#f87171", cost: "#f59e0b", build: "#22d3ee", info: "#38bdf8", accent: "#6c88e8" };
+}
+
+function sevColor(sev, cols) {
+  if (sev === "bad") return cols.waste;
+  if (sev === "info") return cols.info;
+  return cols.cost;
 }
 
 function svgDot(color, size = 8) {
@@ -66,6 +72,34 @@ function renderLegendItem(color, label, title, desc, size = 8) {
   </span>`;
 }
 
+function svgDualBar(pctTasks, pctCost, colTasks, colCost) {
+  const wt = Math.max(pctTasks > 0 ? 1.5 : 0, Math.min(100, Number(pctTasks) || 0));
+  const wc = Math.max(pctCost > 0 ? 1.5 : 0, Math.min(100, Number(pctCost) || 0));
+  return `<svg class="ef-dual-bar" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
+    <rect x="0" y="0" width="100" height="5.5" rx="2.5" class="ua-micro-bg"/>
+    ${wt > 0 ? `<rect x="0" y="0" width="${wt.toFixed(1)}" height="5.5" rx="2.5" fill="${esc(colTasks)}"/>` : ""}
+    <rect x="0" y="8" width="100" height="5.5" rx="2.5" class="ua-micro-bg"/>
+    ${wc > 0 ? `<rect x="0" y="8" width="${wc.toFixed(1)}" height="5.5" rx="2.5" fill="${esc(colCost)}"/>` : ""}
+  </svg>`;
+}
+
+// Conversion exacte coordonnees ecran -> repere viewBox SVG (immunisee contre max-height/letterboxing)
+function clientXToSvgX(svg, clientX, fallbackW) {
+  if (svg && typeof svg.createSVGPoint === "function" && typeof svg.getScreenCTM === "function") {
+    const ctm = svg.getScreenCTM();
+    if (ctm && typeof ctm.inverse === "function") {
+      const pt = svg.createSVGPoint();
+      pt.x = clientX;
+      pt.y = 0;
+      const local = pt.matrixTransform(ctm.inverse());
+      if (Number.isFinite(local.x)) return local.x;
+    }
+  }
+  const rect = svg.getBoundingClientRect();
+  if (!rect.width) return 0;
+  return ((clientX - rect.left) / rect.width) * fallbackW;
+}
+
 function selectNonOverlappingXLabels(series, padL, plotW, approxLabelW, minGap = 12, maxLabels = 12) {
   const n = series.length;
   if (n === 0) return [];
@@ -74,7 +108,6 @@ function selectNonOverlappingXLabels(series, padL, plotW, approxLabelW, minGap =
   const half = approxLabelW / 2;
   const placed = [];
 
-  // Premiere etiquette (ancree a gauche si trop proche du bord)
   const firstCx = cxOf(0);
   const firstStart = firstCx - half < padL;
   const firstBox = firstStart
@@ -82,7 +115,6 @@ function selectNonOverlappingXLabels(series, padL, plotW, approxLabelW, minGap =
     : { i: 0, x: firstCx, anchor: "middle", left: firstCx - half, right: firstCx + half };
   placed.push(firstBox);
 
-  // Derniere etiquette (ancree a droite si trop proche du bord droit)
   let lastBox = null;
   if (n > 1) {
     const lastCx = cxOf(n - 1);
@@ -110,7 +142,7 @@ function selectNonOverlappingXLabels(series, padL, plotW, approxLabelW, minGap =
   return placed;
 }
 
-function renderDeployMarkers(series, padL, plotW, padT, plotH, buildColor) {
+function renderDeployMarkers(series, padL, plotW, topT, botEnd, buildColor) {
   const stepX = plotW / series.length;
   const deploySlots = [];
   series.forEach((b, i) => {
@@ -129,14 +161,13 @@ function renderDeployMarkers(series, padL, plotW, padT, plotH, buildColor) {
   if (!deploySlots.length) return [];
 
   const dense = deploySlots.length > 12;
-  const lineOpacity = dense ? "0.35" : "0.70";
+  const lineOpacity = dense ? "0.30" : "0.62";
   const out = [];
   for (const s of deploySlots) {
-    out.push(`<line x1="${s.cx.toFixed(1)}" x2="${s.cx.toFixed(1)}" y1="${padT - 5}" y2="${padT + plotH}" stroke="${buildColor}" stroke-opacity="${lineOpacity}" stroke-width="1.2" stroke-dasharray="3 3"/>`);
-    out.push(`<circle cx="${s.cx.toFixed(1)}" cy="${padT - 5}" r="2" fill="${buildColor}" fill-opacity="0.85"/>`);
+    out.push(`<line x1="${s.cx.toFixed(1)}" x2="${s.cx.toFixed(1)}" y1="${topT - 4}" y2="${botEnd}" stroke="${buildColor}" stroke-opacity="${lineOpacity}" stroke-width="1.15" stroke-dasharray="3 3"/>`);
+    out.push(`<circle cx="${s.cx.toFixed(1)}" cy="${topT - 4}" r="1.9" fill="${buildColor}" fill-opacity="0.85"/>`);
   }
 
-  // Placement sans recouvrement des etiquettes de build (priorite au plus recent, puis au plus ancien, puis de droite a gauche)
   const placedBoxes = [];
   const minGap = 10;
   const tryPlace = (s) => {
@@ -158,12 +189,10 @@ function renderDeployMarkers(series, padL, plotW, padT, plotH, buildColor) {
       right = x + w;
     }
     for (const b of placedBoxes) {
-      if (!(right + minGap <= b.left || left >= b.right + minGap)) {
-        return;
-      }
+      if (!(right + minGap <= b.left || left >= b.right + minGap)) return;
     }
     placedBoxes.push({ left, right });
-    out.push(`<text x="${x.toFixed(1)}" y="${padT - 11}" text-anchor="${anchor}" fill="${buildColor}" class="ef-build-lbl">${esc(s.text)}</text>`);
+    out.push(`<text x="${x.toFixed(1)}" y="${topT - 10}" text-anchor="${anchor}" fill="${buildColor}" class="ef-build-lbl">${esc(s.text)}</text>`);
   };
 
   tryPlace(deploySlots[deploySlots.length - 1]);
@@ -174,220 +203,257 @@ function renderDeployMarkers(series, padL, plotW, padT, plotH, buildColor) {
   return out;
 }
 
-function svgDualBar(pctTasks, pctCost, colTasks, colCost) {
-  const wt = Math.max(pctTasks > 0 ? 1.5 : 0, Math.min(100, Number(pctTasks) || 0));
-  const wc = Math.max(pctCost > 0 ? 1.5 : 0, Math.min(100, Number(pctCost) || 0));
-  return `<svg class="ef-dual-bar" viewBox="0 0 100 14" preserveAspectRatio="none" aria-hidden="true">
-    <rect x="0" y="0" width="100" height="5.5" rx="2.5" class="ua-micro-bg"/>
-    ${wt > 0 ? `<rect x="0" y="0" width="${wt.toFixed(1)}" height="5.5" rx="2.5" fill="${esc(colTasks)}"/>` : ""}
-    <rect x="0" y="8" width="100" height="5.5" rx="2.5" class="ua-micro-bg"/>
-    ${wc > 0 ? `<rect x="0" y="8" width="${wc.toFixed(1)}" height="5.5" rx="2.5" fill="${esc(colCost)}"/>` : ""}
-  </svg>`;
+// Etat interactif local du graphe miroir (bascules sans nouvel appel API)
+const mirrorUiState = {
+  taskMode: "class",   // "class" | "outcome"
+  costMode: "total",   // "total" | "unit"
+  activeDiag: null,    // code diagnostic clique pour surlignage
+};
+let lastMirrorState = null;
+
+function bucketHasDiag(b, code) {
+  return Array.isArray(b.diagnostics) && b.diagnostics.some((d) => d.code === code);
 }
 
-let lastTimelineState = null;
-let lastBurnChartState = null;
-
-function renderTimelineChart(series, step, lang, light) {
+function renderMirrorSvgMarkup(series, step, lang, light) {
   const cols = classColors(light);
   const W = 860;
-  const H = 232;
-  const padL = 38;
-  const padR = 40;
-  const padT = 26;
-  const padB = 28;
+  const padL = 48;
+  const padR = 44;
+  const topT = 26;
+  const topH = 132;
+  const zeroY = topT + topH;
+  const botH = 92;
+  const botEnd = zeroY + botH;
+  const dotY = botEnd + 11;
+  const lblY = botEnd + 27;
+  const H = lblY + 8;
   const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-
-  if (!series || !series.length || series.every((b) => (Number(b.total) || 0) === 0)) {
-    lastTimelineState = null;
-    return `<section class="ef-card"><div class="ua-muted-box">${lang === "en" ? "No task activity in this window." : "Aucune tâche sur cette fenêtre."}</div></section>`;
-  }
 
   const maxTot = Math.max(4, ...series.map((b) => Number(b.total) || 0));
-  const niceMax = maxTot <= 10 ? 10 : Math.ceil(maxTot / 10) * 10;
+  const niceMaxT = maxTot <= 10 ? 10 : Math.ceil(maxTot / 10) * 10;
+
+  const costVals = series.map((b) => {
+    const tot = Math.max(0, Number(b.api_usd) || 0);
+    const w = Math.max(0, Math.min(tot, Number(b.wasted_usd) || 0));
+    const u = Math.max(0, tot - w);
+    const ok = Number(b.ok) || 0;
+    if (mirrorUiState.costMode === "unit") {
+      if (ok > 0) return { u: u / ok, w: w / ok, tot: tot / ok };
+      return { u: 0, w: 0, tot: 0 };
+    }
+    return { u, w, tot };
+  });
+  const rawMaxC = Math.max(mirrorUiState.costMode === "unit" ? 1 : 2, ...costVals.map((c) => c.tot));
+  const niceMaxC = mirrorUiState.costMode === "unit"
+    ? Math.ceil(rawMaxC * 2) / 2
+    : (rawMaxC <= 10 ? 10 : Math.ceil(rawMaxC / 10) * 10);
+
   const stepX = plotW / series.length;
-  const barW = Math.max(2.5, Math.min(30, stepX * 0.66));
+  const barW = Math.max(2.2, Math.min(28, stepX * 0.66));
+  const activeDiag = mirrorUiState.activeDiag;
+  const en = lang === "en";
 
   const gridLines = [];
-  for (let i = 0; i <= 4; i += 1) {
-    const val = Math.round((niceMax * i) / 4);
-    const y = padT + plotH - (val / niceMax) * plotH;
+  gridLines.push(`<text x="${padL - 6}" y="12" text-anchor="end" class="ef-axis-unit">${en ? "Tasks ↑" : "Tâches ↑"}</text>`);
+  gridLines.push(`<text x="${padL + plotW + 6}" y="12" text-anchor="start" class="ef-axis-ok">${en ? "Yield %" : "Utile %"}</text>`);
+  gridLines.push(`<text x="${padL - 6}" y="${(botEnd + 16).toFixed(1)}" text-anchor="end" class="ef-axis-cost">${mirrorUiState.costMode === "unit" ? "$/ok ↓" : "API $ ↓"}</text>`);
+
+  for (const frac of [0.5, 1]) {
+    const val = Math.round(niceMaxT * frac);
+    const y = zeroY - frac * topH;
     gridLines.push(`<line x1="${padL}" x2="${padL + plotW}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" class="ef-grid-line"/>`);
     gridLines.push(`<text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" class="ef-axis-lbl">${val}</text>`);
   }
-  for (const pct of [0, 50, 100]) {
-    const y = padT + plotH - (pct / 100) * plotH;
+  for (const pct of [50, 100]) {
+    const y = zeroY - (pct / 100) * topH;
     gridLines.push(`<text x="${padL + plotW + 6}" y="${(y + 3).toFixed(1)}" text-anchor="start" class="ef-axis-ok">${pct}%</text>`);
   }
+  for (const frac of [0.5, 1]) {
+    const v = niceMaxC * frac;
+    const y = zeroY + frac * botH;
+    const lbl = v >= 1000 ? `${(v / 1000).toFixed(1)}k$` : (mirrorUiState.costMode === "unit" ? `${v.toFixed(1)}$` : `${Math.round(v)}$`);
+    gridLines.push(`<line x1="${padL}" x2="${padL + plotW}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" class="ef-grid-line"/>`);
+    gridLines.push(`<text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" class="ef-axis-cost">${lbl}</text>`);
+  }
+  gridLines.push(`<line x1="${padL}" x2="${padL + plotW}" y1="${zeroY.toFixed(1)}" y2="${zeroY.toFixed(1)}" class="ef-zero-line"/>`);
+  gridLines.push(`<text x="${padL - 6}" y="${(zeroY + 3).toFixed(1)}" text-anchor="end" class="ef-axis-lbl">0</text>`);
 
+  const highlights = [];
   const bars = [];
   const yieldPts = [];
+  const diagDots = [];
 
   series.forEach((b, i) => {
     const cx = padL + i * stepX + stepX / 2;
     const x = cx - barW / 2;
+    const matched = !activeDiag || bucketHasDiag(b, activeDiag);
+    const dim = activeDiag && !matched ? 0.22 : 1.0;
+
+    if (activeDiag && matched) {
+      highlights.push(`<rect x="${(padL + i * stepX + 0.5).toFixed(1)}" y="${topT}" width="${Math.max(2, stepX - 1).toFixed(1)}" height="${(botEnd - topT).toFixed(1)}" rx="2" fill="${cols.accent}" fill-opacity="0.13"/>`);
+    }
+
+    // Moitie haute : barres taches (par classe OU reussies/echecs/annulees)
     let acc = 0;
-    const stack = [
-      [Number(b.cls_s) || 0, cols.S],
-      [Number(b.cls_a) || 0, cols.A],
-      [Number(b.cls_b) || 0, cols.B],
-      [Number(b.cls_c) || 0, cols.C],
-      [Number(b.cls_other) || 0, cols.other],
-    ];
-    for (const [cnt, col] of stack) {
+    const topStack = mirrorUiState.taskMode === "outcome"
+      ? [
+          [Number(b.ok) || 0, cols.A],
+          [Number(b.failed) || 0, cols.waste],
+          [Number(b.cancelled) || 0, cols.B],
+          [Number(b.running) || 0, cols.other],
+        ]
+      : [
+          [Number(b.cls_s) || 0, cols.S],
+          [Number(b.cls_a) || 0, cols.A],
+          [Number(b.cls_b) || 0, cols.B],
+          [Number(b.cls_c) || 0, cols.C],
+          [Number(b.cls_other) || 0, cols.other],
+        ];
+    for (const [cnt, col] of topStack) {
       if (cnt > 0) {
-        const y0 = padT + plotH - ((acc + cnt) / niceMax) * plotH;
-        const bh = Math.max(1.2, (cnt / niceMax) * plotH);
-        bars.push(`<rect x="${x.toFixed(1)}" y="${y0.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="1.5" fill="${col}" fill-opacity="0.88"/>`);
+        const y0 = zeroY - ((acc + cnt) / niceMaxT) * topH;
+        const bh = Math.max(1.2, (cnt / niceMaxT) * topH);
+        bars.push(`<rect x="${x.toFixed(1)}" y="${y0.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="1.2" fill="${col}" fill-opacity="${(0.88 * dim).toFixed(2)}"/>`);
         acc += cnt;
       }
     }
+
     if (b.yield_pct !== null && b.yield_pct !== undefined) {
-      const py = padT + plotH - (Math.max(0, Math.min(100, Number(b.yield_pct))) / 100) * plotH;
-      yieldPts.push({ i, cx, py, yld: Number(b.yield_pct) });
+      const py = zeroY - (Math.max(0, Math.min(100, Number(b.yield_pct))) / 100) * topH;
+      yieldPts.push({ cx, py });
+    }
+
+    // Moitie basse en miroir : cout utile + gaspille (Total $ ou $/tache reussie)
+    const cv = costVals[i];
+    const uh = Math.min(botH, (cv.u / niceMaxC) * botH);
+    const wh = Math.min(botH - uh, (cv.w / niceMaxC) * botH);
+    if (uh > 0) {
+      bars.push(`<rect x="${x.toFixed(1)}" y="${(zeroY + 1).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.2, uh).toFixed(1)}" rx="1.2" fill="${cols.cost}" fill-opacity="${(0.74 * dim).toFixed(2)}"/>`);
+    }
+    if (wh > 0) {
+      bars.push(`<rect x="${x.toFixed(1)}" y="${(zeroY + 1 + uh).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.4, wh).toFixed(1)}" rx="1.2" fill="${cols.waste}" fill-opacity="${(0.92 * dim).toFixed(2)}"/>`);
+    }
+
+    // Pastille de diagnostic algorithmique sous l'axe
+    if (Array.isArray(b.diagnostics) && b.diagnostics.length > 0) {
+      const topSev = b.diagnostics.some((d) => d.severity === "bad")
+        ? "bad"
+        : (b.diagnostics.some((d) => d.severity === "warn") ? "warn" : "info");
+      const r = activeDiag && matched ? 3.8 : 2.7;
+      diagDots.push(`<circle cx="${cx.toFixed(1)}" cy="${dotY.toFixed(1)}" r="${r}" fill="${sevColor(topSev, cols)}" fill-opacity="${dim.toFixed(2)}"/>`);
     }
   });
 
-  const buildLines = renderDeployMarkers(series, padL, plotW, padT, plotH, cols.build);
+  const buildLines = renderDeployMarkers(series, padL, plotW, topT, botEnd, cols.build);
   const xLabels = selectNonOverlappingXLabels(series, padL, plotW, 64, 14, 10).map(
-    (p) => `<text x="${p.x.toFixed(1)}" y="${padT + plotH + 16}" text-anchor="${p.anchor}" class="ef-axis-lbl">${esc(series[p.i].label)}</text>`,
+    (p) => `<text x="${p.x.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="${p.anchor}" class="ef-axis-lbl">${esc(series[p.i].label)}</text>`,
   );
 
-  // Ligne de rendement utile reliant uniquement les creneaux non vides
   let pathD = "";
   const dots = [];
   yieldPts.forEach((pt, idx) => {
     pathD += `${idx === 0 ? "M" : "L"}${pt.cx.toFixed(1)},${pt.py.toFixed(1)} `;
     if (series.length <= 48) {
-      dots.push(`<circle cx="${pt.cx.toFixed(1)}" cy="${pt.py.toFixed(1)}" r="2.8" class="ef-yield-dot" stroke="${cols.ok}"/>`);
+      dots.push(`<circle cx="${pt.cx.toFixed(1)}" cy="${pt.py.toFixed(1)}" r="2.6" class="ef-yield-dot" stroke="${cols.ok}"/>`);
     }
   });
 
-  lastTimelineState = { series, W, padL, plotW, step, lang };
-  const stepLabel = step === "hour"
-    ? (lang === "en" ? "Hourly" : "Horaire")
-    : step === "month"
-      ? (lang === "en" ? "Monthly" : "Mensuel")
-      : (lang === "en" ? "Daily" : "Quotidien");
-  const en = lang === "en";
-
-  return `<section class="ef-card">
-    <div class="ef-card-head">
-      <div>
-        <h3 class="ua-section-title">${en ? `Activity by class & useful yield (${stepLabel})` : `Activité par classe et rendement utile (${stepLabel})`}</h3>
-        <div class="ef-readout mono" id="efTimelineReadout">${en ? "Hover a slot for details" : "Survolez un créneau pour le détail"}</div>
-      </div>
-      <div class="ef-legend">
-        ${renderLegendItem(cols.S, en ? "Class S" : "Classe S", en ? "Class S (top models)" : "Classe S (modèles les plus puissants)", en ? "Reserved for critical or complex work, or retries after failure. Highest cost per task." : "Modèles les plus puissants et les plus coûteux, réservés aux tâches critiques, complexes ou aux reprises après échec.")}
-        ${renderLegendItem(cols.A, en ? "Class A" : "Classe A", en ? "Class A (default models)" : "Classe A (modèles par défaut)", en ? "Recommended default for development, bug fixes and standard reviews. Best balance of quality and cost." : "Modèles principaux recommandés par défaut pour le développement, les corrections et les revues courantes. Meilleur équilibre qualité et coût.")}
-        ${renderLegendItem(cols.B, en ? "Class B" : "Classe B", en ? "Class B (fast models)" : "Classe B (modèles rapides)", en ? "Lightweight models for simple tasks, repetitive batches and pre-checks." : "Modèles rapides et légers pour les tâches simples, les lots répétitifs et les pré-vérifications.")}
-        ${renderLegendItem(cols.C, en ? "Class C" : "Classe C", en ? "Class C (economy models)" : "Classe C (modèles très économiques)", en ? "Ultra-light models for quick, basic checks." : "Modèles très économiques réservés aux vérifications rapides et opérations basiques.")}
-        ${renderLegendItem(cols.ok, en ? "Useful yield %" : "Rendement utile %", en ? "Useful yield" : "Rendement utile", en ? "Share of finished tasks that delivered a usable result instead of failing or being cancelled. Running tasks are excluded until finished." : "Part des tâches terminées qui ont livré un résultat exploitable, par opposition aux tâches en échec ou annulées. Les tâches encore en cours ne sont pas comptées tant qu'elles ne sont pas finies.")}
-        ${renderLegendItem(cols.build, en ? "Build deploy" : "Déploiement", en ? "Bridget deployment" : "Mise en production Bridget", en ? "Vertical dashed line marking a new Bridget release so you can compare yield right before and after. Hover any slot to list all builds deployed there." : "Trait vertical indiquant la mise en production d'une nouvelle version de Bridget. Permet de voir si une livraison a amélioré ou dégradé le rendement juste après. Survolez un créneau pour lister tous les builds posés.")}
-      </div>
-    </div>
-    <svg id="efTimelineSvg" class="ef-svg-main" viewBox="0 0 ${W} ${H}" role="img" aria-label="Activité et rendement">
-      ${gridLines.join("")}
+  return {
+    W, H, padL, plotW, topT, botEnd,
+    svgInner: `${gridLines.join("")}
+      ${highlights.join("")}
       ${buildLines.join("")}
       ${bars.join("")}
-      ${pathD ? `<path d="${pathD}" fill="none" stroke="${cols.ok}" stroke-width="2"/>` : ""}
+      ${pathD ? `<path d="${pathD}" fill="none" stroke="${cols.ok}" stroke-width="${series.length > 48 ? "1.6" : "2"}" stroke-opacity="${activeDiag ? "0.55" : "1"}"/>` : ""}
       ${dots.join("")}
+      ${diagDots.join("")}
       ${xLabels.join("")}
-      <line id="efTimelineCross" x1="${padL}" x2="${padL}" y1="${padT}" y2="${padT + plotH}" class="ef-crosshair" visibility="hidden"/>
-      <rect id="efTimelineHitbox" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" class="ef-hitbox"/>
-    </svg>
-  </section>`;
+      <line id="efMirrorCross" x1="${padL}" x2="${padL}" y1="${topT}" y2="${botEnd}" class="ef-crosshair" visibility="hidden"/>
+      <rect id="efMirrorHitbox" x="${padL}" y="${topT}" width="${plotW}" height="${(botEnd - topT + 18).toFixed(1)}" fill="transparent" class="ef-hitbox"/>`,
+  };
 }
 
-function renderBurnChart(series, lang, light) {
-  const cols = classColors(light);
-  const W = 440;
-  const H = 194;
-  const padL = 44;
-  const padR = 36;
-  const padT = 14;
-  const padB = 26;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-  const en = lang === "en";
+function renderMirrorLegendHtml(cols, en) {
+  const topLeg = mirrorUiState.taskMode === "outcome"
+    ? [
+        renderLegendItem(cols.A, en ? "Succeeded" : "Réussies", en ? "Succeeded tasks" : "Tâches réussies", en ? "Tasks that finished with a usable result." : "Tâches terminées ayant livré un résultat exploitable."),
+        renderLegendItem(cols.waste, en ? "Failed" : "Échecs", en ? "Failed tasks" : "Tâches en échec", en ? "Tasks stopped by an error, quota limit or timeout." : "Tâches arrêtées sur une erreur, une limite d'abonnement ou un délai dépassé."),
+        renderLegendItem(cols.B, en ? "Cancelled" : "Annulées", en ? "Cancelled tasks" : "Tâches annulées", en ? "Tasks cancelled before completion." : "Tâches interrompues avant leur fin sans livrer de résultat."),
+      ]
+    : [
+        renderLegendItem(cols.S, en ? "Class S" : "Classe S", en ? "Class S (top models)" : "Classe S (modèles les plus puissants)", en ? "Reserved for critical or complex work, or retries after failure. Highest cost per task." : "Modèles les plus puissants et les plus coûteux, réservés aux tâches critiques, complexes ou aux reprises après échec."),
+        renderLegendItem(cols.A, en ? "Class A" : "Classe A", en ? "Class A (default models)" : "Classe A (modèles par défaut)", en ? "Recommended default for development, bug fixes and standard reviews. Best balance of quality and cost." : "Modèles principaux recommandés par défaut pour le développement, les corrections et les revues courantes. Meilleur équilibre qualité et coût."),
+        renderLegendItem(cols.B, en ? "Class B" : "Classe B", en ? "Class B (fast models)" : "Classe B (modèles rapides)", en ? "Lightweight models for simple tasks, repetitive batches and pre-checks." : "Modèles rapides et légers pour les tâches simples, les lots répétitifs et les pré-vérifications."),
+        renderLegendItem(cols.C, en ? "Class C" : "Classe C", en ? "Class C (economy models)" : "Classe C (modèles très économiques)", en ? "Ultra-light models for quick, basic checks." : "Modèles très économiques réservés aux vérifications rapides et opérations basiques."),
+      ];
+  return [
+    ...topLeg,
+    renderLegendItem(cols.ok, en ? "Useful yield %" : "Rendement utile %", en ? "Useful yield" : "Rendement utile", en ? "Share of finished tasks that delivered a usable result instead of failing or being cancelled. Running tasks are excluded until finished." : "Part des tâches terminées qui ont livré un résultat exploitable, par opposition aux tâches en échec ou annulées. Les tâches encore en cours ne sont pas comptées tant qu'elles ne sont pas finies."),
+    renderLegendItem(cols.cost, en ? "Useful cost" : "Coût utile", en ? "Useful API spend" : "Dépense utile (bas)", en ? "Estimated API value of tasks that completed with a usable result, shown downward in mirror (total or per succeeded task)." : "Valeur API estimée des tâches terminées avec un résultat exploitable, affichée vers le bas en miroir (en total ou rapportée à chaque tâche réussie)."),
+    renderLegendItem(cols.waste, en ? "Wasted" : "Gaspillé", en ? "Wasted API spend" : "Dépense gaspillée (bas)", en ? "Estimated API value of failed or cancelled tasks without a result (errors, quota hits, timeouts or cancellations)." : "Valeur API estimée des tâches terminées en échec ou annulées sans livrer de résultat. En mode $/tâche réussie, elle montre le surcoût ajouté à chaque livraison réussie."),
+    renderLegendItem(cols.build, en ? "Build deploy" : "Déploiement", en ? "Bridget deployment" : "Mise en production Bridget", en ? "Vertical dashed line marking a new Bridget release so you can compare yield and cost right before and after." : "Trait vertical signalant la mise en production d'une nouvelle version de Bridget pour comparer rendement et coût juste avant et après."),
+  ].join("");
+}
 
-  if (!series || !series.length) {
-    lastBurnChartState = null;
-    return `<div class="ua-muted-box">${en ? "No API cost samples in this window." : "Aucun échantillon de coût API sur cette fenêtre."}</div>`;
+function renderPeriodDiagnosticsBar(periodDiags, cols, en) {
+  if (!Array.isArray(periodDiags) || !periodDiags.length) {
+    return `<div class="ef-diag-bar"><span class="ef-diag-lbl">${en ? "Detected bottlenecks:" : "Freins détectés :"}</span><span class="ef-muted">${en ? "No recurring incident detected on this window." : "Aucun incident récurrent détecté sur cette fenêtre."}</span></div>`;
   }
-
-  const maxUsd = Math.max(1, ...series.map((b) => Number(b.api_usd) || 0));
-  const stepX = plotW / series.length;
-  const barW = Math.max(2, Math.min(20, stepX * 0.68));
-  const grid = [];
-  for (let i = 0; i <= 3; i += 1) {
-    const v = (maxUsd * i) / 3;
-    const y = padT + plotH - (v / maxUsd) * plotH;
-    const lbl = v >= 1000 ? `${(v / 1000).toFixed(1)}k$` : `${Math.round(v)}$`;
-    grid.push(`<line x1="${padL}" x2="${padL + plotW}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" class="ef-grid-line"/>`);
-    grid.push(`<text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" class="ef-axis-lbl">${lbl}</text>`);
-  }
-  for (const pct of [0, 50, 100]) {
-    const y = padT + plotH - (pct / 100) * plotH;
-    grid.push(`<text x="${padL + plotW + 5}" y="${(y + 3).toFixed(1)}" text-anchor="start" class="ef-axis-ok">${pct}%</text>`);
-  }
-
-  const bars = [];
-  const yieldPts = [];
-  series.forEach((b, i) => {
-    const cx = padL + i * stepX + stepX / 2;
-    const x = cx - barW / 2;
-    const tot = Math.max(0, Number(b.api_usd) || 0);
-    const w = Math.max(0, Math.min(tot, Number(b.wasted_usd) || 0));
-    const u = Math.max(0, tot - w);
-    const uh = (u / maxUsd) * plotH;
-    const wh = (w / maxUsd) * plotH;
-    if (u > 0) {
-      bars.push(`<rect x="${x.toFixed(1)}" y="${(padT + plotH - uh).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, uh).toFixed(1)}" rx="1.2" fill="${cols.A}" fill-opacity="0.82"/>`);
-    }
-    if (w > 0) {
-      bars.push(`<rect x="${x.toFixed(1)}" y="${(padT + plotH - uh - wh).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.5, wh).toFixed(1)}" rx="1.2" fill="${cols.waste}" fill-opacity="0.90"/>`);
-    }
-    if (b.yield_pct !== null && b.yield_pct !== undefined) {
-      const py = padT + plotH - (Math.max(0, Math.min(100, Number(b.yield_pct))) / 100) * plotH;
-      yieldPts.push({ cx, py });
-    }
-  });
-
-  let yieldPath = "";
-  const yieldDots = [];
-  yieldPts.forEach((pt, idx) => {
-    yieldPath += `${idx === 0 ? "M" : "L"}${pt.cx.toFixed(1)},${pt.py.toFixed(1)} `;
-    if (series.length <= 48) {
-      yieldDots.push(`<circle cx="${pt.cx.toFixed(1)}" cy="${pt.py.toFixed(1)}" r="2.2" class="ef-yield-dot" stroke="${cols.ok}"/>`);
-    }
-  });
-
-  const xLabels = selectNonOverlappingXLabels(series, padL, plotW, 56, 10, 6).map(
-    (p) => `<text x="${p.x.toFixed(1)}" y="${padT + plotH + 15}" text-anchor="${p.anchor}" class="ef-axis-lbl">${esc(series[p.i].label)}</text>`,
-  );
-
-  lastBurnChartState = { series, W, padL, plotW, lang };
-  return `<div>
-    <div class="ef-subhead">
-      <span class="ef-readout mono" id="efBurnReadout">${en ? "Hover a bar for API value, waste & yield" : "Survolez une barre pour la dépense, le gaspillage et le rendement"}</span>
-      <span class="ef-legend">
-        ${renderLegendItem(cols.A, en ? "Useful" : "Utile", en ? "Useful spend" : "Dépense utile", en ? "Estimated API value of tasks that completed with a usable result, including tasks covered by your subscriptions." : "Valeur API estimée des tâches terminées avec un résultat exploitable (y compris lorsqu'elles sont absorbées par tes abonnements).", 7)}
-        ${renderLegendItem(cols.waste, en ? "Wasted" : "Gaspillé", en ? "Wasted spend" : "Dépense gaspillée", en ? "Estimated API value of tasks that failed or were cancelled without delivering a result (errors, quota hits, timeouts or cancellations)." : "Valeur API estimée des tâches terminées en échec ou annulées sans livrer de résultat. Elle mesure ce qui a été dépensé pour rien (erreurs, limites atteintes, délais dépassés ou annulations).", 7)}
-        ${renderLegendItem(cols.ok, en ? "Useful yield %" : "Rendement utile %", en ? "Profitability of burn" : "Rentabilité de la consommation", en ? "Share of finished tasks that succeeded in the same slot. Lets you tell a fast, productive burst (high line) from wasted spin (low line)." : "Part des tâches terminées qui ont réussi sur ce même créneau. Permet de voir tout de suite si une consommation rapide a été rentable (courbe haute) ou si elle a tourné à vide (courbe basse).", 7)}
-      </span>
-    </div>
-    <svg id="efBurnSvg" class="ef-svg-sub" viewBox="0 0 ${W} ${H}" role="img" aria-label="Burn rate API et rendement utile">
-      ${grid.join("")}
-      ${bars.join("")}
-      ${yieldPath ? `<path d="${yieldPath}" fill="none" stroke="${cols.ok}" stroke-width="1.8"/>` : ""}
-      ${yieldDots.join("")}
-      ${xLabels.join("")}
-      <line id="efBurnCross" x1="${padL}" x2="${padL}" y1="${padT}" y2="${padT + plotH}" class="ef-crosshair" visibility="hidden"/>
-      <rect id="efBurnHitbox" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" class="ef-hitbox"/>
-    </svg>
+  const pills = periodDiags.map((d) => {
+    const active = mirrorUiState.activeDiag === d.code;
+    return `<button type="button" class="ef-diag-pill${active ? " active" : ""}" data-ef-diag="${esc(d.code)}">
+      ${svgDot(sevColor(d.severity, cols), 7)}<span>${esc(d.label)}</span><span class="ef-diag-cnt mono">${d.events_count} (${d.buckets_count} cr.)</span>
+    </button>`;
+  }).join("");
+  return `<div class="ef-diag-bar">
+    <span class="ef-diag-lbl">${en ? "Detected bottlenecks (click to highlight):" : "Freins détectés (cliquer pour surligner) :"}</span>
+    ${pills}
   </div>`;
+}
+
+function renderUnifiedMirrorCard(series, periodDiags, step, lang, light) {
+  const cols = classColors(light);
+  const en = lang === "en";
+  if (!series || !series.length || series.every((b) => (Number(b.total) || 0) === 0)) {
+    lastMirrorState = null;
+    return `<section class="ef-card"><div class="ua-muted-box">${en ? "No task activity in this window." : "Aucune tâche sur cette fenêtre."}</div></section>`;
+  }
+
+  const m = renderMirrorSvgMarkup(series, step, lang, light);
+  lastMirrorState = { series, periodDiags, W: m.W, padL: m.padL, plotW: m.plotW, step, lang, light };
+  const stepLabel = step === "hour"
+    ? (en ? "Hourly" : "Horaire")
+    : step === "month"
+      ? (en ? "Monthly" : "Mensuel")
+      : (en ? "Daily" : "Quotidien");
+
+  return `<section class="ef-card" id="efMirrorCard">
+    <div class="ef-card-head">
+      <div>
+        <h3 class="ua-section-title">${en ? `Production, useful yield & cost mirror (${stepLabel})` : `Miroir production, rendement utile et coût (${stepLabel})`}</h3>
+        <div class="ef-readout mono" id="efMirrorReadout">${en ? "Hover any slot for full breakdown & automatic diagnostics" : "Survolez un créneau pour le détail complet et les diagnostics automatiques"}</div>
+      </div>
+      <div class="ef-mirror-ctrls">
+        <div class="ua-seg" role="group" aria-label="${en ? "Top bars mode" : "Affichage des tâches"}">
+          <button type="button" class="ua-seg-btn${mirrorUiState.taskMode === "class" ? " active" : ""}" data-ef-task-mode="class">${en ? "Classes S/A/B/C" : "Classes S/A/B/C"}</button>
+          <button type="button" class="ua-seg-btn${mirrorUiState.taskMode === "outcome" ? " active" : ""}" data-ef-task-mode="outcome">${en ? "Succeeded / Lost" : "Réussies / Perdues"}</button>
+        </div>
+        <div class="ua-seg" role="group" aria-label="${en ? "Bottom cost mode" : "Affichage du coût"}">
+          <button type="button" class="ua-seg-btn${mirrorUiState.costMode === "total" ? " active" : ""}" data-ef-cost-mode="total">${en ? "Cost: Total ($)" : "Bas : Total ($)"}</button>
+          <button type="button" class="ua-seg-btn${mirrorUiState.costMode === "unit" ? " active" : ""}" data-ef-cost-mode="unit">${en ? "Cost: $/ok task" : "Bas : $/tâche réussie"}</button>
+        </div>
+      </div>
+    </div>
+    <div class="ef-legend ef-mirror-legend" id="efMirrorLegend">${renderMirrorLegendHtml(cols, en)}</div>
+    <div class="ef-chart-stage" id="efMirrorStage">
+      <svg id="efMirrorSvg" class="ef-svg-mirror" viewBox="0 0 ${m.W} ${m.H}" role="img" aria-label="${en ? "Unified tasks, yield and cost mirror chart" : "Graphe miroir unifié tâches, rendement et coût"}">
+        ${m.svgInner}
+      </svg>
+      <div class="ef-hover-pop" id="efMirrorPop" role="status" aria-live="polite"></div>
+    </div>
+    <div id="efDiagBarWrap">${renderPeriodDiagnosticsBar(periodDiags, cols, en)}</div>
+  </section>`;
 }
 
 export function renderEfficiencyCockpitPanel({
@@ -477,6 +543,7 @@ export function renderEfficiencyCockpitPanel({
   const wasteCls = k.waste_pct !== null && k.waste_pct <= 5 ? " ua-kpi-ok" : (k.waste_pct !== null && k.waste_pct >= 15 ? " ef-kpi-bad" : " ef-kpi-warn");
   const sCls = k.class_s_task_pct > 25 ? " ef-kpi-warn" : " ua-kpi-ok";
   const fbCls = k.fallback_pct !== null && k.fallback_pct >= 30 ? " ef-kpi-warn" : "";
+  const costPerOk = (Number(k.completed_ok) || 0) > 0 ? (Number(k.total_api_usd) || 0) / Number(k.completed_ok) : null;
 
   const kpiCards = [
     {
@@ -492,9 +559,9 @@ export function renderEfficiencyCockpitPanel({
       cls: "",
     },
     {
-      label: lang === "en" ? "API waste" : "Gaspillage API",
+      label: lang === "en" ? "API waste & $/ok" : "Gaspillage & $/tâche",
       val: fmtPct(k.waste_pct),
-      sub: `${fmtUsd(k.wasted_api_usd, lang)} perdus / ${fmtUsd(k.total_api_usd, lang)}`,
+      sub: `${fmtUsd(k.wasted_api_usd, lang)} perdus${costPerOk !== null ? ` · ${fmtUsd(costPerOk, lang)}/ok` : ""}`,
       cls: wasteCls,
     },
     {
@@ -525,10 +592,15 @@ export function renderEfficiencyCockpitPanel({
     </div>`).join("")}
   </div>`;
 
-  const timelineHtml = renderTimelineChart(efficiencyData.series || [], activeStep, lang, light);
-  const burnChartHtml = renderBurnChart(efficiencyData.series || [], lang, light);
+  const mirrorHtml = renderUnifiedMirrorCard(
+    efficiencyData.series || [],
+    efficiencyData.period_diagnostics || [],
+    activeStep,
+    lang,
+    light,
+  );
 
-  // Tableau burn rate % quotas
+  // Tableau burn rate % quotas par compte
   const qRows = Array.isArray(efficiencyData.quota_burn) ? efficiencyData.quota_burn : [];
   const qCov = efficiencyData.quota_coverage_days;
   const qCovTxt = qCov !== null && qCov !== undefined
@@ -549,7 +621,7 @@ export function renderEfficiencyCockpitPanel({
             </tr>
           </thead>
           <tbody>
-            ${qRows.slice(0, 10).map((q) => {
+            ${qRows.slice(0, 12).map((q) => {
               const hot = q.burn_per_hour >= 3.0 && q.current_remaining_pct <= 60;
               const runTxt = q.estimated_hours_left !== null && q.estimated_hours_left !== undefined
                 ? (q.estimated_hours_left >= 48 ? `${(q.estimated_hours_left / 24).toFixed(1)} j` : `${q.estimated_hours_left.toFixed(0)} h`)
@@ -696,15 +768,13 @@ export function renderEfficiencyCockpitPanel({
   <div class="ua-panel ef-panel">
     ${alertsHtml}
     ${kpiHtml}
-    ${timelineHtml}
+    ${mirrorHtml}
     <div class="ef-two-col">
       <section class="ef-card">
         <div class="ef-card-head">
-          <h3 class="ua-section-title">${lang === "en" ? "Burn rate (API value, waste & useful yield)" : "Burn rate (valeur API, gaspillage & rendement utile)"}</h3>
+          <h3 class="ua-section-title">${lang === "en" ? "Net quota burn per subscription account" : "Rythme net par compte d'abonnement"}</h3>
           <span class="ef-muted">${esc(qCovTxt)}</span>
         </div>
-        ${burnChartHtml}
-        <div class="ef-sub-title">${lang === "en" ? "Net quota burn per account (oscillation-filtered)" : "Rythme net par compte d'abonnement (filtré anti-oscillation)"}</div>
         ${quotaTableHtml}
       </section>
       <section class="ef-card">
@@ -723,6 +793,128 @@ export function renderEfficiencyCockpitPanel({
     </div>
     ${simHtml}
   </div>`;
+}
+
+function wireMirrorInteractions(root) {
+  if (!lastMirrorState || !lastMirrorState.series.length) return;
+  const st = lastMirrorState;
+  const cols = classColors(st.light);
+  const en = st.lang === "en";
+
+  const bindHover = () => {
+    const svg = root.querySelector("#efMirrorSvg");
+    const hit = root.querySelector("#efMirrorHitbox");
+    const cross = root.querySelector("#efMirrorCross");
+    const out = root.querySelector("#efMirrorReadout");
+    const pop = root.querySelector("#efMirrorPop");
+    if (!svg || !hit || !cross || !out || !pop) return;
+    const defTxt = out.textContent;
+
+    hit.onpointermove = (ev) => {
+      const svgX = clientXToSvgX(svg, ev.clientX, st.W);
+      const ratio = Math.max(0, Math.min(1, (svgX - st.padL) / Math.max(1, st.plotW)));
+      const idx = Math.min(st.series.length - 1, Math.floor(ratio * st.series.length));
+      const b = st.series[idx];
+      const stepX = st.plotW / st.series.length;
+      const cx = st.padL + idx * stepX + stepX / 2;
+      cross.setAttribute("x1", cx.toFixed(1));
+      cross.setAttribute("x2", cx.toFixed(1));
+      cross.setAttribute("visibility", "visible");
+
+      const ok = Number(b.ok) || 0;
+      const tot = Number(b.total) || 0;
+      const apiUsd = Number(b.api_usd) || 0;
+      const wastedUsd = Number(b.wasted_usd) || 0;
+      const perOk = ok > 0 ? apiUsd / ok : null;
+      const yTxt = b.yield_pct !== null && b.yield_pct !== undefined
+        ? `${Number(b.yield_pct).toFixed(0)} % ${en ? "useful" : "utile"}`
+        : (en ? "0 finished" : "0 terminée");
+      const blds = Array.isArray(b.builds_deployed) ? b.builds_deployed.map((m) => String(m.build_id || "").slice(0, 8)).filter(Boolean) : [];
+      const bldLine = blds.length ? ` · Build ${blds.join(", ")}` : "";
+      out.textContent = `${b.label} : ${ok}/${tot} ok · ${yTxt} · ${fmtUsd(apiUsd, st.lang)} (${fmtUsd(wastedUsd, st.lang)} ${en ? "wasted" : "gaspillé"})${perOk !== null ? ` · ${fmtUsd(perOk, st.lang)}/ok` : ""}${bldLine}`;
+
+      const yCls = b.yield_pct !== null && b.yield_pct >= 80 ? "ef-hp-ok" : (b.yield_pct !== null && b.yield_pct < 60 ? "ef-hp-bad" : "ef-hp-warn");
+      const diags = Array.isArray(b.diagnostics) ? b.diagnostics : [];
+      const diagItems = diags.map((d) => `<div class="ef-hp-diag">${svgDot(sevColor(d.severity, cols), 7)}<span>${esc(d.detail)}</span></div>`);
+      if (blds.length === 1) {
+        diagItems.push(`<div class="ef-hp-diag">${svgDot(cols.build, 7)}<span>${en ? "Deploy" : "Déploiement"} : ${esc(blds[0])}</span></div>`);
+      }
+      const diagHtml = diagItems.length
+        ? diagItems.join("")
+        : (tot > 0
+          ? `<div class="ef-hp-nominal">${en ? "Nominal slot: no anomaly detected." : "Créneau nominal : aucune anomalie détectée."}</div>`
+          : `<div class="ef-muted">${en ? "No activity in this slot." : "Aucune activité sur ce créneau."}</div>`);
+
+      pop.innerHTML = `<div class="ef-hp-head"><span>${esc(b.label)}</span><span class="${yCls}">${esc(yTxt)}</span></div>
+        <div class="ef-hp-grid">
+          <div><span class="ef-hp-k">${en ? "Succeeded" : "Tâches réussies"}</span>${ok} / ${tot} (${Number(b.failed) || 0} éch. · ${Number(b.cancelled) || 0} ann.)</div>
+          <div><span class="ef-hp-k">${en ? "API & wasted" : "Coût API & gaspillé"}</span>${fmtUsd(apiUsd, st.lang)} (${fmtUsd(wastedUsd, st.lang)})</div>
+          <div><span class="ef-hp-k">${en ? "Cost / ok task" : "Coût / tâche réussie"}</span>${perOk !== null ? `${fmtUsd(perOk, st.lang)} / ok` : "-"}</div>
+          <div><span class="ef-hp-k">Classes S / A / B / C</span>${Number(b.cls_s) || 0} / ${Number(b.cls_a) || 0} / ${Number(b.cls_b) || 0} / ${Number(b.cls_c) || 0}</div>
+        </div>
+        <div class="ef-hp-diags">${diagHtml}</div>`;
+
+      pop.classList.toggle("ef-hp-left", idx >= st.series.length / 2);
+      pop.classList.toggle("ef-hp-right", idx < st.series.length / 2);
+      pop.classList.add("is-visible");
+    };
+
+    hit.onpointerleave = () => {
+      cross.setAttribute("visibility", "hidden");
+      pop.classList.remove("is-visible");
+      out.textContent = defTxt;
+    };
+  };
+
+  const redrawMirror = () => {
+    const svg = root.querySelector("#efMirrorSvg");
+    const leg = root.querySelector("#efMirrorLegend");
+    const diagWrap = root.querySelector("#efDiagBarWrap");
+    const pop = root.querySelector("#efMirrorPop");
+    if (pop) pop.classList.remove("is-visible");
+    if (svg) {
+      const m = renderMirrorSvgMarkup(st.series, st.step, st.lang, st.light);
+      svg.setAttribute("viewBox", `0 0 ${m.W} ${m.H}`);
+      svg.innerHTML = m.svgInner;
+    }
+    if (leg) leg.innerHTML = renderMirrorLegendHtml(cols, en);
+    if (diagWrap) {
+      diagWrap.innerHTML = renderPeriodDiagnosticsBar(st.periodDiags, cols, en);
+      bindDiagPills();
+    }
+    bindHover();
+  };
+
+  const bindDiagPills = () => {
+    for (const btn of root.querySelectorAll("[data-ef-diag]")) {
+      btn.onclick = () => {
+        const code = btn.getAttribute("data-ef-diag");
+        mirrorUiState.activeDiag = mirrorUiState.activeDiag === code ? null : code;
+        redrawMirror();
+      };
+    }
+  };
+
+  for (const btn of root.querySelectorAll("[data-ef-task-mode]")) {
+    btn.onclick = () => {
+      mirrorUiState.taskMode = btn.getAttribute("data-ef-task-mode") || "class";
+      for (const b of root.querySelectorAll("[data-ef-task-mode]")) {
+        b.classList.toggle("active", b === btn);
+      }
+      redrawMirror();
+    };
+  }
+  for (const btn of root.querySelectorAll("[data-ef-cost-mode]")) {
+    btn.onclick = () => {
+      mirrorUiState.costMode = btn.getAttribute("data-ef-cost-mode") || "total";
+      for (const b of root.querySelectorAll("[data-ef-cost-mode]")) {
+        b.classList.toggle("active", b === btn);
+      }
+      redrawMirror();
+    };
+  }
+  bindDiagPills();
+  bindHover();
 }
 
 export function wireEfficiencyCockpitHandlers(root, ctx) {
@@ -795,68 +987,5 @@ export function wireEfficiencyCockpitHandlers(root, ctx) {
     };
   }
 
-  // Hover interactif graphe principal
-  if (lastTimelineState && lastTimelineState.series.length) {
-    const svg = root.querySelector("#efTimelineSvg");
-    const hit = root.querySelector("#efTimelineHitbox");
-    const cross = root.querySelector("#efTimelineCross");
-    const out = root.querySelector("#efTimelineReadout");
-    if (svg && hit && cross && out) {
-      const st = lastTimelineState;
-      const defTxt = out.textContent;
-      hit.onpointermove = (ev) => {
-        const rect = svg.getBoundingClientRect();
-        if (!rect.width) return;
-        const svgX = ((ev.clientX - rect.left) / rect.width) * st.W;
-        const ratio = Math.max(0, Math.min(1, (svgX - st.padL) / Math.max(1, st.plotW)));
-        const idx = Math.min(st.series.length - 1, Math.floor(ratio * st.series.length));
-        const b = st.series[idx];
-        const stepX = st.plotW / st.series.length;
-        const cx = st.padL + idx * stepX + stepX / 2;
-        cross.setAttribute("x1", cx.toFixed(1));
-        cross.setAttribute("x2", cx.toFixed(1));
-        cross.setAttribute("visibility", "visible");
-        const yTxt = b.yield_pct !== null && b.yield_pct !== undefined ? `${Number(b.yield_pct).toFixed(0)} % utile` : "0 terminée";
-        const bld = Array.isArray(b.builds_deployed) && b.builds_deployed.length
-          ? ` · Build ${b.builds_deployed.map((m) => String(m.build_id).slice(0, 8)).join(",")}`
-          : "";
-        out.textContent = `${b.label} : ${b.total} tâches (S:${b.cls_s} A:${b.cls_a} B:${b.cls_b} C:${b.cls_c}) · ${yTxt} · ${fmtUsd(b.api_usd, st.lang)}${bld}`;
-      };
-      hit.onpointerleave = () => {
-        cross.setAttribute("visibility", "hidden");
-        out.textContent = defTxt;
-      };
-    }
-  }
-
-  // Hover interactif burn rate
-  if (lastBurnChartState && lastBurnChartState.series.length) {
-    const svg = root.querySelector("#efBurnSvg");
-    const hit = root.querySelector("#efBurnHitbox");
-    const cross = root.querySelector("#efBurnCross");
-    const out = root.querySelector("#efBurnReadout");
-    if (svg && hit && cross && out) {
-      const st = lastBurnChartState;
-      const defTxt = out.textContent;
-      hit.onpointermove = (ev) => {
-        const rect = svg.getBoundingClientRect();
-        if (!rect.width) return;
-        const svgX = ((ev.clientX - rect.left) / rect.width) * st.W;
-        const ratio = Math.max(0, Math.min(1, (svgX - st.padL) / Math.max(1, st.plotW)));
-        const idx = Math.min(st.series.length - 1, Math.floor(ratio * st.series.length));
-        const b = st.series[idx];
-        const stepX = st.plotW / st.series.length;
-        const cx = st.padL + idx * stepX + stepX / 2;
-        cross.setAttribute("x1", cx.toFixed(1));
-        cross.setAttribute("x2", cx.toFixed(1));
-        cross.setAttribute("visibility", "visible");
-        const yTxt = b.yield_pct !== null && b.yield_pct !== undefined ? `${Number(b.yield_pct).toFixed(0)} % utile` : "0 terminée";
-        out.textContent = `${b.label} : ${fmtUsd(b.api_usd, st.lang)} total · ${fmtUsd(b.wasted_usd, st.lang)} gaspillé · ${yTxt}`;
-      };
-      hit.onpointerleave = () => {
-        cross.setAttribute("visibility", "hidden");
-        out.textContent = defTxt;
-      };
-    }
-  }
+  wireMirrorInteractions(root);
 }

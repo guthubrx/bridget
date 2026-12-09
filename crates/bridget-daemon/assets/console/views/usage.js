@@ -955,8 +955,21 @@ function wireProviderTrajectoriesHover(groups, colorByKey, now, lang) {
     const activeList = activeItemsForProvider(g);
 
     catchR.onmousemove = (e) => {
-      const r = svg.getBoundingClientRect();
-      const sx = Math.max(pL, Math.min(pL + plotW, ((e.clientX - r.left) / r.width) * W));
+      let rawSx = 0;
+      if (typeof svg.createSVGPoint === "function" && typeof svg.getScreenCTM === "function") {
+        const ctm = svg.getScreenCTM();
+        if (ctm && typeof ctm.inverse === "function") {
+          const pt = svg.createSVGPoint();
+          pt.x = e.clientX;
+          pt.y = 0;
+          rawSx = pt.matrixTransform(ctm.inverse()).x;
+        }
+      }
+      if (!Number.isFinite(rawSx) || rawSx === 0) {
+        const r = svg.getBoundingClientRect();
+        rawSx = r.width ? ((e.clientX - r.left) / r.width) * W : pL;
+      }
+      const sx = Math.max(pL, Math.min(pL + plotW, rawSx));
       hLine.setAttribute("x1", sx.toFixed(1));
       hLine.setAttribute("x2", sx.toFixed(1));
       hLine.setAttribute("visibility", "visible");
