@@ -10151,6 +10151,24 @@ pub(super) fn handle_with_peer(
     handle_with_fact(conn, request, None, None, None, state, peer)
 }
 
+/// Code rendu quand la liaison du fil T3 se perd pendant une attente déjà attestée.
+fn wait_binding_lost_code(st: &DaemonState, owner: &str) -> String {
+    match super::origin_proof::foreign_host(st, owner) {
+        Ok(Some(ref host)) if !super::origin_proof::worker_is_current(st, host) => {
+            "origin_worker_unavailable".into()
+        }
+        _ => "origin_binding_unavailable".into(),
+    }
+}
+
+/// Refus d'attente : une coupure de liaison garde la forme reprise par le client.
+fn wait_failure(code: &str) -> Value {
+    if matches!(code, "origin_worker_unavailable" | "origin_binding_unavailable") {
+        return origin_attestation_refusal(code);
+    }
+    failure(code)
+}
+
 fn origin_attestation_refusal(code: &str) -> Value {
     let mut result = failure("permission_attestation_unavailable");
     result["detail"]["verification"] = json!("origin_session_reattest");
@@ -11367,7 +11385,7 @@ fn handle_with_fact_inner_core(
                 Duration::from_secs(5),
             ) {
                 Ok(result) => result,
-                Err(code) => failure(&code),
+                Err(code) => wait_failure(&code),
             },
         };
     }
@@ -13659,9 +13677,14 @@ fn wait_tasks(
             if live_connection_identity(&st, conn).as_ref() != Some(&identity) {
                 return Err("task_unavailable".into());
             }
-            if let Some(thread) = thread {
-                human_authority_guard(&st, thread, &agent_communication_project(&st, &identity.0))
-                    .map_err(|_| "task_unavailable")?;
+            if let Some(thread) = thread
+                && human_authority_guard(&st, thread, &agent_communication_project(&st, &identity.0))
+                    .is_err()
+            {
+                // Le fil était attesté à l'entrée : une perte en cours d'attente est une
+                // coupure de liaison (relance du pont T3, worker source), jamais un
+                // identifiant faux. Rendre le code transitoire que le client sait reprendre.
+                return Err(wait_binding_lost_code(&st, &identity.0));
             }
             // Valider tout le lot avant de construire une réponse, sans révéler un lot partiel.
             let mut tasks = Vec::with_capacity(task_ids.len());

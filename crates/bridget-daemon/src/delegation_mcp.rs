@@ -3085,6 +3085,8 @@ fn execute_with_proof(
                 Duration::from_millis(1500),
                 Duration::from_millis(2500),
                 Duration::from_millis(3500),
+                // Une relance du pont T3 réexpose les fils en ~10 s.
+                Duration::from_millis(5000),
             ];
             #[cfg(test)]
             const WAIT_RESUME_BACKOFFS: &[Duration] = &[
