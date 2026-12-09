@@ -16058,7 +16058,19 @@ fn handle_worker_message(
                 WorkerResponseOperation::Prepared { .. } => "prepared".into(),
                 WorkerResponseOperation::CommitViewRejected { reason, .. } => format!("commit_view_rejected_{reason:?}"),
                 WorkerResponseOperation::CommitViewConserved { .. } => "commit_view_conserved".into(),
-                _ => "other".into(),
+                WorkerResponseOperation::CommitViewFile { .. } => "commit_view_file".into(),
+                WorkerResponseOperation::DeterministicGateResult { .. } => "deterministic_gate_result".into(),
+                WorkerResponseOperation::WorkspaceRejected { reason, .. } => format!("workspace_rejected_{reason:?}"),
+                WorkerResponseOperation::WorkspaceRepair { .. } => "workspace_repair".into(),
+                WorkerResponseOperation::ParentProof { .. } => "parent_proof".into(),
+                WorkerResponseOperation::ParentSourceProof { .. } => "parent_source_proof".into(),
+                WorkerResponseOperation::ReadyToRelease { .. } => "ready_to_release".into(),
+                WorkerResponseOperation::ResultSlotReserved { .. } => "result_slot_reserved".into(),
+                WorkerResponseOperation::Released {} => "released".into(),
+                WorkerResponseOperation::JournalPage { .. } => "journal_page".into(),
+                WorkerResponseOperation::DispositionRecorded { .. } => "disposition_recorded".into(),
+                WorkerResponseOperation::StartRejected { reason, .. } => format!("start_rejected_{reason:?}"),
+                WorkerResponseOperation::StartFenced {} => "start_fenced".into(),
             },
         })),
         _ => None,
@@ -16543,17 +16555,20 @@ fn handle_worker_message(
                 {
                     return None;
                 }
-                // Une sonde sans attente ou une réponse tardive ne ferme pas le canal de sa commande connue.
-                if matches!(
-                    &response.response,
-                    WorkerResponseOperation::Observation { .. }
-                        | WorkerResponseOperation::DispositionRecorded { .. }
-                        | WorkerResponseOperation::Released {}
-                        | WorkerResponseOperation::Rejected { .. }
-                        | WorkerResponseOperation::StartFenced {}
-                        | WorkerResponseOperation::StartRejected { .. }
-                ) && remote_worker_has_command(&st, &response.worker, Some(&response.command))
+                // Une reponse tardive apres expiration du correlation_id sur une commande
+                // legitimement detenue par ce worker (hors FinalResult qui passe par son
+                // ingress durable) ne doit jamais emettre WorkerRejected(CommandMismatch) :
+                // ce refus ferme tout le canal worker et interrompt les autres missions/preuves
+                // en vol sur cette machine.
+                if !matches!(&response.response, WorkerResponseOperation::FinalResult { .. })
+                    && remote_worker_has_command(&st, &response.worker, Some(&response.command))
                 {
+                    log::debug!(
+                        "reponse tardive ignoree pour commande connue (machine={}, task={}, corr={})",
+                        response.worker.machine_id,
+                        response.command.task_id,
+                        response.correlation_id
+                    );
                     return None;
                 }
 

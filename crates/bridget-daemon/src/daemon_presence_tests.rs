@@ -17280,6 +17280,27 @@ fn spec184_late_release_reply_preserves_worker_connection() {
             "l'accusé tardif ne doit pas réactiver une commande annulée"
         );
         assert!(shared.lock().unwrap().pending_worker_responses.is_empty());
+        // Une reponse tardive d'une autre operation (ex. JournalPage apres expiration du
+        // correlation_id) sur une commande connue du worker ne doit jamais emettre
+        // CommandMismatch ni fermer le canal worker.
+        let mut late_journal = response.clone();
+        late_journal.correlation_id = "expired-journal-corr".into();
+        late_journal.response = WorkerResponseOperation::JournalPage {
+            fragments: Vec::new(),
+            through_seq: None,
+            more: false,
+        };
+        assert!(
+            handle_worker_message(
+                &shared,
+                "worker",
+                WrapperToDaemon::WorkerResponse {
+                    response: late_journal,
+                }
+            )
+            .is_none(),
+            "une reponse tardive JournalPage sur commande connue ne doit pas fermer le canal worker"
+        );
         let mut foreign = response.clone();
         foreign.command.instance_id = Uuid::new_v4().to_string();
         assert!(matches!(

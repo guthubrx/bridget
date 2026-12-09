@@ -11569,10 +11569,19 @@ fn recheck_attested_thread(
             owner.clone(),
             crate::t3code::stable_uuid(&format!("instance:{thread}")),
         );
-        if live_connection_identity(st, conn) != Some(expected)
-            || human_authority_guard(st, thread, &agent_communication_project(st, &owner)).is_err()
-        {
+        if live_connection_identity(st, conn) != Some(expected) {
             return Err("permission_attestation_unavailable".into());
+        }
+        if human_authority_guard(st, thread, &agent_communication_project(st, &owner)).is_err() {
+            match super::origin_proof::foreign_host(st, &owner) {
+                Ok(Some(ref host)) if !super::origin_proof::worker_is_current(st, host) => {
+                    return Err("origin_worker_unavailable".into());
+                }
+                Err(code) if code == "origin_binding_unavailable" => {
+                    return Err("origin_binding_unavailable".into());
+                }
+                _ => return Err("permission_attestation_unavailable".into()),
+            }
         }
     }
     Ok(())
