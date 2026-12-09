@@ -439,7 +439,15 @@ impl DelegationStore {
         trees.sort_by(|a, b| (a.0, &a.1[0].task_id).cmp(&(b.0, &b.1[0].task_id)));
         let mut total: usize = self
             .conn
-            .query_row("SELECT count(*) FROM native_delegations", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM (
+                    SELECT json_extract(payload,'$.owner') AS owner, request_id FROM native_delegations
+                    UNION
+                    SELECT owner, request_id FROM auto_admission_receipts
+                )",
+                [],
+                |r| r.get(0),
+            )
             .map_err(|e| e.to_string())?;
         let mut purged = 0;
         for (age, tree) in trees {
@@ -485,6 +493,19 @@ impl DelegationStore {
             .map_err(|e| e.to_string())?;
         for task in tree {
             tx.execute("INSERT OR REPLACE INTO native_delegation_tombstones(owner,request_id,purged_at) SELECT json_extract(payload,'$.owner'),request_id,?2 FROM native_delegations WHERE task_id=?1",params![task.task_id,now]).map_err(|e|e.to_string())?;
+            tx.execute(
+                "DELETE FROM auto_admission_receipts
+                 WHERE state='admitted'
+                   AND (
+                       task_id=?1
+                       OR (
+                           owner=(SELECT json_extract(payload,'$.owner') FROM native_delegations WHERE task_id=?1)
+                           AND request_id=(SELECT request_id FROM native_delegations WHERE task_id=?1)
+                       )
+                   )",
+                [&task.task_id],
+            )
+            .map_err(|e| e.to_string())?;
             tx.execute(
                 "DELETE FROM native_child_requests WHERE task_id=?1",
                 [&task.task_id],

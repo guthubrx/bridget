@@ -310,9 +310,14 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "Bridget a trouvé plus d'une exécution en cours pour l'agent parent et ne sait pas à laquelle rattacher la mission. C'est en général une exécution restée en démarrage sans jamais recevoir de tour, que l'entretien solde après 6 heures sans mise à jour. Ce refus ne vient ni du changement de modèle ni des paramètres de la demande. Conserver request_id ; rejouer à l'identique une fois l'exécution soldée. Ne pas créer de remplacement.",
             None,
         ),
-        "retention_saturated" | "task_limit" => (
-            "Faire vérifier les missions et les conservations qui occupent les places de cette admission.",
-            "Lire les tâches et leurs états de clôture avec le responsable Bridget. Libérer seulement les conservations réellement terminées et vérifiées par le parcours natif. Ne pas supprimer de fichiers, de reçus ou de travaux vivants pour récupérer une place ; signaler un plafond sans lien avec la capacité réelle.",
+        "retention_saturated" => (
+            "Le plafond global de rétention SQLite du démon maître (4 096 tâches et reçus conservés, tous projets et machines confondus) est saturé.",
+            "Ce plafond est global sur le démon maître et sans lien avec les dossiers de travail (worktrees) sur disque ; bridget_task_ack ne libère pas la rétention. Conservez request_id et signalez cet incident au mainteneur Bridget pour purger les conservations soldées, puis rejouez à l'identique après déblocage. Ne supprimez aucun dossier de travail ni reçu manuellement.",
+            None,
+        ),
+        "task_limit" => (
+            "Le plafond de missions actives simultanées est atteint (128 sur la flotte ou 16 pour cet agent parent).",
+            "Attendez la fin d'une mission en cours ou annulez une mission active devenue inutile via bridget_task_cancel avant de relancer. Conservez request_id pour rejouer proprement une fois une place libérée.",
             None,
         ),
         "workspace_path_unsafe" => (
