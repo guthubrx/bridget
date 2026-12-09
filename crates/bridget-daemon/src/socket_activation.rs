@@ -235,7 +235,6 @@ pub(crate) fn render_systemd_socket_unit(socket_path: &Path) -> String {
     format!(
         "[Unit]\n\
 Description=Bridget core Unix socket (socket activation)\n\
-PartOf=bridget-core.service\n\
 \n\
 [Socket]\n\
 ListenStream={}\n\
@@ -299,6 +298,7 @@ mod tests {
         assert!(unit.contains("SocketMode=0600"));
         assert!(unit.contains("DirectoryMode=0700"));
         assert!(unit.contains("RemoveOnStop=no"));
+        assert!(!unit.contains("PartOf=bridget-core.service"));
 
         drop(adopted_sim);
         let _ = std::fs::remove_dir_all(&dir);

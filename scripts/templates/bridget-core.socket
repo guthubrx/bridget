@@ -1,6 +1,5 @@
 [Unit]
 Description=Bridget core Unix socket (socket activation)
-PartOf=bridget-core.service
 
 [Socket]
 ListenStream=%h/.cache/bridget-core/bridget.sock
