@@ -4987,10 +4987,7 @@ fn admit_auto_routing_with_producer(
         state,
         producer_source,
     )?;
-    let mut quota_switch_meta: Option<(
-        bridget_transport::protocol::QuotaExhaustionPolicy,
-        bridget_transport::protocol::CapabilityClass,
-    )> = None;
+    let mut quota_switch_meta: Option<QuotaSwitchMeta> = None;
     if let Err(code) = observe_routing_candidates_with_producer(
         conn,
         request,
@@ -5003,68 +5000,145 @@ fn admit_auto_routing_with_producer(
         let is_quota_exhausted =
             code == "provider_quota_exhausted" || code.starts_with("provider_quota_exhausted:");
         let has_soft_pin = request.pin.as_ref().is_some_and(|p| !p.strict);
-        // Une demande par classe `tier` sans `pin` strict mandate deja Bridget pour choisir
-        // n'importe quel fournisseur sain de cette classe, meme si `producer_quota_policy`
-        // vaut `propose` (qui protege les modeles explicitement epingles sans `tier`).
-        let is_tier_flex_request =
-            request.tier.is_some() && request.pin.as_ref().is_none_or(|p| !p.strict);
+        let is_strict_pin = request.pin.as_ref().is_some_and(|p| p.strict);
+        let has_model_or_engine_target = request.model.is_some()
+            || request.engine.is_some()
+            || request
+                .pin
+                .as_ref()
+                .is_some_and(|p| p.model.is_some() || p.engine.is_some());
         if (is_quota_exhausted || (has_soft_pin && code == "routing_candidate_unavailable"))
-            && request.pin.as_ref().is_none_or(|p| !p.strict)
-            && (request.model.is_some() || request.engine.is_some() || has_soft_pin)
+            && !is_strict_pin
+            && (has_model_or_engine_target || has_soft_pin)
         {
             let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
             let resolved = settings.resolve_for_project(request.project_id.as_deref());
             let role = AffinityRole::for_request(request);
             let policy = effective_quota_exhaustion_policy(request, &resolved.effective, role);
-            if is_tier_flex_request
-                || has_soft_pin
-                || matches!(
-                    policy,
-                    bridget_transport::protocol::QuotaExhaustionPolicy::SwitchAndReport
-                        | bridget_transport::protocol::QuotaExhaustionPolicy::SwitchSilent
+            let target_class = resolve_target_capability_class(
+                request,
+                &settings,
+                from_file,
+                &resolved.effective,
+                role,
+            );
+            let try_widened = |candidate_req: &AutoDelegateV2| -> Option<RoutingAdmissionPlan> {
+                let mut candidate_plan =
+                    routing_admission_plan(&registry, &coordinator, candidate_req).ok()?;
+                prepare_routing_projects_with_producer(
+                    conn,
+                    candidate_req,
+                    &mut candidate_plan,
+                    attested,
+                    thread,
+                    state,
+                    producer_source,
                 )
+                .ok()?;
+                observe_routing_candidates_with_producer(
+                    conn,
+                    candidate_req,
+                    &mut candidate_plan,
+                    attested,
+                    state,
+                    producer_source,
+                )
+                .ok()?;
+                Some(candidate_plan)
+            };
+
+            // Passe 1 : meme modele et meme machine, autre compte sain sur cette machine.
+            if !recovered_via_same_class_switch
+                && has_model_or_engine_target
+                && request.connection_id.is_some()
             {
-                let target_class = resolve_target_capability_class(
-                    request,
-                    &settings,
-                    from_file,
-                    &resolved.effective,
-                    role,
-                );
+                let mut same_machine = request.clone();
+                same_machine.connection_id = None;
+                if let Some(widened_plan) = try_widened(&same_machine) {
+                    plan = widened_plan;
+                    quota_switch_meta = Some(QuotaSwitchMeta {
+                        policy,
+                        target_class,
+                        kind: "connection_relaxed",
+                        relaxed_axes: vec!["connection_id"],
+                    });
+                    recovered_via_same_class_switch = true;
+                }
+            }
+
+            // Passe 2 : meme modele et meme moteur, autre machine saine de la flotte.
+            let has_machine_target = request.machine_id.is_some()
+                || request
+                    .pin
+                    .as_ref()
+                    .is_some_and(|p| p.machine_id.is_some());
+            if !recovered_via_same_class_switch && has_model_or_engine_target && has_machine_target
+            {
+                let mut any_machine = request.clone();
+                let mut relaxed_axes = Vec::new();
+                if any_machine.connection_id.take().is_some() {
+                    relaxed_axes.push("connection_id");
+                }
+                any_machine.machine_id = None;
+                if let Some(ref mut pin) = any_machine.pin {
+                    pin.machine_id = None;
+                    if pin.engine.is_none() && pin.model.is_none() {
+                        any_machine.pin = None;
+                    }
+                }
+                relaxed_axes.push("machine_id");
+                if let Some(widened_plan) = try_widened(&any_machine) {
+                    plan = widened_plan;
+                    quota_switch_meta = Some(QuotaSwitchMeta {
+                        policy,
+                        target_class,
+                        kind: "machine_relaxed",
+                        relaxed_axes,
+                    });
+                    recovered_via_same_class_switch = true;
+                }
+            }
+
+            // Passe 3 : bascule vers un autre fournisseur/modele de meme classe uniquement
+            // si elle est explicitement autorisee (demande par `tier` sans modele impose,
+            // `quota_fallback_authorized=true`, ou politique `switch_and_report`/`switch_silent`).
+            // Jamais de substitution silencieuse d'un modele epingle sous `policy=propose`.
+            if !recovered_via_same_class_switch
+                && cross_provider_quota_switch_allowed(request, policy)
+            {
                 let mut widened = request.clone();
-                widened.engine = None;
-                widened.model = None;
+                let mut relaxed_axes = Vec::new();
+                if widened.connection_id.take().is_some() {
+                    relaxed_axes.push("connection_id");
+                }
+                if widened.engine.take().is_some()
+                    || request.pin.as_ref().is_some_and(|p| p.engine.is_some())
+                {
+                    relaxed_axes.push("engine");
+                }
+                if widened.model.take().is_some()
+                    || request.pin.as_ref().is_some_and(|p| p.model.is_some())
+                {
+                    relaxed_axes.push("model");
+                }
                 widened.effort = None;
-                widened.connection_id = None;
                 if has_soft_pin {
-                    widened.machine_id = None;
+                    if widened.machine_id.take().is_some()
+                        || request.pin.as_ref().is_some_and(|p| p.machine_id.is_some())
+                    {
+                        relaxed_axes.push("machine_id");
+                    }
                     widened.pin = None;
                 }
                 widened.tier = Some(target_class);
-                if let Ok(mut widened_plan) =
-                    routing_admission_plan(&registry, &coordinator, &widened)
-                    && prepare_routing_projects_with_producer(
-                        conn,
-                        &widened,
-                        &mut widened_plan,
-                        attested,
-                        thread,
-                        state,
-                        producer_source,
-                    )
-                    .is_ok()
-                    && observe_routing_candidates_with_producer(
-                        conn,
-                        &widened,
-                        &mut widened_plan,
-                        attested,
-                        state,
-                        producer_source,
-                    )
-                    .is_ok()
-                {
+                if let Some(widened_plan) = try_widened(&widened) {
                     plan = widened_plan;
-                    quota_switch_meta = Some((policy, target_class));
+                    quota_switch_meta = Some(QuotaSwitchMeta {
+                        policy,
+                        target_class,
+                        kind: "provider_or_model_switched",
+                        relaxed_axes,
+                    });
                     recovered_via_same_class_switch = true;
                 }
             }
@@ -23339,34 +23413,95 @@ fn candidate_has_attested_min_quota(
     false
 }
 
+#[derive(Debug, Clone)]
+struct QuotaSwitchMeta {
+    policy: bridget_transport::protocol::QuotaExhaustionPolicy,
+    target_class: bridget_transport::protocol::CapabilityClass,
+    kind: &'static str,
+    relaxed_axes: Vec<&'static str>,
+}
+
+/// Indique si Bridget est autorise a changer de fournisseur/modele dans la meme classe
+/// apres epuisement du quota. Une demande par modele ou moteur explicite sans `tier`
+/// reste protegee par `policy == Propose` (jamais de substitution silencieuse) tant que
+/// l'appelant n'a pas autorise le repli (`quota_fallback_authorized=true`) ou active
+/// `switch_and_report`/`switch_silent`.
+fn cross_provider_quota_switch_allowed(
+    request: &AutoDelegateV2,
+    policy: bridget_transport::protocol::QuotaExhaustionPolicy,
+) -> bool {
+    if request.pin.as_ref().is_some_and(|p| p.strict) {
+        return false;
+    }
+    if request.quota_fallback_authorized == Some(true) {
+        return true;
+    }
+    if matches!(
+        policy,
+        bridget_transport::protocol::QuotaExhaustionPolicy::SwitchAndReport
+            | bridget_transport::protocol::QuotaExhaustionPolicy::SwitchSilent
+    ) {
+        return true;
+    }
+    // Une demande par classe `tier` sans modele/moteur explicitement demande mandate deja
+    // Bridget pour choisir tout fournisseur sain de cette classe (y compris avec un pin
+    // souple portant uniquement sur `machine_id`).
+    let has_explicit_model_or_engine = request.model.is_some()
+        || request.engine.is_some()
+        || request
+            .pin
+            .as_ref()
+            .is_some_and(|p| p.model.is_some() || p.engine.is_some());
+    request.tier.is_some() && !has_explicit_model_or_engine
+}
+
 fn attach_quota_switch_report(
     res: Result<Value, String>,
     request: &AutoDelegateV2,
-    quota_switch_meta: Option<(
-        bridget_transport::protocol::QuotaExhaustionPolicy,
-        bridget_transport::protocol::CapabilityClass,
-    )>,
+    quota_switch_meta: Option<QuotaSwitchMeta>,
 ) -> Result<Value, String> {
     let Ok(mut view) = res else {
         return res;
     };
-    if let Some((
-        bridget_transport::protocol::QuotaExhaustionPolicy::SwitchAndReport,
-        target_class,
-    )) = quota_switch_meta
+    if let Some(meta) = quota_switch_meta
+        && meta.policy != bridget_transport::protocol::QuotaExhaustionPolicy::SwitchSilent
     {
         let exec_model = view.get("model").cloned().unwrap_or(Value::Null);
         let exec_machine = view
             .pointer("/factual_summary/machine_id")
             .cloned()
             .unwrap_or(Value::Null);
+        let exec_agent_type = view
+            .pointer("/factual_summary/agent_type")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let req_engine = request
+            .pin
+            .as_ref()
+            .and_then(|p| p.engine.as_deref())
+            .or(request.engine.as_deref());
+        let req_model = request
+            .pin
+            .as_ref()
+            .and_then(|p| p.model.as_deref())
+            .or(request.model.as_deref());
+        let req_machine = request
+            .pin
+            .as_ref()
+            .and_then(|p| p.machine_id.as_deref())
+            .or(request.machine_id.as_deref());
         view["quota_switch_report"] = json!({
-            "policy": "switch_and_report",
-            "tier": target_class.as_str(),
-            "requested_engine": request.engine,
-            "requested_model": request.model,
+            "policy": meta.policy.as_str(),
+            "kind": meta.kind,
+            "relaxed_axes": meta.relaxed_axes,
+            "tier": meta.target_class.as_str(),
+            "requested_engine": req_engine,
+            "requested_model": req_model,
+            "requested_machine_id": req_machine,
+            "requested_connection_id": request.connection_id,
             "executed_model": exec_model,
             "executed_machine_id": exec_machine,
+            "executed_agent_type": exec_agent_type,
         });
     }
     Ok(view)
@@ -23584,5 +23719,136 @@ mod spec326_lot1_tests {
         assert!(propose_msg.contains("\"quota_policy\":\"propose\""));
         assert!(propose_msg.contains("\"same_class_alternatives\""));
         assert!(propose_msg.contains("Classe S"));
+    }
+
+    #[test]
+    fn lot504_soft_pin_explicit_model_never_switches_provider_under_propose() {
+        let mut req = AutoDelegateV2 {
+            request_id: "r-504-v3".into(),
+            quota_fallback_authorized: None,
+            resume_on_limit: None,
+            machine_id: Some("cartae".into()),
+            project_id: None,
+            engine: Some("antigravity".into()),
+            connection_id: Some("account-antigravity-marguerite-cartae".into()),
+            agent_type: None,
+            model: Some("gemini-4-carbon-high".into()),
+            effort: None,
+            service_tier: None,
+            workload: bridget_transport::protocol::AutoDelegateWorkload::General,
+            expected_base_commit: None,
+            task: "Contradicteur Carbon".into(),
+            cwd: "/tmp/parix".into(),
+            posture: Some(SpawnPosture::Discovery),
+            reply_timeout: None,
+            workspace: None,
+            keep_alive_secs: None,
+            brief: None,
+            child_requests: None,
+            urgent: None,
+            deliverable: None,
+            roadmap_ref: None,
+            tier: None,
+            pin: Some(DelegationPin {
+                model: Some("gemini-4-carbon-high".into()),
+                engine: None,
+                machine_id: Some("cartae".into()),
+                reason: "Contradicteur Carbon requis".into(),
+                strict: false,
+            }),
+        };
+
+        // Cas reel v3 : modele epingle souplement sans tier ni autorisation de repli, politique Propose.
+        // Bridget ne doit PAS substituer silencieusement vers un autre fournisseur (ex. Claude Opus).
+        assert!(!cross_provider_quota_switch_allowed(
+            &req,
+            QuotaExhaustionPolicy::Propose
+        ));
+        assert!(!cross_provider_quota_switch_allowed(
+            &req,
+            QuotaExhaustionPolicy::Forbid
+        ));
+
+        // Si l'appelant autorise explicitement le repli (`quota_fallback_authorized=true`), permis.
+        req.quota_fallback_authorized = Some(true);
+        assert!(cross_provider_quota_switch_allowed(
+            &req,
+            QuotaExhaustionPolicy::Propose
+        ));
+        req.quota_fallback_authorized = None;
+
+        // Si la politique projet autorise la bascule (`SwitchAndReport`), permis.
+        assert!(cross_provider_quota_switch_allowed(
+            &req,
+            QuotaExhaustionPolicy::SwitchAndReport
+        ));
+
+        // Une demande purement par classe (`tier=A`, sans modele/moteur impose) autorise la bascule
+        // meme avec un pin souple sur `machine_id`.
+        let tier_only = AutoDelegateV2 {
+            engine: None,
+            model: None,
+            connection_id: None,
+            tier: Some(CapabilityClass::A),
+            pin: Some(DelegationPin {
+                model: None,
+                engine: None,
+                machine_id: Some("cartae".into()),
+                reason: "Preference machine".into(),
+                strict: false,
+            }),
+            ..req.clone()
+        };
+        assert!(cross_provider_quota_switch_allowed(
+            &tier_only,
+            QuotaExhaustionPolicy::Propose
+        ));
+
+        // Tout relachement (compte, machine ou fournisseur) hors `SwitchSilent` doit etre rapporte
+        // dans `quota_switch_report` pour ne jamais cacher le placement reel.
+        let base_view = json!({
+            "model": "gemini-4-carbon-high",
+            "factual_summary": {
+                "machine_id": "monordinateur",
+                "agent_type": "antigravity-mac"
+            }
+        });
+        let reported = attach_quota_switch_report(
+            Ok(base_view.clone()),
+            &req,
+            Some(QuotaSwitchMeta {
+                policy: QuotaExhaustionPolicy::Propose,
+                target_class: CapabilityClass::A,
+                kind: "machine_relaxed",
+                relaxed_axes: vec!["connection_id", "machine_id"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(reported["quota_switch_report"]["kind"], "machine_relaxed");
+        assert_eq!(
+            reported["quota_switch_report"]["relaxed_axes"],
+            json!(["connection_id", "machine_id"])
+        );
+        assert_eq!(
+            reported["quota_switch_report"]["requested_model"],
+            "gemini-4-carbon-high"
+        );
+        assert_eq!(
+            reported["quota_switch_report"]["executed_machine_id"],
+            "monordinateur"
+        );
+
+        let silent = attach_quota_switch_report(
+            Ok(base_view),
+            &req,
+            Some(QuotaSwitchMeta {
+                policy: QuotaExhaustionPolicy::SwitchSilent,
+                target_class: CapabilityClass::A,
+                kind: "provider_or_model_switched",
+                relaxed_axes: vec!["engine", "model"],
+            }),
+        )
+        .unwrap();
+        assert!(silent.get("quota_switch_report").is_none());
     }
 }

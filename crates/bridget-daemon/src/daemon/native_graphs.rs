@@ -6877,13 +6877,40 @@ fn try_schedule_flex_step_quota_failover(
     let next_attempt = count.saturating_add(1);
     step.delegation.request_id = next_quota_failover_request_id(base_req, next_attempt);
     if soft_pinned {
-        // Lever la préférence de moteur et de modèle, garder la machine et le reste.
-        step.delegation.engine = None;
-        step.delegation.model = None;
-        step.delegation.effort = None;
-        step.delegation.connection_id = None;
-        step.delegation.agent_type = None;
-        step.delegation.pin = None;
+        let has_model_or_engine = step.delegation.engine.is_some()
+            || step.delegation.model.is_some()
+            || step
+                .delegation
+                .pin
+                .as_ref()
+                .is_some_and(|p| p.engine.is_some() || p.model.is_some());
+        let has_host_or_conn = step.delegation.connection_id.is_some()
+            || step.delegation.machine_id.is_some()
+            || step
+                .delegation
+                .pin
+                .as_ref()
+                .is_some_and(|p| p.machine_id.is_some());
+        if has_model_or_engine && has_host_or_conn {
+            // D'abord relacher uniquement le compte / la machine en conservant le modele demande.
+            step.delegation.connection_id = None;
+            step.delegation.agent_type = None;
+            step.delegation.machine_id = None;
+            if let Some(ref mut pin) = step.delegation.pin {
+                pin.machine_id = None;
+                if pin.engine.is_none() && pin.model.is_none() {
+                    step.delegation.pin = None;
+                }
+            }
+        } else {
+            // Toute la flotte a deja ete essayee pour ce modele : basculer vers un autre fournisseur sain.
+            step.delegation.engine = None;
+            step.delegation.model = None;
+            step.delegation.effort = None;
+            step.delegation.connection_id = None;
+            step.delegation.agent_type = None;
+            step.delegation.pin = None;
+        }
     }
     step.task_id = None;
     step.error = None;
@@ -18726,6 +18753,46 @@ mod tests {
         d.pin = serde_json::from_value(serde_json::json!({"model":"gpt-5","reason":"exigence matérielle","strict":true})).ok();
         let mut strict = mk(&d);
         assert!(!try_schedule_flex_step_quota_failover(&mut strict, &task));
+
+        // Lot 504 : si une etape a pin souple vise un modele + une machine/compte, le premier repli
+        // relache uniquement la machine/compte en conservant le modele demande ; le second repli
+        // seulement bascule vers un autre fournisseur.
+        let mut hosted = sample_auto("Lot");
+        hosted.engine = Some("antigravity".into());
+        hosted.model = Some("gemini-4-carbon-high".into());
+        hosted.machine_id = Some("cartae".into());
+        hosted.connection_id = Some("account-antigravity-marguerite-cartae".into());
+        hosted.tier = None;
+        hosted.pin = serde_json::from_value(serde_json::json!({
+            "model": "gemini-4-carbon-high",
+            "machine_id": "cartae",
+            "reason": "Contradicteur Carbon",
+            "strict": false
+        }))
+        .ok();
+        let mut hosted_step = mk(&hosted);
+        assert!(try_schedule_flex_step_quota_failover(&mut hosted_step, &task));
+        assert_eq!(hosted_step.delegation.engine.as_deref(), Some("antigravity"));
+        assert_eq!(
+            hosted_step.delegation.model.as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+        assert!(hosted_step.delegation.machine_id.is_none());
+        assert!(hosted_step.delegation.connection_id.is_none());
+        assert!(
+            hosted_step
+                .delegation
+                .pin
+                .as_ref()
+                .is_some_and(|p| p.machine_id.is_none() && p.model.as_deref() == Some("gemini-4-carbon-high"))
+        );
+        // Second repli si toute la flotte echoue sur ce modele : relache moteur et modele.
+        hosted_step.state = "running".into();
+        hosted_step.task_id = Some("t-504-2".into());
+        assert!(try_schedule_flex_step_quota_failover(&mut hosted_step, &task));
+        assert!(hosted_step.delegation.engine.is_none());
+        assert!(hosted_step.delegation.model.is_none());
+        assert!(hosted_step.delegation.pin.is_none());
     }
 
     #[test]

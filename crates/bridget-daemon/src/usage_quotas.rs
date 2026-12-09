@@ -203,6 +203,41 @@ fn is_weekly_window_key(wkey: &str) -> bool {
         || wkey.ends_with("-weekly")
 }
 
+fn normalized_entry_account_id(entry: &CachedQuotaEntry) -> Option<&str> {
+    entry
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn normalized_entry_account_email(entry: &CachedQuotaEntry) -> Option<String> {
+    entry
+        .account_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn entries_have_conflicting_identity(a: &CachedQuotaEntry, b: &CachedQuotaEntry) -> bool {
+    if let (Some(id_a), Some(id_b)) = (
+        normalized_entry_account_id(a),
+        normalized_entry_account_id(b),
+    ) && id_a != id_b
+    {
+        return true;
+    }
+    if let (Some(em_a), Some(em_b)) = (
+        normalized_entry_account_email(a),
+        normalized_entry_account_email(b),
+    ) && em_a != em_b
+    {
+        return true;
+    }
+    false
+}
+
 /// Extrait le prefixe commun d'un compte isole multi-machines (ex. `account-antigravity-gmail-monordinateur`
 /// sur `monordinateur` -> `account-antigravity-gmail`) afin que la sonde fraiche d'une machine (ex. `cartae`)
 /// protege immediatement les autres machines partageant exactement le meme compte isole.
@@ -220,21 +255,16 @@ fn isolated_account_slot_key(connection_id: &str, machine_id: &str) -> Option<St
     (!prefix.is_empty()).then(|| prefix.to_string())
 }
 
-pub(crate) fn routing_quota_from_cache_for_model_at(
-    path: &Path,
+/// Collecte les entrees de cache appartenant reellement a une connexion sans jamais melanger
+/// deux comptes attestes distincts (meme s'ils portent le meme prefixe de slot entre machines).
+fn collect_identity_safe_entries<'a>(
+    cache: &'a UsageCacheFile,
+    target_engine: &str,
     connection_id: &str,
-    engine: &str,
     machine_id: &str,
     profile_dir: Option<&str>,
-    model: Option<&str>,
-    now: i64,
-) -> Option<crate::provider_limits::Quota> {
-    let cache = load_routing_cache_cached(path)?;
-    let target_engine = engine.to_ascii_lowercase();
+) -> Vec<&'a CachedQuotaEntry> {
     let target_profile = normalized_profile_key(profile_dir);
-    let target_pool =
-        model.map(|m| crate::account_yield::pool_for_model(&target_engine, Some(m)));
-
     let mut matched: Vec<&CachedQuotaEntry> = cache
         .entries
         .values()
@@ -249,75 +279,80 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
                 && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile
         })
         .collect();
-    // Pour un compte isole multi-machines (`account-antigravity-gmail-monordinateur` vs
-    // `account-antigravity-gmail-cartae`), fusionner toujours les entrees du meme slot
-    // afin qu'une sonde `antigravity_cli_usage` fraiche sur le maitre prime sur une
-    // vieille entree locale `unknown` (et partage aussi l'etat des pools 3p/gemini).
-    if let Some(slot_key) = isolated_account_slot_key(connection_id, machine_id) {
-        for entry in cache.entries.values() {
-            let same_slot = entry.engine.to_ascii_lowercase() == target_engine
-                && entry
-                    .connection_id
-                    .as_deref()
-                    .and_then(|cid| isolated_account_slot_key(cid, &entry.machine_id))
-                    .as_deref()
-                    == Some(slot_key.as_str());
-            if same_slot
-                && !matched
+
+    // Si l'entree directe n'a aucune identite attestee (`account_id` ni `account_email`),
+    // retomber sur le meme prefixe de slot isole (`account-antigravity-gmail-*`), uniquement
+    // lorsque les entrees attestees de ce slot ne se contredisent pas entre elles.
+    let direct_has_identity = matched.iter().any(|e| {
+        normalized_entry_account_id(e).is_some() || normalized_entry_account_email(e).is_some()
+    });
+    if !direct_has_identity
+        && let Some(slot_key) = isolated_account_slot_key(connection_id, machine_id)
+    {
+        let slot_entries: Vec<&CachedQuotaEntry> = cache
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.engine.to_ascii_lowercase() == target_engine
+                    && entry
+                        .connection_id
+                        .as_deref()
+                        .and_then(|cid| isolated_account_slot_key(cid, &entry.machine_id))
+                        .as_deref()
+                        == Some(slot_key.as_str())
+            })
+            .collect();
+        let slot_has_identity_conflict = slot_entries.iter().enumerate().any(|(i, a)| {
+            slot_entries[i + 1..]
+                .iter()
+                .any(|b| entries_have_conflicting_identity(a, b))
+        });
+        if !slot_has_identity_conflict {
+            for entry in slot_entries {
+                if !matched
                     .iter()
                     .any(|existing| std::ptr::eq(*existing, entry))
-            {
-                matched.push(entry);
+                {
+                    matched.push(entry);
+                }
             }
         }
-    }
-    if matched.is_empty() {
-        return None;
     }
 
-    // Si une entrée directe porte un `account_id` attesté (ou un `account_email` attesté
-    // lorsque le fournisseur n'expose pas d'`account_id`, ex. Claude), inclure les entrées
-    // partageant exactement ce même compte afin qu'une recharge/sonde OAuth sur une machine
-    // débloque immédiatement les autres machines du même abonnement.
+    if matched.is_empty() {
+        return matched;
+    }
+
+    // Si une entree retenue porte un `account_id` ou un `account_email` atteste, inclure
+    // uniquement les entrees du meme fournisseur partageant exactement cette identite
+    // (et sans conflit entre `account_id` et `account_email`). Ainsi un slot `marguerite`
+    // connecte a `fullflare@gmail.com` sur une machine herite du quota reel de
+    // `fullflare@gmail.com` et ne contamine jamais `marguerite.vergnais@gmail.com` ailleurs.
     let account_ids: BTreeSet<&str> = matched
         .iter()
-        .filter_map(|e| {
-            e.account_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+        .filter_map(|e| normalized_entry_account_id(e))
         .collect();
-    let account_emails: BTreeSet<String> = if account_ids.is_empty() {
-        matched
-            .iter()
-            .filter_map(|e| {
-                e.account_email
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase)
-            })
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
+    let account_emails: BTreeSet<String> = matched
+        .iter()
+        .filter_map(|e| normalized_entry_account_email(e))
+        .collect();
     if !account_ids.is_empty() || !account_emails.is_empty() {
         for entry in cache.entries.values() {
-            let same_account = entry.engine.to_ascii_lowercase() == target_engine
-                && ((!account_ids.is_empty()
-                    && entry
-                        .account_id
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|acc| account_ids.contains(acc)))
-                    || (!account_emails.is_empty()
-                        && entry
-                            .account_email
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|em| account_emails.contains(&em.to_ascii_lowercase()))));
-            if same_account
+            if entry.engine.to_ascii_lowercase() != target_engine {
+                continue;
+            }
+            let conflicts = matched
+                .iter()
+                .any(|existing| entries_have_conflicting_identity(existing, entry));
+            if conflicts {
+                continue;
+            }
+            let same_id = !account_ids.is_empty()
+                && normalized_entry_account_id(entry).is_some_and(|acc| account_ids.contains(acc));
+            let same_email = !account_emails.is_empty()
+                && normalized_entry_account_email(entry)
+                    .is_some_and(|em| account_emails.contains(&em));
+            if (same_id || same_email)
                 && !matched
                     .iter()
                     .any(|existing| std::ptr::eq(*existing, entry))
@@ -325,6 +360,33 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
                 matched.push(entry);
             }
         }
+    }
+    matched
+}
+
+pub(crate) fn routing_quota_from_cache_for_model_at(
+    path: &Path,
+    connection_id: &str,
+    engine: &str,
+    machine_id: &str,
+    profile_dir: Option<&str>,
+    model: Option<&str>,
+    now: i64,
+) -> Option<crate::provider_limits::Quota> {
+    let cache = load_routing_cache_cached(path)?;
+    let target_engine = engine.to_ascii_lowercase();
+    let target_pool =
+        model.map(|m| crate::account_yield::pool_for_model(&target_engine, Some(m)));
+
+    let matched = collect_identity_safe_entries(
+        &cache,
+        &target_engine,
+        connection_id,
+        machine_id,
+        profile_dir,
+    );
+    if matched.is_empty() {
+        return None;
     }
 
     if matched.iter().all(|entry| entry.logged_in == Some(false)) {
@@ -508,33 +570,14 @@ pub(crate) fn yield_inputs_for_connections(
     let mut grouped: BTreeMap<String, crate::account_yield::AccountYieldInput> = BTreeMap::new();
 
     for (cid, machine_id, profile_dir) in candidate_connections {
-        let target_profile = normalized_profile_key(profile_dir.as_deref());
         let slot_key = isolated_account_slot_key(cid, machine_id);
-        let mut matched_entries: Vec<&CachedQuotaEntry> = cache
-            .entries
-            .values()
-            .filter(|entry| {
-                if entry.engine.to_ascii_lowercase() != target_engine {
-                    return false;
-                }
-                if entry.connection_id.as_deref() == Some(cid.as_str()) {
-                    return true;
-                }
-                if entry.machine_id == *machine_id
-                    && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile
-                {
-                    return true;
-                }
-                slot_key.as_deref().is_some_and(|sk| {
-                    entry
-                        .connection_id
-                        .as_deref()
-                        .and_then(|ecid| isolated_account_slot_key(ecid, &entry.machine_id))
-                        .as_deref()
-                        == Some(sk)
-                })
-            })
-            .collect();
+        let mut matched_entries = collect_identity_safe_entries(
+            &cache,
+            &target_engine,
+            cid,
+            machine_id,
+            profile_dir.as_deref(),
+        );
         // Prioriser les sondes fraiches et attestees (`account_email` / `account_id`).
         matched_entries.sort_by(|a, b| {
             let a_att = a.account_email.is_some() || a.account_id.is_some();
@@ -8888,6 +8931,194 @@ mod tests {
         )
         .expect("quota gemini runbox attendu");
         assert!(runbox_gemini.launch_blocked, "runbox doit etre bloque sur Gemini");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lot504_isolated_slot_never_mixes_distinct_attested_accounts() {
+        let now = 1_796_801_813_i64;
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-lot504-slot-isolation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("usage-quotas.json");
+        let mut cache = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::new(),
+            remembered_accounts: BTreeMap::new(),
+        };
+        // Slot marguerite sur cartae : connecte a marguerite.vergnais@gmail.com (52 % utilise -> 48 % libre).
+        cache.entries.insert(
+            "antigravity:cartae:profile:/home/moi/marguerite".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "cartae".into(),
+                agent_type: "account-antigravity-marguerite-cartae".into(),
+                connection_id: Some("account-antigravity-marguerite-cartae".into()),
+                profile_dir: Some("/home/moi/marguerite".into()),
+                account_id: Some("agy:3p-weekly:1797172300|gemini-weekly:1797112287".into()),
+                account_email: Some("marguerite.vergnais@gmail.com".into()),
+                logged_in: Some(true),
+                observed_at: now - 200,
+                windows: BTreeMap::from([(
+                    "gemini-weekly".into(),
+                    CachedWindow {
+                        window: "gemini-weekly".into(),
+                        pool: Some("Gemini".into()),
+                        used_percent: Some(52),
+                        resets_at: Some(now + 310_000),
+                        status: "available".into(),
+                        observed_at: now - 200,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        // Slot gmail sur cartae : connecte a fullflare@gmail.com (100 % epuise sur Gemini).
+        cache.entries.insert(
+            "antigravity:cartae:profile:/home/moi/gmail".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "cartae".into(),
+                agent_type: "account-antigravity-gmail-cartae".into(),
+                connection_id: Some("account-antigravity-gmail-cartae".into()),
+                profile_dir: Some("/home/moi/gmail".into()),
+                account_id: Some("agy:3p-weekly:1797029380|gemini-weekly:1797112468".into()),
+                account_email: Some("fullflare@gmail.com".into()),
+                logged_in: Some(true),
+                observed_at: now - 200,
+                windows: BTreeMap::from([(
+                    "gemini-weekly".into(),
+                    CachedWindow {
+                        window: "gemini-weekly".into(),
+                        pool: Some("Gemini".into()),
+                        used_percent: Some(100),
+                        resets_at: Some(now + 310_000),
+                        status: "rejected".into(),
+                        observed_at: now - 200,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        // Slot marguerite sur macbook-m1 : connecte par erreur a fullflare@gmail.com (pas encore de fenetre locale).
+        cache.entries.insert(
+            "antigravity:macbook-m1:profile:/Users/moi/marguerite".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "macbook-m1".into(),
+                agent_type: "account-antigravity-marguerite-macbook-m1".into(),
+                connection_id: Some("account-antigravity-marguerite-macbook-m1".into()),
+                profile_dir: Some("/Users/moi/marguerite".into()),
+                account_id: None,
+                account_email: Some("fullflare@gmail.com".into()),
+                logged_in: Some(true),
+                observed_at: now - 150,
+                windows: BTreeMap::new(),
+                ..Default::default()
+            },
+        );
+        save_cache_to(&path, &cache).unwrap();
+
+        // 1. Avant tout echec : macbook-m1 (fullflare@gmail.com) doit heriter du 100 % epuise de
+        //    fullflare@gmail.com, JAMAIS du 52 % de marguerite.vergnais@gmail.com !
+        let m1_before = routing_quota_from_cache_for_model_at(
+            &path,
+            "account-antigravity-marguerite-macbook-m1",
+            "antigravity",
+            "macbook-m1",
+            Some("/Users/moi/marguerite"),
+            Some("gemini-4-carbon-high"),
+            now,
+        )
+        .expect("quota fullflare@gmail.com attendu pour macbook-m1");
+        assert!(
+            m1_before.launch_blocked,
+            "macbook-m1 connecte a fullflare@gmail.com doit etre bloque d'entree (pas 52 % de marguerite)"
+        );
+
+        // 2. Apres un rejet usage_limit plus recent sur macbook-m1 (fullflare@gmail.com),
+        //    marguerite-cartae (marguerite.vergnais@gmail.com) ne doit JAMAIS etre empoisonne !
+        cache
+            .entries
+            .get_mut("antigravity:macbook-m1:profile:/Users/moi/marguerite")
+            .unwrap()
+            .windows
+            .insert(
+                "gemini-weekly".into(),
+                CachedWindow {
+                    window: "gemini-weekly".into(),
+                    pool: None,
+                    used_percent: Some(100),
+                    resets_at: None,
+                    status: "rate_limit_reached".into(),
+                    observed_at: now - 10,
+                },
+            );
+        save_cache_to(&path, &cache).unwrap();
+
+        let cartae_after = routing_quota_from_cache_for_model_at(
+            &path,
+            "account-antigravity-marguerite-cartae",
+            "antigravity",
+            "cartae",
+            Some("/home/moi/marguerite"),
+            Some("gemini-4-carbon-high"),
+            now,
+        )
+        .expect("quota marguerite-cartae attendu");
+        assert!(
+            !cartae_after.launch_blocked,
+            "un usage_limit sur fullflare@gmail.com ne doit pas bloquer marguerite.vergnais@gmail.com"
+        );
+        assert_eq!(cartae_after.windows[0]["used_percent"], 52);
+
+        // 3. L'arbitrage Zero gachis doit separer les deux comptes reels et ne jamais ranger
+        //    account-antigravity-marguerite-cartae sous fullflare@gmail.com.
+        let y_inputs = yield_inputs_for_connections(
+            &path,
+            "antigravity",
+            &[
+                (
+                    "account-antigravity-marguerite-macbook-m1".into(),
+                    "macbook-m1".into(),
+                    Some("/Users/moi/marguerite".into()),
+                ),
+                (
+                    "account-antigravity-marguerite-cartae".into(),
+                    "cartae".into(),
+                    Some("/home/moi/marguerite".into()),
+                ),
+                (
+                    "account-antigravity-gmail-cartae".into(),
+                    "cartae".into(),
+                    Some("/home/moi/gmail".into()),
+                ),
+            ],
+            now,
+        );
+        assert_eq!(y_inputs.len(), 2, "deux comptes reels distincts attendus : {y_inputs:?}");
+        let marg = y_inputs
+            .iter()
+            .find(|i| i.account_key == "marguerite.vergnais@gmail.com")
+            .expect("compte marguerite.vergnais@gmail.com attendu");
+        assert_eq!(marg.connection_ids, vec!["account-antigravity-marguerite-cartae"]);
+        assert_eq!(marg.windows[0].remaining_percent, 48);
+        let gmail = y_inputs
+            .iter()
+            .find(|i| i.account_key == "fullflare@gmail.com")
+            .expect("compte fullflare@gmail.com attendu");
+        assert!(gmail.connection_ids.contains(&"account-antigravity-marguerite-macbook-m1".into()));
+        assert!(gmail.connection_ids.contains(&"account-antigravity-gmail-cartae".into()));
+        assert!(!gmail.connection_ids.contains(&"account-antigravity-marguerite-cartae".into()));
+        assert_eq!(gmail.windows[0].remaining_percent, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
