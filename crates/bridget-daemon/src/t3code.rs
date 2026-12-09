@@ -2818,6 +2818,16 @@ impl LinkWorker {
                 }
             }
             DaemonToWrapper::Nack { id, reason } => {
+                if id == "t3-thread-binding" && reason == "binding_unavailable" {
+                    // Si le daemon a refusé la liaison de fil T3 (ex. projet pas encore
+                    // re-vérifié après redémarrage), reprogrammer un nouvel envoi borné
+                    // du contexte projet + liaison T3 au tick suivant.
+                    let retry_at = Instant::now() + Duration::from_secs(15);
+                    self.project_retry_at = Some(
+                        self.project_retry_at
+                            .map_or(retry_at, |existing| existing.min(retry_at)),
+                    );
+                }
                 if self
                     .state
                     .pending

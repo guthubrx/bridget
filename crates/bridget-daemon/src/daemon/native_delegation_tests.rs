@@ -17995,6 +17995,211 @@ fn lot506_t3_communication_project_and_thread_binding_recover_after_worker_resta
     cleanup(&config);
 }
 
+#[test]
+fn lot514_hot_reload_grace_project_still_arms_t3_retry_and_restores_thread_binding() {
+    use bridget_transport::protocol::*;
+    use std::io::BufRead;
+    use std::os::unix::net::UnixStream;
+
+    let (mut st, config, _task, result) = remote162_capture_fixture();
+    st.host = "master-host".into();
+    let thread_id = "thread-sentinelles-514";
+    let agent = crate::t3code::stable_uuid(thread_id);
+    let instance = crate::t3code::stable_uuid(&format!("instance:{thread_id}"));
+    let conn = "t3-mac-514";
+    let t3_host = "monordinateur";
+    let root = "/Users/moi/Nextcloud/10.Scripts/73.parix";
+    let (primary, _primary_peer) = UnixStream::pair().unwrap();
+    st.connections.insert(
+        conn.into(),
+        Arc::new(Mutex::new(BufWriter::new(primary))),
+    );
+    assert!(matches!(
+        handle_register_with_channel(
+            conn,
+            2,
+            "t3code".into(),
+            agent.clone(),
+            Some(t3_host.into()),
+            Some("t3code".into()),
+            ChannelReport::Known("ssh-unix".into()),
+            Some(PresenceMode::Cli),
+            None,
+            Some("Sentinelles 3D".into()),
+            Some(instance.clone()),
+            None,
+            false,
+            Some(false),
+            &mut st,
+            false,
+        ),
+        DaemonToWrapper::Registered { .. }
+    ));
+    // Simule le pre-remplissage `communication_projects` herite de hot_reload_grace_sessions
+    // dans `on_register` (commit 17aa3277) avant que le worker monordinateur ne revienne.
+    let grace_project = CommunicationProject {
+        host: t3_host.into(),
+        root: format!("{root}/.git"),
+    };
+    st.communication_projects.insert(
+        conn.into(),
+        (Some(grace_project.clone()), Some(grace_project.clone()), false),
+    );
+    let machine = json!({
+        "enabled": true,
+        "worker_id": "worker-monordinateur",
+        "provisioning_revision": 1,
+        "credential_fingerprint": "a".repeat(64),
+        "mappings": {}
+    });
+    st.registry = AgentRegistry::from_json(
+        &json!({"machines": {t3_host: machine}}).to_string(),
+        "/tmp/registry514.json",
+    )
+    .unwrap();
+    let shared = Arc::new(Mutex::new(st));
+
+    // 1) Worker monordinateur indisponible : le projet grace reste visible (pas de project_unknown),
+    //    MAIS `native_project_retries` DOIT etre arme car la sonde n'a pas verifie (`!verified`).
+    let resp = announce_communication_project(
+        &shared,
+        conn,
+        root,
+        CommunicationProjectSource::T3,
+        t3_host,
+        None,
+    );
+    assert!(matches!(
+        resp,
+        DaemonToWrapper::ProjectContextResult {
+            project: Some(ref p),
+            ref project_warnings,
+        } if p == &grace_project && project_warnings.is_empty()
+    ));
+    assert!(shared.lock().unwrap().native_project_retries.contains_key(conn));
+    assert!(!shared.lock().unwrap().t3_project_connections.contains(conn));
+
+    // 2) T3ThreadBindingFact arrive avant le retour du worker : fail-closed (Nack) mais memorise.
+    let bind_resp = handle_wrapper_message(
+        conn,
+        WrapperToDaemon::T3ThreadBindingFact {
+            version: HUMAN_THREAD_VIEW_VERSION,
+            t3_thread_id: thread_id.into(),
+        },
+        &shared,
+    );
+    assert!(matches!(bind_resp, Some(DaemonToWrapper::Nack { .. })));
+    assert!(!shared.lock().unwrap().t3_thread_bindings.contains_key(conn));
+    assert!(shared.lock().unwrap().pending_t3_thread_bindings.contains_key(conn));
+
+    // 3) Le worker monordinateur revient et envoie son Heartbeat : le projet est re-verifie
+    //    et `t3_project_connections` + `t3_thread_bindings` sont retablis automatiquement.
+    let (writer, peer) = UnixStream::pair().unwrap();
+    {
+        let mut st = shared.lock().unwrap();
+        st.connections.insert(
+            "worker514".into(),
+            Arc::new(Mutex::new(BufWriter::new(writer))),
+        );
+        st.remote_workers.insert(
+            t3_host.into(),
+            super::super::RemoteWorkerConnection {
+                identity: WorkerIdentity {
+                    machine_id: t3_host.into(),
+                    worker_id: "worker-monordinateur".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "worker514".into(),
+                epoch: "epoch514".into(),
+                capabilities: vec![WorkerCapability::OriginProofV1],
+                catalogues: HashMap::new(),
+                catalogue_refresh_id: "epoch514".into(),
+                catalogue_refresh_at: None,
+                last_contact: Instant::now(),
+                last_contact_at: unix_timestamp(),
+                contact: WorkerContactState::Connected,
+            },
+        );
+    }
+    let other = shared.clone();
+    let worker = std::thread::spawn(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let DaemonToWrapper::OriginProofRequest { request } =
+            serde_json::from_str(&line).unwrap()
+        else {
+            panic!("expected OriginProofRequest for T3 hot-reload project retry")
+        };
+        let mut state = other.lock().unwrap();
+        super::super::origin_proof::receive(
+            &mut state,
+            "worker514",
+            OriginProofResponse {
+                version: 1,
+                correlation_id: request.correlation_id,
+                connection_epoch: request.connection_epoch,
+                worker: request.worker,
+                response: OriginProofResult::CommunicationProject {
+                    project: Some(CommunicationProject {
+                        host: t3_host.into(),
+                        root: format!("{root}/.git"),
+                    }),
+                },
+            },
+        );
+    });
+    let _ = result;
+    assert!(handle_worker_message(&shared, "worker514", WrapperToDaemon::Heartbeat).is_none());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if shared
+            .lock()
+            .unwrap()
+            .t3_thread_bindings
+            .get(conn)
+            .and_then(|v| v.as_deref())
+            == Some(thread_id)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "liaison T3 non retablie apres grace hot-reload + Heartbeat worker"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+
+    // 4) Coup d'apres : une re-annonce T3 pendant une nouvelle panne transitoire du worker
+    //    bascule la liaison T3 deja attestee dans `pending_t3_thread_bindings` (fail-closed)
+    //    et arme `native_project_retries` meme sans nouveau `T3ThreadBindingFact`.
+    shared.lock().unwrap().remote_workers.remove(t3_host);
+    let _ = announce_communication_project(
+        &shared,
+        conn,
+        root,
+        CommunicationProjectSource::T3,
+        t3_host,
+        None,
+    );
+    let st = shared.lock().unwrap();
+    assert!(!st.t3_project_connections.contains(conn));
+    assert!(!st.t3_thread_bindings.contains_key(conn));
+    assert!(st.native_project_retries.contains_key(conn));
+    assert_eq!(
+        st.pending_t3_thread_bindings
+            .get(conn)
+            .map(|(_, id)| id.as_str()),
+        Some(thread_id)
+    );
+    drop(st);
+    drop(shared);
+    cleanup(&config);
+}
+
 fn observation_fixture237() -> (
     Arc<Mutex<DaemonState>>,
     DaemonConfig,
