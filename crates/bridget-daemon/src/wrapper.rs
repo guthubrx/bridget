@@ -6930,7 +6930,15 @@ fn launch_session_with_status(
     // L'EOF peut fermer le transport entre deux itérations : vider une dernière
     // fois les événements terminaux avant Unregister afin que le daemon voie
     // chaque DeliveryRejected (tour actif comme file restante).
-    let _ = forward_managed_events_with_redaction(
+    let exit_cancel_reason = if native_termination
+        .as_ref()
+        .is_some_and(NativeTerminationSignal::requested)
+    {
+        "wrapper natif arrêté par signal SIGTERM (arrêt externe du processus, sans annulation demandée par le pilote)"
+    } else {
+        "tour annulé par le pilote"
+    };
+    let _ = forward_managed_events_with_redaction_and_cancel_reason(
         &writer,
         &my_name,
         transport.drain_events(),
@@ -6941,6 +6949,7 @@ fn launch_session_with_status(
         interactive.is_none(),
         Some(&child_requests),
         Some(transport.is_busy()),
+        exit_cancel_reason,
     );
     send_wrapper_message(&writer, WrapperToDaemon::TurnState { in_progress: false });
     send_wrapper_message(&writer, WrapperToDaemon::Unregister);
@@ -8582,6 +8591,35 @@ fn forward_managed_events_with_redaction(
     child_requests: Option<&Mutex<ManagedChildRequests>>,
     current_turn_in_progress: Option<bool>,
 ) -> bool {
+    forward_managed_events_with_redaction_and_cancel_reason(
+        writer,
+        my_name,
+        events,
+        idempotent_deliveries,
+        bindings,
+        redaction,
+        profile_db_path,
+        automatic_reply,
+        child_requests,
+        current_turn_in_progress,
+        "tour annulé par le pilote",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_managed_events_with_redaction_and_cancel_reason(
+    writer: &Arc<Mutex<Option<BufWriter<UnixStream>>>>,
+    my_name: &str,
+    events: Vec<ManagedEvent>,
+    idempotent_deliveries: &mut IdempotentDeliveryTracker,
+    bindings: &mut HashMap<String, ManagedExecutionBinding>,
+    redaction: &mut Option<OutputRedactionLease>,
+    profile_db_path: Option<&Path>,
+    automatic_reply: bool,
+    child_requests: Option<&Mutex<ManagedChildRequests>>,
+    current_turn_in_progress: Option<bool>,
+    cancelled_reason: &str,
+) -> bool {
     let mut journal_failed = false;
     for event in events {
         let ManagedEvent {
@@ -8744,7 +8782,7 @@ fn forward_managed_events_with_redaction(
                     ManagedTerminal::Cancelled => Some(bound_delivery_rejection(
                         bindings,
                         message_id.clone(),
-                        "tour annulé par le pilote".to_string(),
+                        cancelled_reason.to_string(),
                     )),
                     ManagedTerminal::Failed { detail } => Some(bound_delivery_rejection(
                         bindings,

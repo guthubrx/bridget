@@ -730,3 +730,47 @@ fn native155_wrapper_renvoi_apres_reglement() {
         assert!(requests.lock().unwrap().waiting.is_empty());
     }
 }
+
+#[test]
+fn spec519_wrapper_sigterm_distinguishes_external_stop_from_pilot_cancel() {
+    let (writer, mut reader, requests, _session, mut bindings) = fixture155();
+    let root = std::env::temp_dir().join(format!("bridget-wrapper519-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut tracker = IdempotentDeliveryTracker::open_at(&root, "instance519").unwrap();
+    let mut msg = bridget_core::BridgetMessage::new("parent", "child519", "mission");
+    msg.id = "message155".into();
+    msg.reply = true;
+    let sigterm_reason = "wrapper natif arrêté par signal SIGTERM (arrêt externe du processus, sans annulation demandée par le pilote)";
+    forward_managed_events_with_redaction_and_cancel_reason(
+        &writer,
+        "child519",
+        vec![ManagedEvent::internal(
+            bridget_transport::ManagedEventSource::ClaudeStreamJson,
+            vec![],
+            ManagedEventKind::TurnFinished {
+                message: msg,
+                response: String::new(),
+                terminal: ManagedTerminal::Cancelled,
+            },
+        )],
+        &mut tracker,
+        &mut bindings,
+        &mut None,
+        None,
+        true,
+        Some(&requests),
+        Some(false),
+        sigterm_reason,
+    );
+    let frames = frames155(&mut reader);
+    drop(tracker);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        frames.iter().any(|frame| matches!(
+            frame,
+            WrapperToDaemon::DeliveryRejected { id, reason, .. }
+                if id == "message155" && reason == sigterm_reason
+        )),
+        "le motif SIGTERM externe doit remplacer 'tour annulé par le pilote': {frames:?}"
+    );
+}
