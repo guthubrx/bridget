@@ -22,19 +22,52 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import socket
 import subprocess
 import sys
-import time
 from typing import Any
 
 
-EXCLUDED_SERVICES = frozenset({"t3", "com.bridget.t3"})
+EXCLUDED_SERVICES = frozenset({
+    "t3",
+    "t3.service",
+    "bridget-t3",
+    "bridget-t3.service",
+    "com.bridget.t3",
+})
+EXCLUDED_SERVICE_PREFIXES = ("com.bridget.t3.", "bridget-t3-")
+BUILD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._@-]+$")
 INSTALL_ROOT_REL = ".local/lib/bridget-communication"
 ACTIVE_LINK_REL = ".local/bin/bridget"
 CACHE_DIR_REL = ".cache/bridget-core"
+
+
+def validate_build_name(build_name: str) -> str:
+    """Valide strictement --build-name pour empêcher toute injection shell/SQLite ou traversée."""
+    if not isinstance(build_name, str) or not BUILD_NAME_RE.fullmatch(build_name) or ".." in build_name:
+        raise ValueError(
+            f"--build-name invalide {build_name!r} (attendu ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ sans '..')"
+        )
+    return build_name
+
+
+def validate_service_name(service: str) -> str:
+    """Valide strictement un nom de service systemd/launchd avant toute commande shell."""
+    if not isinstance(service, str) or not SERVICE_NAME_RE.fullmatch(service) or ".." in service:
+        raise ValueError(f"nom de service invalide : {service!r}")
+    return service
+
+
+def is_excluded_service(service: str) -> bool:
+    """Vrai pour toute variante de service T3 (jamais redémarré automatiquement)."""
+    norm = service.strip().lower()
+    if norm in EXCLUDED_SERVICES:
+        return True
+    return any(norm.startswith(prefix) for prefix in EXCLUDED_SERVICE_PREFIXES)
 
 
 def sha256_file(path: Path) -> str:
@@ -57,8 +90,13 @@ def discover_enabled_machines(agents_data: dict[str, Any]) -> list[str]:
 
 
 def filter_safe_services(services: list[str]) -> list[str]:
-    """Exclut T3 de tout redémarrage automatique (règle permanente AGENTS.md)."""
-    return [svc for svc in services if svc not in EXCLUDED_SERVICES]
+    """Exclut T3 (toutes variantes) et valide chaque nom de service (règle permanente AGENTS.md)."""
+    safe: list[str] = []
+    for svc in services:
+        if is_excluded_service(svc):
+            continue
+        safe.append(validate_service_name(svc))
+    return safe
 
 
 def rollback_compatible(old_reads: set[str], new_required_reads: set[str]) -> bool:
@@ -73,18 +111,22 @@ def plan_rollout_order(
     master: str,
     canary_worker: str | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Sépare les hôtes en (lot_canari, reste_flotte) dans un ordre déterministe."""
+    """Sépare les hôtes en (lot_canari, reste_flotte), worker canari AVANT le maître.
+
+    Activer d'abord un worker isolé permet d'intercepter un binaire défectueux avant
+    de toucher au maître central.
+    """
     ordered = list(dict.fromkeys(machines))
     canary: list[str] = []
-    if master in ordered:
-        canary.append(master)
-    if canary_worker and canary_worker in ordered and canary_worker not in canary:
+    if canary_worker and canary_worker in ordered and canary_worker != master:
         canary.append(canary_worker)
-    elif len(ordered) > len(canary):
+    else:
         for candidate in ordered:
-            if candidate not in canary:
+            if candidate != master:
                 canary.append(candidate)
                 break
+    if master in ordered and master not in canary:
+        canary.append(master)
     rest = [m for m in ordered if m not in canary]
     return canary, rest
 
@@ -97,8 +139,8 @@ def detect_local_machine_id() -> str | None:
             host = data.get("host")
             if isinstance(host, str) and host.strip():
                 return host.strip()
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError):
+            return socket.gethostname().split(".")[0] or None
     return socket.gethostname().split(".")[0] or None
 
 
@@ -159,7 +201,7 @@ class HostRunner:
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest_path.with_name(dest_path.name + ".tmp")
             tmp.write_bytes(local_src.read_bytes())
-            os.chmod(tmp, 0o755)
+            os.chmod(tmp, 0o700)
             os.replace(tmp, dest_path)
             return
         parent = os.path.dirname(remote_dest)
@@ -184,7 +226,7 @@ class HostRunner:
         if scp.returncode != 0:
             raise RuntimeError(f"scp échoué vers {self.machine_id}: {scp.stderr.strip()}")
         finalize = self.run(
-            f"chmod 755 {shlex.quote(remote_dest + '.tmp')} && mv -f {shlex.quote(remote_dest + '.tmp')} {shlex.quote(remote_dest)}"
+            f"chmod 700 {shlex.quote(remote_dest + '.tmp')} && mv -f {shlex.quote(remote_dest + '.tmp')} {shlex.quote(remote_dest)}"
         )
         if finalize.returncode != 0:
             raise RuntimeError(
@@ -282,6 +324,253 @@ def select_binary_for_host(
     return None
 
 
+def build_activation_script(
+    *,
+    os_name: str,
+    remote_bin: str,
+    previous_bin: str | None,
+    services: list[str],
+    rollback_target: str | None,
+    preserve_existing_rollback: bool,
+    is_master: bool,
+    drain_timeout_secs: int = 10,
+) -> str:
+    """Construit le script distant atomique d'activation sous flock, avec Gate natif et rollback auto."""
+    validated_services = [validate_service_name(svc) for svc in services]
+    if any(is_excluded_service(svc) for svc in validated_services):
+        raise ValueError("service exclu (T3) detecte dans la liste d'activation")
+    payload = {
+        "os_name": os_name,
+        "remote_bin": remote_bin,
+        "previous_bin": previous_bin,
+        "services": validated_services,
+        "rollback_target": rollback_target,
+        "preserve_existing_rollback": bool(preserve_existing_rollback),
+        "is_master": bool(is_master),
+        "drain_timeout_secs": max(0, int(drain_timeout_secs)),
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False)
+    return f"""set -e
+python3 - <<'PY'
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+os.umask(0o077)
+cfg = json.loads({payload_json!r})
+os_name = cfg["os_name"]
+remote_bin = cfg["remote_bin"]
+previous_bin = cfg["previous_bin"]
+services = cfg["services"]
+rollback_target = cfg["rollback_target"]
+preserve_existing_rollback = cfg["preserve_existing_rollback"]
+is_master = cfg["is_master"]
+drain_timeout = cfg["drain_timeout_secs"]
+
+home = Path.home()
+cache = home / ".cache" / "bridget-core"
+cache.mkdir(parents=True, exist_ok=True)
+os.chmod(cache, 0o700)
+lock_path = cache / "update-host.lock"
+state_path = cache / "update-host-state.json"
+link_path = home / ".local" / "bin" / "bridget"
+link_path.parent.mkdir(parents=True, exist_ok=True)
+uid_num = os.getuid()
+
+
+def run_cmd(cmd, timeout=20):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def switch_symlink(target):
+    tmp_link = link_path.with_name(f".bridget.next.{{uuid.uuid4().hex}}")
+    try:
+        os.symlink(target, tmp_link)
+        os.replace(tmp_link, link_path)
+    finally:
+        if tmp_link.is_symlink():
+            tmp_link.unlink(missing_ok=True)
+
+
+def restart_services():
+    if os_name == "Linux":
+        cmd = ["systemctl", "--user", "restart", *services, "bridget-updates.service"]
+        res = run_cmd(cmd, timeout=45)
+        if res.returncode != 0:
+            raise RuntimeError(f"systemctl restart echoue: {{(res.stderr or res.stdout).strip()}}")
+    else:
+        for svc in services:
+            res = run_cmd(["launchctl", "kickstart", "-k", f"gui/{{uid_num}}/{{svc}}"], timeout=20)
+            if res.returncode != 0:
+                raise RuntimeError(f"launchctl kickstart echoue ({{svc}}): {{(res.stderr or res.stdout).strip()}}")
+        updates_plist = home / "Library" / "LaunchAgents" / "com.bridget.updates.plist"
+        if updates_plist.is_file():
+            run_cmd(["launchctl", "bootstrap", f"gui/{{uid_num}}", str(updates_plist)], timeout=15)
+        console_plist = home / "Library" / "LaunchAgents" / "com.bridget.console.plist"
+        if console_plist.is_file():
+            res_c = run_cmd(["launchctl", "kickstart", "-k", f"gui/{{uid_num}}/com.bridget.console"], timeout=15)
+            if res_c.returncode != 0:
+                run_cmd(["launchctl", "bootstrap", f"gui/{{uid_num}}", str(console_plist)], timeout=15)
+
+
+def verify_services(expected_bin):
+    verified = []
+    if os_name == "Linux":
+        for svc in services:
+            state = ""
+            pid = ""
+            exe = "?"
+            for _ in range(15):
+                state = run_cmd(["systemctl", "--user", "is-active", svc], timeout=5).stdout.strip()
+                pid = run_cmd(["systemctl", "--user", "show", "-p", "MainPID", "--value", svc], timeout=5).stdout.strip()
+                if pid.isdigit():
+                    try:
+                        exe = os.path.realpath(f"/proc/{{pid}}/exe")
+                    except OSError:
+                        exe = "?"
+                else:
+                    exe = "?"
+                if state == "active" and exe == expected_bin:
+                    break
+                time.sleep(1)
+            if state != "active":
+                raise RuntimeError(f"SERVICE_NOT_ACTIVE:{{svc}}:{{state}}")
+            if exe != expected_bin:
+                raise RuntimeError(f"EXE_MISMATCH:{{svc}}:{{exe}}")
+            verified.append(f"{{svc}}:{{state}}:{{pid}}:{{exe}}")
+    else:
+        time.sleep(2)
+        for svc in services:
+            pid = ""
+            exe_ok = False
+            for _ in range(8):
+                lst = run_cmd(["launchctl", "list"], timeout=5)
+                pid = ""
+                for line in lst.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 3 and parts[2] == svc:
+                        pid = parts[0]
+                        break
+                if pid and pid != "-" and pid.isdigit():
+                    ls = run_cmd(["lsof", "-n", "-P", "-a", "-p", pid, "-d", "txt", "-F", "n"], timeout=5)
+                    if expected_bin in ls.stdout:
+                        exe_ok = True
+                        break
+                time.sleep(1)
+            if not pid or pid == "-":
+                raise RuntimeError(f"SERVICE_NOT_RUNNING:{{svc}}")
+            if not exe_ok:
+                raise RuntimeError(f"EXE_MISMATCH:{{svc}}:{{pid}}")
+            verified.append(f"{{svc}}:active:{{pid}}:{{expected_bin}}")
+    if is_master:
+        st_res = run_cmd([str(link_path), "status"], timeout=20)
+        if st_res.returncode != 0:
+            raise RuntimeError(f"MASTER_STATUS_FAILED:{{(st_res.stderr or st_res.stdout).strip()}}")
+    return verified
+
+
+# 1. Arreter l'updater local avant de prendre le verrou exclusif.
+if os_name == "Linux":
+    run_cmd(["systemctl", "--user", "stop", "bridget-updates.service"], timeout=15)
+else:
+    run_cmd(["launchctl", "bootout", f"gui/{{uid_num}}/com.bridget.updates"], timeout=15)
+    time.sleep(1)
+
+# 2. Acquérir update-host.lock AVANT toute bascule du lien symbolique.
+lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+with os.fdopen(lock_fd, "r+") as lf:
+    lock_deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= lock_deadline:
+                print("LOCK_BUSY:update-host.lock", file=sys.stderr)
+                sys.exit(24)
+            time.sleep(0.1)
+
+    # 3. Drainage borne via le Gate natif (`bridget updates prepare <token>`) si disponible.
+    gate_token = str(uuid.uuid4())
+    gate_acquired = False
+    if is_master and drain_timeout > 0 and link_path.exists():
+        drain_deadline = time.monotonic() + drain_timeout
+        gate_reason = "unavailable"
+        while True:
+            prep = run_cmd([str(link_path), "updates", "prepare", gate_token], timeout=8)
+            raw = (prep.stdout or prep.stderr or "").strip()
+            try:
+                parsed = json.loads(raw) if raw else {{}}
+            except ValueError:
+                parsed = {{}}
+            if prep.returncode == 0 and parsed.get("status") == "ok":
+                gate_acquired = True
+                gate_reason = "prepared"
+                break
+            code = str(parsed.get("code") or "unavailable")
+            gate_reason = code
+            if code in ("update_operations_active", "update_missions_active_or_unconfirmed") and time.monotonic() < drain_deadline:
+                time.sleep(1)
+                continue
+            break
+        print(f"GATE:{{gate_reason}}")
+
+    switched = False
+    state_backed_up = False
+    bak_path = Path(str(state_path) + ".bak")
+    try:
+        data = {{}}
+        if state_path.exists():
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            shutil.copy2(state_path, bak_path)
+            os.chmod(bak_path, 0o600)
+            state_backed_up = True
+        if not preserve_existing_rollback:
+            data["rollback"] = rollback_target
+        tmp_state = Path(str(state_path) + ".tmp")
+        with tmp_state.open("w", encoding="utf-8") as sf:
+            json.dump(data, sf, ensure_ascii=False, separators=(",", ":"))
+            sf.flush()
+            os.fsync(sf.fileno())
+        os.chmod(tmp_state, 0o600)
+        os.replace(tmp_state, state_path)
+        os.chmod(state_path, 0o600)
+
+        switch_symlink(remote_bin)
+        switched = True
+        restart_services()
+        verified = verify_services(remote_bin)
+        mode = os.stat(state_path).st_mode & 0o777
+        if mode != 0o600:
+            raise RuntimeError(f"BAD_PERMS:{{oct(mode)}}")
+        for line in verified:
+            print(f"VERIFY:{{line}}")
+    except Exception as exc:
+        print(f"ACTIVATION_ERROR:{{exc}}", file=sys.stderr)
+        if switched and previous_bin and previous_bin != remote_bin and os.access(previous_bin, os.X_OK):
+            try:
+                switch_symlink(previous_bin)
+                if state_backed_up and bak_path.exists():
+                    shutil.copy2(bak_path, state_path)
+                    os.chmod(state_path, 0o600)
+                restart_services()
+                print(f"ROLLBACK_PERFORMED:{{previous_bin}}")
+            except Exception as rb_exc:
+                print(f"ROLLBACK_FAILED:{{rb_exc}}", file=sys.stderr)
+        sys.exit(21)
+    finally:
+        if gate_acquired and link_path.exists():
+            run_cmd([str(link_path), "updates", "finish", gate_token], timeout=8)
+PY
+"""
+
+
 def deploy_one_host(
     runner: HostRunner,
     info: dict[str, Any],
@@ -293,7 +582,9 @@ def deploy_one_host(
     rollback_policy: str,
     dry_run: bool,
     keep_db_backups: int | None = 3,
+    drain_timeout_secs: int = 10,
 ) -> dict[str, Any]:
+    build_name = validate_build_name(build_name)
     home_dir = info["home"]
     os_name = info["os"]
     remote_bin = f"{home_dir}/{INSTALL_ROOT_REL}/{build_name}/bin/bridget"
@@ -321,16 +612,36 @@ def deploy_one_host(
         plan["status"] = "dry_run"
         return plan
 
-    # 1. Sauvegarde SQLite compressée (zstd/gzip) sur le maître avant activation (+ rotation conservatrice).
+    # 1. Sauvegarde SQLite en umask 077 via API Python sqlite3.backup (zero injection) + compression.
     if is_master and backup_db:
+        db_src = f"{home_dir}/{CACHE_DIR_REL}/bridget.db"
         bak = f"{home_dir}/{CACHE_DIR_REL}/bridget.db.before-{build_name}.bak"
-        bak_res = runner.run(
-            f"set -e; sqlite3 {shlex.quote(home_dir + '/' + CACHE_DIR_REL + '/bridget.db')} \".backup '{bak}'\"; chmod 600 {shlex.quote(bak)}; "
-            f"if command -v zstd >/dev/null 2>&1; then zstd -q -T0 -3 --rm -f {shlex.quote(bak)}; chmod 600 {shlex.quote(bak + '.zst')}; echo {shlex.quote(bak + '.zst')}; "
-            f"elif command -v gzip >/dev/null 2>&1; then gzip -1 -f {shlex.quote(bak)}; chmod 600 {shlex.quote(bak + '.gz')}; echo {shlex.quote(bak + '.gz')}; "
-            f"else echo {shlex.quote(bak)}; fi",
-            timeout=90,
-        )
+        bak_script = f"""set -e
+umask 077
+python3 - <<'PY'
+import os, sqlite3
+os.umask(0o077)
+src_path = {db_src!r}
+dst_path = {bak!r}
+if os.path.exists(dst_path):
+    os.unlink(dst_path)
+with sqlite3.connect(src_path) as src_conn, sqlite3.connect(dst_path) as dst_conn:
+    src_conn.backup(dst_conn)
+os.chmod(dst_path, 0o600)
+PY
+if command -v zstd >/dev/null 2>&1; then
+  zstd -q -T0 -3 --rm -f {shlex.quote(bak)}
+  chmod 600 {shlex.quote(bak + '.zst')}
+  echo {shlex.quote(bak + '.zst')}
+elif command -v gzip >/dev/null 2>&1; then
+  gzip -1 -f {shlex.quote(bak)}
+  chmod 600 {shlex.quote(bak + '.gz')}
+  echo {shlex.quote(bak + '.gz')}
+else
+  echo {shlex.quote(bak)}
+fi
+"""
+        bak_res = runner.run(bak_script, timeout=90)
         if bak_res.returncode != 0:
             raise RuntimeError(f"sauvegarde bridget.db échouée: {bak_res.stderr.strip()}")
         plan["db_backup"] = bak_res.stdout.strip().splitlines()[-1] if bak_res.stdout.strip() else bak
@@ -347,7 +658,7 @@ if cfg_file.is_file():
         cfg_keep = int(json.loads(cfg_file.read_text()).get("keep_db_backups", keep))
         if 1 <= cfg_keep <= 10:
             keep = cfg_keep
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError):
         pass
 cands = sorted(
     (
@@ -371,8 +682,8 @@ PY
             if rot_res.returncode == 0 and rot_res.stdout.strip():
                 try:
                     plan["db_backup_rotation"] = json.loads(rot_res.stdout.strip())
-                except Exception:
-                    pass
+                except (json.JSONDecodeError, ValueError):
+                    plan["db_backup_rotation"] = None
 
     # 2. Copie du binaire et vérification SHA-256.
     runner.copy_binary(src_binary, remote_bin)
@@ -403,137 +714,41 @@ PY
         )
     plan["rollback"] = "preserved" if preserve_existing_rollback else rollback_target
 
-    # 4. Activation atomique + mise à jour 0600 de update-host-state.json + redémarrage services.
-    rb_py = repr(rollback_target)
-    preserve_py = repr(preserve_existing_rollback)
-    if os_name == "Linux":
-        svc_args = " ".join(shlex.quote(s) for s in services)
-        activate_script = f"""
-set -e
-systemctl --user stop bridget-updates.service 2>/dev/null || true
-ln -sfn {shlex.quote(remote_bin)} "$HOME/.local/bin/bridget.next"
-mv -Tf "$HOME/.local/bin/bridget.next" "$HOME/.local/bin/bridget"
-python3 - <<'PY'
-import fcntl, json, os, shutil
-os.umask(0o077)
-cache = os.path.expanduser("~/.cache/bridget-core")
-os.makedirs(cache, exist_ok=True)
-lock_path = os.path.join(cache, "update-host.lock")
-state_path = os.path.join(cache, "update-host-state.json")
-with open(lock_path, "a+") as lf:
-    fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    data = {{}}
-    if os.path.exists(state_path):
-        with open(state_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        shutil.copy2(state_path, state_path + ".bak")
-        os.chmod(state_path + ".bak", 0o600)
-    if not {preserve_py}:
-        data["rollback"] = {rb_py}
-    tmp = state_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, state_path)
-    os.chmod(state_path, 0o600)
-PY
-systemctl --user restart {svc_args} bridget-updates.service
-for svc in {svc_args}; do
-  state=""
-  pid=""
-  exe="?"
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    state=$(systemctl --user is-active "$svc" || true)
-    pid=$(systemctl --user show -p MainPID --value "$svc" || true)
-    exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || echo "?")
-    if [ "$state" = "active" ] && [ "$exe" = {shlex.quote(remote_bin)} ]; then
-      break
-    fi
-    sleep 1
-  done
-  echo "VERIFY:$svc:$state:$pid:$exe"
-  [ "$state" = "active" ] || {{ echo "SERVICE_NOT_ACTIVE:$svc:$state" >&2; exit 21; }}
-  [ "$exe" = {shlex.quote(remote_bin)} ] || {{ echo "EXE_MISMATCH:$svc:$exe" >&2; exit 22; }}
-done
-perms=$(stat -c '%a' "$HOME/.cache/bridget-core/update-host-state.json")
-[ "$perms" = "600" ] || {{ echo "BAD_PERMS:$perms" >&2; exit 23; }}
-"""
-    else:
-        kickstarts = "\n".join(
-            f'launchctl kickstart -k "gui/${{UID_NUM}}/{svc}"' for svc in services
-        )
-        verifies = "\n".join(
-            f"""
-pid=$(launchctl list | awk '$3=="{svc}"{{print $1}}')
-[ -n "$pid" ] && [ "$pid" != "-" ] || {{ echo "SERVICE_NOT_RUNNING:{svc}" >&2; exit 21; }}
-lsof -p "$pid" 2>/dev/null | grep -Fq {shlex.quote(remote_bin)} || {{ echo "EXE_MISMATCH:{svc}:$pid" >&2; exit 22; }}
-echo "VERIFY:{svc}:active:$pid:{remote_bin}"
-"""
-            for svc in services
-        )
-        activate_script = f"""
-set -e
-UID_NUM=$(id -u)
-launchctl bootout "gui/${{UID_NUM}}/com.bridget.updates" 2>/dev/null || true
-sleep 1
-ln -sfn {shlex.quote(remote_bin)} "$HOME/.local/bin/bridget.next"
-mv -f "$HOME/.local/bin/bridget.next" "$HOME/.local/bin/bridget"
-python3 - <<'PY'
-import fcntl, json, os, shutil
-os.umask(0o077)
-cache = os.path.expanduser("~/.cache/bridget-core")
-os.makedirs(cache, exist_ok=True)
-lock_path = os.path.join(cache, "update-host.lock")
-state_path = os.path.join(cache, "update-host-state.json")
-with open(lock_path, "a+") as lf:
-    fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    data = {{}}
-    if os.path.exists(state_path):
-        with open(state_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        shutil.copy2(state_path, state_path + ".bak")
-        os.chmod(state_path + ".bak", 0o600)
-    if not {preserve_py}:
-        data["rollback"] = {rb_py}
-    tmp = state_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, state_path)
-    os.chmod(state_path, 0o600)
-PY
-{kickstarts}
-if [ -f "$HOME/Library/LaunchAgents/com.bridget.updates.plist" ]; then
-  launchctl bootstrap "gui/${{UID_NUM}}" "$HOME/Library/LaunchAgents/com.bridget.updates.plist" 2>/dev/null || true
-fi
-if [ -f "$HOME/Library/LaunchAgents/com.bridget.console.plist" ]; then
-  launchctl kickstart -k "gui/${{UID_NUM}}/com.bridget.console" 2>/dev/null || launchctl bootstrap "gui/${{UID_NUM}}" "$HOME/Library/LaunchAgents/com.bridget.console.plist" 2>/dev/null || true
-fi
-sleep 2
-{verifies}
-perms=$(stat -f '%Lp' "$HOME/.cache/bridget-core/update-host-state.json")
-[ "$perms" = "600" ] || {{ echo "BAD_PERMS:$perms" >&2; exit 23; }}
-"""
-    act_res = runner.run(activate_script, timeout=60)
+    # 4. Activation atomique sous flock + Gate natif + redémarrage + vérification + rollback auto.
+    activate_script = build_activation_script(
+        os_name=os_name,
+        remote_bin=remote_bin,
+        previous_bin=previous_bin,
+        services=services,
+        rollback_target=rollback_target,
+        preserve_existing_rollback=preserve_existing_rollback,
+        is_master=is_master,
+        drain_timeout_secs=drain_timeout_secs,
+    )
+    act_res = runner.run(activate_script, timeout=90)
     if act_res.returncode != 0:
+        rb_lines = [
+            line.split(":", 1)[1]
+            for line in act_res.stdout.splitlines()
+            if line.startswith("ROLLBACK_PERFORMED:")
+        ]
+        rb_note = f" [rollback auto effectué vers {rb_lines[-1]}]" if rb_lines else ""
         raise RuntimeError(
-            f"activation échouée sur {runner.machine_id}: {(act_res.stderr or act_res.stdout).strip()}"
+            f"activation échouée sur {runner.machine_id}{rb_note}: {(act_res.stderr or act_res.stdout).strip()}"
         )
     plan["verified_services"] = [
         line.split(":", 1)[1]
         for line in act_res.stdout.splitlines()
         if line.startswith("VERIFY:")
     ]
-
-    # 5. Vérification santé du maître si applicable.
+    gate_lines = [
+        line.split(":", 1)[1]
+        for line in act_res.stdout.splitlines()
+        if line.startswith("GATE:")
+    ]
+    if gate_lines:
+        plan["gate_status"] = gate_lines[-1]
     if is_master:
-        st_res = runner.run('"$HOME/.local/bin/bridget" status', timeout=20)
-        if st_res.returncode != 0:
-            raise RuntimeError(f"bridget status échoué sur le maître: {st_res.stderr.strip()}")
         plan["master_status_ok"] = True
 
     # 6. Nettoyage conservateur des anciens binaires inutilisés (garde actif + précédent + rollback + ouverts).
@@ -580,14 +795,25 @@ done
 """
     else:
         clean_script = f"""
+if ! command -v lsof >/dev/null 2>&1; then
+  echo "SKIP_NO_LSOF"
+  exit 0
+fi
 for d in "$HOME/{INSTALL_ROOT_REL}"/*; do
   [ -d "$d" ] || continue
   name=$(basename "$d")
   skip=0
   for k in {keep_literal}; do [ "$name" = "$k" ] && skip=1; done
   [ "$skip" -eq 1 ] && continue
-  if lsof +D "$d" >/dev/null 2>&1; then
+  err_file=$(mktemp)
+  out=$(lsof -n -P +D "$d" 2>"$err_file")
+  rc=$?
+  err_txt=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+  if [ "$rc" -eq 0 ] || [ -n "$out" ]; then
     echo "KEPT_IN_USE:$name"
+  elif [ "$rc" -gt 1 ] || [ -n "$err_txt" ]; then
+    echo "KEPT_LSOF_ERROR:$name"
   else
     rm -rf "$d"
     echo "REMOVED:$name"
@@ -645,7 +871,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--macos-bin", type=Path, default=None, help="Chemin local du binaire macOS arm64")
     parser.add_argument("--agents-json", type=Path, default=None, help="Fichier agents.json local (sinon lu sur --master)")
     parser.add_argument("--master", default="cartae", help="machine_id du maître (défaut: cartae)")
-    parser.add_argument("--canary", default="sysle2", help="machine_id du worker canari (défaut: sysle2)")
+    parser.add_argument("--canary", default="ksstore", help="machine_id du worker canari (défaut: ksstore)")
+    parser.add_argument("--drain-timeout", type=int, default=10, help="Attente maximale (s) du Gate natif updates::prepare avant bascule sur le maître (défaut: 10)")
     parser.add_argument("--local-machine", default=None, help="machine_id exécuté en local sans SSH")
     parser.add_argument("--ssh-map", action="append", default=[], help="Override SSH machine_id=alias")
     parser.add_argument("--rollback-policy", choices=("auto", "null"), default="auto")
@@ -662,6 +889,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Planifier et sonder sans modifier aucun hôte")
     parser.add_argument("--json", action="store_true", help="Afficher le bilan complet au format JSON")
     args = parser.parse_args(argv)
+    args.build_name = validate_build_name(args.build_name)
 
     ssh_map = parse_ssh_map(args.ssh_map)
     local_machine = args.local_machine or detect_local_machine_id()
@@ -728,6 +956,7 @@ def main(argv: list[str] | None = None) -> int:
                     rollback_policy=args.rollback_policy,
                     dry_run=args.dry_run,
                     keep_db_backups=args.keep_db_backups,
+                    drain_timeout_secs=args.drain_timeout,
                 )
                 result["phase"] = phase
                 report["activated"].append(result)
@@ -796,11 +1025,9 @@ def main(argv: list[str] | None = None) -> int:
                         "-o",
                         "ConnectTimeout=5",
                         master_alias,
-                        "python3",
-                        "/home/moi/10.Scripts/64.bridget/scripts/incident-registry.py",
-                        "resolve-deployed",
-                        "--build-id",
-                        deployed_build_id,
+                        "bash",
+                        "-lc",
+                        f'python3 "$HOME/10.Scripts/64.bridget/scripts/incident-registry.py" resolve-deployed --build-id {shlex.quote(deployed_build_id)}',
                     ],
                     capture_output=True,
                     text=True,

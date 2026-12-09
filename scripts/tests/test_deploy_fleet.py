@@ -34,15 +34,75 @@ class DeployFleetTests(unittest.TestCase):
         )
 
     def test_filter_safe_services_never_includes_t3(self):
-        raw = ["t3", "com.bridget.t3", "com.bridget.worker.monordinateur", "core"]
+        raw = [
+            "t3",
+            "t3.service",
+            "bridget-t3",
+            "bridget-t3.service",
+            "com.bridget.t3",
+            "com.bridget.t3.agent",
+            "com.bridget.worker.monordinateur",
+            "core",
+        ]
         self.assertEqual(
             deploy_fleet.filter_safe_services(raw),
             ["com.bridget.worker.monordinateur", "core"],
         )
         self.assertEqual(
-            deploy_fleet.map_systemd_services("cartae", ["core", "worker", "mobile", "t3"]),
+            deploy_fleet.map_systemd_services("cartae", ["core", "worker", "mobile", "t3", "bridget-t3.service"]),
             ["bridget-core.service", "bridget-worker-cartae.service", "bridget-mobile.service"],
         )
+
+    def test_validate_build_name_and_service_name_block_injection(self):
+        self.assertEqual(deploy_fleet.validate_build_name("508-lot1_fix.r1"), "508-lot1_fix.r1")
+        for bad_build in [
+            "",
+            "../escape",
+            "a/b",
+            "508';.shell id;--",
+            "508$(whoami)",
+            "508;rm -rf /",
+            "a" * 65,
+            "-leading-dash",
+        ]:
+            with self.assertRaises(ValueError, msg=f"devrait rejeter {bad_build!r}"):
+                deploy_fleet.validate_build_name(bad_build)
+        for bad_svc in [
+            "worker;id",
+            "com.bridget.$(id)",
+            "../evil",
+            "svc with space",
+        ]:
+            with self.assertRaises(ValueError, msg=f"devrait rejeter service {bad_svc!r}"):
+                deploy_fleet.filter_safe_services([bad_svc])
+
+    def test_activation_script_locks_before_switch_and_supports_gate_and_rollback(self):
+        script = deploy_fleet.build_activation_script(
+            os_name="Linux",
+            remote_bin="/home/moi/.local/lib/bridget-communication/508/bin/bridget",
+            previous_bin="/home/moi/.local/lib/bridget-communication/506/bin/bridget",
+            services=["bridget-core.service"],
+            rollback_target="/home/moi/.local/lib/bridget-communication/506/bin/bridget",
+            preserve_existing_rollback=False,
+            is_master=True,
+            drain_timeout_secs=10,
+        )
+        lock_pos = script.index("fcntl.flock(")
+        switch_pos = script.index("switch_symlink(remote_bin)")
+        self.assertLess(lock_pos, switch_pos, "update-host.lock doit etre pris avant la bascule du lien")
+        self.assertIn('"updates", "prepare"', script)
+        self.assertIn('"updates", "finish"', script)
+        self.assertIn("ROLLBACK_PERFORMED:", script)
+        with self.assertRaises(ValueError):
+            deploy_fleet.build_activation_script(
+                os_name="Darwin",
+                remote_bin="/tmp/new",
+                previous_bin="/tmp/old",
+                services=["com.bridget.t3"],
+                rollback_target=None,
+                preserve_existing_rollback=False,
+                is_master=False,
+            )
 
     def test_rollback_compatible_checks_subset_of_required_formats(self):
         base = {"workspace.worktree.v1", "delegation.model_options.v1"}
@@ -52,11 +112,11 @@ class DeployFleetTests(unittest.TestCase):
         self.assertFalse(deploy_fleet.rollback_compatible(base, extended))
         self.assertFalse(deploy_fleet.rollback_compatible(set(), base))
 
-    def test_plan_rollout_order_puts_master_and_canary_first(self):
+    def test_plan_rollout_order_puts_canary_worker_before_master(self):
         machines = ["cartae", "ksstore", "macbook-m1", "monordinateur", "sysle2"]
-        canary, rest = deploy_fleet.plan_rollout_order(machines, "cartae", "sysle2")
-        self.assertEqual(canary, ["cartae", "sysle2"])
-        self.assertEqual(rest, ["ksstore", "macbook-m1", "monordinateur"])
+        canary, rest = deploy_fleet.plan_rollout_order(machines, "cartae", "ksstore")
+        self.assertEqual(canary, ["ksstore", "cartae"])
+        self.assertEqual(rest, ["macbook-m1", "monordinateur", "sysle2"])
 
     def test_canary_failure_aborts_fleet_propagation_and_reports_unreachable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -113,6 +173,8 @@ class DeployFleetTests(unittest.TestCase):
                     [
                         "--build-name",
                         "357-test-r1",
+                        "--canary",
+                        "sysle2",
                         "--linux-bin",
                         str(linux_bin),
                         "--macos-bin",
@@ -123,8 +185,8 @@ class DeployFleetTests(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 1)
-            # Le canari ayant échoué sur sysle2, ksstore et macbook-m1 ne doivent pas être sondés/touchés.
-            self.assertEqual(probed, ["cartae", "sysle2"])
+            # Le worker canari sysle2 ayant échoué en premier, ni cartae ni ksstore ni macbook-m1 ne doivent être touchés.
+            self.assertEqual(probed, ["sysle2"])
 
 
 if __name__ == "__main__":

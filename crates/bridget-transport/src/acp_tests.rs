@@ -3119,3 +3119,91 @@ fn inc_20261206_acp_third_party_quota_banner_rejected_as_usage_limit() {
         "une revue technique ne doit pas declencher un faux positif usage_limit"
     );
 }
+
+#[test]
+fn lot1_discovery_strict_allowlist_denies_unknown_kinds_and_write_payload_keys() {
+    let root = std::env::temp_dir().join(format!(
+        "bridget-acp-lot1-allowlist-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let make_req = |tool_call: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": "perm-lot1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "agy-session",
+                "toolCall": tool_call,
+                "options": [
+                    {"optionId": "allow-1", "kind": "allow_once"},
+                    {"optionId": "reject-1", "kind": "reject_once"}
+                ]
+            }
+        })
+    };
+
+    // 1) kind = "other" meme sur un fichier interne -> REFUSE
+    let other_kind = make_req(json!({
+        "toolCallId": "tc-other",
+        "kind": "other",
+        "title": "File src/lib.rs"
+    }));
+    let (reply, payload) =
+        permission_response_in_cwd(&other_kind, "deny", false, Some(&root)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+    assert!(permission_was_denied(&payload));
+
+    // 2) kind = "fetch" -> REFUSE
+    let fetch_kind = make_req(json!({
+        "toolCallId": "tc-fetch",
+        "kind": "fetch",
+        "title": "File src/lib.rs"
+    }));
+    let (reply, _) =
+        permission_response_in_cwd(&fetch_kind, "deny", false, Some(&root)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+
+    // 3) kind absent avec titre non liste-blanche -> REFUSE
+    let custom_title = make_req(json!({
+        "toolCallId": "tc-custom",
+        "title": "Apply src/lib.rs",
+        "locations": [{"path": "src/lib.rs"}]
+    }));
+    let (reply, _) =
+        permission_response_in_cwd(&custom_title, "deny", false, Some(&root)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
+
+    // 4) kind = "read" mais rawInput contient une cle d'ecriture (`file_text` / `new_content` / `body`) -> REFUSE
+    for write_key in ["file_text", "new_content", "body", "text", "old_text", "new_text"] {
+        let disguised = make_req(json!({
+            "toolCallId": format!("tc-{write_key}"),
+            "kind": "read",
+            "title": "File src/lib.rs",
+            "rawInput": {"path": "src/lib.rs", write_key: "payload"}
+        }));
+        let (reply, _) =
+            permission_response_in_cwd(&disguised, "deny", false, Some(&root)).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["optionId"], "reject-1",
+            "cle mutante {write_key} devait etre refusee en discovery"
+        );
+    }
+
+    // 5) kind = "read" propre sur fichier interne -> AUTORISE
+    let legit_read = make_req(json!({
+        "toolCallId": "tc-legit",
+        "kind": "read",
+        "title": "Read src/lib.rs",
+        "rawInput": {"path": "src/lib.rs"}
+    }));
+    let (reply, payload) =
+        permission_response_in_cwd(&legit_read, "deny", false, Some(&root)).unwrap();
+    assert_eq!(reply["result"]["outcome"]["optionId"], "allow-1");
+    assert!(!permission_was_denied(&payload));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

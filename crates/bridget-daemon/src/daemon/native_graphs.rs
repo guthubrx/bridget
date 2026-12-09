@@ -3875,6 +3875,31 @@ impl Drop for LaunchKeyGuard {
     }
 }
 
+/// Instancie `LaunchKeyGuard` AVANT `thread::Builder::spawn` afin qu'un échec
+/// de création de thread (ex. `EAGAIN` / `ENOMEM`) libère immédiatement la clé
+/// dans `graph_launching_steps` au drop de la closure au lieu de la fuir à vie.
+fn spawn_graph_launch_thread<F>(
+    state: &Arc<Mutex<DaemonState>>,
+    launch_key: String,
+    thread_name: String,
+    job: F,
+) where
+    F: FnOnce() + Send + 'static,
+{
+    let key_guard = LaunchKeyGuard {
+        state: Arc::clone(state),
+        key: launch_key.clone(),
+    };
+    if let Err(err) = thread::Builder::new().name(thread_name.clone()).spawn(move || {
+        let _key_guard = key_guard;
+        job();
+    }) {
+        warn!(
+            "échec de création du thread de lancement de graphe (thread={thread_name}, launch_key={launch_key}) : {err}"
+        );
+    }
+}
+
 /// Récupère les étapes (racines ou dépendantes) restées figées en `launching` sans
 /// clé active dans `graph_launching_steps` (ex. redémarrage du démon pendant `create_graph`
 /// ou `StepStart`) en les replaçant en `waiting_dependencies` pour reprise/adoption immédiate.
@@ -10359,13 +10384,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 upstream_commits,
                 root_origin,
             } => {
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-graph-join-{}", &step_id))
-                    .spawn(move || {
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-graph-join-{}", &step_id),
+                    move || {
                         let merged_count = upstream_commits.len();
                         let join_res = super::graph_git_train::execute_git_join(
                             &repo_cwd,
@@ -10478,13 +10501,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 launch_key,
                 input,
             } => {
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-graph-guards-{}", &step_id))
-                    .spawn(move || {
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-graph-guards-{}", &step_id),
+                    move || {
                         let report = crate::pre_verify_guards::evaluate_pre_verify_guards(
                             &input.wt_path,
                             input.base_ref.as_deref(),
@@ -10560,14 +10581,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
                 let suppress =
                     graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-graph-{}", &step_id))
-                    .spawn(move || {
-                        let launch_key = format!("{graph_id}:{step_id}:start:1");
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                let launch_key = format!("{graph_id}:{step_id}:start:1");
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-graph-{}", &step_id),
+                    move || {
                         let response = match prepare_exec_conn(&graph_snapshot, &step_id, &state_bg)
                         {
                             Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
@@ -10632,14 +10651,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-graph-gate-{}", &step_id))
-                    .spawn(move || {
-                        let launch_key = format!("{graph_id}:{step_id}:gate:t{tier}:i{iteration}");
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                let launch_key = format!("{graph_id}:{step_id}:gate:t{tier}:i{iteration}");
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-graph-gate-{}", &step_id),
+                    move || {
                         let gate_res = if let Some(ref ptid) = producer_task_id {
                             super::native_delegation::run_deterministic_gate_for_task_pub(
                                 &state_bg,
@@ -10704,13 +10721,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 let verify_req_id = delegation.request_id.clone();
                 let suppress =
                     graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-graph-verify-{}", &step_id))
-                    .spawn(move || {
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-graph-verify-{}", &step_id),
+                    move || {
                         let step_snap = &graph_snapshot.steps[idx];
                         let prod_tid = step_snap
                             .convergence_state
@@ -10987,15 +11002,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 let fallback_req_id = fallback_delegation.request_id.clone();
                 let suppress =
                     graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-graph-produce-{}", &step_id))
-                    .spawn(move || {
-                        let launch_key =
-                            format!("{graph_id}:{step_id}:produce:t{tier}:i{iteration}");
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                let launch_key = format!("{graph_id}:{step_id}:produce:t{tier}:i{iteration}");
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-graph-produce-{}", &step_id),
+                    move || {
                         let exec_tag = format!("{step_id}-produce-t{tier}-i{iteration}");
                         let mut continued: Option<(String, u32)> = None;
                         let mut fallback_response: Option<DaemonToWrapper> = None;
@@ -11212,14 +11224,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 let fallback_req_id = fallback_delegation.request_id.clone();
                 let suppress =
                     graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-map-{}-{}", &step_id, item_index))
-                    .spawn(move || {
-                        let launch_key = format!("{graph_id}:{step_id}:map:item:{item_index}");
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                let launch_key = format!("{graph_id}:{step_id}:map:item:{item_index}");
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-map-{}-{}", &step_id, item_index),
+                    move || {
                         let exec_tag = format!("{step_id}-map-{item_index}");
                         let mut continued: Option<(String, u32)> = None;
                         let mut fallback_response: Option<DaemonToWrapper> = None;
@@ -11428,15 +11438,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 let cand_prod_req_id = delegation.request_id.clone();
                 let suppress =
                     graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-esc-prod-{}-c{}", &step_id, candidate_id))
-                    .spawn(move || {
-                        let launch_key =
-                            format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:produce");
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                let launch_key = format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:produce");
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-esc-prod-{}-c{}", &step_id, candidate_id),
+                    move || {
                         let exec_tag = format!("{step_id}-esc-c{candidate_id}-prod");
                         let response =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
@@ -11586,15 +11593,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             } => {
                 let graph_id = graph_snapshot.graph_id.clone();
                 let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-esc-gate-{}-c{}", &step_id, candidate_id))
-                    .spawn(move || {
-                        let launch_key =
-                            format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:gate");
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                let launch_key = format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:gate");
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-esc-gate-{}-c{}", &step_id, candidate_id),
+                    move || {
                         let gate_res =
                             super::native_delegation::run_deterministic_gate_for_task_pub(
                                 &state_bg,
@@ -11646,15 +11650,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 let cand_verify_req_id = delegation.request_id.clone();
                 let suppress =
                     graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let _ = thread::Builder::new()
-                    .name(format!("bridget-esc-ver-{}-c{}", &step_id, candidate_id))
-                    .spawn(move || {
-                        let launch_key =
-                            format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:verify");
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                let launch_key = format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:verify");
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    format!("bridget-esc-ver-{}-c{}", &step_id, candidate_id),
+                    move || {
                         let step_snap = &graph_snapshot.steps[idx];
                         let cand_snap = step_snap
                             .convergence_state
@@ -11837,13 +11838,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 launch_key,
                 prepared,
             } => {
-                let _ = thread::Builder::new()
-                    .name("bridget-graph-land".into())
-                    .spawn(move || {
-                        let _key_guard = LaunchKeyGuard {
-                            state: Arc::clone(&state_bg),
-                            key: launch_key.clone(),
-                        };
+                spawn_graph_launch_thread(
+                    state,
+                    launch_key.clone(),
+                    "bridget-graph-land".into(),
+                    move || {
                         let now_exec = unix_timestamp();
                         let receipt = match prepared.repo_cwd_opt.as_deref() {
                             Some(repo_cwd) => {
