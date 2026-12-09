@@ -1130,6 +1130,7 @@ struct DaemonState {
     >,
     communication_project_last_diag: HashMap<String, String>,
     native_project_retries: HashMap<String, NativeProjectRetry>,
+    pending_t3_thread_bindings: HashMap<String, (u64, String)>,
     project_retry_workers: HashSet<String>,
     project_announcement_sequence: u64,
     observations: crate::observation::Observations,
@@ -5066,6 +5067,7 @@ impl DaemonState {
             communication_projects: HashMap::new(),
             communication_project_last_diag: HashMap::new(),
             native_project_retries: HashMap::new(),
+            pending_t3_thread_bindings: HashMap::new(),
             project_retry_workers: HashSet::new(),
             project_announcement_sequence: 0,
             ledger_read_permits: crate::ledger::search::ReadPermits::default(),
@@ -5239,6 +5241,7 @@ impl DaemonState {
         self.native_permission_refusals.remove(owner);
         self.t3_thread_bindings.remove(owner);
         self.t3_project_connections.remove(owner);
+        self.pending_t3_thread_bindings.remove(owner);
         native_lineage::invalidate(self);
         for watch in self
             .human_thread_watches
@@ -5308,6 +5311,7 @@ impl DaemonState {
         self.communication_projects.remove(&old_conn);
         self.communication_project_last_diag.remove(&old_conn);
         self.native_project_retries.remove(&old_conn);
+        self.pending_t3_thread_bindings.remove(&old_conn);
         self.conn_operating_systems.remove(&old_conn);
         self.auxiliary_connections.remove(&old_conn);
         self.thread_notice_versions.remove(&old_conn);
@@ -5407,6 +5411,7 @@ impl DaemonState {
             self.communication_projects.remove(&conn_id);
             self.communication_project_last_diag.remove(&conn_id);
             self.native_project_retries.remove(&conn_id);
+            self.pending_t3_thread_bindings.remove(&conn_id);
             self.conn_operating_systems.remove(&conn_id);
             self.auxiliary_connections.remove(&conn_id);
         }
@@ -7857,6 +7862,7 @@ fn handle_connection(
         st.communication_projects.remove(&conn_id);
         st.communication_project_last_diag.remove(&conn_id);
         st.native_project_retries.remove(&conn_id);
+        st.pending_t3_thread_bindings.remove(&conn_id);
         st.conn_operating_systems.remove(&conn_id);
         st.connection_roles.remove(&conn_id);
         st.late_worker_prepares.forget_connection(&conn_id);
@@ -11255,16 +11261,35 @@ struct NativeProjectRetry {
     sequence: u64,
     owner: (String, String),
     worker: String,
-    command: bridget_transport::protocol::WorkerCommandIdentity,
+    source: bridget_transport::protocol::CommunicationProjectSource,
+    command: Option<bridget_transport::protocol::WorkerCommandIdentity>,
     root: String,
     host: String,
+    worktree: Option<String>,
 }
 
 fn native_project_retry_matches(st: &DaemonState, conn: &str, fact: &NativeProjectRetry) -> bool {
+    use bridget_transport::protocol::CommunicationProjectSource;
     st.native_project_retries.get(conn) == Some(fact)
         && live_connection_identity(st, conn).as_ref() == Some(&fact.owner)
-        && native_delegation::native_communication_project_worker(st, conn, &fact.root)
-            == Some((fact.worker.clone(), fact.command.clone()))
+        && match (fact.source, &fact.command) {
+            (CommunicationProjectSource::Git, Some(command)) => {
+                native_delegation::native_communication_project_worker(st, conn, &fact.root)
+                    == Some((fact.worker.clone(), command.clone()))
+            }
+            (CommunicationProjectSource::T3, None) => {
+                !st.auxiliary_connections.contains(conn)
+                    && st
+                        .conn_hosts
+                        .get(conn)
+                        .is_some_and(|host| host == &fact.host)
+                    && st
+                        .presences
+                        .get(&fact.owner.1)
+                        .is_some_and(|p| p.transport == "t3code" && p.host == fact.host)
+            }
+            _ => false,
+        }
 }
 
 struct ProjectRetryWorker {
@@ -11320,9 +11345,9 @@ fn retry_native_projects(state: &Arc<Mutex<DaemonState>>, machine: &str) {
                     &state,
                     &conn,
                     &fact.root,
-                    bridget_transport::protocol::CommunicationProjectSource::Git,
+                    fact.source,
                     &fact.host,
-                    None,
+                    fact.worktree.as_deref(),
                     Some(&fact),
                 );
                 // Une capacité encore indisponible est commune au lot. Garder
@@ -11368,6 +11393,7 @@ fn announce_communication_project_inner(
             if !native_project_retry_matches(&st, conn_id, expected) {
                 if st.native_project_retries.get(conn_id) == Some(expected) {
                     st.native_project_retries.remove(conn_id);
+                    st.pending_t3_thread_bindings.remove(conn_id);
                 }
                 return DaemonToWrapper::Nack {
                     id: "communication-project".into(),
@@ -11376,6 +11402,7 @@ fn announce_communication_project_inner(
             }
         } else {
             st.native_project_retries.remove(conn_id);
+            st.pending_t3_thread_bindings.remove(conn_id);
         }
         let owner = live_connection_identity(&st, conn_id);
         let bare = owner.is_none()
@@ -11468,6 +11495,7 @@ fn announce_communication_project_inner(
         if !native_project_retry_matches(&st, conn_id, expected) {
             if st.native_project_retries.get(conn_id) == Some(expected) {
                 st.native_project_retries.remove(conn_id);
+                st.pending_t3_thread_bindings.remove(conn_id);
             }
             return DaemonToWrapper::Nack {
                 id: "communication-project".into(),
@@ -11499,9 +11527,10 @@ fn announce_communication_project_inner(
         && !conflicting
         && root.len() <= 4096
         && host.len() <= 255
+        && worktree.is_none_or(|w| w.len() <= 4096)
         && matches!(
             resolution_cause.as_str(),
-            "origin_worker_unavailable" | "origin_proof_busy"
+            "origin_worker_unavailable" | "origin_proof_busy" | "origin_proof_unavailable"
         )
     {
         if let (Some(owner), Some(command)) = (&owner, &native_command) {
@@ -11511,9 +11540,28 @@ fn announce_communication_project_inner(
                     sequence: announcement_sequence,
                     owner: owner.clone(),
                     worker: proof_host.clone(),
-                    command: command.clone(),
+                    source: CommunicationProjectSource::Git,
+                    command: Some(command.clone()),
                     root: root.to_owned(),
                     host: host.to_owned(),
+                    worktree: None,
+                },
+            );
+        } else if foreign
+            && source == CommunicationProjectSource::T3
+            && let Some(owner) = &owner
+        {
+            st.native_project_retries.insert(
+                conn_id.to_owned(),
+                NativeProjectRetry {
+                    sequence: announcement_sequence,
+                    owner: owner.clone(),
+                    worker: proof_host.clone(),
+                    source: CommunicationProjectSource::T3,
+                    command: None,
+                    root: root.to_owned(),
+                    host: host.to_owned(),
+                    worktree: worktree.map(str::to_owned),
                 },
             );
         }
@@ -11529,9 +11577,41 @@ fn announce_communication_project_inner(
         && source == CommunicationProjectSource::T3
     {
         st.t3_project_connections.insert(conn_id.into());
+        if let Some((pending_seq, t3_thread_id)) = st.pending_t3_thread_bindings.remove(conn_id)
+            && pending_seq == announcement_sequence
+        {
+            let agent = crate::t3code::stable_uuid(&t3_thread_id);
+            let instance = crate::t3code::stable_uuid(&format!("instance:{t3_thread_id}"));
+            let binding_valid = !st.auxiliary_connections.contains(conn_id)
+                && st
+                    .router
+                    .get_agent(&agent)
+                    .is_some_and(|route| route.connection_id == conn_id)
+                && live_connection_identity(&st, conn_id) == Some((agent.clone(), instance.clone()))
+                && st
+                    .presences
+                    .get(&instance)
+                    .is_some_and(|p| p.transport == "t3code");
+            let contradictory = st
+                .t3_thread_bindings
+                .get(conn_id)
+                .is_some_and(|prior| prior.as_deref() != Some(&t3_thread_id));
+            if binding_valid && !contradictory {
+                if let Err(code) = agent_tracking::bind_live(&mut st, &agent, &t3_thread_id) {
+                    warn!(
+                        "liaison de classement non enregistrée après reprise projet ({code}) ; la liaison de communication reste attestée"
+                    );
+                }
+                st.t3_thread_bindings
+                    .insert(conn_id.into(), Some(t3_thread_id));
+            }
+        }
     } else {
         st.t3_project_connections.remove(conn_id);
         st.t3_thread_bindings.remove(conn_id);
+        if !st.native_project_retries.contains_key(conn_id) {
+            st.pending_t3_thread_bindings.remove(conn_id);
+        }
     }
     let retry_pending = st.native_project_retries.contains_key(conn_id);
     let diag_to_log = if project.is_none() {

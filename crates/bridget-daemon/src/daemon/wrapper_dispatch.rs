@@ -1248,7 +1248,7 @@ pub(super) fn on_t3_thread_binding_fact(
     // T3 atteste aussi des identifiants opaques (mcp:…, thread:mcp:…).
     // Borne de SessionProof, filtre de contrôles commun avec lineage.
     // L'identité et le projet restent vérifiés.
-    let valid = version == bridget_transport::protocol::HUMAN_THREAD_VIEW_VERSION
+    let identity_valid = version == bridget_transport::protocol::HUMAN_THREAD_VIEW_VERSION
         && !t3_thread_id.is_empty()
         && t3_thread_id.len() <= 2048
         && !t3_thread_id
@@ -1263,13 +1263,14 @@ pub(super) fn on_t3_thread_binding_fact(
         && st
             .presences
             .get(&instance)
-            .is_some_and(|p| p.transport == "t3code")
-        && st.t3_project_connections.contains(conn_id);
+            .is_some_and(|p| p.transport == "t3code");
+    let valid = identity_valid && st.t3_project_connections.contains(conn_id);
     let contradictory = st
         .t3_thread_bindings
         .get(conn_id)
         .is_some_and(|prior| prior.as_deref() != Some(&t3_thread_id));
     let response = if valid && !contradictory {
+        st.pending_t3_thread_bindings.remove(conn_id);
         if let Err(code) = agent_tracking::bind_live(
             &mut st,
             &crate::t3code::stable_uuid(&t3_thread_id),
@@ -1283,6 +1284,18 @@ pub(super) fn on_t3_thread_binding_fact(
             .insert(conn_id.into(), Some(t3_thread_id));
         None
     } else {
+        // Si l'attestation projet T3 est simplement en attente de reconnexion du worker
+        // d'origine (ex. pendant un déploiement), mémoriser le fil pour finaliser la
+        // liaison dès la réussite du retry, tout en restant fail-closed jusque-là.
+        if identity_valid
+            && !contradictory
+            && let Some(pending) = st.native_project_retries.get(conn_id)
+            && pending.source == bridget_transport::protocol::CommunicationProjectSource::T3
+        {
+            let seq = pending.sequence;
+            st.pending_t3_thread_bindings
+                .insert(conn_id.into(), (seq, t3_thread_id));
+        }
         // Un projet pas encore attesté ne crée pas de fait ; une
         // contradiction avec un binding existant invalide ce lien.
         if st.t3_thread_bindings.contains_key(conn_id) {
