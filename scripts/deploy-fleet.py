@@ -463,7 +463,10 @@ def linux_services_with_optional_console():
 def restart_services():
     if os_name == "Linux":
         svcs = linux_services_with_optional_console()
-        cmd = ["systemctl", "--user", "restart", *svcs, "bridget-updates.service"]
+        # Un worker installé à la main (ex. ines) peut ne pas avoir d'updater.
+        if (home / ".config" / "systemd" / "user" / "bridget-updates.service").is_file():
+            svcs.append("bridget-updates.service")
+        cmd = ["systemctl", "--user", "restart", *svcs]
         res = run_cmd(cmd, timeout=45)
         if res.returncode != 0:
             raise RuntimeError(f"systemctl restart echoue: {{(res.stderr or res.stdout).strip()}}")
