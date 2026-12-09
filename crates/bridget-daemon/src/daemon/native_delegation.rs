@@ -11084,10 +11084,23 @@ fn handle_with_fact_inner_core(
             if !can_own_task(&st, &task, &owner, &instance)? {
                 return Err("task_unavailable".into());
             }
+            remote_task_context = Some(task.clone());
             if crate::agent_tracking::dormant(st.store.connection(), &task.child)
                 .map_err(|_| "tracking_storage_unavailable")?
             {
                 return Err("agent_dormant".into());
+            }
+            if !task.guarded {
+                return Err("keep_alive_not_enabled".into());
+            }
+            if task.guard_released || matches!(task.state.as_str(), "failed" | "cancelled") {
+                return Err("keep_alive_ended".into());
+            }
+            if task.state != "result_available" {
+                return Err("round_in_progress".into());
+            }
+            if !task.result_sent {
+                return Err("result_delivery_pending".into());
             }
             let current = parent_fact(&st, &owner, &instance, Some(request_id), fact.as_ref())?;
             if !continuation_parent_matches(
@@ -11100,7 +11113,6 @@ fn handle_with_fact_inner_core(
             }
             task
         };
-        remote_task_context = Some(task.clone());
         remote_dispatch_proof(state, &task).map(Some)
     })();
     let remote_proof = match remote_proof {
@@ -11237,6 +11249,41 @@ fn continuation_failure(
     code: &str,
 ) -> Value {
     let mut result = failure(code);
+    if let Some(task) = task
+        && matches!(
+            code,
+            "keep_alive_ended"
+                | "keep_alive_not_enabled"
+                | "remote_task_changed"
+                | "round_in_progress"
+                | "result_delivery_pending"
+        )
+        && let Some((owner, instance)) = live_connection_identity(st, conn)
+        && can_own_task(st, task, &owner, &instance).unwrap_or(false)
+    {
+        if !result["detail"].is_object() {
+            result["detail"] = json!({});
+        }
+        result["detail"]["task_state"] = json!(task.state);
+        if matches!(task.state.as_str(), "cancelled" | "cancelling")
+            && st.delegation_store.has_human_cancel_receipt(&task.task_id)
+        {
+            result["detail"]["cancellation_source"] = json!("human_cancel");
+        }
+        let cwd = task.effective_execution_cwd();
+        if !cwd.is_empty() {
+            result["detail"]["execution"] = json!({
+                "task_id": task.task_id,
+                "child_agent_id": task.child,
+                "machine_id": task
+                    .remote_placement
+                    .as_ref()
+                    .map(|p| p.machine_id.as_str())
+                    .unwrap_or(st.host.as_str()),
+                "execution_cwd": cwd,
+            });
+        }
+    }
     if code != "provider_quota_exhausted" {
         return result;
     }
