@@ -2159,6 +2159,38 @@ fn spec493_individual_quota_banner_is_recognized() {
 }
 
 #[test]
+fn spec511_cursor_retriable_error_banner_is_rejected_not_normal_result() {
+    let real_crash = "Je démarre la mission de capture GLB : lecture des consignes, du roadmap et des outils navigateur existants.\n\nError: RetriableError: [internal] read EADDRNOTAVAIL";
+    let detected = acp_trailing_retriable_error_banner(real_crash);
+    assert_eq!(
+        detected.as_deref(),
+        Some("Error: RetriableError: [internal] read EADDRNOTAVAIL")
+    );
+    let event = finish_turn(
+        message("m-bb75f095"),
+        real_crash.to_string(),
+        Vec::new(),
+        Ok(serde_json::json!({ "stopReason": "end_turn" })),
+    );
+    match event {
+        AcpEvent::DeliveryRejected { message_id, reason } => {
+            assert_eq!(message_id, "m-bb75f095");
+            assert!(reason.starts_with("acp_retriable_error :"), "{reason}");
+            assert!(reason.contains("EADDRNOTAVAIL"), "{reason}");
+        }
+        other => panic!("DeliveryRejected attendu, recu: {other:?}"),
+    }
+
+    // Aucun faux positif sur un compte rendu citant l'erreur ou suivi d'une conclusion.
+    assert!(acp_trailing_retriable_error_banner(
+        "J'ai vu le message « Error: RetriableError: [internal] read EADDRNOTAVAIL »."
+    ).is_none());
+    assert!(acp_trailing_retriable_error_banner(
+        "Erreur observee :\nError: RetriableError: [internal] read EADDRNOTAVAIL\nCorrectif applique et tests verts."
+    ).is_none());
+}
+
+#[test]
 fn spec489_provider_eof_reason_survives_mission_stop() {
     let script = r#"
 read initialize

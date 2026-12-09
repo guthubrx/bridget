@@ -7163,6 +7163,7 @@ fn is_recoverable_verifier_adapter_failure(err: Option<&str>) -> bool {
     };
     code.starts_with("acp_permission_denied")
         || code.starts_with("acp_empty_response")
+        || code.starts_with("acp_retriable_error")
         // Programme du fournisseur fermé seul en plein tour (souvent préfixé par
         // « livraison échouée: ») : basculer de vérificateur, garder le producteur.
         || code.contains("acp_provider_exited")

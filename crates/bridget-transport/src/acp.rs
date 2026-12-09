@@ -1381,6 +1381,48 @@ fn is_acp_quota_exhausted_banner(response: &str) -> bool {
                 || normalized.contains("rate limit")))
 }
 
+/// Detecte un bandeau terminal d'erreur reseau/interne rejouable emis dans le flux texte
+/// par un adaptateur ACP (ex. Cursor : `Error: RetriableError: [internal] read EADDRNOTAVAIL`)
+/// qui termine ensuite le tour en `stopReason="end_turn"` au lieu d'une erreur JSON-RPC.
+/// Calibre strictement sur la derniere ligne non vide, courte et hors bloc de code, pour
+/// eviter tout faux positif sur un compte rendu technique qui cite ces termes.
+fn acp_trailing_retriable_error_banner(response: &str) -> Option<String> {
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fence_count = trimmed
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    if fence_count % 2 == 1 {
+        return None;
+    }
+    let last = trimmed
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())?
+        .trim();
+    if last.is_empty()
+        || last.len() > 240
+        || last.ends_with('`')
+        || last.ends_with('"')
+        || last.ends_with('\'')
+        || last.ends_with('»')
+    {
+        return None;
+    }
+    let is_retriable = last.starts_with("Error: RetriableError:")
+        || last.starts_with("Error: ConnectError: [internal]")
+        || last.starts_with("Error: ConnectError: [unavailable]")
+        || last.starts_with("Error: ConnectError: [deadline_exceeded]")
+        || last.starts_with("Error: ConnectError: [aborted]");
+    if !is_retriable {
+        return None;
+    }
+    Some(last.to_string())
+}
+
 fn finish_turn(
     message: BridgetMessage,
     response: String,
@@ -1398,6 +1440,12 @@ fn finish_turn(
                 return AcpEvent::DeliveryRejected {
                     message_id: message.id,
                     reason: "usage_limit".to_string(),
+                };
+            }
+            if let Some(banner) = acp_trailing_retriable_error_banner(&response) {
+                return AcpEvent::DeliveryRejected {
+                    message_id: message.id,
+                    reason: format!("acp_retriable_error : {banner}"),
                 };
             }
             if response.trim().is_empty() {

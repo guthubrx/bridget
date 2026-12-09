@@ -248,6 +248,8 @@ fn is_transient_infra_error(text: &str) -> bool {
         || l.contains("ssh")
         || l.contains("connection refused")
         || l.contains("broken pipe")
+        || l.contains("acp_retriable_error")
+        || l.contains("eaddrnotavail")
 }
 
 fn normalize_project_slug(cwd_or_pid: &str) -> String {
