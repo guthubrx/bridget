@@ -5408,12 +5408,16 @@ fn admit_auto_routing_with_producer(
             }
 
             // Passe 2 : meme modele et meme moteur, autre machine saine de la flotte.
+            // Interdite si un `producer_source` impose la machine qui detient le commit amont.
             let has_machine_target = request.machine_id.is_some()
                 || request
                     .pin
                     .as_ref()
                     .is_some_and(|p| p.machine_id.is_some());
-            if !recovered_via_same_class_switch && has_model_or_engine_target && has_machine_target
+            if !recovered_via_same_class_switch
+                && producer_source.is_none()
+                && has_model_or_engine_target
+                && has_machine_target
             {
                 let mut any_machine = request.clone();
                 let mut relaxed_axes = Vec::new();
@@ -5464,12 +5468,16 @@ fn admit_auto_routing_with_producer(
                 }
                 widened.effort = None;
                 if has_soft_pin {
-                    if widened.machine_id.take().is_some()
-                        || request.pin.as_ref().is_some_and(|p| p.machine_id.is_some())
+                    if producer_source.is_none()
+                        && (widened.machine_id.take().is_some()
+                            || request.pin.as_ref().is_some_and(|p| p.machine_id.is_some()))
                     {
                         relaxed_axes.push("machine_id");
                     }
                     widened.pin = None;
+                }
+                if let Some(ps) = producer_source {
+                    widened.machine_id = Some(ps.machine_id.clone());
                 }
                 widened.tier = Some(target_class);
                 if let Some(widened_plan) = try_widened(&widened) {
