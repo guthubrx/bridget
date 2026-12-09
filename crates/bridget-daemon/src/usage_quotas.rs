@@ -1455,22 +1455,97 @@ pub(crate) fn parse_iso8601_utc(raw: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
+const USAGE_CACHE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const USAGE_CACHE_LOCK_POLL: Duration = Duration::from_millis(10);
+
 fn load_cache_from(path: &Path) -> UsageCacheFile {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return UsageCacheFile {
-            version: 1,
-            ..Default::default()
-        };
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "lecture usage-quotas impossible ({}) : {err}",
+                    path.display()
+                );
+            }
+            return UsageCacheFile {
+                version: 1,
+                ..Default::default()
+            };
+        }
     };
-    serde_json::from_str::<UsageCacheFile>(&raw).unwrap_or(UsageCacheFile {
-        version: 1,
-        ..Default::default()
-    })
+    match serde_json::from_str::<UsageCacheFile>(&raw) {
+        Ok(cache) => cache,
+        Err(err) => {
+            log::warn!(
+                "cache usage-quotas corrompu en lecture seule ({}) : {err}",
+                path.display()
+            );
+            UsageCacheFile {
+                version: 1,
+                ..Default::default()
+            }
+        }
+    }
 }
 
-fn acquire_usage_cache_lock(path: &Path) -> Option<File> {
-    let parent = path.parent()?;
-    let _ = crate::environment::ensure_private_directory(parent);
+/// Charge `usage-quotas.json` sous verrou exclusif avant une écriture :
+/// - `NotFound` : initialise un cache vide (version 1).
+/// - Erreur E/S : échoue en mode fail-closed pour ne jamais écraser un fichier illisible.
+/// - JSON invalide : met le fichier en quarantaine (`*.corrupt-<ts>`) avant de repartir
+///   sur un cache vide afin de préserver `remembered_accounts` pour diagnostic/récupération.
+fn load_cache_under_lock(path: &Path) -> Result<UsageCacheFile, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(UsageCacheFile {
+                version: 1,
+                ..Default::default()
+            });
+        }
+        Err(err) => {
+            return Err(format!(
+                "lecture usage-quotas impossible ({}) : {err}",
+                path.display()
+            ));
+        }
+    };
+    match serde_json::from_str::<UsageCacheFile>(&raw) {
+        Ok(cache) => Ok(cache),
+        Err(parse_err) => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let base_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("usage-quotas.json");
+            let corrupt_path = path.with_file_name(format!("{base_name}.corrupt-{ts}"));
+            fs::rename(path, &corrupt_path).map_err(|rename_err| {
+                format!(
+                    "usage-quotas corrompu ({parse_err}) et mise en quarantaine impossible vers {} : {rename_err}",
+                    corrupt_path.display()
+                )
+            })?;
+            log::warn!(
+                "cache usage-quotas corrompu ({}) mis en quarantaine vers {} avant réécriture : {parse_err}",
+                path.display(),
+                corrupt_path.display()
+            );
+            Ok(UsageCacheFile {
+                version: 1,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+fn acquire_usage_cache_lock_with_timeout(path: &Path, timeout: Duration) -> Result<File, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "dossier parent usage-quotas manquant".to_string())?;
+    crate::environment::ensure_private_directory(parent)?;
     let lock_path = parent.join(".usage-quotas.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -1480,10 +1555,39 @@ fn acquire_usage_cache_lock(path: &Path) -> Option<File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&lock_path)
-        .ok()?;
+        .map_err(|e| format!("ouverture verrou usage-quotas impossible : {e}"))?;
     use std::os::unix::io::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc == 0 { Some(file) } else { None }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        // SAFETY: `file` est un descripteur ouvert et vivant pendant toute la durée
+        // de l'appel ; `LOCK_EX | LOCK_NB` n'accède à aucun pointeur mémoire et ne
+        // bloque jamais indéfiniment.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        let errno = err.raw_os_error().unwrap_or(0);
+        if errno == libc::EINTR {
+            continue;
+        }
+        if errno == libc::EWOULDBLOCK || errno == libc::EAGAIN {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "verrou usage-quotas occupé au-delà de {} ms ({})",
+                    timeout.as_millis(),
+                    lock_path.display()
+                ));
+            }
+            std::thread::sleep(USAGE_CACHE_LOCK_POLL);
+            continue;
+        }
+        return Err(format!("échec flock usage-quotas : {err}"));
+    }
+}
+
+fn acquire_usage_cache_lock(path: &Path) -> Result<File, String> {
+    acquire_usage_cache_lock_with_timeout(path, USAGE_CACHE_LOCK_TIMEOUT)
 }
 
 fn entry_switched_account(dst: &CachedQuotaEntry, src: &CachedQuotaEntry) -> bool {
@@ -1631,8 +1735,8 @@ fn merge_remote_entries_into_cache_file(
     incoming: &UsageCacheFile,
     local_machine: &str,
 ) -> Result<usize, String> {
-    let _lock = acquire_usage_cache_lock(path);
-    let mut current = load_cache_from(path);
+    let _lock = acquire_usage_cache_lock(path)?;
+    let mut current = load_cache_under_lock(path)?;
     current.version = 1;
     let mut merged = 0usize;
     for (k, entry) in &incoming.entries {
@@ -1685,8 +1789,8 @@ pub(crate) fn merge_remote_entries_from_json(
 /// Sauvegarde `cache` en fusionnant d'abord toute mise a jour concurrente plus recente
 /// deja ecrite sur disque (ex. push recu d'un worker Mac pendant une sonde sur le maitre).
 fn save_cache_merging_disk(path: &Path, cache: &mut UsageCacheFile) -> Result<(), String> {
-    let _lock = acquire_usage_cache_lock(path);
-    let disk = load_cache_from(path);
+    let _lock = acquire_usage_cache_lock(path)?;
+    let disk = load_cache_under_lock(path)?;
     for (k, disk_entry) in disk.entries {
         match cache.entries.get_mut(&k) {
             None => {
@@ -2278,7 +2382,35 @@ pub(crate) fn record_passive_observation(
     let Ok(mut last_flush) = CACHE_LOCK.lock() else {
         return;
     };
-    let mut cache = load_cache_from(&path);
+    let _ = record_passive_observation_at(
+        &path,
+        &mut last_flush,
+        engine,
+        machine_id,
+        agent_type,
+        connection_id,
+        profile_dir,
+        source,
+        fact,
+        now,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_passive_observation_at(
+    path: &Path,
+    last_flush: &mut i64,
+    engine: &str,
+    machine_id: &str,
+    agent_type: &str,
+    connection_id: Option<&str>,
+    profile_dir: Option<&str>,
+    source: RateLimitSource,
+    fact: &RateLimitFact,
+    now: i64,
+) -> Result<bool, String> {
+    let _flock = acquire_usage_cache_lock(path)?;
+    let mut cache = load_cache_under_lock(path)?;
     let key = cache_entry_key(engine, machine_id, profile_dir, connection_id, agent_type);
     let entry = cache
         .entries
@@ -2384,10 +2516,11 @@ pub(crate) fn record_passive_observation(
     }
     if meaningful_change || now.saturating_sub(*last_flush) >= PASSIVE_FLUSH_MIN_INTERVAL_SECS {
         cache.version = 1;
-        if save_cache_to(&path, &cache).is_ok() {
-            *last_flush = now;
-        }
+        save_cache_to(path, &cache)?;
+        *last_flush = now;
+        return Ok(true);
     }
+    Ok(false)
 }
 
 fn cache_entry_key(
@@ -10599,6 +10732,104 @@ __BRIDGET_AGY_RC__0
             .expect("total Claude Fable");
         assert_eq!(t_global.remaining_sum, 26);
         assert_eq!(t_fable.remaining_sum, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lot1_passive_observation_merges_under_lock_and_corrupt_cache_quarantines() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-lot1-usage-lock-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("usage-quotas.json");
+        let now = 1_796_810_000_i64;
+
+        // 1) Une entree existante sur disque (ex. autre machine/processus) doit etre preservee
+        // lors d'un `record_passive_observation_at`.
+        let mut seed = UsageCacheFile {
+            version: 1,
+            ..Default::default()
+        };
+        seed.entries.insert(
+            "codex::cartae::codex-cartae".into(),
+            CachedQuotaEntry {
+                engine: "codex".into(),
+                machine_id: "cartae".into(),
+                agent_type: "codex".into(),
+                connection_id: Some("codex-cartae".into()),
+                profile_dir: None,
+                account_id: Some("acct-cartae".into()),
+                account_email: Some("moi@cartae.app".into()),
+                logged_in: Some(true),
+                plan_type: Some("pro".into()),
+                source: "probe".into(),
+                windows: BTreeMap::new(),
+                credits_balance: None,
+                credits_unlimited: false,
+                manual_resets_available: None,
+                manual_reset_expirations: Vec::new(),
+                auth_checked_at: Some(now),
+                observed_at: now,
+            },
+        );
+        save_cache_to(&path, &seed).unwrap();
+
+        let fact = RateLimitFact {
+            window: "seven_day".into(),
+            used_percent: Some(42),
+            resets_at: Some(now + 86_400),
+            status: "allowed".into(),
+            credits: None,
+        };
+        let mut last_flush = 0_i64;
+        let written = record_passive_observation_at(
+            &path,
+            &mut last_flush,
+            "claude",
+            "monordinateur",
+            "claude",
+            Some("claude-monordinateur"),
+            None,
+            RateLimitSource::ClaudeStreamJson,
+            &fact,
+            now + 5,
+        )
+        .unwrap();
+        assert!(written);
+        let reloaded = load_cache_from(&path);
+        assert!(
+            reloaded.entries.contains_key("codex::cartae::codex-cartae"),
+            "l'entree concurrente sur disque ne doit pas etre ecrasee"
+        );
+        assert!(
+            reloaded
+                .entries
+                .values()
+                .any(|e| e.engine == "claude" && e.machine_id == "monordinateur")
+        );
+
+        // 2) Un cache JSON corrompu doit etre mis en quarantaine (*.corrupt-*) au lieu d'etre efface silencieusement.
+        std::fs::write(&path, "{corrupt json").unwrap();
+        let recovered = load_cache_under_lock(&path).unwrap();
+        assert!(recovered.entries.is_empty());
+        let has_quarantine = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(has_quarantine, "le fichier corrompu devait etre mis en quarantaine");
+
+        // 3) Si le verrou est detenu par un autre descripteur, acquire_usage_cache_lock_with_timeout echoue (fail-closed).
+        let held = acquire_usage_cache_lock_with_timeout(&path, Duration::from_millis(200)).unwrap();
+        let busy = acquire_usage_cache_lock_with_timeout(&path, Duration::from_millis(60));
+        assert!(busy.is_err(), "le verrou occupe doit echouer proprement en fail-closed");
+        drop(held);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

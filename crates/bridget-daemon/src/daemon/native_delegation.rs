@@ -553,6 +553,19 @@ fn candidate_profile_dir<'a>(
     }
 }
 
+fn quota_window_is_exhausted(win: &serde_json::Value) -> bool {
+    win.get("exhausted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || win
+            .get("used_percent")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|p| p >= 100)
+}
+
+/// Fusionne fenêtre par fenêtre les quotas temps réel (`ProviderLimits`) et le cache
+/// sonde (`usage-quotas.json`) : une sonde fraîche ne couvrant qu'une fenêtre (ex. `five_hour`)
+/// ne peut jamais effacer un blocage non expiré encore valide sur une autre fenêtre (ex. `seven_day`).
 fn merge_routing_quota(
     live: Option<crate::provider_limits::Quota>,
     cached: Option<crate::provider_limits::Quota>,
@@ -562,23 +575,98 @@ fn merge_routing_quota(
         (None, Some(c)) => Some(c),
         (None, None) => None,
         (Some(l), Some(c)) => {
-            if l.launch_blocked && !c.launch_blocked {
-                if c.observed_at > l.observed_at {
-                    Some(c)
-                } else {
-                    Some(l)
+            let mut by_window: std::collections::BTreeMap<String, (i64, bool, serde_json::Value)> =
+                std::collections::BTreeMap::new();
+            let mut unnamed: Vec<serde_json::Value> = Vec::new();
+
+            let mut ingest = |windows: Vec<serde_json::Value>, src_observed_at: i64| {
+                for win in windows {
+                    let exhausted = quota_window_is_exhausted(&win);
+                    let win_observed = win
+                        .get("observed_at")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(src_observed_at);
+                    let Some(key) = win
+                        .get("window")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    else {
+                        unnamed.push(win);
+                        continue;
+                    };
+                    match by_window.get(&key) {
+                        Some((prev_at, prev_exh, _))
+                            if *prev_at > win_observed
+                                || (*prev_at == win_observed && *prev_exh && !exhausted) => {}
+                        _ => {
+                            by_window.insert(key, (win_observed, exhausted, win));
+                        }
+                    }
                 }
-            } else if c.launch_blocked && !l.launch_blocked {
-                if c.observed_at >= l.observed_at {
-                    Some(c)
-                } else {
-                    Some(l)
+            };
+
+            let l_had_windows = !l.windows.is_empty();
+            let c_had_windows = !c.windows.is_empty();
+            ingest(l.windows, l.observed_at);
+            ingest(c.windows, c.observed_at);
+
+            let mut windows: Vec<serde_json::Value> =
+                by_window.into_values().map(|(_, _, v)| v).collect();
+            windows.extend(unnamed);
+
+            let credits = match (l.credits, c.credits) {
+                (Some(lc), Some(cc)) => {
+                    if c.observed_at > l.observed_at {
+                        Some(cc)
+                    } else {
+                        Some(lc)
+                    }
                 }
-            } else if c.observed_at > l.observed_at {
-                Some(c)
-            } else {
-                Some(l)
+                (Some(lc), None) => Some(lc),
+                (None, Some(cc)) => Some(cc),
+                (None, None) => None,
+            };
+
+            let any_window_exhausted = windows.iter().any(quota_window_is_exhausted);
+            let windowless_exhausted = (!l_had_windows && l.exhausted && l.observed_at >= c.observed_at)
+                || (!c_had_windows && c.exhausted && c.observed_at >= l.observed_at);
+            let exhausted = any_window_exhausted || windowless_exhausted;
+
+            let credits_spend_reached = credits
+                .as_ref()
+                .is_some_and(|cr| cr.spend_control_reached);
+            let credits_usable = credits.as_ref().is_some_and(|cr| cr.usable());
+            let windowless_blocked = (!l_had_windows && l.launch_blocked && l.observed_at >= c.observed_at)
+                || (!c_had_windows && c.launch_blocked && c.observed_at >= l.observed_at);
+            let launch_blocked = credits_spend_reached
+                || (exhausted && !credits_usable)
+                || windowless_blocked;
+
+            let limit_reached = exhausted
+                || launch_blocked
+                || (l.limit_reached && l.observed_at >= c.observed_at)
+                || (c.limit_reached && c.observed_at >= l.observed_at);
+
+            let mut resets_at = windows
+                .iter()
+                .filter(|w| quota_window_is_exhausted(w))
+                .filter_map(|w| w.get("resets_at").and_then(|v| v.as_i64()))
+                .max();
+            if resets_at.is_none() && (exhausted || launch_blocked) {
+                resets_at = l.resets_at.max(c.resets_at);
             }
+
+            Some(crate::provider_limits::Quota {
+                windows,
+                exhausted,
+                launch_blocked,
+                credits,
+                limit_reached,
+                resets_at,
+                observed_at: l.observed_at.max(c.observed_at),
+            })
         }
     }
 }
@@ -23943,5 +24031,82 @@ mod spec326_lot1_tests {
             "gpt-oss-120b-medium",
             now + 7 * 3600
         ));
+    }
+
+    #[test]
+    fn lot1_merge_routing_quota_preserves_non_overlapping_blocked_windows() {
+        let now = 1_796_810_000_i64;
+        // Live connait un blocage 7j non expire (t = now - 60)
+        let live = crate::provider_limits::Quota {
+            windows: vec![serde_json::json!({
+                "window": "seven_day",
+                "used_percent": 100,
+                "resets_at": now + 3600,
+                "exhausted": true,
+            })],
+            exhausted: true,
+            launch_blocked: true,
+            credits: None,
+            limit_reached: true,
+            resets_at: Some(now + 3600),
+            observed_at: now - 60,
+        };
+        // Une sonde fraiche (t = now) ne couvre que la fenetre 5h (saine)
+        let cached_5h_only = crate::provider_limits::Quota {
+            windows: vec![serde_json::json!({
+                "window": "five_hour",
+                "used_percent": 12,
+                "resets_at": now + 1800,
+                "exhausted": false,
+            })],
+            exhausted: false,
+            launch_blocked: false,
+            credits: None,
+            limit_reached: false,
+            resets_at: None,
+            observed_at: now,
+        };
+        let merged = merge_routing_quota(Some(live), Some(cached_5h_only)).unwrap();
+        assert!(
+            merged.launch_blocked && merged.exhausted,
+            "une sonde 5h plus fraiche ne doit jamais effacer un blocage 7j encore actif"
+        );
+        assert_eq!(merged.windows.len(), 2);
+        assert_eq!(merged.resets_at, Some(now + 3600));
+
+        // En revanche, une sonde plus fraiche sur la MEME fenetre `seven_day` saine leve le blocage.
+        let live2 = crate::provider_limits::Quota {
+            windows: vec![serde_json::json!({
+                "window": "seven_day",
+                "used_percent": 100,
+                "resets_at": now + 3600,
+                "exhausted": true,
+            })],
+            exhausted: true,
+            launch_blocked: true,
+            credits: None,
+            limit_reached: true,
+            resets_at: Some(now + 3600),
+            observed_at: now - 60,
+        };
+        let cached_7d_healthy = crate::provider_limits::Quota {
+            windows: vec![serde_json::json!({
+                "window": "seven_day",
+                "used_percent": 15,
+                "resets_at": now + 86_400,
+                "exhausted": false,
+            })],
+            exhausted: false,
+            launch_blocked: false,
+            credits: None,
+            limit_reached: false,
+            resets_at: None,
+            observed_at: now,
+        };
+        let merged2 = merge_routing_quota(Some(live2), Some(cached_7d_healthy)).unwrap();
+        assert!(
+            !merged2.launch_blocked && !merged2.exhausted,
+            "une sonde plus fraiche sur la meme fenetre 7j saine doit lever le blocage"
+        );
     }
 }

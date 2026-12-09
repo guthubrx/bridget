@@ -743,7 +743,7 @@ export function renderSettingsView(ctx) {
       }
     } else if (activeFleetSub === "automanaged") {
       const auto = data.automanaged || {};
-      const cfg = auto.config || { cli_updates: true, model_sync: true, interval_secs: 21600 };
+      const cfg = auto.config || { cli_updates: false, model_sync: true, interval_secs: 21600 };
       const st = auto.state || {};
       const freqOpts = [[1800, "Toutes les 30 minutes"], [3600, "Toutes les heures"], [21600, "Toutes les 6 heures (recommandé)"], [43200, "Toutes les 12 heures"], [86400, "Une fois par jour"]];
       if (!freqOpts.some(([v]) => v === cfg.interval_secs)) freqOpts.push([cfg.interval_secs, `${Math.round(cfg.interval_secs / 60)} minutes (actuel)`]);

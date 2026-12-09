@@ -723,6 +723,49 @@ pub fn push_to_channel(
     Ok(())
 }
 
+/// Dépose un item et prépare son résumé de notification sans lancer de sous-processus
+/// sous verrou SQLite / DaemonState.
+pub fn prepare_deposit_notification(
+    conn: &Connection,
+    request: DepositRequest<'_>,
+    channel_enabled: bool,
+) -> rusqlite::Result<Result<(Deposited, Option<ChannelSummary>), HumanInboxRefusal>> {
+    let outcome = deposit(conn, request)?;
+    match outcome {
+        Ok(deposited) => {
+            let summary = if deposited.created
+                && channel_enabled
+                && let Some(item) = get(conn, &deposited.item_id)?
+            {
+                let count = open_count(conn)?;
+                Some(channel_summary(&item, count, false))
+            } else {
+                None
+            };
+            Ok(Ok((deposited, summary)))
+        }
+        Err(refusal) => Ok(Err(refusal)),
+    }
+}
+
+/// Consigne le résultat d'une poussée externe après exécution hors verrou global.
+pub fn finish_deposit_notification(
+    conn: &Connection,
+    item_id: &str,
+    now: i64,
+    result: Result<(), String>,
+) -> rusqlite::Result<()> {
+    record_notify_attempt(
+        conn,
+        item_id,
+        &NotifyAttempt {
+            at: now,
+            ok: result.is_ok(),
+            error: result.err(),
+        },
+    )
+}
+
 /// Dépose puis pousse vers le canal si un item a été créé ; l'échec de la
 /// poussée est consigné et jamais propagé.
 pub fn deposit_and_notify(
@@ -730,25 +773,56 @@ pub fn deposit_and_notify(
     request: DepositRequest<'_>,
     channel: Option<&HumanChannelConfig>,
 ) -> rusqlite::Result<Result<Deposited, HumanInboxRefusal>> {
-    let outcome = deposit(conn, request.clone())?;
-    if let Ok(deposited) = &outcome
-        && deposited.created
-        && let Some(config) = channel
-        && let Some(item) = get(conn, &deposited.item_id)?
-    {
-        let count = open_count(conn)?;
-        let result = push_to_channel(config, &channel_summary(&item, count, false));
-        record_notify_attempt(
-            conn,
-            &deposited.item_id,
-            &NotifyAttempt {
-                at: request.now,
-                ok: result.is_ok(),
-                error: result.err(),
-            },
-        )?;
+    let now = request.now;
+    match prepare_deposit_notification(conn, request, channel.is_some())? {
+        Ok((deposited, summary)) => {
+            if let (Some(config), Some(summary)) = (channel, summary) {
+                let result = push_to_channel(config, &summary);
+                finish_deposit_notification(conn, &deposited.item_id, now, result)?;
+            }
+            Ok(Ok(deposited))
+        }
+        Err(refusal) => Ok(Err(refusal)),
     }
-    Ok(outcome)
+}
+
+/// Prépare les rappels échus sans exécuter de sous-processus sous verrou global.
+pub fn prepare_due_reminders(
+    conn: &Connection,
+    config: &HumanChannelConfig,
+    now: i64,
+) -> rusqlite::Result<Vec<(String, ChannelSummary)>> {
+    let due = due_for_reminder(conn, now, config.reminder_after_secs)?;
+    if due.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = open_count(conn)?;
+    Ok(due
+        .into_iter()
+        .map(|item| {
+            let summary = channel_summary(&item, count, true);
+            (item.id, summary)
+        })
+        .collect())
+}
+
+/// Consigne le résultat d'un rappel poussé hors verrou global et marque l'item rappelé.
+pub fn finish_reminder_notification(
+    conn: &Connection,
+    item_id: &str,
+    now: i64,
+    result: Result<(), String>,
+) -> rusqlite::Result<()> {
+    record_notify_attempt(
+        conn,
+        item_id,
+        &NotifyAttempt {
+            at: now,
+            ok: result.is_ok(),
+            error: result.err(),
+        },
+    )?;
+    mark_reminded(conn, item_id, now)
 }
 
 /// Rappel des items ouverts depuis trop longtemps. Rend le nombre d'items
@@ -761,21 +835,11 @@ pub fn remind_overdue(
     let Some(config) = channel else {
         return Ok(0);
     };
-    let due = due_for_reminder(conn, now, config.reminder_after_secs)?;
-    let count = open_count(conn)?;
+    let prepared = prepare_due_reminders(conn, config, now)?;
     let mut reminded = 0;
-    for item in due {
-        let result = push_to_channel(config, &channel_summary(&item, count, true));
-        record_notify_attempt(
-            conn,
-            &item.id,
-            &NotifyAttempt {
-                at: now,
-                ok: result.is_ok(),
-                error: result.err(),
-            },
-        )?;
-        mark_reminded(conn, &item.id, now)?;
+    for (item_id, summary) in prepared {
+        let result = push_to_channel(config, &summary);
+        finish_reminder_notification(conn, &item_id, now, result)?;
         reminded += 1;
     }
     Ok(reminded)

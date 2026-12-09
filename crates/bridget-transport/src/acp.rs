@@ -2715,17 +2715,27 @@ fn is_discovery_allowed_workspace_read(value: &Value, session_cwd: Option<&Path>
         return false;
     };
     let kind = tool_call.get("kind").and_then(Value::as_str);
-    if matches!(
-        kind,
-        Some("edit" | "delete" | "write" | "execute" | "move")
-    ) {
-        return false;
-    }
     let title = tool_call
         .get("title")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
+    // Liste blanche stricte (Opus D1) : en posture `discovery`, seuls les appels explicitement
+    // typés en lecture/recherche (`read` / `search`), ou sans `kind` avec un titre de lecture
+    // de fichier non ambigu (`File ...` / `Read ...` / `View ...` / `Search ...` / `List ...`),
+    // peuvent être autorisés. Tout autre `kind` (`other`, `fetch`, `execute`, `edit`, etc.)
+    // est refusé par défaut (les outils MCP Bridget en lecture seule passent par leur propre
+    // liste blanche dédiée `is_discovery_allowed_bridget_mcp_tool`).
+    let kind_allowed = match kind {
+        Some("read" | "search") => true,
+        Some(_) => false,
+        None => ["File ", "Read ", "View ", "Search ", "List "]
+            .iter()
+            .any(|prefix| title.starts_with(prefix)),
+    };
+    if !kind_allowed {
+        return false;
+    }
     if [
         "Run ", "Edit ", "Write ", "Delete ", "Remove ", "Bash", "Shell", "Command",
     ]
@@ -2746,10 +2756,25 @@ fn is_discovery_allowed_workspace_read(value: &Value, session_cwd: Option<&Path>
             "new_string",
             "old_str",
             "old_string",
+            "old_text",
+            "new_text",
+            "file_text",
+            "text",
+            "new_content",
+            "body",
+            "data",
             "edits",
             "patch",
             "diff",
             "TargetContent",
+            "overwrite",
+            "append",
+            "create",
+            "delete",
+            "remove",
+            "rename",
+            "destination",
+            "dst",
         ];
         if MUTATING_KEYS.iter().any(|key| input_obj.contains_key(*key)) {
             return false;

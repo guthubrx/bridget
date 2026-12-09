@@ -34,7 +34,10 @@ fn default_interval() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AutomanagedConfig {
-    #[serde(default = "default_true")]
+    /// Désactivé par défaut (lot 1) : les mises à jour automatiques de CLI externes
+    /// (`claude update`, `npm install -g`, etc.) changent les protocoles à chaud et
+    /// doivent être activées explicitement via `bridget automanaged set cli-updates on`.
+    #[serde(default)]
     pub cli_updates: bool,
     #[serde(default = "default_true")]
     pub model_sync: bool,
@@ -45,7 +48,7 @@ pub(crate) struct AutomanagedConfig {
 impl Default for AutomanagedConfig {
     fn default() -> Self {
         Self {
-            cli_updates: true,
+            cli_updates: false,
             model_sync: true,
             interval_secs: DEFAULT_INTERVAL_SECS,
         }
@@ -84,6 +87,11 @@ pub(crate) struct AutomanagedState {
     pub cli_results: Vec<CliUpdateOutcome>,
     #[serde(default)]
     pub model_results: Vec<RegistryModelSyncOutcome>,
+    /// Compteur d'absences consécutives par `<connection_id>::<model>` avant élagage
+    /// effectif (exige `>= 2` sondes saines consécutives pour éviter un retrait sur
+    /// sonde partielle ou dégradée).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub missing_model_strikes: BTreeMap<String, u32>,
     pub last_error: Option<String>,
 }
 
@@ -472,14 +480,33 @@ pub(crate) fn merge_discovered_models_into_registry_value(
     added_by_conn
 }
 
+/// Nombre de sondes saines consécutives où un modèle doit être absent avant d'être
+/// retiré du catalogue `routing_policy.model_catalog`.
+const RETIRED_MODEL_MIN_CONSECUTIVE_MISSES: u32 = 2;
+
 /// Retire du catalogue (`routing_policy.model_catalog.<cid>`) les modèles qui ne sont plus
-/// annoncés par une sonde live saine (`>= 2` modèles éligibles découverts pour cette connexion),
-/// puis nettoie `agents.<agent_type>.capabilities.models` pour les modèles qui ne sont plus
-/// référencés par aucune connexion utilisant cet `agent_type`.
+/// annoncés par une sonde live saine, en un seul passage (utilitaire direct/tests).
 pub(crate) fn prune_retired_models_in_registry_value(
     value: &mut Value,
     discovered_by_connection: &BTreeMap<String, Vec<DiscoveredModel>>,
 ) -> BTreeMap<String, Vec<String>> {
+    let mut strikes = BTreeMap::new();
+    prune_retired_models_with_strikes(value, discovered_by_connection, "", &mut strikes, 1)
+}
+
+/// Retire du catalogue (`routing_policy.model_catalog.<cid>`) les modèles absents pendant
+/// au moins `min_consecutive_misses` sondes live saines consécutives (`>= 3` modèles éligibles
+/// découverts, ou `>= 2` lorsque le catalogue déclaré contient au plus 3 entrées),
+/// puis nettoie `agents.<agent_type>.capabilities.models` pour les modèles qui ne sont plus
+/// référencés par aucune connexion utilisant cet `agent_type`.
+pub(crate) fn prune_retired_models_with_strikes(
+    value: &mut Value,
+    discovered_by_connection: &BTreeMap<String, Vec<DiscoveredModel>>,
+    registry_scope: &str,
+    missing_strikes: &mut BTreeMap<String, u32>,
+    min_consecutive_misses: u32,
+) -> BTreeMap<String, Vec<String>> {
+    let required_misses = min_consecutive_misses.max(1);
     let mut removed_by_conn: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let Some(connections) = value
         .pointer("/routing_policy/connections")
@@ -518,11 +545,7 @@ pub(crate) fn prune_retired_models_in_registry_value(
             .filter(|item| is_automanaged_model_eligible(engine, &item.model))
             .map(|item| item.model.clone())
             .collect();
-        // Ne jamais purger sur une sonde vide ou dégradée (< 2 modèles).
-        if live_models.len() < 2 {
-            continue;
-        }
-        if engine == "cursor" {
+        if engine == "cursor" && !live_models.is_empty() {
             live_models.insert("auto".to_string());
         }
 
@@ -532,16 +555,37 @@ pub(crate) fn prune_retired_models_in_registry_value(
         else {
             continue;
         };
+        let declared_len = catalog.len();
+        // Ne jamais purger sur une sonde vide ou tronquée : exiger >= 3 modèles live
+        // pour les catalogues fournis, ou >= 2 pour les petits catalogues (<= 3 entrées).
+        let min_healthy_live = if declared_len <= 3 { 2 } else { 3 };
+        if live_models.len() < min_healthy_live {
+            continue;
+        }
+
         let mut removed_here = Vec::new();
         catalog.retain(|entry| {
             let Some(m) = entry.get("model").and_then(Value::as_str) else {
                 return true;
             };
+            let strike_key = if registry_scope.is_empty() {
+                format!("{cid}::{m}")
+            } else {
+                format!("{registry_scope}::{cid}::{m}")
+            };
             if live_models.contains(m) {
+                missing_strikes.remove(&strike_key);
                 true
             } else {
-                removed_here.push(m.to_string());
-                false
+                let count = missing_strikes.entry(strike_key.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+                if *count >= required_misses {
+                    missing_strikes.remove(&strike_key);
+                    removed_here.push(m.to_string());
+                    false
+                } else {
+                    true
+                }
             }
         });
         if !removed_here.is_empty() {
@@ -1038,6 +1082,7 @@ fn sync_one_registry(
     reg_path: &Path,
     discovered: &BTreeMap<String, Vec<DiscoveredModel>>,
     dry_run: bool,
+    missing_strikes: &mut BTreeMap<String, u32>,
 ) -> RegistryModelSyncOutcome {
     let path_str = reg_path.to_string_lossy().into_owned();
     let Some(parent) = reg_path.parent() else {
@@ -1110,7 +1155,13 @@ fn sync_one_registry(
         }
     };
     let added = merge_discovered_models_into_registry_value(&mut value, discovered);
-    let removed = prune_retired_models_in_registry_value(&mut value, discovered);
+    let removed = prune_retired_models_with_strikes(
+        &mut value,
+        discovered,
+        &path_str,
+        missing_strikes,
+        RETIRED_MODEL_MIN_CONSECUTIVE_MISSES,
+    );
     let total_added: usize = added.values().map(Vec::len).sum();
     let total_removed: usize = removed.values().map(Vec::len).sum();
     if total_added == 0 && total_removed == 0 {
@@ -1381,10 +1432,14 @@ pub(crate) fn execute_sync(
     }
     if run_models {
         let discovered = collect_discovered_models(&registries);
+        let mut strikes = state.missing_model_strikes.clone();
         state.model_results = registries
             .iter()
-            .map(|p| sync_one_registry(p, &discovered, dry_run))
+            .map(|p| sync_one_registry(p, &discovered, dry_run, &mut strikes))
             .collect();
+        if !dry_run {
+            state.missing_model_strikes = strikes;
+        }
         state.last_model_sync_at = Some(now);
         if let Some(failed) = state.model_results.iter().find(|r| {
             !matches!(r.status.as_str(), "updated" | "up_to_date" | "dry_run")
@@ -1644,7 +1699,7 @@ mod tests {
     #[test]
     fn spec309_automanaged_defaults_enabled_and_additive_model_merge_preserves_existing() {
         let cfg = AutomanagedConfig::default();
-        assert!(cfg.cli_updates);
+        assert!(!cfg.cli_updates);
         assert!(cfg.model_sync);
         assert_eq!(cfg.interval_secs, DEFAULT_INTERVAL_SECS);
 
@@ -2062,5 +2117,77 @@ mod tests {
                 .is_none()
         );
         assert_eq!(reg["routing_policy"]["revision"], json!(21));
+    }
+
+    #[test]
+    fn lot1_prune_retired_models_requires_two_consecutive_healthy_probes() {
+        let mut reg = json!({
+            "agents": {
+                "antigravity": {
+                    "command": "/usr/local/bin/agy",
+                    "args": ["acp"],
+                    "protocol": "acp",
+                    "capabilities": {
+                        "models": {
+                            "gemini-4-carbon-high": {},
+                            "gemini-4-neon-high": {},
+                            "gemini-4-flash": {},
+                            "gpt-oss-120b-medium": {}
+                        }
+                    }
+                }
+            },
+            "routing_policy": {
+                "version": 2,
+                "revision": 30,
+                "enabled": true,
+                "connections": [
+                    {"connection_id": "antigravity-ksstore", "machine_id": "ksstore", "engine": "antigravity", "agent_type": "antigravity", "enabled": true}
+                ],
+                "model_catalog": {
+                    "antigravity-ksstore": [
+                        {"model": "gemini-4-carbon-high", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": 100},
+                        {"model": "gemini-4-neon-high", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": 100},
+                        {"model": "gemini-4-flash", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": 100},
+                        {"model": "gpt-oss-120b-medium", "supported_efforts": [], "default_effort": null, "provenance": "declared", "observed_at": 100}
+                    ]
+                }
+            }
+        });
+        let mut strikes = BTreeMap::new();
+        let mut degraded = BTreeMap::new();
+        degraded.insert(
+            "antigravity-ksstore".to_string(),
+            vec![
+                DiscoveredModel { model: "gemini-4-carbon-high".into(), supported_efforts: vec![], default_effort: None },
+                DiscoveredModel { model: "gemini-4-neon-high".into(), supported_efforts: vec![], default_effort: None },
+            ],
+        );
+        // Sonde degradee (< 3 modeles sur un catalogue de 4) -> aucun strike, aucun retrait.
+        let r0 = prune_retired_models_with_strikes(&mut reg, &degraded, "reg-a", &mut strikes, 2);
+        assert!(r0.is_empty());
+        assert!(strikes.is_empty());
+
+        let mut healthy = BTreeMap::new();
+        healthy.insert(
+            "antigravity-ksstore".to_string(),
+            vec![
+                DiscoveredModel { model: "gemini-4-carbon-high".into(), supported_efforts: vec![], default_effort: None },
+                DiscoveredModel { model: "gemini-4-neon-high".into(), supported_efforts: vec![], default_effort: None },
+                DiscoveredModel { model: "gemini-4-flash".into(), supported_efforts: vec![], default_effort: None },
+            ],
+        );
+        // 1ere sonde saine sans gpt-oss-120b-medium -> strike = 1, pas encore retire.
+        let r1 = prune_retired_models_with_strikes(&mut reg, &healthy, "reg-a", &mut strikes, 2);
+        assert!(r1.is_empty());
+        assert_eq!(strikes.get("reg-a::antigravity-ksstore::gpt-oss-120b-medium"), Some(&1));
+
+        // 2eme sonde saine consecutive -> retrait effectif et nettoyage du strike.
+        let r2 = prune_retired_models_with_strikes(&mut reg, &healthy, "reg-a", &mut strikes, 2);
+        assert_eq!(
+            r2.get("antigravity-ksstore"),
+            Some(&vec!["gpt-oss-120b-medium".to_string()])
+        );
+        assert!(!strikes.contains_key("reg-a::antigravity-ksstore::gpt-oss-120b-medium"));
     }
 }

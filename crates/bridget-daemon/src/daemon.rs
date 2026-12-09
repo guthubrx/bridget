@@ -5293,6 +5293,39 @@ impl DaemonState {
         }
     }
 
+    /// Nettoie de façon exhaustive toutes les tables indexées par `conn_id` en un point
+    /// unique (évite toute divergence entre fin de connexion, reprise de fantôme et purge).
+    fn forget_connection(&mut self, conn_id: &str) {
+        self.revoke_identity_authorizations(conn_id);
+        self.conn_instances.remove(conn_id);
+        self.conn_names.remove(conn_id);
+        self.conn_hosts.remove(conn_id);
+        self.communication_projects.remove(conn_id);
+        self.communication_project_last_diag.remove(conn_id);
+        self.native_project_retries.remove(conn_id);
+        self.pending_t3_thread_bindings.remove(conn_id);
+        self.conn_operating_systems.remove(conn_id);
+        self.auxiliary_connections.remove(conn_id);
+        self.thread_notice_versions.remove(conn_id);
+        self.connection_roles.remove(conn_id);
+        self.late_worker_prepares.forget_connection(conn_id);
+        self.worker_probe_connections.remove(conn_id);
+        self.terminal_sessions.remove(conn_id);
+        self.client_negotiations.remove(conn_id);
+        self.loop_control_connections.remove(conn_id);
+        self.human_thread_watches.remove(conn_id);
+        self.lineage_watches.remove(conn_id);
+        if let Some(journal) = self.lineage_journals.remove(conn_id)
+            && let Some(socket) = journal.shutdown
+        {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        self.service_negotiations.remove(conn_id);
+        self.peer_uids.remove(conn_id);
+        self.coordination_subscriptions.remove(conn_id);
+        self.pending_post_response_controls.remove(conn_id);
+    }
+
     /// Libère un nom tenu par un fantôme. Retourne `false` si le nom est libre,
     /// live, ou tenu par une connexion sans instance (hors cas fantôme).
     fn reclaim_phantom_name(&mut self, name: &str) -> bool {
@@ -5304,17 +5337,7 @@ impl DaemonState {
             return false;
         }
         self.router.unregister_by_conn(&old_conn);
-        self.revoke_identity_authorizations(&old_conn);
-        self.conn_instances.remove(&old_conn);
-        self.conn_names.remove(&old_conn);
-        self.conn_hosts.remove(&old_conn);
-        self.communication_projects.remove(&old_conn);
-        self.communication_project_last_diag.remove(&old_conn);
-        self.native_project_retries.remove(&old_conn);
-        self.pending_t3_thread_bindings.remove(&old_conn);
-        self.conn_operating_systems.remove(&old_conn);
-        self.auxiliary_connections.remove(&old_conn);
-        self.thread_notice_versions.remove(&old_conn);
+        self.forget_connection(&old_conn);
         true
     }
 
@@ -5404,16 +5427,7 @@ impl DaemonState {
             .collect();
         for conn_id in dangling {
             self.router.unregister_by_conn(&conn_id);
-            self.revoke_identity_authorizations(&conn_id);
-            self.conn_instances.remove(&conn_id);
-            self.conn_names.remove(&conn_id);
-            self.conn_hosts.remove(&conn_id);
-            self.communication_projects.remove(&conn_id);
-            self.communication_project_last_diag.remove(&conn_id);
-            self.native_project_retries.remove(&conn_id);
-            self.pending_t3_thread_bindings.remove(&conn_id);
-            self.conn_operating_systems.remove(&conn_id);
-            self.auxiliary_connections.remove(&conn_id);
+            self.forget_connection(&conn_id);
         }
     }
 
@@ -7405,24 +7419,51 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
             if sleep_until_shutdown(Duration::from_secs(3600)) {
                 return;
             }
-            let st = st_purge.lock().recover_poison();
-            // SPEC-087 T031 : rappel des items de boîte ouverts depuis trop
-            // longtemps, seule décision « de ronde » admise par la spec.
-            match crate::human_inbox::remind_overdue(
-                st.store.connection(),
-                human_channel_config().as_ref(),
-                unix_now_secs(),
-            ) {
-                Ok(0) => {}
-                Ok(count) => {
-                    info!("boîte humaine: {count} rappel(s) poussé(s) sur le canal externe")
+            let channel = human_channel_config();
+            let now = unix_now_secs();
+            let due_reminders = {
+                let st = st_purge.lock().recover_poison();
+                let prepared = if let Some(ref cfg) = channel {
+                    match crate::human_inbox::prepare_due_reminders(st.store.connection(), cfg, now)
+                    {
+                        Ok(items) => items,
+                        Err(error) => {
+                            warn!("boîte humaine: lecture des rappels impossible: {error}");
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                if let Ok(n) = st.store.purge_older_than_days(retention)
+                    && n > 0
+                {
+                    info!("purge périodique: {} messages supprimés", n);
                 }
-                Err(error) => warn!("boîte humaine: rappel impossible: {error}"),
-            }
-            if let Ok(n) = st.store.purge_older_than_days(retention)
-                && n > 0
+                prepared
+            };
+            // Aucun verrou global DaemonState pendant les appels de canal externe.
+            if let Some(ref cfg) = channel
+                && !due_reminders.is_empty()
             {
-                info!("purge périodique: {} messages supprimés", n);
+                let mut pushed = 0usize;
+                for (item_id, summary) in due_reminders {
+                    let result = crate::human_inbox::push_to_channel(cfg, &summary);
+                    let st = st_purge.lock().recover_poison();
+                    if let Err(error) = crate::human_inbox::finish_reminder_notification(
+                        st.store.connection(),
+                        &item_id,
+                        now,
+                        result,
+                    ) {
+                        warn!("boîte humaine: enregistrement du rappel impossible: {error}");
+                    } else {
+                        pushed += 1;
+                    }
+                }
+                if pushed > 0 {
+                    info!("boîte humaine: {pushed} rappel(s) poussé(s) sur le canal externe");
+                }
             }
         }
     });
@@ -7854,33 +7895,8 @@ fn handle_connection(
                 .observation_owner_presence(&route.agent_id, false, unix_now_secs());
         }
         st.mark_unreachable(&conn_id);
-        st.conn_names.remove(&conn_id);
-        st.observation_sequences.remove(&conn_id);
-        st.runtime_catalogue_connections.remove(&conn_id);
-        st.observations.remove_source(&conn_id, Instant::now());
-        st.conn_hosts.remove(&conn_id);
-        st.communication_projects.remove(&conn_id);
-        st.communication_project_last_diag.remove(&conn_id);
-        st.native_project_retries.remove(&conn_id);
-        st.pending_t3_thread_bindings.remove(&conn_id);
-        st.conn_operating_systems.remove(&conn_id);
-        st.connection_roles.remove(&conn_id);
-        st.late_worker_prepares.forget_connection(&conn_id);
         remote_worker_disconnected(&mut st, &conn_id);
-        st.worker_probe_connections.remove(&conn_id);
-        st.terminal_sessions.remove(&conn_id);
-        st.client_negotiations.remove(&conn_id);
-        st.loop_control_connections.remove(&conn_id);
-        st.human_thread_watches.remove(&conn_id);
-        st.lineage_watches.remove(&conn_id);
-        if let Some(journal) = st.lineage_journals.remove(&conn_id)
-            && let Some(socket) = journal.shutdown
-        {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
-        st.service_negotiations.remove(&conn_id);
-        st.peer_uids.remove(&conn_id);
-        st.coordination_subscriptions.remove(&conn_id);
+        st.forget_connection(&conn_id);
         let _ = st.store.release_guichet_claims(&conn_id);
         (writer_opt, removed, controls, views)
     };
@@ -14801,8 +14817,12 @@ fn daemon_deposit_human_inbox(
         producer: bridget_transport::protocol::HumanInboxProducer::Daemon,
         now,
     };
-    match crate::human_inbox::deposit_and_notify(st.store.connection(), request, channel.as_ref()) {
-        Ok(Ok(deposited)) => {
+    match crate::human_inbox::prepare_deposit_notification(
+        st.store.connection(),
+        request,
+        channel.is_some(),
+    ) {
+        Ok(Ok((deposited, summary))) => {
             if deposited.created {
                 if let Some(notifier) = &st.mobile_notifier {
                     notifier.changed();
@@ -14812,6 +14832,31 @@ fn daemon_deposit_human_inbox(
                     deposited.item_id,
                     kind.as_sql()
                 );
+            }
+            // Exécuter le sous-processus canal externe hors du verrou global DaemonState.
+            if let (Some(config), Some(summary)) = (channel, summary) {
+                let db_path = st.db_path.clone();
+                let item_id = deposited.item_id.clone();
+                let _ = thread::Builder::new()
+                    .name("bridget-human-notify".into())
+                    .spawn(move || {
+                        let result = crate::human_inbox::push_to_channel(&config, &summary);
+                        match Store::open(&db_path) {
+                            Ok(store) => {
+                                if let Err(error) = crate::human_inbox::finish_deposit_notification(
+                                    store.connection(),
+                                    &item_id,
+                                    now,
+                                    result,
+                                ) {
+                                    warn!("boîte humaine: suivi de notification non enregistré: {error}");
+                                }
+                            }
+                            Err(error) => {
+                                warn!("boîte humaine: base indisponible pour consigner la notification: {error}");
+                            }
+                        }
+                    });
             }
             Ok(deposited)
         }
@@ -15130,18 +15175,39 @@ fn handle_human_inbox_deposit(
         };
     }
     let channel = human_channel_config();
-    let st = state.lock().recover_poison();
-    let request = crate::human_inbox::DepositRequest {
-        dedup_key,
-        kind,
-        subject,
-        context,
-        options,
-        producer: bridget_transport::protocol::HumanInboxProducer::Guichet,
-        now: unix_now_secs(),
+    let now = unix_now_secs();
+    let outcome = {
+        let st = state.lock().recover_poison();
+        let request = crate::human_inbox::DepositRequest {
+            dedup_key,
+            kind,
+            subject,
+            context,
+            options,
+            producer: bridget_transport::protocol::HumanInboxProducer::Guichet,
+            now,
+        };
+        crate::human_inbox::prepare_deposit_notification(
+            st.store.connection(),
+            request,
+            channel.is_some(),
+        )
     };
-    match crate::human_inbox::deposit_and_notify(st.store.connection(), request, channel.as_ref()) {
-        Ok(Ok(deposited)) => {
+    match outcome {
+        Ok(Ok((deposited, summary))) => {
+            if let (Some(config), Some(summary)) = (channel.as_ref(), summary) {
+                // Sous-processus externe exécuté strictement hors du verrou global DaemonState.
+                let result = crate::human_inbox::push_to_channel(config, &summary);
+                let st = state.lock().recover_poison();
+                if let Err(error) = crate::human_inbox::finish_deposit_notification(
+                    st.store.connection(),
+                    &deposited.item_id,
+                    now,
+                    result,
+                ) {
+                    warn!("boîte humaine: suivi de notification non enregistré: {error}");
+                }
+            }
             if deposited.created {
                 info!(
                     "boîte humaine: item {} déposé par le service compagnon ({})",
@@ -20518,4 +20584,36 @@ fn spec472_hot_reload_grace_sessions_accepts_matching_auxiliary_and_rejects_mism
     ));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lot1_forget_connection_clears_all_per_connection_tables() {
+    let label = format!("lot1-fc-{}", &uuid::Uuid::new_v4().to_string()[..4]);
+    let (mut st, cfg) = presence_tests::state_with_registered_agent(&label);
+    let cid = "conn-lot1-test";
+    st.conn_instances.insert(cid.into(), "inst-1".into());
+    st.conn_names.insert(cid.into(), "agent-1".into());
+    st.conn_hosts.insert(cid.into(), "host-1".into());
+    st.conn_operating_systems.insert(cid.into(), "darwin".into());
+    st.auxiliary_connections.insert(cid.into());
+    st.worker_probe_connections.insert(cid.into());
+    st.terminal_sessions.insert(cid.into());
+    st.peer_uids.insert(cid.into(), 501);
+    st.communication_project_last_diag.insert(cid.into(), "diag".into());
+    st.thread_notice_versions.insert(cid.into(), 2);
+
+    st.forget_connection(cid);
+
+    assert!(!st.conn_instances.contains_key(cid));
+    assert!(!st.conn_names.contains_key(cid));
+    assert!(!st.conn_hosts.contains_key(cid));
+    assert!(!st.conn_operating_systems.contains_key(cid));
+    assert!(!st.auxiliary_connections.contains(cid));
+    assert!(!st.worker_probe_connections.contains(cid));
+    assert!(!st.terminal_sessions.contains(cid));
+    assert!(!st.peer_uids.contains_key(cid));
+    assert!(!st.communication_project_last_diag.contains_key(cid));
+    assert!(!st.thread_notice_versions.contains_key(cid));
+
+    let _ = std::fs::remove_file(cfg.db_path);
 }

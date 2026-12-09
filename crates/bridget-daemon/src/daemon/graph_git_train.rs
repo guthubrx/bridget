@@ -14,6 +14,7 @@ use bridget_transport::protocol::GraphLandPolicy;
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -162,13 +163,21 @@ impl AdvisoryFlockGuard {
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(lock_path)
             .map_err(|e| format!("ouverture verrou '{}' impossible : {e}", lock_path.display()))?;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
+            // SAFETY: `file` est un descripteur ouvert et vivant ; `LOCK_EX | LOCK_NB`
+            // ne dereference aucun pointeur et ne bloque jamais indefiniment.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
                 return Ok(Self { file });
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
             }
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -183,6 +192,8 @@ impl AdvisoryFlockGuard {
 
 impl Drop for AdvisoryFlockGuard {
     fn drop(&mut self) {
+        // SAFETY: `self.file` reste ouvert jusqu'a la fin de `drop` ; la liberation
+        // `LOCK_UN` est idempotente sur un descripteur valide.
         unsafe {
             let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
