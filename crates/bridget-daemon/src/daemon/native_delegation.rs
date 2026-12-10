@@ -401,6 +401,7 @@ fn routing_admission_plan(
         fallback_id: "c001".into(),
         lightweight_definition_digest,
         decision_notes: Vec::new(),
+        machine_pressure: BTreeMap::new(),
     })
 }
 
@@ -3123,6 +3124,12 @@ fn observe_routing_candidates_for_project(
         });
     }
     let now = unix_timestamp();
+    plan.machine_pressure = {
+        let st = state.lock().recover_poison();
+        st.delegation_store
+            .machine_pressure(now - ROUTING_RECENT_ADMISSION_SECS, &host)
+            .unwrap_or_default()
+    };
     let yield_ctx = build_routing_yield_context(state, request, plan, now);
     score_routing_candidates_with_yield(request, plan, &host, now, yield_ctx.as_ref())?;
     if let Some(ctx) = yield_ctx.as_ref()
@@ -3912,6 +3919,18 @@ fn score_routing_candidates(
     score_routing_candidates_with_yield(request, plan, host, now, None)
 }
 
+/// Fenêtre où une mission lancée sur une machine n'apparaît pas encore dans sa charge.
+const ROUTING_RECENT_ADMISSION_SECS: i64 = 180;
+/// Part de charge attendue par mission lancée récemment (sur 100 % = tous les cœurs).
+const ROUTING_RECENT_ADMISSION_LOAD_PERCENT: u16 = 25;
+/// Sans mesure fraîche, autant de lancements récents suffisent à éviter la machine.
+const ROUTING_RECENT_ADMISSIONS_SATURATION: u16 = 4;
+
+/// Charge mesurée + charge attendue des missions lancées depuis la mesure, bornée à 100.
+fn expected_load_percent(measured: u8, recent: u16) -> u8 {
+    (u16::from(measured) + recent.saturating_mul(ROUTING_RECENT_ADMISSION_LOAD_PERCENT)).min(100) as u8
+}
+
 fn score_routing_candidates_with_yield(
     request: &AutoDelegateV2,
     plan: &mut RoutingAdmissionPlan,
@@ -3959,15 +3978,34 @@ fn score_routing_candidates_with_yield(
             compilation_slots: observation
                 .and_then(|o| o.resources.compilation_slots.filter(|v| *v <= 10)),
         };
-        let saturated = fresh
-            && resource.zip(telemetry).is_some_and(|(r, policy)| {
-                r.cpu_percent
-                    .is_some_and(|v| v >= policy.cpu_saturation_percent)
-                    || r.available_memory_percent
-                        .is_some_and(|v| v <= policy.memory_available_min_percent)
-                    || r.normalized_load_percent
-                        .is_some_and(|v| v >= policy.normalized_load_saturation_percent)
-            });
+        // Une mesure ne voit pas les missions admises juste avant : chaque mission
+        // lancée récemment sur la machine compte pour une part de charge attendue.
+        let (recent, compiling) = plan.machine_pressure.get(machine).copied().unwrap_or((0, 0));
+        let pressured_load = fresh_resource
+            .and_then(|r| r.normalized_load_percent.filter(|v| *v <= 100))
+            .map(|v| expected_load_percent(v, recent));
+        let compilation_full = request.workload
+            == bridget_transport::protocol::AutoDelegateWorkload::Compilation
+            && compiling
+                >= u16::from(
+                    plan.policy
+                        .machine_policies
+                        .get(machine)
+                        .and_then(|p| p.compilation_capacity)
+                        .unwrap_or(1)
+                        .max(1),
+                );
+        let saturated = compilation_full
+            || (!fresh && recent >= ROUTING_RECENT_ADMISSIONS_SATURATION)
+            || (fresh
+                && resource.zip(telemetry).is_some_and(|(r, policy)| {
+                    r.cpu_percent
+                        .is_some_and(|v| v >= policy.cpu_saturation_percent)
+                        || r.available_memory_percent
+                            .is_some_and(|v| v <= policy.memory_available_min_percent)
+                        || pressured_load
+                            .is_some_and(|v| v >= policy.normalized_load_saturation_percent)
+                }));
         let known_available = fresh
             && resources.cpu_percent.is_some()
             && resources.available_memory_percent.is_some()
@@ -4001,7 +4039,7 @@ fn score_routing_candidates_with_yield(
                 0
             },
             load: if fresh {
-                resources.normalized_load_percent.map_or(0, |v| {
+                pressured_load.map_or(0, |v| {
                     (i16::from(100 - v) * i16::from(weights.load) + 50) / 100
                 })
             } else {
@@ -4362,6 +4400,7 @@ fn frozen_routing_plan(receipt: &AutoAdmissionReceipt) -> Result<RoutingAdmissio
         fallback_id: snapshot.fallback_id,
         lightweight_definition_digest: snapshot.lightweight_definition_digest,
         decision_notes: snapshot.decision_notes,
+        machine_pressure: BTreeMap::new(),
         policy_digest: digest,
     };
     routing_choice_index(&plan, &plan.fallback_id)?;

@@ -3591,6 +3591,74 @@ fn spec338_score_tiebreak_follows_declared_catalog_order_for_fallback() {
 }
 
 #[test]
+fn sante_machines_rafale_et_compilation_evitent_la_machine_deja_chargee() {
+    let (state, config, _rx, _reader, mut request, _root) = routing168_fixture(2);
+    let mut plan = routing168_plan(&state, &request);
+    plan.candidates[1].machine_id = "cartae".into();
+    plan.candidates[1].connection_id = "remote".into();
+    plan.observations = vec![routing168_observation(); 2];
+    let mut machine = plan.policy.machine_policies["local"].clone();
+    machine.compilation_capacity = None;
+    machine.telemetry = Some(crate::registry::RoutingTelemetryPolicy {
+        enabled: true,
+        max_age_secs: 30,
+        cpu_saturation_percent: 90,
+        memory_available_min_percent: 10,
+        normalized_load_saturation_percent: 100,
+        weights: Default::default(),
+    });
+    plan.policy.machine_policies.insert("local".into(), machine.clone());
+    plan.policy.machine_policies.insert("cartae".into(), machine);
+    let idle = bridget_transport::protocol::HostResourceSnapshotV1 {
+        source_observed_at: 100,
+        received_at: 100,
+        cpu_percent: Some(10),
+        available_memory_percent: Some(80),
+        normalized_load_percent: Some(10),
+        compilation_slots: None,
+    };
+    for m in ["local", "cartae"] {
+        plan.machines.insert(
+            m.into(),
+            RoutingMachineObservation { epoch: "e".into(), resources: idle.clone() },
+        );
+    }
+    let original = plan.clone();
+    // Quatre missions viennent d'être lancées sur « local » : la mesure ne les voit
+    // pas encore, la charge attendue (10 + 4 x 25) la sature ; « cartae » est choisie.
+    plan.machine_pressure.insert("local".into(), (4, 0));
+    score_routing_candidates(&request, &mut plan, "host", 100).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].machine_id, "cartae");
+    // Une seule mission récente : machine pénalisée (charge attendue 35 %) mais pas
+    // exclue ; la proximité peut encore l'emporter.
+    plan = original.clone();
+    plan.machine_pressure.insert("local".into(), (1, 0));
+    score_routing_candidates(&request, &mut plan, "host", 100).unwrap();
+    assert_eq!(plan.candidates.len(), 2);
+    assert!(
+        plan.machine_score_facts["local"].terms.load < plan.machine_score_facts["cartae"].terms.load
+    );
+    // Compilation déclarée : une compilation active suffit à écarter la machine.
+    request.workload = bridget_transport::protocol::AutoDelegateWorkload::Compilation;
+    plan = original.clone();
+    plan.machine_pressure.insert("cartae".into(), (0, 1));
+    score_routing_candidates(&request, &mut plan, "host", 100).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].machine_id, "local");
+    // Toutes les machines saturées : aucune exclusion, la moins chargée passe en tête.
+    plan = original.clone();
+    plan.machine_pressure.insert("local".into(), (0, 1));
+    plan.machine_pressure.insert("cartae".into(), (0, 1));
+    score_routing_candidates(&request, &mut plan, "host", 100).unwrap();
+    assert_eq!(plan.candidates.len(), 2);
+    assert_eq!(expected_load_percent(90, 3), 100);
+    assert_eq!(expected_load_percent(10, 0), 10);
+    drop(state);
+    cleanup(&config);
+}
+
+#[test]
 fn spec168_score_saturation_fraiche_inconnus_stabilite_et_compilation() {
     let (state, config, _rx, _reader, mut request, _root) = routing168_fixture(2);
     let mut plan = routing168_plan(&state, &request);

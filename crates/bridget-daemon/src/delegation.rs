@@ -3022,6 +3022,51 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             .collect()
     }
 
+    /// Pression par machine pour le routage : `(missions actives lancées depuis
+    /// `since`, missions actives déclarées compilation)`. Une mesure de charge ne voit
+    /// pas encore les missions admises à la même seconde ; ce décompte, si.
+    /// O(T) sur les seules tâches actives, T <= quelques dizaines.
+    pub fn machine_pressure(
+        &self,
+        since: i64,
+        local_machine: &str,
+    ) -> Result<std::collections::BTreeMap<String, (u16, u16)>, String> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT COALESCE(json_extract(t.payload,'$.remote_placement.machine_id'), ?2),
+                        SUM(CASE WHEN COALESCE(json_extract(t.payload,'$.launch_issued_at'),
+                                               json_extract(t.payload,'$.created_at'), 0) >= ?1
+                                 THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN json_extract(CAST(a.canonical AS TEXT),'$.workload') = 'compilation'
+                                 THEN 1 ELSE 0 END)
+                 FROM native_delegations t
+                 LEFT JOIN auto_admission_receipts a ON a.task_id = t.task_id
+                 WHERE json_extract(t.payload,'$.state') IN
+                       ('queued','starting','mission_pending','working','waiting_for_children')
+                 GROUP BY 1",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(rusqlite::params![since, local_machine], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let (machine, recent, compiling) = row.map_err(|error| error.to_string())?;
+            out.insert(
+                machine,
+                (recent.clamp(0, 1000) as u16, compiling.clamp(0, 1000) as u16),
+            );
+        }
+        Ok(out)
+    }
+
     pub fn tasks(&self) -> Result<Vec<Task>, String> {
         let mut statement = self
             .conn
