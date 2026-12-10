@@ -389,7 +389,25 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
         return None;
     }
 
-    if matched.iter().all(|entry| entry.logged_in == Some(false)) {
+    // Le quota se partage entre machines d'un même compte, mais la connexion est propre
+    // à chaque profil : un profil constaté déconnecté bloque même si le compte est
+    // connecté ailleurs (cartae, 10/12/2026 : profil Codex vide, compte actif sur
+    // ksstore et le Mac, missions envoyées sur cartae et refusées en 401).
+    let direct_logged_out = {
+        let target_profile = normalized_profile_key(profile_dir);
+        let direct: Vec<&CachedQuotaEntry> = matched
+            .iter()
+            .copied()
+            .filter(|entry| {
+                entry.connection_id.as_deref() == Some(connection_id)
+                    || (entry.machine_id == machine_id
+                        && normalized_profile_key(entry.profile_dir.as_deref()) == target_profile)
+            })
+            .collect();
+        !direct.is_empty() && direct.iter().all(|entry| entry.logged_in == Some(false))
+    };
+
+    if direct_logged_out || matched.iter().all(|entry| entry.logged_in == Some(false)) {
         // Compte constaté déconnecté : bloquer le lancement plutôt que rendre un
         // quota inconnu, que le routage traitait comme disponible (cartae, 10/12/2026 :
         // missions Codex envoyées vers un profil sans auth.json, échec 401).
@@ -8752,6 +8770,61 @@ mod tests {
         assert!(html.contains("<strong>1</strong> reset"));
         assert!(html.contains("exp. 9 mars"));
         assert!(!html.contains("non exposé"));
+    }
+
+    #[test]
+    fn profil_deconnecte_bloque_meme_si_le_compte_est_connecte_ailleurs() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-usage-logout-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        crate::environment::ensure_private_directory(&dir).unwrap();
+        let path = dir.join("usage-quotas.json");
+        let now = 1_796_890_000_i64;
+        let window = |used| {
+            BTreeMap::from([(
+                "primary/10080m".to_string(),
+                CachedWindow {
+                    window: "primary/10080m".into(),
+                    pool: None,
+                    used_percent: Some(used),
+                    resets_at: Some(now + 400_000),
+                    status: "available".into(),
+                    observed_at: now - 60,
+                },
+            )])
+        };
+        let mut cache = UsageCacheFile { version: 1, ..Default::default() };
+        for (key, machine, conn, logged, windows) in [
+            ("codex:cartae:default", "cartae", "codex-cartae-normal", false, window(100)),
+            ("codex:ksstore:default", "ksstore", "codex-ksstore", true, window(12)),
+        ] {
+            cache.entries.insert(
+                key.into(),
+                CachedQuotaEntry {
+                    engine: "codex".into(),
+                    machine_id: machine.into(),
+                    agent_type: "codex".into(),
+                    connection_id: Some(conn.into()),
+                    account_email: Some("compte@exemple.test".into()),
+                    logged_in: Some(logged),
+                    observed_at: now - 60,
+                    auth_checked_at: Some(now - 30),
+                    windows,
+                    ..Default::default()
+                },
+            );
+        }
+        save_cache_to(&path, &cache).unwrap();
+        let cartae =
+            routing_quota_from_cache_at(&path, "codex-cartae-normal", "codex", "cartae", None, now)
+                .expect("profil cartae connu");
+        assert!(cartae.launch_blocked, "profil sans identifiants : jamais routé");
+        let ksstore =
+            routing_quota_from_cache_at(&path, "codex-ksstore", "codex", "ksstore", None, now)
+                .expect("profil ksstore connu");
+        assert!(!ksstore.launch_blocked, "le même compte reste utilisable ailleurs");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
