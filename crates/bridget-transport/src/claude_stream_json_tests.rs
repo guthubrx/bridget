@@ -2581,3 +2581,120 @@ fn spec478_server_error_assistant_frame_classifies_api_error_server_error_and_re
     t2.stop();
     assert_eq!(rejected2.as_deref(), Some("api_error"));
 }
+
+/// Faux Claude fidèle au comportement mesuré de Claude Code 2.1.341 (10/12/2026)
+/// avec `--replay-user-messages` : chaque entrée est renvoyée en écho quand Claude
+/// la reprend ; un guidage écrit pendant un outil infléchit le même tour (`in_turn`),
+/// un guidage arrivé pendant la réponse finale ouvre un tour de suite (`after_result`).
+fn steer_fake(mode: &str) -> ClaudeStreamJsonOptions {
+    let script = r#"
+import json, sys
+mode = sys.argv[1]
+def emit(v): print(json.dumps(v), flush=True)
+def echo(line):
+    m = json.loads(line)
+    emit({'type':'user','isReplay':True,'message':m['message']})
+prompt = sys.stdin.readline(); echo(prompt)
+emit({'type':'system','subtype':'status','barrier':1})
+steer = sys.stdin.readline()
+if mode == 'in_turn':
+    echo(steer)
+    emit({'type':'result','is_error':False,'terminal_reason':'completed','result':'BANANA'})
+else:
+    emit({'type':'result','is_error':False,'terminal_reason':'completed','result':'poeme'})
+    echo(steer)
+    emit({'type':'result','is_error':False,'terminal_reason':'completed','result':'BANANA'})
+sys.stdin.readline()
+"#;
+    let mut configured = options();
+    configured.command = "python3".into();
+    configured.args = vec!["-u".into(), "-c".into(), script.into(), mode.into()];
+    configured.notify_timeout_secs = 10;
+    configured
+}
+
+fn run_steer_scenario(mode: &str, strict: bool) -> Vec<ManagedEvent> {
+    let mut transport = ClaudeStreamJsonTransport::spawn(steer_fake(mode)).unwrap();
+    transport.deliver(&message("mission-steer")).unwrap();
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !events.iter().any(|e: &ManagedEvent| {
+        serde_json::from_slice::<Value>(&e.raw).ok().is_some_and(|v| v["barrier"] == 1)
+    }) {
+        assert!(Instant::now() < deadline, "barrière du faux Claude absente");
+        events.extend(transport.drain_events());
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut steer = BridgetMessage::new("parent", "claude", "Change de cap : reponds BANANA");
+    steer.id = "steer-1".into();
+    steer.intent = Some(MessageIntent::SteerCurrent);
+    if !strict {
+        steer.references.push("steer-or-queue".into());
+    }
+    transport.deliver(&steer).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !events
+        .iter()
+        .any(|e| matches!(e.kind, ManagedEventKind::TurnFinished { .. }))
+    {
+        assert!(Instant::now() < deadline, "fin de tour absente");
+        events.extend(transport.drain_events());
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(100));
+    events.extend(transport.drain_events());
+    transport.stop();
+    events
+}
+
+fn finished_turns(events: &[ManagedEvent]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ManagedEventKind::TurnFinished { message, response, .. } => {
+                Some((message.id.clone(), response.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn guidage_claude_en_plein_tour_infléchit_le_tour_actif() {
+    for strict in [false, true] {
+        let events = run_steer_scenario("in_turn", strict);
+        assert_eq!(
+            finished_turns(&events),
+            vec![("mission-steer".to_string(), "BANANA".to_string())],
+            "strict={strict}"
+        );
+        assert!(events.iter().any(|e| matches!(&e.kind,
+            ManagedEventKind::PromptDispatched { message_id } if message_id == "steer-1")));
+        assert!(!events.iter().any(|e| matches!(&e.kind,
+            ManagedEventKind::DeliveryRejected { message_id, .. } if message_id == "steer-1")));
+    }
+}
+
+#[test]
+fn guidage_claude_arrive_apres_la_reponse_garde_la_mission_jusqu_au_tour_de_suite() {
+    let events = run_steer_scenario("after_result", false);
+    assert_eq!(
+        finished_turns(&events),
+        vec![("mission-steer".to_string(), "poeme\n\nBANANA".to_string())]
+    );
+    assert!(events.iter().any(|e| matches!(&e.kind,
+        ManagedEventKind::PromptDispatched { message_id } if message_id == "steer-1")));
+}
+
+#[test]
+fn guidage_strict_sans_tour_actif_est_refuse_sans_file() {
+    let mut transport = ClaudeStreamJsonTransport::spawn(options()).unwrap();
+    let mut steer = message("steer-idle");
+    steer.intent = Some(MessageIntent::SteerCurrent);
+    transport.deliver(&steer).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let events = transport.drain_events();
+    transport.stop();
+    assert!(events.iter().any(|e| matches!(&e.kind,
+        ManagedEventKind::DeliveryRejected { message_id, reason } if message_id == "steer-idle" && reason.contains("aucun tour"))));
+}
