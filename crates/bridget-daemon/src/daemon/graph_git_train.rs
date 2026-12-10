@@ -286,6 +286,10 @@ pub(crate) fn fetch_missing_remote_commits(
                 "--no-tags",
                 "--no-write-fetch-head",
                 "--no-recurse-submodules",
+                // Le commit d'une mission n'est pas toujours la pointe de sa branche :
+                // sans cette option, Git refuse « unadvertised object » (code 1).
+                "--upload-pack",
+                "git -c uploadpack.allowReachableSHA1InWant=true upload-pack",
                 "--",
                 &url,
                 sha,
@@ -1035,6 +1039,12 @@ mod tests {
         )
         .trim()
         .to_string();
+        // Le commit cesse d'être la pointe de sa branche (cas d'une mission ksstore) :
+        // il reste atteignable mais n'est plus annoncé par le serveur Git.
+        fs::write(worker.join("suite.txt"), "suite\n").unwrap();
+        for args in [vec!["add", "suite.txt"], vec!["commit", "-m", "feat(map): suite"]] {
+            assert!(Command::new("git").arg("-C").arg(&worker).args(&args).status().unwrap().success());
+        }
         assert!(verify_commit_exists_locally(&local, &sha).is_err());
         let sources = vec![(sha.clone(), "maitre".to_string(), worker.display().to_string())];
         // Machine source = maître : récupération par chemin local, sans SSH.
