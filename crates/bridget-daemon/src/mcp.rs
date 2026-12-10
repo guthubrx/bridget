@@ -3066,8 +3066,18 @@ fn reject_unknown_arguments(
         .keys()
         .find(|key| !allowed.contains(&key.as_str()))
     {
+        let accepted = if allowed.is_empty() {
+            "aucun".to_owned()
+        } else {
+            allowed.join(", ")
+        };
+        let hint = if unknown == "query" && allowed.contains(&"domain") {
+            " Pour chercher un agent par rôle ou mandat, utilisez bridget_specialists."
+        } else {
+            ""
+        };
         return Err(ToolError::InvalidParams(format!(
-            "argument inconnu : {unknown}"
+            "argument inconnu : {unknown}. Arguments acceptés : {accepted}.{hint}"
         )));
     }
     Ok(())
@@ -4523,5 +4533,30 @@ mod compact318_tests {
                 "steps hint manquant ({token}): {steps_desc}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reject_unknown_arguments_tests {
+    use super::*;
+
+    #[test]
+    fn refus_argument_inconnu_liste_les_arguments_acceptes() {
+        let args = json!({"query":"mainteneur"});
+        let Err(ToolError::InvalidParams(message)) =
+            reject_unknown_arguments(args.as_object().unwrap(), &["domain", "scope", "limit"])
+        else {
+            panic!("refus attendu");
+        };
+        assert!(message.starts_with("argument inconnu : query."));
+        assert!(message.contains("Arguments acceptés : domain, scope, limit."));
+        assert!(message.contains("bridget_specialists"));
+        let none = json!({"x":1});
+        let Err(ToolError::InvalidParams(message)) =
+            reject_unknown_arguments(none.as_object().unwrap(), &[])
+        else {
+            panic!("refus attendu");
+        };
+        assert!(message.contains("Arguments acceptés : aucun."));
     }
 }
