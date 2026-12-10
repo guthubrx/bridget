@@ -36,6 +36,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod directory;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
+const STEER_QUEUED_REASON: &str = "Ce moteur ne peut pas être guidé pendant ce tour : consigne mise en file pour le tour suivant dans la même session (sans perdre le contexte ni le worktree). Ne pas appeler bridget_task_cancel sauf si le travail en cours est devenu périmé.";
+/// Mode de remise d'un guidage vers un enfant Claude (daemon et outil MCP).
+pub(crate) const STEER_IN_TURN_MODE: &str = "steer_in_turn_or_next_turn";
+const STEER_IN_TURN_REASON: &str = "Claude lit la consigne à la fin de l'outil en cours et l'intègre au tour actif ; si aucun tour n'est actif, elle ouvre le tour suivant dans la même session. La mission continue, sans perte de contexte ni de worktree.";
 const MAX_IN_FLIGHT_TOOL_CALLS: usize = 8;
 const MAX_WAITING_TOOL_CALLS: usize = 4;
 
@@ -2931,8 +2935,11 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                 result["steer_fallback"] = json!(true);
                 result["effect"] = json!("queued_next_turn");
                 result["reason"] = json!(
-                    "Ce moteur ne prend pas en charge le guidage en plein tour : consigne mise en file pour le tour suivant dans la même session (sans perdre le contexte ni le worktree). Ne pas appeler bridget_task_cancel sauf si le travail en cours est devenu périmé."
+                    STEER_QUEUED_REASON
                 );
+            } else if delivery_mode.as_deref() == Some(STEER_IN_TURN_MODE) {
+                result["delivery_mode"] = json!(STEER_IN_TURN_MODE);
+                result["reason"] = json!(STEER_IN_TURN_REASON);
             }
             result
         }
@@ -2969,8 +2976,11 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                     result["steer_fallback"] = json!(true);
                     result["effect"] = json!("queued_next_turn");
                     result["reason"] = json!(format!(
-                        "Ce moteur ne prend pas en charge le guidage en plein tour : consigne mise en file pour le tour suivant dans la même session (sans perdre le contexte ni le worktree). Ne pas appeler bridget_task_cancel sauf si le travail en cours est devenu périmé. ; {REJEU_A_L_IDENTIQUE}"
+                        "{STEER_QUEUED_REASON} ; {REJEU_A_L_IDENTIQUE}"
                     ));
+                } else if delivery_mode.as_deref() == Some(STEER_IN_TURN_MODE) {
+                    result["delivery_mode"] = json!(STEER_IN_TURN_MODE);
+                    result["reason"] = json!(format!("{STEER_IN_TURN_REASON} ; {REJEU_A_L_IDENTIQUE}"));
                 }
                 result
             }
@@ -3851,8 +3861,8 @@ pub(crate) fn tools() -> Vec<Value> {
                     "to": { "type": "string", "minLength": 1 },
                     "body": { "type": "string", "minLength": 1 },
                     "cross_project_reason": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Motif volontaire d'un échange hors projet ; 1–512 octets UTF-8 sans contrôles. Ne pas déduire le motif depuis body. Le warning est rendu hors corps." },
-                    "intent": { "type": "string", "enum": ["queue", "steer", "interrupt", "information"], "default": "queue", "description": "information : conserver au journal sans réveiller le modèle, sans reply ni in_reply_to. queue : remise normale, peut lancer un tour au repos. steer : guider le tour courant (Codex) avec reply absent ou false ; sur les moteurs sans pilotage en plein tour (Claude, ACP), bascule automatiquement en file pour le tour suivant dans la même session (delivery_mode=queued_next_turn, sans annuler la mission ni perdre le worktree), sauf si strict_steer=true. interrupt : interrompre et lancer un tour, selon droits. Pour un agent ordinaire, ces deux guidages exigent un lien de parent vers son enfant dans le même projet ; les pairs sont refusés avec not_parent. Ne pas annuler une mission (bridget_task_cancel) au seul motif que le guidage en plein tour est indisponible. Les contrôles humains et boucles autorisées gardent leurs droits propres. Un résultat attendu garde son parcours normal." },
-                    "strict_steer": { "type": "boolean", "default": false, "description": "Réservé à intent=steer. Par défaut (false), si le moteur cible ne prend pas en charge le guidage en plein tour (Claude, ACP), Bridget met la consigne en file pour le tour suivant dans la même session et renvoie delivery_mode=queued_next_turn. Passer true pour exiger un refus steer_unavailable au lieu de la mise en file." },
+                    "intent": { "type": "string", "enum": ["queue", "steer", "interrupt", "information"], "default": "queue", "description": "information : conserver au journal sans réveiller le modèle, sans reply ni in_reply_to. queue : remise normale, peut lancer un tour au repos. steer : guider le tour courant (Codex ; Claude à la fin de l'outil en cours) avec reply absent ou false ; sur ACP, ou Claude sans tour actif, bascule automatiquement en file pour le tour suivant dans la même session (delivery_mode=queued_next_turn, sans annuler la mission ni perdre le worktree), sauf si strict_steer=true. interrupt : interrompre et lancer un tour, selon droits ; refusé sur une mission native active (mission_active) : utiliser steer. Pour un agent ordinaire, ces deux guidages exigent un lien de parent vers son enfant dans le même projet ; les pairs sont refusés avec not_parent. Ne pas annuler une mission (bridget_task_cancel) au seul motif que le guidage en plein tour est indisponible. Les contrôles humains et boucles autorisées gardent leurs droits propres. Un résultat attendu garde son parcours normal." },
+                    "strict_steer": { "type": "boolean", "default": false, "description": "Réservé à intent=steer. Par défaut (false), si le moteur cible ne peut pas être guidé maintenant (ACP, ou Claude sans tour actif), Bridget met la consigne en file pour le tour suivant dans la même session et renvoie delivery_mode=queued_next_turn. Passer true pour exiger un refus steer_unavailable au lieu de la mise en file." },
                     "reply": { "type": "boolean", "default": false, "description": "Demander une réponse suivie. reply=true est incompatible avec steer. Pour une demande à un pair, utiliser queue avec reply=true." },
                     "reply_timeout": { "type": "integer", "minimum": 1, "description": "Délai de réponse en secondes, 60 si omis avec reply=true. Commence à l’admission et inclut l’attente en file ; choisir avant le premier envoi." },
                     "in_reply_to": { "type": "string", "minLength": 1, "description": "Identifiant de la demande Bridget à résoudre par cette réponse." },

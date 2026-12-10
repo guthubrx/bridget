@@ -12284,7 +12284,7 @@ fn guidance_refusal_fields(refusal: crate::guidance::GuidanceRefusal) -> (&'stat
     match refusal {
         GuidanceRefusal::IntentNotPermitted { reason } => ("intent_not_permitted", reason.to_string()),
         GuidanceRefusal::ReferentPaused => ("referent_paused", "referent_paused".into()),
-        GuidanceRefusal::MissionActive => ("mission_active", "Lire bridget_task_status pour la mission native de cet enfant. Un message intent=interrupt ne remplace pas le contrôle de cette mission active et n’a pas interrompu son travail. Pour une consigne différée, intent=queue attend le prochain tour ; après résultat, task_continue ouvre une nouvelle ronde si l’enfant est encore gardé. Si le travail courant est devenu périmé, seul son propriétaire peut demander bridget_task_cancel, puis vérifier la clôture et conserver les fichiers avant toute suite autorisée. Ne pas recréer une mission d’issue inconnue ni employer un autre canal pour contourner ce refus. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.".into()),
+        GuidanceRefusal::MissionActive => ("mission_active", "Cet enfant exécute une mission native : intent=interrupt n’y est pas permis et n’a pas interrompu son travail. Pour corriger sa trajectoire sans perdre son contexte, renvoyez la consigne avec intent=steer : Codex la reçoit aussitôt, Claude à la fin de l’outil en cours, dans le même tour. Pour une consigne différée, intent=queue attend le prochain tour ; après résultat, task_continue ouvre une nouvelle ronde si l’enfant est encore gardé. Si le travail courant est devenu périmé, seul son propriétaire peut demander bridget_task_cancel, puis vérifier la clôture et conserver les fichiers avant toute suite autorisée. Ne pas recréer une mission d’issue inconnue ni employer un autre canal pour contourner ce refus. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.".into()),
         GuidanceRefusal::NotEditable => ("not_held", "not_held".into()),
         GuidanceRefusal::NoActiveTurn => ("no_active_turn", "no_active_turn".into()),
         GuidanceRefusal::SteerUnavailable => ("steer_unavailable", "steer_unavailable".into()),
@@ -13575,11 +13575,12 @@ fn handle_idempotent_send_with_result_authority(
             .and_then(|presence| st.registry.get(&presence.agent_type).ok())
             .map(|definition| definition.protocol.clone())
     });
+    // Claude se guide en plein tour (écrit à la fin de l'outil en cours) ; ACP non.
     if message.intent == Some(bridget_core::MessageIntent::SteerCurrent)
         && !steer_or_queue
         && native_target_protocol
             .as_deref()
-            .is_some_and(|protocol| matches!(protocol, "claude_stream_json" | "acp"))
+            .is_some_and(|protocol| protocol == "acp")
     {
         if let Some(facts) = &guidance_admission {
             let _ = record_guidance_outcome(
@@ -13594,11 +13595,15 @@ fn handle_idempotent_send_with_result_authority(
             "Ce pilote natif ne prend pas en charge le guidage strict pendant un tour. Cette demande est refusée avant remise, sans interrompre l’agent. Pour mettre la consigne en file pour le tour suivant dans la même session (sans perdre le contexte ni le worktree), relancer intent=steer sans strict_steer=true ou envoyer explicitement intent=queue ; aucun repli automatique n’a été effectué en mode strict. Sur une session persistante hors mission active, intent=interrupt coupe uniquement le tour en cours en conservant la session ; sur une mission native active, intent=interrupt ne l’annule pas et rend mission_active. Ne pas appeler bridget_task_cancel tant que le travail en cours reste utile ; si le travail est devenu périmé, son propriétaire peut demander bridget_task_cancel, vérifier la clôture et conserver ses fichiers avant une suite autorisée. Après résultat, task_continue exige un enfant encore gardé. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.")
             .unwrap_or_else(|reason| DaemonToWrapper::Nack { id: message.id.clone(), reason });
     }
-    let steer_delivery_mode = (steer_or_queue
-        && target_protocol
-            .as_deref()
-            .is_some_and(|protocol| matches!(protocol, "claude_stream_json" | "acp")))
-    .then(|| "queued_next_turn".to_string());
+    let steer_delivery_mode = if !steer_or_queue {
+        None
+    } else {
+        match target_protocol.as_deref() {
+            Some("acp") => Some("queued_next_turn".to_string()),
+            Some("claude_stream_json") => Some(crate::mcp::STEER_IN_TURN_MODE.to_string()),
+            _ => None,
+        }
+    };
     // O(log N): messages mobiles retenus avant le porteur, même pour T3.
     let mobile_hold = scoped_mobile_human && message.intent.is_none()
         && st.presences.get(&recipient_instance_id).is_some_and(|p| p.turn_attest

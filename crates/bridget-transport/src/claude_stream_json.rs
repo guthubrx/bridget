@@ -164,6 +164,13 @@ impl BackgroundTasks {
 struct ActiveTurn {
     /// Une trame JSON du client, pas une preuve de travail ou de réponse métier.
     client_frame_observed: bool,
+    /// Écho (`--replay-user-messages`) de la consigne du tour observé : Claude l'a
+    /// prise en charge et sait renvoyer ses entrées. Condition du guidage en plein tour.
+    prompt_echoed: bool,
+    /// Consignes de guidage écrites pendant ce tour et pas encore reprises par Claude
+    /// (texte écrit, message d'origine). Claude les lit à la fin de l'outil en cours ;
+    /// si le tour finit avant, il ouvre un tour de suite que la mission attend.
+    pending_steers: VecDeque<(String, BridgetMessage)>,
     message_id: String,
     completion: mpsc::Sender<ManagedTerminal>,
     response: String,
@@ -410,13 +417,48 @@ impl Transport for ClaudeStreamJsonTransport {
                 .references
                 .iter()
                 .any(|reference| reference == "steer-or-queue");
-        if message.intent == Some(MessageIntent::SteerCurrent) && !steer_or_queue {
-            drop(queue);
-            self.push_internal(ManagedEventKind::DeliveryRejected {
-                message_id: message.id.clone(),
-                reason: "pilotage Claude indisponible".to_string(),
-            });
-            return Ok(());
+        if message.intent == Some(MessageIntent::SteerCurrent) {
+            // Guidage en plein tour (mesuré sur Claude Code 2.1.341, 10/12/2026) : une
+            // entrée écrite pendant un tour est lue à la fin de l'outil en cours et
+            // infléchit ce même tour. Seulement quand la consigne du tour a été
+            // reprise (écho observé) et qu'aucune interruption n'est en cours.
+            let steerable = queue.pending_interrupt.is_none()
+                && queue
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.prompt_echoed && !active.terminal_sent);
+            if steerable {
+                let prompt = crate::acp::prompt_for(message);
+                if let Err(error) = write_user_text(&self.writer, &prompt) {
+                    drop(queue);
+                    self.push_internal(ManagedEventKind::DeliveryRejected {
+                        message_id: message.id.clone(),
+                        reason: format!("écriture du guidage Claude impossible : {error}"),
+                    });
+                    return Ok(());
+                }
+                if let Some(active) = queue.active.as_mut() {
+                    active.pending_steers.push_back((prompt, message.clone()));
+                }
+                let active_id = queue.active.as_ref().map(|a| a.message_id.clone());
+                drop(queue);
+                record_or_terminal(
+                    &self.journal,
+                    &self.events,
+                    "turn_steer",
+                    Some(&message.id),
+                    json!({ "from": &message.from, "active_message_id": active_id }),
+                );
+                return Ok(());
+            }
+            if !steer_or_queue {
+                drop(queue);
+                self.push_internal(ManagedEventKind::DeliveryRejected {
+                    message_id: message.id.clone(),
+                    reason: "aucun tour Claude actif à guider".to_string(),
+                });
+                return Ok(());
+            }
         }
         if queue.closed || queue.messages.len() >= self.queue_capacity {
             drop(queue);
@@ -679,6 +721,7 @@ fn ensure_stream_arguments(args: &mut Vec<String>) -> Result<(), TransportError>
             "--output-format",
             "stream-json",
             "--include-partial-messages",
+            "--replay-user-messages",
             "--verbose",
         ]
         .into_iter()
@@ -1226,6 +1269,8 @@ fn spawn_worker(
             let (completion, receiver) = mpsc::channel();
             queue.0.lock().recover_poison().active = Some(ActiveTurn {
                 client_frame_observed: false,
+                prompt_echoed: false,
+                pending_steers: VecDeque::new(),
                 message_id: message.id.clone(),
                 completion,
                 response: String::new(),
@@ -1393,7 +1438,27 @@ fn write_input(
     instructions: Option<&str>,
 ) -> Result<(), TransportError> {
     // Même contrat géré qu'ACP : une réponse finale, uniquement si demandée.
-    let prompt = private_prompt(instructions, &crate::acp::prompt_for(message));
+    write_user_text(
+        writer,
+        &private_prompt(instructions, &crate::acp::prompt_for(message)),
+    )
+}
+
+/// Texte d'un écho `isReplay` (contenu chaîne ou blocs `text`).
+fn replay_text(value: &Value) -> String {
+    match value.pointer("/message/content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn write_user_text(writer: &Writer, prompt: &str) -> Result<(), TransportError> {
     let frame = json!({
         "type": "user",
         "message": {
@@ -1846,6 +1911,51 @@ fn spawn_reader(
             if let Some(active) = queue.0.lock().recover_poison().active.as_mut() {
                 active.background_tasks.observe(&value);
             }
+            if kind == "user" && value.get("isReplay").and_then(Value::as_bool) == Some(true) {
+                // Écho d'une entrée reprise par Claude : la consigne du tour, puis
+                // chaque guidage dans l'ordre d'écriture. Aucune autre information.
+                let echoed = replay_text(&value);
+                let consumed = {
+                    let mut state = queue.0.lock().recover_poison();
+                    state.active.as_mut().and_then(|active| {
+                        let front_matches = active
+                            .pending_steers
+                            .front()
+                            .is_some_and(|(text, _)| *text == echoed);
+                        if front_matches || (active.prompt_echoed && !active.pending_steers.is_empty()) {
+                            active.prompt_echoed = true;
+                            active
+                                .pending_steers
+                                .pop_front()
+                                .map(|(_, message)| (active.message_id.clone(), message))
+                        } else {
+                            active.prompt_echoed = true;
+                            None
+                        }
+                    })
+                };
+                if let Some((turn_message_id, steer)) = consumed {
+                    push_internal(
+                        &events,
+                        ManagedEventKind::PromptDispatched {
+                            message_id: steer.id.clone(),
+                        },
+                    );
+                    record_or_terminal(
+                        &journal,
+                        &events,
+                        "prompt_dispatched",
+                        Some(&steer.id),
+                        json!({
+                            "from": &steer.from,
+                            "body": &steer.body,
+                            "active_message_id": turn_message_id,
+                            "via": "claude_stdin_mid_turn",
+                        }),
+                    );
+                }
+                continue;
+            }
             for path in confirmed_tool_writes(&value, &mut pending_writes) {
                 let message_id = queue
                     .0
@@ -2213,7 +2323,7 @@ fn spawn_reader(
                 let mut state = queue.0.lock().recover_poison();
                 if let Some(active) = state.active.as_mut() {
                     if matches!(terminal, ManagedTerminal::Completed)
-                        && active.background_tasks.pending()
+                        && (active.background_tasks.pending() || !active.pending_steers.is_empty())
                     {
                         // Une fin de tour ne clôt pas les tâches du fournisseur.
                         // Garder le rapport : le tour suivant peut n'être qu'une

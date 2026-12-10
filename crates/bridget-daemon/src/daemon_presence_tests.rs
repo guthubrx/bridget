@@ -8347,7 +8347,7 @@ fn guidance156_send_steer_transmis_tel_quel() {
 }
 
 #[test]
-fn spec269_steer_claude_stream_refuse_durablement_avant_remise() {
+fn spec269_steer_acp_refuse_durablement_avant_remise() {
     let (template_state, template_config, tasks) = control158_state_with_tasks("steer269");
     let mut task = tasks[1].clone();
     drop(template_state);
@@ -8367,7 +8367,8 @@ fn spec269_steer_claude_stream_refuse_durablement_avant_remise() {
         guidance156_link_parent(&mut st, "guidance-client", "conn-1");
         task.child = "89000000-0000-4000-8000-000000000102".into();
         task.child_instance = Some(st.conn_instances["conn-1"].clone());
-        task.definition.protocol = "claude_stream_json".into();
+        // Claude se guide désormais en plein tour (10/12/2026) ; ACP reste refusé.
+        task.definition.protocol = "acp".into();
         task.state = "working".into();
         st.delegation_store
             .insert(
@@ -8472,9 +8473,14 @@ fn spec501_steer_or_queue_claude_et_acp_natif_accepte_et_repond_queued_next_turn
             else {
                 panic!("steer souple doit passer sur {protocol} (passe {pass}) : {response:?}")
             };
+            let expected = if protocol == "acp" {
+                "queued_next_turn"
+            } else {
+                crate::mcp::STEER_IN_TURN_MODE
+            };
             assert_eq!(
                 delivery_mode.as_deref(),
-                Some("queued_next_turn"),
+                Some(expected),
                 "mode honnête attendu sur {protocol} (passe {pass})"
             );
         }
@@ -8501,16 +8507,15 @@ fn spec501_steer_or_queue_claude_et_acp_natif_accepte_et_repond_queued_next_turn
             &shared,
         )
         .unwrap();
-        assert!(
-            matches!(
-                refused,
-                DaemonToWrapper::IdempotencyResult {
-                    issue: IdempotencyIssue::Rejected { ref category, .. },
-                    ..
-                } if category == "steer_unavailable"
-            ),
-            "steer strict doit rester refusé sur {protocol} : {refused:?}"
+        let strict_refused = matches!(
+            refused,
+            DaemonToWrapper::IdempotencyResult {
+                issue: IdempotencyIssue::Rejected { ref category, .. },
+                ..
+            } if category == "steer_unavailable"
         );
+        // ACP refuse le guidage strict ; Claude l'accepte et l'écrit dans le tour actif.
+        assert_eq!(strict_refused, protocol == "acp", "steer strict sur {protocol} : {refused:?}");
         drop(shared);
         let _ = std::fs::remove_file(config.db_path);
     }
