@@ -1572,11 +1572,16 @@ pub(crate) fn build_login_shell_command_with_browser(
                     &format!("{env_prefix} CODEX_HOME=\"$_bt\" {cmd}"),
                     1,
                 );
+                // Profil privé (0700) exigé au lancement : sans umask, `mkdir -p` créait 0755
+                // et le worker refusait le compte (macbook-m1, 10/12/2026).
                 format!(
-                    "_bt=$(mktemp -d) && trap 'rm -rf \"$_bt\"' EXIT && {temp_login} && mkdir -p {home} && cp \"$_bt/auth.json\" {home}/.auth.json.bridget-new && chmod 600 {home}/.auth.json.bridget-new && mv -f {home}/.auth.json.bridget-new {home}/auth.json"
+                    "umask 077 && _bt=$(mktemp -d) && trap 'rm -rf \"$_bt\"' EXIT && {temp_login} && mkdir -p {home} && chmod 700 {home} && cp \"$_bt/auth.json\" {home}/.auth.json.bridget-new && chmod 600 {home}/.auth.json.bridget-new && mv -f {home}/.auth.json.bridget-new {home}/auth.json"
                 )
-            } else {
+            } else if profile.is_empty() {
                 login
+            } else {
+                // Première connexion : Codex crée CODEX_HOME lui-même ; le rendre privé.
+                format!("umask 077 && {login} && chmod 700 {}", sh_quote(profile))
             }
         }
         "antigravity" => {

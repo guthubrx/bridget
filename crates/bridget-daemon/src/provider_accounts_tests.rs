@@ -548,3 +548,31 @@ fn spec321_prepare_fleet_slot_and_switch_scoped_machines() {
     .unwrap();
     assert_eq!(auto["changed"], 1);
 }
+
+#[test]
+fn worker_registry_from_tokens_lit_le_registre_reel_de_chaque_worker() {
+    let m1 = "/Users/moi/.local/bin/bridget worker --machine-id macbook-m1 --worker-id worker-macbook-m1 --registry-file /Users/moi/.config/bridget/agents.json --master-socket /Users/moi/.cache/bridget-core/bridget.sock";
+    assert_eq!(
+        worker_registry_from_tokens(m1, "macbook-m1"),
+        Some(PathBuf::from("/Users/moi/.config/bridget/agents.json"))
+    );
+    assert_eq!(worker_registry_from_tokens(m1, "monordinateur"), None);
+    let plist = "<array>\n\t\t<string>/Users/moi/.local/bin/bridget</string>\n\t\t<string>worker</string>\n\t\t<string>--machine-id</string>\n\t\t<string>monordinateur</string>\n\t\t<string>--registry-file</string>\n\t\t<string>/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json</string>\n</array>";
+    assert_eq!(
+        worker_registry_from_tokens(plist, "monordinateur"),
+        Some(PathBuf::from("/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json"))
+    );
+    let unit = "[Service]\nExecStart=/home/moi/.local/bin/bridget worker --machine-id cartae --registry-file /home/moi/.config/bridget/agents.json\n";
+    assert_eq!(
+        worker_registry_from_tokens(unit, "cartae"),
+        Some(PathBuf::from("/home/moi/.config/bridget/agents.json"))
+    );
+    assert_eq!(
+        worker_registry_from_tokens("bridget worker --machine-id cartae --registry-file relatif.json", "cartae"),
+        None
+    );
+    assert_eq!(
+        worker_registry_from_tokens("bridget mcp --machine-id cartae --registry-file /x.json", "cartae"),
+        None
+    );
+}
