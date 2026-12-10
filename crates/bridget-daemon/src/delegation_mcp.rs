@@ -412,7 +412,7 @@ fn enforce_class_s_model_confirmation(
         .filter(|reason| !reason.is_empty());
     let Some(reason) = confirmation else {
         return Err(ClientError::InvalidParams(format!(
-            "{prefix} : le modèle {imposed} est de classe S, la plus coûteuse en quota. Par défaut, Bridget travaille en classe A. Choisissez : 1) retirer model (et engine s'il n'est pas indispensable) et indiquer tier=\"A\", pour que Bridget choisisse un modèle de classe A ; 2) confirmer le besoin de classe S avec pin: {{\"model\": \"{imposed}\", \"reason\": \"une phrase expliquant pourquoi la classe A ne suffit pas (par exemple rendu 3D de monument)\"}}. La confirmation est accordée. {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            "{prefix} : le modèle {imposed} est de classe S, la plus coûteuse en quota. Par défaut, Bridget travaille en classe A. Choisissez : 1) retirer model (et engine s'il n'est pas indispensable) et indiquer tier=\"A\", pour que Bridget choisisse un modèle de classe A ; 2) confirmer le besoin de classe S avec pin: {{\"model\": \"{imposed}\", \"reason\": \"...\"}}, où reason décrit en une phrase, propre à cette mission, ce que la classe A ne sait pas faire ici. La confirmation est accordée. {GRAPH_LOCAL_REFUSAL_FOOTER}"
         )));
     };
     let marker = format!("[Justification modèle classe S : {reason}]\n\n");
@@ -5164,14 +5164,15 @@ mod class_s_confirmation_tests {
         };
         assert!(message.contains("classe S") && message.contains("tier=\"A\"") && message.contains("pin"));
         assert!(!message.contains(['\u{2014}', '\u{2013}']));
+        assert!(!message.contains("monument"), "aucune raison toute faite à recopier");
         // Une raison de pin portant sur une machine ne confirme pas le modèle.
         let machine_only = pin(None, "Chrome Metal disponible sur le M1 seulement");
         assert!(enforce_class_s_model_confirmation(
             Some("claude-opus-5-5"), Some(&machine_only), false, "p", &mut task).is_err());
         // Confirmée : accordée et tracée dans la consigne.
-        let confirmed = pin(Some("claude-opus-5-5"), "Rendu 3D de monument, finitions fines");
+        let confirmed = pin(Some("claude-opus-5-5"), "Refonte du solveur de contraintes, échec en A");
         enforce_class_s_model_confirmation(Some("claude-opus-5-5"), Some(&confirmed), false, "p", &mut task).unwrap();
-        assert!(task.starts_with("[Justification modèle classe S : Rendu 3D de monument"));
+        assert!(task.starts_with("[Justification modèle classe S : Refonte du solveur"));
         // Classe S déjà justifiée par tier=S, ou modèle de classe A : rien à demander.
         assert!(enforce_class_s_model_confirmation(Some("gpt-6.2-astra"), None, true, "p", &mut task).is_ok());
         assert!(enforce_class_s_model_confirmation(Some("claude-sonnet-5-5"), None, false, "p", &mut task).is_ok());
