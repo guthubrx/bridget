@@ -862,8 +862,6 @@ struct IsolatedDecisionFrame<'a> {
     #[serde(default)]
     tools: Option<Vec<String>>,
     #[serde(default)]
-    capabilities: Vec<String>,
-    #[serde(default)]
     mcp_servers: Vec<Value>,
     #[serde(default)]
     skills: Vec<Value>,
@@ -895,6 +893,15 @@ struct IsolatedDecisionContent<'a> {
     name: Option<&'a str>,
     #[serde(default, borrow)]
     input: Option<&'a serde_json::value::RawValue>,
+}
+
+/// Extension livrée avec Claude Code lui-même (`path: "builtin"`, `source: "...@builtin"`).
+fn is_builtin_claude_plugin(plugin: &Value) -> bool {
+    plugin.get("path").and_then(Value::as_str) == Some("builtin")
+        && plugin
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|source| source.ends_with("@builtin"))
 }
 
 fn parse_isolated_decision_output(
@@ -929,13 +936,11 @@ fn parse_isolated_decision_output(
                 || !frame.mcp_servers.is_empty()
                 || !frame.skills.is_empty()
                 || !frame.slash_commands.is_empty()
-                || !frame.plugins.is_empty()
-                || frame.capabilities.iter().any(|capability| {
-                    !matches!(
-                        capability.as_str(),
-                        "interrupt_receipt_v1" | "interrupt_cancel_queued_v1" | "msg_lifecycle_v1"
-                    )
-                })
+                // Claude Code 2.1.3xx déclare ses extensions intégrées même en mode
+                // restreint ; seule une extension installée hors du programme casse
+                // l'isolement. Les capacités décrivent le protocole, sans aucun droit :
+                // les filtrer rejetait toute réponse de chaque nouvelle version.
+                || !frame.plugins.iter().all(is_builtin_claude_plugin)
             {
                 return Err(ClaudeIsolatedDecisionError::InvalidOutput);
             }
