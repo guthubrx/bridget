@@ -1321,6 +1321,34 @@ pub(super) fn on_t3_thread_binding_fact(
     response
 }
 
+/// Avis « information » de l'agent attesté par cette connexion, jamais d'un autre.
+pub(super) fn on_information_notices_take(
+    conn_id: &str,
+    max_notices: u8,
+    max_bytes: u32,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Option<DaemonToWrapper> {
+    let st = state.lock().recover_poison();
+    let Some((agent, _)) = live_connection_identity(&st, conn_id) else {
+        return Some(DaemonToWrapper::InformationNotices { notices: Vec::new(), remaining: 0 });
+    };
+    let now = unix_timestamp();
+    let taken = crate::information_notices::take(
+        st.store.connection(),
+        &agent,
+        max_notices.min(8),
+        max_bytes.min(8192),
+        now,
+    );
+    Some(match taken {
+        Ok((notices, remaining)) => DaemonToWrapper::InformationNotices { notices, remaining },
+        Err(error) => {
+            warn!("avis information illisibles pour {agent}: {error}");
+            DaemonToWrapper::InformationNotices { notices: Vec::new(), remaining: 0 }
+        }
+    })
+}
+
 pub(super) fn on_daemon_identity_request(
     state: &Arc<Mutex<DaemonState>>,
 ) -> Option<DaemonToWrapper> {
@@ -1342,6 +1370,7 @@ pub(super) fn on_daemon_identity_request(
                 "auto_delegate_v1".to_string(),
                 "auto_delegate_v2".to_string(),
                 "admission_cancel_v1".to_string(),
+                "information_notices_v1".to_string(),
                 "worker_candidate_probe_v2".to_string(),
                 "worker_candidate_probe_permission_reasons_v1".to_string(),
                 "worker_workload_tools_v1".to_string(),
@@ -3863,7 +3892,9 @@ pub(super) fn service_refusal(
                 // greffe en a besoin pour savoir SUR QUELLE MACHINE il écrirait.
                 | WrapperToDaemon::SentinelStatusRead
                 | WrapperToDaemon::RegistryReload
-                | WrapperToDaemon::DaemonIdentityRequest => None,
+                | WrapperToDaemon::DaemonIdentityRequest
+                // Avis de l'agent attesté par la connexion : lecture marquée, jamais d'un autre.
+                | WrapperToDaemon::InformationNoticesTake { .. } => None,
                 WrapperToDaemon::RoleHandshake { .. }
                 | WrapperToDaemon::ChildRequest { .. }
                 | WrapperToDaemon::ChildRequestAnswered { .. }
@@ -4183,7 +4214,9 @@ pub(super) fn client_refusal(
                 // c'est le rôle Client qui l'emprunte (`daemon_identity`).
                 | WrapperToDaemon::SentinelStatusRead
                 | WrapperToDaemon::RegistryReload
-                | WrapperToDaemon::DaemonIdentityRequest => None,
+                | WrapperToDaemon::DaemonIdentityRequest
+                // Avis de l'agent attesté par la connexion : lecture marquée, jamais d'un autre.
+                | WrapperToDaemon::InformationNoticesTake { .. } => None,
                 WrapperToDaemon::RoleHandshake { .. }
                 | WrapperToDaemon::ChildRequest { .. }
                 | WrapperToDaemon::ChildRequestAnswered { .. }

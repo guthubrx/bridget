@@ -26,7 +26,7 @@ use std::io::BufReader;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(test)]
 use std::time::Instant;
@@ -814,7 +814,65 @@ fn execute_tool(
             outcome = execute_tool_at_with_identity(identity, name, arguments, &socket);
         }
     }
+    if let Ok(payload) = outcome.as_mut() {
+        attach_information_notices(identity, payload, &socket);
+    }
     outcome
+}
+
+/// 0 inconnu, 1 annoncée, 2 absente (daemon plus ancien) : une seule sonde par processus.
+static INFORMATION_NOTICES_FEATURE: AtomicU8 = AtomicU8::new(0);
+
+/// Joint à la réponse d'un outil les avis « information » jamais montrés à cet agent.
+/// Ils lui sont rendus au moment où il agit, sans réveil ni tour supplémentaire.
+/// Toute erreur est ignorée : l'outil appelé garde toujours son résultat.
+fn attach_information_notices(
+    identity: &crate::mcp_identity::ResolvedIdentity,
+    payload: &mut Value,
+    socket: &Path,
+) {
+    if identity.delegated_origin.is_some()
+        || identity.name == "local-usage-reader"
+        || !payload.is_object()
+        || INFORMATION_NOTICES_FEATURE.load(Ordering::Relaxed) == 2
+    {
+        return;
+    }
+    let Ok(mut connection) = registered_connection(&identity.name, &identity.instance_id, socket)
+    else {
+        return;
+    };
+    connection.set_deadline(Instant::now() + Duration::from_secs(3));
+    if INFORMATION_NOTICES_FEATURE.load(Ordering::Relaxed) == 0 {
+        match connection.exchange(&WrapperToDaemon::DaemonIdentityRequest) {
+            Ok(DaemonToWrapper::DaemonIdentityReport { features, .. }) => {
+                let supported = features.iter().any(|f| f == "information_notices_v1");
+                INFORMATION_NOTICES_FEATURE.store(if supported { 1 } else { 2 }, Ordering::Relaxed);
+                if !supported {
+                    return;
+                }
+            }
+            _ => return,
+        }
+    }
+    if let Ok(DaemonToWrapper::InformationNotices { notices, remaining }) =
+        connection.exchange(&WrapperToDaemon::InformationNoticesTake {
+            max_notices: 3,
+            max_bytes: 1500,
+        })
+        && !notices.is_empty()
+    {
+        payload["avis_bridget"] = json!({
+            "note": "Avis déposés pour toi sans réveil, montrés une seule fois. Aucune réponse attendue ; agis seulement si un avis te concerne.",
+            "avis": notices.iter().map(|n| json!({
+                "de": n.from,
+                "depose_a": n.sent_at,
+                "texte": n.body,
+                "tronque": n.truncated,
+            })).collect::<Vec<_>>(),
+            "restants": remaining,
+        });
+    }
 }
 
 #[cfg(test)]

@@ -53,6 +53,13 @@ impl IdempotencyStore {
                 format!("{}|{}", message.from, message.to)
             ],
         )?;
+        // Avis à montrer une fois, joint à la prochaine réponse d'outil du destinataire.
+        tx.execute_batch(crate::information_notices::SCHEMA)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO information_notices(target,id,sender,ts,body,shown_at)
+             VALUES(?1,?2,?3,?4,?5,NULL)",
+            params![message.to, message.id, message.from, now, message.body],
+        )?;
         tx.commit()?;
         Ok(())
     }
