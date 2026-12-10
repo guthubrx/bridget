@@ -1,0 +1,27 @@
+{
+ "fenetre": {
+  "debut": 1795651200,
+  "fin": 1796860800,
+  "jours": 14.0
+ },
+ "missions": 1788,
+ "depense_usd": 7807.66,
+ "part_classe_S_pct": 75.2,
+ "etapes_relues": 559,
+ "approbation_pct": 41.5,
+ "cout_etapes_refusees_usd": 2801.01,
+ "cout_etapes_refusees_pct_depense": 35.9,
+ "cout_par_etape_approuvee_usd": 21.92,
+ "points_nouveaux_dernier_renvoi_pct": 89.1,
+ "etapes_porte_environnement": 40,
+ "approbation_exigence_navigateur_pct": 18.5,
+ "approbation_1er_passage_par_relecteur": {
+  "?": "42/63",
+  "composer": "0/21",
+  "glm": "2/28",
+  "neon": "21/46",
+  "opus": "40/64",
+  "sol": "2/32",
+  "sonnet": "45/54"
+ }
+}
