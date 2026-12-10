@@ -2302,7 +2302,11 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
 {\"verdict\":\"escalate\",\"reason\":\"...\"}\n\
 - `approve` : livrable conforme, clôt la boucle et débloque les étapes suivantes.\n\
 - `revise` : défauts corrigeables dans le périmètre ; le producteur reprendra avec tes `blocking_points`.\n\
-- `escalate` : blocage hors périmètre, ambiguïté produit ou arbitrage humain requis ; arrêt immédiat vers le parent.\n";
+- `escalate` : blocage hors périmètre, ambiguïté produit ou arbitrage humain requis ; arrêt immédiat vers le parent.\n\
+\n## Règle de relecture stable\n\
+- Premier passage : relève en une seule fois TOUS les défauts bloquants que tu constates, sans en garder pour plus tard.\n\
+- Passages suivants : ne bloque que sur les points déjà signalés et non corrigés, ou sur une régression introduite par les dernières modifications (commence alors le point par « Régression : »). Une remarque nouvelle d'un autre type ne bloque pas : Bridget la transmet comme réserve.\n\
+- Ne bloque pas sur une preuve que le producteur ne peut pas produire là où il travaille (navigateur, mesure matérielle) : signale-la comme réserve.\n";
     let readonly_note = if verify.posture == Some(SpawnPosture::Discovery)
         || matches!(verify.workspace, Some(WorkspaceRequest::CommitView { .. }))
     {
@@ -2317,6 +2321,21 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
 
     let mut variable_tail =
         format!("\n## Contexte de l'itération courante ({iteration}/{max_iterations})\n");
+    if let Some(cs) = step.convergence_state.as_ref() {
+        let prior: Vec<&str> = cs
+            .iterations
+            .iter()
+            .filter(|it| it.verdict.as_deref() == Some("revise"))
+            .flat_map(|it| it.blocking_points.iter().map(String::as_str))
+            .collect();
+        if !prior.is_empty() {
+            variable_tail.push_str("- Points bloquants signalés aux passages précédents (vérifie s'ils sont corrigés) :\n");
+            for point in prior.iter().take(16) {
+                let clipped: String = point.chars().take(300).collect();
+                variable_tail.push_str(&format!("  - {clipped}\n"));
+            }
+        }
+    }
     if let Some(cs) = step.convergence_state.as_ref()
         && let Some(tid) = cs.producer_task_id.as_deref()
     {
@@ -2670,6 +2689,20 @@ pub(crate) fn build_enriched_step_task(
     blackboard: &BTreeMap<String, NativeGraphBlackboardEntry>,
 ) -> (String, u32) {
     let mut invariant = format!("## Consigne de cette étape\n{}", step.delegation.task);
+    // Le producteur connaît d'avance les contrôles : il vise juste au premier jet.
+    if let Some(conv) = step.convergence.as_ref() {
+        invariant.push_str("\n\n## Contrôles qui suivront ton travail\n");
+        if let Some(gate) = conv.gate.as_ref() {
+            invariant.push_str(&format!(
+                "- Porte de tests automatique, sans IA : `{}`. Lance-la toi-même dans ton dossier avant de rendre la main et corrige jusqu'à ce qu'elle passe (code 0). Committe ton travail avant de rendre la main.\n",
+                gate.argv.join(" ")
+            ));
+        }
+        let criteria: String = conv.verify.task.chars().take(2000).collect();
+        invariant.push_str(&format!(
+            "- Ensuite, un relecteur indépendant vérifiera ceci (vise ces critères dès ce premier jet, preuves et tests compris) :\n{criteria}\n"
+        ));
+    }
     if !step.blackboard_writes.is_empty() {
         invariant.push_str(&format!(
             "\n\n## Contrat tableau noir (optionnel en fin de réponse)\n\
@@ -8138,6 +8171,25 @@ pub(crate) fn apply_gate_result(
         cs.phase = "pending_verify".into();
         return;
     }
+    // Échec dû à l'environnement (artefact compilé, dépendance ou données absents du
+    // dossier de travail) : ce n'est pas une faute du producteur, aucun tour consommé.
+    if dirty_worktree_reason.is_none()
+        && !outcome.timed_out
+        && let Some(missing) = gate_environment_missing(&outcome.output_excerpt)
+    {
+        if let Some(iter_rec) = cs.iterations.last_mut() {
+            iter_rec.gate_passed = Some(false);
+            iter_rec.gate_exit_code = outcome.exit_code;
+            iter_rec.gate_timed_out = false;
+            iter_rec.gate_duration_ms = Some(outcome.duration_ms);
+            iter_rec.gate_output_excerpt = Some(outcome.output_excerpt.clone());
+            iter_rec.reason = Some(format!(
+                "porte non exécutable : environnement incomplet ({missing}) ; relecture sans le résultat des tests. Déclarer la préparation du projet pour rétablir la porte."
+            ));
+        }
+        cs.phase = "pending_verify".into();
+        return;
+    }
     cs.gate_failures = cs.gate_failures.saturating_add(1);
     cs.gate_saved_verifier_calls = cs.gate_saved_verifier_calls.saturating_add(1);
     let (fp, reason, excerpt) = if let Some(dirty_err) = dirty_worktree_reason {
@@ -8209,6 +8261,63 @@ pub(crate) fn apply_gate_result(
     cs.phase = "pending_produce".into();
 }
 
+/// Élément d'environnement manquant dans la sortie d'une porte, s'il ne relève pas du code
+/// produit : artefact compilé (build/, .node, .wasm), dépendance (node_modules, paquet nommé)
+/// ou données hors dépôt. Un fichier source relatif absent reste une faute du producteur.
+fn gate_environment_missing(output: &str) -> Option<String> {
+    let markers = ["Cannot find module '", "Cannot find package '", "ENOENT: no such file or directory, open '", "ENOENT: no such file or directory, stat '"];
+    for line in output.lines() {
+        for marker in markers {
+            let Some(start) = line.find(marker) else { continue };
+            let rest = &line[start + marker.len()..];
+            let name = rest.split('\'').next().unwrap_or("");
+            let lower = name.to_ascii_lowercase();
+            let artefact = lower.contains("/build/") || lower.starts_with("build/")
+                || lower.ends_with(".node") || lower.ends_with(".wasm") || lower.contains("/node_modules/");
+            let package = !name.starts_with('.') && !name.starts_with('/') && !name.is_empty();
+            let external_data = name.starts_with('/') && !name.contains("/.worktrees/") && !name.contains("/repository/");
+            if artefact || package || external_data {
+                return Some(name.chars().take(160).collect());
+            }
+        }
+    }
+    None
+}
+
+fn review_words(text: &str) -> std::collections::BTreeSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 5)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Sépare les points bloquants d'un renvoi : premier passage, tout bloque ; ensuite, seuls
+/// les points proches d'un point déjà signalé, ou préfixés « Régression », restent bloquants.
+fn split_stable_review_points(points: Vec<String>, prior: &[&str]) -> (Vec<String>, Vec<String>) {
+    if prior.is_empty() {
+        return (points, Vec::new());
+    }
+    let prior_words: Vec<_> = prior.iter().map(|p| review_words(p)).collect();
+    let mut blocking = Vec::new();
+    let mut reserves = Vec::new();
+    for point in points {
+        let lower = point.trim_start().to_lowercase();
+        let regression = lower.starts_with("régression") || lower.starts_with("regression");
+        let words = review_words(&point);
+        let known = prior_words.iter().any(|prev| {
+            let common = words.intersection(prev).count();
+            let union = words.union(prev).count().max(1);
+            common * 4 >= union
+        });
+        if regression || known {
+            blocking.push(point);
+        } else {
+            reserves.push(point);
+        }
+    }
+    (blocking, reserves)
+}
+
 /// Applique la transition déterministe d'un verdict de vérificateur sur une étape de convergence.
 pub(crate) fn apply_verifier_verdict(
     step: &mut NativeGraphStepRecord,
@@ -8255,6 +8364,49 @@ pub(crate) fn apply_verifier_verdict(
             blocking_points,
             fingerprint,
         } => {
+            // Relecture stable : après le premier passage, seuls les points déjà signalés
+            // ou une régression déclarée bloquent ; toute remarque nouvelle devient réserve.
+            let prior: Vec<&str> = cs
+                .iterations
+                .iter()
+                .rev()
+                .skip(1)
+                .filter(|it| it.verdict.as_deref() == Some("revise"))
+                .flat_map(|it| it.blocking_points.iter().map(String::as_str))
+                .collect();
+            let (blocking_points, reserves) = split_stable_review_points(blocking_points, &prior);
+            if blocking_points.is_empty() && !reserves.is_empty() {
+                let approved_reason = format!(
+                    "Approuvé avec réserves (relecture stable : remarques nouvelles non bloquantes). {reason} | Réserves : {}",
+                    reserves.join(" ; ")
+                );
+                if let Some(iter_rec) = cs.iterations.last_mut() {
+                    iter_rec.verdict = Some("approve".into());
+                    iter_rec.reason = Some(truncate_reason_clean(&approved_reason, MAX_VERIFIER_REASON_CHARS));
+                }
+                cs.phase = "done".into();
+                cs.outcome = Some("approved".into());
+                step.state = "completed".into();
+                step.finished_at = Some(now);
+                step.error = None;
+                if let Some(ptid) = cs.producer_task_id.clone() {
+                    step.task_id = Some(ptid);
+                }
+                return;
+            }
+            let reason = if reserves.is_empty() {
+                reason
+            } else {
+                truncate_reason_clean(
+                    &format!("{reason} | Réserves non bloquantes : {}", reserves.join(" ; ")),
+                    MAX_VERIFIER_REASON_CHARS,
+                )
+            };
+            let fingerprint = if reserves.is_empty() {
+                fingerprint
+            } else {
+                blocking_fingerprint(&reason, &blocking_points)
+            };
             if let Some(iter_rec) = cs.iterations.last_mut() {
                 iter_rec.verdict = Some("revise".into());
                 iter_rec.reason = Some(reason.clone());
@@ -12921,6 +13073,40 @@ mod tests {
             step.convergence_state.as_ref().unwrap().outcome.as_deref(),
             Some("approved")
         );
+
+        // 1 bis) Relecture stable : au tour 2, une remarque nouvelle devient réserve et
+        // l'étape est approuvée ; une régression déclarée reste bloquante.
+        let second_pass = |points: &str| {
+            let mut st = mk_step(4, true);
+            apply_verifier_verdict(
+                &mut st,
+                parse_convergence_verdict(
+                    "{\"verdict\":\"revise\",\"reason\":\"calcul\",\"blocking_points\":[\"erreur de calcul dans la grille des ombres portées\"]}",
+                ),
+                20,
+            );
+            st.convergence_state.as_mut().unwrap().phase = "verifying".into();
+            st.convergence_state.as_mut().unwrap().iterations.push(mk_test_iter(
+                2, 0, "prod-1", 2, Some("d".repeat(40)), Some("ver-2"),
+            ));
+            apply_verifier_verdict(
+                &mut st,
+                parse_convergence_verdict(&format!(
+                    "{{\"verdict\":\"revise\",\"reason\":\"suite\",\"blocking_points\":[\"{points}\"]}}"
+                )),
+                30,
+            );
+            st
+        };
+        let reserved = second_pass("documentation du module absente dans le guide utilisateur");
+        assert_eq!(reserved.state, "completed");
+        let last = reserved.convergence_state.as_ref().unwrap().iterations.last().unwrap();
+        assert_eq!(last.verdict.as_deref(), Some("approve"));
+        assert!(last.reason.as_deref().unwrap().contains("Réserves : documentation du module"));
+        let regression = second_pass("Régression : le menu principal ne s'ouvre plus du tout");
+        assert_eq!(regression.state, "running");
+        let still = second_pass("la grille des ombres portées garde une erreur de calcul");
+        assert_eq!(still.state, "running", "un point déjà signalé reste bloquant");
 
         // 2) Stagnation sur mêmes blocking_points dès le tour 2 (avant max_iterations=4).
         let mut stag = mk_step(4, true);
@@ -20220,5 +20406,23 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod gate_environment_tests {
+    use super::gate_environment_missing;
+
+    #[test]
+    fn echec_d_environnement_distingue_d_une_faute_du_producteur() {
+        assert_eq!(
+            gate_environment_missing("Error: Cannot find module '/w/.worktrees/a/build/ville-rust-linux-x64.node'").as_deref(),
+            Some("/w/.worktrees/a/build/ville-rust-linux-x64.node")
+        );
+        assert!(gate_environment_missing("Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@guthubrx/mfa-kit' imported").is_some());
+        assert!(gate_environment_missing("ENOENT: no such file or directory, open '/Users/moi/parix-reserve/cartes/x.bin'").is_some());
+        // Un module source relatif oublié par le producteur reste sa faute.
+        assert!(gate_environment_missing("Cannot find module './src/ville/nouveau.js'").is_none());
+        assert!(gate_environment_missing("✖ calcul : attendu 3, obtenu 4").is_none());
     }
 }
