@@ -852,11 +852,12 @@ function wireMirrorInteractions(root) {
 
       pop.innerHTML = `<div class="ef-hp-head"><span>${esc(b.label)}</span><span class="${yCls}">${esc(yTxt)}</span></div>
         <div class="ef-hp-grid">
-          <div><span class="ef-hp-k">${en ? "Succeeded" : "Tâches réussies"}</span>${ok} / ${tot}<br><span class="ef-muted">${Number(b.failed) || 0} ${en ? "failed" : "en échec"} · ${Number(b.cancelled) || 0} ${en ? "cancelled" : "annulées"}</span></div>
+          <div><span class="ef-hp-k">${en ? "Succeeded" : "Tâches réussies"}</span>${ok} / ${tot}</div>
           <div><span class="ef-hp-k">${en ? "API & wasted" : "Coût API & gaspillé"}</span>${fmtUsd(apiUsd, st.lang)} (${fmtUsd(wastedUsd, st.lang)})</div>
           <div><span class="ef-hp-k">${en ? "Cost / ok task" : "Coût / tâche réussie"}</span>${perOk !== null ? `${fmtUsd(perOk, st.lang)} / ok` : "-"}</div>
           <div><span class="ef-hp-k">Classes S / A / B / C</span>${Number(b.cls_s) || 0} / ${Number(b.cls_a) || 0} / ${Number(b.cls_b) || 0} / ${Number(b.cls_c) || 0}</div>
         </div>
+        <div class="ef-hp-sub">${Number(b.failed) || 0} ${en ? "failed" : "en échec"} · ${Number(b.cancelled) || 0} ${en ? "cancelled" : "annulées"}</div>
         <div class="ef-hp-diags">${diagHtml}</div>`;
 
       pop.classList.toggle("ef-hp-left", idx >= st.series.length / 2);

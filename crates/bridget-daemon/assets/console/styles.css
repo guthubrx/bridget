@@ -1697,6 +1697,7 @@ html[data-theme="light"] .utraj-sw-other-0 { background: #5b6575; } html[data-th
 .ef-hp-warn { color: var(--warn, #f59e0b); }
 .ef-hp-bad { color: var(--err, #ef4444); }
 .ef-hp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; padding: 6px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.ef-hp-sub { color: var(--muted); font-size: 11px; padding: 4px 0 0; white-space: nowrap; }
 .ef-hp-k { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif; font-size: 10.5px; display: block; }
 .ef-hp-diags { margin-top: 7px; display: flex; flex-direction: column; gap: 4px; }
 .ef-hp-diag { display: flex; align-items: flex-start; gap: 6px; font-size: 11px; line-height: 1.35; }
