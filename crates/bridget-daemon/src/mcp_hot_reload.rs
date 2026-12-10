@@ -36,6 +36,9 @@ const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const INSTALL_ROOT_REL: &str = ".local/lib/bridget-communication";
 const ACTIVE_LINK_REL: &str = ".local/bin/bridget";
+/// macOS : application à identité stable (autorisations conservées), remplacée
+/// en bloc à chaque livraison. Racine gérée au même titre que `INSTALL_ROOT_REL`.
+const APP_BUNDLE_REL: &str = "Applications/Bridget.app";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileFingerprint {
@@ -359,27 +362,42 @@ fn resolve_watch_target(inputs: &WatchEnvInputs) -> Option<ResolvedWatch> {
         });
     }
 
-    let managed_root = inputs
+    // Racines gérées : arborescence des versions et, sur macOS, Bridget.app.
+    let managed_roots: Vec<PathBuf> = inputs
         .home
-        .as_ref()
-        .map(|home| home.join(INSTALL_ROOT_REL))
-        .and_then(|root| fs::canonicalize(root).ok());
+        .iter()
+        .flat_map(|home| [home.join(INSTALL_ROOT_REL), home.join(APP_BUNDLE_REL)])
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .collect();
+    let root_of = |path: &Path| {
+        fs::canonicalize(path).ok().and_then(|canon| {
+            managed_roots
+                .iter()
+                .find(|root| canon.starts_with(root))
+                .cloned()
+        })
+    };
+    // Une cible hors des racines garde le verrou historique : la relance sera refusée.
+    let locked_root = |path: &Path| root_of(path).or_else(|| managed_roots.first().cloned());
     let default_active_link = inputs.home.as_ref().map(|home| home.join(ACTIVE_LINK_REL));
+    let is_active_link = |path: &Path| default_active_link.as_deref() == Some(path);
 
     // Si une passation précédente connaissait déjà le lien surveillé, on le conserve
-    // en gardant le verrou `managed_root` s'il s'agit du lien installé canonique.
+    // en gardant le verrou de racine gérée s'il s'agit du lien installé canonique
+    // ou de l'exécutable de Bridget.app.
     if let Some(link) = inputs
         .handoff_watch_link
         .as_ref()
         .filter(|p| !p.as_os_str().is_empty())
     {
-        let keep_managed_root = default_active_link
+        let in_app = inputs
+            .home
             .as_ref()
-            .is_some_and(|active| active == link);
+            .is_some_and(|home| link.starts_with(home.join(APP_BUNDLE_REL)));
         return Some(ResolvedWatch {
             watch_link: link.clone(),
-            managed_root: if keep_managed_root {
-                managed_root
+            managed_root: if is_active_link(link) || in_app {
+                locked_root(link)
             } else {
                 None
             },
@@ -395,24 +413,16 @@ fn resolve_watch_target(inputs: &WatchEnvInputs) -> Option<ResolvedWatch> {
         && let Some(abs_t3) = resolve_absolute_no_follow(t3_exec)
     {
         if is_symlink_path(&abs_t3) {
-            let keep_managed_root = default_active_link
-                .as_ref()
-                .is_some_and(|active| active == &abs_t3);
             return Some(ResolvedWatch {
-                watch_link: abs_t3,
-                managed_root: if keep_managed_root {
-                    managed_root
+                managed_root: if is_active_link(&abs_t3) {
+                    locked_root(&abs_t3)
                 } else {
                     None
                 },
+                watch_link: abs_t3,
             });
         }
-        let in_managed = managed_root.as_ref().is_some_and(|root| {
-            fs::canonicalize(&abs_t3)
-                .ok()
-                .is_some_and(|canon| canon.starts_with(root))
-        });
-        if !in_managed {
+        if root_of(&abs_t3).is_none() {
             return None;
         }
     }
@@ -422,37 +432,42 @@ fn resolve_watch_target(inputs: &WatchEnvInputs) -> Option<ResolvedWatch> {
         && let Some(abs_argv0) = resolve_absolute_no_follow(argv0)
         && is_symlink_path(&abs_argv0)
     {
-        let keep_managed_root = default_active_link
-            .as_ref()
-            .is_some_and(|active| active == &abs_argv0);
         return Some(ResolvedWatch {
-            watch_link: abs_argv0,
-            managed_root: if keep_managed_root {
-                managed_root
+            managed_root: if is_active_link(&abs_argv0) {
+                locked_root(&abs_argv0)
             } else {
                 None
             },
+            watch_link: abs_argv0,
+        });
+    }
+
+    let exe = inputs
+        .current_exe
+        .as_ref()
+        .and_then(|p| fs::canonicalize(p).ok())?;
+    let exe_root = root_of(&exe)?;
+    // Cas C : exécutable de Bridget.app lancé directement (sessions de T3 Code) :
+    // l'application est remplacée en bloc, on surveille donc ce même chemin.
+    if inputs
+        .home
+        .as_ref()
+        .and_then(|home| fs::canonicalize(home.join(APP_BUNDLE_REL)).ok())
+        .is_some_and(|app| app == exe_root)
+    {
+        return Some(ResolvedWatch {
+            watch_link: exe,
+            managed_root: Some(exe_root),
         });
     }
 
     // Cas B : le lanceur (ex. T3 Code) a résolu le lien avant `exec` ; `current_exe`
     // réside dans `~/.local/lib/bridget-communication/<build>/bin/bridget`.
-    if let (Some(root), Some(active_link), Some(exe)) = (
-        managed_root,
-        default_active_link,
-        inputs
-            .current_exe
-            .as_ref()
-            .and_then(|p| fs::canonicalize(p).ok()),
-    ) && exe.starts_with(&root)
-    {
-        return Some(ResolvedWatch {
-            watch_link: active_link,
-            managed_root: Some(root),
-        });
-    }
-
-    None
+    let active_link = default_active_link?;
+    Some(ResolvedWatch {
+        managed_root: root_of(&active_link).or(Some(exe_root)),
+        watch_link: active_link,
+    })
 }
 
 fn validate_owner_and_mode_dir(dir: &Path, euid: u32) -> Result<(), &'static str> {
@@ -942,6 +957,73 @@ mod tests {
             .is_none()
         );
 
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bridget_app_remplacee_en_bloc_est_surveillee_et_relancable() {
+        let home = private_temp_dir("app");
+        let euid = current_euid();
+        for dir in ["Applications", ".local", ".local/bin"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+            fs::set_permissions(home.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let app_exe = home.join(APP_BUNDLE_REL).join("Contents/MacOS/bridget");
+        write_exec_file(&app_exe, TEST_EXEC_BYTES, 0o755);
+        let active_link = home.join(ACTIVE_LINK_REL);
+        symlink(&app_exe, &active_link).unwrap();
+        let canonical_exe = fs::canonicalize(&app_exe).unwrap();
+
+        // Cas C : lancé directement depuis Bridget.app (sessions de T3 Code).
+        let direct = resolve_watch_target(&WatchEnvInputs {
+            home: Some(home.clone()),
+            argv0: Some(app_exe.clone()),
+            current_exe: Some(app_exe.clone()),
+            ..Default::default()
+        })
+        .expect("Bridget.app surveillée");
+        assert_eq!(direct.watch_link, canonical_exe);
+        let (_, before) =
+            validate_target_binary(&direct.watch_link, direct.managed_root.as_deref(), euid)
+                .unwrap();
+
+        // Cas A : lancé par le lien actif qui pointe dans Bridget.app.
+        let by_link = resolve_watch_target(&WatchEnvInputs {
+            home: Some(home.clone()),
+            argv0: Some(active_link.clone()),
+            current_exe: Some(app_exe.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(by_link.watch_link, active_link);
+        validate_target_binary(&by_link.watch_link, by_link.managed_root.as_deref(), euid)
+            .expect("cible dans Bridget.app acceptée");
+
+        // Livraison : l'application est remplacée en bloc, la nouvelle empreinte est vue.
+        let app = home.join(APP_BUNDLE_REL);
+        fs::rename(&app, home.join("Applications/.Bridget.app.prev")).unwrap();
+        write_exec_file(&app_exe, &[TEST_EXEC_BYTES, b"v2"].concat(), 0o755);
+        let (_, after) =
+            validate_target_binary(&direct.watch_link, direct.managed_root.as_deref(), euid)
+                .unwrap();
+        assert_ne!(before, after);
+
+        // Un lien actif hors des racines gérées reste refusé.
+        let outside = home.join("ailleurs/bridget");
+        write_exec_file(&outside, TEST_EXEC_BYTES, 0o755);
+        fs::remove_file(&active_link).unwrap();
+        symlink(&outside, &active_link).unwrap();
+        let locked = resolve_watch_target(&WatchEnvInputs {
+            home: Some(home.clone()),
+            argv0: Some(active_link.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            validate_target_binary(&locked.watch_link, locked.managed_root.as_deref(), euid)
+                .unwrap_err(),
+            "target_outside_managed_root"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
