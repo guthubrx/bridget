@@ -6005,9 +6005,17 @@ fn native157_fallback_aucune_elevation_des_droits() {
         .unwrap();
     let snapshot = task.permission_snapshot.unwrap();
     assert_eq!(snapshot.child_policy["permission_mode"], "dontAsk");
+    // Depuis 6147dfb5, `allowed_tools` ajoute les deux outils MCP Bridget en lecture
+    // seule (fichier omis de la vue de commit, artefact publié) ; `tools` reste inchangé.
     assert_eq!(
         snapshot.child_policy["allowed_tools"],
-        json!(["Read", "Glob", "Grep"])
+        json!([
+            "Read",
+            "Glob",
+            "Grep",
+            "mcp__bridget__bridget_read_commit_file",
+            "mcp__bridget__bridget_read_artifact"
+        ])
     );
     assert_eq!(
         snapshot.child_policy["tools"],

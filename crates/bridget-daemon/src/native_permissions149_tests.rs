@@ -1784,7 +1784,11 @@ fn native171_configured_absolute_claude_reduced_path_preserves_identity_and_rech
     let config = root.join(".claude");
     fs::create_dir(&config).unwrap();
     fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
-    let bin = root.join(".local/bin");
+    // Dossier hors `$HOME/.local/bin` et `$HOME/.cargo/bin` : depuis d15dae76,
+    // `build_environment` ajoute ces deux dossiers au PATH quand ils existent. Le
+    // lien configuré doit rester absent du PATH réduit pour protéger l'identité
+    // du chemin absolu.
+    let bin = root.join("opt/claude-bin");
     let versions = root.join(".local/share/claude/versions");
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(&versions).unwrap();

@@ -2333,18 +2333,17 @@ fn spec221_origin_busy_refusal_keeps_scope_and_never_projects_private_cause() {
         assert_eq!(view["code"], "permission_attestation_unavailable");
         assert_eq!(view["detail"]["cause"], code);
         assert_eq!(view["detail"]["scope"], "this_attestation");
-        assert!(
-            view["detail"]["recovery"]
-                .as_str()
-                .unwrap()
-                .contains("déjà être admise")
-        );
-        assert!(
-            view["detail"]["recovery"]
-                .as_str()
-                .unwrap()
-                .contains("ne répare pas")
-        );
+        let recovery = view["detail"]["recovery"].as_str().unwrap();
+        // Depuis 8b25b921, `origin_binding_unavailable` a sa propre reprise : vérifier
+        // l'admission durable puis rejouer à l'identique ; les deux autres codes
+        // rappellent qu'une mission peut déjà être admise.
+        if code == "origin_binding_unavailable" {
+            assert!(recovery.contains("admission durable"), "{code}");
+            assert!(recovery.contains("rejouer strictement"), "{code}");
+        } else {
+            assert!(recovery.contains("déjà être admise"), "{code}");
+        }
+        assert!(recovery.contains("ne répare pas"), "{code}");
     }
     let busy = origin_attestation_refusal("origin_proof_busy");
     assert_eq!(failure("origin_proof_busy"), busy);
@@ -15851,7 +15850,13 @@ fn spec172_continuation_rotated_parent_begins_one_round_on_same_child() {
 
 #[test]
 fn spec172_continuation_renewed_turn_reaches_worker_proof_without_mutating_task() {
-    let (st, config, mut task, _result) = remote162_capture_fixture();
+    // La continuation exige une tâche avec garde keep_alive et un résultat disponible
+    // (sinon `keep_alive_not_enabled` / `round_in_progress` précèdent le contrôle des droits).
+    let (st, config, mut task, _result) = remote162_capture_fixture_guarded(true);
+    task.state = "result_available".into();
+    task.result = Some("premier résultat".into());
+    task.result_sent = true;
+    task.idle_deadline_at = Some(unix_timestamp() + 120);
     let mut parent = continuation172_parent();
     parent.cwd.clone_from(&task.cwd);
     task.permission_snapshot = Some(crate::native_permissions::snapshot(
@@ -15862,6 +15867,8 @@ fn spec172_continuation_renewed_turn_reaches_worker_proof_without_mutating_task(
         Path::new(&task.cwd),
     ));
     st.delegation_store.save(&task).unwrap();
+    // État relu après `save` (qui renseigne `completed_at`) : référence de non-mutation.
+    let task = st.delegation_store.get(&task.task_id).unwrap().unwrap();
     let before = serde_json::to_value(&task).unwrap();
     let mut current = parent;
     current.run_id = "run:851".into();
