@@ -840,8 +840,9 @@ function wireMirrorInteractions(root) {
       const yCls = b.yield_pct !== null && b.yield_pct >= 80 ? "ef-hp-ok" : (b.yield_pct !== null && b.yield_pct < 60 ? "ef-hp-bad" : "ef-hp-warn");
       const diags = Array.isArray(b.diagnostics) ? b.diagnostics : [];
       const diagItems = diags.map((d) => `<div class="ef-hp-diag">${svgDot(sevColor(d.severity, cols), 7)}<span>${esc(d.detail)}</span></div>`);
-      if (blds.length) {
-        diagItems.push(`<div class="ef-hp-diag">${svgDot(cols.build, 7)}<span>${esc(deployCountText(blds.length, en))}${en ? " in this slot" : " sur ce créneau"}</span></div>`);
+      // À partir de deux, le diagnostic serveur dit déjà le nombre de versions déployées.
+      if (blds.length === 1) {
+        diagItems.push(`<div class="ef-hp-diag">${svgDot(cols.build, 7)}<span>${esc(deployCountText(1, en))}${en ? " in this slot" : " sur ce créneau"}</span></div>`);
       }
       const diagHtml = diagItems.length
         ? diagItems.join("")
@@ -851,7 +852,7 @@ function wireMirrorInteractions(root) {
 
       pop.innerHTML = `<div class="ef-hp-head"><span>${esc(b.label)}</span><span class="${yCls}">${esc(yTxt)}</span></div>
         <div class="ef-hp-grid">
-          <div><span class="ef-hp-k">${en ? "Succeeded" : "Tâches réussies"}</span>${ok} / ${tot} (${Number(b.failed) || 0} éch. · ${Number(b.cancelled) || 0} ann.)</div>
+          <div><span class="ef-hp-k">${en ? "Succeeded" : "Tâches réussies"}</span>${ok} / ${tot}<br><span class="ef-muted">${Number(b.failed) || 0} ${en ? "failed" : "en échec"} · ${Number(b.cancelled) || 0} ${en ? "cancelled" : "annulées"}</span></div>
           <div><span class="ef-hp-k">${en ? "API & wasted" : "Coût API & gaspillé"}</span>${fmtUsd(apiUsd, st.lang)} (${fmtUsd(wastedUsd, st.lang)})</div>
           <div><span class="ef-hp-k">${en ? "Cost / ok task" : "Coût / tâche réussie"}</span>${perOk !== null ? `${fmtUsd(perOk, st.lang)} / ok` : "-"}</div>
           <div><span class="ef-hp-k">Classes S / A / B / C</span>${Number(b.cls_s) || 0} / ${Number(b.cls_a) || 0} / ${Number(b.cls_b) || 0} / ${Number(b.cls_c) || 0}</div>
