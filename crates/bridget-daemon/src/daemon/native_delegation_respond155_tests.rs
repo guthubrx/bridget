@@ -360,7 +360,11 @@ fn native155_respond_mcp_champs_inconnus() {
         "request_id":"request155","decision":"accept","answer":{"q1":["bleu"]},"parent":"forged"}),
         Path::new("/missing-native155.sock"),
     );
-    assert!(matches!(result,Err(ClientError::InvalidParams(message)) if message=="champ inconnu"));
+    // Depuis 642d8f4b, le refus nomme le champ fautif et l'outil, avant toute connexion.
+    assert!(matches!(result,Err(ClientError::InvalidParams(message))
+        if message.contains("champ inconnu `parent`")
+            && message.contains("bridget_task_respond")
+            && message.contains("Cet appel n'a pas été envoyé")));
 }
 
 #[test]

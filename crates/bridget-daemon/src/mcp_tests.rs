@@ -921,6 +921,8 @@ fn native153_mcp_continue_catalogue_et_champs_fermes() {
                 .unwrap()
                 .contains("sources_not_verified")
         );
+        // Depuis 642d8f4b, le refus nomme le champ fautif et l'outil ; il reste
+        // un refus de forme (InvalidParams).
         assert!(matches!(
             execute_tool_at(
                 "owner",
@@ -928,7 +930,10 @@ fn native153_mcp_continue_catalogue_et_champs_fermes() {
                 args.as_object().unwrap(),
                 &socket
             ),
-            Err(ToolError::InvalidParams(message)) if message == "champ inconnu"
+            Err(ToolError::InvalidParams(message))
+                if message.contains("champ inconnu `parent`")
+                    && message.contains(name)
+                    && message.contains("Cet appel n'a pas été envoyé")
         ));
     }
     let continuation = catalogue
@@ -1696,7 +1701,8 @@ fn native151_facade_eof_attente_et_statut_bloque() {
                     },
                 ) => {
                     assert_eq!(task_ids, ["task"]);
-                    assert_eq!(wait_timeout, Some(3600));
+                    // 3600 s demandées moins la marge de retour de 10 s (140d0321).
+                    assert_eq!(wait_timeout, Some(3590));
                 }
                 (
                     "bridget_task_status",
@@ -2216,7 +2222,8 @@ fn native151_facade_attentes_transmettent_et_rendent_les_contrats() {
                     },
                 ) => {
                     assert_eq!(task_ids, ["task"]);
-                    assert_eq!(wait_timeout, Some(600));
+                    // Défaut de 600 s moins la marge de retour de 10 s (140d0321).
+                    assert_eq!(wait_timeout, Some(590));
                     write_command(
                         &mut writer,
                         DaemonToWrapper::NativeDelegationResult {
@@ -2232,7 +2239,8 @@ fn native151_facade_attentes_transmettent_et_rendent_les_contrats() {
                     },
                 ) => {
                     assert_eq!(request_id, "request");
-                    assert_eq!(wait_timeout, 600);
+                    // Défaut de 600 s moins la marge de retour de 10 s (140d0321).
+                    assert_eq!(wait_timeout, 590);
                     write_command(
                         &mut writer,
                         DaemonToWrapper::RequestWaitResult {
@@ -2436,13 +2444,26 @@ fn matrice_fr009_couvre_les_quinze_cas() {
                     json!({ "tools": { "listChanged": true } })
                 );
             }
-            "tools" => assert_eq!(
-                responses.last().unwrap()["result"]["tools"]
+            "tools" => {
+                let tools = responses.last().unwrap()["result"]["tools"]
                     .as_array()
-                    .unwrap()
-                    .len(),
-                37
-            ),
+                    .unwrap();
+                // 37 outils en novembre ; +4 voulus : graphes (bridget_delegate_graph,
+                // bridget_graph_status, bridget_graph_cancel) et bridget_usage (342).
+                for name in [
+                    "bridget_delegate_graph",
+                    "bridget_graph_status",
+                    "bridget_graph_cancel",
+                    "bridget_usage",
+                ] {
+                    assert!(
+                        tools.iter().any(|tool| tool["name"] == name),
+                        "{} : outil {name} absent",
+                        case["name"]
+                    );
+                }
+                assert_eq!(tools.len(), 41, "{}", case["name"])
+            }
             "tools_twice" => assert_eq!(responses[1]["result"], responses[2]["result"]),
             "ping" => assert_eq!(responses.last().unwrap()["result"], json!({})),
             "tool_unavailable" => {
@@ -3844,6 +3865,27 @@ fn wait_recovery196(fail_in_wait: bool) {
         if fail_in_wait {
             reply_caller_scope(&listener, json!({"version":1,"caller_read_only":false}));
             reply_wait196(&listener, 45, None);
+            // 62f647bc : avant l'unique relecture, le client reprend lui-même l'attente
+            // coupée sur une nouvelle connexion, avec le temps restant (sans mutation).
+            // Les reprises sont ici épuisées par de nouvelles coupures.
+            for _ in 0..2 {
+                let (mut reader, _writer) = registered196(&listener);
+                let WrapperToDaemon::NativeDelegation {
+                    request:
+                        bridget_transport::protocol::NativeDelegationRequest::Wait {
+                            task_ids,
+                            wait_timeout: Some(remaining),
+                        },
+                } = read_command(&mut reader)
+                else {
+                    panic!("la reprise transparente ne renvoie que la même attente")
+                };
+                assert_eq!(task_ids, vec!["task-a", "task-b"]);
+                assert!(
+                    (40..=44).contains(&remaining),
+                    "temps restant : {remaining}"
+                );
+            }
         } else {
             drop_scope196(&listener);
         }
