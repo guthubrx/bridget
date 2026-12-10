@@ -364,14 +364,19 @@ fn routing_admission_plan(
         .lightweight_decision
         .as_ref()
         .filter(|setting| setting.enabled && setting.accessible);
-    let lightweight_definition_digest = lightweight
-        .and_then(|setting| setting.connection_id.as_deref())
-        .and_then(|id| {
-            policy
-                .connections
-                .iter()
-                .find(|connection| connection.connection_id == id)
-        })
+    // Le compte de décision suit les quotas : le compte configuré s'il en a encore,
+    // sinon le compte Claude de la machine coordinatrice qui a le plus de marge.
+    let lightweight_connection = lightweight.and_then(|setting| {
+        select_lightweight_decision_connection(
+            &policy,
+            registry,
+            coordinator_machine_id,
+            setting.connection_id.as_deref(),
+            unix_timestamp(),
+        )
+    });
+    let lightweight_connection_id = lightweight_connection.map(|c| c.connection_id.clone());
+    let lightweight_definition_digest = lightweight_connection
         .and_then(|connection| registry.resolved_definition(&connection.agent_type).ok())
         .map(|definition| definition.digest);
     let decision_level = if service.is_none() && lightweight.is_some() {
@@ -402,7 +407,75 @@ fn routing_admission_plan(
         lightweight_definition_digest,
         decision_notes: Vec::new(),
         machine_pressure: BTreeMap::new(),
+        lightweight_connection_id,
     })
+}
+
+/// Comptes Claude (hors GLM) de la machine coordinatrice, triés : le compte configuré
+/// s'il n'est pas épuisé, puis les comptes au quota connu non épuisé (le moins utilisé
+/// d'abord), puis ceux au quota inconnu. Aucun compte sain : le compte configuré, dont
+/// l'échec ramène au calcul fixe comme avant. O(C log C), C connexions déclarées.
+fn select_lightweight_decision_connection<'a>(
+    policy: &'a crate::registry::RoutingPolicy,
+    registry: &AgentRegistry,
+    coordinator: &str,
+    configured: Option<&str>,
+    now: i64,
+) -> Option<&'a crate::registry::RoutingConnection> {
+    let cache = usage_cache_path_for_registry(registry);
+    let mut ranked: Vec<(u8, u16, &crate::registry::RoutingConnection)> = Vec::new();
+    for connection in &policy.connections {
+        if !connection.enabled
+            || connection.engine != "claude"
+            || connection.machine_id != coordinator
+            || connection.connection_id.contains("glm")
+            || connection.agent_type.contains("glm")
+        {
+            continue;
+        }
+        let Ok(definition) = registry.get(&connection.agent_type) else {
+            continue;
+        };
+        let quota = cache.as_deref().and_then(|path| {
+            crate::usage_quotas::routing_quota_from_cache_at(
+                path,
+                &connection.connection_id,
+                "claude",
+                coordinator,
+                definition.claude_config_dir.as_deref(),
+                now,
+            )
+        });
+        let (class, used) = match &quota {
+            Some(q) if q.exhausted || q.launch_blocked || q.limit_reached => (9, u16::MAX),
+            Some(q) => (
+                1,
+                q.windows
+                    .iter()
+                    .filter_map(|w| w["used_percent"].as_u64())
+                    .max()
+                    .unwrap_or(0)
+                    .min(100) as u16,
+            ),
+            None => (2, 0),
+        };
+        let class = if class < 9 && Some(connection.connection_id.as_str()) == configured {
+            0
+        } else {
+            class
+        };
+        ranked.push((class, used, connection));
+    }
+    ranked.sort_by(|a, b| (a.0, a.1, &a.2.connection_id).cmp(&(b.0, b.1, &b.2.connection_id)));
+    match ranked.first() {
+        Some((class, _, connection)) if *class < 9 => Some(*connection),
+        _ => configured.and_then(|id| {
+            policy
+                .connections
+                .iter()
+                .find(|connection| connection.connection_id == id)
+        }),
+    }
 }
 
 fn routing_candidate_id(index: usize) -> String {
@@ -4413,6 +4486,7 @@ fn frozen_routing_plan(receipt: &AutoAdmissionReceipt) -> Result<RoutingAdmissio
         scores: snapshot.scores,
         fallback_id: snapshot.fallback_id,
         lightweight_definition_digest: snapshot.lightweight_definition_digest,
+        lightweight_connection_id: None,
         decision_notes: snapshot.decision_notes,
         machine_pressure: BTreeMap::new(),
         policy_digest: digest,
@@ -4762,12 +4836,16 @@ fn routing_lightweight_options(
     if settings.effort.is_some() {
         return Err("lightweight_decision_effort_unavailable".into());
     }
+    let wanted = plan
+        .lightweight_connection_id
+        .as_deref()
+        .or(settings.connection_id.as_deref());
     let connection = plan
         .policy
         .connections
         .iter()
         .find(|connection| {
-            Some(connection.connection_id.as_str()) == settings.connection_id.as_deref()
+            Some(connection.connection_id.as_str()) == wanted
                 && connection.enabled
                 && connection.engine == "claude"
         })
