@@ -18,6 +18,8 @@ release:
 	@if [ "$$(uname -s)" = Linux ]; then python3 scripts/check-linux-abi.py "$(RELEASE_BIN)"; fi
 
 test:
+	# Les tests bout-en-bout lancent target/debug/bridget : le construire d'abord.
+	python3 scripts/build.py cargo build -p bridget-daemon
 	python3 scripts/build.py cargo test
 
 fmt:
