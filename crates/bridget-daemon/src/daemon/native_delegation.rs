@@ -83,6 +83,34 @@ fn routing_is_local(machine: &str, host: &str) -> bool {
     machine == "local" || machine == host
 }
 
+/// Vrai si `machine` est un worker distant du coordinateur de routage de cet hôte.
+pub(super) fn routing_machine_is_remote(registry: &AgentRegistry, host: &str, machine: &str) -> bool {
+    !routing_is_local(machine, host) && machine != routing_coordinator(registry, host)
+}
+
+/// Moteurs actifs déclarés sur une machine, pour un guidage de refus.
+pub(super) fn declared_engines_on_machine(
+    registry: &AgentRegistry,
+    host: &str,
+    machine: &str,
+) -> Vec<String> {
+    let filters = RoutingCandidateFilters {
+        machine_id: Some(machine.to_string()),
+        ..RoutingCandidateFilters::default()
+    };
+    registry
+        .select_routing_candidates(&routing_coordinator(registry, host), &filters)
+        .map(|found| {
+            found
+                .into_iter()
+                .map(|s| s.candidate.engine)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn routing_coordinator(registry: &AgentRegistry, host: &str) -> String {
     if registry
         .routing_policy()

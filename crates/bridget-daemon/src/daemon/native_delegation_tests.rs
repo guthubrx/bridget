@@ -30883,3 +30883,47 @@ fn suggestion_de_bascule_absente_si_deja_tentee_ou_inutile() {
     drop(state);
     cleanup(&config);
 }
+
+#[test]
+fn incident_verify_follows_strict_producer_machine_and_is_refused_before_launch() {
+    let (state, config, _rx, _reader, request, _root) = routing168_fixture(1);
+    routing168_update(&state, |value| {
+        let policy = &mut value["routing_policy"];
+        policy["connections"].as_array_mut().unwrap().push(json!({
+            "connection_id":"m1","machine_id":"worker-m1","engine":"codex",
+            "agent_type":"native-test","enabled":true}));
+        policy["model_catalog"]["m1"] = json!([{"model":"seulement-m1","supported_efforts":["low","high"],
+            "default_effort":"high","provenance":"operator_observation"}]);
+        policy["machine_policies"]["worker-m1"] = json!({"enabled":true});
+        value["machines"] = json!({"worker-m1":{
+            "enabled":true,"worker_id":"worker-m1","provisioning_revision":1,
+            "credential_fingerprint":format!("{:x}",sha2::Sha256::digest(b"worker-m1")),
+            "allowed_agent_types":["native-test"],"mappings":{}
+        }});
+    });
+    let st = state.lock().unwrap();
+    let mut step = request.clone();
+    step.pin = Some(serde_json::from_value(json!({
+        "machine_id":"worker-m1","strict":true,"reason":"captures sur cette machine"})).unwrap());
+    // Vérificateur sur un modèle absent de worker-m1 : refusé avant tout lancement.
+    let mut verify = request.clone();
+    verify.model = Some("m000".into());
+    let refused = super::super::native_graphs::verify_machine_precheck(
+        &st.registry, &st.host, &step, &verify,
+    )
+    .unwrap_err();
+    assert!(refused.contains("worker-m1") && refused.contains("Moteurs déclarés sur worker-m1 : codex"), "{refused}");
+    // Vérificateur automatique : un candidat existe sur worker-m1.
+    assert!(super::super::native_graphs::verify_machine_precheck(
+        &st.registry, &st.host, &step, &request,
+    ).is_ok());
+    // Producteur sans machine imposée strictement : pas de contrainte ajoutée.
+    let mut soft = step.clone();
+    soft.pin.as_mut().unwrap().strict = false;
+    assert!(super::super::native_graphs::verify_machine_precheck(
+        &st.registry, &st.host, &soft, &verify,
+    ).is_ok());
+    drop(st);
+    drop(state);
+    cleanup(&config);
+}

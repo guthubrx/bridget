@@ -1350,6 +1350,85 @@ fn align_delegation_machine_to_producer(
     Ok(())
 }
 
+/// Le vérificateur suit la machine imposée au producteur (le commit n'existe que là) :
+/// vérifier avant tout lancement qu'il y aura un candidat déclaré sur cette machine.
+pub(super) fn verify_machine_precheck(
+    registry: &AgentRegistry,
+    host: &str,
+    step: &AutoDelegateV2,
+    verify: &AutoDelegateV2,
+) -> Result<(), String> {
+    let Some((machine, probe)) = verify_request_on_producer_machine(registry, host, step, verify)
+    else {
+        return Ok(());
+    };
+    if super::native_delegation::preflight_auto_delegate_static(registry, host, &probe).is_ok() {
+        return Ok(());
+    }
+    let engines = super::native_delegation::declared_engines_on_machine(registry, host, &machine);
+    let available = if engines.is_empty() {
+        "aucun moteur actif".to_string()
+    } else {
+        engines.join(", ")
+    };
+    Err(format!(
+        "le producteur est imposé sur {machine}, et le vérificateur relit son commit sur la même machine. La demande du vérificateur (engine={}, model={}) n'a aucun candidat déclaré sur {machine}. Moteurs déclarés sur {machine} : {available}. Action : choisissez convergence.verify.engine et model parmi ceux de {machine}, ou laissez-les vides pour un choix automatique, puis soumettez de nouveau le graphe. Ce refus concerne ce graphe seulement ; rien n'a été lancé.",
+        verify.engine.as_deref().unwrap_or("(auto)"),
+        verify.model.as_deref().unwrap_or("(auto)"),
+    ))
+}
+
+/// Conseil ajouté à un refus d'admission du vérificateur de convergence.
+fn verify_admission_failure_hint(
+    code: &str,
+    requested_machine: Option<&str>,
+    aligned_machine: Option<&str>,
+) -> String {
+    if matches!(
+        code,
+        "expected_base_commit_mismatch" | "base_commit_not_found" | "workspace_base_unavailable"
+    ) {
+        return " Conseil : laissez verify.machine_id vide ou alignez-le sur la machine du producteur (avec strategy='commit_view') ; si une autre machine est exigée, poussez d'abord le commit du producteur dans le dépôt source.".to_string();
+    }
+    match (requested_machine, aligned_machine) {
+        (None, Some(machine)) if code.starts_with("routing_candidate_unavailable") => format!(
+            " Cause : vous n'avez pas demandé de machine pour verify ; Bridget a placé le vérificateur sur {machine}, la machine du producteur, parce que le commit à relire n'existe que là. La combinaison demandée pour verify (moteur, modèle) n'est pas déclarée sur {machine}. Action : pour la suite, choisissez convergence.verify.engine parmi les moteurs de {machine} (bridget_capabilities) ou laissez-le vide ; le commit du producteur reste conservé et peut être relu à part."
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Machine imposée strictement au producteur d'une étape : son commit vivra là.
+fn strict_producer_machine(delegation: &AutoDelegateV2) -> Option<&str> {
+    delegation.machine_id.as_deref().or_else(|| {
+        delegation
+            .pin
+            .as_ref()
+            .filter(|p| p.strict)
+            .and_then(|p| p.machine_id.as_deref())
+    })
+}
+
+/// Demande du vérificateur telle qu'elle sera admise quand le producteur aura
+/// travaillé sur un worker distant imposé : elle suit la machine du producteur, où
+/// vit le commit à relire (même règle que `align_delegation_machine_to_producer`).
+/// `None` si le producteur n'a pas de machine distante imposée ou si le vérificateur
+/// impose déjà strictement sa propre machine.
+fn verify_request_on_producer_machine(
+    registry: &AgentRegistry,
+    host: &str,
+    step: &AutoDelegateV2,
+    verify: &AutoDelegateV2,
+) -> Option<(String, AutoDelegateV2)> {
+    let machine = strict_producer_machine(step)?;
+    if !super::native_delegation::routing_machine_is_remote(registry, host, machine) {
+        return None;
+    }
+    let mut probe = verify.clone();
+    align_delegation_machine_to_producer(&mut probe, machine).ok()?;
+    Some((machine.to_string(), probe))
+}
+
 /// Si la tâche productrice de cette étape de convergence a produit `commit` sur
 /// un worker distant (`remote_placement.is_some()`), ce commit existe dans le
 /// dépôt distant du worker et pas dans le dépôt source de l'hôte parent.
@@ -3677,6 +3756,16 @@ pub(super) fn handle_submit(
                             "Pré-contrôle refusé sur l'étape '{}' (convergence.verify) : {msg}",
                             s.step_id
                         ),
+                    );
+                }
+                // Le vérificateur relit le commit là où il est produit : refuser dès
+                // maintenant plutôt qu'après le travail du producteur.
+                if let Err(msg) =
+                    verify_machine_precheck(&st.registry, &st.host, &s.delegation, &conv.verify)
+                {
+                    return graph_failure(
+                        "convergence_verify_machine_unavailable",
+                        &format!("Pré-contrôle refusé sur l'étape '{}' (convergence.verify) : {msg}", s.step_id),
                     );
                 }
             }
@@ -11252,6 +11341,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             gate_summary,
                             &mut delegation,
                         );
+                        let aligned_verify_machine = delegation.machine_id.clone();
                         let exec_tag = format!("{step_id}-verify-t{tier}-i{iteration}");
                         let (response, used_orth_fallback) =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
@@ -11422,14 +11512,16 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             cs.phase = "pending_verify".into();
                                         }
                                     } else {
-                                        let hint = if code == "expected_base_commit_mismatch"
-                                            || code == "base_commit_not_found"
-                                            || code == "workspace_base_unavailable"
-                                        {
-                                            " Conseil : laissez verify.machine_id vide ou alignez-le sur la machine du producteur (avec strategy='commit_view') ; si une autre machine est exigée, poussez d'abord le commit du producteur dans le dépôt source."
-                                        } else {
-                                            ""
-                                        };
+                                        let requested_verify_machine = current.steps[pos]
+                                            .convergence
+                                            .as_ref()
+                                            .and_then(|c| c.verify.machine_id.clone());
+                                        let hint = verify_admission_failure_hint(
+                                            code,
+                                            requested_verify_machine.as_deref(),
+                                            aligned_verify_machine.as_deref(),
+                                        );
+                                        let hint = hint.as_str();
                                         current.steps[pos].state = "failed".into();
                                         current.steps[pos].error =
                                             Some(format_admission_refusal_error(
@@ -12213,6 +12305,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             gate_summary,
                             &mut delegation,
                         );
+                        let aligned_verify_machine = delegation.machine_id.clone();
                         let exec_tag = format!("{step_id}-esc-c{candidate_id}-ver");
                         let response =
                             match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
@@ -12300,14 +12393,16 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             &tid, &graph_id, &step_id, suppress,
                                         );
                                     } else {
-                                        let hint = if code == "expected_base_commit_mismatch"
-                                            || code == "base_commit_not_found"
-                                            || code == "workspace_base_unavailable"
-                                        {
-                                            " Conseil : laissez verify.machine_id vide ou alignez-le sur la machine du producteur (avec strategy='commit_view') ; si une autre machine est exigée, poussez d'abord le commit du producteur dans le dépôt source."
-                                        } else {
-                                            ""
-                                        };
+                                        let requested_verify_machine = current.steps[pos]
+                                            .convergence
+                                            .as_ref()
+                                            .and_then(|c| c.verify.machine_id.clone());
+                                        let hint = verify_admission_failure_hint(
+                                            code,
+                                            requested_verify_machine.as_deref(),
+                                            aligned_verify_machine.as_deref(),
+                                        );
+                                        let hint = hint.as_str();
                                         if let Some(cs) =
                                             current.steps[pos].convergence_state.as_mut()
                                             && let Some(cand) = cs
@@ -20507,5 +20602,22 @@ mod verifier_calibration_tests {
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(!out.iter().any(|f| f.contains("claude")));
         assert!(!out.iter().any(|f| f.contains("cursor")), "5 mesures ne suffisent pas");
+    }
+}
+
+#[cfg(test)]
+mod verify_admission_hint_tests {
+    use super::verify_admission_failure_hint;
+
+    #[test]
+    fn explique_le_placement_impose_par_le_producteur() {
+        let hint = verify_admission_failure_hint(
+            "routing_candidate_unavailable",
+            None,
+            Some("macbook-m1"),
+        );
+        assert!(hint.contains("macbook-m1") && hint.contains("vous n'avez pas demandé de machine"), "{hint}");
+        assert!(verify_admission_failure_hint("routing_candidate_unavailable", Some("macbook-m1"), Some("macbook-m1")).is_empty());
+        assert!(verify_admission_failure_hint("workspace_base_unavailable", None, None).contains("verify.machine_id"));
     }
 }
