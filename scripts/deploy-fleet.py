@@ -601,6 +601,36 @@ with os.fdopen(lock_fd, "r+") as lf:
             break
         print(f"GATE:{{gate_reason}}")
 
+    # 3b. Ne jamais redémarrer un worker pendant le démarrage d'une mission : le canal
+    # d'état du lanceur appartient au worker qui l'a créé. Un redémarrage à ce moment
+    # laisse la mission orpheline jusqu'à sa fin (incident Sentinelles 3D du 10/12/2026).
+    start_wait_deadline = time.monotonic() + 120
+    start_wait_reason = "none"
+    while True:
+        starting = []
+        now_epoch = int(time.time())
+        for cmd_file in (home / ".local" / "share" / "bridget-worker").glob("*/store/commands/*.json"):
+            try:
+                rec = json.loads(cmd_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            phase = rec.get("phase")
+            if phase in ("reserved", "marked", "release_authorized") or (
+                phase == "released"
+                and not rec.get("native_ready")
+                and not rec.get("startup_failed")
+                and now_epoch - int(rec.get("created_at") or 0) < 600
+            ):
+                starting.append(cmd_file.stem[:12])
+        if not starting:
+            break
+        if time.monotonic() >= start_wait_deadline:
+            start_wait_reason = "timeout:" + ",".join(starting[:4])
+            break
+        start_wait_reason = "waited"
+        time.sleep(2)
+    print(f"START_WAIT:{{start_wait_reason}}")
+
     switched = False
     swapped_app = False
     prev_app_backup = None
