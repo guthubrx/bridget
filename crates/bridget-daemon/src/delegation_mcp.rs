@@ -754,9 +754,13 @@ fn parse_auto_delegate_object(
             }
             other => other,
         })?;
+    // Le vérificateur d'une convergence hérite de la tête produite quand il omet
+    // expected_base_commit (native_graphs) : seul posture=discovery reste exigé.
+    let inherits_head = prefix.ends_with(".convergence.verify");
     if crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED
         && matches!(workspace, Some(WorkspaceRequest::CommitView {}))
-        && (expected_base_commit.is_none() || posture != Some(SpawnPosture::Discovery))
+        && ((expected_base_commit.is_none() && !inherits_head)
+            || posture != Some(SpawnPosture::Discovery))
     {
         return Err(ClientError::InvalidParams(format!(
             "{prefix} : strategy=commit_view exige posture=discovery et expected_base_commit (SHA complet 40 hex). {GRAPH_LOCAL_REFUSAL_FOOTER}"
@@ -5039,5 +5043,35 @@ mod workspace_text321_tests {
                 result: json!({"status": "working"})
             }
         )));
+    }
+}
+
+#[cfg(test)]
+mod verify_commit_view_tests {
+    use super::*;
+
+    fn graph(verify: Value) -> Value {
+        json!({"request_id":"g-verify-cv","steps":[{
+            "step_id":"impl",
+            "delegation":{"task":"code","cwd":"/tmp","expected_base_commit":"a".repeat(40),
+                "posture":"development","workspace":{"strategy":"worktree"}},
+            "convergence":{"verify":verify}}]})
+    }
+
+    #[test]
+    fn verificateur_commit_view_sans_sha_herite_de_la_tete_produite() {
+        if !crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED {
+            return;
+        }
+        let parsed = parse_delegate_graph(&graph(json!({"task":"revue","cwd":"/tmp",
+            "posture":"discovery","workspace":{"strategy":"commit_view"}})));
+        assert!(parsed.is_ok(), "{parsed:?}");
+        // La lecture seule reste exigée pour une vue de commit.
+        let Err(ClientError::InvalidParams(message)) = parse_delegate_graph(&graph(json!({
+            "task":"revue","cwd":"/tmp","workspace":{"strategy":"commit_view"}})))
+        else {
+            panic!("posture=discovery attendue");
+        };
+        assert!(message.contains("posture=discovery"));
     }
 }
