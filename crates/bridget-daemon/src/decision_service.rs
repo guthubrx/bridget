@@ -342,17 +342,33 @@ impl DecisionServiceClient {
         request: &RoutingDecisionRequest,
         deadline: CallerDeadline,
     ) -> Result<RoutingDecisionChoice, DecisionServiceError> {
+        self.routing_choice(service_id, service, request, deadline)
+            .map(|(choice, _)| choice)
+    }
+
+    /// Même appel que `decide_routing`, pour l'observation : le choix et la
+    /// confiance de Laya sont rendus sans être appliqués par l'appelant.
+    pub fn observe_routing(
+        &self,
+        service_id: &str,
+        service: &DecisionService,
+        request: &RoutingDecisionRequest,
+        deadline: CallerDeadline,
+    ) -> Result<(String, Option<f64>), DecisionServiceError> {
+        self.routing_choice(service_id, service, request, deadline)
+            .map(|(choice, confidence)| (choice.candidate_id, confidence))
+    }
+
+    fn routing_choice(
+        &self,
+        service_id: &str,
+        service: &DecisionService,
+        request: &RoutingDecisionRequest,
+        deadline: CallerDeadline,
+    ) -> Result<(RoutingDecisionChoice, Option<f64>), DecisionServiceError> {
         validate_routing_request(request)?;
-        if request.candidates.len() > 8 {
-            return Err(DecisionServiceError::CapacityUnavailable);
-        }
-        let state =
-            serde_json::to_string(request).map_err(|_| DecisionServiceError::RequestInvalid)?;
-        if !printable(&state, MAX_LAYA_STATE_BYTES) {
-            return Err(DecisionServiceError::CapacityUnavailable);
-        }
         validate_service(service)?;
-        let payload = laya_routing_request_payload(service, request, state)?;
+        let payload = laya_routing_request_payload(service, request)?;
         deadline.remaining()?;
         match self.health(service_id, service, deadline)? {
             HealthStatus::Available => {}
@@ -753,25 +769,114 @@ fn laya_request_payload(
         .ok_or(DecisionServiceError::RequestInvalid)
 }
 
-/// Variante168 du wire Laya : elle conserve les bornes du serveur mais valide
-/// ses IDs v2 séparément, sans jamais élargir `is_auto_candidate_id` (163).
+/// Candidats montrés à Laya : un classifieur à choix borné à 8 options.
+pub(crate) const MAX_LAYA_ROUTING_CANDIDATES: usize = 8;
+/// Une phrase par candidat : modèle, machine, effort, quota et charge.
+pub(crate) const MAX_LAYA_CRITERION_BYTES: usize = 160;
+
+fn fact_value<'a>(summary: &'a str, key: &str) -> Option<&'a str> {
+    summary
+        .split([';', ','])
+        .find_map(|part| part.strip_prefix(key)?.strip_prefix('='))
+}
+
+fn clip(text: &str, maximum: usize) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || bridget_core::is_disallowed_control(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut cut = flat.len().min(maximum);
+    while !flat.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    flat[..cut].trim_end().to_owned()
+}
+
+/// Les 8 meilleurs scores, à égalité dans l'ordre des identifiants.
+pub(crate) fn laya_routing_candidates(
+    request: &RoutingDecisionRequest,
+) -> Vec<&RoutingDecisionCandidate> {
+    let mut ranked: Vec<_> = request.candidates.iter().collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+    });
+    ranked.truncate(MAX_LAYA_ROUTING_CANDIDATES);
+    ranked
+}
+
+fn laya_criterion(
+    candidate: &RoutingDecisionCandidate,
+    request: &RoutingDecisionRequest,
+) -> String {
+    let quota = request
+        .connections
+        .iter()
+        .find(|fact| fact.id == candidate.connection_id)
+        .and_then(|fact| fact_value(&fact.summary, "used_percent"))
+        .filter(|value| *value != "unknown");
+    let load = request
+        .machines
+        .iter()
+        .find(|fact| fact.id == candidate.machine_id)
+        .and_then(|fact| fact_value(&fact.summary, "load"))
+        .filter(|value| *value != "unknown");
+    clip(
+        &format!(
+            "{} ({}) sur {}, effort {}, quota utilisé {}, charge {}, score {}",
+            candidate.model,
+            candidate.engine,
+            candidate.machine_id,
+            candidate.default_effort.as_deref().unwrap_or("par défaut"),
+            quota.map_or_else(|| "inconnu".into(), |v| format!("{v} %")),
+            load.map_or_else(|| "inconnue".into(), |v| format!("{v} %")),
+            candidate.score
+        ),
+        MAX_LAYA_CRITERION_BYTES,
+    )
+}
+
+/// État en texte court : la consigne est coupée pour tenir dans la borne de Laya.
+fn laya_routing_state(request: &RoutingDecisionRequest) -> String {
+    let head = format!(
+        "Mission {} ; contraintes : {} ; consigne : ",
+        request.workload,
+        if request.constraints.is_empty() {
+            "aucune".to_owned()
+        } else {
+            request.constraints.join(", ")
+        }
+    );
+    let head = clip(&head, MAX_LAYA_STATE_BYTES / 2);
+    let budget = MAX_LAYA_STATE_BYTES.saturating_sub(head.len() + 1);
+    format!("{head} {}", clip(&request.brief, budget))
+}
+
+/// Variante168 du wire Laya : état court et une description par candidat,
+/// au plus 8 candidats, sans jamais élargir `is_auto_candidate_id` (163).
 fn laya_routing_request_payload(
     service: &DecisionService,
     request: &RoutingDecisionRequest,
-    state: String,
 ) -> Result<Vec<u8>, DecisionServiceError> {
+    let state = laya_routing_state(request);
     if !printable(&service.model, MAX_LAYA_ROUTING_MODEL_BYTES)
         || !printable(&state, MAX_LAYA_STATE_BYTES)
     {
         return Err(DecisionServiceError::CapacityUnavailable);
     }
-    let criteria = request
-        .candidates
-        .iter()
+    let criteria = laya_routing_candidates(request)
+        .into_iter()
         .map(|candidate| {
             (
                 candidate.candidate_id.clone(),
-                candidate.candidate_id.clone(),
+                laya_criterion(candidate, request),
             )
         })
         .collect::<BTreeMap<_, _>>();
@@ -781,7 +886,9 @@ fn laya_routing_request_payload(
         "head_max_len": MAX_LAYA_HEAD_OUTPUT_BYTES,
         "state": state,
         "questions": {"candidate": {
-            "type":"choice", "instructions":"Choisir un candidat autorisé.", "criteria":criteria
+            "type":"choice",
+            "instructions":"Choisir le modèle le plus adapté à la mission, selon sa difficulté, le quota restant et la charge.",
+            "criteria":criteria
         }}
     });
     let encoded = serde_json::to_vec(&payload).map_err(|_| DecisionServiceError::RequestInvalid)?;
@@ -816,8 +923,8 @@ struct LayaCandidateAnswer {
     _probabilities: Option<BTreeMap<String, f64>>,
     #[serde(default, rename = "confidence")]
     _confidence: Option<f64>,
-    #[serde(default, rename = "answer_confidence")]
-    _answer_confidence: Option<f64>,
+    #[serde(default)]
+    answer_confidence: Option<f64>,
     #[serde(default, rename = "action")]
     _action: Option<LayaAction>,
 }
@@ -900,7 +1007,7 @@ fn parse_laya_routing_choice(
     response: &[u8],
     request: &RoutingDecisionRequest,
     expected_model: &str,
-) -> Result<RoutingDecisionChoice, DecisionServiceError> {
+) -> Result<(RoutingDecisionChoice, Option<f64>), DecisionServiceError> {
     let response: LayaResponse =
         serde_json::from_slice(response).map_err(|_| DecisionServiceError::ResponseInvalid)?;
     if response
@@ -929,7 +1036,13 @@ fn parse_laya_routing_choice(
     {
         return Err(DecisionServiceError::ResponseInvalid);
     }
+    let confidence = response
+        .answers
+        .candidate
+        .answer_confidence
+        .filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
     validate_routing_choice(&response.answers.candidate.choice, None, None, request)
+        .map(|choice| (choice, confidence))
 }
 
 #[cfg(test)]

@@ -120,4 +120,6 @@ pub(super) struct RoutingAdmissionPlan {
     pub(super) machine_pressure: BTreeMap<String, (u16, u16)>,
     /// Compte Claude retenu pour la décision légère selon les quotas (None : celui configuré).
     pub(super) lightweight_connection_id: Option<String>,
+    /// Service interrogé en observation seulement : son choix va aux notes du reçu.
+    pub(super) observation_service: Option<(String, DecisionService)>,
 }

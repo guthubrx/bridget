@@ -1049,8 +1049,13 @@ fn native151_ack_facade_schema_ferme_bornes_et_annotations() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["task_ids"]
+        ["quality", "quality_reason", "task_ids"]
     );
+    assert_eq!(
+        schema["properties"]["quality"]["enum"],
+        json!(["bon", "moyen", "mauvais"])
+    );
+    assert_eq!(schema["properties"]["quality_reason"]["maxLength"], 280);
     assert_eq!(schema["properties"]["task_ids"]["type"], "array");
     assert_eq!(schema["properties"]["task_ids"]["minItems"], 1);
     assert_eq!(schema["properties"]["task_ids"]["maxItems"], 16);

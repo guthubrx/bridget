@@ -3321,7 +3321,7 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
                 .to_owned()
         }
         "bridget_task_ack" => {
-            "Acquitter le résultat ou l'échec de tâches natives (task_ids) et annuler leurs avis en attente."
+            "Acquitter le résultat ou l'échec de tâches natives (task_ids) et annuler leurs avis en attente ; note facultative quality (bon|moyen|mauvais) et quality_reason."
                 .to_owned()
         }
         "bridget_auto_delegate" => "Flotte (tier A|B|C).".to_owned(),

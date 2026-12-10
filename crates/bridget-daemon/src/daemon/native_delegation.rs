@@ -360,6 +360,13 @@ fn routing_admission_plan(
         .and_then(|setting| setting.service_id.as_deref())
         .and_then(|id| registry.decision_service(id).ok())
         .cloned();
+    // Observation : jamais appliquée, donc indépendante de `accessible`.
+    let observation_service = machine_policy
+        .decision_service
+        .as_ref()
+        .filter(|setting| setting.observe && service.is_none())
+        .and_then(|setting| setting.service_id.as_deref())
+        .and_then(|id| Some((id.to_owned(), registry.decision_service(id).ok()?.clone())));
     let lightweight = machine_policy
         .lightweight_decision
         .as_ref()
@@ -408,6 +415,7 @@ fn routing_admission_plan(
         decision_notes: Vec::new(),
         machine_pressure: BTreeMap::new(),
         lightweight_connection_id,
+        observation_service,
     })
 }
 
@@ -4487,6 +4495,7 @@ fn frozen_routing_plan(receipt: &AutoAdmissionReceipt) -> Result<RoutingAdmissio
         fallback_id: snapshot.fallback_id,
         lightweight_definition_digest: snapshot.lightweight_definition_digest,
         lightweight_connection_id: None,
+        observation_service: None,
         decision_notes: snapshot.decision_notes,
         machine_pressure: BTreeMap::new(),
         policy_digest: digest,
@@ -5756,6 +5765,31 @@ fn admit_auto_routing_with_producer(
         .ok_or("routing_policy_unavailable")?;
     let global_deadline =
         Instant::now() + Duration::from_millis(machine_policy.decision_timeout_ms.min(30000));
+    // Observation en parallèle de la décision : même charge, aucun effet sur le choix.
+    let observation = plan
+        .observation_service
+        .clone()
+        .filter(|_| payload_available)
+        .and_then(|(service_id, service)| {
+            let until = global_deadline.min(
+                Instant::now() + Duration::from_millis(machine_policy.service_timeout_ms.min(30000)),
+            );
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (client, payload) = (client.clone(), payload.clone());
+            std::thread::Builder::new()
+                .name("bridget-routing-observation".into())
+                .spawn(move || {
+                    let observed = client.observe_routing(
+                        &service_id,
+                        &service,
+                        &payload,
+                        CallerDeadline::until(until),
+                    );
+                    let _ = tx.send((service_id, observed));
+                })
+                .ok()
+                .map(|_| (rx, until))
+        });
     let lightweight = machine_policy
         .lightweight_decision
         .as_ref()
@@ -5848,6 +5882,18 @@ fn admit_auto_routing_with_producer(
                 Err(code) => plan.decision_notes.push(code),
             }
         }
+    }
+    if let Some((rx, until)) = observation {
+        plan.decision_notes.push(
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok((service_id, Ok((candidate, confidence)))) => format!(
+                    "decision_observation:{service_id}:{candidate}:{}",
+                    confidence.map_or_else(|| "inconnue".into(), |value| format!("{value:.2}"))
+                ),
+                Ok((_, Err(error))) => format!("decision_observation_failed:{}", error.code()),
+                Err(_) => "decision_observation_failed:deadline".into(),
+            },
+        );
     }
     let (choice, source) = choice.unwrap_or_else(|| {
         (
@@ -9121,6 +9167,12 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         "mailbox":mailbox});
     if let Some(warned_at) = task.pre_timeout_warned_at {
         view["pre_timeout_warned_at"] = json!(warned_at);
+    }
+    if task.acknowledged_at.is_none()
+        && workspace_report_ready(task)
+        && matches!(task.state.as_str(), "result_available" | "failed")
+    {
+        view["quality_invitation"] = json!(TASK_QUALITY_INVITATION);
     }
     if let Some(ref rref) = task.roadmap_ref {
         view["roadmap_ref"] = json!(rref);
@@ -15440,8 +15492,16 @@ fn handle_locked_with_remote_proof(
         NativeDelegationRequest::CancelAdmission { request_id } => {
             admission_cancel::cancel(st, &owner, request_id)
         }
-        NativeDelegationRequest::Ack { task_ids } => {
+        NativeDelegationRequest::Ack {
+            task_ids,
+            quality,
+            quality_reason,
+        } => {
             validate_task_ids(task_ids)?;
+            crate::delegation::validate_task_quality(
+                quality.as_deref(),
+                quality_reason.as_deref(),
+            )?;
             let mut tasks = Vec::with_capacity(task_ids.len());
             for id in task_ids {
                 let task = st.delegation_store.get(id)?.ok_or("task_unavailable")?;
@@ -15506,7 +15566,18 @@ fn handle_locked_with_remote_proof(
                     });
                 }
             }
-            Ok(json!({"version":1,"acknowledged":acknowledged,"already":already}))
+            let mut answer = json!({"version":1,"acknowledged":acknowledged,"already":already});
+            if let Some(quality) = quality.as_deref() {
+                let noted = st.delegation_store.record_quality_notes(
+                    task_ids,
+                    &owner,
+                    quality,
+                    quality_reason.as_deref(),
+                    unix_timestamp(),
+                )?;
+                answer["quality_recorded"] = json!(noted);
+            }
+            Ok(answer)
         }
         NativeDelegationRequest::Wait { .. } => Err("wait_unsupported".into()),
         NativeDelegationRequest::Respond {
@@ -21577,6 +21648,9 @@ fn parent_result_notice_parts(
     );
     (filename, header, footer)
 }
+
+/// Invitation courte, sans réponse exigée : la note nourrit le choix des prochains modèles.
+const TASK_QUALITY_INVITATION: &str = "Facultatif : en acquittant avec bridget_task_ack, ajoute quality (bon, moyen ou mauvais) et quality_reason (une phrase) pour noter ce travail. La note aide Bridget à mieux choisir les prochains modèles.";
 
 fn format_parent_result_notice(st: &DaemonState, task: &Task, raw_body: &str) -> String {
     if raw_body.len() <= PARENT_NOTICE_COMPACT_THRESHOLD_BYTES {

@@ -271,6 +271,10 @@ pub struct RoutingDecisionServicePolicy {
     pub service_id: Option<String>,
     #[serde(default)]
     pub accessible: bool,
+    /// Interroger le service pour chaque décision et noter son choix dans le
+    /// reçu, sans l'appliquer. Absent du JSON quand faux : empreinte inchangée.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -2658,7 +2662,7 @@ fn validate_routing_policy(
             return Err("routing_fixed_axis_invalid".into());
         }
         if let Some(service) = &machine_policy.decision_service
-            && service.enabled
+            && (service.enabled || service.observe)
             && !service
                 .service_id
                 .as_deref()

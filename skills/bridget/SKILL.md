@@ -38,7 +38,7 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
 | Une revue ou question ponctuelle isolée | `bridget_auto_delegate` | Préférer `tier: "A"` par défaut (`"B"`/`"C"` pour tâches légères ; `"S"` uniquement sur exception motivée avec `tier_reason` obligatoire, jamais un `model` figé sauf `pin: {model, reason}`). |
 | Tout code, lots parallèles, liste répétitive (`map`) ou DAG `A + B -> join` | `bridget_delegate_graph` | **Un seul graphe multi-branches** (jamais N graphes à 1 étape) : `tier`, `owned_paths`, `map`, fusion 0 jeton `merge_from_steps` + `git_join_only: true`, `gate`, `verify`, `on_approve_land`. |
 | Veille périodique 0 jeton sur service / test / état | `bridget_wake` + `probe` | `probe: {argv, cwd?, timeout_secs?: 1..=60, trigger_on?: "nonzero"\|"change"\|"always"}` sans shell ; 0 réveil LLM tant que la sonde est verte ou inchangée. |
-| Consulter un résultat / un graphe | `bridget_task_status` / `bridget_graph_status` | Lecture pure sans polling ; `bridget_task_wait` attend sans boucle ; `bridget_task_ack` acquitte. |
+| Consulter un résultat / un graphe | `bridget_task_status` / `bridget_graph_status` | Lecture pure sans polling ; `bridget_task_wait` attend sans boucle ; `bridget_task_ack` acquitte, avec une note facultative `quality` (bon, moyen, mauvais) et `quality_reason` en une phrase. |
 | Contacter un agent ou spécialiste | `bridget_who` + `bridget_send` / `bridget_specialists` | Même projet prioritaire ; `cross_project_reason` obligatoire entre projets différents. |
 
 ### Pièges courants et garde-fous actifs

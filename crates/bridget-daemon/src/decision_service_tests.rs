@@ -306,16 +306,51 @@ fn spec168_laya_post_choisit_sur_l_ensemble_entier_et_garde_ses_faits() {
     assert_eq!(payload["head_max_len"], MAX_LAYA_HEAD_OUTPUT_BYTES);
     let state = payload["state"].as_str().unwrap();
     assert!(state.len() <= MAX_LAYA_STATE_BYTES);
-    let sent: RoutingDecisionRequest = serde_json::from_str(state).unwrap();
-    assert_eq!(sent, request, "aucun fait, candidat ou contrainte omis");
+    assert!(state.contains("Choisir avec les faits fournis") && state.contains("machine=m"));
     let criteria = payload["questions"]["candidate"]["criteria"]
         .as_object()
         .unwrap();
     assert_eq!(criteria.len(), request.candidates.len());
     for candidate in &request.candidates {
-        assert_eq!(criteria[&candidate.candidate_id], candidate.candidate_id);
+        let text = criteria[&candidate.candidate_id].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("{} (claude) sur m", candidate.model)),
+            "{text}"
+        );
     }
     server.join();
+}
+
+#[test]
+fn laya_recoit_un_etat_court_et_les_huit_meilleurs_candidats_decrits() {
+    let configured = service("http://127.0.0.1:9/v1/systemone");
+    let mut request = routing_request(12);
+    request.brief = format!("début\nde consigne {}", "é".repeat(4000));
+    request.connections[0].summary =
+        "used_percent=42;resets_at=1;score(remaining=3,reset=1)".into();
+    request.machines[0].summary = "cpu=5,ram=60,load=17;fresh=true".into();
+    let payload: serde_json::Value =
+        serde_json::from_slice(&laya_routing_request_payload(&configured, &request).unwrap())
+            .unwrap();
+    let state = payload["state"].as_str().unwrap();
+    assert!(state.len() <= MAX_LAYA_STATE_BYTES && state.contains("début de consigne"));
+    let criteria = payload["questions"]["candidate"]["criteria"]
+        .as_object()
+        .unwrap();
+    assert_eq!(criteria.len(), MAX_LAYA_ROUTING_CANDIDATES);
+    // Scores 12 à 5 gardés, 4 à 1 écartés.
+    assert!(criteria.contains_key("c012") && criteria.contains_key("c005"));
+    assert!(!criteria.contains_key("c004"));
+    let text = criteria["c012"].as_str().unwrap();
+    assert!(
+        text.contains("quota utilisé 42 %") && text.contains("charge 17 %"),
+        "{text}"
+    );
+    assert!(
+        criteria
+            .values()
+            .all(|v| v.as_str().unwrap().len() <= MAX_LAYA_CRITERION_BYTES)
+    );
 }
 
 #[test]
@@ -329,25 +364,9 @@ fn spec168_laya_refuse_capacite_et_deadline_avant_tout_reseau() {
         listener.local_addr().unwrap()
     ));
     let client = DecisionServiceClient::new();
-    let nine = routing_request(9);
-    assert_eq!(
-        client.decide_routing("laya168", &configured, &nine, CallerDeadline::new()),
-        Err(DecisionServiceError::CapacityUnavailable)
-    );
-    let mut large_state = routing_request(1);
-    large_state.brief = "x".repeat(MAX_LAYA_STATE_BYTES);
-    assert!(validate_routing_request(&large_state).is_ok());
-    assert_eq!(
-        client.decide_routing("laya168", &configured, &large_state, CallerDeadline::new()),
-        Err(DecisionServiceError::CapacityUnavailable)
-    );
     let mut large_payload = routing_request(1);
-    large_payload.brief = "\"".repeat(400);
-    let state = serde_json::to_string(&large_payload).unwrap();
-    assert!(
-        state.len() <= MAX_LAYA_STATE_BYTES,
-        "le refus porte sur le JSON complet"
-    );
+    // L'état tient dans sa borne, mais l'échappement JSON dépasse le corps total.
+    large_payload.brief = "\"".repeat(1400);
     let mut escaped_model = configured.clone();
     escaped_model.model = "\"".repeat(MAX_LAYA_ROUTING_MODEL_BYTES);
     assert_eq!(
