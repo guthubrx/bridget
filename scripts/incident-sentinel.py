@@ -58,6 +58,11 @@ _T3_RELAY_REPLY_ID_RE = re.compile(
     r"^t3-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
 _T3_RELAY_PREFIX = "↪ Réponse à "
+# Le signaleur dit lui-même que rien n'est bloqué : incident à traiter, mais pas urgent.
+_SILENT_NON_BLOCKING_RE = re.compile(
+    r"(?i)(pas de panne|aucun blocage|sans blocage|non bloquant|rien n.est bloqu|"
+    r"aucune action (?:attendue|requise)|contournement|contourn[eé])"
+)
 _SILENT_INCIDENT_MARKER_RE = re.compile(
     r"(?i)\b("
     r"signalement|incident|erreur|refus[eé]?|echec|échec|panne|bloqu[eé]|"
@@ -670,7 +675,7 @@ def detect_silent_maintainer_reports(
             {
                 "key": f"silent_report:{msg_id}",
                 "kind": "silent_maintainer_report",
-                "severity": "blocking",
+                "severity": "info" if _SILENT_NON_BLOCKING_RE.search(body) else "blocking",
                 "title": f"Signalement silencieux recu dans ledger ({msg_id})",
                 "references": [msg_id],
                 "summary": (

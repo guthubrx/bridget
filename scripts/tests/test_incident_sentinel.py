@@ -706,6 +706,24 @@ class IncidentSentinelTests(unittest.TestCase):
                     "silent_report:mcp-spontaneous-bug",
                 ],
             )
+            self.assertEqual({a["severity"] for a in anomalies}, {"blocking"})
+            # 6) Signalement factuel où l'agent dit lui-même que rien n'est bloqué
+            #    (inc-20261210-c48bd2cc) -> détecté, mais en gravité info.
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                (
+                    "mcp-factuel",
+                    now - 2,
+                    "fresh-agent-2",
+                    "maint",
+                    "Refus observé de bridget_delegate_graph, corrigé une fois ; graphe admis. Pas de panne suspectée.",
+                ),
+            )
+            con.commit()
+            anomalies = sentinel.detect_silent_maintainer_reports(con, "maint", now=now)
+            factual = [a for a in anomalies if a["key"] == "silent_report:mcp-factuel"]
+            self.assertEqual(len(factual), 1)
+            self.assertEqual(factual[0]["severity"], "info")
             con.close()
 
 
