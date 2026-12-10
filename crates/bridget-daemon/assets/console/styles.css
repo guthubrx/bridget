@@ -1649,6 +1649,10 @@ html[data-theme="light"] .utraj-sw-other-0 { background: #5b6575; } html[data-th
   font-size: 11.5px;
   color: var(--muted);
   margin-top: 2px;
+  /* Une seule ligne : le survol ne décale jamais le graphique. */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ef-legend {
   display: flex;

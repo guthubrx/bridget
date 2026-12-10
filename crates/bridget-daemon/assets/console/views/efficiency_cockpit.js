@@ -142,7 +142,11 @@ function selectNonOverlappingXLabels(series, padL, plotW, approxLabelW, minGap =
   return placed;
 }
 
-function renderDeployMarkers(series, padL, plotW, topT, botEnd, buildColor) {
+function deployCountText(n, en) {
+  return en ? `${n} deploy${n > 1 ? "s" : ""}` : `${n} déploiement${n > 1 ? "s" : ""}`;
+}
+
+function renderDeployMarkers(series, padL, plotW, topT, botEnd, buildColor, en) {
   const stepX = plotW / series.length;
   const deploySlots = [];
   series.forEach((b, i) => {
@@ -153,7 +157,7 @@ function renderDeployMarkers(series, padL, plotW, topT, botEnd, buildColor) {
           i,
           cx: padL + i * stepX + stepX / 2,
           shortIds,
-          text: shortIds.length > 1 ? `${shortIds[shortIds.length - 1]} +${shortIds.length - 1}` : shortIds[0],
+          text: deployCountText(shortIds.length, en),
         });
       }
     }
@@ -345,7 +349,7 @@ function renderMirrorSvgMarkup(series, step, lang, light) {
     }
   });
 
-  const buildLines = renderDeployMarkers(series, padL, plotW, topT, botEnd, cols.build);
+  const buildLines = renderDeployMarkers(series, padL, plotW, topT, botEnd, cols.build, en);
   const xLabels = selectNonOverlappingXLabels(series, padL, plotW, 64, 14, 10).map(
     (p) => `<text x="${p.x.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="${p.anchor}" class="ef-axis-lbl">${esc(series[p.i].label)}</text>`,
   );
@@ -830,14 +834,14 @@ function wireMirrorInteractions(root) {
         ? `${Number(b.yield_pct).toFixed(0)} % ${en ? "useful" : "utile"}`
         : (en ? "0 finished" : "0 terminée");
       const blds = Array.isArray(b.builds_deployed) ? b.builds_deployed.map((m) => String(m.build_id || "").slice(0, 8)).filter(Boolean) : [];
-      const bldLine = blds.length ? ` · Build ${blds.join(", ")}` : "";
+      const bldLine = blds.length ? ` · ${deployCountText(blds.length, en)}` : "";
       out.textContent = `${b.label} : ${ok}/${tot} ok · ${yTxt} · ${fmtUsd(apiUsd, st.lang)} (${fmtUsd(wastedUsd, st.lang)} ${en ? "wasted" : "gaspillé"})${perOk !== null ? ` · ${fmtUsd(perOk, st.lang)}/ok` : ""}${bldLine}`;
 
       const yCls = b.yield_pct !== null && b.yield_pct >= 80 ? "ef-hp-ok" : (b.yield_pct !== null && b.yield_pct < 60 ? "ef-hp-bad" : "ef-hp-warn");
       const diags = Array.isArray(b.diagnostics) ? b.diagnostics : [];
       const diagItems = diags.map((d) => `<div class="ef-hp-diag">${svgDot(sevColor(d.severity, cols), 7)}<span>${esc(d.detail)}</span></div>`);
-      if (blds.length === 1) {
-        diagItems.push(`<div class="ef-hp-diag">${svgDot(cols.build, 7)}<span>${en ? "Deploy" : "Déploiement"} : ${esc(blds[0])}</span></div>`);
+      if (blds.length) {
+        diagItems.push(`<div class="ef-hp-diag">${svgDot(cols.build, 7)}<span>${esc(deployCountText(blds.length, en))}${en ? " in this slot" : " sur ce créneau"}</span></div>`);
       }
       const diagHtml = diagItems.length
         ? diagItems.join("")
