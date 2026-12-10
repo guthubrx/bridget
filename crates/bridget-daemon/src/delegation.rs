@@ -1446,6 +1446,31 @@ impl Task {
     }
 }
 
+/// Note facultative de mission : bon, moyen ou mauvais ; raison seulement avec la note.
+pub fn validate_task_quality(
+    quality: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), &'static str> {
+    match (quality, reason) {
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err("quality_reason exige quality (bon, moyen ou mauvais)"),
+        (Some(q), _) if !matches!(q, "bon" | "moyen" | "mauvais") => {
+            Err("quality doit valoir bon, moyen ou mauvais")
+        }
+        (Some(_), Some(r))
+            if r.trim().is_empty()
+                || r.len() > 280
+                || r.chars()
+                    .any(|c| c.is_control() || bridget_core::is_disallowed_control(c)) =>
+        {
+            Err(
+                "quality_reason : une phrase non vide, sans caractère de contrôle, au plus 280 octets",
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 impl DelegationStore {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
@@ -1589,6 +1614,15 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             )?;
         }
         crate::convergence_metrics::ensure_schema(&tx)?;
+        // Note facultative du parent sur une mission rendue ; la dernière note gagne.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mission_quality_notes(
+                task_id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                quality TEXT NOT NULL CHECK(quality IN ('bon','moyen','mauvais')),
+                reason TEXT,
+                noted_at INTEGER NOT NULL)",
+        )?;
         const LEGACY_INDEX: &str = "CREATE INDEX native_delegations_state ON native_delegations(json_extract(payload,'$.state'))";
         const CURRENT_INDEX: &str = "CREATE INDEX native_delegations_state ON native_delegations(json_extract(payload,'$.state'),coalesce(json_extract(payload,'$.guarded'),0),coalesce(json_extract(payload,'$.cleanup_done'),0),owner_instance)";
         let existing: Option<String> = tx.query_row(
@@ -2929,6 +2963,43 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             self.wait_epoch.bump();
         }
         Ok((acknowledged, already))
+    }
+
+    /// O(k), k <= 16, un seul commit. Le daemon a contrôlé propriété et état.
+    pub fn record_quality_notes(
+        &self,
+        task_ids: &[String],
+        owner: &str,
+        quality: &str,
+        reason: Option<&str>,
+        now: i64,
+    ) -> Result<usize, String> {
+        validate_task_quality(Some(quality), reason)?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        for id in task_ids {
+            tx.execute(
+                "INSERT INTO mission_quality_notes(task_id,owner,quality,reason,noted_at) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(task_id) DO UPDATE SET owner=excluded.owner,quality=excluded.quality,reason=excluded.reason,noted_at=excluded.noted_at",
+                params![id, owner, quality, reason, now],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(task_ids.len())
+    }
+
+    pub fn quality_note(&self, task_id: &str) -> Result<Option<(String, Option<String>)>, String> {
+        self.conn
+            .query_row(
+                "SELECT quality,reason FROM mission_quality_notes WHERE task_id=?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())
     }
 
     pub fn get(&self, task_id: &str) -> Result<Option<Task>, String> {

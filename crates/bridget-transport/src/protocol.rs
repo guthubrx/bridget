@@ -2026,6 +2026,12 @@ pub enum NativeDelegationRequest {
     },
     Ack {
         task_ids: Vec<String>,
+        /// Note facultative du parent sur le travail rendu : bon, moyen ou mauvais.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<String>,
+        /// Raison courte de la note (au plus 280 octets), seulement avec quality.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality_reason: Option<String>,
     },
     /// Réservé au contrôle humain local ; jamais exposé comme outil d'agent.
     Grant {

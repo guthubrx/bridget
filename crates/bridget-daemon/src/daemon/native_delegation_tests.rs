@@ -4978,22 +4978,11 @@ fn spec168_service_post_reel_concurrence_enveloppe_retour_tardif_reprise_et_reou
     assert!(posts[0].contains("Véritable objectif utilisateur168"));
     assert!(posts[0].contains("effort=low"));
     let post: Value = serde_json::from_str(posts[0].split_once("\r\n\r\n").unwrap().1).unwrap();
-    let sent: RoutingDecisionRequest =
-        serde_json::from_str(post["state"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        sent.candidates.len(),
-        2,
-        "ensemble entier réellement envoyé"
-    );
-    assert!(
-        sent.candidates
-            .iter()
-            .all(|candidate| candidate.supported_efforts == ["low"])
-    );
-    assert!(sent.machines[0].summary.contains("continuity=local"));
-    assert!(sent.machines[0].summary.contains("compilation_capacity=3"));
-    assert!(sent.machines[0].summary.contains("cpu=unknown"));
-    assert!(sent.connections[0].summary.contains("remaining=0"));
+    // État en texte court et une phrase par candidat : laya ne lit pas de JSON brut.
+    assert!(post["state"].as_str().unwrap().contains("Véritable objectif utilisateur168"));
+    let criteria = post["questions"]["candidate"]["criteria"].as_object().unwrap();
+    assert_eq!(criteria.len(), 2, "ensemble entier réellement envoyé");
+    assert!(criteria.values().all(|text| text.as_str().unwrap().contains("effort low")));
     let reopened = crate::delegation::DelegationStore::open(&config.db_path).unwrap();
     assert_eq!(
         reopened
@@ -5093,22 +5082,12 @@ fn spec168_service_valide_choisit_la_combinaison_complete() {
     assert!(observed[1].starts_with("POST /v1/systemone "));
     let posted: Value =
         serde_json::from_str(observed[1].split_once("\r\n\r\n").unwrap().1).unwrap();
-    let sent: RoutingDecisionRequest =
-        serde_json::from_str(posted["state"].as_str().unwrap()).unwrap();
-    assert_eq!(sent.candidates.len(), 2);
-    assert_eq!(
-        sent.candidates
-            .iter()
-            .map(|candidate| candidate.model.as_str())
-            .collect::<Vec<_>>(),
-        ["m000", "m001"]
-    );
-    assert!(sent.machines[0].summary.contains("continuity=local"));
-    assert!(sent.machines[0].summary.contains("compilation_capacity=3"));
-    assert_eq!(sent.connections.len(), 1);
-    assert_eq!(sent.connections[0].id, "main");
-    assert!(sent.connections[0].summary.contains("used_percent=100"));
-    assert!(sent.connections[0].summary.contains("credits=usable"));
+    // Une phrase par candidat, avec le quota utilisé lu dans les faits de connexion.
+    let criteria = posted["questions"]["candidate"]["criteria"].as_object().unwrap();
+    assert_eq!(criteria.len(), 2);
+    let texts = criteria.values().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
+    assert!(texts[0].starts_with("m000 ") && texts[1].starts_with("m001 "), "{texts:?}");
+    assert!(texts.iter().all(|text| text.contains("quota utilisé 100 %")), "{texts:?}");
     // Le fait actuel devient inconnu et bloquant ; le reçu historique et
     // son POST restent pourtant ceux du choix initial.
     state.lock().unwrap().provider_limits.record_scoped(
@@ -5698,20 +5677,14 @@ fn spec168_service_valide_choisit_la_combinaison_complete() {
     assert_eq!(observed.len(), 2, "santé puis vrai POST");
     let posted: Value =
         serde_json::from_str(observed[1].split_once("\r\n\r\n").unwrap().1).unwrap();
-    let sent: RoutingDecisionRequest =
-        serde_json::from_str(posted["state"].as_str().unwrap()).unwrap();
-    assert_eq!(sent.candidates.len(), 2);
-    assert!(
-        sent.candidates
-            .iter()
-            .all(|candidate| candidate.machine_id == "local"
-                && candidate.candidate_id != "c003"
-                && candidate.model != "saturated168")
-    );
-    assert_eq!(sent.machines.len(), 1);
-    assert_eq!(sent.machines[0].id, "local");
-    assert!(sent.machines[0].summary.contains("fresh=true"));
-    assert!(sent.machines[0].summary.contains("cpu=10"));
+    // La machine saturée n'est pas proposée : deux phrases, toutes sur « local ».
+    let criteria = posted["questions"]["candidate"]["criteria"].as_object().unwrap();
+    assert_eq!(criteria.len(), 2);
+    assert!(!criteria.contains_key("c003"));
+    assert!(criteria.values().all(|text| {
+        let text = text.as_str().unwrap();
+        text.contains(" sur local,") && !text.contains("saturated168")
+    }));
     let tasks = state.lock().unwrap().delegation_store.tasks().unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(Some(tasks[0].task_id.as_str()), view["task_id"].as_str());
@@ -5819,11 +5792,13 @@ fn spec168_capacite12_secours_natif_deux_connexions_env_distincts_et_effort_impo
             12,
             "pas de top8"
         );
+        // 12 candidats : Laya reçoit les 8 meilleurs au lieu d'un refus de capacité ;
+        // son service injoignable laisse une note, puis le secours natif décide.
+        let notes = metadata["decision_notes"].as_array().unwrap();
+        assert!(!notes.contains(&json!("decision_capacity_unavailable")), "{notes:?}");
         assert!(
-            metadata["decision_notes"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("decision_capacity_unavailable"))
+            notes.iter().any(|note| note.as_str().unwrap().starts_with("decision_service")),
+            "{notes:?}"
         );
     }
     let seen = std::fs::read_to_string(root.join("light168-seen.jsonl"))
@@ -29716,6 +29691,8 @@ fn spec325_ack_suppresses_pending_tick_notifications_and_cancels_queued_deliveri
         "conn-1",
         NativeDelegationRequest::Ack {
             task_ids: vec![ok_id.clone(), fail_id.clone()],
+            quality: None,
+            quality_reason: None,
         },
         &mut st,
     )
@@ -30838,4 +30815,44 @@ fn spec503_continue_remote_cancelled_task_returns_keep_alive_ended_with_worktree
         "remote_task_changed doit aussi porter un diagnostic clair : {fallback_refusal}"
     );
     cleanup(&config);
+}
+
+#[test]
+fn quality_note_is_optional_validated_recorded_and_replaceable_after_ack() {
+    let (mut st, _config, _rx, _reader) = fixture("q540");
+    let view = handle_locked("conn-1", request("req-q-540"), &mut st).unwrap();
+    let id = view["task_id"].as_str().unwrap().to_string();
+    let mut task = st.delegation_store.get(&id).unwrap().unwrap();
+    task.state = "result_available".into();
+    task.result = Some("travail rendu".into());
+    task.child_instance = Some("child-inst-q-540".into());
+    st.delegation_store.save(&task).unwrap();
+
+    let current = st.delegation_store.get(&id).unwrap().unwrap();
+    let shown = task_view(&current, None, true);
+    assert!(shown["quality_invitation"].as_str().unwrap().contains("bridget_task_ack"));
+
+    let ack = |quality: Option<&str>, reason: Option<&str>| NativeDelegationRequest::Ack {
+        task_ids: vec![id.clone()],
+        quality: quality.map(str::to_string),
+        quality_reason: reason.map(str::to_string),
+    };
+    assert!(handle_locked("conn-1", ack(Some("excellent"), None), &mut st).is_err());
+    assert!(handle_locked("conn-1", ack(None, Some("sans note")), &mut st).is_err());
+    assert!(st.delegation_store.quality_note(&id).unwrap().is_none());
+
+    let first = handle_locked("conn-1", ack(Some("moyen"), Some("tests absents")), &mut st).unwrap();
+    assert_eq!(first["acknowledged"][0], id.as_str());
+    assert_eq!(first["quality_recorded"], 1);
+    // Une tâche déjà acquittée peut encore être notée ; la dernière note gagne.
+    let again = handle_locked("conn-1", ack(Some("bon"), None), &mut st).unwrap();
+    assert_eq!(again["already"][0], id.as_str());
+    assert_eq!(
+        st.delegation_store.quality_note(&id).unwrap(),
+        Some(("bon".to_string(), None))
+    );
+    let plain = handle_locked("conn-1", ack(None, None), &mut st).unwrap();
+    assert!(plain.get("quality_recorded").is_none());
+    let acked = st.delegation_store.get(&id).unwrap().unwrap();
+    assert!(task_view(&acked, None, true).get("quality_invitation").is_none());
 }

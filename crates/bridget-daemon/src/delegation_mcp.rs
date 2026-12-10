@@ -278,6 +278,21 @@ fn parse_task_ids(args: &Value) -> Result<Vec<String>, ClientError> {
         .collect()
 }
 
+/// Note facultative de bridget_task_ack : absente, ou bon/moyen/mauvais avec raison courte.
+fn parse_task_quality(
+    args: &serde_json::Map<String, Value>,
+) -> Result<(Option<String>, Option<String>), ClientError> {
+    let text = |key: &str| match args.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ClientError::InvalidParams(format!("{key} doit être une chaîne"))),
+    };
+    let (quality, reason) = (text("quality")?, text("quality_reason")?);
+    crate::delegation::validate_task_quality(quality.as_deref(), reason.as_deref())
+        .map_err(|message| ClientError::InvalidParams(message.into()))?;
+    Ok((quality, reason))
+}
+
 const AUTO_DELEGATE_ALLOWED_FIELDS: &[&str] = &[
     "request_id",
     "quota_fallback_authorized",
@@ -2203,7 +2218,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
         json!({"name":"bridget_task_respond","description":"Répond à une question de son enfant avec l'identifiant lu dans le statut ou l'avis. Les approbations appartiennent à l'humain. Aucun secret dans la réponse.","inputSchema":{"type":"object","properties":{"task_id":{"type":"string","minLength":1},"request_id":{"type":"string","minLength":1},"decision":{"type":"string","enum":["accept","decline","cancel"]},"answer":{"type":"object","description":"Pour accept uniquement : chaque identifiant de question porte un tableau de chaînes, 8 Kio au plus."}},"required":["task_id","request_id","decision"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"bridget_task_status","description":"Lit l'état durable et le résultat stable de sa mission native. Une fin de tour ne vaut pas résultat disponible tant que les enfants travaillent.","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_task_wait","description":"Attend le résultat d'une ou plusieurs de ses tâches natives, sans polling ni modification de la remise. Une expiration n'annule aucun enfant. Le message de résultat peut arriver après ce retour.","inputSchema":{"type":"object","properties":{"task_ids":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1}},"wait_timeout":{"type":"integer","minimum":1,"maximum":WAIT_TIMEOUT_MAX_SECS,"default":WAIT_TIMEOUT_DEFAULT_SECS,"description":"Durée maximale d'attente en secondes (défaut 600, max 3600). Choisir une valeur inférieure au délai d'appel outil du client MCP (ex. 120 s sur un client borné à 180 s) ; une marge de retour de 5 s (>= 60 s) à 10 s (>= 120 s) est appliquée pour éviter une coupure RPC à la frontière."}},"required":["task_ids"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
-        json!({"name":"bridget_task_ack","description":"Déclare avoir lu le résultat ou l'échec de ses tâches natives et annule les avis asynchrones encore en attente (native-result-*, native-failure-*) pour éviter tout doublon en fin de tour. Ne modifie ni nettoyage ni rétention. Tout le groupe est refusé sans ACK partiel si une tâche n’est pas prête ; le refus identifie ses task_id, ronde et état après contrôle de propriété du groupe.","inputSchema":{"type":"object","properties":{"task_ids":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1}}},"required":["task_ids"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
+        json!({"name":"bridget_task_ack","description":"Déclare avoir lu le résultat ou l'échec de ses tâches natives et annule les avis asynchrones encore en attente (native-result-*, native-failure-*) pour éviter tout doublon en fin de tour. Ne modifie ni nettoyage ni rétention. Tout le groupe est refusé sans ACK partiel si une tâche n’est pas prête ; le refus identifie ses task_id, ronde et état après contrôle de propriété du groupe. Facultatif : quality (bon, moyen ou mauvais) note le travail rendu, avec quality_reason en une phrase ; la note s’applique à toutes les tâches listées, remplace une note antérieure et sert à mieux choisir les prochains modèles. Une tâche déjà acquittée peut encore être notée.","inputSchema":{"type":"object","properties":{"task_ids":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1}},"quality":{"type":"string","enum":["bon","moyen","mauvais"],"description":"Facultatif : ton avis sur le travail rendu."},"quality_reason":{"type":"string","minLength":1,"maxLength":280,"description":"Facultatif, seulement avec quality : raison courte (au plus 280 octets UTF-8)."}},"required":["task_ids"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_task_cancel","description":"Annule sa mission native et sa descendance ; aucune mission d'un autre parent n'est accessible.","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}}),
         json!({"name":"bridget_delegate_graph","description":"Enchaîne des missions A->B+C avec dépendances, sans ronde de garde. Choix : une seule mission = bridget_auto_delegate ; même consigne sur une liste de 2 à 16 éléments semblables (fichiers, écrans, monuments) = UNE étape avec map {items, max_concurrency 1-4}, jamais une étape ni un graphe par élément, puis une étape git_join_only qui fusionne les branches sans jeton. Déclarez 1 à 16 étapes DAG (step_id, depends_on, when/when_outcomes pour replis, model_tier light|standard|frontier, blackboard_reads/blackboard_writes pour partager des clés JSON compactes, delegation au format bridget_auto_delegate), un budget dur optionnel (max_total_rounds, max_frontier_rounds, max_duration_secs), convergence (verify, gate 0 jeton, escalation, different_provider) et on_complete_handoff (passation automatique vers un spécialiste par role_id).","inputSchema":{"type":"object","properties":{"request_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","minLength":1,"maxLength":256},"on_failure":{"type":"string","enum":["stop_dependents","cancel_graph"],"default":"stop_dependents","description":"stop_dependents (défaut, requis avec branches de repli) saute les étapes dépendantes et laisse finir branches indépendantes ou replis ; cancel_graph annule tout le graphe dès le premier échec."},"notify_policy":{"type":"string","enum":["on_graph_done_or_failure","each_step"],"default":"on_graph_done_or_failure","description":"on_graph_done_or_failure (défaut) réveille le parent une seule fois en fin de graphe ; each_step conserve aussi chaque avis intermédiaire."},"budget":{"type":"object","description":"Budget dur optionnel du graphe : max_total_rounds (1..=128), max_frontier_rounds (0..=64), max_duration_secs (30..=86400).","properties":{"max_total_rounds":{"type":"integer","minimum":1,"maximum":128},"max_frontier_rounds":{"type":"integer","minimum":0,"maximum":64},"max_duration_secs":{"type":"integer","minimum":30,"maximum":86400}},"additionalProperties":false},"on_complete_handoff":{"type":"object","description":"Passation automatique en fin de graphe vers un spécialiste persistant résolu par role_id.","properties":{"role_id":{"type":"string","minLength":1,"maxLength":128},"project_id":{"type":"string","minLength":1,"maxLength":256},"message":{"type":"string","minLength":1,"maxLength":4096},"include_blackboard":{"type":"boolean","default":true},"include_commits":{"type":"boolean","default":true},"on_states":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","enum":["completed","partial_failure","failed","cancelled"]}}},"required":["role_id"],"additionalProperties":false},"roadmap_ref":roadmap_ref_schema,"steps":{"type":"array","minItems":1,"maxItems":16,"items":graph_step_schema}},"required":["request_id","steps"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"bridget_graph_status","description":"Lit l'état d'un graphe de missions Bridget. Sans effet ni polling obligatoire.","inputSchema":{"type":"object","properties":{"graph_id":{"type":"string","minLength":1,"maxLength":128}},"required":["graph_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
@@ -2462,7 +2477,7 @@ fn execute_with_proof(
         "bridget_graph_status" | "bridget_graph_cancel" => &["graph_id"],
         "bridget_admission_cancel" => &["request_id"],
         "bridget_task_wait" => &["task_ids", "wait_timeout"],
-        "bridget_task_ack" => &["task_ids"],
+        "bridget_task_ack" => &["task_ids", "quality", "quality_reason"],
         _ => return Err(ClientError::InvalidParams("outil natif inconnu".into())),
     };
     if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
@@ -2830,9 +2845,14 @@ fn execute_with_proof(
             task_ids: parse_task_ids(args)?,
             wait_timeout: Some(effective_mcp_wait_timeout(parse_wait_timeout(object)?)),
         },
-        "bridget_task_ack" => NativeDelegationRequest::Ack {
-            task_ids: parse_task_ids(args)?,
-        },
+        "bridget_task_ack" => {
+            let (quality, quality_reason) = parse_task_quality(object)?;
+            NativeDelegationRequest::Ack {
+                task_ids: parse_task_ids(args)?,
+                quality,
+                quality_reason,
+            }
+        }
         "bridget_delegate_graph" => NativeDelegationRequest::DelegateGraph(parse_delegate_graph(args)?),
         "bridget_graph_status" => NativeDelegationRequest::GraphStatus {
             graph_id: string("graph_id")?,
