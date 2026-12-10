@@ -2278,6 +2278,7 @@ fn spec221_drain_wait_reports_before_eventual_stop_and_keeps_supervision() {
         machine: "machine-221".into(),
         journal: Mutex::new(None),
         signaler: Mutex::new(None),
+        orphan_reaper: Mutex::new(None),
     };
     guard.set_journal(&root.join("sessions"), "old-agent", "instance-221", None);
     guard.set_journal(
@@ -2386,6 +2387,7 @@ fn spec221_signaler_creation_refusal_is_explicit_without_retry() {
         machine: "machine-221".into(),
         journal: Mutex::new(None),
         signaler: Mutex::new(None),
+        orphan_reaper: Mutex::new(None),
     };
     guard.set_journal(
         &root.join("sessions"),

@@ -1131,8 +1131,8 @@ fn project_probe_constraints(result: &mut Value, reasons: &[Value]) {
             serde_json::from_value::<CandidateProbeRefusal>(reason["code"].clone()).ok()).flatten();
         let (next_action, human_action) = match candidate {
             Some(CandidateProbeRefusal::CommandExecutionUnavailable) => (
-                "Ce profil ne permet pas les commandes requises. Le placement automatique doit choisir un autre profil compatible avec les mêmes droits ; les autres candidats restent examinés.",
-                "Si le moteur et la posture imposés ne permettent aucune commande, demandez une décision ciblée sur ces contraintes. Ne donnez pas Bash à un profil de lecture seule pour contourner ce refus."),
+                "Ce profil ne permet pas les commandes que la mission exige. En posture discovery, Claude et GLM n'ont que Read, Glob et Grep, sur toutes les machines : changer de machine ne lève pas ce refus pour ce moteur. Pour lancer des commandes en lecture seule, retirez engine=claude (ou son modèle imposé) afin que Bridget choisisse un profil Codex ; si l'écriture est permise, utilisez la posture development. Sans moteur imposé, le placement automatique examine déjà les autres profils compatibles.",
+                "Si le moteur et la posture imposés sont indispensables et ne permettent aucune commande, demandez une décision ciblée sur ces contraintes. Ne donnez pas Bash à un profil de lecture seule pour contourner ce refus."),
             Some(CandidateProbeRefusal::WorkloadToolUnavailable) => (
                 "La cible ne confirme pas un outil requis. Consultez les faits tool_absent, tool_unusable ou tool_unknown de cette machine avant de reprendre la même demande.",
                 "Si aucune cible autorisée ne possède cet outil, demandez l'installation ou la cible voulue ; aucune installation ni changement de machine imposée n'est automatique."),
@@ -22639,6 +22639,20 @@ fn attach_mapped_alternative_machines_guidance(
     let Some(imposed_machine) = imposed else {
         return;
     };
+    // Épinglage déjà souple : la bascule vers les autres machines a déjà été tentée.
+    if request.pin.as_ref().is_some_and(|pin| !pin.strict) {
+        return;
+    }
+    // Motifs indépendants de la machine (profil sans commandes) : en changer n'aide pas.
+    let reasons = view["detail"]["reasons"].as_array();
+    if reasons.is_some_and(|reasons| {
+        !reasons.is_empty()
+            && reasons
+                .iter()
+                .all(|reason| reason["code"] == "command_execution_unavailable")
+    }) {
+        return;
+    }
     let Some((owner, _)) = live_connection_identity(st, conn) else {
         return;
     };
