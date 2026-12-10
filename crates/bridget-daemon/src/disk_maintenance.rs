@@ -179,6 +179,21 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Worktrees propres retirés par passage de purge : 2 au repos, 10 quand le disque a
+/// moins de 15 % libres (des missions de 5 à 7 Gio en rafale dépassent sinon la purge).
+pub(crate) fn worktree_purge_batch(path: &Path) -> usize {
+    purge_batch_for(statvfs_bytes(path))
+}
+
+fn purge_batch_for(space: Option<(u64, u64)>) -> usize {
+    match space {
+        Some((free, total)) if total > 0 && free.saturating_mul(100) < total.saturating_mul(15) => {
+            10
+        }
+        _ => 2,
+    }
+}
+
 fn statvfs_bytes(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -805,6 +820,15 @@ pub fn run_cli(args: &[String]) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incb4dc9b2c_purge_acceleree_sous_pression_disque() {
+        assert_eq!(super::purge_batch_for(Some((10, 100))), 10);
+        assert_eq!(super::purge_batch_for(Some((15, 100))), 2);
+        assert_eq!(super::purge_batch_for(Some((50, 100))), 2);
+        assert_eq!(super::purge_batch_for(None), 2);
+        assert_eq!(super::purge_batch_for(Some((0, 0))), 2);
+    }
+
     use super::*;
 
     #[test]
