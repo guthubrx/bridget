@@ -10224,21 +10224,30 @@ __BRIDGET_AGY_RC__0
             window: "seven_day".into(),
             remaining_percent: 90,
         };
-        let expired_8d = HistoryPoint {
+        // La retention est de 90 jours (e3990584) : un point de 8 jours reste, un point de 91 jours part.
+        let kept_8d = HistoryPoint {
             ts: now - 8 * 86_400,
             sub_id: "claude:test".into(),
             window: "seven_day".into(),
             remaining_percent: 100,
         };
+        let expired_91d = HistoryPoint {
+            ts: now - 91 * 86_400,
+            sub_id: "claude:test".into(),
+            window: "seven_day".into(),
+            remaining_percent: 100,
+        };
         let body = format!(
-            "{}\n{}\n",
-            serde_json::to_string(&expired_8d).unwrap(),
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&expired_91d).unwrap(),
+            serde_json::to_string(&kept_8d).unwrap(),
             serde_json::to_string(&old_6d).unwrap()
         );
         std::fs::write(&tmp, body).unwrap();
         let loaded = load_history(&tmp, now);
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].ts, old_6d.ts);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].ts, kept_8d.ts);
+        assert_eq!(loaded[1].ts, old_6d.ts);
         let _ = std::fs::remove_file(&tmp);
     }
 

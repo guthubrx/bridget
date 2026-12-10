@@ -4996,7 +4996,11 @@ fn native157_quota_admission_refuse_avec_resets_at() {
     let result = failure(&code);
     assert_eq!(result["status"], "refused");
     assert_eq!(result["code"], "provider_quota_exhausted");
-    assert_eq!(result["detail"], json!({"resets_at":resets_at}));
+    // Le détail porte aussi la politique de quota et la classe visée (b70093ca, ad81511d).
+    assert_eq!(
+        result["detail"],
+        json!({"resets_at":resets_at,"quota_policy":"propose","tier":"A"})
+    );
     assert!(st.delegation_store.tasks().unwrap().is_empty());
     let refusals: i64 = st
         .store

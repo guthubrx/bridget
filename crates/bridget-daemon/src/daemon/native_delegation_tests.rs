@@ -30424,7 +30424,8 @@ fn spec321_quota_exhausted_refuses_honestly_and_proposes_zero_gachis_alternative
         serde_json::from_str(raw.strip_prefix("provider_quota_exhausted:").unwrap()).unwrap();
     let msg = payload["message"].as_str().unwrap();
     assert!(msg.contains("Plus de tokens disponibles sur claude/claude-opus-5-5"), "{msg}");
-    assert!(msg.contains("aucune substitution silencieuse"), "{msg}");
+    // Libellé depuis b70093ca : le refus annonce la Classe et l'absence de substitution implicite.
+    assert!(msg.contains("aucune pause ni substitution implicite, Classe A"), "{msg}");
     assert!(msg.contains("1) codex/gpt-6.2-sol"), "{msg}");
     assert!(msg.contains("2) antigravity/gemini-4-neon-high"), "{msg}");
     assert_eq!(payload["detail"]["resets_at"], 1_796_709_998_i64);
