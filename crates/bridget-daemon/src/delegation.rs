@@ -2991,6 +2991,21 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         Ok(task_ids.len())
     }
 
+    /// Relectures terminées depuis `since` : (moteur, modèle du relecteur, approuvée au premier tour).
+    pub fn verifier_first_pass_samples(&self, since: i64) -> Result<Vec<(String, String, bool)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT verifier_engine, verifier_model, outcome='approved' AND iterations_used=1
+                 FROM convergence_metrics_raw WHERE finished_at >= ?1 AND verifier_model <> ''",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([since], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?)))
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+    }
+
     pub fn quality_note(&self, task_id: &str) -> Result<Option<(String, Option<String>)>, String> {
         self.conn
             .query_row(

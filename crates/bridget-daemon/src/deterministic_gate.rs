@@ -326,6 +326,16 @@ fn git_worktree_is_clean(dir: &Path) -> Result<bool, String> {
     Ok(output.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
+/// Script de préparation de la porte : `.bridget/prepare-gate`, fichier régulier exécutable
+/// du dépôt (jamais un lien). Il ne doit écrire que dans des chemins ignorés par Git.
+fn prepare_gate_script(dir: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(".bridget").join("prepare-gate");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    (meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0)
+        .then(|| "./.bridget/prepare-gate".to_string())
+}
+
 /// Marque la partie centrale retirée d'une sortie trop longue.
 const OMITTED_MIDDLE_MARKER: &str = "\n[… partie centrale de la sortie omise …]\n";
 
@@ -499,6 +509,25 @@ pub fn execute_gate_in_dir(
     }
 
     let started = Instant::now();
+    // Préparation déclarée par le projet (modules compilés, dépendances, données) : lancée
+    // juste avant la commande, dans le même délai, environnement et groupe de processus.
+    let prepared_argv;
+    let argv = match prepare_gate_script(dir) {
+        Some(script) => {
+            prepared_argv = [
+                vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "\"$0\" && exec \"$@\"".to_string(),
+                    script,
+                ],
+                argv.to_vec(),
+            ]
+            .concat();
+            prepared_argv.as_slice()
+        }
+        None => argv,
+    };
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(dir)
@@ -931,6 +960,28 @@ mod tests {
     }
 
     #[test]
+    fn script_de_preparation_installe_ce_qui_manque_avant_les_tests() {
+        let (dir, _) = init_temp_git_repo();
+        std::fs::create_dir_all(dir.path().join(".bridget")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
+        let script = dir.path().join(".bridget/prepare-gate");
+        std::fs::write(&script, "#!/bin/sh\nmkdir -p build && touch build/module.node\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for args in [&["add", ".gitignore", ".bridget/prepare-gate"][..], &["commit", "-q", "-m", "preparation"][..]] {
+            assert!(Command::new("git").args(args).current_dir(dir.path()).status().unwrap().success());
+        }
+        let sha = git_head_sha(dir.path()).unwrap();
+        let check = [
+            "python3".to_string(),
+            "-c".to_string(),
+            "import os,sys; sys.exit(0 if os.path.exists('build/module.node') else 3)".to_string(),
+        ];
+        let out = execute_gate_in_dir(dir.path(), &sha, &check, 20);
+        assert!(out.passed, "{out:?}");
+    }
+
+    #[test]
     fn spec314_gate_pass_and_fail_on_clean_commit() {
         let (dir, sha) = init_temp_git_repo();
         let ok = execute_gate_in_dir(
@@ -1227,5 +1278,29 @@ mod head_tail_excerpt_tests {
         // Sortie courte : intacte, sans marqueur.
         let (short, cut) = drain_bounded(&b"ok\n"[..], MAX_GATE_OUTPUT_BYTES);
         assert_eq!((short.as_slice(), cut), (&b"ok\n"[..], false));
+    }
+}
+
+#[cfg(test)]
+mod prepare_gate_tests {
+    use super::prepare_gate_script;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn script_de_preparation_retenu_seulement_s_il_est_executable_et_regulier() {
+        let dir = std::env::temp_dir().join(format!("prep-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".bridget")).unwrap();
+        assert!(prepare_gate_script(&dir).is_none());
+        let script = dir.join(".bridget/prepare-gate");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(prepare_gate_script(&dir).is_none(), "non exécutable");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(prepare_gate_script(&dir).as_deref(), Some("./.bridget/prepare-gate"));
+        std::fs::remove_file(&script).unwrap();
+        std::os::unix::fs::symlink("/bin/true", &script).unwrap();
+        assert!(prepare_gate_script(&dir).is_none(), "lien refusé");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

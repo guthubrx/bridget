@@ -2350,6 +2350,16 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
     {
         variable_tail.push_str(&format!("- Fichiers modifiés déclarés : {files}\n"));
     }
+    if let Some(machine) = step
+        .factual_summary
+        .as_ref()
+        .and_then(|fs| fs.get("machine_id"))
+        .and_then(Value::as_str)
+    {
+        variable_tail.push_str(&format!(
+            "- Machine du producteur : {machine}. Une preuve qu'elle ne peut pas produire (navigateur, mesure matérielle) est une réserve, pas un point bloquant.\n"
+        ));
+    }
     if let Some(excerpt) = step.result_excerpt.as_deref()
         && !excerpt.trim().is_empty()
     {
@@ -8284,6 +8294,42 @@ fn gate_environment_missing(output: &str) -> Option<String> {
     None
 }
 
+/// Seuils de la mesure de fiabilité des relecteurs (14 jours glissants).
+const VERIFIER_CALIBRATION_WINDOW_SECS: i64 = 14 * 86_400;
+const VERIFIER_CALIBRATION_MIN_SAMPLES: usize = 20;
+const VERIFIER_CALIBRATION_MIN_FIRST_PASS: f64 = 0.15;
+
+/// Familles de relecteurs à éviter quand Bridget choisit seul : au moins 20 relectures
+/// mesurées et moins de 15 % d'approbation au premier passage. Un choix explicite reste libre.
+fn calibrated_out_verifier_families(st: &DaemonState) -> Vec<String> {
+    let since = unix_timestamp() - VERIFIER_CALIBRATION_WINDOW_SECS;
+    let Ok(samples) = st.delegation_store.verifier_first_pass_samples(since) else {
+        return Vec::new();
+    };
+    verifier_families_below_threshold(&samples)
+}
+
+fn verifier_families_below_threshold(samples: &[(String, String, bool)]) -> Vec<String> {
+    let mut by_family: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (engine, model, first_pass) in samples {
+        let family = super::native_delegation::effective_engine_family(Some(engine), Some(model));
+        if family.is_empty() {
+            continue;
+        }
+        let entry = by_family.entry(family.to_string()).or_default();
+        entry.0 += 1;
+        entry.1 += usize::from(*first_pass);
+    }
+    by_family
+        .into_iter()
+        .filter(|(_, (n, ok))| {
+            *n >= VERIFIER_CALIBRATION_MIN_SAMPLES
+                && (*ok as f64) < VERIFIER_CALIBRATION_MIN_FIRST_PASS * (*n as f64)
+        })
+        .map(|(family, _)| family)
+        .collect()
+}
+
 fn review_words(text: &str) -> std::collections::BTreeSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 5)
@@ -9996,12 +10042,28 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             if explicit_ok && (is_pre_verify || cs.verifier_exhausted_families.is_empty()) {
                                 orthogonal_flag = Some(!prod_fam.is_empty() && verify_fam != prod_fam);
                             } else if !excluded.is_empty() {
-                                if let Some(pick) =
+                                // Choix automatique : écarter aussi les familles dont la relecture
+                                // mesurée est aberrante (presque tout refusé au premier passage).
+                                let calibrated = calibrated_out_verifier_families(&st);
+                                let mut auto_excluded = excluded.clone();
+                                for family in &calibrated {
+                                    if !auto_excluded.contains(&family.as_str()) {
+                                        auto_excluded.push(family.as_str());
+                                    }
+                                }
+                                let pick = super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
+                                    &st,
+                                    &auto_excluded,
+                                    verify_del.machine_id.as_deref(),
+                                )
+                                .or_else(|| {
                                     super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
                                         &st,
                                         &excluded,
                                         verify_del.machine_id.as_deref(),
                                     )
+                                });
+                                if let Some(pick) = pick
                                 {
                                     verify_del.engine = Some(pick.engine);
                                     verify_del.model = pick.model;
@@ -20424,5 +20486,26 @@ mod gate_environment_tests {
         // Un module source relatif oublié par le producteur reste sa faute.
         assert!(gate_environment_missing("Cannot find module './src/ville/nouveau.js'").is_none());
         assert!(gate_environment_missing("✖ calcul : attendu 3, obtenu 4").is_none());
+    }
+}
+
+#[cfg(test)]
+mod verifier_calibration_tests {
+    use super::verifier_families_below_threshold;
+
+    #[test]
+    fn relecteur_aberrant_ecarte_seulement_avec_assez_de_mesures() {
+        let mut samples = Vec::new();
+        for i in 0..30 {
+            samples.push(("codex".to_string(), "gpt-6.2-sol".to_string(), i < 2));
+            samples.push(("claude".to_string(), "claude-sonnet-5-5".to_string(), i < 24));
+        }
+        for _ in 0..5 {
+            samples.push(("cursor".to_string(), "composer-2.5".to_string(), false));
+        }
+        let out = verifier_families_below_threshold(&samples);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(!out.iter().any(|f| f.contains("claude")));
+        assert!(!out.iter().any(|f| f.contains("cursor")), "5 mesures ne suffisent pas");
     }
 }
