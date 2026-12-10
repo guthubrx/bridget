@@ -3278,7 +3278,7 @@ fn truncate_compact_description(raw: &str, max_chars: usize) -> String {
 fn compact_tool_description(name: &str, raw: &str) -> String {
     match name {
         "bridget_send" => {
-            "Envoyer un message (intent=queue|steer|interrupt) ou avis sans réveil (intent=information, reply=false)."
+            "Envoyer (intent=queue|steer|interrupt) ou avis sans réveil (information, reply=false)."
                 .to_owned()
         }
         "bridget_cancel" => {
@@ -4472,12 +4472,15 @@ mod compact318_tests {
             .iter()
             .find(|t| t["name"] == "bridget_delegate_graph")
             .unwrap();
-        assert!(
-            graph["description"]
-                .as_str()
-                .unwrap()
-                .contains("convergence")
-        );
+        // 956bed25 : la description courte annonce « tier A » ; convergence reste
+        // annoncée par l'indice de steps (vérifié plus bas : « convergence? »).
+        let graph_desc = graph["description"].as_str().unwrap();
+        for token in ["tier A", "map", "git_join"] {
+            assert!(
+                graph_desc.contains(token),
+                "description sans {token}: {graph_desc}"
+            );
+        }
         let steps_prop = &graph["inputSchema"]["properties"]["steps"];
         assert_eq!(steps_prop["type"], "array");
         assert_eq!(steps_prop["items"], json!({"type": "object"}));
