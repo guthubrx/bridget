@@ -84,6 +84,19 @@ fn native148_mission_context_is_retained_until_success_and_preserves_envelope() 
     assert!(body.contains("\n\nMission Bridget :\nmission originale\n\n"));
     assert!(super::MISSION_COMMON_RULES.len() < 1024, "socle borné sous 1 Kio");
     assert!(!super::MISSION_COMMON_RULES.contains(['\u{2014}', '\u{2013}']));
+    // Dépôt préparé sur une autre machine : origin/* figées, jamais fusionnées.
+    let note = super::prepared_repository_note(std::path::Path::new(
+        "/home/moi/.local/share/bridget-projects/auto-x/repository/.worktrees/m",
+    ));
+    assert!(note.contains("origin/main") && note.contains("git_join"));
+    assert!(!note.contains(['\u{2014}', '\u{2013}']));
+    assert_eq!(super::prepared_repository_note(std::path::Path::new("/Users/moi/projet")), "");
+    assert_eq!(
+        super::prepared_repository_note(std::path::Path::new(
+            "/home/moi/.local/share/bridget-projects/auto-x/.bridget-commit-views/v"
+        )),
+        ""
+    );
     for required in [
         "Exécute la mission",
         "lecture seule",
