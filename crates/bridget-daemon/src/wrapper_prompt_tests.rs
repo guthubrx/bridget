@@ -80,7 +80,10 @@ fn native148_mission_context_is_retained_until_success_and_preserves_envelope() 
     assert!(context.is_none());
     let mut projected = serde_json::to_value(&transport.delivered[1]).unwrap();
     let body = projected["body"].as_str().unwrap();
-    assert!(body.starts_with("carte durable\n\nMission Bridget :\nmission originale\n\n"));
+    assert!(body.starts_with("carte durable\n\nRègles communes"));
+    assert!(body.contains("\n\nMission Bridget :\nmission originale\n\n"));
+    assert!(super::MISSION_COMMON_RULES.len() < 1024, "socle borné sous 1 Kio");
+    assert!(!super::MISSION_COMMON_RULES.contains(['\u{2014}', '\u{2013}']));
     for required in [
         "Exécute la mission",
         "lecture seule",
