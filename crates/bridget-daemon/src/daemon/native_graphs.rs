@@ -33,7 +33,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(super) const MAX_GRAPH_STEPS: usize = 16;
 const MAX_STEP_ID_LEN: usize = 64;
-const MAX_DEP_EXCERPT_CHARS: usize = 1200;
+/// Résultat d'une étape transmis aux étapes qui en dépendent (consigne bornée à 64 Kio).
+const MAX_DEP_EXCERPT_CHARS: usize = 6000;
+/// Extrait affiché dans la vue du graphe : court, pour borner bridget_graph_status.
+const STATUS_EXCERPT_CHARS: usize = 1200;
 const MAX_TASK_BYTES: usize = 65_536;
 const CONVERGENCE_KEEP_ALIVE_SECS: u64 = 900;
 const MAX_KEEP_ALIVE_SECS: u64 = 7200;
@@ -2765,6 +2768,19 @@ Si tu produis des faits structurés utiles aux étapes suivantes, termine par un
                 };
                 let clipped: String = excerpt.trim().chars().take(limit).collect();
                 variable_tail.push_str(&format!("  Extrait : {clipped}\n"));
+                // Dire explicitement qu'un résultat plus long a été coupé, et où le lire.
+                let full_bytes = dep
+                    .factual_summary
+                    .as_ref()
+                    .and_then(|fs| fs.get("result_bytes"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if full_bytes > clipped.len() as u64 {
+                    variable_tail.push_str(&format!(
+                        "  [Extrait partiel : {} octets sur {full_bytes}. Le résultat complet reste lisible par le propriétaire du graphe avec bridget_task_status. S'il te manque une information pour conclure, dis-le dans ta réponse finale.]\n",
+                        clipped.len()
+                    ));
+                }
             }
         }
     }
@@ -3144,7 +3160,7 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
                 "error": s.error,
                 "error_detail": s.error_detail,
                 "factual_summary": s.factual_summary,
-                "result_excerpt": s.result_excerpt,
+                "result_excerpt": s.result_excerpt.as_deref().map(|r| truncate_chars(r, STATUS_EXCERPT_CHARS)),
                 "convergence": s.convergence_state,
                 "map": s.map_state,
                 "started_at": s.started_at,
@@ -13597,6 +13613,17 @@ mod tests {
         let (enriched, _) = build_enriched_step_task(&g_fb.steps[1], &g_fb.steps, &g_fb.blackboard);
         assert!(enriched.contains("outcome=stagnated"));
         assert!(enriched.contains("Erreur : stagnation"));
+        // Un résultat amont plus long que l'extrait est signalé comme partiel, avec la marche à suivre.
+        g_fb.steps[0].result_excerpt = Some("r".repeat(3000));
+        g_fb.steps[0].factual_summary = Some(serde_json::json!({"result_bytes": 9000}));
+        let (partial, _) = build_enriched_step_task(&g_fb.steps[1], &g_fb.steps, &g_fb.blackboard);
+        assert!(partial.contains("Extrait partiel : 3000 octets sur 9000"), "{partial}");
+        assert!(partial.contains("dis-le dans ta réponse finale"));
+        // La vue du graphe garde un extrait court.
+        let shown = graph_view(&g_fb)["steps"][0]["result_excerpt"].as_str().unwrap().chars().count();
+        assert!(shown <= STATUS_EXCERPT_CHARS + 4, "{shown}");
+        g_fb.steps[0].result_excerpt = None;
+        g_fb.steps[0].factual_summary = None;
         g_fb.steps[1].state = "completed".into();
         g_fb.steps[2].state = "completed".into();
         propagate_graph_state(&mut g_fb, 20);
