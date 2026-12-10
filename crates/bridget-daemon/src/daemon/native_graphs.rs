@@ -10639,6 +10639,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     format!("bridget-graph-join-{}", &step_id),
                     move || {
                         let merged_count = upstream_commits.len();
+                        let repo_cwd = super::graph_git_train::resolve_join_repo(&repo_cwd);
                         // Les éléments d'un map distant laissent leurs commits sur leur worker.
                         let fetch_failures = super::graph_git_train::fetch_missing_remote_commits(
                             &repo_cwd,
