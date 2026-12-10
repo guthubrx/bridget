@@ -909,6 +909,30 @@ pub(crate) fn map_item_request_id(
     format!("{prefix}{suffix}")
 }
 
+/// Délais des reprises d'admission d'un élément de map après un refus passager.
+const MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS: &[i64] = &[30, 60, 120, 240, 300];
+
+/// Refus d'admission passager d'un élément de map : `Some(true)` quand le refus clôt
+/// l'admission (une clé neuve est requise), `Some(false)` quand la même clé reste
+/// rejouable sans doublon. `None` : refus durable, l'élément échoue.
+fn map_item_transient_refusal(code: &str) -> Option<bool> {
+    match code {
+        "task_limit" => Some(true),
+        "project_preparation_source_busy"
+        | "project_preparation_busy"
+        | "origin_project_preparation_busy" => Some(false),
+        _ => None,
+    }
+}
+
+fn map_item_new_mode(key_generation: u32) -> String {
+    if key_generation == 0 {
+        "new".into()
+    } else {
+        format!("new-g{key_generation}")
+    }
+}
+
 pub(crate) fn init_map_state(spec: &GraphMapSpec) -> NativeGraphMapState {
     let items = spec
         .items
@@ -926,6 +950,9 @@ pub(crate) fn init_map_state(spec: &GraphMapSpec) -> NativeGraphMapState {
             error: None,
             started_at: None,
             finished_at: None,
+            admission_retries: 0,
+            key_generation: 0,
+            retry_after: None,
         })
         .collect();
     let worker_slots = (0..spec.max_concurrency)
@@ -9186,7 +9213,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     loop {
                         let next_pair = graph.steps[idx].map_state.as_ref().and_then(|ms| {
                             let slot = ms.worker_slots.iter().find(|s| !s.busy)?;
-                            let item = ms.items.iter().find(|it| it.state == "pending")?;
+                            let item = ms.items.iter().find(|it| {
+                                it.state == "pending" && it.retry_after.is_none_or(|t| t <= now)
+                            })?;
                             Some((
                                 slot.slot_id,
                                 if ms.reuse_workers {
@@ -9197,10 +9226,17 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 item.index,
                                 item.item.clone(),
                                 ms.reuse_workers,
+                                map_item_new_mode(item.key_generation),
                             ))
                         });
-                        let Some((slot_id, continue_task_id, item_index, item_text, reuse_workers)) =
-                            next_pair
+                        let Some((
+                            slot_id,
+                            continue_task_id,
+                            item_index,
+                            item_text,
+                            reuse_workers,
+                            new_mode,
+                        )) = next_pair
                         else {
                             break;
                         };
@@ -9210,7 +9246,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             break;
                         }
                         let fallback_req_id =
-                            map_item_request_id(&graph.request_id, &step_id, item_index, "new");
+                            map_item_request_id(&graph.request_id, &step_id, item_index, &new_mode);
                         if let Ok(Some(tid)) = st
                             .delegation_store
                             .find_task_id_by_owner_and_request_id(&graph.owner, &fallback_req_id)
@@ -9279,7 +9315,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         );
                         let mut fallback_del = graph.steps[idx].delegation.clone();
                         fallback_del.request_id =
-                            map_item_request_id(&graph.request_id, &step_id, item_index, "new");
+                            map_item_request_id(&graph.request_id, &step_id, item_index, &new_mode);
                         fallback_del.task = build_map_item_task(
                             &graph.steps[idx].delegation.task,
                             &item_text,
@@ -11420,6 +11456,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                                 it.task_id = Some(new_tid.clone());
                                                 it.expected_round = 1;
                                                 it.reused_worker = false;
+                                                it.error = None;
+                                                it.retry_after = None;
                                             }
                                             if let Some(slot) = ms
                                                 .worker_slots
@@ -11470,6 +11508,38 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                                 &step_id,
                                                 suppress,
                                             );
+                                        } else if let Some(new_key) =
+                                            map_item_transient_refusal(code)
+                                            && let Some(ms) = current.steps[pos].map_state.as_mut()
+                                            && ms.items.get(item_index).is_some_and(|it| {
+                                                (it.admission_retries as usize)
+                                                    < MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len()
+                                            })
+                                        {
+                                            // Refus passager (verrou, plafond) : remettre en file,
+                                            // jamais en échec tant que les reprises restent bornées.
+                                            if let Some(it) = ms.items.get_mut(item_index) {
+                                                let delay = MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS
+                                                    [it.admission_retries as usize];
+                                                it.admission_retries += 1;
+                                                if new_key {
+                                                    it.key_generation += 1;
+                                                }
+                                                it.state = "pending".into();
+                                                it.worker_slot = None;
+                                                it.started_at = None;
+                                                it.retry_after = Some(now + delay);
+                                                it.error = Some(format!(
+                                                    "admission_retry_scheduled:{code} (reprise {}/{} dans {delay} s)",
+                                                    it.admission_retries,
+                                                    MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len()
+                                                ));
+                                            }
+                                            if let Some(slot) =
+                                                ms.worker_slots.iter_mut().find(|s| s.slot_id == slot_id)
+                                            {
+                                                slot.busy = false;
+                                            }
                                         } else {
                                             apply_map_item_failed(
                                                 &mut current,
@@ -16491,6 +16561,27 @@ mod tests {
         );
         assert_eq!(graph_terminal_notice_intent("completed"), None);
         assert_eq!(graph_terminal_notice_intent("failed"), None);
+    }
+
+    #[test]
+    fn inc3cad7fbb_refus_passager_d_un_element_de_map_est_remis_en_file() {
+        // task_limit clôt l'admission : clé neuve ; verrou occupé : même clé rejouable.
+        assert_eq!(map_item_transient_refusal("task_limit"), Some(true));
+        assert_eq!(map_item_transient_refusal("project_preparation_source_busy"), Some(false));
+        assert_eq!(map_item_transient_refusal("provider_quota_exhausted"), None);
+        assert_eq!(map_item_new_mode(0), "new");
+        assert_eq!(map_item_new_mode(2), "new-g2");
+        assert_ne!(
+            map_item_request_id("g", "s", 3, &map_item_new_mode(0)),
+            map_item_request_id("g", "s", 3, &map_item_new_mode(1))
+        );
+        // Un élément enregistré avant cette version se relit sans reprise en cours.
+        let old: NativeGraphMapItemRecord = serde_json::from_value(serde_json::json!({
+            "index": 0, "item": "a", "state": "pending", "expected_round": 1
+        }))
+        .unwrap();
+        assert_eq!((old.admission_retries, old.key_generation, old.retry_after), (0, 0, None));
+        assert_eq!(MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.iter().sum::<i64>(), 750);
     }
 
     #[test]

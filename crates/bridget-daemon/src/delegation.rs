@@ -3777,6 +3777,15 @@ pub struct NativeGraphMapItemRecord {
     pub started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    /// Refus d'admission passagers déjà absorbés (verrou occupé, plafond de missions).
+    #[serde(default)]
+    pub admission_retries: u32,
+    /// Génération de clé : incrémentée seulement après un refus qui clôt l'admission.
+    #[serde(default)]
+    pub key_generation: u32,
+    /// Prochain essai d'admission autorisé (horodatage Unix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<i64>,
 }
 
 /// Emplacement de worker chaud réutilisable dans une étape Map-Reduce (Spec 317).
