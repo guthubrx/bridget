@@ -3826,13 +3826,33 @@ fn edit159_promote_transport_file_ordinaire_pleine_indeterminee() {
     ));
     let mut reader = BufReader::new(peer);
     let mut frames = Vec::new();
-    for _ in 0..3 {
+    // Depuis spec 269 (f2fd4d03), le refus d'une consigne en attente ne solde que
+    // sa livraison : un seul reçu « indéterminé », sans DeliveryRejected ni état
+    // de tour. On lit donc jusqu'à l'échéance de lecture, sans compter les trames.
+    loop {
         let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        frames.push(decode::<WrapperToDaemon>(line.trim()).unwrap());
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => frames.push(decode::<WrapperToDaemon>(line.trim()).unwrap()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("lecture des trames : {error}"),
+        }
     }
     assert!(frames.iter().any(|frame| matches!(frame, WrapperToDaemon::DeliveryIndeterminate { delivery_id, delivery_generation: 7 } if delivery_id == "delivery-full159")));
-    assert!(frames.iter().any(|frame| matches!(frame, WrapperToDaemon::DeliveryRejected { id, reason, .. } if id == "full159" && reason == "file Codex pleine")));
+    assert!(
+        !frames.iter().any(|frame| matches!(
+            frame,
+            WrapperToDaemon::DeliveryRejected { .. } | WrapperToDaemon::TurnState { .. }
+        )),
+        "un refus de consigne ne rejette pas le message et ne change pas le tour : {frames:?}"
+    );
     assert!(
         !frames
             .iter()

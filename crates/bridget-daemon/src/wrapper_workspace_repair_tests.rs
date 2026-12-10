@@ -34,9 +34,28 @@ fn spec185_wrapper_repairs_deleted_cwd_and_resumes_same_thread_without_business_
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let log = std::fs::File::create(root.join("test.log")).unwrap();
+    // Le contrôle « Git 2.44 ou plus » dépend du Git du PATH de la machine.
+    // Comme workspace_git_tests, un Git de test délègue au vrai Git (trouvé
+    // avant de réduire le PATH) et annonce seulement la version minimale
+    // exigée : le fixture vérifie la réparation du cwd, pas la version de Git.
+    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("git"))
+        .find(|path| path.is_file())
+        .expect("git absent du PATH");
+    std::fs::create_dir(root.join("bin")).unwrap();
+    let shim = root.join("bin/git");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nfor argument in \"$@\"; do\n if [ \"$argument\" = --version ]; then printf 'git version 2.55.0\\n'; exit 0; fi\ndone\nexec '{}' \"$@\"\n",
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut child=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","wrapper::workspace_repair::tests::spec185_wrapper_repairs_deleted_cwd_and_resumes_same_thread_without_business_turn","--nocapture"])
-            .env(KEY,&root).env_remove(crate::native_permissions::CHILD_POLICY_ENV)
+            .env(KEY,&root).env("PATH",root.join("bin")).env_remove(crate::native_permissions::CHILD_POLICY_ENV)
             .env_remove(crate::native_permissions::CHILD_SOURCES_ENV)
             .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
             .stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
