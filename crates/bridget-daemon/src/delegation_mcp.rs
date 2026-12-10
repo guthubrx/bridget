@@ -176,7 +176,7 @@ pub(crate) fn format_auxiliary_identity_unproven(
                 _ => unreachable!("cause d'identité auxiliaire vérifiée"),
             };
             format!(
-                "Ne réessayez pas aveuglément sur ce lien auxiliaire : conservez {reference} et vérifiez l'état durable de la tâche avant toute nouvelle action, sans créer de mission de remplacement. Cause constatée : {raw_message} ({explanation}{stage_suffix}). La commande de cet appel n'a pas été transmise. Ce refus concerne uniquement cette connexion et cette session, pas un arrêt global. Les autres travaux autorisés peuvent continuer selon leur propre état. Pour rétablir les appels Bridget depuis cette session, demandez à l'utilisateur de la relancer ou de rétablir son rattachement natif ; si le défaut persiste sur une session neuve, transmettez le code auxiliary_identity_unproven, cette cause et {reference} au responsable Bridget."
+                "Juste après un redémarrage ou une mise à jour de Bridget, le lien principal se réenregistre avec une nouvelle preuve : attendez environ 20 secondes puis rejouez strictement le même appel avec {reference}, car la commande n'a pas été transmise. Hors de ce cas, ne réessayez pas aveuglément : conservez {reference} et vérifiez l'état durable de la tâche avant toute nouvelle action, sans créer de mission de remplacement. Cause constatée : {raw_message} ({explanation}{stage_suffix}). La commande de cet appel n'a pas été transmise. Ce refus concerne uniquement cette connexion et cette session, pas un arrêt global. Les autres travaux autorisés peuvent continuer selon leur propre état. Si le refus persiste après ce délai, demandez à l'utilisateur de relancer la session ou de rétablir son rattachement natif ; si le défaut persiste sur une session neuve, transmettez le code auxiliary_identity_unproven, cette cause et {reference} au responsable Bridget."
             )
         }
         _ => format!(
@@ -4274,7 +4274,8 @@ mod tracking230_preflight_tests {
             };
             assert_eq!(code, "auxiliary_identity_unproven");
             for expected in [
-                "Ne réessayez pas aveuglément",
+                "ne réessayez pas aveuglément",
+                "attendez environ 20 secondes puis rejouez strictement le même appel",
                 &format!("auxiliary_identity_unproven : {cause}"),
                 detail,
                 "request_id=req-aux-2",
