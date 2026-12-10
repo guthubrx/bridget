@@ -21372,15 +21372,24 @@ pub(super) fn persist_and_compact_parent_notice(
     format_compact_notice_body(header, saved_path.as_deref(), footer, raw_body)
 }
 
+/// Commit annoncé par la synthèse : la tête livrée, jamais le plus ancien de la plage.
+/// `commits` suit `git log` (plus récent d'abord) et peut être tronqué à 50 entrées.
+fn notice_head_commit<'a>(
+    head: Option<&'a str>,
+    branch: Option<&'a str>,
+    commits: &'a [crate::delegation::WorkspaceCommit],
+) -> Option<&'a str> {
+    head.or(branch).or_else(|| commits.first().map(|c| c.sha.as_str()))
+}
+
 fn parent_result_notice_parts(
     st: &DaemonState,
     task: &Task,
     raw_body: &str,
 ) -> (String, String, String) {
-    let commit = task
-        .workspace
-        .as_ref()
-        .and_then(|w| w.commits.last().map(|c| c.sha.as_str()));
+    let commit = task.workspace.as_ref().and_then(|w| {
+        notice_head_commit(w.head_commit.as_deref(), w.branch_commit.as_deref(), &w.commits)
+    });
     let machine = task
         .remote_placement
         .as_ref()

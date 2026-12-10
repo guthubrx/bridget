@@ -14507,6 +14507,17 @@ fn native151_sc008_task_wait_select_calme_cinq_secondes() {
 }
 
 #[test]
+fn inc_synthese_compacte_annonce_la_tete_et_pas_le_premier_commit() {
+    let c = |sha: &str| crate::delegation::WorkspaceCommit { sha: sha.into(), subject: "s".into() };
+    // git log : plus récent d'abord ; l'ancien code prenait le dernier (le plus ancien).
+    let commits = vec![c("tete"), c("milieu"), c("ancien")];
+    assert_eq!(notice_head_commit(Some("tete"), Some("tete"), &commits), Some("tete"));
+    assert_eq!(notice_head_commit(None, Some("branche"), &commits), Some("branche"));
+    assert_eq!(notice_head_commit(None, None, &commits), Some("tete"));
+    assert_eq!(notice_head_commit(None, None, &[]), None);
+}
+
+#[test]
 fn inc078a8a49_liaison_fil_perdue_pendant_attente_reste_reprenable() {
     // Relance du pont T3 pendant une attente : la liaison du fil disparaît.
     // L'attente ne doit pas répondre task_unavailable (« identifiant faux »).
