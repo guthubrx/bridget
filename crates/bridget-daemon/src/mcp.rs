@@ -842,7 +842,7 @@ fn attach_information_notices(
     else {
         return;
     };
-    connection.set_deadline(Instant::now() + Duration::from_secs(3));
+    connection.set_deadline(std::time::Instant::now() + Duration::from_secs(3));
     if INFORMATION_NOTICES_FEATURE.load(Ordering::Relaxed) == 0 {
         match connection.exchange(&WrapperToDaemon::DaemonIdentityRequest) {
             Ok(DaemonToWrapper::DaemonIdentityReport { features, .. }) => {
