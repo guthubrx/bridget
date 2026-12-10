@@ -28,6 +28,7 @@ class PremiereVue(unittest.TestCase):
                  (b'fixture@private: Permission denied (publickey).', 'permission_denied'),
                  (b'ssh: connect to host private port 22: Connection refused', 'connection_refused'),
                  (b'ssh: connect to host private port 22: Connection timed out', 'connection_timed_out'),
+                 (b'ssh: connect to host private port 22: Operation timed out', 'connection_timed_out'),
                  (b'ssh: Could not resolve hostname private: Name or service not known', 'name_resolution_failed'),
                  (b'kex_exchange_identification: Connection closed by remote host', 'connection_closed'),
                  (b'kex_exchange_identification: read: Connection reset by peer', 'connection_reset'),

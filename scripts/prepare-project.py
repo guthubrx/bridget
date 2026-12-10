@@ -607,6 +607,7 @@ def ssh_stderr_signature(exit_code, stderr):
              (b"Permission denied (", "permission_denied"),
              (b"Connection refused", "connection_refused"),
              (b"Connection timed out", "connection_timed_out"),
+             (b"Operation timed out", "connection_timed_out"),
              (b"Could not resolve hostname", "name_resolution_failed"),
              (b"kex_exchange_identification: Connection closed", "connection_closed"),
              (b"kex_exchange_identification: read: Connection reset", "connection_reset"))
