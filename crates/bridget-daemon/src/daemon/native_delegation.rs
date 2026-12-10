@@ -409,6 +409,20 @@ fn routing_candidate_id(index: usize) -> String {
     format!("c{:03}", index + 1)
 }
 
+const ROUTING_DECISION_BRIEF_MAX_BYTES: usize = 4000;
+
+/// Coupe le texte au dernier caractère entier avant `max` octets, marque la coupe.
+fn decision_brief_excerpt(brief: String, max: usize) -> String {
+    if brief.len() <= max {
+        return brief;
+    }
+    let mut cut = max.saturating_sub(" […]".len());
+    while cut > 0 && !brief.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{} […]", &brief[..cut])
+}
+
 fn routing_decision_request(
     request: &AutoDelegateV2,
     receipt: &AutoAdmissionReceipt,
@@ -5587,7 +5601,15 @@ fn admit_auto_routing_with_producer(
             now,
         )?
     };
-    let payload = routing_decision_request(request, &receipt, &plan)?;
+    let mut payload = routing_decision_request(request, &receipt, &plan)?;
+    // La demande garde la charge entière ; seul l'envoi aux niveaux de décision est
+    // borné. Le service refuse un brief de plus de 4096 octets : une consigne longue
+    // (cas courant) rendait toute décision par modèle impossible. Le début suffit
+    // pour choisir ; la mission reçoit toujours son texte entier.
+    payload.brief = decision_brief_excerpt(
+        std::mem::take(&mut payload.brief),
+        ROUTING_DECISION_BRIEF_MAX_BYTES,
+    );
     let payload_available = crate::decision_service::validate_routing_request(&payload).is_ok();
     if !payload_available {
         plan.decision_notes

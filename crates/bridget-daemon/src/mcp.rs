@@ -814,10 +814,32 @@ fn execute_tool(
             outcome = execute_tool_at_with_identity(identity, name, arguments, &socket);
         }
     }
-    if let Ok(payload) = outcome.as_mut() {
+    if let Ok(payload) = outcome.as_mut()
+        && carries_information_notices(name)
+    {
         attach_information_notices(identity, payload, &socket);
     }
     outcome
+}
+
+/// Outils qui ouvrent déjà une connexion enregistrée auprès du daemon : y joindre
+/// les avis n'ajoute aucune écriture. Les lectures sans inscription (bridget_thread,
+/// bridget_who, bridget_status...) restent strictement sans effet.
+fn carries_information_notices(name: &str) -> bool {
+    matches!(
+        name,
+        "bridget_auto_delegate"
+            | "bridget_delegate"
+            | "bridget_delegate_graph"
+            | "bridget_task_status"
+            | "bridget_task_wait"
+            | "bridget_task_ack"
+            | "bridget_task_continue"
+            | "bridget_graph_status"
+            | "bridget_send"
+            | "bridget_journal"
+            | "bridget_ledger"
+    )
 }
 
 /// 0 inconnu, 1 annoncée, 2 absente (daemon plus ancien) : une seule sonde par processus.

@@ -3590,6 +3590,16 @@ fn spec338_score_tiebreak_follows_declared_catalog_order_for_fallback() {
 }
 
 #[test]
+fn decision_brief_long_coupe_sous_la_borne_du_service() {
+    let court = "consigne courte".to_string();
+    assert_eq!(decision_brief_excerpt(court.clone(), 4000), court);
+    let long = "é".repeat(5000);
+    let cut = decision_brief_excerpt(long, 4000);
+    assert!(cut.len() <= 4000 && cut.ends_with("[…]"));
+    assert!(crate::decision_service::printable_multiline_for_test(&cut, 4096));
+}
+
+#[test]
 fn sante_machines_rafale_et_compilation_evitent_la_machine_deja_chargee() {
     let (state, config, _rx, _reader, mut request, _root) = routing168_fixture(2);
     let mut plan = routing168_plan(&state, &request);
@@ -4129,8 +4139,10 @@ fn spec168_charge_entiere_objectif_contraintes_et_tache_sans_handoff() {
     let metadata: Value =
         serde_json::from_slice(&routing168_receipt(&state, &request).metadata).unwrap();
     assert_eq!(metadata["decision"]["source"], "deterministic");
+    // La demande enregistrée garde la consigne entière, mais l'envoi aux niveaux de
+    // décision est borné : une consigne longue ne rend plus la décision impossible.
     assert!(
-        metadata["decision_notes"]
+        !metadata["decision_notes"]
             .as_array()
             .unwrap()
             .contains(&json!("decision_capacity_unavailable"))
