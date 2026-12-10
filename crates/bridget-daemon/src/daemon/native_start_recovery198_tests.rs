@@ -81,13 +81,20 @@ fn fixture_guarded202(
         *workspace = Some(WorkspaceRequest::Shared {});
     }
     let root = st.fixture_root.as_ref().unwrap().0.clone();
+    // La reprise recalcule le décalage depuis le cwd de la requête figée, tel que saisi :
+    // la racine source doit en être le préfixe même quand TMPDIR traverse un lien
+    // symbolique (macOS : /var -> /private/var), alors que task.cwd est canonique.
+    let request_cwd = match &task.request {
+        NativeDelegationRequest::Delegate { cwd, .. } => cwd.clone(),
+        _ => unreachable!(),
+    };
     st.registry = AgentRegistry::from_json(&json!({
         "agents":{"native-test":{"command":"/bin/sh","args":["app-server"],
             "protocol":"codex_app_server","forbidden_env":[],"capabilities":{
                 "execution_paths":["codex_app_server"],"models":{"custom/model":{"efforts":["high"]}}}}},
         "machines":{"cartae":{"enabled":true,"worker_id":"worker-cartae","provisioning_revision":1,
             "credential_fingerprint":format!("{:x}",sha2::Sha256::digest(b"worker198-secret")),"allowed_agent_types":["native-test"],
-            "mappings":{"project":{"source_host":st.host,"source_root":task.cwd,
+            "mappings":{"project":{"source_host":st.host,"source_root":request_cwd,
                 "remote_root":"/tmp","expected_git_identity":"git:fixture162","mapping_revision":1}}}}
     }).to_string(), root.join("registry198.json")).unwrap();
     let source_cwd = task.cwd.clone();
