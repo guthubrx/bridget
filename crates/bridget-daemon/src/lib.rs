@@ -42,6 +42,7 @@ pub(crate) mod heavy_work;
 pub mod host_resources;
 pub mod human_inbox;
 pub mod idempotency;
+pub(crate) mod information_notices;
 pub mod identity_migration;
 pub(crate) mod instance_settings;
 pub(crate) mod kairn_bridge;

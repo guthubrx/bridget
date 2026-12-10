@@ -18160,6 +18160,10 @@ fn handle_wrapper_message_with_peer(
             wrapper_dispatch::on_daemon_identity_request(state)
         }
 
+        WrapperToDaemon::InformationNoticesTake { max_notices, max_bytes } => {
+            wrapper_dispatch::on_information_notices_take(conn_id, max_notices, max_bytes, state)
+        }
+
         WrapperToDaemon::HeavyWork { request } => {
             let mut st = state.lock().recover_poison();
             let ns_root = st

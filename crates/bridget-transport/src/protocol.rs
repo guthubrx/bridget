@@ -6875,6 +6875,14 @@ pub enum WrapperToDaemon {
     /// de plus sur `ClientWelcome` : aucune construction existante à modifier,
     /// donc aucun fichier tiers touché.
     DaemonIdentityRequest,
+    /// Prend les avis « information » encore jamais montrés à l'agent de cette
+    /// connexion, pour les joindre à la réponse d'un outil qu'il vient d'appeler.
+    /// Chaque avis rendu est marqué montré : il ne revient jamais. Fonction
+    /// annoncée `information_notices_v1` ; ne jamais l'envoyer sans elle.
+    InformationNoticesTake {
+        max_notices: u8,
+        max_bytes: u32,
+    },
     /// Contrôle humain de session ; ne devient jamais un message au modèle.
     SelectRuntime {
         agent: String,
@@ -7348,11 +7356,27 @@ pub struct ResolvedAgentDefinition {
     pub digest: String,
 }
 
+/// Avis déposé sans réveil, rendu une seule fois à son destinataire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InformationNoticeV1 {
+    pub id: String,
+    pub from: String,
+    pub sent_at: i64,
+    pub body: String,
+    /// Vrai quand le texte a été coupé pour tenir dans la réponse.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DaemonToWrapper {
     LoopControlResult {
         result: LoopControlOutcome,
+    },
+    /// Avis « information » montrés pour la première fois, du plus ancien au plus récent.
+    InformationNotices {
+        notices: Vec<InformationNoticeV1>,
+        remaining: u32,
     },
     AgentTrackingResult {
         result: serde_json::Value,
