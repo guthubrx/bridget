@@ -604,12 +604,44 @@ fn detect_machine(rp_machine: &str, attr_machine: &str, canonical: &str) -> Stri
     "inconnu".into()
 }
 
+/// Identifiant `auto-<hex>` d'une copie préparée par Bridget sur une autre machine.
+fn prepared_copy_id(path: &str) -> Option<&str> {
+    let rest = &path[path.find("/bridget-projects/auto-")? + "/bridget-projects/".len()..];
+    Some(rest.split('/').next().unwrap_or(rest))
+}
+
+/// Copie préparée -> dossier source, appris des tâches dont la demande vient du poste source.
+fn prepared_copy_sources(conn: &Connection) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT json_extract(payload,'$.cwd'), json_extract(payload,'$.request.cwd') FROM native_delegations
+         WHERE json_extract(payload,'$.cwd') LIKE '%/bridget-projects/auto-%'",
+    ) && let Ok(rows) = stmt.query_map([], |r| Ok((sql_text(r, 0), sql_text(r, 1))))
+    {
+        for (task_cwd, source_cwd) in rows.flatten() {
+            if prepared_copy_id(&source_cwd).is_none()
+                && let Some(id) = prepared_copy_id(&task_cwd)
+            {
+                out.entry(id.to_owned()).or_insert(source_cwd);
+            }
+        }
+    }
+    out
+}
+
+/// Nom de dossier générique d'une copie préparée : jamais un nom de projet.
+fn generic_project_name(name: &str) -> bool {
+    matches!(name, "10.Scripts" | "repository" | "mirror" | "attachments")
+}
+
 fn detect_project(attr_project: &str, cwd: &str, req_id: &str) -> String {
     let ap = attr_project.trim();
-    if !ap.is_empty() && ap != "10.Scripts" {
+    if !ap.is_empty() && !generic_project_name(normalize_project_slug(ap).as_str()) && ap != "10.Scripts" {
         return normalize_project_slug(ap);
     }
-    let hay = format!("{} {}", cwd.to_ascii_lowercase(), req_id.to_ascii_lowercase());
+    // Une copie préparée (…/bridget-projects/auto-…) contient « bridget » sans l'être.
+    let named_cwd = if prepared_copy_id(cwd).is_some() { "" } else { cwd };
+    let hay = format!("{} {}", named_cwd.to_ascii_lowercase(), req_id.to_ascii_lowercase());
     for (needle, slug) in [
         ("parix", "parix"),
         ("bridget", "bridget"),
@@ -623,10 +655,10 @@ fn detect_project(attr_project: &str, cwd: &str, req_id: &str) -> String {
             return slug.into();
         }
     }
-    if !ap.is_empty() {
+    if !ap.is_empty() && !generic_project_name(normalize_project_slug(ap).as_str()) {
         return normalize_project_slug(ap);
     }
-    if !cwd.trim().is_empty() {
+    if !cwd.trim().is_empty() && prepared_copy_id(cwd).is_none() {
         let base = Path::new(cwd.trim())
             .file_name()
             .and_then(|s| s.to_str())
@@ -859,6 +891,7 @@ fn load_tasks_and_usage(
     }
 
     // 4. Native delegations
+    let copy_sources = prepared_copy_sources(conn);
     let mut tasks = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT task_id, request_id, canonical, payload FROM native_delegations",
@@ -928,8 +961,19 @@ fn load_tasks_and_usage(
                     .or_else(|| p.get("workspace").and_then(|w| w.get("cwd")))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                // Le dossier de la demande, sur la machine du parent, nomme le vrai projet ;
+                // une copie préparée est ramenée à son dossier source connu.
+                let request_cwd = p
+                    .get("request")
+                    .and_then(|r| r.get("cwd"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut source_cwd = if request_cwd.is_empty() { cwd } else { request_cwd };
+                if let Some(known) = prepared_copy_id(source_cwd).and_then(|id| copy_sources.get(id)) {
+                    source_cwd = known.as_str();
+                }
                 let machine = detect_machine(rp_machine, attr_mach, &canonical);
-                let project = detect_project(attr_proj, cwd, &req_id);
+                let project = detect_project(attr_proj, source_cwd, &req_id);
                 let role = detect_role(&req_id, has_graph);
                 let class_code = classify_model_code(settings, &model);
                 let aar_mode = aar_mode_by_task
@@ -2563,5 +2607,26 @@ mod tests {
         assert_eq!(by_ts.get(&(now - 99)), Some(&"fallback"));
         assert_eq!(by_ts.get(&(now - 98)), Some(&"fallback"));
         assert_eq!(by_ts.get(&(now - 97)), Some(&"automatic"));
+    }
+}
+
+#[cfg(test)]
+mod prepared_copy_project_tests {
+    use super::*;
+
+    #[test]
+    fn copie_preparee_ramenee_au_vrai_projet() {
+        assert_eq!(
+            prepared_copy_id("/home/moi/.local/share/bridget-projects/auto-54c0/repository/.worktrees/x"),
+            Some("auto-54c0")
+        );
+        assert_eq!(prepared_copy_id("/Users/moi/Nextcloud/10.Scripts/73.parix"), None);
+        // L'attribution générique « repository » ne nomme jamais le projet.
+        assert_eq!(detect_project("repository", "/Users/moi/Nextcloud/10.Scripts/73.parix", "r"), "parix");
+        assert_eq!(
+            detect_project("", "/home/moi/.local/share/bridget-projects/auto-1/repository", "r"),
+            "autre"
+        );
+        assert_eq!(detect_project("73.parix", "", "r"), "parix");
     }
 }
