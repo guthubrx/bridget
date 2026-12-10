@@ -326,30 +326,50 @@ fn git_worktree_is_clean(dir: &Path) -> Result<bool, String> {
     Ok(output.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
-/// Lit un flux en continu jusqu'à EOF en conservant au plus `cap` octets,
-/// afin qu'une commande bavarde ne bloque jamais sur un tube plein.
+/// Marque la partie centrale retirée d'une sortie trop longue.
+const OMITTED_MIDDLE_MARKER: &str = "\n[… partie centrale de la sortie omise …]\n";
+
+/// Lit un flux en continu jusqu'à EOF en conservant au plus `cap` octets, afin
+/// qu'une commande bavarde ne bloque jamais sur un tube plein. Garde le début
+/// (un quart) et la fin (trois quarts) : les détails d'échec et le résumé des
+/// outils de test (node --test, cargo test, pytest) sont écrits à la fin.
 fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
-    let mut kept = Vec::with_capacity(cap.min(4096));
+    let head_cap = cap / 4;
+    let tail_cap = cap.saturating_sub(head_cap);
+    let mut head = Vec::with_capacity(head_cap.min(4096));
+    let mut tail = std::collections::VecDeque::with_capacity(tail_cap.min(4096));
     let mut truncated = false;
     let mut buf = [0u8; 4096];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if kept.len() < cap {
-                    let take = (cap - kept.len()).min(n);
-                    kept.extend_from_slice(&buf[..take]);
-                    if take < n {
+                let mut chunk = &buf[..n];
+                if head.len() < head_cap {
+                    let take = (head_cap - head.len()).min(chunk.len());
+                    head.extend_from_slice(&chunk[..take]);
+                    chunk = &chunk[take..];
+                }
+                for &byte in chunk {
+                    if tail.len() == tail_cap {
+                        tail.pop_front();
                         truncated = true;
                     }
-                } else {
-                    truncated = true;
+                    tail.push_back(byte);
                 }
             }
             Err(_) => break,
         }
     }
-    (kept, truncated)
+    if truncated {
+        // Repartir d'une frontière de ligne pour ne pas couper un caractère ni un message.
+        if let Some(start) = tail.iter().position(|&b| b == b'\n') {
+            tail.drain(..=start);
+        }
+        head.extend_from_slice(OMITTED_MIDDLE_MARKER.as_bytes());
+    }
+    head.extend(tail);
+    (head, truncated)
 }
 
 fn format_bounded_output(stdout: &[u8], stderr: &[u8], truncated: bool) -> String {
@@ -370,13 +390,22 @@ fn format_bounded_output(stdout: &[u8], stderr: &[u8], truncated: bool) -> Strin
     } else {
         ""
     };
-    let budget = MAX_GATE_OUTPUT_BYTES.saturating_sub(suffix.len());
+    let budget = MAX_GATE_OUTPUT_BYTES.saturating_sub(suffix.len() + OMITTED_MIDDLE_MARKER.len());
     if combined.len() > budget {
-        let mut end = budget;
-        while end > 0 && !combined.is_char_boundary(end) {
-            end -= 1;
+        // Début et fin conservés, comme pour chaque flux : la fin porte les échecs.
+        let mut head_end = budget / 4;
+        while head_end > 0 && !combined.is_char_boundary(head_end) {
+            head_end -= 1;
         }
-        combined.truncate(end);
+        let mut tail_start = combined.len() - (budget - head_end);
+        while tail_start < combined.len() && !combined.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        combined = format!(
+            "{}{OMITTED_MIDDLE_MARKER}{}",
+            &combined[..head_end],
+            &combined[tail_start..]
+        );
         combined.push_str("\n[sortie tronquée]");
     } else if truncated {
         combined.push_str(suffix);
@@ -1171,5 +1200,32 @@ mod tests {
             parts.contains(&"/usr/bin") && parts.contains(&"/bin"),
             "chemins systeme essentiels requis : {sanitized}"
         );
+    }
+}
+
+#[cfg(test)]
+mod head_tail_excerpt_tests {
+    use super::*;
+
+    #[test]
+    fn sortie_longue_garde_le_debut_et_les_echecs_de_la_fin() {
+        let mut out = String::from("lancement de la suite\n");
+        for i in 0..2000 {
+            out.push_str(&format!("✔ test réussi numéro {i}\n"));
+        }
+        out.push_str("✖ calcul des ombres : attendu 3, obtenu 4\n# fail 1\n");
+        let (kept, truncated) = drain_bounded(out.as_bytes(), MAX_GATE_OUTPUT_BYTES);
+        assert!(truncated && kept.len() <= MAX_GATE_OUTPUT_BYTES + OMITTED_MIDDLE_MARKER.len());
+        let text = String::from_utf8(kept).expect("UTF-8 conservé");
+        assert!(text.starts_with("lancement de la suite"));
+        assert!(text.contains("partie centrale de la sortie omise"));
+        assert!(text.contains("✖ calcul des ombres : attendu 3, obtenu 4"));
+        assert!(text.trim_end().ends_with("# fail 1"));
+        let excerpt = format_bounded_output(text.as_bytes(), b"erreur finale", truncated);
+        assert!(excerpt.len() <= MAX_GATE_OUTPUT_BYTES + 64);
+        assert!(excerpt.contains("erreur finale"), "la fin de stderr reste visible");
+        // Sortie courte : intacte, sans marqueur.
+        let (short, cut) = drain_bounded(&b"ok\n"[..], MAX_GATE_OUTPUT_BYTES);
+        assert_eq!((short.as_slice(), cut), (&b"ok\n"[..], false));
     }
 }
