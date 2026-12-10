@@ -380,6 +380,48 @@ fn enforce_tier_s_justification(
     Ok(())
 }
 
+/// Familles de modèles de classe S (les plus coûteux), comme le repli du cockpit.
+fn is_class_s_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    ["opus", "fable", "astra", "neon"].iter().any(|family| lower.contains(family))
+}
+
+/// Un modèle de classe S imposé doit être confirmé : la classe A reste le défaut.
+/// Sans confirmation, l'appel est refusé avant envoi et l'agent choisit : classe A,
+/// ou confirmation par pin {model, reason}. Une confirmation est accordée et tracée.
+fn enforce_class_s_model_confirmation(
+    model: Option<&str>,
+    pin: Option<&bridget_transport::protocol::DelegationPin>,
+    tier_s_justified: bool,
+    prefix: &str,
+    task: &mut String,
+) -> Result<(), ClientError> {
+    let imposed = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| pin.and_then(|p| p.model.as_deref()).map(str::trim).filter(|m| !m.is_empty()));
+    let Some(imposed) = imposed else {
+        return Ok(());
+    };
+    if !is_class_s_model(imposed) || tier_s_justified {
+        return Ok(());
+    }
+    let confirmation = pin
+        .filter(|p| p.model.as_deref().is_some_and(|m| m.trim() == imposed))
+        .map(|p| p.reason.trim())
+        .filter(|reason| !reason.is_empty());
+    let Some(reason) = confirmation else {
+        return Err(ClientError::InvalidParams(format!(
+            "{prefix} : le modèle {imposed} est de classe S, la plus coûteuse en quota. Par défaut, Bridget travaille en classe A. Choisissez : 1) retirer model (et engine s'il n'est pas indispensable) et indiquer tier=\"A\", pour que Bridget choisisse un modèle de classe A ; 2) confirmer le besoin de classe S avec pin: {{\"model\": \"{imposed}\", \"reason\": \"une phrase expliquant pourquoi la classe A ne suffit pas (par exemple rendu 3D de monument)\"}}. La confirmation est accordée. {GRAPH_LOCAL_REFUSAL_FOOTER}"
+        )));
+    };
+    let marker = format!("[Justification modèle classe S : {reason}]\n\n");
+    if !task.contains("[Justification modèle classe S : ") && task.len() + marker.len() <= 65_536 {
+        task.insert_str(0, &marker);
+    }
+    Ok(())
+}
+
 fn enforce_machine_pin_justification(
     machine_id: Option<&str>,
     pin: Option<&bridget_transport::protocol::DelegationPin>,
@@ -900,6 +942,13 @@ fn parse_auto_delegate_object(
     // Note : pour une etape de graphe, la justification pin peut aussi etre portee par steps[i].pin
     // (verifie juste apres dans parse_graph_step). Pour tout autre contexte (ex. verify), controle ici.
     if !prefix.ends_with(".delegation") {
+        enforce_class_s_model_confirmation(
+            built.model.as_deref(),
+            built.pin.as_ref(),
+            built.tier == Some(bridget_transport::protocol::CapabilityClass::S),
+            prefix,
+            &mut built.task,
+        )?;
         enforce_machine_pin_justification(
             built.machine_id.as_deref(),
             built.pin.as_ref(),
@@ -1868,6 +1917,13 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
             &format!("steps[{idx}]"),
             &mut delegation.task,
         )?;
+        enforce_class_s_model_confirmation(
+            delegation.model.as_deref(),
+            step_pin.as_ref().or(delegation.pin.as_ref()),
+            step_needs_s,
+            &format!("steps[{idx}]"),
+            &mut delegation.task,
+        )?;
         enforce_machine_pin_justification(
             delegation.machine_id.as_deref(),
             step_pin.as_ref().or(delegation.pin.as_ref()),
@@ -2730,6 +2786,13 @@ fn execute_with_proof(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                enforce_class_s_model_confirmation(
+                    args.get("model").and_then(Value::as_str),
+                    parsed_pin.as_ref(),
+                    parsed_t == Some(bridget_transport::protocol::CapabilityClass::S),
+                    "bridget_auto_delegate",
+                    &mut t_str,
+                )?;
                 enforce_machine_pin_justification(
                     req_machine,
                     parsed_pin.as_ref(),
@@ -5074,5 +5137,44 @@ mod verify_commit_view_tests {
             panic!("posture=discovery attendue");
         };
         assert!(message.contains("posture=discovery"));
+    }
+}
+
+#[cfg(test)]
+mod class_s_confirmation_tests {
+    use super::*;
+
+    fn pin(model: Option<&str>, reason: &str) -> bridget_transport::protocol::DelegationPin {
+        bridget_transport::protocol::DelegationPin {
+            model: model.map(str::to_string),
+            engine: None,
+            machine_id: None,
+            reason: reason.into(),
+            strict: false,
+        }
+    }
+
+    #[test]
+    fn modele_classe_s_impose_demande_confirmation_puis_l_accorde() {
+        let mut task = "travail".to_string();
+        let Err(ClientError::InvalidParams(message)) = enforce_class_s_model_confirmation(
+            Some("claude-opus-5-5"), None, false, "bridget_auto_delegate", &mut task,
+        ) else {
+            panic!("confirmation attendue");
+        };
+        assert!(message.contains("classe S") && message.contains("tier=\"A\"") && message.contains("pin"));
+        assert!(!message.contains(['\u{2014}', '\u{2013}']));
+        // Une raison de pin portant sur une machine ne confirme pas le modèle.
+        let machine_only = pin(None, "Chrome Metal disponible sur le M1 seulement");
+        assert!(enforce_class_s_model_confirmation(
+            Some("claude-opus-5-5"), Some(&machine_only), false, "p", &mut task).is_err());
+        // Confirmée : accordée et tracée dans la consigne.
+        let confirmed = pin(Some("claude-opus-5-5"), "Rendu 3D de monument, finitions fines");
+        enforce_class_s_model_confirmation(Some("claude-opus-5-5"), Some(&confirmed), false, "p", &mut task).unwrap();
+        assert!(task.starts_with("[Justification modèle classe S : Rendu 3D de monument"));
+        // Classe S déjà justifiée par tier=S, ou modèle de classe A : rien à demander.
+        assert!(enforce_class_s_model_confirmation(Some("gpt-6.2-astra"), None, true, "p", &mut task).is_ok());
+        assert!(enforce_class_s_model_confirmation(Some("claude-sonnet-5-5"), None, false, "p", &mut task).is_ok());
+        assert!(enforce_class_s_model_confirmation(None, None, false, "p", &mut task).is_ok());
     }
 }
