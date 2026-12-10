@@ -1558,7 +1558,23 @@ pub(crate) fn build_login_shell_command_with_browser(
                 format!("{env_prefix} {cmd} login --device-auth")
             };
             if logout_first {
-                format!("{env_prefix} {cmd} logout >/dev/null 2>&1 || true; {login}")
+                // Changer de compte sans jamais vider le profil : se connecter dans un
+                // dossier temporaire, puis remplacer auth.json seulement à la réussite.
+                // Une fenêtre abandonnée laisse l'ancien compte intact (cartae, 08/12/2026 :
+                // `logout` puis connexion non terminée = Codex déconnecté deux jours).
+                let home = if profile.is_empty() {
+                    "\"$HOME/.codex\"".to_string()
+                } else {
+                    sh_quote(profile)
+                };
+                let temp_login = login.replacen(
+                    &format!("{env_prefix} {cmd}"),
+                    &format!("{env_prefix} CODEX_HOME=\"$_bt\" {cmd}"),
+                    1,
+                );
+                format!(
+                    "_bt=$(mktemp -d) && trap 'rm -rf \"$_bt\"' EXIT && {temp_login} && mkdir -p {home} && cp \"$_bt/auth.json\" {home}/.auth.json.bridget-new && chmod 600 {home}/.auth.json.bridget-new && mv -f {home}/.auth.json.bridget-new {home}/auth.json"
+                )
             } else {
                 login
             }
@@ -2185,8 +2201,12 @@ mod tests {
         let mut local_codex = target("codex", "/usr/local/bin/codex", None);
         local_codex.is_local = true;
         let local_codex_cmd = build_login_shell_command(&local_codex, true);
-        assert!(local_codex_cmd.contains("logout"));
-        assert!(local_codex_cmd.ends_with("login"));
+        // Changer de compte ne vide jamais le profil : connexion en dossier temporaire,
+        // remplacement d'auth.json seulement à la réussite.
+        assert!(!local_codex_cmd.contains("logout"));
+        assert!(local_codex_cmd.contains("CODEX_HOME=\"$_bt\""));
+        assert!(local_codex_cmd.contains("mv -f \"$HOME/.codex\"/.auth.json.bridget-new \"$HOME/.codex\"/auth.json"));
+        assert!(local_codex_cmd.contains(" login && mkdir -p "));
         assert!(!local_codex_cmd.contains("--device-auth"));
 
         let remote_codex = target("codex", "/home/moi/.local/bin/codex", None);

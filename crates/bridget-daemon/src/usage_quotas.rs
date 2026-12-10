@@ -390,7 +390,23 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
     }
 
     if matched.iter().all(|entry| entry.logged_in == Some(false)) {
-        return None;
+        // Compte constaté déconnecté : bloquer le lancement plutôt que rendre un
+        // quota inconnu, que le routage traitait comme disponible (cartae, 10/12/2026 :
+        // missions Codex envoyées vers un profil sans auth.json, échec 401).
+        let observed_at = matched
+            .iter()
+            .map(|entry| entry.auth_checked_at.unwrap_or(entry.observed_at))
+            .max()
+            .unwrap_or(0);
+        return Some(crate::provider_limits::Quota {
+            windows: Vec::new(),
+            exhausted: false,
+            launch_blocked: true,
+            credits: None,
+            limit_reached: false,
+            resets_at: None,
+            observed_at,
+        });
     }
 
     // Pour chaque fenêtre du pool ciblé, conserver l'observation la plus récente non expirée.
@@ -3762,6 +3778,13 @@ with urllib.request.urlopen(req,timeout=8) as r: print(r.read().decode())\n"
         .ok_or_else(|| "réponse OAuth usage Claude sans fenêtre ni reset".to_string())
 }
 
+fn codex_probe_error_means_logged_out(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("authentication required")
+        || lower.contains("not logged in")
+        || lower.contains("401 unauthorized")
+}
+
 fn parse_cursor_list_models_logged_in(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     if lower.contains("authentication required")
@@ -6361,7 +6384,19 @@ fn collect_usage_targeted_inner(
                             );
                             cache_dirty = true;
                         }
-                        Err(e) => probe_err = Some(e),
+                        Err(e) => {
+                            // « authentication required » : le profil n'a plus d'identifiants.
+                            // Le noter, sinon l'ancien « connecté » reste affiché et routé.
+                            if codex_probe_error_means_logged_out(&e)
+                                && let Some(entry) = cache.entries.get_mut(&ckey)
+                                && entry.logged_in != Some(false)
+                            {
+                                entry.logged_in = Some(false);
+                                entry.auth_checked_at = Some(now);
+                                cache_dirty = true;
+                            }
+                            probe_err = Some(e);
+                        }
                     }
                 }
                 let cached = cache.entries.get(&ckey);
