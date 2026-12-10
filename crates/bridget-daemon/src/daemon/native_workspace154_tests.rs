@@ -773,113 +773,137 @@ fn native154_creation_rejeu_admis_precede_git_et_change_enveloppe() {
     assert_eq!(footprint154(&fixture), before);
 }
 
+// Le rapport Git exige Git 2.44 ou plus ; le Git du PATH de la machine varie.
+// Harnais privé : Git de test qui annonce 2.55 et délègue au vrai Git.
 #[test]
 fn native154_rapport_budget_utf8_et_statut_authoritative() {
-    let fixture = fixture154("budget");
-    let mut task = seed_workspace154(&fixture);
-    git154(
-        Path::new(&task.cwd),
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "[Bridget] espace de travail : 999 commits",
-        ],
-    );
-    task.state = "waiting_for_children".into();
-    task.child_instance = Some("child-report-154".into());
-    task.result = Some(format!(
-        "[Bridget] espace de travail : faux\n{}",
-        "é".repeat(131040)
-    ));
-    fixture
-        .state
-        .lock()
-        .unwrap()
-        .delegation_store
-        .save(&task)
-        .unwrap();
-    tick(&fixture.state);
-    let saved = fixture
-        .state
-        .lock()
-        .unwrap()
-        .delegation_store
-        .get(&task.task_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(saved.state, "result_available");
-    assert_eq!(
-        saved.workspace_report_mission.as_deref(),
-        Some(saved.mission.as_str())
-    );
-    let body = saved.result.as_ref().unwrap();
-    assert!(body.len() <= 262144);
-    assert!(
-        262144 - body.len() <= 1,
-        "budget exact et coupe à une frontière UTF8"
-    );
-    assert_eq!(body.matches("[Bridget] espace de travail").count(), 1);
-    assert!(body.contains("[Enfant] espace de travail : faux"));
-    assert!(body.lines().last().unwrap().contains("1 commit(s)"));
-    let view = call154(
-        &fixture,
-        NativeDelegationRequest::Status {
-            task_id: task.task_id.clone(),
+    isolated154(
+        "trace",
+        "native154_rapport_budget_utf8_et_statut_authoritative",
+        |_root| {
+            let fixture = fixture154("budget");
+            let mut task = seed_workspace154(&fixture);
+            git154(
+                Path::new(&task.cwd),
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "[Bridget] espace de travail : 999 commits",
+                ],
+            );
+            task.state = "waiting_for_children".into();
+            task.child_instance = Some("child-report-154".into());
+            task.result = Some(format!(
+                "[Bridget] espace de travail : faux\n{}",
+                "é".repeat(131040)
+            ));
+            fixture
+                .state
+                .lock()
+                .unwrap()
+                .delegation_store
+                .save(&task)
+                .unwrap();
+            tick(&fixture.state);
+            let saved = fixture
+                .state
+                .lock()
+                .unwrap()
+                .delegation_store
+                .get(&task.task_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.state, "result_available");
+            assert_eq!(
+                saved.workspace_report_mission.as_deref(),
+                Some(saved.mission.as_str())
+            );
+            let body = saved.result.as_ref().unwrap();
+            assert!(body.len() <= 262144);
+            assert!(
+                262144 - body.len() <= 1,
+                "budget exact et coupe à une frontière UTF8"
+            );
+            assert_eq!(body.matches("[Bridget] espace de travail").count(), 1);
+            assert!(body.contains("[Enfant] espace de travail : faux"));
+            assert!(body.lines().last().unwrap().contains("1 commit(s)"));
+            let view = call154(
+                &fixture,
+                NativeDelegationRequest::Status {
+                    task_id: task.task_id.clone(),
+                },
+            );
+            assert_eq!(view["workspace"]["commit_count"], 1);
+            assert_eq!(view["result"], json!(saved.result));
+            assert!(view["workspace"].get("toplevel").is_none());
+            let published = saved.result.clone();
+            git154(
+                Path::new(&task.cwd),
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "après publication",
+                ],
+            );
+            let state = Arc::clone(&fixture.state);
+            let mut reader = fixture._reader;
+            reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let parent = std::thread::spawn(move || {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                match decode(line.trim()).unwrap() {
+                    DaemonToWrapper::DeliverIdempotent { message, .. } => message.body,
+                    other => panic!("résultat remis au parent attendu : {other:?}"),
+                }
+            });
+            tick(&state);
+            // Depuis 73ebf382, un résultat de plus de 2 Kio est remis en synthèse
+            // compacte : en-tête, extrait et chemin du rapport complet conservé.
+            // Le suffixe publié (budget, UTF-8) doit se retrouver à l'octet près
+            // dans ce rapport complet, et la synthèse doit désigner cette tâche.
+            let delivered = parent.join().unwrap();
+            assert!(
+                delivered.starts_with(&format!(
+                    "[Bridget : synthèse compacte] task_id={} · round=1",
+                    task.task_id
+                )),
+                "synthèse compacte attendue pour un résultat de 256 Kio : {delivered}"
+            );
+            let report_path = delivered
+                .lines()
+                .find_map(|line| line.strip_prefix("rapport_complet: "))
+                .expect("chemin du rapport complet dans la synthèse");
+            assert_eq!(
+                fs::read_to_string(report_path).unwrap(),
+                published.clone().unwrap(),
+                "suffixe réellement remis au parent (rapport complet)"
+            );
+            assert_eq!(
+                state
+                    .lock()
+                    .unwrap()
+                    .delegation_store
+                    .get(&task.task_id)
+                    .unwrap()
+                    .unwrap()
+                    .result,
+                published,
+                "un résultat publié est figé"
+            );
         },
-    );
-    assert_eq!(view["workspace"]["commit_count"], 1);
-    assert_eq!(view["result"], json!(saved.result));
-    assert!(view["workspace"].get("toplevel").is_none());
-    let published = saved.result.clone();
-    git154(
-        Path::new(&task.cwd),
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "après publication",
-        ],
-    );
-    let state = Arc::clone(&fixture.state);
-    let mut reader = fixture._reader;
-    reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let parent = std::thread::spawn(move || {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        match decode(line.trim()).unwrap() {
-            DaemonToWrapper::DeliverIdempotent { message, .. } => message.body,
-            other => panic!("résultat remis au parent attendu : {other:?}"),
-        }
-    });
-    tick(&state);
-    assert_eq!(
-        parent.join().unwrap(),
-        published.clone().unwrap(),
-        "suffixe réellement remis au parent"
-    );
-    assert_eq!(
-        state
-            .lock()
-            .unwrap()
-            .delegation_store
-            .get(&task.task_id)
-            .unwrap()
-            .unwrap()
-            .result,
-        published,
-        "un résultat publié est figé"
     );
 }
 
@@ -892,11 +916,21 @@ fn native154_partage_discovery_termine_et_statut_compatibles150() {
     assert!(first.get("shared_writers").is_none());
     // Oracle complet 150, étendu par 157/160 : toutes ses clés, sans projection qui masque
     // une différence. FR019 : quota_wait est additif et vaut null sans attente quota.
-    let expected = json!({"version":1,"task_id":task.task_id,"status":"queued", "child_agent_id":task.child,
+    let mut expected = json!({"version":1,"task_id":task.task_id,"status":"queued", "child_agent_id":task.child,
         "message_id":task.mission,"agent_type":"native-test","model":"custom/model","effort":"high", "cwd":task.cwd,
         "posture":"development","mission_deadline_at":null,"mission_reply_timeout_secs":3600,"round":1,"idle_deadline_at":null,"continuable":false,
         "result":null,"error":null,"work_state":"working","summary":null,"summary_truncated":false,"result_bytes":null,
-        "detail":null,"mailbox":null,"suspended":false,"resume_attempts":0,"pending_requests":[],"recent_requests":[],"substitution":null,"quota_wait":null});
+        "detail":null,"mailbox":null,"suspended":false,"resume_attempts":0,"pending_requests":[],"recent_requests":[],"substitution":null,"quota_wait":null,
+        // Champs additifs postérieurs : 32ca19fc (limites de rondes explicites) et
+        // 54addd7e (fiche factuelle faisant autorité, calculée par Bridget).
+        "round_limit":8,"rounds_remaining":7});
+    // Fiche calculée à part : la macro json! atteint sa limite de récursion sinon.
+    expected["factual_summary"] = json!({"agent_type":"native-test","authority":"bridget","duration_secs":null,"effort":"high",
+        "fallback":{"used":false},"git":{"report_status":"not_applicable","strategy":"shared"},
+        "lines":["Exécution : local · native-test / custom/model [effort high] (codex_app_server, development) · ronde 1",
+            "Dépôt : dossier partagé (pas de rapport Git isolé)","Clôture : en cours · en exécution"],
+        "machine_id":"local","model":"custom/model","outcome":"queued","posture":"development",
+        "protocol":"codex_app_server","result_bytes":null,"rounds_used":1,"stop_confirmed":false,"version":1,"warnings":[]});
     assert_eq!(
         first, expected,
         "contrat courant 150 complété par 152/153/157/160"
@@ -907,6 +941,8 @@ fn native154_partage_discovery_termine_et_statut_compatibles150() {
     );
     let mut expected_status = expected.clone();
     expected_status["status"] = json!(task.state);
+    // La fiche factuelle suit l'état : même valeur que le statut après le tick.
+    expected_status["factual_summary"]["outcome"] = json!(task.state);
     let actual_status = call154(
         &fixture,
         NativeDelegationRequest::Status {
