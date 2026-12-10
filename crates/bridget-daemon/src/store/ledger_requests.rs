@@ -709,6 +709,16 @@ impl Store {
     /// Récupère les échanges récents, enrichis de la phase de remise quand une
     /// saga `send_deliveries` existe pour le même identifiant de message.
     pub fn recent_messages(&self, limit: usize) -> Result<Vec<LedgerEntry>, StoreError> {
+        self.recent_messages_for(None, limit)
+    }
+
+    /// Avec `participant`, seuls les messages dont il est l'expéditeur ou le
+    /// destinataire, filtrés avant la borne.
+    pub fn recent_messages_for(
+        &self,
+        participant: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LedgerEntry>, StoreError> {
         let has_deliveries = self
             .conn
             .query_row(
@@ -739,13 +749,14 @@ impl Store {
                              END
                              LIMIT 1) AS delivery_phase
                      FROM ledger l
+                     WHERE ?2 IS NULL OR l.sender = ?2 OR l.target = ?2
                      ORDER BY l.ts DESC
                      LIMIT ?1",
                 )
                 .map_err(StoreError::Sqlite)?;
 
             let entries = stmt
-                .query_map(rusqlite::params![limit as i64], |row| {
+                .query_map(rusqlite::params![limit as i64, participant], |row| {
                     Ok(LedgerEntry {
                         id: row.get(0)?,
                         ts: row.get(1)?,
@@ -765,12 +776,13 @@ impl Store {
             .conn
             .prepare(
                 "SELECT id, ts, sender, target, body FROM ledger
+                 WHERE ?2 IS NULL OR sender = ?2 OR target = ?2
                  ORDER BY ts DESC LIMIT ?1",
             )
             .map_err(StoreError::Sqlite)?;
 
         let entries = stmt
-            .query_map(rusqlite::params![limit as i64], |row| {
+            .query_map(rusqlite::params![limit as i64, participant], |row| {
                 Ok(LedgerEntry {
                     id: row.get(0)?,
                     ts: row.get(1)?,

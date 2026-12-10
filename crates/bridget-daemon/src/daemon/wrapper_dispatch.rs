@@ -5072,10 +5072,27 @@ pub(super) fn on_runtime_selection_reported(
 pub(super) fn on_ledger_projection(
     scope: bridget_transport::protocol::LedgerScope,
     limit: u16,
+    conn_id: &str,
     state: &Arc<Mutex<DaemonState>>,
 ) -> Option<DaemonToWrapper> {
     let st = state.lock().recover_poison();
-    match crate::ledger::read_projection(&st.store, scope, usize::from(limit)) {
+    // Vue globale réservée aux commandes en ligne de l'utilisateur ; un agent
+    // ne lit que ses propres échanges, et rien sans identité vivante.
+    let cli = st
+        .conn_names
+        .get(conn_id)
+        .is_some_and(|agent| super::is_ephemeral_cli_route(conn_id, st.router.get_agent(agent)));
+    let participant = (!cli).then(|| {
+        super::live_connection_identity(&st, conn_id)
+            .map(|(agent, _)| agent)
+            .unwrap_or_default()
+    });
+    match crate::ledger::read_projection_for(
+        &st.store,
+        participant.as_deref(),
+        scope,
+        usize::from(limit),
+    ) {
         Ok(projection) => Some(DaemonToWrapper::LedgerProjection {
             messages: projection.messages,
             requests: projection.requests,
