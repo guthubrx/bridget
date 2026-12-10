@@ -3848,6 +3848,7 @@ pub(super) fn handle_submit(
                             winning_candidate_id: None,
                             candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -7571,6 +7572,19 @@ fn is_quota_exhausted_verifier_failure(err: Option<&str>) -> bool {
 }
 
 const MAX_VERIFIER_START_RETRIES: u8 = 2;
+/// Attentes d'une place libre pour le vérificateur : environ 4 h au total, dans la
+/// limite du budget de durée du graphe.
+const MAX_VERIFIER_CAPACITY_WAITS: u16 = 48;
+
+/// Délai avant de retenter le vérificateur après un plafond de missions actives.
+fn verifier_capacity_wait_secs(waits: u16) -> i64 {
+    match waits {
+        0 => 30,
+        1 => 60,
+        2 => 120,
+        _ => 300,
+    }
+}
 const MAX_VERIFIER_QUOTA_FAILOVERS: u8 = 4;
 
 /// Synchronise une étape de convergence bornée (`producing` / `verifying`) depuis
@@ -10016,6 +10030,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         } else {
                             format!("verify-r{}", cs.verifier_start_retries)
                         };
+                        // Une attente de place close l'admission refusée : clé neuve.
+                        let verify_phase_tag = if cs.verifier_capacity_waits == 0 {
+                            verify_phase_tag
+                        } else {
+                            format!("{verify_phase_tag}-w{}", cs.verifier_capacity_waits)
+                        };
                         let launch_key = format!(
                             "{}:{}:{}:t{}:i{}",
                             graph.graph_id,
@@ -11447,6 +11467,28 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             cs.verifier_task_id = None;
                                             cs.verifier_start_retries = 0;
                                             cs.verifier_retry_after = None;
+                                            cs.phase = "pending_verify".into();
+                                        }
+                                    } else if code == "task_limit"
+                                        && current.steps[pos]
+                                            .convergence_state
+                                            .as_ref()
+                                            .is_some_and(|cs| {
+                                                cs.verifier_capacity_waits
+                                                    < MAX_VERIFIER_CAPACITY_WAITS
+                                            })
+                                    {
+                                        // Plafond de missions actives : le travail produit est
+                                        // conservé, le vérificateur attend une place libre.
+                                        if let Some(cs) =
+                                            current.steps[pos].convergence_state.as_mut()
+                                        {
+                                            cs.verifier_retry_after = Some(now.saturating_add(
+                                                verifier_capacity_wait_secs(cs.verifier_capacity_waits),
+                                            ));
+                                            cs.verifier_capacity_waits =
+                                                cs.verifier_capacity_waits.saturating_add(1);
+                                            cs.verifier_task_id = None;
                                             cs.phase = "pending_verify".into();
                                         }
                                     } else if (is_orthogonal_fallback_refusal(code)
@@ -13169,6 +13211,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -13576,6 +13619,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -13853,6 +13897,7 @@ mod tests {
                         winning_candidate_id: None,
                         candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -14588,6 +14633,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -14883,6 +14929,7 @@ mod tests {
                         winning_candidate_id: None,
                         candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -15316,6 +15363,7 @@ mod tests {
             candidates_cancelled: 0,
             verifier_retry_after: None,
             verifier_start_retries: 0,
+            verifier_capacity_waits: 0,
             verifier_exhausted_families: Vec::new(),
             gate_retry_after: None,
                             pre_verify_completed_iteration: 0,
@@ -15511,6 +15559,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -15668,6 +15717,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -16188,6 +16238,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -16488,6 +16539,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                             verifier_start_retries: 0,
+                            verifier_capacity_waits: 0,
                             verifier_retry_after: None,
                             verifier_exhausted_families: Vec::new(),
                             gate_transient_retries: 0,
@@ -16972,6 +17024,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                 verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
                 verifier_retry_after: None,
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
@@ -17569,6 +17622,7 @@ mod tests {
                     candidates_cancelled: 0,
                     verifier_retry_after: None,
                     verifier_start_retries: 0,
+                    verifier_capacity_waits: 0,
                     verifier_exhausted_families: Vec::new(),
                     gate_retry_after: None,
                             pre_verify_completed_iteration: 0,
@@ -17843,6 +17897,7 @@ mod tests {
                     candidates_cancelled: 0,
                     verifier_retry_after: None,
                     verifier_start_retries: 0,
+                    verifier_capacity_waits: 0,
                     verifier_exhausted_families: Vec::new(),
                     gate_retry_after: None,
                             pre_verify_completed_iteration: 0,
@@ -18036,6 +18091,7 @@ mod tests {
                         candidates_cancelled: 0,
                         verifier_retry_after: None,
                         verifier_start_retries: 0,
+                        verifier_capacity_waits: 0,
                         verifier_exhausted_families: Vec::new(),
                         gate_retry_after: None,
                             pre_verify_completed_iteration: 0,
@@ -18324,6 +18380,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                 verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
                 verifier_retry_after: None,
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
@@ -18543,6 +18600,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                 verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
                 verifier_retry_after: None,
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
@@ -18747,6 +18805,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                 verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
                 verifier_retry_after: None,
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
@@ -19381,6 +19440,7 @@ mod tests {
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
                 verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
                 verifier_retry_after: None,
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
@@ -20619,5 +20679,18 @@ mod verify_admission_hint_tests {
         assert!(hint.contains("macbook-m1") && hint.contains("vous n'avez pas demandé de machine"), "{hint}");
         assert!(verify_admission_failure_hint("routing_candidate_unavailable", Some("macbook-m1"), Some("macbook-m1")).is_empty());
         assert!(verify_admission_failure_hint("workspace_base_unavailable", None, None).contains("verify.machine_id"));
+    }
+}
+
+#[cfg(test)]
+mod verifier_capacity_wait_tests {
+    use super::{MAX_VERIFIER_CAPACITY_WAITS, verifier_capacity_wait_secs};
+
+    #[test]
+    fn plafond_de_missions_attend_une_place_environ_quatre_heures() {
+        let total: i64 = (0..MAX_VERIFIER_CAPACITY_WAITS).map(verifier_capacity_wait_secs).sum();
+        assert_eq!(verifier_capacity_wait_secs(0), 30);
+        assert_eq!(verifier_capacity_wait_secs(3), 300);
+        assert!((3 * 3600..=5 * 3600).contains(&total), "{total}");
     }
 }

@@ -1078,7 +1078,9 @@ pub fn evaluate_pre_verify_guards(
                     violations.push(GuardViolation {
                         code: "guard_forbidden_path".into(),
                         path: Some(path.clone()),
-                        message: format!("chemin interdit par la garde '{hit}'"),
+                        message: format!(
+                            "chemin interdit par la garde '{hit}' (réglage guards.forbidden_paths_glob de cette instance Bridget, prioritaire sur les consignes de la mission) : retirez ce fichier du commit. Si une consigne exige de le committer, signalez le conflit au propriétaire du réglage sans le contourner."
+                        ),
                     });
                 }
             }
