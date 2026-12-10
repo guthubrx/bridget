@@ -1100,7 +1100,18 @@ fn defaults_cover_the_three_priorities() {
         "unsupported"
     );
     let cursor = registry.get("cursor").unwrap();
-    assert_eq!(cursor.command, "cursor-agent");
+    // Depuis a3fa9447 : chemin absolu sous `$HOME/.local/bin` quand HOME est absolu,
+    // nom nu sinon.
+    let expected_cursor_command = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| {
+            home.join(".local/bin/cursor-agent")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| "cursor-agent".to_string());
+    assert_eq!(cursor.command, expected_cursor_command);
     assert_eq!(cursor.args, vec!["--model", "auto", "acp"]);
     assert_eq!(cursor.protocol, "acp");
     assert_eq!(

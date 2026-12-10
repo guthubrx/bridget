@@ -608,6 +608,9 @@ fn remote162_release_relit_droits_parent_apres_start_et_refuse_preuve_t3_indispo
                 "permission_changed"
                     | "permission_source_unavailable"
                     | "permission_attestation_unavailable"
+                    // 87e8d7ed : une liaison de fil T3 absente ou en reconnexion est
+                    // refusée fail-closed avec sa cause propre.
+                    | "origin_binding_unavailable"
             ) || reason.starts_with("permission_changed:before_release_parent:"),
             "{reason}"
         );
