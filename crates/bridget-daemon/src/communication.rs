@@ -137,6 +137,16 @@ pub(crate) fn resolve_communication_project(
         std::path::Path::new(value.trim()).canonicalize().ok()
     }
     let common = git_common(&path);
+    // Une copie préparée par Bridget (…/bridget-projects/auto-…/repository, ses
+    // worktrees et ses vues de commit) appartient au projet d'origine déclaré dans
+    // son source.json : sans cela, un parent et son enfant du même projet sur deux
+    // machines passaient pour deux projets (inc-20261210-d8ff1008).
+    let prepared_origin = prepared_copy_origin(&path);
+    if common.is_none()
+        && let Some(origin) = prepared_origin.clone()
+    {
+        return Some(origin);
+    }
     let resolved = match (source, common) {
         (_, Some(common)) => common,
         (CommunicationProjectSource::T3, None) => path.clone(),
@@ -153,9 +163,51 @@ pub(crate) fn resolve_communication_project(
             return None;
         }
     }
+    if let Some(origin) = prepared_origin {
+        return Some(origin);
+    }
     Some(CommunicationProject {
         host: host.to_owned(),
         root: resolved.to_string_lossy().into_owned(),
+    })
+}
+
+/// Projet d'origine d'une copie préparée : lu dans `bridget-projects/auto-<id>/source.json`,
+/// fichier privé du compte courant écrit par la préparation. Format inattendu : `None`.
+pub(crate) fn prepared_copy_origin(path: &std::path::Path) -> Option<CommunicationProject> {
+    use std::os::unix::fs::MetadataExt;
+    let base = path.ancestors().find(|ancestor| {
+        ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("auto-") && name.len() > 5)
+            && ancestor
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .is_some_and(|name| name == "bridget-projects")
+    })?;
+    let source = base.join("source.json");
+    let meta = std::fs::symlink_metadata(&source).ok()?;
+    if !meta.file_type().is_file()
+        || meta.uid() != bridget_transport::fsutil::effective_uid()
+        || meta.mode() & 0o022 != 0
+        || meta.len() > 64 * 1024
+    {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&source).ok()?).ok()?;
+    let host = value.get("source_host")?.as_str()?;
+    let root = value.get("source_root")?.as_str()?.trim_end_matches('/');
+    if !bridget_core::host_is_attested(host)
+        || !root.starts_with('/')
+        || root.len() > 4096
+        || root.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(CommunicationProject {
+        host: host.to_owned(),
+        root: format!("{root}/.git"),
     })
 }
 
@@ -300,4 +352,36 @@ fn spec251_canon_information_distinct_sans_changer_ancien() {
         serde_json::from_value::<bridget_core::BridgetMessage>(wire).unwrap(),
         message
     );
+}
+
+#[cfg(test)]
+mod prepared_origin_tests {
+    use super::prepared_copy_origin;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn copie_preparee_appartient_au_projet_d_origine() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("bridget-projects-test-{}", uuid::Uuid::new_v4()));
+        let base = root.join("bridget-projects").join("auto-54c0");
+        let view = base.join(".bridget-commit-views").join("abc").join("src");
+        std::fs::create_dir_all(&view).unwrap();
+        std::fs::create_dir_all(base.join("repository")).unwrap();
+        let source = base.join("source.json");
+        std::fs::write(&source, r#"{"source_host":"monordinateur","source_root":"/Users/moi/Nextcloud/10.Scripts/73.parix"}"#).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for path in [base.join("repository"), view.clone()] {
+            let origin = prepared_copy_origin(&path).expect("origine attendue");
+            assert_eq!(origin.host, "monordinateur");
+            assert_eq!(origin.root, "/Users/moi/Nextcloud/10.Scripts/73.parix/.git");
+        }
+        // Fichier modifiable par d'autres : ignoré.
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(prepared_copy_origin(&view).is_none());
+        // Hors copie préparée : aucun rattachement.
+        assert!(prepared_copy_origin(&root).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
