@@ -4004,6 +4004,10 @@ pub struct NativeGraphConvergenceState {
     /// Nombre de relances bornées du vérificateur sur échec transitoire de démarrage (`remote_start_failed` / `worker_unavailable`).
     #[serde(default)]
     pub verifier_start_retries: u8,
+    /// Attentes d'une place libre (plafond de missions actives) avant de lancer le
+    /// vérificateur. Ne consomme pas `verifier_start_retries` ; change la clé de requête.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub verifier_capacity_waits: u16,
     /// Horodatage UNIX minimal avant la prochaine tentative du vérificateur (backoff court).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_retry_after: Option<i64>,
@@ -4171,3 +4175,7 @@ pub struct NativeGraphRecord {
 #[cfg(test)]
 #[path = "delegation_tests.rs"]
 mod tests;
+
+fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
+}

@@ -38,6 +38,9 @@ mod directory;
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const STEER_QUEUED_REASON: &str = "Ce moteur ne peut pas être guidé pendant ce tour : consigne mise en file pour le tour suivant dans la même session (sans perdre le contexte ni le worktree). Ne pas appeler bridget_task_cancel sauf si le travail en cours est devenu périmé.";
 /// Mode de remise d'un guidage vers un enfant Claude (daemon et outil MCP).
+/// `project_unknown` n'est qu'un avertissement : sans ce texte, des agents l'ont lu
+/// comme un refus (10/12/2026, guidage pourtant remis et accusé).
+const PROJECT_UNKNOWN_NOTE: &str = "Avertissement seulement, pas un refus : Bridget n'a pas pu rattacher le destinataire à un projet (dossier préparé ou distant). L'envoi suit son parcours normal, lisez son status. Aucune action requise pour cet avertissement.";
 pub(crate) const STEER_IN_TURN_MODE: &str = "steer_in_turn_or_next_turn";
 const STEER_IN_TURN_REASON: &str = "Claude lit la consigne à la fin de l'outil en cours et l'intègre au tour actif ; si aucun tour n'est actif, elle ouvre le tour suivant dans la même session. La mission continue, sans perte de contexte ni de worktree.";
 const MAX_IN_FLIGHT_TOOL_CALLS: usize = 8;
@@ -1797,6 +1800,9 @@ fn execute_send(
         }) => {
             let mut result = send_issue_result(&id, issued_at, issue);
             if !project_warnings.is_empty() {
+                if project_warnings.iter().any(|w| w.code == "project_unknown") {
+                    result["project_warnings_note"] = json!(PROJECT_UNKNOWN_NOTE);
+                }
                 result["project_warnings"] = json!(project_warnings);
             }
             Ok(result)
