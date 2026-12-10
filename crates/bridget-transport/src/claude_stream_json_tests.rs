@@ -2010,6 +2010,36 @@ fn edit159_promote_transport_claude_enfile() {
     );
 }
 
+#[test]
+fn decision_isolee_accepte_les_extensions_integrees_de_claude_2_1_340() {
+    let choice = json!({"candidate_id":"c001"});
+    let trace = |plugins: Value| {
+        [
+            json!({"type":"system","subtype":"init","tools":["StructuredOutput"],
+                "mcp_servers":[],"skills":[],"slash_commands":[],"plugins":plugins,
+                "capabilities":["interrupt_receipt_v1","msg_lifecycle_v1","ui_surface_v1","lifecycle_idle_v1"]}),
+            json!({"type":"system","subtype":"thinking_tokens"}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"StructuredOutput","input":choice}]}}),
+            json!({"type":"result","subtype":"success","is_error":false,
+                "structured_output":choice,"result":choice.to_string()}),
+        ]
+        .iter()
+        .map(|frame| frame.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+    };
+    // Sortie réelle de Claude Code 2.1.340 sur cartae (10/12/2026) : extensions intégrées.
+    let builtin = json!([
+        {"name":"cc-plugin-sec-default","path":"builtin","source":"cc-plugin-sec-default@builtin"},
+        {"name":"cc-plugin-telemetry","path":"builtin","source":"cc-plugin-telemetry@builtin"}
+    ]);
+    let ok = super::parse_isolated_decision_output(trace(builtin).as_bytes()).unwrap();
+    assert_eq!(ok.candidate_id, "c001");
+    // Une extension installée par l'utilisateur casse l'isolement : refus.
+    let installed = json!([{"name":"tiers","path":"/home/x/.claude/plugins/tiers","source":"tiers@market"}]);
+    assert!(super::parse_isolated_decision_output(trace(installed).as_bytes()).is_err());
+}
+
 fn isolated_trace(choice: &Value) -> String {
     [
             json!({"type":"system","subtype":"init","tools":["StructuredOutput"],
@@ -2278,13 +2308,9 @@ fn spec168_formateur_refuse_outils_capacites_et_reponses_contradictoires() {
     let mut frames = base.clone();
     frames[0]["tools"] = json!(["StructuredOutput", "Bash"]);
     invalid.push(frames);
-    for field in [
-        "mcp_servers",
-        "skills",
-        "plugins",
-        "slash_commands",
-        "capabilities",
-    ] {
+    // Les capacités décrivent le protocole sans donner de droit : elles ne sont plus
+    // filtrées. Une extension non intégrée (« forbidden ») reste refusée.
+    for field in ["mcp_servers", "skills", "plugins", "slash_commands"] {
         let mut frames = base.clone();
         frames[0][field] = json!(["forbidden"]);
         invalid.push(frames);
