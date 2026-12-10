@@ -20,7 +20,7 @@ impl HostResourceCollector {
             compilation_slots,
             read_cpu(),
             read_available_memory_percent(),
-            read_normalized_load_percent(),
+            maintenance_aware_load_percent(),
         )
     }
 
@@ -293,6 +293,48 @@ fn read_available_memory_percent() -> Option<u8> {
     None
 }
 
+/// Une mise à jour système en cours (verrou dpkg tenu) rend la machine saturée pour
+/// toute nouvelle mission : le routage l'évite tant qu'une autre machine convient.
+/// Le relevé n'a pas de champ dédié (format fermé entre versions) ; la charge à 100 %
+/// porte ce fait sans casser un maître plus ancien.
+fn maintenance_aware_load_percent() -> Option<u8> {
+    if package_maintenance_active() {
+        return Some(100);
+    }
+    read_normalized_load_percent()
+}
+
+#[cfg(target_os = "linux")]
+fn package_maintenance_active() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
+        return false;
+    };
+    ["/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"]
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .any(|meta| locks_hold_inode(&locks, meta.ino()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn package_maintenance_active() -> bool {
+    false
+}
+
+/// `/proc/locks` : un jeton `MAJ:MIN:INODE` par verrou. O(L), L lignes bornées.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+fn locks_hold_inode(locks: &str, inode: u64) -> bool {
+    locks.lines().any(|line| {
+        line.split_whitespace().any(|token| {
+            let mut parts = token.split(':');
+            matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(_), Some(_), Some(ino), None) if ino.parse::<u64>().ok() == Some(inode)
+            )
+        })
+    })
+}
+
 fn normalize_load(load: f64, cpus: i64) -> Option<u8> {
     if !load.is_finite() || load < 0.0 || cpus <= 0 {
         return None;
@@ -315,6 +357,18 @@ fn read_normalized_load_percent() -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_verrou_dpkg_tenu_detecte_dans_proc_locks() {
+        let locks = "1: POSIX  ADVISORY  WRITE 2917804 00:41:12225668 0 EOF\n\
+                     2: FLOCK  ADVISORY  WRITE 2916413 103:03:8389126 0 EOF\n\
+                     3: POSIX  ADVISORY  READ 2919015 fc:00:309985336 128 128\n";
+        assert!(locks_hold_inode(locks, 8389126));
+        assert!(!locks_hold_inode(locks, 8389125));
+        assert!(!locks_hold_inode("", 8389126));
+        // Le numéro de ligne « 1: » n'est jamais pris pour un inode.
+        assert!(!locks_hold_inode(locks, 1));
+    }
 
     #[test]
     fn spec168_cpu_initial_delta_inconnu_apres_erreur_et_reset_epoch() {

@@ -116,4 +116,6 @@ pub(super) struct RoutingAdmissionPlan {
     pub(super) fallback_id: String,
     pub(super) lightweight_definition_digest: Option<String>,
     pub(super) decision_notes: Vec<String>,
+    /// Missions récentes et compilations actives par machine, relues juste avant le score.
+    pub(super) machine_pressure: BTreeMap<String, (u16, u16)>,
 }
