@@ -408,6 +408,7 @@ pub(crate) fn build_unlock_script(record: &VaultRecord) -> Result<String, String
     let script = match record.remote_os {
         VaultOs::Linux => format!(
             r#"set -eu
+export PATH="$HOME/.local/bin:$PATH"
 umask 077
 IFS= read -r VAULT_PASS
 [ -n "$VAULT_PASS" ] || {{ echo "vault_passphrase_empty" >&2; exit 21; }}
@@ -444,6 +445,7 @@ printf '{{"unlocked":true,"backend":"gocryptfs","initialized":%s,"mounted_now":%
             let volname_q = sh_q(&volname);
             format!(
                 r#"set -eu
+export PATH="$HOME/.local/bin:$PATH"
 umask 077
 IFS= read -r VAULT_PASS
 [ -n "$VAULT_PASS" ] || {{ echo "vault_passphrase_empty" >&2; exit 21; }}
@@ -493,6 +495,7 @@ pub(crate) fn build_lock_script(record: &VaultRecord) -> Result<String, String> 
     let script = match record.remote_os {
         VaultOs::Linux => format!(
             r#"set -eu
+export PATH="$HOME/.local/bin:$PATH"
 MNT={mnt}
 SKILLS_ROOT={skills_root}
 UNMOUNTED=0
@@ -516,6 +519,7 @@ printf '{{"locked":true,"backend":"gocryptfs","unmounted":%s,"ram_skills_wiped":
         ),
         VaultOs::Macos => format!(
             r#"set -eu
+export PATH="$HOME/.local/bin:$PATH"
 MNT={mnt}
 UNMOUNTED=0
 if mount | grep -Fq " on $MNT "; then
@@ -537,6 +541,7 @@ pub(crate) fn build_status_script(record: &VaultRecord) -> String {
     match record.remote_os {
         VaultOs::Linux => format!(
             r#"set -u
+export PATH="$HOME/.local/bin:$PATH"
 CIPHER={cipher}
 MNT={mnt}
 SKILLS={skills}
@@ -559,6 +564,7 @@ printf '{{"mounted":%s,"cipher_exists":%s,"cipher_kb":%s,"skills_count":%s,"skil
         ),
         VaultOs::Macos => format!(
             r#"set -u
+export PATH="$HOME/.local/bin:$PATH"
 CIPHER={cipher}
 MNT={mnt}
 SKILLS={skills}
