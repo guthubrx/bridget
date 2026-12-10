@@ -17979,9 +17979,11 @@ mod tests {
             Some("961203d681cddad8a3ec84bf0a72f939e1ee672c")
         );
         // La selection suivante exclut claude (producteur) et codex (epuise) -> choisit antigravity.
+        // Cursor est un moteur integre du registre par defaut (a3fa9447) : on l'exclut aussi pour que
+        // seul antigravity reste candidat, sans dependre de l'ordre alphabetique du departage.
         let pick = super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
             &st,
-            &["claude", "codex"],
+            &["claude", "codex", "cursor"],
             Some("monordinateur"),
         )
         .expect("antigravity disponible");
@@ -19208,6 +19210,11 @@ mod tests {
         d.tier = None;
         d.pin = serde_json::from_value(serde_json::json!({"model":"gpt-5","reason":"préférence du lot","strict":false})).ok();
         assert!(d.pin.is_some(), "pin souple construit");
+        // Depuis 6bc410b7 : un pin souple moteur/modele ne change jamais de fournisseur
+        // sans `quota_fallback_authorized=true`.
+        let mut unauthorized = mk(&d);
+        assert!(!try_schedule_flex_step_quota_failover(&mut unauthorized, &task));
+        d.quota_fallback_authorized = Some(true);
         let mut step = mk(&d);
         assert!(try_schedule_flex_step_quota_failover(&mut step, &task));
         assert_eq!(step.state, "waiting_dependencies");
@@ -19248,9 +19255,13 @@ mod tests {
                 .as_ref()
                 .is_some_and(|p| p.machine_id.is_none() && p.model.as_deref() == Some("gemini-4-carbon-high"))
         );
-        // Second repli si toute la flotte echoue sur ce modele : relache moteur et modele.
+        // Second repli si toute la flotte echoue sur ce modele : relache moteur et modele,
+        // uniquement avec l'autorisation explicite (6bc410b7).
         hosted_step.state = "running".into();
         hosted_step.task_id = Some("t-504-2".into());
+        let mut hosted_unauthorized = hosted_step.clone();
+        assert!(!try_schedule_flex_step_quota_failover(&mut hosted_unauthorized, &task));
+        hosted_step.delegation.quota_fallback_authorized = Some(true);
         assert!(try_schedule_flex_step_quota_failover(&mut hosted_step, &task));
         assert!(hosted_step.delegation.engine.is_none());
         assert!(hosted_step.delegation.model.is_none());
@@ -19414,6 +19425,8 @@ mod tests {
         });
         std::fs::write(&cache_path, serde_json::to_vec_pretty(&cache_json).unwrap()).unwrap();
 
+        // Les noms de modeles n'ont pas de suffixe d'effort `-high` : sans `settings.json` (HOME vide),
+        // la classification neutre classe `*-high` en Classe S, alors que ce test vise la Classe A.
         let mk_cat = |conn: &str, models: &[&str]| super::native_provider_catalogue::CachedCatalogue {
             sequence: 1,
             received: std::time::Instant::now(),
@@ -19444,7 +19457,7 @@ mod tests {
             "antigravity".into(),
             mk_cat(
                 "antigravity-mac",
-                &["gemini-4-carbon-high", "claude-sonnet-5-5-high"],
+                &["gemini-4-carbon", "claude-sonnet-5-5-extended"],
             ),
         );
         st.remote_workers.insert(
@@ -19497,7 +19510,7 @@ mod tests {
         );
         assert!(found_rev);
         assert_eq!(del_rev.engine.as_deref(), Some("antigravity"));
-        assert_eq!(del_rev.model.as_deref(), Some("claude-sonnet-5-5-high"));
+        assert_eq!(del_rev.model.as_deref(), Some("claude-sonnet-5-5-extended"));
         let _ = std::fs::remove_file(&cache_path);
     }
 
@@ -19747,6 +19760,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        // Modele sans suffixe `-high` : sans `settings.json` (HOME vide), `*-high` serait de Classe S, pas A.
         let reg_path = dir.join("agents.json");
         let reg_json = json!({
             "agents": {
@@ -19810,7 +19824,7 @@ mod tests {
                         { "model": "gpt-6.2-sol", "supported_efforts": ["high"], "default_effort": "high", "provenance": "declared" }
                     ],
                     "antigravity-cartae": [
-                        { "model": "gemini-4-carbon-high", "supported_efforts": [], "default_effort": null, "provenance": "declared" }
+                        { "model": "gemini-4-carbon", "supported_efforts": [], "default_effort": null, "provenance": "declared" }
                     ]
                 }
             }
@@ -19841,7 +19855,7 @@ mod tests {
         );
         assert!(found);
         assert_eq!(del.engine.as_deref(), Some("antigravity"));
-        assert_eq!(del.model.as_deref(), Some("gemini-4-carbon-high"));
+        assert_eq!(del.model.as_deref(), Some("gemini-4-carbon"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
