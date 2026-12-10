@@ -118,4 +118,6 @@ pub(super) struct RoutingAdmissionPlan {
     pub(super) decision_notes: Vec<String>,
     /// Missions récentes et compilations actives par machine, relues juste avant le score.
     pub(super) machine_pressure: BTreeMap<String, (u16, u16)>,
+    /// Compte Claude retenu pour la décision légère selon les quotas (None : celui configuré).
+    pub(super) lightweight_connection_id: Option<String>,
 }
