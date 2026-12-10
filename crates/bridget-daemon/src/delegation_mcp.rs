@@ -1525,6 +1525,58 @@ fn parse_graph_map(raw: &Value, idx: usize) -> Result<GraphMapSpec, ClientError>
 }
 
 /// Parse la charge MCP de `bridget_delegate_graph` (1 à 16 étapes DAG + convergence bornée optionnelle).
+/// Machine exigée par une étape : pin strict (étape ou délégation) ou machine_id imposé.
+fn required_machine(step: &DelegateGraphStep) -> Option<String> {
+    let strict = |pin: &Option<bridget_transport::protocol::DelegationPin>| {
+        pin.as_ref()
+            .filter(|p| p.strict)
+            .and_then(|p| p.machine_id.clone())
+    };
+    strict(&step.pin)
+        .or_else(|| strict(&step.delegation.pin))
+        .or_else(|| step.delegation.machine_id.clone())
+        .filter(|m| !m.trim().is_empty())
+}
+
+/// Une étape qui part du commit d'une autre (base_from_step) et exige une machine entraîne
+/// son étape de base sur cette même machine : le commit est produit là où il sera lu.
+/// Deux machines exigées incompatibles sont refusées dès l'admission.
+fn co_locate_base_steps(steps: &mut [DelegateGraphStep]) -> Result<(), ClientError> {
+    for idx in 0..steps.len() {
+        let (Some(parent_id), Some(machine)) = (steps[idx].base_from_step.clone(), required_machine(&steps[idx])) else {
+            continue;
+        };
+        let Some(parent) = steps.iter().position(|s| s.step_id == parent_id) else {
+            continue;
+        };
+        let child_id = steps[idx].step_id.clone();
+        let parent_machine = required_machine(&steps[parent]).or_else(|| {
+            steps[parent].pin.as_ref().and_then(|p| p.machine_id.clone())
+                .or_else(|| steps[parent].delegation.pin.as_ref().and_then(|p| p.machine_id.clone()))
+        });
+        match parent_machine {
+            Some(existing) if existing != machine => {
+                return Err(ClientError::InvalidParams(format!(
+                    "steps[{idx}] ('{child_id}') exige la machine '{machine}' et part du commit de l'étape '{parent_id}', placée sur '{existing}'. Ce commit n'existerait pas sur '{machine}'. Placez les deux étapes sur la même machine, ou retirez base_from_step. {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                steps[parent].pin = Some(bridget_transport::protocol::DelegationPin {
+                    model: steps[parent].pin.as_ref().and_then(|p| p.model.clone()),
+                    engine: steps[parent].pin.as_ref().and_then(|p| p.engine.clone()),
+                    machine_id: Some(machine.clone()),
+                    reason: format!(
+                        "Bridget : même machine que l'étape '{child_id}', qui part de ce commit (base_from_step)"
+                    ),
+                    strict: true,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientError> {
     let request_id = args
         .get("request_id")
@@ -2034,6 +2086,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
     }
 
     validate_dag_topology_locally(&steps)?;
+    co_locate_base_steps(&mut steps)?;
 
     Ok(DelegateGraphRequest {
         request_id,
@@ -5177,5 +5230,37 @@ mod class_s_confirmation_tests {
         assert!(enforce_class_s_model_confirmation(Some("gpt-6.2-astra"), None, true, "p", &mut task).is_ok());
         assert!(enforce_class_s_model_confirmation(Some("claude-sonnet-5-5"), None, false, "p", &mut task).is_ok());
         assert!(enforce_class_s_model_confirmation(None, None, false, "p", &mut task).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod co_location_tests {
+    use super::*;
+
+    fn graph(child_pin: Value, parent_extra: Value) -> Value {
+        let mut parent = json!({"step_id":"correction","delegation":{"task":"corriger","cwd":"/tmp",
+            "expected_base_commit":"a".repeat(40),"posture":"development","workspace":{"strategy":"worktree"}}});
+        if let Some(pin) = parent_extra.get("pin") {
+            parent["pin"] = pin.clone();
+            parent["delegation"]["task"] = json!("[Justification machine (cartae) : essai]\n\ncorriger");
+        }
+        json!({"request_id":"g-coloc","steps":[parent,
+            {"step_id":"controles_m1","depends_on":["correction"],"base_from_step":"correction","pin":child_pin,
+             "delegation":{"task":"[Justification machine (macbook-m1) : Chrome]\n\nmesurer","cwd":"/tmp",
+               "posture":"development","workspace":{"strategy":"worktree"}}}]})
+    }
+
+    #[test]
+    fn etape_de_base_placee_sur_la_machine_exigee_ou_refus_des_l_admission() {
+        let pin = json!({"machine_id":"macbook-m1","reason":"Chrome Metal sur le M1","strict":true});
+        let parsed = parse_delegate_graph(&graph(pin.clone(), json!({}))).expect("graphe admis");
+        let parent_pin = parsed.steps[0].pin.as_ref().expect("pin de colocalisation");
+        assert_eq!(parent_pin.machine_id.as_deref(), Some("macbook-m1"));
+        assert!(parent_pin.strict);
+        let conflict = graph(pin, json!({"pin":{"machine_id":"cartae","reason":"données sur cartae","strict":true}}));
+        let Err(ClientError::InvalidParams(message)) = parse_delegate_graph(&conflict) else {
+            panic!("refus attendu");
+        };
+        assert!(message.contains("même machine"), "{message}");
     }
 }
