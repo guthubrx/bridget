@@ -3239,3 +3239,46 @@ fn lot1_discovery_strict_allowlist_denies_unknown_kinds_and_write_payload_keys()
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn plan_cursor_fait_partie_de_la_reponse_du_tour() {
+    // Incident inc-20261210-0b18cf6f : Cursor a écrit tout son contre-examen dans
+    // `cursor/create_plan` ; la réponse ne gardait que la phrase d'introduction.
+    let script = r##"
+read request
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read request
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture-session"}}'
+read request
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Introduction."}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":"plan-1","method":"cursor/create_plan","params":{"sessionId":"fixture-session","name":"Contre-examen","plan":"# Verdict\nConfirmé."}}'
+read reply
+case "$reply" in
+  *'"id":"plan-1"'*'"result"'*) ;;
+  *) exit 41 ;;
+esac
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+while read request; do :; done
+"##;
+    let mut transport = AcpTransport::spawn(AcpOptions {
+        command: "sh".to_string(),
+        args: vec!["-c".to_string(), script.to_string()],
+        queue_capacity: 2,
+        permissions: "allow".to_string(),
+        notify_timeout_secs: 2,
+        provider_observation: None,
+    })
+    .unwrap();
+    transport.deliver(&message("plan-message")).unwrap();
+    for _ in 0..200 {
+        thread::sleep(Duration::from_millis(10));
+        for event in transport.drain_events() {
+            if let AcpEvent::TurnFinished { response, .. } = event {
+                assert_eq!(response, "Introduction.\n\n# Verdict\nConfirmé.");
+                transport.shutdown();
+                return;
+            }
+        }
+    }
+    panic!("le tour avec plan Cursor n'a pas abouti");
+}

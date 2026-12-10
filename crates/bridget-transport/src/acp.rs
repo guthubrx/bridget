@@ -1753,6 +1753,33 @@ fn spawn_reader(
                         let _ = write_json(&writer, reply);
                     }
                 }
+                Some("cursor/create_plan") if value.get("id").is_some() => {
+                    // Cursor rédige souvent sa réponse finale dans un plan (mesuré le
+                    // 10/12/2026 : contre-examen entier dans `createPlan`, tour clos
+                    // juste après). Le plan fait partie de la réponse du tour.
+                    mark_active_turn_frame_observed(&queue);
+                    let message_id = active_message_id(&queue);
+                    if let Some(plan) = cursor_plan_text(&value) {
+                        {
+                            let mut text = response.lock().recover_poison();
+                            if !text.is_empty() && !text.ends_with('\n') {
+                                text.push('\n');
+                            }
+                            text.push('\n');
+                            text.push_str(&plan);
+                        }
+                        record_or_terminal(
+                            &journal,
+                            &events,
+                            "update",
+                            message_id.as_deref(),
+                            json!({ "kind": "text", "content": plan }),
+                        );
+                    }
+                    if let Some(id) = value.get("id") {
+                        let _ = write_json(&writer, json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                    }
+                }
                 Some(method) if value.get("id").is_some() => {
                     if let Some(reply) = method_not_found_response(&value, method) {
                         let _ = write_json(&writer, reply);
@@ -2944,6 +2971,21 @@ fn permission_response_in_cwd(
             ))
         }
     }
+}
+
+/// Texte d'un plan Cursor (`cursor/create_plan`) : `plan` en chaîne ou en objet.
+fn cursor_plan_text(value: &Value) -> Option<String> {
+    let params = value.get("params")?;
+    let plan = params
+        .get("plan")
+        .and_then(|plan| {
+            plan.as_str()
+                .or_else(|| plan.get("content").and_then(Value::as_str))
+                .or_else(|| plan.get("text").and_then(Value::as_str))
+        })
+        .or_else(|| params.get("content").and_then(Value::as_str))?
+        .trim();
+    (!plan.is_empty()).then(|| plan.to_string())
 }
 
 fn method_not_found_response(value: &Value, method: &str) -> Option<Value> {
