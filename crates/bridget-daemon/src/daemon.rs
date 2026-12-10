@@ -13604,6 +13604,23 @@ fn handle_idempotent_send_with_result_authority(
             _ => None,
         }
     };
+    // Message ordinaire du parent vers son enfant en pleine mission : il attend la fin
+    // du tour, parfois plus d'une heure. Le dire à l'envoi (inc-20261210-712bf832 :
+    // « arrête maintenant » lu 79 min plus tard, après le résultat).
+    let steer_delivery_mode = steer_delivery_mode.or_else(|| {
+        (message.intent.is_none()
+            && st
+                .delegation_store
+                .for_child(&message.to)
+                .ok()
+                .flatten()
+                .is_some_and(|task| {
+                    task.state == "working"
+                        && task.owner == message.from
+                        && task.child_instance.as_deref() == Some(recipient_instance_id.as_str())
+                }))
+        .then(|| crate::mcp::QUEUED_UNTIL_TURN_END_MODE.to_string())
+    });
     // O(log N): messages mobiles retenus avant le porteur, même pour T3.
     let mobile_hold = scoped_mobile_human && message.intent.is_none()
         && st.presences.get(&recipient_instance_id).is_some_and(|p| p.turn_attest

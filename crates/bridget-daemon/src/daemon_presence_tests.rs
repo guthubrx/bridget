@@ -25996,3 +25996,58 @@ fn inc20261206_wake_dispatching_settled_on_reconnect_without_replay() {
     drop(st);
     let _ = std::fs::remove_file(&config.db_path);
 }
+
+#[test]
+fn message_ordinaire_vers_enfant_en_mission_annonce_la_remise_en_fin_de_tour() {
+    let label = "queue-turn-end";
+    let (template_state, template_config, tasks) = control158_state_with_tasks(label);
+    let mut task = tasks[1].clone();
+    drop(template_state);
+    let _ = std::fs::remove_file(template_config.db_path);
+    let (mut st, config) = state_with_registered_agent(label);
+    let (writer, _reader) = control_socket(label);
+    st.connections.insert("conn-1".into(), writer);
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "guidance-client",
+        "012_scope_queue_turn_end",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    let message = idempotent_message("arrête maintenant");
+    {
+        let mut st = shared.lock().unwrap();
+        guidance156_link_parent(&mut st, "guidance-client", "conn-1");
+        task.child = message.to.clone();
+        task.owner = message.from.clone();
+        task.child_instance = Some(st.conn_instances["conn-1"].clone());
+        task.definition.protocol = "codex_app_server".into();
+        task.state = "working".into();
+        st.delegation_store
+            .insert(&task, label, &serde_json::to_vec(&task.request).unwrap())
+            .unwrap();
+    }
+    let response = handle_wrapper_message(
+        "guidance-client",
+        WrapperToDaemon::SendIdempotent {
+            message,
+            message_id: "queue-turn-end-1".into(),
+            issued_at: unix_now_secs(),
+        },
+        &shared,
+    )
+    .unwrap();
+    let DaemonToWrapper::IdempotencyResult {
+        issue: IdempotencyIssue::OutcomeUnknown { delivery_mode, .. },
+        ..
+    } = response
+    else {
+        panic!("remise en vol attendue : {response:?}")
+    };
+    assert_eq!(
+        delivery_mode.as_deref(),
+        Some(crate::mcp::QUEUED_UNTIL_TURN_END_MODE)
+    );
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
