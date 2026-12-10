@@ -4102,12 +4102,11 @@ fn spec168_charge_entiere_objectif_contraintes_et_tache_sans_handoff() {
             .contains("used_percent=unknown")
     );
     assert!(payload.connections[0].summary.contains("credits=unknown"));
-    assert!(
-        payload
-            .candidates
-            .iter()
-            .all(|candidate| candidate.facts.is_empty())
-    );
+    // Seul fait de candidat : sa classe de coût, quand le catalogue la connaît.
+    assert!(payload.candidates.iter().all(|candidate| {
+        candidate.facts.is_empty()
+            || (candidate.facts.len() == 1 && candidate.facts[0].starts_with("classe="))
+    }));
     let frozen: RoutingAdmissionSnapshot = serde_json::from_slice(&receipt.metadata).unwrap();
     assert_eq!(
         frozen.machine_score_facts["local"].continuity,
