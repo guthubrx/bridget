@@ -236,6 +236,104 @@ fn verify_commit_exists_locally(repo_cwd: &Path, sha: &str) -> Result<(), String
     Ok(())
 }
 
+/// Source d'un commit amont produit par un worker : (sha, machine, dépôt sur ce worker).
+pub(crate) type RemoteCommitSource = (String, String, String);
+
+const REMOTE_COMMIT_FETCH_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn valid_machine_alias(machine: &str) -> bool {
+    !machine.is_empty()
+        && !machine.starts_with('-')
+        && machine
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Rapatrie avant jonction les commits amont produits par un worker et absents du dépôt
+/// local : `git fetch` par SSH (alias = identifiant de machine, comme les sondes de quota),
+/// ou par chemin local pour le worker du maître. Sans effet sur HEAD, branches ni index.
+/// Retourne les échecs constatés, pour expliquer un refus éventuel de la jonction.
+pub(crate) fn fetch_missing_remote_commits(
+    repo_cwd: &Path,
+    local_machine: &str,
+    sources: &[RemoteCommitSource],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (sha, machine, remote_repo) in sources {
+        if !is_sha40(sha) || verify_commit_exists_locally(repo_cwd, sha).is_ok() {
+            continue;
+        }
+        if !valid_machine_alias(machine)
+            || !remote_repo.starts_with('/')
+            || remote_repo.contains(['\n', '\0'])
+        {
+            failures.push(format!("{sha} sur {machine} : source invalide"));
+            continue;
+        }
+        let url = if machine == local_machine {
+            remote_repo.clone()
+        } else {
+            format!("{machine}:{remote_repo}")
+        };
+        let child = Command::new("git")
+            .arg("-C")
+            .arg(repo_cwd)
+            .args([
+                "-c",
+                "protocol.version=2",
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--",
+                &url,
+                sha,
+            ])
+            .env(
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o ConnectTimeout=12 -o StrictHostKeyChecking=accept-new",
+            )
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(e) => {
+                failures.push(format!("{sha} sur {machine} : git fetch impossible ({e})"));
+                continue;
+            }
+        };
+        let deadline = Instant::now() + REMOTE_COMMIT_FETCH_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        match status {
+            Some(status) if status.success() => {}
+            Some(status) => failures.push(format!(
+                "{sha} sur {machine} : git fetch a échoué ({status})"
+            )),
+            None => failures.push(format!(
+                "{sha} sur {machine} : git fetch interrompu après {} s",
+                REMOTE_COMMIT_FETCH_TIMEOUT.as_secs()
+            )),
+        }
+    }
+    failures
+}
+
 /// Fusionne de maniere deterministe (0 jeton LLM) une liste ordonnee de commits amont
 /// dans un worktree detache temporaire, ancre le resultat sous `refs/bridget-joins/<gid>/<sid>`
 /// et retourne le SHA-1 de 40 caracteres produit.
@@ -888,6 +986,33 @@ mod tests {
         .trim()
         .to_string();
         (dir, sha)
+    }
+
+    #[test]
+    fn inc29fe07f1_commit_produit_ailleurs_est_rapatrie_avant_jonction() {
+        // Dépôt « worker » avec un commit absent du dépôt local (map distant).
+        let (worker, _) = init_temp_repo("worker-src");
+        let (local, _) = init_temp_repo("master-dst");
+        fs::write(worker.join("item.txt"), "élément\n").unwrap();
+        for args in [vec!["add", "item.txt"], vec!["commit", "-m", "feat(map): item"]] {
+            assert!(Command::new("git").arg("-C").arg(&worker).args(&args).status().unwrap().success());
+        }
+        let sha = String::from_utf8_lossy(
+            &Command::new("git").arg("-C").arg(&worker).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        assert!(verify_commit_exists_locally(&local, &sha).is_err());
+        let sources = vec![(sha.clone(), "maitre".to_string(), worker.display().to_string())];
+        // Machine source = maître : récupération par chemin local, sans SSH.
+        assert!(fetch_missing_remote_commits(&local, "maitre", &sources).is_empty());
+        assert!(verify_commit_exists_locally(&local, &sha).is_ok());
+        // Déjà présent : aucun nouvel essai ; alias invalide : échec explicite, jamais d'option.
+        assert!(fetch_missing_remote_commits(&local, "maitre", &sources).is_empty());
+        let bad = vec![("a".repeat(40), "-oProxyCommand=x".to_string(), "/tmp".to_string())];
+        assert_eq!(fetch_missing_remote_commits(&local, "maitre", &bad).len(), 1);
+        let _ = fs::remove_dir_all(&worker);
+        let _ = fs::remove_dir_all(&local);
     }
 
     fn make_branch_commit(repo: &Path, base: &str, branch: &str, rel_file: &str, content: &str) -> String {

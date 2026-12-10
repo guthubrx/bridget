@@ -1915,6 +1915,56 @@ struct PreparedGraphLand {
     leaf_gate: Option<(Vec<String>, u64)>,
 }
 
+/// Commits amont produits sur un worker (machine + dépôt), pour les rapatrier avant jonction.
+fn collect_join_remote_sources(
+    steps: &[NativeGraphStepRecord],
+    store: &crate::delegation::DelegationStore,
+    idx: usize,
+) -> Vec<super::graph_git_train::RemoteCommitSource> {
+    let mut out: Vec<super::graph_git_train::RemoteCommitSource> = Vec::new();
+    for src_id in &steps[idx].merge_from_steps {
+        let Some(src) = steps.iter().find(|s| &s.step_id == src_id) else {
+            continue;
+        };
+        let mut task_ids: Vec<&str> = Vec::new();
+        if let Some(ms) = src.map_state.as_ref() {
+            task_ids.extend(ms.items.iter().filter_map(|it| it.task_id.as_deref()));
+        }
+        if let Some(tid) = src
+            .convergence_state
+            .as_ref()
+            .and_then(|cs| cs.producer_task_id.as_deref())
+        {
+            task_ids.push(tid);
+        }
+        if let Some(tid) = src.task_id.as_deref() {
+            task_ids.push(tid);
+        }
+        for tid in task_ids {
+            let Ok(Some(task)) = store.get(tid) else {
+                continue;
+            };
+            let (Some(placement), Some(ws)) = (task.remote_placement.as_ref(), task.workspace.as_ref())
+            else {
+                continue;
+            };
+            let Some(sha) = ws
+                .head_commit
+                .as_deref()
+                .or(ws.branch_commit.as_deref())
+                .filter(|s| is_valid_git_sha40(s))
+            else {
+                continue;
+            };
+            if ws.toplevel.is_empty() || out.iter().any(|(known, _, _)| known == sha) {
+                continue;
+            }
+            out.push((sha.to_string(), placement.machine_id.clone(), ws.toplevel.clone()));
+        }
+    }
+    out
+}
+
 fn prepare_step_git_join_inputs(
     steps: &[NativeGraphStepRecord],
     store: &crate::delegation::DelegationStore,
@@ -8544,6 +8594,8 @@ enum GraphLaunchJob {
         repo_cwd: std::path::PathBuf,
         upstream_commits: Vec<String>,
         root_origin: Option<String>,
+        remote_sources: Vec<super::graph_git_train::RemoteCommitSource>,
+        local_machine: String,
     },
     StepStart {
         graph: NativeGraphRecord,
@@ -9044,6 +9096,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         repo_cwd,
                                         upstream_commits,
                                         root_origin,
+                                        remote_sources: collect_join_remote_sources(
+                                            &graph.steps,
+                                            &st.delegation_store,
+                                            idx,
+                                        ),
+                                        local_machine: st.host.clone(),
                                     });
                                     continue;
                                 }
@@ -10518,6 +10576,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 repo_cwd,
                 upstream_commits,
                 root_origin,
+                remote_sources,
+                local_machine,
             } => {
                 spawn_graph_launch_thread(
                     state,
@@ -10525,12 +10585,25 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     format!("bridget-graph-join-{}", &step_id),
                     move || {
                         let merged_count = upstream_commits.len();
+                        // Les éléments d'un map distant laissent leurs commits sur leur worker.
+                        let fetch_failures = super::graph_git_train::fetch_missing_remote_commits(
+                            &repo_cwd,
+                            &local_machine,
+                            &remote_sources,
+                        );
                         let join_res = super::graph_git_train::execute_git_join(
                             &repo_cwd,
                             &graph_id,
                             &step_id,
                             &upstream_commits,
-                        );
+                        )
+                        .map_err(|err| {
+                            if fetch_failures.is_empty() {
+                                err
+                            } else {
+                                format!("{err} Rapatriement : {}.", fetch_failures.join(" ; "))
+                            }
+                        });
                         let mut st = state_bg.lock().recover_poison();
                         st.graph_launching_steps.remove(&launch_key);
                         if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
