@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Post-mortem Bridget : 14 jours de missions (26 novembre au 10 décembre 2026)</title>
+<style>
+  :root { --fond:#fff; --texte:#1b1f24; --doux:#5b6470; --bord:#d8dde3; --accent:#0b6bcb; --mauvais:#b42318; --bon:#067647; }
+  @media (prefers-color-scheme: dark) { :root { --fond:#16191d; --texte:#e6e9ee; --doux:#9aa4b0; --bord:#2c323a; --accent:#5aa9ff; --mauvais:#ff6b5f; --bon:#4cd08a; } }
+  body { font: 15px/1.55 -apple-system, "Segoe UI", sans-serif; background:var(--fond); color:var(--texte); max-width: 980px; margin: 32px auto; padding: 0 20px; }
+  h1 { font-size: 24px; margin-bottom: 4px; } h2 { font-size: 18px; margin-top: 32px; border-bottom: 1px solid var(--bord); padding-bottom: 4px; }
+  .doux { color: var(--doux); } .verdict { border-left: 4px solid var(--accent); padding: 10px 14px; background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 14px; } th, td { border-bottom: 1px solid var(--bord); padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { color: var(--doux); font-weight: 600; } td.n { text-align: right; white-space: nowrap; } .m { color: var(--mauvais); font-weight: 600; } .b { color: var(--bon); font-weight: 600; }
+  li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<h1>Post-mortem : 14 jours de missions Bridget</h1>
+<p class="doux">Période : 26 novembre au 10 décembre 2026. Source : base de cartae (2 131 missions, 1 449 étapes de graphe) et historique Git de <code>main</code> pour Parix. Aucune IA utilisée pour l'analyse. Montants en valeur d'équivalent API (tarif public), pas en facture : la vraie limite reste le quota des abonnements.</p>
+
+<div class="verdict">
+<p><strong>Verdict.</strong> Le gaspillage ne vient pas de la relecture IA elle-même (1,3 % de la dépense). Il vient de ce que la boucle « produire, tester, relire » est <strong>instable et souvent infaisable</strong> :</p>
+<ul>
+<li>le verdict dépend du relecteur plus que du travail ;</li>
+<li>le relecteur change d'exigences à chaque passage ;</li>
+<li>on exige du producteur des preuves (navigateur, performance) qu'il ne peut pas produire là où il tourne ;</li>
+<li>la porte de tests échoue parfois faute d'un environnement complet.</li>
+</ul>
+<p>Résultat : 373 étapes contrôlées non approuvées, soit <strong>3 386 $, 36 % de toute la dépense</strong>. Mais 41 % de ce travail refusé finit quand même dans <code>main</code>, intégré à la main par l'agent.</p>
+</div>
+
+<h2>1. Où partent les jetons</h2>
+<table>
+<tr><th>Découpage</th><th>Constat</th></tr>
+<tr><td>Projet</td><td>Parix : <strong>98 %</strong> (9 367 $ sur 9 531 $). Bridget : 0,3 %.</td></tr>
+<tr><td>Rôle</td><td>Producteurs de graphe : <strong>76 %</strong> (7 278 $). Missions autonomes : 22 %. Relecteurs : 1,3 %. Pré-relecteurs : 0,2 %.</td></tr>
+<tr><td>Classe</td><td>S : <strong>72 %</strong> (82 % de réussite). A : 28 % (84 %). B et C : moins de 1 % (89 à 96 %).</td></tr>
+<tr><td>Modèle</td><td>Opus seul : <strong>55 %</strong> de la dépense, 77 % de réussite.</td></tr>
+<tr><td>Concentration</td><td>Les 10 % de missions les plus chères font 60 % du coût. Sur les 20 plus chères, 16 ont réussi.</td></tr>
+</table>
+
+<h2>2. Les causes racines, chiffrées</h2>
+<p class="doux">Les catégories se recoupent en partie : une même étape peut relever de plusieurs causes. Les montants ne s'additionnent donc pas.</p>
+<table>
+<tr><th>Cause</th><th>Preuve</th><th class="n">Étapes non approuvées</th><th class="n">Coût</th></tr>
+<tr><td><strong>Exigences impossibles à satisfaire là où travaille le producteur</strong> (navigateur, rendu, performance)</td><td>19 % d'approbation quand les remarques portent là-dessus, contre 47 % sinon. Producteur sur cartae, sans navigateur : 9 %.</td><td class="n">108</td><td class="n m">1 727 $</td></tr>
+<tr><td><strong>Le verdict dépend du relecteur</strong></td><td>Même producteur (Opus) : 80 % d'approbation avec Gemini Neon ou Auto, 20 % avec Composer, <strong>9 %</strong> avec GPT-6.2 Sol. Approbation au premier passage : Sonnet 54/64, GPT-6.2 Sol 3/50.</td><td class="n">94</td><td class="n m">1 215 $</td></tr>
+<tr><td><strong>Le relecteur change d'exigences</strong></td><td>Quand une étape est renvoyée au moins deux fois, 88 % des remarques du dernier renvoi sont nouvelles. Sur 69 étapes où le nouveau domine, 12 seulement ont été approuvées.</td><td class="n">57</td><td class="n m">1 057 $</td></tr>
+<tr><td><strong>Porte de tests aveugle ou impossible</strong></td><td>Environ 30 étapes avaient une sortie de tests coupée au début, sans les échecs : corrigé en 550. Une trentaine d'autres échouaient faute d'environnement complet : modules compilés absents (<code>build/ville-rust-*.node</code>, <code>noyau-moteur-*.node</code>, <code>.wasm</code>), réserve de données absente, paquet privé <code>@guthubrx/mfa-kit</code> absent.</td><td class="n">35 (environnement)</td><td class="n">187 $ (+ part des 1 228 $ morts sur la porte)</td></tr>
+<tr><td><strong>Étapes trop grosses</strong></td><td>Approbation de 53 % pour le quart des consignes les plus courtes, 33 % pour le quart des plus longues.</td><td class="n">non isolé</td><td class="n">non isolé</td></tr>
+<tr><td>Quota épuisé en cours de mission</td><td>53 missions arrêtées par la limite d'abonnement.</td><td class="n">53 missions</td><td class="n">223 $</td></tr>
+<tr><td>Délai de mission dépassé</td><td>37 missions coupées par leur échéance.</td><td class="n">37 missions</td><td class="n">233 $</td></tr>
+<tr><td>Graphes annulés par leur propriétaire</td><td>93 étapes annulées avec leur graphe.</td><td class="n">93</td><td class="n">287 $</td></tr>
+</table>
+
+<h2>3. Ce qui ne se confirme pas, ou reste incertain</h2>
+<ul>
+<li><strong>Des critères écrits dans la consigne n'ont pas d'effet visible</strong> : 41 % d'approbation avec ou sans. Mais seules 34 étapes en avaient : on ne peut pas conclure.</li>
+<li><strong>La valeur d'un refus du relecteur n'est pas démontrée.</strong>
+  <ul>
+  <li>Les fichiers que le relecteur nommait sont retouchés ensuite moins souvent (51 %) que la moyenne (67 %).</li>
+  <li>Les corrections faites juste après l'intégration ne reprennent ses remarques que dans 2 cas sur 23.</li>
+  <li>Dans l'autre sens, les travaux refusés reçoivent une correction plus vite après leur entrée dans <code>main</code> (0,6 h contre 2,4 h).</li>
+  </ul>
+  Conclusion prudente : les refus ne permettent pas de prédire les défauts de façon fiable, mais on ne peut pas dire qu'ils n'en trouvent aucun.</li>
+<li><strong>Corrections après coup :</strong> la mesure « correction dans les 7 jours » est saturée par l'activité de Parix (90 % des travaux, approuvés comme refusés) et ne départage rien.</li>
+</ul>
+
+<h2>4. Ce que cela implique</h2>
+<ol>
+<li><strong>Rendre la relecture stable.</strong> La liste d'exigences est écrite et figée avant la production. Le relecteur juge cette liste et les régressions, il dit tout au premier passage, et toute remarque nouvelle devient une réserve qui ne bloque pas.</li>
+<li><strong>Choisir les relecteurs sur leur fiabilité mesurée.</strong> Mesurer leur accord sur les mêmes travaux, et écarter ou recadrer ceux qui refusent presque tout ou acceptent presque tout. Le critère « autre fournisseur » ne suffit pas.</li>
+<li><strong>Placer chaque étape là où ses preuves sont possibles.</strong> Une étape qui exige un navigateur, un rendu ou une mesure de performance doit être produite et relue sur une machine qui en est capable. Sinon, la preuve sort des critères bloquants.</li>
+<li><strong>Donner à la porte de tests un environnement complet.</strong> Préparer les modules compilés, les dépendances et les données avant de lancer les tests. Un échec d'environnement doit être classé comme tel, et non compté comme une faute du producteur.</li>
+<li><strong>Découper les étapes</strong> plus finement.</li>
+</ol>
+
+<h2>5. Limites de l'analyse</h2>
+<ul>
+<li>Le coût est estimé à partir des jetons et de la grille publique. Les modèles sans tarif (GLM, Composer, Auto) comptent pour 0 $.</li>
+<li>Les catégories de cause sont repérées par mots-clés dans les remarques : quelques étapes peuvent être mal classées.</li>
+<li>Les écarts entre relecteurs peuvent venir en partie de la nature des travaux qu'on leur confie. Le croisement « même producteur » réduit ce biais sans l'éliminer.</li>
+<li>Le retour dans <code>main</code> d'un travail repris est repéré par son message de commit : approximatif.</li>
+</ul>
+</body>
+</html>
