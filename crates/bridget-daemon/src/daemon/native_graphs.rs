@@ -6429,6 +6429,58 @@ pub(crate) fn apply_map_item_completed(
     finalize_map_step_if_done(&mut graph.steps[idx], now);
 }
 
+/// Un élément dont la mission n'a jamais démarré (`remote_start_failed`, aucun commit)
+/// n'a rien produit : le remettre en file sous une clé neuve plutôt que faire échouer
+/// tout le map (incident Sentinelles 3D du 10/12/2026, worker redémarré au lancement).
+fn requeue_map_item_after_start_failure(
+    graph: &mut NativeGraphRecord,
+    idx: usize,
+    item_index: usize,
+    task: &crate::delegation::Task,
+    now: i64,
+) -> bool {
+    let start_failed = task
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("remote_start_failed"));
+    let produced = task.mission_issued_at.is_some()
+        || task.workspace.as_ref().is_some_and(|ws| {
+            ws.commit_count.unwrap_or(0) > 0 || ws.dirty == Some(true)
+        });
+    if !start_failed || produced {
+        return false;
+    }
+    let Some(ms) = graph.steps[idx].map_state.as_mut() else {
+        return false;
+    };
+    let Some(it) = ms.items.get_mut(item_index) else {
+        return false;
+    };
+    if it.admission_retries as usize >= MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len() {
+        return false;
+    }
+    let delay = MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS[it.admission_retries as usize];
+    it.admission_retries += 1;
+    it.key_generation += 1;
+    it.state = "pending".into();
+    it.task_id = None;
+    it.started_at = None;
+    it.retry_after = Some(now + delay);
+    it.error = Some(format!(
+        "start_retry_scheduled:{} (reprise {}/{} dans {delay} s)",
+        task.error.as_deref().unwrap_or("remote_start_failed"),
+        it.admission_retries,
+        MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len()
+    ));
+    if let Some(slot_id) = it.worker_slot.take()
+        && let Some(slot) = ms.worker_slots.iter_mut().find(|s| s.slot_id == slot_id)
+    {
+        slot.busy = false;
+        slot.task_id = None;
+    }
+    true
+}
+
 pub(crate) fn apply_map_item_failed(
     graph: &mut NativeGraphRecord,
     idx: usize,
@@ -6521,7 +6573,9 @@ fn sync_map_step_from_tasks(
                 changed = true;
             }
             "failed" => {
-                apply_map_item_failed(graph, idx, item_index, false, task.error.clone(), now);
+                if !requeue_map_item_after_start_failure(graph, idx, item_index, &task, now) {
+                    apply_map_item_failed(graph, idx, item_index, false, task.error.clone(), now);
+                }
                 changed = true;
             }
             "cancelled" => {
@@ -16634,6 +16688,52 @@ mod tests {
         );
         assert_eq!(graph_terminal_notice_intent("completed"), None);
         assert_eq!(graph_terminal_notice_intent("failed"), None);
+    }
+
+    #[test]
+    fn inc640487fb_element_de_map_jamais_demarre_est_remis_en_file() {
+        let spec = GraphMapSpec {
+            items: vec!["a".into(), "b".into()],
+            max_concurrency: 2,
+            reuse_workers: false,
+            fail_fast: false,
+        };
+        let mut delegation = sample_auto("A");
+        delegation.request_id = "r:map".into();
+        let mut graph: NativeGraphRecord = serde_json::from_value(serde_json::json!({
+            "graph_id": "g", "owner": "o", "owner_instance": "i", "request_id": "r",
+            "on_failure": "stop_dependents", "notify_policy": "on_graph_done_or_failure",
+            "state": "running", "topological_order": ["map"], "steps": [],
+            "canonical": [], "created_at": 1, "updated_at": 1
+        }))
+        .unwrap();
+        let mut step: NativeGraphStepRecord = serde_json::from_value(serde_json::json!({
+            "step_id": "map", "depends_on": [], "when": "all_succeeded",
+            "pass_dependency_results": true, "git_join_only": false,
+            "blackboard_reads_injected": 0, "blackboard_writes_applied": 0,
+            "metrics_recorded": false, "delegation": delegation, "state": "running"
+        }))
+        .unwrap();
+        let mut ms = init_map_state(&spec);
+        ms.items[0].state = "running".into();
+        ms.items[0].task_id = Some("t1".into());
+        ms.items[0].worker_slot = Some(0);
+        ms.worker_slots[0].busy = true;
+        step.map_state = Some(ms);
+        graph.steps.push(step);
+        let mut task = crate::delegation::lineage_test_task("t1", "o", "i", "i", "c1", None, "failed", 10);
+        task.error = Some("remote_start_failed".into());
+        assert!(requeue_map_item_after_start_failure(&mut graph, 0, 0, &task, 100));
+        let it = &graph.steps[0].map_state.as_ref().unwrap().items[0];
+        assert_eq!((it.state.as_str(), it.key_generation, it.retry_after), ("pending", 1, Some(130)));
+        assert!(it.task_id.is_none());
+        assert!(!graph.steps[0].map_state.as_ref().unwrap().worker_slots[0].busy);
+        // Une mission qui a démarré (ou un autre échec) n'est jamais rejouée.
+        task.mission_issued_at = Some(20);
+        assert!(!requeue_map_item_after_start_failure(&mut graph, 0, 0, &task, 100));
+        task.mission_issued_at = None;
+        task.error = Some("mission_reply_timeout".into());
+        assert!(!requeue_map_item_after_start_failure(&mut graph, 0, 0, &task, 100));
     }
 
     #[test]
