@@ -9731,6 +9731,7 @@ fn native153_garde_resultat_remis_puis_expiration_sans_changer_le_resultat() {
     payload["keep_alive_secs"] = json!(120);
     let (shared, config, id, _, _) =
         parent_en_cours_150(serde_json::from_value(payload).unwrap(), 0);
+    acquitter_remise_enfant_153(&shared, &id);
     let (parent_writer, mut parent) =
         super::super::presence_tests::control_socket("n153-guard-parent");
     let (child_writer, _child) = super::super::presence_tests::control_socket("n153-guard-child");
@@ -9797,6 +9798,7 @@ fn native153_garde_resultat_remis_puis_expiration_sans_changer_le_resultat() {
 #[test]
 fn native153_garde_absente_nettoie_comme_150() {
     let (shared, config, id, _, _) = parent_en_cours_150(request("guard-legacy"), 0);
+    acquitter_remise_enfant_153(&shared, &id);
     let (parent_writer, _parent) =
         super::super::presence_tests::control_socket("n153-legacy-parent");
     let (child_writer, _child) = super::super::presence_tests::control_socket("n153-legacy-child");
@@ -9837,6 +9839,7 @@ fn native153_garde_annulations_agent_humaine_avant_et_apres_envoi() {
             payload["keep_alive_secs"] = json!(120);
             let (shared, config, id, _, _) =
                 parent_en_cours_150(serde_json::from_value(payload).unwrap(), 0);
+            acquitter_remise_enfant_153(&shared, &id);
             let (parent_writer, _parent) =
                 super::super::presence_tests::control_socket("n153-cancel-parent");
             let (child_writer, _child) =
@@ -10116,6 +10119,7 @@ fn native153_limites_expiration_arret_refuse_place_tenue() {
     payload["keep_alive_secs"] = json!(120);
     let (shared, config, id, _, _) =
         parent_en_cours_150(serde_json::from_value(payload).unwrap(), 0);
+    acquitter_remise_enfant_153(&shared, &id);
     let (child_writer, _child) = super::super::presence_tests::control_socket("n153-stop-expiry");
     let stop = {
         let mut st = shared.lock().unwrap();
@@ -10202,6 +10206,7 @@ fn native153_limites_annulation_arret_refuse_place_tenue() {
     payload["keep_alive_secs"] = json!(120);
     let (shared, config, id, _, _) =
         parent_en_cours_150(serde_json::from_value(payload).unwrap(), 0);
+    acquitter_remise_enfant_153(&shared, &id);
     let (child_writer, _child) = super::super::presence_tests::control_socket("n153-stop-cancel");
     let stop = {
         let mut st = shared.lock().unwrap();
@@ -13583,6 +13588,27 @@ fn native152_pause_resultat_rendu_une_fois() {
     tick(&shared);
     let mut raw = String::new();
     child.read_line(&mut raw).unwrap();
+    // Reprise après la pause : la remise de reprise doit être accusée par l'enfant,
+    // sinon le nettoyage attend (2423fdb8).
+    let DaemonToWrapper::DeliverIdempotent {
+        delivery_id,
+        delivery_generation,
+        ..
+    } = decode(raw.trim()).unwrap()
+    else {
+        panic!("reprise idempotente attendue : {raw}")
+    };
+    assert!(
+        handle_wrapper_message(
+            "child-conn",
+            WrapperToDaemon::DeliverAcked {
+                delivery_id,
+                delivery_generation,
+            },
+            &shared
+        )
+        .is_none()
+    );
     transition_wrapper_152(&shared, &task, "running");
     transition_wrapper_152(&shared, &task, "completed");
     let stop = {
@@ -20719,6 +20745,7 @@ fn native148_mission_replay_and_result_wait_for_children_without_t3() {
     tick(&shared);
     line.clear();
     assert!(child_reader.read_line(&mut line).is_err());
+    acquitter_remise_enfant_153(&shared, &task_id);
     let mut response =
         bridget_core::BridgetMessage::new(&prepared.lease.name, OWNER, "résultat initial stable");
     response.in_reply_to = Some(message.id.clone());
@@ -21956,6 +21983,7 @@ fn mcp158_plafond_enfant_nettoye_retrouve_les_droits() {
 fn mcp158_discovery_reponse_automatique_au_parent() {
     use std::io::BufRead;
     let (shared, config, task_id, _, message) = parent_en_cours_150(request("scope-result158"), 0);
+    acquitter_remise_enfant_153(&shared, &task_id);
     let (parent_writer, mut parent) =
         super::super::presence_tests::control_socket("scope158-result-parent");
     let (child_writer, _child) =
@@ -22178,6 +22206,36 @@ fn native150_delai_rejeu_autre_valeur_envelope_mismatch() {
 }
 
 /// Une mission parente en cours (`working`, échéance posée) dont l'enfant délègue à son tour.
+/// Accuse réception, côté enfant, de la remise encore en cours vers lui (mission
+/// ou reprise), comme le fait un vrai wrapper. Depuis 2423fdb8, le nettoyage de
+/// l'enfant attend qu'aucune remise vers lui ne reste `held`/`dispatching`
+/// (repli steer-or-queue) : une fixture qui lit la ligne sans l'accuser laisse
+/// donc l'enfant « occupé » et le nettoyage ne part jamais.
+fn acquitter_remise_enfant_153(shared: &Arc<Mutex<DaemonState>>, task_id: &str) {
+    let delivery = {
+        let st = shared.lock().unwrap();
+        let task = st.delegation_store.get(task_id).unwrap().unwrap();
+        st.idempotency
+            .dispatching_delivery_for_execution_any_instance(
+                &format!("execution-{}", task.mission),
+                unix_timestamp(),
+            )
+            .unwrap()
+            .expect("remise vers l'enfant encore en cours")
+    };
+    assert!(
+        handle_wrapper_message(
+            "child-conn",
+            WrapperToDaemon::DeliverAcked {
+                delivery_id: delivery.delivery_id,
+                delivery_generation: delivery.delivery_generation,
+            },
+            shared
+        )
+        .is_none()
+    );
+}
+
 fn parent_en_cours_150(
     native_request: NativeDelegationRequest,
     retard: i64,
