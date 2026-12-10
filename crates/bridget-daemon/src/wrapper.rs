@@ -857,6 +857,18 @@ struct DeferredNativeMissionContext {
     card: String,
 }
 
+/// Socle commun joint à toute mission, quel que soit le moteur. Les missions tournent
+/// avec le dossier de leur compte (aucun fichier de consignes global) et Cursor ne lit
+/// pas ces consignes : sans ce socle, elles ignoraient les règles de François.
+/// Borné à moins de 1 Kio ; les consignes du dépôt restent prioritaires.
+const MISSION_COMMON_RULES: &str = "Règles communes (consignes du projet prioritaires en cas d'écart) : réponds en français. \
+Git : François est l'unique auteur ; jamais de mention d'IA ou de modèle, jamais de Co-Authored-By, \
+format « type(scope): Description », ne modifie ni user.name ni user.email. \
+N'écris aucun tiret cadratin ni demi-cadratin. Donne les chemins en absolu. \
+Ne supprime rien hors de ta mission. \
+Toute erreur, refus ou comportement inattendu de Bridget elle-même (pas un bug du projet) : \
+signale-le en un message factuel au spécialiste de rôle mainteneur-bridget avec bridget_send.";
+
 impl DeferredNativeMissionContext {
     fn from_bootstrap(raw: &str, instance_id: &str, card: String) -> Option<Self> {
         let bootstrap: NativeMissionBootstrap = serde_json::from_str(raw).ok()?;
@@ -880,7 +892,7 @@ impl DeferredNativeMissionContext {
                 .map(format_mission_budget_note)
                 .unwrap_or_default();
             projected.body = format!(
-                "{}\n\nMission Bridget :\n{}\n\nExécute la mission ci-dessus dans ce tour, dans les limites de ton mandat et de tes permissions, y compris la lecture seule. Une simple acceptation ou une promesse de travail ne constitue pas son résultat. Poursuis le travail autorisé ; si une décision ou un accès indispensable manque, rends le blocage précis et les éléments déjà produits. Réserve la réponse finale au résultat vérifié ou au blocage constaté, sans fabriquer de succès ni élargir tes droits.{}",
+                "{}\n\n{MISSION_COMMON_RULES}\n\nMission Bridget :\n{}\n\nExécute la mission ci-dessus dans ce tour, dans les limites de ton mandat et de tes permissions, y compris la lecture seule. Une simple acceptation ou une promesse de travail ne constitue pas son résultat. Poursuis le travail autorisé ; si une décision ou un accès indispensable manque, rends le blocage précis et les éléments déjà produits. Réserve la réponse finale au résultat vérifié ou au blocage constaté, sans fabriquer de succès ni élargir tes droits.{}",
                 self.card, message.body, budget_note
             );
         }
