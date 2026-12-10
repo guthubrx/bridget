@@ -18368,7 +18368,7 @@ fn handle_wrapper_message_with_peer(
         | WrapperToDaemon::MobileAdministration { .. }
         | WrapperToDaemon::MobileOperation { .. } => None,
         WrapperToDaemon::LedgerProjection { scope, limit } => {
-            wrapper_dispatch::on_ledger_projection(scope, limit, state)
+            wrapper_dispatch::on_ledger_projection(scope, limit, conn_id, state)
         }
     }
 }

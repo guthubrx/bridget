@@ -18,13 +18,25 @@ pub fn read_projection(
     scope: LedgerScope,
     limit: usize,
 ) -> Result<LedgerProjection, StoreError> {
+    read_projection_for(store, None, scope, limit)
+}
+
+/// `participant` : seuls ses messages (expéditeur ou destinataire). `None` : vue
+/// globale, réservée aux commandes de l'utilisateur. Les demandes ouvertes ne
+/// portent aucun corps ; leur vue « all » reste un choix explicite (requests_scope).
+pub fn read_projection_for(
+    store: &Store,
+    participant: Option<&str>,
+    scope: LedgerScope,
+    limit: usize,
+) -> Result<LedgerProjection, StoreError> {
     let limit = limit.clamp(1, MAX_LEDGER_PROJECTION);
     let wants_messages = matches!(scope, LedgerScope::Messages | LedgerScope::Both);
     let wants_requests = matches!(scope, LedgerScope::Requests | LedgerScope::Both);
 
     let messages = if wants_messages {
         store
-            .recent_messages(limit)?
+            .recent_messages_for(participant, limit)?
             .into_iter()
             .map(|entry| LedgerMessage {
                 id: entry.id,

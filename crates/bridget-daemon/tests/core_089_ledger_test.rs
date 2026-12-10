@@ -68,7 +68,9 @@ fn cli_golden_et_mcp_lisent_la_meme_projection_bornee_du_maitre() {
         DaemonToWrapper::LedgerProjection { messages, requests } => (messages, requests),
         other => panic!("projection daemon : {other:?}"),
     };
-    assert_eq!(messages.len(), 2);
+    // Connexion sans identité vivante : aucun message (vue globale réservée à la CLI) ;
+    // les demandes ouvertes, sans corps, restent listées.
+    assert!(messages.is_empty());
     assert_eq!(requests.len(), 3);
     let cli = run_isolated(&root, &["ledger"], false);
     assert!(cli.status.success(), "{}", output_text(&cli));
@@ -89,13 +91,8 @@ fn cli_golden_et_mcp_lisent_la_meme_projection_bornee_du_maitre() {
     mcp.notify(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     let result = mcp.request(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bridget_ledger","arguments":{"view":"both","limit":100,"requests_scope":"all"}}}));
     let payload = &result["result"]["structuredContent"];
-    assert_eq!(
-        payload["messages"],
-        json!([
-            {"id":"recent","from":"bob","to":"alice","body":"corps riche $VAR\nintact","ts":4102444802_i64},
-            {"id":"ancien","from":"alice","to":"bob","body":"premier","ts":4102444801_i64}
-        ])
-    );
+    // Un agent ne lit que ses propres échanges : alice et bob lui sont étrangers.
+    assert_eq!(payload["messages"], json!([]));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(
             result["result"]["content"][0]["text"].as_str().unwrap()
@@ -134,7 +131,7 @@ fn cli_golden_et_mcp_lisent_la_meme_projection_bornee_du_maitre() {
             .as_array()
             .unwrap()
             .len(),
-        1
+        0
     );
     assert_eq!(
         bounded["result"]["structuredContent"]["requests"]

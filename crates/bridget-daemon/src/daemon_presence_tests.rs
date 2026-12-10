@@ -23144,13 +23144,24 @@ fn projection_ledger_est_bornee_et_lit_le_store_du_daemon() {
         &shared,
     );
 
+    // Sans identité vivante ni rôle CLI : aucun message publié.
     assert!(matches!(
         response,
         Some(DaemonToWrapper::LedgerProjection { messages, requests })
-            if messages.len() == 2
-                && messages.iter().any(|message| message.id == "m-1")
-                && requests.is_empty()
+            if messages.is_empty() && requests.is_empty()
     ));
+    // Un agent ne lit que ses échanges ; la vue globale reste celle de la CLI.
+    let mut third = bridget_core::BridgetMessage::new("carol", "alice", "pour alice");
+    third.id = "m-3".to_string();
+    shared.lock().unwrap().store.record_message(&third, "carol:alice").unwrap();
+    let guard = shared.lock().unwrap();
+    let store = &guard.store;
+    let own = store.recent_messages_for(Some("bob"), 10).unwrap();
+    assert_eq!(own.len(), 2);
+    assert!(own.iter().all(|message| message.sender == "bob" || message.target == "bob"));
+    assert_eq!(store.recent_messages_for(Some("carol"), 10).unwrap().len(), 1);
+    assert_eq!(store.recent_messages_for(None, 10).unwrap().len(), 3);
+    drop(guard);
     drop(shared);
     std::fs::remove_dir_all(root).unwrap();
 }
