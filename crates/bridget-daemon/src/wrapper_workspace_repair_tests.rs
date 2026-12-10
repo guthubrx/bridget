@@ -32,6 +32,9 @@ fn spec185_wrapper_repairs_deleted_cwd_and_resumes_same_thread_without_business_
     }
     let root = std::env::temp_dir().join(format!("wrapper-repair185-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
+    // Sur macOS, /tmp est un lien vers /private/tmp : la réparation refuse à juste
+    // titre une destination atteinte par un lien. Travailler sur le chemin réel.
+    let root = root.canonicalize().unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let log = std::fs::File::create(root.join("test.log")).unwrap();
     // Le contrôle « Git 2.44 ou plus » dépend du Git du PATH de la machine.
