@@ -297,7 +297,7 @@ pub(crate) fn fetch_missing_remote_commits(
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn();
         let mut child = match child {
             Ok(child) => child,
@@ -322,9 +322,16 @@ pub(crate) fn fetch_missing_remote_commits(
         };
         match status {
             Some(status) if status.success() => {}
-            Some(status) => failures.push(format!(
-                "{sha} sur {machine} : git fetch a échoué ({status})"
-            )),
+            Some(status) => {
+                let mut detail = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = stderr.read_to_string(&mut detail);
+                }
+                let first = detail.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                let first: String = first.chars().take(200).collect();
+                failures.push(format!("{sha} sur {machine} : git fetch a échoué ({status}) {first}"));
+            }
             None => failures.push(format!(
                 "{sha} sur {machine} : git fetch interrompu après {} s",
                 REMOTE_COMMIT_FETCH_TIMEOUT.as_secs()
@@ -332,6 +339,22 @@ pub(crate) fn fetch_missing_remote_commits(
         }
     }
     failures
+}
+
+/// Dossier Git réellement présent sur le maître pour la jonction. Le `cwd` d'une
+/// mission lancée sur un worker (ex. `.../repository/.worktrees/<id>` sur ksstore)
+/// n'existe pas ici : remonter au premier ancêtre qui est un dépôt Git, le même
+/// projet que le maître possède (incident inc-20261210-43ee137c).
+pub(crate) fn resolve_join_repo(repo_cwd: &Path) -> PathBuf {
+    if repo_cwd.join(".git").exists() || repo_cwd.join("HEAD").is_file() {
+        return repo_cwd.to_path_buf();
+    }
+    repo_cwd
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| repo_cwd.to_path_buf())
 }
 
 /// Fusionne de maniere deterministe (0 jeton LLM) une liste ordonnee de commits amont
@@ -986,6 +1009,16 @@ mod tests {
         .trim()
         .to_string();
         (dir, sha)
+    }
+
+    #[test]
+    fn inc43ee137c_jonction_remonte_au_depot_present_sur_le_maitre() {
+        let (repo, _) = init_temp_repo("join-parent");
+        // Dossier d'une mission tournant sur un worker : absent du maître.
+        let absent = repo.join(".worktrees").join("4e10840e");
+        assert_eq!(resolve_join_repo(&absent), repo);
+        assert_eq!(resolve_join_repo(&repo), repo);
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
