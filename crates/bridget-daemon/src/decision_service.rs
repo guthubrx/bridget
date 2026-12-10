@@ -663,6 +663,11 @@ fn printable_multiline(value: &str, maximum: usize) -> bool {
             .any(|ch| !matches!(ch, '\n' | '\r' | '\t') && bridget_core::is_disallowed_control(ch))
 }
 
+#[cfg(test)]
+pub(crate) fn printable_multiline_for_test(value: &str, maximum: usize) -> bool {
+    printable_multiline(value, maximum)
+}
+
 fn laya_request_payload(
     service: &DecisionService,
     request: &LayaDecisionRequest,
