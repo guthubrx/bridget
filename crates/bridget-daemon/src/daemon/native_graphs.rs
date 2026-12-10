@@ -3355,7 +3355,7 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
 }
 
 fn graph_failure(code: &str, message: &str) -> Value {
-    let next_action = "Corrigez la déclaration du graphe (étapes, dépendances, absence de cycle) avant de resoumettre. Les autres travaux autorisés suivent leur propre état.";
+    let next_action = "Appliquez l'action indiquée dans message (déclaration des étapes, dépendances, catalogue ou placement), puis soumettez de nouveau le graphe. Rien n'a été lancé ; les autres travaux autorisés suivent leur propre état.";
     json!({
         "version": 1,
         "status": "refused",
