@@ -10373,13 +10373,14 @@ impl WorkerRuntime {
                 protected_commands.insert(rep.binding.command.command_id.clone());
                 protected_tasks.insert(rep.binding.command.task_id.clone());
             }
+            let batch = crate::disk_maintenance::worktree_purge_batch(&self.config.state_root);
             let purge = self.store.prune_stale_workspace_checkouts(
                 worker_now(),
                 &protected_commands,
                 &protected_tasks,
                 &protected_paths,
                 &mut self.skipped_dirty_worktrees,
-                2,
+                batch,
             );
             if purge.worktrees_removed > 0
                 || purge.dirty_worktrees_salvaged > 0
