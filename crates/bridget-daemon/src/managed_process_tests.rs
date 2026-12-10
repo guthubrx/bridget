@@ -945,3 +945,64 @@ fn crash_reel_aux_trois_frontieres_preserve_la_preuve_attendue() {
         let _ = fs::remove_dir_all(root);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn orphelins_zombies_ramasses_apres_delai_et_vivants_epargnes() {
+    const CHILD_MODE: &str = "BRIDGET_ORPHAN_REAPER_CHILD";
+    if std::env::var_os(CHILD_MODE).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "managed_process::tests::orphelins_zombies_ramasses_apres_delai_et_vivants_epargnes",
+                "--nocapture",
+            ])
+            .env(CHILD_MODE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    remote_drain::arm().unwrap();
+    // Le shell lance un orphelin court et un orphelin long, puis se termine.
+    let output = Command::new("/bin/sh")
+        .args(["-c", "true </dev/null >/dev/null 2>&1 & echo $!; sleep 30 </dev/null >/dev/null 2>&1 & echo $!"])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    let pids: Vec<u32> = String::from_utf8(output.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    let (dead, alive) = (pids[0], pids[1]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_snapshot(dead)
+        .map(|(_, live)| live)
+        .unwrap_or(false)
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut seen = BTreeMap::new();
+    // Premier passage : le zombie est noté, pas encore récolté.
+    let start = Instant::now();
+    assert_eq!(
+        remote_drain::reap_stale_zombies(&mut seen, start, Duration::from_secs(60)).unwrap(),
+        0
+    );
+    assert!(fs::metadata(format!("/proc/{dead}")).is_ok());
+    // Après le délai : seul le zombie est récolté, l'orphelin vivant reste.
+    let later = start + Duration::from_secs(61);
+    assert_eq!(
+        remote_drain::reap_stale_zombies(&mut seen, later, Duration::from_secs(60)).unwrap(),
+        1
+    );
+    assert!(fs::metadata(format!("/proc/{dead}")).is_err());
+    assert!(
+        process_snapshot(alive).unwrap().1,
+        "l'orphelin vivant n'est pas touché"
+    );
+    // SAFETY: signal ciblé sur notre propre orphelin de test, encore vivant.
+    unsafe { libc::kill(alive as i32, libc::SIGTERM) };
+}

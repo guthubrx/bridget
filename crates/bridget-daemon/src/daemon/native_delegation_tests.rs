@@ -30856,3 +30856,31 @@ fn quality_note_is_optional_validated_recorded_and_replaceable_after_ack() {
     let acked = st.delegation_store.get(&id).unwrap().unwrap();
     assert!(task_view(&acked, None, true).get("quality_invitation").is_none());
 }
+
+#[test]
+fn suggestion_de_bascule_absente_si_deja_tentee_ou_inutile() {
+    let (state, config, _rx, _reader, mut request, _root) = routing168_fixture(2);
+    let refused = |codes: &[&str]| {
+        json!({"message":"Refus.","detail":{"message":"Refus.",
+            "reasons":codes.iter().map(|code| json!({"kind":"candidate","code":code})).collect::<Vec<_>>()}})
+    };
+    // Épinglage souple : la bascule a déjà été tentée, aucune promesse ajoutée.
+    request.pin = Some(bridget_transport::protocol::DelegationPin {
+        model: None,
+        engine: None,
+        machine_id: Some("cartae".into()),
+        reason: "essai".into(),
+        strict: false,
+    });
+    let mut view = refused(&["workspace_unavailable"]);
+    attach_mapped_alternative_machines_guidance(&state.lock().unwrap(), "conn-1", &request, &mut view);
+    assert_eq!(view["message"], "Refus.");
+    // Profil sans commandes : changer de machine n'aide pas, même épinglage strict.
+    request.pin.as_mut().unwrap().strict = true;
+    let mut view = refused(&["command_execution_unavailable"]);
+    attach_mapped_alternative_machines_guidance(&state.lock().unwrap(), "conn-1", &request, &mut view);
+    assert_eq!(view["message"], "Refus.");
+    assert!(view["detail"].get("mapped_alternative_machines").is_none());
+    drop(state);
+    cleanup(&config);
+}

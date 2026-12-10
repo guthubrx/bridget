@@ -162,6 +162,58 @@ pub(crate) mod remote_drain {
         }
     }
 
+    /// Cadence et délai de grâce du ramassage des orphelins en cours de session.
+    pub const ORPHAN_SWEEP: Duration = Duration::from_secs(30);
+    pub const ORPHAN_GRACE: Duration = Duration::from_secs(300);
+
+    /// Récolte les zombies rattachés à ce récupérateur depuis au moins `grace`.
+    /// Un processus vivant n'est jamais touché ; seul le PID visé est attendu.
+    /// Le transport attend ses propres Child dès leur fin : un zombie qui dure
+    /// au-delà du délai est un orphelin de la session (git, cargo, shell...).
+    /// `seen` garde la première observation par (PID, naissance), sans réutilisation.
+    pub fn reap_stale_zombies(
+        seen: &mut BTreeMap<(u32, u64), Instant>,
+        now: Instant,
+        grace: Duration,
+    ) -> io::Result<usize> {
+        let mut current = BTreeSet::new();
+        let mut reaped = 0;
+        for pid in children()? {
+            let Ok((birth, live)) = super::process_snapshot(pid) else {
+                continue;
+            };
+            if live {
+                continue;
+            }
+            let key = (pid, birth);
+            let first = *seen.entry(key).or_insert(now);
+            current.insert(key);
+            if now.saturating_duration_since(first) < grace {
+                continue;
+            }
+            let Ok(fd) = checked_pidfd(pid) else {
+                continue;
+            };
+            // SAFETY: structure C POD de `libc` pour laquelle le motif entièrement nul est une représentation valide.
+            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            // SAFETY: `info` est une structure `libc::siginfo_t` locale mutable valide pendant toute la durée de `waitid`.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PIDFD,
+                    fd.as_raw_fd() as u32,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG,
+                )
+            };
+            if rc == 0 {
+                reaped += 1;
+                current.remove(&key);
+            }
+        }
+        seen.retain(|key, _| current.contains(key));
+        Ok(reaped)
+    }
+
     /// Appeler seulement après la barrière de destruction des propriétaires Child.
     pub fn reap_pass_after_owners() -> io::Result<bool> {
         for pid in children()? {

@@ -591,6 +591,8 @@ struct RemoteDrainGuard {
     machine: String,
     journal: Mutex<Option<RemoteDrainJournal>>,
     signaler: Mutex<Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>>,
+    /// Ramasse les orphelins devenus zombies pendant la session ; arrêté avant la barrière.
+    orphan_reaper: Mutex<Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -609,7 +611,15 @@ impl RemoteDrainGuard {
             machine: context.worker.machine_id.clone(),
             journal: Mutex::new(None),
             signaler: Mutex::new(None),
+            orphan_reaper: Mutex::new(spawn_orphan_reaper()),
         })
+    }
+
+    fn stop_orphan_reaper(&self) {
+        if let Some((stopped, handle)) = self.orphan_reaper.lock().recover_poison().take() {
+            stopped.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        }
     }
 
     fn set_journal(&self, root: &Path, agent: &str, session: &str, writer: Option<JournalWriter>) {
@@ -622,6 +632,8 @@ impl RemoteDrainGuard {
     }
 
     fn begin_stop(&self) {
+        // Aucune récolte périodique pendant l'arrêt : la barrière garde seule ce rôle.
+        self.stop_orphan_reaper();
         let mut signaler = self.signaler.lock().recover_poison();
         if signaler.is_some() {
             return;
@@ -671,6 +683,7 @@ impl RemoteDrainGuard {
 #[cfg(target_os = "linux")]
 impl Drop for RemoteDrainGuard {
     fn drop(&mut self) {
+        self.stop_orphan_reaper();
         if let Some((stopped, handle)) = self.signaler.get_mut().recover_poison().take() {
             stopped.store(true, Ordering::SeqCst);
             let _ = handle.join();
@@ -724,6 +737,34 @@ impl Drop for RemoteDrainGuard {
             thread::sleep(crate::managed_process::remote_drain::CADENCE);
         }
     }
+}
+
+/// Fil de ramassage : un passage toutes les 30 s, arrêt vérifié chaque seconde.
+#[cfg(target_os = "linux")]
+fn spawn_orphan_reaper() -> Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> {
+    use crate::managed_process::remote_drain::{ORPHAN_GRACE, ORPHAN_SWEEP, reap_stale_zombies};
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = stopped.clone();
+    thread::Builder::new()
+        .name("remote-orphan-reaper".into())
+        .spawn(move || {
+            let mut seen = std::collections::BTreeMap::new();
+            let mut last = Instant::now();
+            while !flag.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_secs(1));
+                if last.elapsed() < ORPHAN_SWEEP || flag.load(Ordering::SeqCst) {
+                    continue;
+                }
+                last = Instant::now();
+                if let Ok(count) = reap_stale_zombies(&mut seen, last, ORPHAN_GRACE)
+                    && count > 0
+                {
+                    eprintln!("bridget_orphan_reaper reaped={count}");
+                }
+            }
+        })
+        .ok()
+        .map(|handle| (stopped, handle))
 }
 
 #[cfg(target_os = "linux")]
