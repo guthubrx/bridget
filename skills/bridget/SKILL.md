@@ -173,6 +173,7 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
       "delegation": {
         "task": "Harmoniser l'assemblage uniquement si la porte ou le vérificateur le demande.",
         "cwd": "/chemin/absolu/du/depot",
+        "expected_base_commit": "<SHA-40-HEX>",
         "posture": "development",
         "workspace": { "strategy": "worktree" }
       },
@@ -182,6 +183,7 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
         "verify": {
           "task": "Contrôler l'ensemble fusionné ; rendre la ligne JSON de verdict.",
           "cwd": "/chemin/absolu/du/depot",
+          "expected_base_commit": "<SHA-40-HEX>",
           "posture": "discovery",
           "workspace": { "strategy": "commit_view" }
         }
