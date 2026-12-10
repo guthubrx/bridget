@@ -434,37 +434,18 @@ fn spec320_describe_and_remove_ssh_config_host_multi_alias_with_backup() {
 }
 
 #[test]
-fn worker_registry_path_for_machine_couvre_cartae_monordinateur_et_distant() {
-    assert_eq!(
-        crate::console_admin::worker_registry_path_for_machine(
-            "cartae",
-            "/home/moi",
-            "/home/moi/.cache/bridget-core/agents.json"
-        ),
-        "/home/moi/.config/bridget/agents.json"
+fn worker_prepare_error_hint_dit_que_rien_n_est_inscrit_et_quoi_faire() {
+    let hint = crate::console_admin::worker_prepare_error_hint(
+        "macbook-m1",
+        "cartae",
+        "ssh: Could not resolve hostname macbook-m1",
     );
-    assert_eq!(
-        crate::console_admin::worker_registry_path_for_machine(
-            "monordinateur",
-            "/Users/moi",
-            "/Users/moi/.cache/bridget-core/agents.json"
-        ),
-        "/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json"
+    assert!(hint.contains("rien n'a été inscrit"), "{hint}");
+    assert!(hint.contains("cartae") && hint.contains("bridget ui"), "{hint}");
+    let other = crate::console_admin::worker_prepare_error_hint(
+        "macbook-m1",
+        "monordinateur",
+        "worker_registry_not_found : aucun worker",
     );
-    assert_eq!(
-        crate::console_admin::worker_registry_path_for_machine(
-            "macbook-m1",
-            "/Users/moi",
-            "/Users/moi/.config/bridget/worker-macbook-m1-agents.json"
-        ),
-        "/Users/moi/.config/bridget/worker-macbook-m1-agents.json"
-    );
-    assert_eq!(
-        crate::console_admin::worker_registry_path_for_machine(
-            "ines",
-            "/home/moi",
-            "/home/moi/.cache/bridget-core/agents.json"
-        ),
-        "/home/moi/.config/bridget/agents.json"
-    );
+    assert!(other.contains("rien n'a été inscrit") && other.contains("worker_registry_not_found"), "{other}");
 }

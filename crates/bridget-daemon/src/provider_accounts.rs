@@ -1063,6 +1063,66 @@ pub(crate) fn switch_fleet_connections_in_registry(
 /// Prépare un slot de compte isolé (`account-<slot>`) sur un registre (local ou maître)
 /// en clonant `source_connection_id` et en configurant le répertoire isolé de la machine cible.
 /// Ajoute aussi le nouvel `agent_type` à `machines.<machine_id>.allowed_agent_types` si présent.
+/// Chemin `--registry-file` lu dans une commande ou une définition de service de worker,
+/// seulement si elle porte `--machine-id <machine_id>` et un chemin absolu.
+fn worker_registry_from_tokens(text: &str, machine_id: &str) -> Option<PathBuf> {
+    let cleaned = text.replace("<string>", " ").replace("</string>", " ");
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let value_of = |key: &str| {
+        tokens
+            .iter()
+            .position(|t| *t == key)
+            .and_then(|i| tokens.get(i + 1).copied())
+    };
+    if value_of("--machine-id") != Some(machine_id) || !tokens.contains(&"worker") {
+        return None;
+    }
+    let path = PathBuf::from(value_of("--registry-file")?);
+    (path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)))
+    .then_some(path)
+}
+
+/// Registre réellement lu par le worker local de `machine_id` : d'abord la commande du
+/// processus worker actif du compte courant, sinon sa définition de service
+/// (launchd ou systemd). Aucun chemin deviné : chaque machine peut en avoir un différent.
+pub(crate) fn local_worker_registry_path(machine_id: &str) -> std::result::Result<PathBuf, String> {
+    let uid = bridget_transport::fsutil::effective_uid();
+    if let Ok(out) = std::process::Command::new("ps")
+        .args(["-axww", "-o", "uid=,command="])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some((owner, command)) = line.trim_start().split_once(char::is_whitespace) else {
+                continue;
+            };
+            if owner.parse::<u32>().ok() == Some(uid) {
+                if let Some(path) = worker_registry_from_tokens(command, machine_id) {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.starts_with('/') {
+        for unit in [
+            format!("{home}/Library/LaunchAgents/com.bridget.worker.{machine_id}.plist"),
+            format!("{home}/.config/systemd/user/bridget-worker-{machine_id}.service"),
+        ] {
+            if let Ok(text) = fs::read_to_string(&unit) {
+                if let Some(path) = worker_registry_from_tokens(&text, machine_id) {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "worker_registry_not_found : aucun worker Bridget de la machine {machine_id} trouvé sur cet hôte (ni processus actif, ni service launchd ou systemd). Démarrez le worker de {machine_id}, puis relancez la préparation du compte."
+    ))
+}
+
 pub(crate) fn prepare_fleet_slot_in_registry(
     registry_path: &Path,
     slot_id: &str,
@@ -1105,6 +1165,7 @@ pub(crate) fn prepare_fleet_slot_in_registry(
             "status": "already_exists",
             "connection_id": connection_id,
             "machine_id": machine_id,
+            "registry": registry_path,
         }));
     }
 
@@ -1230,6 +1291,7 @@ pub(crate) fn prepare_fleet_slot_in_registry(
         "machine_id": machine_id,
         "engine": source.engine,
         "profile_dir": profile,
+        "registry": registry_path,
         "enabled": true,
     }))
 }
@@ -1248,6 +1310,7 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
     let mut machine = String::new();
     let mut profile_dir: Option<PathBuf> = None;
     let mut create_dir = false;
+    let mut worker_registry = false;
     let mut mode = String::new();
     let mut pinned: Option<String> = None;
     let mut relay: Vec<String> = Vec::new();
@@ -1271,6 +1334,10 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
             }
             "--create-dir" => {
                 create_dir = true;
+                i += 1;
+            }
+            "--worker-registry" => {
+                worker_registry = true;
                 i += 1;
             }
             "--force" => {
@@ -1359,6 +1426,9 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
         "prepare-slot" => {
             if slot.is_empty() || from.is_empty() || machine.is_empty() {
                 return Err("--slot, --from et --machine requis".to_string());
+            }
+            if worker_registry {
+                registry_path = local_worker_registry_path(&machine)?;
             }
             prepare_fleet_slot_in_registry(
                 &registry_path,

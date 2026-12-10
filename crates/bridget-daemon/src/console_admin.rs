@@ -3445,21 +3445,18 @@ pub(crate) async fn route_api_accounts_switch(
     }
 }
 
-/// Résout le chemin réel du `--registry-file` du worker d'une machine donnée,
-/// distinct du registre maître (`~/.cache/bridget-core/agents.json`).
-pub(crate) fn worker_registry_path_for_machine(
-    machine: &str,
-    home_prefix: &str,
-    src_registry_path: &str,
-) -> String {
-    let trimmed = src_registry_path.trim();
-    if !trimmed.is_empty() && !trimmed.ends_with("/.cache/bridget-core/agents.json") {
-        return trimmed.to_string();
+/// Message d'échec de la préparation sur la machine cible, avec l'action à faire.
+pub(crate) fn worker_prepare_error_hint(machine: &str, local_machine: &str, error: &str) -> String {
+    let unreachable = ["Could not resolve hostname", "Connection refused", "timed out", "Permission denied", "No route to host"]
+        .iter()
+        .any(|k| error.contains(k));
+    if unreachable {
+        format!(
+            "{machine} : rien n'a été inscrit. Cette console ({local_machine}) ne peut pas ouvrir de connexion SSH vers {machine} ({error}). Ouvrez la console Bridget sur une machine qui joint {machine} par SSH, ou sur {machine} elle-même (`bridget ui`), puis relancez la préparation."
+        )
+    } else {
+        format!("{machine} : rien n'a été inscrit. Préparation refusée sur la machine : {error}")
     }
-    if home_prefix.starts_with("/Users/") && !crate::accounts_connect::is_master_host(machine) {
-        return format!("{home_prefix}/.cache/bridget-core/worker-{machine}-agents.json");
-    }
-    format!("{home_prefix}/.config/bridget/agents.json")
 }
 
 pub(crate) async fn route_api_accounts_prepare_fleet(
@@ -3540,9 +3537,29 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
                 "{home_prefix}/.cache/bridget-core/provider-accounts/{full_slot}/{eng}"
             );
 
-            // 1. Préparer dans le registre du maître de fédération.
-            let create_on_master = master.is_master_host(machine);
-            let mut master_args = vec![
+            // 1. Préparer d'abord sur la machine cible, dans le registre que son worker lit
+            //    réellement (résolu sur place, jamais deviné) ; le dossier de profil y est
+            //    créé en 0700. Tant que cette étape échoue, rien n'est inscrit sur le maître :
+            //    aucun compte n'est annoncé disponible sans être utilisable.
+            let worker_args = vec![
+                "prepare-slot".to_string(),
+                "--slot".to_string(),
+                full_slot.clone(),
+                "--from".to_string(),
+                src.connection_id.clone(),
+                "--machine".to_string(),
+                machine.clone(),
+                "--profile-dir".to_string(),
+                profile_dir.clone(),
+                "--create-dir".to_string(),
+                "--worker-registry".to_string(),
+            ];
+            if let Err(we) = run_bridget_accounts_on_host(machine, &local_machine, &worker_args) {
+                errors.push(worker_prepare_error_hint(machine, &local_machine, &we));
+                continue;
+            }
+            // 2. Puis dans le registre du maître de fédération, qui route les missions.
+            let master_args = vec![
                 "prepare-slot".to_string(),
                 "--slot".to_string(),
                 full_slot.clone(),
@@ -3555,54 +3572,12 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
                 "--registry".to_string(),
                 master_registry_str.clone(),
             ];
-            if create_on_master {
-                master_args.push("--create-dir".to_string());
-            }
             match run_bridget_accounts_on_host(&master.host, &local_machine, &master_args) {
-                Ok(mres) => {
-                    // 2. Synchroniser aussi le registre `--registry-file` du worker de la machine
-                    //    cible (y compris sur le maître, dont le worker lit `~/.config/bridget/agents.json`
-                    //    et non `~/.cache/bridget-core/agents.json`).
-                    let worker_reg =
-                        worker_registry_path_for_machine(machine, &home_prefix, &src.registry_path);
-                    if worker_reg != master_registry_str {
-                        let worker_args = vec![
-                            "prepare-slot".to_string(),
-                            "--slot".to_string(),
-                            full_slot.clone(),
-                            "--from".to_string(),
-                            src.connection_id.clone(),
-                            "--machine".to_string(),
-                            machine.clone(),
-                            "--profile-dir".to_string(),
-                            profile_dir.clone(),
-                            "--create-dir".to_string(),
-                            "--registry".to_string(),
-                            worker_reg,
-                        ];
-                        if let Err(we) =
-                            run_bridget_accounts_on_host(machine, &local_machine, &worker_args)
-                        {
-                            let hint = if master.is_local
-                                && !master.is_master_host(machine)
-                                && (we.contains("Could not resolve hostname")
-                                    || we.contains("Connection refused")
-                                    || we.contains("timed out")
-                                    || we.contains("Permission denied"))
-                            {
-                                format!(
-                                    "{machine} : enregistré sur le maître {}, mais {} ne peut pas ouvrir de connexion SSH sortante vers {machine} ({we}). Ouvrez la console locale sur {machine} (`bridget ui`) pour finaliser et connecter ce compte.",
-                                    master.host, master.host
-                                )
-                            } else {
-                                format!("{machine} (worker) : {we}")
-                            };
-                            errors.push(hint);
-                        }
-                    }
-                    prepared.push(mres);
-                }
-                Err(me) => errors.push(format!("{machine} : {me}")),
+                Ok(mres) => prepared.push(mres),
+                Err(me) => errors.push(format!(
+                    "{machine} : préparé sur la machine, mais pas inscrit sur le maître {} ({me}). Relancez la préparation : elle reprend sans doublon.",
+                    master.host
+                )),
             }
         }
         Ok(json!({
