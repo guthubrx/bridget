@@ -710,9 +710,10 @@ fn run_ssh_script(ssh_host: &str, script: &str, stdin_payload: Option<&str>) -> 
             "-o",
             "ConnectTimeout=8",
             ssh_host,
-            "sh",
-            "-c",
-            script,
+            // SSH concatène ses arguments en une seule ligne que le shell distant
+            // re-découpe : sans guillemets, `sh -c set -eu ...` exécutait `set` seul
+            // (variables affichées) et le reste du script hors de `set -eu`.
+            &format!("sh -c {}", sh_q(script)),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
