@@ -910,6 +910,22 @@ Ne supprime rien hors de ta mission. \
 Toute erreur, refus ou comportement inattendu de Bridget elle-même (pas un bug du projet) : \
 signale-le en un message factuel au spécialiste de rôle mainteneur-bridget avec bridget_send.";
 
+/// Dépôt préparé par Bridget sur une autre machine : seul le commit de base y est
+/// transporté ; les références origin/* datent de la création de la copie.
+const PREPARED_REPOSITORY_NOTE: &str = "\n\nDépôt préparé par Bridget : seul ton commit de base est garanti ici. \
+Les branches origin/* (origin/main compris) sont figées à la création de cette copie et peuvent dater de plusieurs semaines : \
+ne les fusionne pas et ne les prends pas comme référence. Si la mission exige d'autres branches absentes, \
+écris BLOQUÉ avec les SHA manquants : le parent doit fournir un commit de base qui les contient ou une étape git_join.";
+
+fn prepared_repository_note(cwd: &Path) -> &'static str {
+    let path = cwd.to_string_lossy();
+    if path.contains("/.local/share/bridget-projects/") && !path.contains("/.bridget-commit-views/") {
+        PREPARED_REPOSITORY_NOTE
+    } else {
+        ""
+    }
+}
+
 impl DeferredNativeMissionContext {
     fn from_bootstrap(raw: &str, instance_id: &str, card: String) -> Option<Self> {
         let bootstrap: NativeMissionBootstrap = serde_json::from_str(raw).ok()?;
@@ -934,7 +950,14 @@ impl DeferredNativeMissionContext {
                 .unwrap_or_default();
             projected.body = format!(
                 "{}\n\n{MISSION_COMMON_RULES}\n\nMission Bridget :\n{}\n\nExécute la mission ci-dessus dans ce tour, dans les limites de ton mandat et de tes permissions, y compris la lecture seule. Une simple acceptation ou une promesse de travail ne constitue pas son résultat. Poursuis le travail autorisé ; si une décision ou un accès indispensable manque, rends le blocage précis et les éléments déjà produits. Réserve la réponse finale au résultat vérifié ou au blocage constaté, sans fabriquer de succès ni élargir tes droits.{}",
-                self.card, message.body, budget_note
+                self.card,
+                message.body,
+                format!(
+                    "{budget_note}{}",
+                    std::env::current_dir()
+                        .map(|cwd| prepared_repository_note(&cwd))
+                        .unwrap_or("")
+                )
             );
         }
         projected
