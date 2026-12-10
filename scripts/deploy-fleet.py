@@ -1251,9 +1251,12 @@ def main(argv: list[str] | None = None) -> int:
                         "-o",
                         "ConnectTimeout=5",
                         master_alias,
-                        "bash",
-                        "-lc",
-                        f'python3 "$HOME/10.Scripts/64.bridget/scripts/incident-registry.py" resolve-deployed --build-id {shlex.quote(deployed_build_id)}',
+                        # SSH recolle ses arguments avec des espaces : la commande doit
+                        # former un seul argument cité, sinon bash -lc ne reçoit que python3.
+                        "bash -lc "
+                        + shlex.quote(
+                            f'python3 "$HOME/10.Scripts/64.bridget/scripts/incident-registry.py" resolve-deployed --build-id {shlex.quote(deployed_build_id)}'
+                        ),
                     ],
                     capture_output=True,
                     text=True,
@@ -1262,8 +1265,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if res_inc.returncode == 0 and res_inc.stdout.strip():
                     report["resolved_incidents"] = json.loads(res_inc.stdout)
-            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-                pass
+                else:
+                    print(
+                        f"[deploy-fleet] clôture des incidents non confirmée (code {res_inc.returncode}) : "
+                        f"{(res_inc.stderr or res_inc.stdout).strip()[:200]}",
+                        file=sys.stderr,
+                    )
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+                print(f"[deploy-fleet] clôture des incidents non confirmée : {exc}", file=sys.stderr)
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
