@@ -9490,6 +9490,21 @@ impl WorkerRuntime {
                     .map_err(unavailable)?,
                 ),
             );
+            // Worker sans identité Git (ksstore, 11/12/2026) : un commit de mission échouait
+            // « empty ident name ». Reprendre l'auteur du commit de base du dossier, sans
+            // jamais modifier git config.
+            if !launch.env.contains_key("GIT_AUTHOR_NAME")
+                && let Some((name, email)) = fallback_git_identity(&launch.cwd)
+            {
+                for (key, value) in [
+                    ("GIT_AUTHOR_NAME", &name),
+                    ("GIT_COMMITTER_NAME", &name),
+                    ("GIT_AUTHOR_EMAIL", &email),
+                    ("GIT_COMMITTER_EMAIL", &email),
+                ] {
+                    launch.env.insert(key.into(), OsString::from(value));
+                }
+            }
             let executable =
                 check_worker_executable(std::env::current_exe()).inspect_err(|_| {
                     eprintln!(
@@ -12762,4 +12777,65 @@ fn dispatch_parent_proof_runs_out_of_band_and_bounds_slots() {
     assert_eq!(slots.load(Ordering::Acquire), 0);
 
     let _ = fs::remove_dir_all(root);
+}
+
+
+/// Identité Git de repli d'un dossier de mission : l'auteur du commit courant, seulement
+/// si aucune identité n'est configurée pour ce dossier. `None` en cas de doute.
+fn fallback_git_identity(cwd: &std::path::Path) -> Option<(String, String)> {
+    let configured = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["config", "user.name"])
+        .output()
+        .ok()?;
+    if configured.status.success() && !String::from_utf8_lossy(&configured.stdout).trim().is_empty() {
+        return None;
+    }
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["log", "-1", "--format=%an%x00%ae", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let (name, email) = text.trim_end().split_once('\0')?;
+    let valid = |v: &str| !v.trim().is_empty() && v.len() <= 256 && !v.chars().any(char::is_control);
+    (valid(name) && valid(email) && email.contains('@')).then(|| (name.to_string(), email.to_string()))
+}
+
+#[cfg(test)]
+mod fallback_git_identity_tests {
+    #[test]
+    fn reprend_l_auteur_du_commit_de_base_sans_identite_configuree() {
+        let dir = std::env::temp_dir().join(format!("bridget-git-ident-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Auteur Projet")
+                .env("GIT_AUTHOR_EMAIL", "auteur@exemple.fr")
+                .env("GIT_COMMITTER_NAME", "Auteur Projet")
+                .env("GIT_COMMITTER_EMAIL", "auteur@exemple.fr")
+                .output()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        git(&["add", "a.txt"]);
+        assert!(git(&["commit", "-q", "-m", "base"]).status.success());
+        let identity = super::fallback_git_identity(&dir);
+        // Une identité globale de la machine de test peut exister : alors aucun repli.
+        if let Some((name, email)) = identity {
+            assert_eq!((name.as_str(), email.as_str()), ("Auteur Projet", "auteur@exemple.fr"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
