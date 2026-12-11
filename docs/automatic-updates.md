@@ -20,7 +20,7 @@ Switching off stops future automatic work and attempts to abandon an uncommitted
 ## Mac and Linux
 
 The stable executable link is `~/.local/bin/bridget`. The embedded updater runs as a user service with Python3.9 or later: `bridget updates watch`. Its private `BRIDGET_HOME/update-host.json` contains `host` and `services`. Linux accepts the legacy roles core/mobile/worker and explicit Bridget unit names,
-such as bridget-worker-sysle2.service. macOS also accepts com.bridget.worker.monordinateur.
+such as bridget-worker-ksstore.service. macOS also accepts com.bridget.worker.monordinateur.
 No unrelated service name or command is accepted. Supervised services execute the stable link. Configuration contains no downloaded command.
 
 [Adapter contract details](adapters/t3.md#note-50).
@@ -134,7 +134,7 @@ service is installed or that the machine is offline.
 
 Configure each host once through the local CLI, using its existing Bridget units:
 
-    bridget updates setup --host sysle2 --service bridget-worker-sysle2.service
+    bridget updates setup --host ksstore --service bridget-worker-ksstore.service
     bridget updates setup --host ksstore --service bridget-worker-ksstore.service
 
 Run each command on the named host. This installs and starts only its user update
