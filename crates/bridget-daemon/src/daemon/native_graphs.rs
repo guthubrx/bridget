@@ -7682,6 +7682,27 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         .filter(|sha| is_valid_git_sha40(sha))
                         .or_else(|| extract_commit_from_factual_summary(&fs))
                         .map(str::to_owned);
+                    // Travail produit inconnu (rapport du dossier de travail indisponible) :
+                    // ne pas faire relire la base à la place du livrable.
+                    if producer_commit.is_none()
+                        && let Some(ws) = task.workspace.as_ref()
+                        && matches!(ws.strategy, crate::delegation::WorkspaceStrategy::Worktree)
+                        && ws.commit_count.is_none()
+                    {
+                        if let Some(iter_rec) = cs.iterations.last_mut() {
+                            iter_rec.finished_at = Some(now);
+                        }
+                        cs.phase = "done".into();
+                        cs.outcome = Some("failed".into());
+                        step.state = "failed".into();
+                        step.error = Some(format!(
+                            "producer_workspace_unknown: Bridget n'a pas pu lire le dossier de travail du producteur (tâche {task_id}) : son commit produit est inconnu, la vérification n'a donc pas été lancée sur une autre révision. Le travail est conservé dans {} (branche {}). Relisez la tête de cette branche puis faites vérifier ce commit exact (expected_base_commit), sous une nouvelle clé.",
+                            ws.path,
+                            ws.branch
+                        ));
+                        step.finished_at = Some(now);
+                        return (true, Vec::new());
+                    }
                     let excerpt = task
                         .result
                         .as_deref()
