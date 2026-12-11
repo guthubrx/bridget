@@ -75,6 +75,17 @@ pub(crate) fn take(
     Ok((notices, remaining))
 }
 
+/// Dépose un avis système (sans réveil) pour un agent ; montré une fois à sa
+/// prochaine réponse d'outil. Un même id n'est déposé qu'une fois.
+pub(crate) fn post(conn: &Connection, target: &str, id: &str, body: &str, now: i64) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO information_notices(target,id,sender,ts,body,shown_at) VALUES(?1,?2,'bridget',?3,?4,NULL)",
+        params![target, id, now, body],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

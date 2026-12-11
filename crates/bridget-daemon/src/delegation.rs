@@ -2790,7 +2790,8 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         }
         let (active, owner_active, mut retained) =
             admission_counts_for_owner_in(&tx, &receipt.owner)?;
-        if active >= MAX_ACTIVE_ADMISSIONS || owner_active >= MAX_ACTIVE_ADMISSIONS_PER_OWNER {
+        let (per_agent_cap, fleet_cap) = crate::instance_settings::mission_caps();
+        if active >= fleet_cap || owner_active >= per_agent_cap {
             return Err("task_limit".into());
         }
         if retained >= MAX_RETAINED_TASKS {

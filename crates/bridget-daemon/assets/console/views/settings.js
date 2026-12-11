@@ -572,6 +572,14 @@ export function renderSettingsView(ctx) {
           <div><div class="row-label">Marge minimale de quota pour maintenir l'affinité (%) ${renderInheritTag(settingsScope, sources, "cache_affinity_min_quota_pct")}</div><div class="row-sub">En dessous de ce seuil attesté, l'arbitre Zéro gâchis reprend la main pour éviter l'épuisement brutal.</div></div>
           <input id="optCacheMinPct" class="num-input-sm" type="number" min="1" max="95" value="${esc(eff.cache_affinity_min_quota_pct ?? 10)}" />
         </div>
+        ${settingsScope === "global" ? `<div class="setting-row">
+          <div><div class="row-label">Missions simultanées par agent</div><div class="row-sub">Au-delà, une nouvelle mission de cet agent est refusée ; dans un graphe, l'étape attend une place libre et l'agent est prévenu. 16 par défaut.</div></div>
+          <input id="optMaxMissionsAgent" class="num-input-sm" type="number" min="1" max="64" value="${esc(inst.max_active_missions_per_agent ?? 16)}" />
+        </div>
+        <div class="setting-row">
+          <div><div class="row-label">Missions simultanées sur toute la flotte</div><div class="row-sub">Plafond commun à tous les agents et toutes les machines. 128 par défaut.</div></div>
+          <input id="optMaxMissionsFleet" class="num-input-sm" type="number" min="8" max="512" value="${esc(inst.max_active_missions_fleet ?? 128)}" />
+        </div>` : ""}
       </div>
       <div class="settings-foot"><button class="btn primary" type="button" id="saveQuotasCacheBtn">Enregistrer quotas &amp; cache</button></div>
     </section>`;
@@ -1097,6 +1105,12 @@ export function renderSettingsView(ctx) {
       put("default_pre_verify_class", preVal, globalResolved.default_pre_verify_class || null);
       put("cache_affinity_ttl_secs", ttl, Number(globalResolved.cache_affinity_ttl_secs ?? 300));
       put("cache_affinity_min_quota_pct", minPct, Number(globalResolved.cache_affinity_min_quota_pct ?? 10));
+      if (!projKey) {
+        const agentCap = document.getElementById("optMaxMissionsAgent");
+        const fleetCap = document.getElementById("optMaxMissionsFleet");
+        if (agentCap) patch.max_active_missions_per_agent = Number(agentCap.value || 16);
+        if (fleetCap) patch.max_active_missions_fleet = Number(fleetCap.value || 128);
+      }
       onSaveInstanceSettings({ section: "quotas_cache", scope: settingsScope, patch });
     };
   }

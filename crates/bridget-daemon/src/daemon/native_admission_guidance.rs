@@ -1,6 +1,20 @@
 use super::*;
 
 pub(super) fn refusal(code: &str) -> Option<Value> {
+    if code == "task_limit" {
+        // Plafonds réglables (console Bridget, onglet Quotas & cache) : citer les valeurs en vigueur.
+        let (per_agent, fleet) = crate::instance_settings::mission_caps();
+        let message = format!(
+            "Plafond de missions atteint : vous avez déjà {per_agent} missions actives en même temps (plafond par agent), ou la flotte en compte {fleet} (plafond global). Bridget n'a pas lancé cette mission."
+        );
+        let recovery = format!(
+            "Attendez qu'une de vos missions se termine, ou annulez avec bridget_task_cancel une mission devenue inutile, puis rejouez la même demande (même request_id). Dans un graphe, l'étape attend seule qu'une place se libère, sans action de votre part. Ce plafond ({per_agent} par agent, {fleet} pour la flotte) se règle dans la console Bridget, onglet Quotas & cache ; demandez à l'utilisateur s'il faut le relever."
+        );
+        return Some(json!({"status":"refused","code":code,
+            "message":format!("{message} Ce refus concerne cette demande ; les autres travaux autorisés suivent leur propre état."),
+            "detail":{"message":message,"recovery":recovery,"field":Value::Null,
+            "human_action":"Si plus de missions simultanées sont nécessaires, demander à l'utilisateur de relever le plafond dans la console Bridget (onglet Quotas & cache)."}}));
+    }
     if let Some(encoded) = code.strip_prefix("admission_cancelled:") {
         let workspace: Value = serde_json::from_str(encoded).ok()?;
         if !workspace["path"].is_string() || !workspace["branch"].is_string() {

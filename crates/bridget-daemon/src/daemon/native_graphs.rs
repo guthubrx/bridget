@@ -4586,6 +4586,9 @@ fn apply_admission_response_locked(
                         graph.budget_usage.frontier_rounds_used =
                             graph.budget_usage.frontier_rounds_used.saturating_sub(1);
                     }
+                    if graph.steps[idx].start_capacity_waits == 0 {
+                        notify_capacity_wait(st, &graph.owner, &graph.graph_id, step_id, "étape", now);
+                    }
                     let step = &mut graph.steps[idx];
                     let waits = step.start_capacity_waits;
                     step.delegation.request_id =
@@ -7603,6 +7606,19 @@ const MAX_VERIFIER_START_RETRIES: u8 = 2;
 /// Attentes d'une place libre pour le vérificateur : environ 4 h au total, dans la
 /// limite du budget de durée du graphe.
 const MAX_VERIFIER_CAPACITY_WAITS: u16 = 48;
+
+/// Prévient l'agent propriétaire du graphe qu'une étape attend une place libre
+/// (plafond de missions atteint), une seule fois par étape et par rôle.
+fn notify_capacity_wait(st: &DaemonState, owner: &str, graph_id: &str, step_id: &str, what: &str, now: i64) {
+    let (per_agent, fleet) = crate::instance_settings::mission_caps();
+    let body = format!(
+        "Bridget : plafond de missions atteint ({per_agent} missions actives par agent, ou {fleet} sur la flotte). La {what} « {step_id} » du graphe {graph_id} attend qu'une place se libère ; nouvel essai dans 30 s, puis jusqu'à 5 min d'intervalle, pendant 4 h au plus. Rien à faire : le travail déjà produit est conservé. Pour aller plus vite, terminez ou annulez une mission devenue inutile. Ce plafond se règle dans la console Bridget, onglet Quotas & cache."
+    );
+    let id = format!("capacity-wait:{graph_id}:{step_id}:{what}");
+    if let Err(error) = crate::information_notices::post(st.store.connection(), owner, &id, &body, now) {
+        warn!("avis de plafond non déposé : {error}");
+    }
+}
 
 /// Clé de requête d'une nouvelle tentative après une attente de place : retire le
 /// suffixe de l'attente précédente, ajoute `-w<n>`, reste dans 128 octets.
@@ -11534,6 +11550,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     {
                                         // Plafond de missions actives : le travail produit est
                                         // conservé, le vérificateur attend une place libre.
+                                        if current.steps[pos].convergence_state.as_ref().is_some_and(|cs| cs.verifier_capacity_waits == 0) {
+                                            notify_capacity_wait(&st, &current.owner, &current.graph_id, &step_id, "vérification de l'étape", now);
+                                        }
                                         if let Some(cs) =
                                             current.steps[pos].convergence_state.as_mut()
                                         {
