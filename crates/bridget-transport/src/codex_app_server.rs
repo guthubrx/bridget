@@ -191,7 +191,7 @@ struct Observations {
     consumed_steers_by_turn: HashMap<(String, String), HashSet<String>>,
     /// Tours dont une demande d'autorisation a reçu `cancel` (refus sans
     /// variante `decline`) : leur fin `interrupted` vient de Bridget.
-    permission_cancelled_turns: HashSet<String>,
+    permission_cancelled_turns: HashMap<String, Option<String>>,
 }
 
 // Les deltas restent provisoires : seul le worker atteste leur présence au terminal.
@@ -225,7 +225,7 @@ enum CodexActKind {
     File,
     // Idem pour `item/plan/delta` — producteur présent, zéro émission mesurée.
     Plan,
-    Approval,
+    Approval { cancelled: bool },
 }
 
 impl CodexActKind {
@@ -234,7 +234,7 @@ impl CodexActKind {
             Self::Command => crate::JournalUpdateKind::Command,
             Self::File => crate::JournalUpdateKind::File,
             Self::Plan => crate::JournalUpdateKind::Plan,
-            Self::Approval => crate::JournalUpdateKind::Approval,
+            Self::Approval { .. } => crate::JournalUpdateKind::Approval,
         }
     }
 
@@ -2333,7 +2333,7 @@ fn record_active_act(
     kind: CodexActKind,
     text: &str,
     detail: Option<&str>,
-) {
+) -> Option<String> {
     let message_id = active_detail
         .lock()
         .recover_poison()
@@ -2348,6 +2348,15 @@ fn record_active_act(
         if let Some(detail) = detail {
             payload.insert("detail".to_string(), Value::String(detail.to_string()));
         }
+        // Le repère est indépendant du texte et des identifiants du fournisseur.
+        let reference = (matches!(kind, CodexActKind::Approval { cancelled: true })
+            && detail == Some(COMMAND_EXECUTION_APPROVAL_METHOD)
+            && value.pointer("/params/command").and_then(Value::as_str)
+                .is_some_and(|command| !command.trim().is_empty()))
+        .then(|| uuid::Uuid::new_v4().simple().to_string());
+        if let Some(key) = &reference {
+            payload.insert("approval_ref".into(), json!(key));
+        }
         record_or_terminal(
             journal,
             observations,
@@ -2355,7 +2364,9 @@ fn record_active_act(
             Some(&message_id),
             Value::Object(payload),
         );
+        return reference;
     }
+    None
 }
 
 /// SPEC-088 : retient, par item de commande, la première ligne de sortie qui
@@ -4470,16 +4481,21 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                     );
                 }
                 Some(method) if is_approval_request(method) => {
-                    record_active_act(
+                    let response = approval_response(&value, &permissions);
+                    let cancelled = response.as_ref().is_some_and(|(_, p)| p["decision"] == "cancel");
+                    let reference = record_active_act(
                         &journal,
                         &observations,
                         &active_detail,
                         &value,
-                        CodexActKind::Approval,
+                        CodexActKind::Approval { cancelled },
                         approval_text(&value, method),
                         Some(method),
                     );
-                    if let Some((reply, payload)) = approval_response(&value, &permissions) {
+                    if let Some((reply, mut payload)) = response {
+                        if let Some(key) = &reference {
+                            payload["approval_ref"] = json!(key);
+                        }
                         let message_id = queue
                             .0
                             .lock()
@@ -4487,7 +4503,7 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                             .active
                             .as_ref()
                             .map(|active| active.message_id.clone());
-                        if payload.get("decision").and_then(Value::as_str) == Some("cancel")
+                        if cancelled
                             && let Some(turn_id) =
                                 value.pointer("/params/turnId").and_then(Value::as_str)
                         {
@@ -4496,7 +4512,7 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                                 .lock()
                                 .recover_poison()
                                 .permission_cancelled_turns
-                                .insert(turn_id.to_string());
+                                .insert(turn_id.to_string(), reference);
                         }
                         record_or_terminal(
                             &journal,
@@ -4604,9 +4620,11 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                         let mut observed = observations.0.lock().recover_poison();
                         let permission_cancelled =
                             observed.permission_cancelled_turns.remove(turn_id);
-                        let terminal = if permission_cancelled && status == "interrupted" {
+                        let terminal = if let Some(reference) = permission_cancelled
+                            && status == "interrupted"
+                        {
                             ManagedTerminal::Failed {
-                                detail: PERMISSION_CANCELLED_TURN_DETAIL.to_string(),
+                                detail: permission_cancelled_detail(reference.as_deref()),
                             }
                         } else {
                             codex_turn_terminal(&value, status)
@@ -4877,16 +4895,28 @@ fn codex_model_not_found217(value: &Value) -> bool {
         && error.pointer("/error/code").and_then(Value::as_str) == Some("model_not_found")
 }
 
-/// Cause d'un tour arrêté par Bridget après un refus d'autorisation.
-/// Le texte de la commande reste dans le journal de la tâche, jamais ici.
-const PERMISSION_CANCELLED_TURN_DETAIL: &str = "permission_refused_turn_stopped : une commande \
-de la mission a demandé une autorisation (item/commandExecution/requestApproval). Le profil de \
-l'agent refuse les autorisations (permissions=deny) et Codex ne proposait pas de refus limité à \
-cette commande : Bridget a donc arrêté le tour entier. Portée : cette tâche seulement ; les \
-autres travaux continuent. Les fichiers déjà écrits par l'agent restent dans son dossier de \
-travail. Action : lire la dernière commande du journal de la tâche (bridget_journal), puis \
-confier une nouvelle mission qui évite cette commande, ou l'admettre avec child_requests=forward \
-pour soumettre la demande au parent. Ne pas relancer la même mission à l'identique.";
+/// Le journal du propriétaire peut survivre à la session. Ne jamais recopier
+/// la commande, le motif libre ou une identité fournisseur dans l'erreur.
+fn permission_cancelled_detail(reference: Option<&str>) -> String {
+    let lookup = match reference {
+        Some(key) => format!(
+            "Commande (item/commandExecution/requestApproval). Cherchez approval_ref={key} \
+             dans le journal conservé de cette tâche, puis lisez sur place payload.text \
+             dans l’entrée approval associée à la décision cancel."
+        ),
+        None => "Aucune commande identifiée avec certitude. Ne déduisez pas la commande \
+                 refusée de la dernière commande du journal.".to_string(),
+    };
+    format!(
+        "permission_refused_turn_stopped : le profil a refusé une autorisation sans option \
+         de refus limité. Seul ce tour a été arrêté. Vérifiez les travaux conservés avant \
+         toute suite. {lookup} Depuis le contexte propriétaire autorisé : bridget lineage \
+         inspect --json --t3-thread FIL --project-root PROJET --action journal --task TACHE \
+         (pages suivantes avec --after-seq et la valeur next_seq). Si le journal est absent, \
+         incomplet ou inaccessible, demandez au propriétaire de vérifier la trace sur la \
+         machine d’exécution. Ne relancez pas la tâche et ne modifiez pas les droits pour ce diagnostic."
+    )
+}
 
 fn codex_turn_terminal(value: &Value, status: &str) -> ManagedTerminal {
     match status {
