@@ -2628,7 +2628,7 @@ fn execute_with_proof(
         return Err(ClientError::InvalidParams(
             "Une vue de commit exige bridget_auto_delegate, posture=discovery et expected_base_commit avec le SHA exact. Cet appel n'a pas été envoyé. Conservez la clé et vérifiez toute tâche ou reçu antérieur avant de modifier les paramètres ; aucun remplacement d'issue inconnue.".into()));
     }
-    let request = match name {
+    let mut request = match name {
         "bridget_specialists" => NativeDelegationRequest::Specialists {
             request: serde_json::from_value(args.clone()).map_err(|_| {
                 ClientError::InvalidParams(specialists_invalid_params_guidance(args))
@@ -2982,6 +2982,18 @@ fn execute_with_proof(
         },
         _ => unreachable!(),
     };
+    // Worktree sans base_ref mais avec un commit attendu : partir de ce commit, comme
+    // les graphes, au lieu de résoudre HEAD puis refuser expected_base_commit_mismatch
+    // (inc-20261211-a4e51a89).
+    if let NativeDelegationRequest::AutoDelegateV2(auto) = &mut request
+        && let Some(WorkspaceRequest::Worktree { base_ref, .. }) = &mut auto.workspace
+        && base_ref.is_none()
+        && let Some(sha) = auto.expected_base_commit.as_deref()
+        && sha.len() == 40
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        *base_ref = Some(sha.to_string());
+    }
     if let NativeDelegationRequest::RepairWorkspace { repair, .. } = &request {
         repair.validate().map_err(|_|ClientError::InvalidParams(
             "Réparation : request_id non vide, chemin absolu et SHA complet de 40 caractères requis.".into()))?;
