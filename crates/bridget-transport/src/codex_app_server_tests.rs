@@ -1840,6 +1840,7 @@ fn refus_cancel_d_une_autorisation_nomme_la_cause_du_tour_arrete() {
         false,
     )
     .expect("session native");
+    transport.activate_journal(&root, "codex-native", None).unwrap();
     transport
         .deliver(&message("cancel-only"))
         .expect("livraison");
@@ -1855,6 +1856,15 @@ fn refus_cancel_d_une_autorisation_nomme_la_cause_du_tour_arrete() {
             });
         thread::sleep(Duration::from_millis(10));
     }
+    transport.stop();
+    let path = fs::read_dir(root.join("codex-native")).unwrap().next().unwrap().unwrap().path();
+    let events = crate::journal::valid_events(&path);
+    let approval = events.iter().find(|e| e["payload"]["kind"] == "approval").unwrap();
+    let refusal = events.iter().find(|e| e["event"] == "permission" && e["payload"]["decision"] == "cancel").unwrap();
+    assert_eq!(approval["payload"]["text"], "rm -rf /tmp/essai");
+    let reference = approval["payload"]["approval_ref"].as_str().expect("repère après arrêt");
+    assert!(!reference.is_empty());
+    assert_eq!(refusal["payload"]["approval_ref"], reference);
     let trace = fs::read_to_string(&trace).expect("trace");
     assert!(
         trace.contains(r#""decision":"cancel""#),
@@ -1866,7 +1876,11 @@ fn refus_cancel_d_une_autorisation_nomme_la_cause_du_tour_arrete() {
                 detail.starts_with("permission_refused_turn_stopped"),
                 "{detail}"
             );
-            assert!(detail.contains("child_requests=forward"), "{detail}");
+            assert!(detail.len() <= 1024);
+            assert!(detail.contains(reference), "{detail}");
+            assert!(detail.contains("lineage inspect --json"), "{detail}");
+            assert!(!detail.contains("bridget_journal"));
+            assert!(!detail.contains("child_requests=forward"));
             assert!(
                 !detail.contains("rm -rf"),
                 "la commande reste au journal : {detail}"
@@ -1874,6 +1888,15 @@ fn refus_cancel_d_une_autorisation_nomme_la_cause_du_tour_arrete() {
         }
         other => panic!("cause du refus perdue : {other:?}"),
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn refusal_without_command_has_no_invented_reference() {
+    let detail = permission_cancelled_detail(None);
+    assert!(detail.contains("Aucune commande identifiée"));
+    assert!(!detail.contains("approval_ref"));
+    assert!(!detail.contains("bridget_journal"));
 }
 
 fn assert_provider_projection_redacts(variant: &str, label: &str, sentinel: &str) {
