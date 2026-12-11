@@ -3899,6 +3899,8 @@ pub(super) fn handle_submit(
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 }
             })
             .collect();
@@ -4565,6 +4567,32 @@ fn apply_admission_response_locked(
                         st,
                         now,
                     );
+                    return;
+                }
+                if code == "task_limit"
+                    && graph.steps[idx].start_capacity_waits < MAX_VERIFIER_CAPACITY_WAITS
+                {
+                    // Plafond de missions actives : l'étape attend une place libre au
+                    // lieu de faire échouer le graphe. Nouvelle clé à chaque essai ;
+                    // la ronde comptée au lancement est rendue au budget.
+                    let frontier = step_is_frontier_launch(
+                        graph.steps[idx].model_tier,
+                        0,
+                        &graph.steps[idx].delegation,
+                    );
+                    graph.budget_usage.total_rounds_used =
+                        graph.budget_usage.total_rounds_used.saturating_sub(1);
+                    if frontier {
+                        graph.budget_usage.frontier_rounds_used =
+                            graph.budget_usage.frontier_rounds_used.saturating_sub(1);
+                    }
+                    let step = &mut graph.steps[idx];
+                    let waits = step.start_capacity_waits;
+                    step.delegation.request_id =
+                        capacity_wait_request_id(&step.delegation.request_id, waits, waits + 1);
+                    step.start_capacity_waits = waits + 1;
+                    step.start_not_before = Some(now.saturating_add(verifier_capacity_wait_secs(waits)));
+                    step.state = "waiting_dependencies".into();
                     return;
                 }
                 graph.steps[idx].state = "failed".into();
@@ -7576,6 +7604,23 @@ const MAX_VERIFIER_START_RETRIES: u8 = 2;
 /// limite du budget de durée du graphe.
 const MAX_VERIFIER_CAPACITY_WAITS: u16 = 48;
 
+/// Clé de requête d'une nouvelle tentative après une attente de place : retire le
+/// suffixe de l'attente précédente, ajoute `-w<n>`, reste dans 128 octets.
+fn capacity_wait_request_id(current: &str, previous_waits: u16, waits: u16) -> String {
+    let previous = format!("-w{previous_waits}");
+    let base = if previous_waits > 0 && current.ends_with(&previous) {
+        &current[..current.len() - previous.len()]
+    } else {
+        current
+    };
+    let suffix = format!("-w{waits}");
+    let mut base: String = base.to_string();
+    while base.len() + suffix.len() > 128 {
+        base.pop();
+    }
+    format!("{base}{suffix}")
+}
+
 /// Délai avant de retenter le vérificateur après un plafond de missions actives.
 fn verifier_capacity_wait_secs(waits: u16) -> i64 {
     match waits {
@@ -9420,6 +9465,15 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 }
                 let ready_ids = ready_waiting_steps(&graph);
                 for step_id in ready_ids {
+                    if graph
+                        .steps
+                        .iter()
+                        .find(|s| s.step_id == step_id)
+                        .and_then(|s| s.start_not_before)
+                        .is_some_and(|after| now < after)
+                    {
+                        continue;
+                    }
                     let launch_key = format!("{}:{}:start:1", graph.graph_id, step_id);
                     if !st.graph_launching_steps.insert(launch_key.clone()) {
                         continue;
@@ -12729,6 +12783,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 })
                 .collect(),
             attested_permissions: None,
@@ -12846,6 +12902,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(1),
                     finished_at: Some(2),
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 NativeGraphStepRecord {
                     step_id: "B".into(),
@@ -12878,6 +12936,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 NativeGraphStepRecord {
                     step_id: "C".into(),
@@ -12910,6 +12970,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 NativeGraphStepRecord {
                     step_id: "X".into(),
@@ -12942,6 +13004,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(1),
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
             ],
             attested_permissions: None,
@@ -13229,6 +13293,8 @@ mod tests {
             factual_summary: Some(json!({"commit": "a".repeat(40), "files_changed": 2})),
             started_at: Some(10),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
 
         // 1) Nominal 2 tours : tour 1 revise -> tour 2 approve -> completed + task_id producteur.
@@ -13458,6 +13524,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(1),
                     finished_at: Some(5),
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 {
                     let mut b = mk_step(3, true);
@@ -13496,6 +13564,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
             ],
             canonical: vec![1],
@@ -13637,6 +13707,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(10),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
 
         // 1) Porte déterministe : échec tour 1 (0 appel vérificateur) -> reprise -> réussite tour 2 -> pending_verify.
@@ -13915,6 +13987,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(1),
                     finished_at: Some(5),
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 NativeGraphStepRecord {
                     step_id: "B_repli".into(),
@@ -13947,6 +14021,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 NativeGraphStepRecord {
                     step_id: "C_post_repli".into(),
@@ -13979,6 +14055,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
             ],
             canonical: vec![1],
@@ -14112,6 +14190,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(10),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
         let mut verify_ro = sample_auto("Vérifier sécurité et tests unitaires");
         verify_ro.posture = Some(SpawnPosture::Discovery);
@@ -14203,6 +14283,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
             ],
             attested_permissions: None,
@@ -14432,6 +14514,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(10),
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 NativeGraphStepRecord {
                     step_id: "reduce_step".into(),
@@ -14464,6 +14548,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
             ],
             attested_permissions: None,
@@ -14651,6 +14737,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(10),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
         // Plafond atteint au palier 0 -> déclenche escalade Best-of-N (3 candidats).
         apply_verifier_verdict(
@@ -14947,6 +15035,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(now + 1),
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 NativeGraphStepRecord {
                     step_id: "plan_b".into(),
@@ -14979,6 +15069,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
             ],
             attested_permissions: None,
@@ -15577,6 +15669,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(100),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
         apply_gate_result(
             &mut step,
@@ -15735,6 +15829,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(100),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
 
         // L'itération précédente a échoué à la porte (ex. binaire ignoré par Git absent) :
@@ -16012,6 +16108,8 @@ mod tests {
             factual_summary: Some(serde_json::json!({"git": {"head_commit": commit_a}})),
             started_at: Some(1),
             finished_at: Some(2),
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
         let mut rec_b = rec_a.clone();
         rec_b.step_id = "vague3b".into();
@@ -16256,6 +16354,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(100),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
 
         let run1_out = format!(
@@ -16551,6 +16651,8 @@ mod tests {
             task_id: Some("cb192ea4".into()),
             started_at: Some(100),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
             error: None,
             error_detail: None,
             result_excerpt: None,
@@ -16831,6 +16933,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 NativeGraphStepRecord {
                     step_id: "done_root".into(),
@@ -16863,6 +16967,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(1),
                     finished_at: Some(2),
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 // Étape dépendante figée en `launching` après redémarrage pendant `StepStart`.
                 NativeGraphStepRecord {
@@ -16896,6 +17002,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 // Étape réellement en cours de lancement dans ce processus (clé présente en RAM).
                 NativeGraphStepRecord {
@@ -16929,6 +17037,8 @@ mod tests {
                     factual_summary: None,
                     started_at: None,
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
             ],
             attested_permissions: None,
@@ -17042,6 +17152,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(100),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
 
         let transient_out = || crate::deterministic_gate::GateExecOutput {
@@ -17237,6 +17349,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(10),
                     finished_at: Some(20),
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 }],
                 attested_permissions: None,
                 parent_thread: None,
@@ -17320,6 +17434,8 @@ mod tests {
                 factual_summary: None,
                 started_at: Some(10),
                 finished_at: (state != "running").then_some(20),
+                start_capacity_waits: 0,
+                start_not_before: None,
             }],
             attested_permissions: None,
             parent_thread: None,
@@ -17569,6 +17685,8 @@ mod tests {
                 task_id: ptid.map(str::to_string),
                 started_at: Some(100),
                 finished_at: None,
+                start_capacity_waits: 0,
+                start_not_before: None,
                 result_excerpt: None,
                 factual_summary: None,
                 error: None,
@@ -17669,6 +17787,8 @@ mod tests {
                     task_id: Some("task-simple".into()),
                     started_at: Some(100),
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                     result_excerpt: None,
                     factual_summary: None,
                     error: None,
@@ -17844,6 +17964,8 @@ mod tests {
                 task_id: ptid.map(str::to_string),
                 started_at: Some(100),
                 finished_at: None,
+                start_capacity_waits: 0,
+                start_not_before: None,
                 result_excerpt: None,
                 factual_summary: None,
                 error: None,
@@ -17920,6 +18042,8 @@ mod tests {
             task_id: Some(tid.into()),
             started_at: Some(100),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
             result_excerpt: None,
             factual_summary: None,
             error: None,
@@ -18108,6 +18232,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(100),
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
                 NativeGraphStepRecord {
                     step_id: "s2".into(),
@@ -18140,6 +18266,8 @@ mod tests {
                     factual_summary: None,
                     started_at: Some(105),
                     finished_at: None,
+                    start_capacity_waits: 0,
+                    start_not_before: None,
                 },
             ],
             blackboard: Default::default(),
@@ -18343,6 +18471,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(now - 60),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
             convergence: Some(GraphConvergenceLoop {
                 verify: verify_del,
                 max_iterations: 3,
@@ -18563,6 +18693,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(now - 200),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
             convergence: Some(GraphConvergenceLoop {
                 max_iterations: 3,
                 verify: verify_del,
@@ -18768,6 +18900,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(now - 200),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
             convergence: Some(GraphConvergenceLoop {
                 max_iterations: 3,
                 verify: verify_del,
@@ -19403,6 +19537,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(now - 7200),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
             convergence: Some(GraphConvergenceLoop {
                 max_iterations: 3,
                 verify: verify_del,
@@ -19635,6 +19771,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(1_796_722_645),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
         let mut d = sample_auto("Lot");
         d.engine = Some("codex".into());
@@ -19741,6 +19879,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(1_796_722_645),
             finished_at: None,
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
         let mut failed_task = crate::delegation::lineage_test_task(
             "d0eb5ab7",
@@ -20059,6 +20199,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(100),
             finished_at: Some(200),
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
 
         let s1 = make_step("v1_2_60fps_ultrawide", Some(t1.task_id.clone()));
@@ -20486,6 +20628,8 @@ mod tests {
             factual_summary: None,
             started_at: Some(100),
             finished_at: Some(200),
+            start_capacity_waits: 0,
+            start_not_before: None,
         };
         let steps = vec![parent_step];
 
@@ -20685,6 +20829,16 @@ mod verify_admission_hint_tests {
 #[cfg(test)]
 mod verifier_capacity_wait_tests {
     use super::{MAX_VERIFIER_CAPACITY_WAITS, verifier_capacity_wait_secs};
+
+    #[test]
+    fn cle_de_nouvelle_tentative_apres_attente_de_place() {
+        use super::capacity_wait_request_id;
+        assert_eq!(capacity_wait_request_id("g:etape:i1:produce", 0, 1), "g:etape:i1:produce-w1");
+        assert_eq!(capacity_wait_request_id("g:etape:i1:produce-w1", 1, 2), "g:etape:i1:produce-w2");
+        let long = "x".repeat(128);
+        let next = capacity_wait_request_id(&long, 0, 1);
+        assert!(next.len() <= 128 && next.ends_with("-w1"));
+    }
 
     #[test]
     fn plafond_de_missions_attend_une_place_environ_quatre_heures() {
