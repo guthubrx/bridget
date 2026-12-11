@@ -44,6 +44,8 @@ const PROJECT_UNKNOWN_NOTE: &str = "Avertissement seulement, pas un refus : Brid
 /// Message ordinaire vers son propre enfant en pleine mission : remis à la fin du tour.
 pub(crate) const QUEUED_UNTIL_TURN_END_MODE: &str = "queued_until_turn_end";
 const QUEUED_UNTIL_TURN_END_REASON: &str = "Votre enfant est en pleine mission : ce message ordinaire (intent=queue) ne sera lu qu'à la fin de son tour en cours, qui peut durer longtemps. S'il doit agir maintenant (arrêt, changement de cap), renvoyez-le avec intent=steer : Codex le lit aussitôt, Claude à la fin de l'outil en cours.";
+/// Refus passagers juste après une mise à jour de Bridget (reconnexion des liens).
+const RECONNECTION_HINT: &str = "Si Bridget vient d'être mise à jour, les liens des agents se rétablissent en quelques secondes à quelques minutes : réessayez dans 30 s avant de conclure à une panne (même id et issued_at pour un rejeu).";
 pub(crate) const STEER_IN_TURN_MODE: &str = "steer_in_turn_or_next_turn";
 const STEER_IN_TURN_REASON: &str = "Claude lit la consigne à la fin de l'outil en cours et l'intègre au tour actif ; si aucun tour n'est actif, elle ouvre le tour suivant dans la même session. La mission continue, sans perte de contexte ni de worktree.";
 const MAX_IN_FLIGHT_TOOL_CALLS: usize = 8;
@@ -1820,8 +1822,18 @@ fn execute_send(
             "issued_at": issued_at,
             "reason": format!("{DIAGNOSTIC_ACCUSE_PERDU} — {REJEU_A_L_IDENTIQUE} ({message})")
         })),
+        Err(ToolError::Technical {
+            code: "identity_unavailable",
+            message,
+        }) => Err(ToolError::Technical {
+            code: "identity_unavailable",
+            message: format!("{message} {RECONNECTION_HINT}"),
+        }),
         Err(error) => Err(error),
     }?;
+    if result["status"] == "unknown_recipient" {
+        result["reconnection_hint"] = json!(RECONNECTION_HINT);
+    }
     // Aussi sur accusé perdu : intention demandée, jamais effet promis.
     if reply {
         result["reply_timeout_secs"] = json!(reply_timeout.unwrap_or(60));

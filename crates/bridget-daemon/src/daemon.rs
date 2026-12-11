@@ -12904,12 +12904,15 @@ fn prepare_dispatch(
         // réponse d'outil. Aucune remise ni réveil (inc. 11/12/2026).
         RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(_))
             if store_only
-                && st
+                && (st
                     .delegation_store
                     .for_child(&routing_to)
                     .ok()
                     .flatten()
-                    .is_some_and(|task| !task.terminal()) =>
+                    .is_some_and(|task| !task.terminal())
+                    // Agent connu sans route active (reconnexion après une livraison,
+                    // fil T3 en veille) : l'avis attend sa prochaine réponse d'outil.
+                    || st.presences.values().any(|presence| presence.name == routing_to)) =>
         {
             String::new()
         }
