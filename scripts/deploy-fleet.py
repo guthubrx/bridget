@@ -555,6 +555,27 @@ def verify_services(expected_bin):
     return verified
 
 
+# Restaurer uniquement la surveillance qui était active en cas de refus.
+import atexit
+switched = False
+if os_name == "Linux":
+    watcher_running = run_cmd(["systemctl", "--user", "is-active", "bridget-updates.service"]).returncode == 0
+else:
+    watcher_running = run_cmd(["launchctl", "print", f"gui/{{uid_num}}/com.bridget.updates"]).returncode == 0
+
+
+@atexit.register
+def restore_watcher():
+    if switched or not watcher_running:
+        return
+    if os_name == "Linux":
+        cmd = ["systemctl", "--user", "start", "bridget-updates.service"]
+    else:
+        cmd = ["launchctl", "bootstrap", f"gui/{{uid_num}}", str(home / "Library/LaunchAgents/com.bridget.updates.plist")]
+    if run_cmd(cmd, timeout=15).returncode:
+        print("UPDATER_RESTORE_FAILED", file=sys.stderr)
+
+
 # 1. Arreter l'updater local avant de prendre le verrou exclusif.
 if os_name == "Linux":
     run_cmd(["systemctl", "--user", "stop", "bridget-updates.service"], timeout=15)
@@ -579,9 +600,9 @@ with os.fdopen(lock_fd, "r+") as lf:
     # 3. Drainage borne via le Gate natif (`bridget updates prepare <token>`) si disponible.
     gate_token = str(uuid.uuid4())
     gate_acquired = False
-    if is_master and drain_timeout > 0 and link_path.exists():
+    gate_reason = "unavailable"
+    if is_master and link_path.exists():
         drain_deadline = time.monotonic() + drain_timeout
-        gate_reason = "unavailable"
         while True:
             prep = run_cmd([str(link_path), "updates", "prepare", gate_token], timeout=8)
             raw = (prep.stdout or prep.stderr or "").strip()
@@ -600,6 +621,9 @@ with os.fdopen(lock_fd, "r+") as lf:
                 continue
             break
         print(f"GATE:{{gate_reason}}")
+    if is_master and not gate_acquired:
+        print(f"Activation différée sur cet hôte ({{gate_reason}}). Vérifiez bridget updates status et les missions avant de reprendre.", file=sys.stderr)
+        sys.exit(25)
 
     # 3b. Ne jamais redémarrer un worker pendant le démarrage d'une mission : le canal
     # d'état du lanceur appartient au worker qui l'a créé. Un redémarrage à ce moment
@@ -638,6 +662,8 @@ with os.fdopen(lock_fd, "r+") as lf:
     state_backed_up = False
     bak_path = Path(str(state_path) + ".bak")
     try:
+        if start_wait_reason.startswith("timeout:"):
+            raise RuntimeError("Démarrage de mission non confirmé sur cet hôte. Vérifiez le worker avant de reprendre la maintenance.")
         data = {{}}
         if state_path.exists():
             data = json.loads(state_path.read_text(encoding="utf-8"))

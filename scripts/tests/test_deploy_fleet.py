@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests unitaires pour scripts/deploy-fleet.py (sans SSH ni modification d'hôte)."""
 import importlib.util
+import os
+import subprocess
 import json
 from pathlib import Path
 import tempfile
@@ -103,6 +105,37 @@ class DeployFleetTests(unittest.TestCase):
                 preserve_existing_rollback=False,
                 is_master=False,
             )
+
+    def test_master_refusal_preserves_link_and_restores_watcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bindir = home / ".local/bin"
+            bindir.mkdir(parents=True)
+            link = bindir / "bridget"
+            old = home / "old"
+            old.write_text("""#!/bin/sh
+echo '{"status":"refused","code":"update_missions_active_or_unconfirmed"}'
+exit 1
+""")
+            old.chmod(0o700)
+            link.symlink_to(old)
+            systemctl = bindir / "systemctl"
+            systemctl.write_text('#!/bin/sh\necho "$@" >> "$HOME/calls"\n')
+            systemctl.chmod(0o700)
+            script = deploy_fleet.build_activation_script(
+                os_name="Linux", remote_bin=str(home / "new"), previous_bin=str(old),
+                services=["bridget-core.service"], rollback_target=None,
+                preserve_existing_rollback=False, is_master=True, drain_timeout_secs=0,
+            )
+            result = subprocess.run(["sh"], input=script, text=True, capture_output=True,
+                                    env=dict(os.environ, HOME=tmp, PATH=str(bindir) + ":" + os.environ["PATH"]))
+            self.assertEqual(result.returncode, 25, result.stderr)
+            self.assertIn("update_missions_active_or_unconfirmed", result.stderr)
+            self.assertEqual(link.resolve(), old.resolve())
+            self.assertFalse((home / ".cache/bridget-core/update-host-state.json").exists())
+            calls = (home / "calls").read_text()
+            self.assertIn("start bridget-updates.service", calls)
+            self.assertNotIn("restart bridget-core", calls)
 
     def test_activation_script_darwin_app_bundle_swaps_and_verifies(self):
         script = deploy_fleet.build_activation_script(
