@@ -49,6 +49,43 @@ def words(text):
     return set(re.findall(r"\w{5,}", text.lower()))
 
 
+def first_attempt(steps, tasks):
+    """Séparer le résultat du premier tour de l'issue finale, hors annulations."""
+    labels = {"approve": "accord", "revise": "correction", "escalate": "escalade",
+              "gate_failed": "controle_en_echec", "gate_unavailable": "controle_indisponible",
+              "unparseable": "verdict_illisible"}
+    counts = collections.Counter()
+    recovered = collections.Counter()
+    absent = collections.Counter()
+    for _, cs in steps:
+        if cs["outcome"] == "cancelled":
+            continue
+        first = cs["iterations"][0]
+        verdict = first.get("verdict")
+        category = labels.get(verdict, "autre" if verdict else "sans_verdict")
+        counts[category] += 1
+        if cs["outcome"] == "approved":
+            recovered[category] += 1
+        if not verdict:
+            producer = tasks.get(first.get("producer_task_id"))
+            if not producer:
+                absent["production_non_documentee"] += 1
+            elif producer["state"] == "failed":
+                absent["production_en_echec"] += 1
+            elif producer["state"] == "result_available":
+                absent["resultat_avec_relecteur" if first.get("verifier_task_id")
+                       else "resultat_sans_relecteur_identifie"] += 1
+            else:
+                absent["autre_etat"] += 1
+    n = sum(counts.values())
+    return {
+        "etapes_hors_annulations": n,
+        "accord_immediat_pct": round(100 * counts["accord"] / n, 1) if n else None,
+        "par_issue": {k: {"etapes": counts[k], "approbations_finales": recovered[k]} for k in sorted(counts)},
+        "detail_sans_verdict": dict(absent),
+    }
+
+
 def measure(db, start, end):
     usage = collections.defaultdict(float)
     unpriced = set()
@@ -68,7 +105,7 @@ def measure(db, start, end):
         req = p.get("request") or {}
         child = p.get("child")
         tasks[tid] = dict(cost=usage.get(child) if child and child not in unpriced else None,
-                          model=p.get("model") or req.get("model") or "")
+                          state=p.get("state"), model=p.get("model") or req.get("model") or "")
     total = sum(t["cost"] for t in tasks.values() if t["cost"] is not None)
     steps = []
     for (payload,) in db.execute("SELECT payload FROM native_delegation_graphs WHERE created_at>=? AND created_at<?", (start, end)):
@@ -128,6 +165,7 @@ def measure(db, start, end):
         "depense_usd": round(total, 2) if complete else None,
         "part_classe_S_pct": round(100 * by_class["S"] / total, 1) if complete and total else None,
         "etapes_relues": n,
+        "premier_passage": first_attempt(steps, tasks),
         "approbation_pct": round(100 * len(approved) / max(n, 1), 1),
         "cout_etapes_refusees_usd": round(refused_cost, 2) if step_complete else None,
         "cout_etapes_refusees_pct_depense": round(100 * refused_cost / total, 1) if complete and step_complete and total else None,
@@ -159,6 +197,14 @@ def main():
         return
     base = json.loads(a.compare.read_text())
     print(f"Comparaison : {base['fenetre']['jours']} j (point de départ) contre {m['fenetre']['jours']} j (maintenant)")
+    if "premier_passage" in base:
+        for report in (base, m):
+            first = report["premier_passage"]
+            print("  Premier passage hors annulations sur", first["etapes_hors_annulations"], "étapes")
+            for label, row in first["par_issue"].items():
+                print(f"    {label.replace('_', ' ')} : {row['etapes']}, dont {row['approbations_finales']} approuvées au final")
+            for label, count in first["detail_sans_verdict"].items():
+                print(f"      Sans verdict, {label.replace('_', ' ')} : {count}")
     comparable = all(x.get("couverture_couts", {}).get("comparaison_possible") for x in (base, m))
     if not comparable:
         print("Comparaison des coûts suspendue. La couverture est incomplète ou inconnue.")

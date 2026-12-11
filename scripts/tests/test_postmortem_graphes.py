@@ -45,3 +45,15 @@ class CoverageTests(unittest.TestCase):
             self.assertFalse(m["couverture_couts"]["comparaison_possible"])
             self.assertIsNone(m["depense_usd"])
             self.assertIsNone(m["cout_par_etape_approuvee_usd"])
+
+    def test_first_pass_separates_revision_failure_and_purged_producer(self):
+        def step(verdict, outcome, producer="p"):
+            return {}, {"outcome": outcome, "iterations": [{"verdict": verdict, "producer_task_id": producer}]}
+
+        steps = [step("approve", "approved"), step("revise", "approved"),
+                 step(None, "failed"), step(None, "failed", "purged"), step(None, "cancelled")]
+        first = post.first_attempt(steps, {"p": {"state": "failed"}})
+        self.assertEqual(first["accord_immediat_pct"], 25)
+        self.assertEqual(first["par_issue"]["correction"]["approbations_finales"], 1)
+        self.assertEqual(first["detail_sans_verdict"], {"production_en_echec": 1, "production_non_documentee": 1})
+        self.assertIsNone(post.first_attempt([], {})["accord_immediat_pct"])
