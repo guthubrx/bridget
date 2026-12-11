@@ -3576,8 +3576,9 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         let mut out = Vec::new();
         for row in rows {
             let raw = row.map_err(|e| e.to_string())?;
-            if let Ok(record) = serde_json::from_str::<NativeGraphRecord>(&raw) {
-                out.push(record);
+            match serde_json::from_str::<NativeGraphRecord>(&raw) {
+                Ok(record) => out.push(record),
+                Err(_) => log::debug!("Suivi des graphes : un enregistrement illisible ignoré"),
             }
         }
         Ok(out)
@@ -4108,10 +4109,12 @@ pub struct NativeGraphStepRecord {
     pub started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
-    /// Attentes d'une place libre (plafond de missions actives) avant le lancement
-    /// de l'étape ; chaque attente change la clé de requête de l'étape.
+    /// Total des attentes avant lancement, utilisé pour la génération de la clé.
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub start_capacity_waits: u16,
+    /// Dont attentes de reconnexion. Les anciens reçus ne distinguaient pas les motifs.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub start_worker_waits: u16,
     /// Pas de nouvel essai de lancement avant cet horodatage UNIX.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_not_before: Option<i64>,

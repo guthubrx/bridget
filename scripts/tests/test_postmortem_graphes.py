@@ -1,0 +1,47 @@
+import importlib.util
+import json
+from pathlib import Path
+import sqlite3
+import unittest
+
+spec = importlib.util.spec_from_file_location("postmortem", Path(__file__).parents[1] / "postmortem-graphes.py")
+post = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(post)
+
+
+class CoverageTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE usage_samples(agent,input_tokens,output_tokens,cache_creation_input_tokens,
+                                        cache_read_input_tokens,model,observed_at);
+            CREATE TABLE native_delegations(task_id,payload);
+            CREATE TABLE native_delegation_graphs(created_at,payload);
+            INSERT INTO usage_samples VALUES('agent',1000000,0,0,0,'astra',2);
+        """)
+        task = {"created_at": 1, "child": "agent", "model": "astra"}
+        self.db.execute("INSERT INTO native_delegations VALUES('p',?)", (json.dumps(task),))
+        step = {"convergence": True, "convergence_state": {
+            "outcome": "approved", "iterations": [{"producer_task_id": "p", "verdict": "approve"}]}}
+        self.db.execute("INSERT INTO native_delegation_graphs VALUES(1,?)", (json.dumps({"steps": [step]}),))
+
+    def test_complete(self):
+        m = post.measure(self.db, 0, 3)
+        self.assertTrue(m["couverture_couts"]["comparaison_possible"])
+        self.assertEqual(m["cout_par_etape_approuvee_usd"], 5)
+
+    def test_purged(self):
+        self.db.execute("DELETE FROM native_delegations")
+        m = post.measure(self.db, 0, 3)
+        self.assertEqual(m["couverture_couts"]["references_absentes"], 1)
+        self.assertIsNone(m["cout_par_etape_approuvee_usd"])
+        self.assertEqual(m["approbation_pct"], 100)
+
+    def test_missing_sample_or_unknown_price(self):
+        self.db.execute("UPDATE usage_samples SET model='inconnu'")
+        for end in (2, 3):
+            m = post.measure(self.db, 0, end)
+            self.assertFalse(m["couverture_couts"]["comparaison_possible"])
+            self.assertIsNone(m["depense_usd"])
+            self.assertIsNone(m["cout_par_etape_approuvee_usd"])

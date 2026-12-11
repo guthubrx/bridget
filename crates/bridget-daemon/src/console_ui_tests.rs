@@ -1443,6 +1443,9 @@ async fn spec412_modele_b_backend_features_and_routes() {
         last_verdict: None,
         updated_at: now,
     };
+    let empty = crate::usage_quotas::compute_headroom_verdict(&[], &policy, now);
+    assert_eq!(empty.verdict, "unknown");
+    assert!(!empty.can_run_heavy_batch);
     let verdict = crate::usage_quotas::compute_headroom_verdict(&[sub], &policy, now);
     assert_eq!(verdict.verdict, "go");
     assert!(verdict.can_run_heavy_batch);

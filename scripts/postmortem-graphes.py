@@ -30,7 +30,7 @@ def price(model, i, o, cw, cr):
     for keys, r in RATES:
         if t & set(keys):
             return (i * r[0] + o * r[1] + cw * r[2] + cr * r[3]) / 1e6
-    return 0.0
+    return None
 
 
 def fam(model):
@@ -51,19 +51,25 @@ def words(text):
 
 def measure(db, start, end):
     usage = collections.defaultdict(float)
+    unpriced = set()
     for a, i, o, cw, cr, m in db.execute(
             "SELECT agent,input_tokens,output_tokens,cache_creation_input_tokens,cache_read_input_tokens,model "
             "FROM usage_samples WHERE observed_at>=? AND observed_at<?", (start, end)):
-        usage[a] += price(m, i or 0, o or 0, cw or 0, cr or 0)
+        amount = price(m, i or 0, o or 0, cw or 0, cr or 0)
+        if amount is None or all(x is None for x in (i, o, cw, cr)):
+            unpriced.add(a)
+        else:
+            usage[a] += amount
     tasks = {}
     for tid, payload in db.execute("SELECT task_id,payload FROM native_delegations"):
         p = json.loads(payload)
         if not (start <= (p.get("created_at") or 0) < end):
             continue
         req = p.get("request") or {}
-        tasks[tid] = dict(cost=usage.get(p.get("child") or "", 0.0), state=p.get("state"),
-                          model=p.get("model") or req.get("model") or "", task=req.get("task") or "")
-    total = sum(t["cost"] for t in tasks.values())
+        child = p.get("child")
+        tasks[tid] = dict(cost=usage.get(child) if child and child not in unpriced else None,
+                          model=p.get("model") or req.get("model") or "")
+    total = sum(t["cost"] for t in tasks.values() if t["cost"] is not None)
     steps = []
     for (payload,) in db.execute("SELECT payload FROM native_delegation_graphs WHERE created_at>=? AND created_at<?", (start, end)):
         for s in json.loads(payload).get("steps") or []:
@@ -71,16 +77,22 @@ def measure(db, start, end):
             if s.get("convergence") and cs.get("iterations") and cs.get("outcome") not in (None, "running"):
                 steps.append((s, cs))
 
-    def step_cost(cs):
-        ids = {i.get("producer_task_id") for i in cs["iterations"]} | {i.get("verifier_task_id") for i in cs["iterations"]}
-        return sum(tasks.get(x, {}).get("cost", 0.0) for x in ids if x)
+    def references(cs):
+        return {it[key] for it in cs["iterations"]
+                for key in ("producer_task_id", "verifier_task_id") if it.get(key)}
 
     approved = [x for x in steps if x[1].get("outcome") == "approved"]
-    refused_cost = sum(step_cost(cs) for s, cs in steps if cs.get("outcome") != "approved")
+    ids = {tid for _, cs in steps for tid in references(cs)}
+    refused_ids = {tid for _, cs in steps if cs.get("outcome") != "approved" for tid in references(cs)}
+    measured = {tid: t["cost"] for tid, t in tasks.items() if t["cost"] is not None}
+    missing = len(ids - tasks.keys())
+    complete = bool(tasks) and not missing and len(measured) == len(tasks)
+    step_complete = bool(ids) and ids <= measured.keys()
+    refused_cost = sum(measured[x] for x in refused_ids) if step_complete else None
     first_pass = collections.defaultdict(lambda: [0, 0])
     new_pts = old_pts = 0
     env_gate = need_steps = need_ok = 0
-    for s, cs in steps:
+    for _, cs in steps:
         its = cs["iterations"]
         v0 = its[0].get("verdict")
         if v0 in ("approve", "revise"):
@@ -101,18 +113,25 @@ def measure(db, start, end):
             need_ok += cs.get("outcome") == "approved"
     by_class = collections.defaultdict(float)
     for t in tasks.values():
-        by_class[cls(t["model"])] += t["cost"]
+        if t["cost"] is not None:
+            by_class[cls(t["model"])] += t["cost"]
     n = len(steps)
     return {
         "fenetre": {"debut": start, "fin": end, "jours": round((end - start) / 86400, 1)},
         "missions": len(tasks),
-        "depense_usd": round(total, 2),
-        "part_classe_S_pct": round(100 * by_class["S"] / max(total, 1e-9), 1),
+        "couverture_couts": {
+            "references": len(ids), "references_absentes": missing,
+            "references_mesurees": len(ids & measured.keys()),
+            "missions_sans_mesure_ou_tarif": len(tasks) - len(measured),
+            "comparaison_possible": complete and step_complete,
+        },
+        "depense_usd": round(total, 2) if complete else None,
+        "part_classe_S_pct": round(100 * by_class["S"] / total, 1) if complete and total else None,
         "etapes_relues": n,
         "approbation_pct": round(100 * len(approved) / max(n, 1), 1),
-        "cout_etapes_refusees_usd": round(refused_cost, 2),
-        "cout_etapes_refusees_pct_depense": round(100 * refused_cost / max(total, 1e-9), 1),
-        "cout_par_etape_approuvee_usd": round(sum(step_cost(cs) for _, cs in steps) / max(len(approved), 1), 2),
+        "cout_etapes_refusees_usd": round(refused_cost, 2) if step_complete else None,
+        "cout_etapes_refusees_pct_depense": round(100 * refused_cost / total, 1) if complete and step_complete and total else None,
+        "cout_par_etape_approuvee_usd": round(sum(measured[x] for x in ids) / len(approved), 2) if step_complete and approved else None,
         "points_nouveaux_dernier_renvoi_pct": round(100 * new_pts / max(new_pts + old_pts, 1), 1),
         "etapes_porte_environnement": env_gate,
         "approbation_exigence_navigateur_pct": round(100 * need_ok / max(need_steps, 1), 1),
@@ -131,6 +150,8 @@ def main():
     end = int(time.mktime(time.strptime(a.before, "%Y-%m-%d"))) if a.before else int(time.time())
     db = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
     m = measure(db, end - int(a.days * 86400), end)
+    if not m["couverture_couts"]["comparaison_possible"]:
+        print("Coûts incomplets. Vérifiez la présence des missions, des mesures et des tarifs.", file=sys.stderr)
     if a.save:
         a.save.write_text(json.dumps(m, ensure_ascii=False, indent=1) + "\n")
     if not a.compare:
@@ -138,9 +159,14 @@ def main():
         return
     base = json.loads(a.compare.read_text())
     print(f"Comparaison : {base['fenetre']['jours']} j (point de départ) contre {m['fenetre']['jours']} j (maintenant)")
+    comparable = all(x.get("couverture_couts", {}).get("comparaison_possible") for x in (base, m))
+    if not comparable:
+        print("Comparaison des coûts suspendue. La couverture est incomplète ou inconnue.")
     for key in ("approbation_pct", "cout_etapes_refusees_pct_depense", "cout_par_etape_approuvee_usd",
                 "points_nouveaux_dernier_renvoi_pct", "part_classe_S_pct", "etapes_porte_environnement",
                 "approbation_exigence_navigateur_pct", "etapes_relues", "depense_usd"):
+        if not comparable and key.startswith(("cout_", "part_classe_", "depense_")):
+            continue
         print(f"  {key:40} {base.get(key)!s:>10}  ->  {m.get(key)!s:>10}")
     print("  approbation 1er passage par relecteur :", base.get("approbation_1er_passage_par_relecteur"),
           "->", m.get("approbation_1er_passage_par_relecteur"))
