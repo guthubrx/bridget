@@ -2348,7 +2348,8 @@ impl WorkerStore {
                     let status = std::process::Command::new("git")
                         .arg("-C")
                         .arg(&worktree_path)
-                        .args(["status", "--porcelain=v1", "--untracked-files=normal"])
+                        .args(["status", "--porcelain=v1", "--untracked-files=normal", "--", "."])
+                        .args(crate::disk_maintenance::BUILD_OUTPUT_EXCLUDES)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::null())
@@ -12277,6 +12278,9 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
     let committed_sha = git(&wt_clean, &["rev-parse", "HEAD"]);
     fs::create_dir_all(wt_clean.join("target")).unwrap();
     fs::write(wt_clean.join("target/artifact.bin"), vec![0u8; 4096]).unwrap();
+    // Sortie de compilation non ignoree : ne doit pas faire passer le worktree pour sale.
+    fs::create_dir_all(wt_clean.join("target-banc")).unwrap();
+    fs::write(wt_clean.join("target-banc/artifact.bin"), vec![0u8; 4096]).unwrap();
 
     // Worktree dirty avec fichier non commite -> doit rester intact.
     fs::write(wt_dirty.join("uncommitted.txt"), "ne pas perdre\n").unwrap();

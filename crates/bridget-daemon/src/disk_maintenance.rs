@@ -19,6 +19,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CONFIG_FILE_NAME: &str = "disk-maintenance.json";
 pub const STATE_FILE_NAME: &str = "disk-maintenance-state.json";
+/// Sorties de compilation recréables, même non ignorées par le dépôt (ex. `target-banc/`) :
+/// elles ne rendent pas un worktree « sale » et n'entrent jamais dans une sauvegarde Git.
+pub(crate) const BUILD_OUTPUT_EXCLUDES: [&str; 6] = [
+    ":(exclude,glob)target*/**",
+    ":(exclude,glob)**/target*/**",
+    ":(exclude,glob)node_modules/**",
+    ":(exclude,glob)**/node_modules/**",
+    ":(exclude,glob)build/**",
+    ":(exclude,glob)**/build/**",
+];
 const WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 const FEDERATION_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const FEDERATION_LOG_KEEP_TAIL_BYTES: u64 = 256 * 1024;
@@ -626,6 +636,7 @@ pub(crate) fn salvage_dirty_worktree_to_git(
             .arg(worktree_path)
             .args(args)
             .env("GIT_INDEX_FILE", &tmp_idx)
+            .env("LC_ALL", "C")
             .env("GIT_AUTHOR_NAME", "Bridget Salvage")
             .env("GIT_AUTHOR_EMAIL", "salvage@localhost")
             .env("GIT_COMMITTER_NAME", "Bridget Salvage")
@@ -635,7 +646,13 @@ pub(crate) fn salvage_dirty_worktree_to_git(
             .stderr(Stdio::piped())
             .output()
             .map_err(|e| format!("salvage_git_spawn: {e}"))?;
-        if !out.status.success() {
+        // `git add` sort en 1 quand une exclusion de sortie de compilation couvre un chemin
+        // deja ignore (ex. `target/`) ; l'index temporaire est pourtant ecrit, sans ce chemin.
+        let only_ignored_notice = args.contains(&"add")
+            && out.status.code() == Some(1)
+            && String::from_utf8_lossy(&out.stderr)
+                .starts_with("The following paths are ignored by one of your .gitignore files:");
+        if !out.status.success() && !only_ignored_notice {
             return Err(format!(
                 "salvage_git_failed({:?}): {}",
                 args,
@@ -647,7 +664,9 @@ pub(crate) fn salvage_dirty_worktree_to_git(
 
     let result = (|| -> Result<String, String> {
         run_with_idx(&["read-tree", &head_sha])?;
-        run_with_idx(&["add", "-A"])?;
+        let mut add_args = vec!["-c", "advice.addIgnoredFile=false", "add", "-A", "--", "."];
+        add_args.extend(BUILD_OUTPUT_EXCLUDES);
+        run_with_idx(&add_args)?;
         let tree_sha = run_with_idx(&["write-tree"])?;
         let msg = format!("bridget-salvage: {clean_id}");
         let commit_sha =
@@ -870,6 +889,8 @@ mod tests {
         fs::write(wt.join("new_draft.txt"), "brouillon precieux\n").unwrap();
         fs::create_dir_all(wt.join("target")).unwrap();
         fs::write(wt.join("target/heavy.bin"), vec![0u8; 4096]).unwrap();
+        fs::create_dir_all(wt.join("target-banc/release")).unwrap();
+        fs::write(wt.join("target-banc/release/heavy.bin"), vec![0u8; 4096]).unwrap();
 
         let salvage_sha = salvage_dirty_worktree_to_git(&repo, &wt, "dirty999").unwrap();
         assert_eq!(git(&repo, &["rev-parse", "main"]), main_before);
@@ -893,6 +914,14 @@ mod tests {
             .status()
             .unwrap();
         assert!(!ignored_check.success());
+        // Une sortie de compilation non ignoree (target-banc/) reste hors de la sauvegarde.
+        let banc_check = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["cat-file", "-e", "refs/bridget-salvage/dirty999:target-banc/release/heavy.bin"])
+            .status()
+            .unwrap();
+        assert!(!banc_check.success());
 
         // Expiration apres 31 jours -> la reference de sauvetage est purgee proprement.
         let now = now_unix();
