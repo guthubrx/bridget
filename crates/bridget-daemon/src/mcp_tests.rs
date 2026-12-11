@@ -7648,7 +7648,9 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
         assert!(tool["inputSchema"].get("$ref").is_none());
     }
     assert!(
-        total_bytes <= 6_500,
+        // Garde-fou interne (la contrainte Antigravity constatée est par outil) ;
+        // 7 000 depuis l'ajout de bridget_ledger (11/12), relecture des échanges.
+        total_bytes <= 7_000,
         "budget compact depasse ({total_bytes} octets)"
     );
     let auto = compact

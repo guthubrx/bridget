@@ -3277,7 +3277,12 @@ const COMPACT_MCP_TOOLS: &[&str] = &[
     "bridget_usage",
     "bridget_read_commit_file",
     "bridget_read_artifact",
+    "bridget_ledger",
 ];
+
+// Champs compacts de la relecture des échanges (6 sur 16, budget ACP commun) :
+// les autres filtres restent acceptés côté serveur.
+const COMPACT_LEDGER_FIELDS: &[&str] = &["action", "query", "cursor", "id", "target", "limit"];
 
 // Antigravity ACP retire silencieusement tout outil MCP dont le schéma compact
 // atteint la falaise observée (~540-545 octets ou 13 propriétés : constat du
@@ -3362,6 +3367,9 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
         }
         "bridget_journal" => {
             "Extrait du journal (tail, from_seq, query).".to_owned()
+        }
+        "bridget_ledger" => {
+            "Relire ses échanges (recent, search+query, read+id+target).".to_owned()
         }
         "bridget_task_wait" => {
             "Attendre la fin d'une ou plusieurs tâches natives (task_ids), sans polling ni annulation sur timeout."
@@ -3484,6 +3492,12 @@ pub(crate) fn compact_discovery_tools(catalogue: Vec<Value>) -> Vec<Value> {
                     }
                 } else if name == "bridget_delegate" {
                     for &field in COMPACT_DELEGATE_FIELDS {
+                        if let Some(val) = src_props.get(field) {
+                            insert_prop(&mut props, field, val);
+                        }
+                    }
+                } else if name == "bridget_ledger" {
+                    for &field in COMPACT_LEDGER_FIELDS {
                         if let Some(val) = src_props.get(field) {
                             insert_prop(&mut props, field, val);
                         }
