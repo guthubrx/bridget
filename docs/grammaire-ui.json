@@ -21,7 +21,8 @@
     ".swatch-grid",
     ".icon-picker-grid",
     ".theme-group",
-    ".wf-node"
+    ".wf-node",
+    ".ik-pastille"
   ],
   "actionsUniques": [
     "Enregistrer",
