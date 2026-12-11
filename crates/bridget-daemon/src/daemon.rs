@@ -2251,7 +2251,12 @@ fn handle_wake_request(
                         crate::store::StoreError::Invariant("schedule_limit") => "schedule_limit",
                         _ => "storage_unavailable",
                     })?;
-                Ok(serde_json::json!({"status":"scheduled","schedule":schedule}))
+                let mut scheduled = serde_json::json!({"status":"scheduled","schedule":schedule});
+                if schedule.owner_native.is_some() {
+                    // Cycle de vie souvent mal compris (inc-20261211-7319c06d).
+                    scheduled["lifecycle"] = serde_json::json!("Ce rappel est rattaché à votre mission en cours : Bridget l'annule automatiquement à la fin de cette mission ou de sa ronde. Pour un rappel qui doit survivre à la mission, demandez à votre parent de le programmer.");
+                }
+                Ok(scheduled)
             }
             WakeAction::List {} | WakeAction::AdminList {} => {
                 let st = state.lock().recover_poison();
