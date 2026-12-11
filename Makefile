@@ -30,7 +30,7 @@ test-fiabilite:
 	unset BRIDGET_SOCKET; \
 	export TMPDIR=$$(cd "$$root" && pwd -P); \
 	export BRIDGET_HOME="$$TMPDIR/home"; mkdir "$$BRIDGET_HOME"; \
-	python3 scripts/build.py cargo --local test -p bridget-daemon --lib --locked --features test-support -- daemon::native_graphs:: console_ui::tests
+	python3 scripts/build.py cargo --local test -p bridget-daemon --lib --locked --features test-support -- daemon::native_graphs:: console_ui::tests convergence_metrics::tests automanaged::tests
 
 fmt:
 	cargo fmt --all

@@ -84,6 +84,8 @@ pub(crate) struct AutomanagedState {
     pub last_cli_check_at: Option<i64>,
     pub last_model_sync_at: Option<i64>,
     #[serde(default)]
+    pub last_model_success_at: Option<i64>,
+    #[serde(default)]
     pub cli_results: Vec<CliUpdateOutcome>,
     #[serde(default)]
     pub model_results: Vec<RegistryModelSyncOutcome>,
@@ -1441,6 +1443,11 @@ pub(crate) fn execute_sync(
             state.missing_model_strikes = strikes;
         }
         state.last_model_sync_at = Some(now);
+        if !dry_run && !state.model_results.is_empty()
+            && state.model_results.iter().all(|r| matches!(r.status.as_str(), "updated" | "up_to_date"))
+        {
+            state.last_model_success_at = Some(now_secs());
+        }
         if let Some(failed) = state.model_results.iter().find(|r| {
             !matches!(r.status.as_str(), "updated" | "up_to_date" | "dry_run")
         }) {
@@ -1523,6 +1530,11 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
         println!("Dernier passage : unix {ts}");
     } else {
         println!("Dernier passage : jamais execute");
+    }
+    if let Some(ts) = st.last_model_success_at {
+        println!("Dernière synchronisation réussie des modèles il y a {} min", now_secs().saturating_sub(ts) / 60);
+    } else {
+        println!("Aucune synchronisation réussie des modèles attestée");
     }
     for cli in &st.cli_results {
         println!(

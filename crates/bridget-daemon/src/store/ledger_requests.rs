@@ -410,8 +410,17 @@ impl Store {
         task_agents: &[(String, Option<String>)],
         since_ts: i64,
     ) -> Result<bridget_transport::protocol::UsageTokens, StoreError> {
+        self.task_usage_coverage(task_agents, since_ts).map(|(tokens, _)| tokens)
+    }
+
+    pub fn task_usage_coverage(
+        &self,
+        task_agents: &[(String, Option<String>)],
+        since_ts: i64,
+    ) -> Result<(bridget_transport::protocol::UsageTokens, usize), StoreError> {
+        let entries = self.usage_map_for_agents(task_agents, since_ts)?;
         let mut totals = bridget_transport::protocol::UsageTokens::default();
-        for entry in self.usage_map_for_agents(task_agents, since_ts)?.values() {
+        for entry in entries.values() {
             totals.input_tokens = totals.input_tokens.saturating_add(entry.input_tokens);
             totals.output_tokens = totals.output_tokens.saturating_add(entry.output_tokens);
             totals.cache_creation_input_tokens = totals
@@ -421,7 +430,7 @@ impl Store {
                 .cache_read_input_tokens
                 .saturating_add(entry.cache_read_input_tokens);
         }
-        Ok(totals)
+        Ok((totals, entries.len()))
     }
 
     pub fn create_request(

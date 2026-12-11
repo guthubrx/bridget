@@ -58,6 +58,8 @@ pub(crate) use lineage::delegation_lineage_tests::task as lineage_test_task;
 pub(crate) use lineage::{MAX_RETAINED_TASKS, ProjectionMutation};
 
 pub(crate) struct DelegationStore {
+    pub(crate) graph_cycle_at: std::cell::Cell<Option<i64>>,
+    pub(crate) unreadable_graphs: std::cell::Cell<usize>,
     conn: Connection,
     changes: std::cell::RefCell<std::collections::BTreeMap<String, ProjectionMutation>>,
     notify: std::sync::mpsc::SyncSender<()>,
@@ -1584,6 +1586,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS native_delegation_graphs_owner_request
 ON native_delegation_graphs(owner, request_id);
 CREATE INDEX IF NOT EXISTS native_delegation_graphs_state
 ON native_delegation_graphs(state, updated_at);
+CREATE INDEX IF NOT EXISTS native_graph_pending
+ON native_delegation_graphs(created_at, graph_id)
+WHERE state='running' OR CASE WHEN json_valid(payload) THEN json_extract(payload,'$.notice_sent')=0 ELSE 1 END;
 CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
   task_id TEXT PRIMARY KEY,
   graph_id TEXT NOT NULL,
@@ -1643,6 +1648,8 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         tx.commit()?;
         let (notify, receiver) = std::sync::mpsc::sync_channel(1);
         let store = Self {
+            graph_cycle_at: Default::default(),
+            unreadable_graphs: Default::default(),
             conn,
             changes: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             notify,
@@ -2997,8 +3004,9 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT verifier_engine, verifier_model, outcome='approved' AND iterations_used=1
-                 FROM convergence_metrics_raw WHERE finished_at >= ?1 AND verifier_model <> ''",
+                "SELECT COALESCE(first_verifier_engine,''), first_verifier_model, first_approved
+                 FROM convergence_metrics_raw WHERE finished_at >= ?1
+                 AND first_verifier_model <> '' AND first_approved IS NOT NULL",
             )
             .map_err(|error| error.to_string())?;
         let rows = stmt
@@ -3566,7 +3574,7 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             .conn
             .prepare(
                 "SELECT payload FROM native_delegation_graphs
-                 WHERE state='running' OR json_extract(payload,'$.notice_sent')=0
+                 WHERE state='running' OR CASE WHEN json_valid(payload) THEN json_extract(payload,'$.notice_sent')=0 ELSE 1 END
                  ORDER BY created_at ASC, graph_id ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -3574,12 +3582,16 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
+        let mut skipped = 0;
         for row in rows {
             let raw = row.map_err(|e| e.to_string())?;
             match serde_json::from_str::<NativeGraphRecord>(&raw) {
                 Ok(record) => out.push(record),
-                Err(_) => log::debug!("Suivi des graphes : un enregistrement illisible ignoré"),
+                Err(_) => skipped += 1,
             }
+        }
+        if self.unreadable_graphs.replace(skipped) != skipped && skipped != 0 {
+            log::warn!("Suivi des graphes : {skipped} enregistrements illisibles ignorés");
         }
         Ok(out)
     }

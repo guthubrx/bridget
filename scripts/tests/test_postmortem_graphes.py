@@ -31,6 +31,19 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(m["couverture_couts"]["comparaison_possible"])
         self.assertEqual(m["cout_par_etape_approuvee_usd"], 5)
 
+    def test_archive_unique_only_and_no_duplicate(self):
+        self.db.executescript("""
+            CREATE TABLE usage_attribution(task_id,agent_id,task_state,first_seen_at);
+            INSERT INTO usage_attribution VALUES('p','agent','result_available',1);
+        """)
+        self.assertEqual(post.measure(self.db, 0, 3)["missions_retrouvees_apres_purge"], 0)
+        self.db.execute("DELETE FROM native_delegations")
+        m = post.measure(self.db, 0, 3)
+        self.assertEqual(m["missions_retrouvees_apres_purge"], 1)
+        self.assertEqual(m["cout_par_etape_approuvee_usd"], 5)
+        self.db.execute("INSERT INTO usage_attribution VALUES('p','second','failed',1)")
+        self.assertIsNone(post.measure(self.db, 0, 3)["cout_par_etape_approuvee_usd"])
+
     def test_purged(self):
         self.db.execute("DELETE FROM native_delegations")
         m = post.measure(self.db, 0, 3)
