@@ -4107,6 +4107,13 @@ pub struct NativeGraphStepRecord {
     pub started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    /// Attentes d'une place libre (plafond de missions actives) avant le lancement
+    /// de l'étape ; chaque attente change la clé de requête de l'étape.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub start_capacity_waits: u16,
+    /// Pas de nouvel essai de lancement avant cet horodatage UNIX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_not_before: Option<i64>,
 }
 
 /// Reçu durable de passation automatique en fin de graphe vers un spécialiste persistant.
