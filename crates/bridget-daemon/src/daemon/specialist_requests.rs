@@ -239,8 +239,8 @@ pub(super) fn failure(code: &str) -> Value {
         ),
         "role_scope_denied" => (
             code,
-            "Utiliser le périmètre déjà autorisé du projet et de la source.",
-            "Demander l'extension ciblée du mandat si ce projet doit être inclus.",
+            "Projet hors de votre périmètre. project_id attend l'identifiant de projet de Bridget (une valeur de caller_projects, souvent auto-…), pas un nom de feuille de route ou de Kairn : relancez sans project_id pour utiliser le projet de votre session, ou avec une valeur de caller_projects.",
+            "Si ce projet doit vraiment être inclus, demander l'extension ciblée du mandat.",
         ),
         "envelope_mismatch" => (
             code,
