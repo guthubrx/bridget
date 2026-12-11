@@ -3900,6 +3900,7 @@ pub(super) fn handle_submit(
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 }
             })
@@ -4569,12 +4570,12 @@ fn apply_admission_response_locked(
                     );
                     return;
                 }
-                if code == "task_limit"
-                    && graph.steps[idx].start_capacity_waits < MAX_VERIFIER_CAPACITY_WAITS
-                {
-                    // Plafond de missions actives : l'étape attend une place libre au
-                    // lieu de faire échouer le graphe. Nouvelle clé à chaque essai ;
-                    // la ronde comptée au lancement est rendue au budget.
+                let step = &graph.steps[idx];
+                let worker = is_transient_worker_refusal(&result);
+                if let Some(attempt) = start_wait_attempt(
+                    code, worker, step.start_capacity_waits, step.start_worker_waits,
+                ) {
+                    // Aucun lancement effectif : rendre la ronde et changer la clé une seule fois.
                     let frontier = step_is_frontier_launch(
                         graph.steps[idx].model_tier,
                         0,
@@ -4586,43 +4587,19 @@ fn apply_admission_response_locked(
                         graph.budget_usage.frontier_rounds_used =
                             graph.budget_usage.frontier_rounds_used.saturating_sub(1);
                     }
-                    if graph.steps[idx].start_capacity_waits == 0 {
+                    if worker {
+                        let machines = worker_refusal_machines(&result);
+                        notify_worker_wait(st, &graph.owner, &graph.graph_id, step_id, &machines, now);
+                    } else if attempt == 0 {
                         notify_capacity_wait(st, &graph.owner, &graph.graph_id, step_id, "étape", now);
                     }
                     let step = &mut graph.steps[idx];
                     let waits = step.start_capacity_waits;
                     step.delegation.request_id =
                         capacity_wait_request_id(&step.delegation.request_id, waits, waits + 1);
-                    step.start_capacity_waits = waits + 1;
-                    step.start_not_before = Some(now.saturating_add(verifier_capacity_wait_secs(waits)));
-                    step.state = "waiting_dependencies".into();
-                    return;
-                }
-                if is_transient_worker_refusal(&result)
-                    && graph.steps[idx].start_capacity_waits < MAX_WORKER_RETURN_WAITS
-                {
-                    // Worker du seul candidat momentanément déconnecté (coupure réseau,
-                    // tunnel relancé) : l'étape attend son retour au lieu d'échouer.
-                    // Nouvelle clé à chaque essai ; la ronde comptée est rendue.
-                    let frontier = step_is_frontier_launch(
-                        graph.steps[idx].model_tier,
-                        0,
-                        &graph.steps[idx].delegation,
-                    );
-                    graph.budget_usage.total_rounds_used =
-                        graph.budget_usage.total_rounds_used.saturating_sub(1);
-                    if frontier {
-                        graph.budget_usage.frontier_rounds_used =
-                            graph.budget_usage.frontier_rounds_used.saturating_sub(1);
-                    }
-                    let machines = worker_refusal_machines(&result);
-                    notify_worker_wait(st, &graph.owner, &graph.graph_id, step_id, &machines, now);
-                    let step = &mut graph.steps[idx];
-                    let waits = step.start_capacity_waits;
-                    step.delegation.request_id =
-                        capacity_wait_request_id(&step.delegation.request_id, waits, waits + 1);
-                    step.start_capacity_waits = waits + 1;
-                    step.start_not_before = Some(now.saturating_add(verifier_capacity_wait_secs(waits)));
+                    step.start_capacity_waits += 1;
+                    step.start_worker_waits += u16::from(worker);
+                    step.start_not_before = Some(now.saturating_add(verifier_capacity_wait_secs(attempt)));
                     step.state = "waiting_dependencies".into();
                     return;
                 }
@@ -7652,6 +7629,19 @@ fn notify_capacity_wait(st: &DaemonState, owner: &str, graph_id: &str, step_id: 
 /// 30 min (30 s, 60 s, 120 s puis 5 min).
 const MAX_WORKER_RETURN_WAITS: u16 = 8;
 
+/// Le délai progresse par motif, la clé progresse toutes causes confondues.
+fn start_wait_attempt(code: &str, worker: bool, total: u16, disconnected: u16) -> Option<u16> {
+    let capacity = total.checked_sub(disconnected)?;
+    if total >= MAX_VERIFIER_CAPACITY_WAITS + MAX_WORKER_RETURN_WAITS {
+        return None;
+    }
+    if worker {
+        (disconnected < MAX_WORKER_RETURN_WAITS).then_some(disconnected)
+    } else {
+        (code == "task_limit" && capacity < MAX_VERIFIER_CAPACITY_WAITS).then_some(capacity)
+    }
+}
+
 /// Refus d'admission dû seulement à des workers déconnectés : toutes les raisons
 /// connues sont `worker_unavailable`. Une autre raison (compte, projet, capacité)
 /// garde l'échec immédiat, car attendre ne la résoudrait pas.
@@ -9546,17 +9536,25 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     let mut presence_events = Vec::new();
 
     {
+        let waiting = std::time::Instant::now();
         let mut st = state.lock().recover_poison();
+        let locked = std::time::Instant::now();
         let control = match crate::referent_control::read(st.store.connection()) {
             Ok(c) => c,
-            Err(_) => return,
+            Err(_) => {
+                warn!("Suivi des graphes suspendu pour ce cycle : contrôle de pause illisible");
+                return;
+            }
         };
         let Ok(graphs) = st.delegation_store.active_graphs() else {
+            warn!("Suivi des graphes suspendu pour ce cycle : lecture des graphes impossible");
             return;
         };
         if graphs.is_empty() {
             return;
         }
+        let count = graphs.len();
+        let loaded = locked.elapsed();
         let now = unix_timestamp();
 
         for mut graph in graphs {
@@ -11113,6 +11111,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 presence_events.extend(build_graph_presence_events(&graph, now));
             }
         }
+        drop(st);
+        log::debug!(
+            "Suivi de {} graphes : attente du verrou {:?}, lecture {:?}, durée sous verrou {:?}",
+            count,
+            locked.duration_since(waiting),
+            loaded,
+            locked.elapsed()
+        );
     }
 
     for ev in presence_events {
@@ -12901,6 +12907,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 })
                 .collect(),
@@ -13020,6 +13027,7 @@ mod tests {
                     started_at: Some(1),
                     finished_at: Some(2),
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 NativeGraphStepRecord {
@@ -13054,6 +13062,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 NativeGraphStepRecord {
@@ -13088,6 +13097,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 NativeGraphStepRecord {
@@ -13122,6 +13132,7 @@ mod tests {
                     started_at: Some(1),
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
             ],
@@ -13411,6 +13422,7 @@ mod tests {
             started_at: Some(10),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
 
@@ -13642,6 +13654,7 @@ mod tests {
                     started_at: Some(1),
                     finished_at: Some(5),
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 {
@@ -13682,6 +13695,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
             ],
@@ -13825,6 +13839,7 @@ mod tests {
             started_at: Some(10),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
 
@@ -14105,6 +14120,7 @@ mod tests {
                     started_at: Some(1),
                     finished_at: Some(5),
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 NativeGraphStepRecord {
@@ -14139,6 +14155,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 NativeGraphStepRecord {
@@ -14173,6 +14190,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
             ],
@@ -14308,6 +14326,7 @@ mod tests {
             started_at: Some(10),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
         let mut verify_ro = sample_auto("Vérifier sécurité et tests unitaires");
@@ -14401,6 +14420,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
             ],
@@ -14632,6 +14652,7 @@ mod tests {
                     started_at: Some(10),
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 NativeGraphStepRecord {
@@ -14666,6 +14687,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
             ],
@@ -14855,6 +14877,7 @@ mod tests {
             started_at: Some(10),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
         // Plafond atteint au palier 0 -> déclenche escalade Best-of-N (3 candidats).
@@ -15153,6 +15176,7 @@ mod tests {
                     started_at: Some(now + 1),
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 NativeGraphStepRecord {
@@ -15187,6 +15211,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
             ],
@@ -15787,6 +15812,7 @@ mod tests {
             started_at: Some(100),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
         apply_gate_result(
@@ -15947,6 +15973,7 @@ mod tests {
             started_at: Some(100),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
 
@@ -16226,6 +16253,7 @@ mod tests {
             started_at: Some(1),
             finished_at: Some(2),
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
         let mut rec_b = rec_a.clone();
@@ -16472,6 +16500,7 @@ mod tests {
             started_at: Some(100),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
 
@@ -16769,6 +16798,7 @@ mod tests {
             started_at: Some(100),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
             error: None,
             error_detail: None,
@@ -17051,6 +17081,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 NativeGraphStepRecord {
@@ -17085,6 +17116,7 @@ mod tests {
                     started_at: Some(1),
                     finished_at: Some(2),
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 // Étape dépendante figée en `launching` après redémarrage pendant `StepStart`.
@@ -17120,6 +17152,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 // Étape réellement en cours de lancement dans ce processus (clé présente en RAM).
@@ -17155,6 +17188,7 @@ mod tests {
                     started_at: None,
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
             ],
@@ -17270,6 +17304,7 @@ mod tests {
             started_at: Some(100),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
 
@@ -17467,6 +17502,7 @@ mod tests {
                     started_at: Some(10),
                     finished_at: Some(20),
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 }],
                 attested_permissions: None,
@@ -17552,6 +17588,7 @@ mod tests {
                 started_at: Some(10),
                 finished_at: (state != "running").then_some(20),
                 start_capacity_waits: 0,
+                start_worker_waits: 0,
                 start_not_before: None,
             }],
             attested_permissions: None,
@@ -17803,6 +17840,7 @@ mod tests {
                 started_at: Some(100),
                 finished_at: None,
                 start_capacity_waits: 0,
+                start_worker_waits: 0,
                 start_not_before: None,
                 result_excerpt: None,
                 factual_summary: None,
@@ -17905,6 +17943,7 @@ mod tests {
                     started_at: Some(100),
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                     result_excerpt: None,
                     factual_summary: None,
@@ -18082,6 +18121,7 @@ mod tests {
                 started_at: Some(100),
                 finished_at: None,
                 start_capacity_waits: 0,
+                start_worker_waits: 0,
                 start_not_before: None,
                 result_excerpt: None,
                 factual_summary: None,
@@ -18160,6 +18200,7 @@ mod tests {
             started_at: Some(100),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
             result_excerpt: None,
             factual_summary: None,
@@ -18350,6 +18391,7 @@ mod tests {
                     started_at: Some(100),
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
                 NativeGraphStepRecord {
@@ -18384,6 +18426,7 @@ mod tests {
                     started_at: Some(105),
                     finished_at: None,
                     start_capacity_waits: 0,
+                    start_worker_waits: 0,
                     start_not_before: None,
                 },
             ],
@@ -18589,6 +18632,7 @@ mod tests {
             started_at: Some(now - 60),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
             convergence: Some(GraphConvergenceLoop {
                 verify: verify_del,
@@ -18811,6 +18855,7 @@ mod tests {
             started_at: Some(now - 200),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
             convergence: Some(GraphConvergenceLoop {
                 max_iterations: 3,
@@ -19018,6 +19063,7 @@ mod tests {
             started_at: Some(now - 200),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
             convergence: Some(GraphConvergenceLoop {
                 max_iterations: 3,
@@ -19655,6 +19701,7 @@ mod tests {
             started_at: Some(now - 7200),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
             convergence: Some(GraphConvergenceLoop {
                 max_iterations: 3,
@@ -19889,6 +19936,7 @@ mod tests {
             started_at: Some(1_796_722_645),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
         let mut d = sample_auto("Lot");
@@ -19997,6 +20045,7 @@ mod tests {
             started_at: Some(1_796_722_645),
             finished_at: None,
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
         let mut failed_task = crate::delegation::lineage_test_task(
@@ -20317,6 +20366,7 @@ mod tests {
             started_at: Some(100),
             finished_at: Some(200),
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
 
@@ -20746,6 +20796,7 @@ mod tests {
             started_at: Some(100),
             finished_at: Some(200),
             start_capacity_waits: 0,
+            start_worker_waits: 0,
             start_not_before: None,
         };
         let steps = vec![parent_step];
@@ -20963,6 +21014,20 @@ mod verifier_capacity_wait_tests {
         assert_eq!(verifier_capacity_wait_secs(0), 30);
         assert_eq!(verifier_capacity_wait_secs(3), 300);
         assert!((3 * 3600..=5 * 3600).contains(&total), "{total}");
+    }
+
+    #[test]
+    fn attentes_alternees_conservent_les_deux_budgets() {
+        use super::start_wait_attempt;
+        assert_eq!(start_wait_attempt("worker_unavailable", true, 8, 0), Some(0));
+        assert_eq!(start_wait_attempt("task_limit", false, 9, 1), Some(8));
+        assert_eq!(start_wait_attempt("worker_unavailable", true, 10, 1), Some(1));
+        assert_eq!(start_wait_attempt("task_limit", false, 48, 0), None);
+        assert_eq!(start_wait_attempt("worker_unavailable", true, 48, 0), Some(0));
+        assert_eq!(start_wait_attempt("worker_unavailable", true, 8, 8), None);
+        assert_eq!(start_wait_attempt("task_limit", false, 8, 8), Some(0));
+        assert_eq!(start_wait_attempt("other", false, 0, 0), None);
+        assert_eq!(start_wait_attempt("task_limit", false, 56, 8), None);
     }
 
     #[test]

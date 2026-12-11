@@ -116,26 +116,34 @@ function vendorSubs(subs, engine) {
   return active.length ? active : all;
 }
 
-function findYieldAccount(data, arbitrageData, sub) {
+export function findYieldAccount(data, arbitrageData, sub) {
   const recs = (arbitrageData && arbitrageData.recommendations) || (data && data.arbitrage) || [];
   const key = sub.account_email || sub.account_id || sub.id;
-  for (const r of recs) {
-    if (r.engine !== sub.engine) continue;
-    const hit = (r.ranking || []).find((a) => a.account_key === key || a.account_label === sub.account_label);
-    if (hit) return hit;
-  }
-  return null;
+  const rows = recs.filter((r) => r.engine === sub.engine).flatMap((r) => r.ranking || []);
+  // Plusieurs groupes de quotas peuvent référencer la même clé.
+  const exact = rows.find((a) => key && a.account_key === key);
+  if (exact) return exact;
+  const normalized = (sub.account_email || "").toLowerCase();
+  const canonical = rows.find((a) => normalized && a.account_key === normalized);
+  if (canonical) return canonical;
+  // Anciennes données dépourvues de clé : le nom doit être unique des deux côtés.
+  const label = sub.account_label;
+  if (!label || (data?.subscriptions || []).filter((s) => s.engine === sub.engine && s.account_label === label).length > 1) return null;
+  const matches = rows.filter((a) => (!key || !a.account_key) && a.account_label === label);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function renderHeadroomCard(data, lang, refreshing) {
   const hr = data && data.headroom;
-  const verdict = (hr && hr.verdict) || "caution";
-  const batchAllowed = hr ? Boolean(hr.batch_allowed) : true;
-  const steerOnDeplete = hr ? Boolean(hr.steer_on_deplete) : true;
+  const verdict = hr && hr.verdict;
+  const policyKnown = hr && typeof hr.batch_allowed === "boolean" && typeof hr.steer_on_deplete === "boolean";
+  const toggle = (enabled) => !policyKnown ? "disabled" : (enabled ? "checked" : "");
   const pillCls = verdict === "go" ? "ok" : (verdict === "slow_down" ? "err" : "warn");
   const statusTxt = verdict === "go"
     ? (lang === "en" ? "Green light" : "Feu vert")
-    : (verdict === "slow_down" ? (lang === "en" ? "Slow down" : "Freiner") : (lang === "en" ? "Balanced" : "Équilibré"));
+    : (verdict === "slow_down" ? (lang === "en" ? "Slow down" : "Freiner") : verdict === "caution"
+        ? (lang === "en" ? "Balanced" : "Équilibré")
+        : (lang === "en" ? "Awaiting data" : "En attente de mesure"));
   const summary = hr ? (lang === "en" ? hr.summary_en : hr.summary_fr) : (lang === "en" ? "Waiting for live quota probe." : "En attente de la sonde quotas.");
   const topOpp = hr && hr.opportunities && hr.opportunities[0];
   const oppPill = topOpp && topOpp.lag_points > 0
@@ -153,7 +161,7 @@ function renderHeadroomCard(data, lang, refreshing) {
         <div class="headroom-sub">${esc(summary)}</div>
       </div>
       <div class="badges">
-        <button class="btn sm" type="button" id="simulateSteerBtn">${lang === "en" ? "Simulate steer alert" : "Simuler un avis steer"}</button>
+        <button class="btn sm" type="button" id="simulateSteerBtn">${lang === "en" ? "Simulate steer alert" : "Simuler une alerte"}</button>
         <button class="btn sm" type="button" id="usageForceRefreshBtn" ${refreshing ? "disabled" : ""}>${refreshing ? '<span class="spinner"></span>' : "↻"} ${lang === "en" ? "Refresh (0 token)" : "Actualiser (0 jeton)"}</button>
       </div>
     </div>
@@ -161,16 +169,16 @@ function renderHeadroomCard(data, lang, refreshing) {
       <label class="switch-row">
         <div>
           <strong>${lang === "en" ? "Allow heavy background jobs on surplus" : "Autoriser les tâches de fond sur marge"}</strong>
-          <small>${lang === "en" ? "Read automatically by agents via bridget_usage (0 LLM token)." : "Lu automatiquement par vos agents via bridget_usage (0 jeton LLM)."}</small>
+          <small>${lang === "en" ? "Read automatically by agents via bridget_usage (0 LLM token)." : "Les agents consultent ce réglage sans consommer de jetons."}</small>
         </div>
-        <input type="checkbox" id="optAllowBgSurplus" ${batchAllowed ? "checked" : ""} />
+        <input type="checkbox" id="optAllowBgSurplus" ${toggle(hr?.batch_allowed)} />
       </label>
       <label class="switch-row">
         <div>
-          <strong>${lang === "en" ? "Send steer alert when surplus drops" : "Avertir en mode steer en fin de marge"}</strong>
+          <strong>${lang === "en" ? "Send steer alert when surplus drops" : "Avertir les agents en fin de marge"}</strong>
           <small>${lang === "en" ? "Notifies running agents immediately so they finish the round and pause." : "Prévient immédiatement les agents en cours pour finir le tour et se mettre en pause."}</small>
         </div>
-        <input type="checkbox" id="optSteerOnDrop" ${steerOnDeplete ? "checked" : ""} />
+        <input type="checkbox" id="optSteerOnDrop" ${toggle(hr?.steer_on_deplete)} />
       </label>
     </div>
   </section>`;
@@ -1267,7 +1275,7 @@ export function renderUsageView(ctx) {
     try { day = new Date(at * 1000).toLocaleDateString(lang === "en" ? "en-US" : "fr-FR", { day: "numeric", month: "short" }); } catch { day = formatShortDate(at, lang); }
     const label = cancelled
       ? (lang === "en" ? `Ends ${day} · cancelled` : `Fin le ${day} · résilié`)
-      : (lang === "en" ? `Renews ${day}` : `Renouvelé le ${day}`);
+      : (lang === "en" ? `Renews ${day}` : `Renouvellement prévu le ${day}`);
     if (days < 0) {
       const past = cancelled
         ? (lang === "en" ? `Ended ${formatShortDate(at, lang)}` : `Terminé le ${formatShortDate(at, lang)}`)
@@ -1669,7 +1677,7 @@ export function renderUsageView(ctx) {
   for (const pb of root.querySelectorAll("[data-usage-plan-eng]")) {
     pb.onclick = () => {
       const eng = pb.getAttribute("data-usage-plan-eng"), key = pb.getAttribute("data-usage-plan-key");
-      const sub = subs.find((s) => s.engine === eng && (s.account_email === key || s.account_id === key || s.id === key));
+      const sub = subs.find((s) => s.engine === eng && (s.account_email || s.account_id || s.id) === key);
       const ya = sub ? findYieldAccount(data, arbitrageData, sub) : null;
       if (onEditProfile) onEditProfile(eng, key, ya || { account_label: sub ? sub.account_label : key, plan_label: sub ? sub.plan_type : "" });
     };
@@ -1677,7 +1685,7 @@ export function renderUsageView(ctx) {
   for (const cb of root.querySelectorAll("[data-usage-cancel-eng]")) {
     cb.onclick = () => {
       const eng = cb.getAttribute("data-usage-cancel-eng"), key = cb.getAttribute("data-usage-cancel-key");
-      const sub = subs.find((s) => s.engine === eng && (s.account_email === key || s.account_id === key || s.id === key));
+      const sub = subs.find((s) => s.engine === eng && (s.account_email || s.account_id || s.id) === key);
       const ya = sub ? findYieldAccount(data, arbitrageData, sub) : null;
       if (onEditProfile) onEditProfile(eng, key, ya || { account_label: sub ? sub.account_label : key, plan_label: sub ? sub.plan_type : "" }, { cancel: true });
     };

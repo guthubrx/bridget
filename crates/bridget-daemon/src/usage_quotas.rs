@@ -957,7 +957,7 @@ impl Default for HeadroomPolicy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct HeadroomVerdict {
-    /// "go" | "caution" | "slow_down"
+    /// "go" | "caution" | "slow_down" | "unknown"
     pub verdict: String,
     pub can_run_heavy_batch: bool,
     pub batch_allowed: bool,
@@ -1231,7 +1231,13 @@ pub(crate) fn compute_headroom_verdict(
     let has_urgent = opportunities.iter().any(|o| o.urgent_expiring_soon);
     let has_surplus = !opportunities.is_empty();
 
-    let (verdict, summary_fr, summary_en) = if has_urgent {
+    let (verdict, summary_fr, summary_en) = if live_weekly_count == 0 {
+        (
+            "unknown".to_string(),
+            "Aucune mesure de quota sur au moins une journée.".to_string(),
+            "No quota reading covering at least one day.".to_string(),
+        )
+    } else if has_urgent {
         let top = &opportunities[0];
         let hrs = top.resets_in_secs.unwrap_or(0) / 3600;
         (

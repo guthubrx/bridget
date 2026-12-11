@@ -41,6 +41,14 @@ jobs:
           cargo test -p bridget-core --locked
           cargo test -p bridget-transport --lib --locked
           cargo test -p bridget-daemon --lib --locked --features bridget-daemon/test-support -- spec306 mobile::store::tests mobile::http::tests sentinel::tests
+      - name: Reprises, annulations, contrôle du travail et quotas
+        run: |
+          umask 077
+          export TMPDIR="$(mktemp -d /tmp/b.XXXX)"
+          python3 scripts/build.py cargo --local test -p bridget-daemon --lib --locked --features test-support -- \
+            verifier_capacity_wait_tests inc_garees_admission spec402_convergence_verify_auto \
+            inc3cad7fbb spec473_git_join_remote spec502_cancelled_graph_terminal_notice \
+            failure_propagation_stop_dependents spec412_modele_b_backend_features_and_routes
   tests-e2e-baseline:
     runs-on: ubuntu-latest
     # Suit les échecs E2E préexistants recensés dans specs/260-assainissement-code/validation/base-echecs.txt
@@ -64,6 +72,8 @@ jobs:
       - run: |
           for f in scripts/*.sh; do bash -n "$f" || exit 1; done
       - run: python3 scripts/check-docs.py
+      - run: node scripts/tests/usage-accounts.mjs
+      - run: python3 -m unittest scripts/tests/test_postmortem_graphes.py
       - run: python3 -m unittest scripts/tests/test_install.py scripts/tests/test_sentinel.py scripts/tests/test_publish_android.py scripts/tests/test_linux_abi.py scripts/tests/test_updates.py scripts/tests/test_build_cleanup.py
   caddy-go:
     runs-on: ubuntu-latest
