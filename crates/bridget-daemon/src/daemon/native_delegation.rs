@@ -15968,6 +15968,35 @@ fn handle_locked_with_remote_proof(
                 &Uuid::new_v4().to_string(),
                 &round_body,
             )?;
+            // Relancer une ronde suppose que le parent a pris les résultats des rondes
+            // précédentes : leurs avis encore en file sont périmés. Sans ce retrait, ils
+            // repartaient en rafale au redémarrage suivant (new3D, 11/12/2026).
+            let superseded: Vec<String> = (1..=saved.round_no())
+                .map(|round| saved.result_message_id_for_round(round))
+                .collect();
+            if let Err(error) = st.idempotency.cancel_pending_deliveries(
+                &owner,
+                &superseded,
+                "superseded_by_continue",
+                "résultat d'une ronde déjà reprise par task_continue",
+            ) {
+                warn!("retrait des avis de rondes reprises impossible : {error}");
+            }
+            if let Some(parent_conn) = st.router.get_agent(&owner).map(|route| route.connection_id.clone())
+                && let Some(writer) = st.connections.get(&parent_conn).cloned()
+            {
+                let controls = st.pending_post_response_controls.entry(parent_conn).or_default();
+                for id in superseded {
+                    controls.push(DeferredControl {
+                        writer: writer.clone(),
+                        message: DaemonToWrapper::CancelDelivery {
+                            id,
+                            reason: "résultat d'une ronde déjà reprise".into(),
+                            interrupt_active: Some(false),
+                        },
+                    });
+                }
+            }
             current_task_view(st, &next, true)
         }
         NativeDelegationRequest::ReadCommitFile { .. } => {

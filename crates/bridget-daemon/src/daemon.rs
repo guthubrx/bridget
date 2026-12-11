@@ -985,7 +985,9 @@ impl Drop for FixtureRoot {
     }
 }
 
-const HOT_RELOAD_SESSION_GRACE_SECS: i64 = 60;
+/// Fenêtre de reprise des sessions après une mise à jour : un agent au repos ne se
+/// reconnecte qu'à son prochain outil, souvent plusieurs minutes après (11/12/2026).
+const HOT_RELOAD_SESSION_GRACE_SECS: i64 = 900;
 const HOT_RELOAD_SESSIONS_FILE: &str = "hot-reload-sessions.json";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
