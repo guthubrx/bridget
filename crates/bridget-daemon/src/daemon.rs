@@ -2183,6 +2183,19 @@ fn handle_wake_request(
                 {
                     return Err("invalid_request");
                 }
+                // La sonde s'exécute sur cette machine (maître) : refuser dès la
+                // programmation un chemin absent ici plutôt qu'un échec à chaque passage.
+                if let Some(spec) = probe.as_ref()
+                    && (spec
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|cwd| !std::path::Path::new(cwd).is_dir())
+                        || spec.argv.first().is_some_and(|program| {
+                            program.starts_with('/') && !std::path::Path::new(program).is_file()
+                        }))
+                {
+                    return Err("probe_not_on_master");
+                }
                 let mut schedule = WakeSchedule {
                     schedule_id: uuid::Uuid::new_v4().to_string(),
                     owner: owner.clone(),
@@ -2353,7 +2366,16 @@ fn handle_wake_request(
             }
         }
     })();
-    DaemonToWrapper::WakeResult { result: WakeResult {version:1,result:result.unwrap_or_else(|code|serde_json::json!({"status":if matches!(code,"storage_unavailable"|"calendar_unavailable"){"error"}else{"refused"},"code":code}))} }
+    let master_host = state.lock().recover_poison().host.clone();
+    DaemonToWrapper::WakeResult { result: WakeResult {version:1,result:result.unwrap_or_else(|code| {
+        let mut refusal = serde_json::json!({"status":if matches!(code,"storage_unavailable"|"calendar_unavailable"){"error"}else{"refused"},"code":code});
+        if code == "probe_not_on_master" {
+            refusal["message"] = serde_json::json!(format!(
+                "Les sondes de bridget_wake s'exécutent sur la machine maître de Bridget ({master_host}), pas sur la vôtre. Le programme ou le dossier indiqué (argv[0] ou cwd) n'existe pas sur {master_host}. Placez la sonde sur {master_host} avec des chemins de cette machine, ou programmez un rappel sans sonde. Rien n'a été programmé."
+            ));
+        }
+        refusal
+    })} }
 }
 
 // Une seule frontière de départ pour occurrences, CLI et résumés ; guard au write.

@@ -798,7 +798,7 @@ pub fn execute_wake_probe(probe: &WakeProbeSpec) -> ProbeExecOutput {
     if let Some(cwd) = probe.cwd.as_deref() {
         let dir = Path::new(cwd);
         if !dir.is_dir() {
-            let err = format!("probe_cwd_missing:{cwd}");
+            let err = format!("probe_cwd_missing:{cwd} (absent de la machine maître de Bridget, où la sonde s'exécute)");
             let digest = make_digest(None, false, Some(&err), "");
             return ProbeExecOutput {
                 exit_code: None,
@@ -830,7 +830,7 @@ pub fn execute_wake_probe(probe: &WakeProbeSpec) -> ProbeExecOutput {
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
-            let err = format!("probe_spawn_failed:{error}");
+            let err = format!("probe_spawn_failed:{error} (sur la machine maître de Bridget, où la sonde s'exécute)");
             let digest = make_digest(None, false, Some(&err), "");
             return ProbeExecOutput {
                 exit_code: None,
