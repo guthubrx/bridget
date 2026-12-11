@@ -624,9 +624,8 @@ pub(crate) fn infer_subscription_meta(
     let (def_label, def_price, def_cur, def_url): (Option<String>, Option<u32>, Option<String>, Option<String>) =
         match eng.as_str() {
             "claude" => {
-                let (lbl, price) = if lower.contains("20x") {
-                    (Some("Max 20x".to_string()), Some(200))
-                } else if lower.contains("ultra") {
+                // « Max 20x » est l'ancien nom du forfait Claude « Ultra ».
+                let (lbl, price) = if lower.contains("20x") || lower.contains("ultra") {
                     (Some("Ultra".to_string()), Some(200))
                 } else if lower.contains("5x") || lower == "max" {
                     (Some("Max 5x".to_string()), Some(100))
@@ -725,6 +724,14 @@ pub(crate) fn infer_subscription_meta(
     let plan_label = override_meta
         .and_then(|m| m.plan_label.clone())
         .filter(|s| !s.trim().is_empty())
+        .map(|label| {
+            // Un profil saisi avec l'ancien nom Claude suit le nom affiché par le fournisseur.
+            if eng == "claude" && label.trim().eq_ignore_ascii_case("max 20x") {
+                "Ultra".to_string()
+            } else {
+                label
+            }
+        })
         .or(def_label);
     let monthly_price = override_meta
         .and_then(|m| m.monthly_price)
@@ -1992,7 +1999,7 @@ mod tests {
         assert!(note.contains("hors session active"));
 
         let (lbl, price, cur, url) = infer_subscription_meta("claude", Some("Max 20x"), None);
-        assert_eq!(lbl.as_deref(), Some("Max 20x"));
+        assert_eq!(lbl.as_deref(), Some("Ultra"));
         assert_eq!(price, Some(200));
         assert_eq!(cur.as_deref(), Some("$"));
         assert_eq!(url.as_deref(), Some("https://claude.ai/settings/usage"));
@@ -2104,6 +2111,7 @@ mod tests {
                 resets_at: Some(now + 150 * 3600),
                 status: "available".into(),
                 delta_1h: None,
+                own_used_percent: None,
             }],
         };
         let mut sub_ultra = sub_pro.clone();
@@ -2220,6 +2228,7 @@ mod tests {
                     resets_at: None,
                     status: "idle".into(),
                     delta_1h: None,
+                    own_used_percent: None,
                 },
                 QuotaWindow {
                     window: "seven_day".into(),
@@ -2230,6 +2239,7 @@ mod tests {
                     resets_at: Some(now + 400_000),
                     status: "available".into(),
                     delta_1h: None,
+                    own_used_percent: None,
                 },
                 QuotaWindow {
                     window: "seven_day_fable".into(),
@@ -2240,6 +2250,7 @@ mod tests {
                     resets_at: Some(now + 400_000),
                     status: "rejected".into(),
                     delta_1h: None,
+                    own_used_percent: None,
                 },
             ],
             credits_balance: None,
