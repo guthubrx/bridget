@@ -176,6 +176,22 @@ impl IdempotencyStore {
         recipient_agent: &str,
         message_ids: &[String],
     ) -> Result<usize, IdempotencyError> {
+        self.cancel_pending_deliveries(
+            recipient_agent,
+            message_ids,
+            "acknowledged_by_parent",
+            "tâche native déjà acquittée",
+        )
+    }
+
+    /// Retire des remises encore en file (held ou dispatching) avec un motif public.
+    pub(crate) fn cancel_pending_deliveries(
+        &mut self,
+        recipient_agent: &str,
+        message_ids: &[String],
+        category: &str,
+        reason: &str,
+    ) -> Result<usize, IdempotencyError> {
         if recipient_agent.is_empty() || message_ids.is_empty() {
             return Ok(0);
         }
@@ -216,13 +232,13 @@ impl IdempotencyStore {
                         "UPDATE idempotency_records
                          SET state = 'terminal',
                              public_result_kind = 'rejected',
-                             public_result_category = 'acknowledged_by_parent',
-                             public_result_reason = 'tâche native déjà acquittée'
+                             public_result_category = ?3,
+                             public_result_reason = ?4
                          WHERE issuer_scope = ?1
                            AND operation_kind = 'send'
                            AND idempotency_key = ?2
                            AND state = 'dispatching'",
-                        params![issuer_scope, idempotency_key],
+                        params![issuer_scope, idempotency_key, category, reason],
                     )?;
                     cancelled += 1;
                 }
