@@ -2274,7 +2274,15 @@ fn handle_wake_request(
                 {
                     return Err("invalid_request");
                 }
-                let st = state.lock().recover_poison();
+                let mut st = state.lock().recover_poison();
+                let pending_occurrence = st.store.wake_schedule(&schedule_id).ok().flatten().and_then(|schedule| {
+                    let recipient = match &schedule.target {
+                        WakeTarget::SelfTarget {} => Some(schedule.owner.clone()),
+                        WakeTarget::Agent { id } => Some(id.clone()),
+                        _ => None,
+                    }?;
+                    schedule.occurrence.map(|wake| (recipient, wake.id))
+                });
                 let changed = st
                     .store
                     .cancel_wake_schedule((!admin).then_some(owner.as_str()), &schedule_id, now)
@@ -2283,6 +2291,16 @@ fn handle_wake_request(
                         crate::store::StoreError::Invariant("not_owner") => "not_owner",
                         _ => "storage_unavailable",
                     })?;
+                // Une occurrence déjà émise mais pas encore remise est retirée avec son
+                // rappel : sinon elle rouvrait un tour pour rien (signalement Parix, 11/12/2026).
+                if changed && let Some((recipient, occurrence_id)) = pending_occurrence {
+                    let _ = st.idempotency.cancel_pending_deliveries(
+                        &recipient,
+                        std::slice::from_ref(&occurrence_id),
+                        "wake_cancelled",
+                        "rappel annulé avant la remise de cette occurrence",
+                    );
+                }
                 Ok(
                     serde_json::json!({"status":if changed{"cancelled"}else{"already_cancelled"},"schedule_id":schedule_id}),
                 )
