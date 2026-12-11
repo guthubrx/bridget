@@ -4598,6 +4598,34 @@ fn apply_admission_response_locked(
                     step.state = "waiting_dependencies".into();
                     return;
                 }
+                if is_transient_worker_refusal(&result)
+                    && graph.steps[idx].start_capacity_waits < MAX_WORKER_RETURN_WAITS
+                {
+                    // Worker du seul candidat momentanément déconnecté (coupure réseau,
+                    // tunnel relancé) : l'étape attend son retour au lieu d'échouer.
+                    // Nouvelle clé à chaque essai ; la ronde comptée est rendue.
+                    let frontier = step_is_frontier_launch(
+                        graph.steps[idx].model_tier,
+                        0,
+                        &graph.steps[idx].delegation,
+                    );
+                    graph.budget_usage.total_rounds_used =
+                        graph.budget_usage.total_rounds_used.saturating_sub(1);
+                    if frontier {
+                        graph.budget_usage.frontier_rounds_used =
+                            graph.budget_usage.frontier_rounds_used.saturating_sub(1);
+                    }
+                    let machines = worker_refusal_machines(&result);
+                    notify_worker_wait(st, &graph.owner, &graph.graph_id, step_id, &machines, now);
+                    let step = &mut graph.steps[idx];
+                    let waits = step.start_capacity_waits;
+                    step.delegation.request_id =
+                        capacity_wait_request_id(&step.delegation.request_id, waits, waits + 1);
+                    step.start_capacity_waits = waits + 1;
+                    step.start_not_before = Some(now.saturating_add(verifier_capacity_wait_secs(waits)));
+                    step.state = "waiting_dependencies".into();
+                    return;
+                }
                 graph.steps[idx].state = "failed".into();
                 graph.steps[idx].error = Some(format_admission_refusal_error(
                     None, &result, code, "", 768,
@@ -7617,6 +7645,55 @@ fn notify_capacity_wait(st: &DaemonState, owner: &str, graph_id: &str, step_id: 
     let id = format!("capacity-wait:{graph_id}:{step_id}:{what}");
     if let Err(error) = crate::information_notices::post(st.store.connection(), owner, &id, &body, now) {
         warn!("avis de plafond non déposé : {error}");
+    }
+}
+
+/// Attentes du retour d'un worker déconnecté avant d'échouer l'étape : environ
+/// 30 min (30 s, 60 s, 120 s puis 5 min).
+const MAX_WORKER_RETURN_WAITS: u16 = 8;
+
+/// Refus d'admission dû seulement à des workers déconnectés : toutes les raisons
+/// connues sont `worker_unavailable`. Une autre raison (compte, projet, capacité)
+/// garde l'échec immédiat, car attendre ne la résoudrait pas.
+fn is_transient_worker_refusal(result: &Value) -> bool {
+    let code = result["code"].as_str().or_else(|| result["error"].as_str()).unwrap_or("");
+    if code == "worker_unavailable" {
+        return true;
+    }
+    if code != "routing_candidate_unavailable" {
+        return false;
+    }
+    let detail = &result["detail"];
+    let only_worker = |items: &Value| {
+        items.as_array().is_some_and(|list| {
+            !list.is_empty() && list.iter().all(|r| r["code"] == "worker_unavailable")
+        })
+    };
+    let reasons = &detail["reasons"];
+    let targets = &detail["probe_targets"];
+    (reasons.is_null() || only_worker(reasons))
+        && (targets.is_null() || only_worker(targets))
+        && !(reasons.is_null() && targets.is_null())
+}
+
+fn worker_refusal_machines(result: &Value) -> String {
+    let mut machines: Vec<&str> = result["detail"]["probe_targets"]
+        .as_array()
+        .map(|list| list.iter().filter_map(|t| t["machine_id"].as_str()).collect())
+        .unwrap_or_default();
+    machines.sort_unstable();
+    machines.dedup();
+    if machines.is_empty() { "la machine demandée".into() } else { machines.join(", ") }
+}
+
+/// Prévient une fois l'agent propriétaire qu'une étape attend le retour d'un worker.
+fn notify_worker_wait(st: &DaemonState, owner: &str, graph_id: &str, step_id: &str, machines: &str, now: i64) {
+    let body = format!(
+        "Bridget : le worker de {machines} est momentanément déconnecté. L'étape « {step_id} » du graphe {graph_id} attend son retour au lieu d'échouer ; nouvel essai dans 30 s, puis jusqu'à 5 min d'intervalle, pendant 30 min au plus. Rien à faire : aucune mission n'a démarré et le graphe relance seul sous une nouvelle clé. Si l'attente dure, vérifiez que la machine est allumée et joignable."
+    );
+    let id = format!("worker-wait:{graph_id}:{step_id}");
+    if let Err(error) = crate::information_notices::post(st.store.connection(), owner, &id, &body, now) {
+        warn!("avis d'attente de worker non déposé : {error}");
     }
 }
 
@@ -20886,5 +20963,27 @@ mod verifier_capacity_wait_tests {
         assert_eq!(verifier_capacity_wait_secs(0), 30);
         assert_eq!(verifier_capacity_wait_secs(3), 300);
         assert!((3 * 3600..=5 * 3600).contains(&total), "{total}");
+    }
+
+    #[test]
+    fn worker_deconnecte_seul_motif_fait_attendre_l_etape() {
+        use super::{MAX_WORKER_RETURN_WAITS, is_transient_worker_refusal, worker_refusal_machines};
+        use serde_json::json;
+        // Cas réel du 11/12 : épinglage strict sur macbook-m1 pendant une coupure du tunnel.
+        let m1 = json!({"status":"refused","code":"routing_candidate_unavailable","detail":{
+            "reasons":[{"kind":"worker","code":"worker_unavailable","candidates":1}],
+            "probe_targets":[{"machine_id":"macbook-m1","kind":"worker","code":"worker_unavailable","candidates":1}]}});
+        assert!(is_transient_worker_refusal(&m1));
+        assert_eq!(worker_refusal_machines(&m1), "macbook-m1");
+        assert!(is_transient_worker_refusal(&json!({"status":"refused","code":"worker_unavailable"})));
+        // Un autre motif mêlé (compte, capacité) garde l'échec immédiat.
+        let mixte = json!({"status":"refused","code":"routing_candidate_unavailable","detail":{
+            "reasons":[{"kind":"worker","code":"worker_unavailable","candidates":1},
+                       {"kind":"candidate","code":"capability_unavailable","candidates":2}]}});
+        assert!(!is_transient_worker_refusal(&mixte));
+        assert!(!is_transient_worker_refusal(&json!({"status":"refused","code":"routing_candidate_unavailable","detail":{}})));
+        assert!(!is_transient_worker_refusal(&json!({"status":"refused","code":"task_limit"})));
+        let total: i64 = (0..MAX_WORKER_RETURN_WAITS).map(verifier_capacity_wait_secs).sum();
+        assert!((20 * 60..=40 * 60).contains(&total), "{total}");
     }
 }
