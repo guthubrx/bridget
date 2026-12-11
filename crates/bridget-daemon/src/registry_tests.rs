@@ -1899,3 +1899,17 @@ fn routing341_cursor_native_auto_and_third_party_explicit_only() {
     assert_eq!(explicit_conn.len(), 1);
     assert_eq!(explicit_conn[0].candidate.model, "gpt-5-high");
 }
+
+/// Inc. 11/12/2026 : le refus nomme la connexion et la machine non déclarée.
+#[test]
+fn connexion_vers_machine_non_declaree_nomme_connexion_et_cause() {
+    let mut value = routing168_registry_value();
+    value["routing_policy"]["connections"].as_array_mut().unwrap().push(
+        serde_json::json!({"connection_id":"glm-absente", "machine_id":"machine-absente", "engine":"codex", "agent_type":"codex-work", "enabled":true}),
+    );
+    value["routing_policy"]["model_catalog"]["glm-absente"] =
+        serde_json::json!([{"model":"m","supported_efforts":[],"default_effort":null,"provenance":"declared"}]);
+    let error = AgentRegistry::from_json(&value.to_string(), "/tmp/agents-machine-absente.json").unwrap_err();
+    assert!(error.starts_with("routing_connection_invalid: connexion glm-absente"), "{error}");
+    assert!(error.contains("machine-absente"), "{error}");
+}
