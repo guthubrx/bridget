@@ -55,6 +55,16 @@ pub struct ConvergenceMetricRawRow {
     pub stagnation_saved_iterations: u32,
     pub duration_secs: i64,
     #[serde(default)]
+    pub first_verifier_engine: Option<String>,
+    #[serde(default)]
+    pub first_verifier_model: Option<String>,
+    #[serde(default)]
+    pub first_approved: Option<bool>,
+    #[serde(default)]
+    pub usage_expected: u32,
+    #[serde(default)]
+    pub usage_measured: u32,
+    #[serde(default)]
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
@@ -592,6 +602,12 @@ fn ensure_raw_columns(conn: &Connection) -> rusqlite::Result<()> {
         ("blackboard_writes", "INTEGER NOT NULL DEFAULT 0"),
         ("roadmap_project", "TEXT NOT NULL DEFAULT ''"),
         ("roadmap_item", "TEXT NOT NULL DEFAULT ''"),
+        ("usage_expected", "INTEGER"),
+        ("usage_measured", "INTEGER"),
+        ("pricing_version", "TEXT"),
+        ("first_verifier_engine", "TEXT"),
+        ("first_verifier_model", "TEXT"),
+        ("first_approved", "INTEGER"),
     ];
     for (col, spec) in additions {
         if !existing.contains(col) {
@@ -734,7 +750,8 @@ pub fn insert_raw_in_tx(conn: &Connection, row: &ConvergenceMetricRawRow) -> Res
                 gate_failures, gate_saved_verifier_calls, stagnation_saved_iterations,
                 duration_secs, input_tokens, output_tokens, cache_creation_input_tokens,
                 cache_read_input_tokens, blackboard_reads, blackboard_writes,
-                roadmap_project, roadmap_item, finished_at
+                roadmap_project, roadmap_item, finished_at, usage_expected, usage_measured, pricing_version,
+                first_verifier_engine, first_verifier_model, first_approved
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
@@ -743,7 +760,7 @@ pub fn insert_raw_in_tx(conn: &Connection, row: &ConvergenceMetricRawRow) -> Res
                 ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
                 ?25, ?26, ?27,
-                ?28, ?29, ?30
+                ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36
              )",
             params![
                 row.graph_id,
@@ -776,6 +793,12 @@ pub fn insert_raw_in_tx(conn: &Connection, row: &ConvergenceMetricRawRow) -> Res
                 row.roadmap_project,
                 row.roadmap_item,
                 row.finished_at,
+                row.usage_expected,
+                row.usage_measured,
+                "indicatif-2026-12-11",
+                row.first_verifier_engine,
+                row.first_verifier_model,
+                row.first_approved,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -2984,6 +3007,11 @@ mod tests {
             input_tokens: 1_000,
             output_tokens: 400,
             cache_creation_input_tokens: 600,
+            first_verifier_engine: Some("initial".into()),
+            first_verifier_model: Some("first".into()),
+            first_approved: Some(false),
+            usage_expected: 2,
+            usage_measured: 1,
             cache_read_input_tokens: 8_000,
             blackboard_reads: 0,
             blackboard_writes: 0,
@@ -3295,6 +3323,11 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        let coverage: (u32, u32, String) = conn.query_row(
+            "SELECT usage_expected, usage_measured, pricing_version FROM convergence_metrics_raw WHERE graph_id='g-spec323'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(coverage, (2, 1, "indicatif-2026-12-11".into()));
         assert_eq!(proj, "bridget");
         assert_eq!(item, "BR-C6-PONT-KAIRN");
 

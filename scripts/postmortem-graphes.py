@@ -88,10 +88,12 @@ def first_attempt(steps, tasks):
 
 def measure(db, start, end):
     usage = collections.defaultdict(float)
+    models = collections.defaultdict(set)
     unpriced = set()
     for a, i, o, cw, cr, m in db.execute(
             "SELECT agent,input_tokens,output_tokens,cache_creation_input_tokens,cache_read_input_tokens,model "
             "FROM usage_samples WHERE observed_at>=? AND observed_at<?", (start, end)):
+        models[a].add(m or "")
         amount = price(m, i or 0, o or 0, cw or 0, cr or 0)
         if amount is None or all(x is None for x in (i, o, cw, cr)):
             unpriced.add(a)
@@ -104,8 +106,21 @@ def measure(db, start, end):
             continue
         req = p.get("request") or {}
         child = p.get("child")
-        tasks[tid] = dict(cost=usage.get(child) if child and child not in unpriced else None,
+        tasks[tid] = dict(child=child, cost=usage.get(child) if child and child not in unpriced else None,
                           state=p.get("state"), model=p.get("model") or req.get("model") or "")
+    # Après purge, ne rapprocher que les identités uniques de la même fenêtre.
+    restored = 0
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_attribution'").fetchone():
+        for tid, child, state in db.execute(
+                "SELECT task_id, MIN(agent_id), MIN(task_state) FROM usage_attribution "
+                "WHERE task_id<>'' GROUP BY task_id HAVING COUNT(*)=1 AND MIN(first_seen_at)>=? "
+                "AND MIN(first_seen_at)<?", (start, end)):
+            if tid in tasks or not child:
+                continue
+            tasks[tid] = dict(cost=usage.get(child) if child not in unpriced else None,
+                              state=state, model="", child=child)
+            restored += 1
+    # Une mission peut utiliser plusieurs modèles. Ne pas attribuer arbitrairement une classe unique.
     total = sum(t["cost"] for t in tasks.values() if t["cost"] is not None)
     steps = []
     for (payload,) in db.execute("SELECT payload FROM native_delegation_graphs WHERE created_at>=? AND created_at<?", (start, end)):
@@ -149,13 +164,21 @@ def measure(db, start, end):
             need_steps += 1
             need_ok += cs.get("outcome") == "approved"
     by_class = collections.defaultdict(float)
+    single_class = True
     for t in tasks.values():
         if t["cost"] is not None:
-            by_class[cls(t["model"])] += t["cost"]
+            classes = {cls(m) for m in models[t["child"]]}
+            if len(classes) != 1:
+                single_class = False
+            else:
+                by_class[classes.pop()] += t["cost"]
     n = len(steps)
     return {
         "fenetre": {"debut": start, "fin": end, "jours": round((end - start) / 86400, 1)},
         "missions": len(tasks),
+        "tarif": "indicatif-2026-12-11",
+        "nature_cout": "Équivalent indicatif à l’usage, hors abonnements et factures",
+        "missions_retrouvees_apres_purge": restored,
         "couverture_couts": {
             "references": len(ids), "references_absentes": missing,
             "references_mesurees": len(ids & measured.keys()),
@@ -163,7 +186,7 @@ def measure(db, start, end):
             "comparaison_possible": complete and step_complete,
         },
         "depense_usd": round(total, 2) if complete else None,
-        "part_classe_S_pct": round(100 * by_class["S"] / total, 1) if complete and total else None,
+        "part_classe_S_pct": round(100 * by_class["S"] / total, 1) if complete and single_class and total else None,
         "etapes_relues": n,
         "premier_passage": first_attempt(steps, tasks),
         "approbation_pct": round(100 * len(approved) / max(n, 1), 1),
@@ -206,6 +229,7 @@ def main():
             for label, count in first["detail_sans_verdict"].items():
                 print(f"      Sans verdict, {label.replace('_', ' ')} : {count}")
     comparable = all(x.get("couverture_couts", {}).get("comparaison_possible") for x in (base, m))
+    comparable = comparable and base.get("tarif") == m["tarif"]
     if not comparable:
         print("Comparaison des coûts suspendue. La couverture est incomplète ou inconnue.")
     for key in ("approbation_pct", "cout_etapes_refusees_pct_depense", "cout_par_etape_approuvee_usd",

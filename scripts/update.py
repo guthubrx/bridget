@@ -19,6 +19,7 @@ import sys
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -519,6 +520,7 @@ class Updater:
             raise Refused("update_stable_link_required")
         self.binary = self.link
         self.original = self.link.resolve()
+        self.automanaged_thread = None
         self.state_path = self.root / "update-host-state.json"
         self.state = private_json(self.state_path, {})
         self.install_root = self.home / ".local/lib/bridget-communication"
@@ -542,20 +544,29 @@ class Updater:
         finally:
             Path(name).unlink(missing_ok=True)
 
+    def start_automanaged(self):
+        if self.automanaged_thread is not None and self.automanaged_thread.is_alive():
+            return
+        self.automanaged_thread = threading.Thread(target=self.run_automanaged, name="automanaged")
+        self.automanaged_thread.start()
+
     def run_automanaged(self):
-        # Synchronisation periodique automanaged (CLI + nouveaux modeles, active par defaut).
-        # Isolee de la boucle de mise a jour Bridget pour ne jamais la bloquer.
+        # Un code nul peut aussi signifier « pas encore dû ». Seul le registre
+        # de synchronisation atteste le dernier succès effectif des modèles.
         try:
-            subprocess.run(
+            result = subprocess.run(
                 [str(self.link), "automanaged", "sync", "--if-due", "--quiet"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=300,
-                check=False,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=300, check=False,
             )
-        except Exception:
-            pass
+            code = result.returncode
+        except subprocess.TimeoutExpired:
+            code = "timeout"
+        except (OSError, subprocess.SubprocessError):
+            code = "unavailable"
+        if code != 0:
+            print(json.dumps({"automanaged_exit": code, "host": self.host,
+                              "observed_at": int(time.time())}), flush=True)
 
     def step(self, force=False):
         policy = rpc(self.binary, "status")
@@ -830,13 +841,16 @@ def main():
                 print(json.dumps({"status": "deferred", "code": code}), flush=True)
             # Modèles et CLI fournisseurs : synchronisation due quel que soit l'état de
             # la mise à jour de Bridget (un contrôle client bloqué ne doit pas la suspendre).
-            updater.run_automanaged()
             if not watch:
+                updater.run_automanaged()
                 return
             if updater.link.resolve() != updater.original:
+                if updater.automanaged_thread is not None:
+                    updater.automanaged_thread.join()
                 # Reload the updater implementation from the newly installed binary.
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 os.execv(str(updater.link), [str(updater.link), "updates", "watch"])  # noqa: S606  rechargement par le binaire installé (lien actif)
+            updater.start_automanaged()
             time.sleep(60)
 
 

@@ -918,9 +918,13 @@ const MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS: &[i64] = &[30, 60, 120, 240, 300];
 /// Refus d'admission passager d'un élément de map : `Some(true)` quand le refus clôt
 /// l'admission (une clé neuve est requise), `Some(false)` quand la même clé reste
 /// rejouable sans doublon. `None` : refus durable, l'élément échoue.
+fn is_capacity_refusal(code: &str) -> bool {
+    code == "task_limit"
+}
+
 fn map_item_transient_refusal(code: &str) -> Option<bool> {
     match code {
-        "task_limit" => Some(true),
+        _ if is_capacity_refusal(code) => Some(true),
         "project_preparation_source_busy"
         | "project_preparation_busy"
         | "origin_project_preparation_busy" => Some(false),
@@ -1298,6 +1302,15 @@ fn cancelled_task_error(
     } else {
         default_code.to_string()
     }
+}
+
+fn effective_producer(step: &bridget_transport::protocol::DelegateGraphStep) -> AutoDelegateV2 {
+    let mut delegation = step.delegation.clone();
+    delegation.tier = delegation.tier.or(step.tier);
+    if delegation.pin.is_none() {
+        delegation.pin = step.pin.clone();
+    }
+    delegation
 }
 
 fn step_origin_base_commit(delegation: &AutoDelegateV2) -> Option<String> {
@@ -1982,7 +1995,7 @@ fn collect_step_output_commits(
 }
 
 struct PreparedPreVerifyGuards {
-    wt_path: std::path::PathBuf,
+    wt_path: Option<std::path::PathBuf>,
     base_ref: Option<String>,
     commit_sha: String,
     guards_cfg: crate::instance_settings::PreVerifyGuardsConfig,
@@ -2092,7 +2105,7 @@ fn prepare_pre_verify_guards_for_step(
         .workspace
         .as_ref()
         .map(|ws| std::path::PathBuf::from(ws.path.as_str()))
-        .filter(|p| p.is_dir())?;
+        .filter(|p| task.remote_placement.is_none() && p.is_dir());
     let project_key = step
         .delegation
         .project_id
@@ -2368,6 +2381,19 @@ pub(crate) fn apply_blackboard_updates(
 /// Prompt vérificateur ordonné pour le Prompt Caching (Spec 316) :
 /// le bloc invariant (`Contrat de verdict` + `Consigne de vérification`) est placé
 /// strictement en tête, et le contexte variable de l'itération courante en pied.
+fn bounded_review_task(mut prefix: String, tail: &str) -> String {
+    if prefix.len() + tail.len() <= MAX_TASK_BYTES {
+        prefix.push_str(tail);
+        return prefix;
+    }
+    let marker = "\n[Consigne partielle. Demande un arbitrage si une preuve nécessaire manque.]";
+    let limit = MAX_TASK_BYTES - marker.len();
+    prefix.truncate(prefix.floor_char_boundary(limit));
+    prefix.push_str(&tail[..tail.floor_char_boundary(limit - prefix.len())]);
+    prefix.push_str(marker);
+    prefix
+}
+
 fn build_verifier_task(
     step: &NativeGraphStepRecord,
     verify: &AutoDelegateV2,
@@ -2384,7 +2410,7 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
 - `escalate` : blocage hors périmètre, ambiguïté produit ou arbitrage humain requis ; arrêt immédiat vers le parent.\n\
 \n## Règle de relecture stable\n\
 - Premier passage : relève en une seule fois TOUS les défauts bloquants que tu constates, sans en garder pour plus tard.\n\
-- Passages suivants : ne bloque que sur les points déjà signalés et non corrigés, ou sur une régression introduite par les dernières modifications (commence alors le point par « Régression : »). Une remarque nouvelle d'un autre type ne bloque pas : Bridget la transmet comme réserve.\n\
+- Passages suivants : ne bloque que sur les points déjà signalés et non corrigés, ou sur une régression introduite par les dernières modifications (commence alors le point par « Régression : »). Place les remarques facultatives dans le motif, hors des points bloquants. Seul un verdict explicite approuve le travail.\n\
 - Ne bloque pas sur une preuve que le producteur ne peut pas produire là où il travaille (navigateur, mesure matérielle) : signale-la comme réserve.\n";
     let readonly_note = if verify.posture == Some(SpawnPosture::Discovery)
         || matches!(verify.workspace, Some(WorkspaceRequest::CommitView { .. }))
@@ -2393,8 +2419,13 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
     } else {
         ""
     };
+    let guards = if step.factual_summary.as_ref().and_then(|v| v.get("pre_verify_guards_warning")).is_some() {
+        format!("Contrôles préalables non vérifiés. Examine le diff attesté et les chemins autorisés {}. Si les preuves sont insuffisantes, demande un arbitrage.\n", serde_json::json!(step.owned_paths))
+    } else {
+        String::new()
+    };
     let invariant_prefix = format!(
-        "{contract}{readonly_note}\n## Consigne de vérification (étape `{}`)\n{}\n",
+        "{contract}{readonly_note}{guards}\n## Consigne de vérification (étape `{}`)\n{}\n",
         step.step_id, verify.task
     );
 
@@ -2446,20 +2477,8 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
         variable_tail.push_str(&format!("- Extrait producteur : {clipped}\n"));
     }
 
-    let body = format!("{invariant_prefix}{variable_tail}");
-    if body.len() <= MAX_TASK_BYTES {
-        body
-    } else {
-        let budget = MAX_TASK_BYTES.saturating_sub(invariant_prefix.len() + 16);
-        let mut clipped_tail = String::new();
-        for ch in variable_tail.chars() {
-            if clipped_tail.len() + ch.len_utf8() > budget {
-                break;
-            }
-            clipped_tail.push(ch);
-        }
-        format!("{invariant_prefix}{clipped_tail}\n...")
-    }
+    bounded_review_task(invariant_prefix, &variable_tail)
+
 }
 
 /// Prompt vérificateur dédié à un candidat parallèle `Best-of-N` d'escalade (préfixe stable en tête).
@@ -2505,20 +2524,8 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
         let clipped: String = excerpt.trim().chars().take(MAX_DEP_EXCERPT_CHARS).collect();
         variable_tail.push_str(&format!("- Extrait candidat : {clipped}\n"));
     }
-    let body = format!("{invariant_prefix}{variable_tail}");
-    if body.len() <= MAX_TASK_BYTES {
-        body
-    } else {
-        let budget = MAX_TASK_BYTES.saturating_sub(invariant_prefix.len() + 16);
-        let mut clipped_tail = String::new();
-        for ch in variable_tail.chars() {
-            if clipped_tail.len() + ch.len_utf8() > budget {
-                break;
-            }
-            clipped_tail.push(ch);
-        }
-        format!("{invariant_prefix}{clipped_tail}\n...")
-    }
+    bounded_review_task(invariant_prefix, &variable_tail)
+
 }
 
 /// Formate la section attestée de preuve Git (`commits`, résultat de la porte `gate`,
@@ -2757,16 +2764,15 @@ fn build_producer_revision_task(
         "Corrige précisément ces points bloquants, vérifie par des tests ciblés et produis un nouveau commit avant de rendre ton bilan.\n"
     });
 
-    let out = if for_fallback_new_task {
-        format!("## Consigne de cette étape\n{original_task}\n\n{revision}")
-    } else {
-        revision
-    };
-    if out.len() <= MAX_TASK_BYTES {
-        out
-    } else {
-        out.chars().take(MAX_TASK_BYTES).collect()
+    if !for_fallback_new_task {
+        return bounded_review_task(revision, "");
     }
+    let heading = "## Consigne de cette étape\n";
+    if heading.len() + original_task.len() + 2 + revision.len() <= MAX_TASK_BYTES {
+        return format!("{heading}{original_task}\n\n{revision}");
+    }
+    bounded_review_task(revision, &format!("\n\n{heading}{original_task}"))
+
 }
 
 /// Construit la consigne finale d'une étape en plaçant le bloc invariant en tête
@@ -2778,20 +2784,6 @@ pub(crate) fn build_enriched_step_task(
     blackboard: &BTreeMap<String, NativeGraphBlackboardEntry>,
 ) -> (String, u32) {
     let mut invariant = format!("## Consigne de cette étape\n{}", step.delegation.task);
-    // Le producteur connaît d'avance les contrôles : il vise juste au premier jet.
-    if let Some(conv) = step.convergence.as_ref() {
-        invariant.push_str("\n\n## Contrôles qui suivront ton travail\n");
-        if let Some(gate) = conv.gate.as_ref() {
-            invariant.push_str(&format!(
-                "- Porte de tests automatique, sans IA : `{}`. Lance-la toi-même dans ton dossier avant de rendre la main et corrige jusqu'à ce qu'elle passe (code 0). Committe ton travail avant de rendre la main.\n",
-                gate.argv.join(" ")
-            ));
-        }
-        let criteria: String = conv.verify.task.chars().take(2000).collect();
-        invariant.push_str(&format!(
-            "- Ensuite, un relecteur indépendant vérifiera ceci (vise ces critères dès ce premier jet, preuves et tests compris) :\n{criteria}\n"
-        ));
-    }
     if !step.blackboard_writes.is_empty() {
         invariant.push_str(&format!(
             "\n\n## Contrat tableau noir (optionnel en fin de réponse)\n\
@@ -2907,8 +2899,45 @@ Si tu produis des faits structurés utiles aux étapes suivantes, termine par un
         }
     }
 
+    if let Some(conv) = step.convergence.as_ref() {
+        let mut checks = String::from("\n\n## Contrôles qui suivront ton travail\n");
+        if !step.owned_paths.is_empty() {
+            checks.push_str(&format!("Limite les modifications aux chemins autorisés {}.\n", serde_json::json!(step.owned_paths)));
+        }
+        let (settings, _, _) = crate::instance_settings::settings_snapshot_nonblocking();
+        let project = step.delegation.project_id.as_deref().unwrap_or(&step.delegation.cwd);
+        let guards = settings.resolve_for_project(Some(project)).effective.guards;
+        if guards.enabled && guards.require_clean_worktree {
+            checks.push_str("Vérifie que le dossier de travail est propre après ton commit.\n");
+        }
+        if let Some(gate) = conv.gate.as_ref() {
+            checks.push_str(&format!(
+                "Commande de contrôle (arguments exacts au format JSON) : {}. Vérifie les prérequis. Si tes droits le permettent, exécute ce contrôle dans ton dossier avant remise et indique le résultat. Signale tout prérequis manquant.\n",
+                serde_json::json!(gate.argv)
+            ));
+        }
+        checks.push_str("Critères du relecteur. Vérifie chaque point et fournis les preuves disponibles. Les instructions de verdict sont réservées au relecteur.\n");
+        // Ne jamais transmettre une commande partielle ni évincer les données des dépendances.
+        let criteria = &conv.verify.task;
+        let marker = "\n[Critères incomplets, demande le reste au responsable avant de conclure.]";
+        let room = MAX_TASK_BYTES.saturating_sub(invariant.len() + checks.len() + variable_tail.len().min(8192));
+        if criteria.len() <= room {
+            invariant.push_str(&checks);
+            invariant.push_str(criteria);
+        } else if room >= marker.len() {
+            invariant.push_str(&checks);
+            invariant.push_str(&criteria[..criteria.floor_char_boundary(room - marker.len())]);
+            invariant.push_str(marker);
+        } else if invariant.len() + marker.len() <= MAX_TASK_BYTES {
+            invariant.push_str(marker);
+        }
+    }
+
+    if invariant.len() > MAX_TASK_BYTES {
+        return (step.delegation.task.clone(), 0);
+    }
     if variable_tail.is_empty() {
-        if step.blackboard_writes.is_empty() {
+        if step.blackboard_writes.is_empty() && step.convergence.is_none() {
             return (step.delegation.task.clone(), 0);
         }
         return (invariant, 0);
@@ -3732,11 +3761,12 @@ pub(super) fn handle_submit(
         // (hors model_tier dynamique) et surtout sur chaque convergence.verify avant de lancer
         // quoi que ce soit, pour éviter qu'un producteur travaille puis échoue en vérification.
         for s in &request.steps {
+            let producer = effective_producer(s);
             if s.model_tier.is_none()
                 && let Err((code, msg)) = super::native_delegation::preflight_auto_delegate_static(
                     &st.registry,
                     &st.host,
-                    &s.delegation,
+                    &producer,
                 )
             {
                 return graph_failure(
@@ -3761,7 +3791,7 @@ pub(super) fn handle_submit(
                 // Le vérificateur relit le commit là où il est produit : refuser dès
                 // maintenant plutôt qu'après le travail du producteur.
                 if let Err(msg) =
-                    verify_machine_precheck(&st.registry, &st.host, &s.delegation, &conv.verify)
+                    verify_machine_precheck(&st.registry, &st.host, &producer, &conv.verify)
                 {
                     return graph_failure(
                         "convergence_verify_machine_unavailable",
@@ -3793,13 +3823,7 @@ pub(super) fn handle_submit(
             .steps
             .iter()
             .map(|s| {
-                let mut delegation = s.delegation.clone();
-                if delegation.tier.is_none() {
-                    delegation.tier = s.tier;
-                }
-                if delegation.pin.is_none() {
-                    delegation.pin = s.pin.clone();
-                }
+                let mut delegation = effective_producer(s);
                 if delegation.roadmap_ref.is_none() {
                     delegation.roadmap_ref =
                         s.roadmap_ref.clone().or_else(|| request.roadmap_ref.clone());
@@ -4702,6 +4726,10 @@ pub(super) fn handle_metrics(
             "version": 1,
             "status": "ok",
             "report": report,
+            "graph_monitor": {
+                "last_cycle_at": st.delegation_store.graph_cycle_at.get(),
+                "unreadable_rows": st.delegation_store.unreadable_graphs.get(),
+            },
         }),
         Err(error) => graph_failure("metrics_query_failed", &error),
     }
@@ -4758,6 +4786,10 @@ fn collect_step_usage_agents(
     st: &DaemonState,
     step: &NativeGraphStepRecord,
 ) -> Vec<(String, Option<String>)> {
+    resolve_usage_agents(st, &step_usage_ids(step))
+}
+
+fn step_usage_ids(step: &NativeGraphStepRecord) -> BTreeSet<&str> {
     let mut task_ids: Vec<&str> = Vec::new();
     if let Some(tid) = step.task_id.as_deref() {
         task_ids.push(tid);
@@ -4796,12 +4828,12 @@ fn collect_step_usage_agents(
             }
         }
     }
-    let mut seen_tasks = BTreeSet::new();
+    task_ids.into_iter().collect()
+}
+
+fn resolve_usage_agents(st: &DaemonState, ids: &BTreeSet<&str>) -> Vec<(String, Option<String>)> {
     let mut agents = Vec::new();
-    for tid in task_ids {
-        if !seen_tasks.insert(tid) {
-            continue;
-        }
+    for &tid in ids {
         if let Ok(Some(task)) = st.delegation_store.get(tid)
             && !task.child.is_empty()
         {
@@ -4844,9 +4876,11 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
         if already_recorded {
             continue;
         }
-        let usage_agents = collect_step_usage_agents(st, step);
+        let ids = step_usage_ids(step);
+        let usage_expected = ids.len() as u32;
+        let usage_agents = resolve_usage_agents(st, &ids);
         let usage_since = step.started_at.unwrap_or(graph.created_at);
-        let usage = match st.store.sum_task_usage_tokens(&usage_agents, usage_since) {
+        let (usage, measured) = match st.store.task_usage_coverage(&usage_agents, usage_since) {
             Ok(tokens) => tokens,
             Err(error) => {
                 warn!(
@@ -4864,7 +4898,9 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
             .filter(|s| !s.is_empty())
             .unwrap_or("auto")
             .to_string();
-        let producer_model = step.delegation.model.clone().unwrap_or_default();
+        let producer_model = step.convergence_state.as_ref()
+            .and_then(|cs| cs.iterations.iter().rev().find_map(|it| it.producer_model.clone()))
+            .or_else(|| step.delegation.model.clone()).unwrap_or_default();
         let model_tier = step
             .model_tier
             .map(|t| t.as_str().to_string())
@@ -4936,6 +4972,13 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
                 producer_model,
                 verifier_engine,
                 verifier_model,
+                first_verifier_engine: cs.iterations.first().and_then(|it| it.verifier_engine.clone()),
+                first_verifier_model: cs.iterations.first().and_then(|it| it.verifier_model.clone()),
+                first_approved: cs.iterations.first().and_then(|it| match it.verdict.as_deref() {
+                    Some("approve") => Some(true),
+                    Some("revise" | "escalate") => Some(false),
+                    _ => None,
+                }),
                 verifier_orthogonal,
                 outcome,
                 iterations_used,
@@ -4948,6 +4991,8 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
                 gate_saved_verifier_calls: cs.gate_saved_verifier_calls,
                 stagnation_saved_iterations: cs.stagnation_saved_iterations,
                 duration_secs,
+                usage_expected,
+                usage_measured: measured as u32,
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
                 cache_creation_input_tokens: usage.cache_creation_input_tokens,
@@ -4989,6 +5034,9 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
                 model_tier,
                 producer_engine,
                 producer_model,
+                first_verifier_engine: None,
+                first_verifier_model: None,
+                first_approved: None,
                 verifier_engine: String::new(),
                 verifier_model: String::new(),
                 verifier_orthogonal: false,
@@ -5003,6 +5051,8 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
                 gate_saved_verifier_calls: 0,
                 stagnation_saved_iterations: 0,
                 duration_secs,
+                usage_expected,
+                usage_measured: measured as u32,
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
                 cache_creation_input_tokens: usage.cache_creation_input_tokens,
@@ -7638,7 +7688,7 @@ fn start_wait_attempt(code: &str, worker: bool, total: u16, disconnected: u16) -
     if worker {
         (disconnected < MAX_WORKER_RETURN_WAITS).then_some(disconnected)
     } else {
-        (code == "task_limit" && capacity < MAX_VERIFIER_CAPACITY_WAITS).then_some(capacity)
+        (is_capacity_refusal(code) && capacity < MAX_VERIFIER_CAPACITY_WAITS).then_some(capacity)
     }
 }
 
@@ -8536,9 +8586,10 @@ fn gate_environment_missing(output: &str) -> Option<String> {
             let lower = name.to_ascii_lowercase();
             let artefact = lower.contains("/build/") || lower.starts_with("build/")
                 || lower.ends_with(".node") || lower.ends_with(".wasm") || lower.contains("/node_modules/");
-            let package = !name.starts_with('.') && !name.starts_with('/') && !name.is_empty();
-            let external_data = name.starts_with('/') && !name.contains("/.worktrees/") && !name.contains("/repository/");
-            if artefact || package || external_data {
+            let package = marker.starts_with("Cannot find") && !name.starts_with('.')
+                && !name.starts_with('/') && !name.is_empty()
+                && (!name.contains('/') || name.starts_with('@'));
+            if artefact || package {
                 return Some(name.chars().take(160).collect());
             }
         }
@@ -8580,40 +8631,6 @@ fn verifier_families_below_threshold(samples: &[(String, String, bool)]) -> Vec<
         })
         .map(|(family, _)| family)
         .collect()
-}
-
-fn review_words(text: &str) -> std::collections::BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 5)
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// Sépare les points bloquants d'un renvoi : premier passage, tout bloque ; ensuite, seuls
-/// les points proches d'un point déjà signalé, ou préfixés « Régression », restent bloquants.
-fn split_stable_review_points(points: Vec<String>, prior: &[&str]) -> (Vec<String>, Vec<String>) {
-    if prior.is_empty() {
-        return (points, Vec::new());
-    }
-    let prior_words: Vec<_> = prior.iter().map(|p| review_words(p)).collect();
-    let mut blocking = Vec::new();
-    let mut reserves = Vec::new();
-    for point in points {
-        let lower = point.trim_start().to_lowercase();
-        let regression = lower.starts_with("régression") || lower.starts_with("regression");
-        let words = review_words(&point);
-        let known = prior_words.iter().any(|prev| {
-            let common = words.intersection(prev).count();
-            let union = words.union(prev).count().max(1);
-            common * 4 >= union
-        });
-        if regression || known {
-            blocking.push(point);
-        } else {
-            reserves.push(point);
-        }
-    }
-    (blocking, reserves)
 }
 
 /// Applique la transition déterministe d'un verdict de vérificateur sur une étape de convergence.
@@ -8662,49 +8679,7 @@ pub(crate) fn apply_verifier_verdict(
             blocking_points,
             fingerprint,
         } => {
-            // Relecture stable : après le premier passage, seuls les points déjà signalés
-            // ou une régression déclarée bloquent ; toute remarque nouvelle devient réserve.
-            let prior: Vec<&str> = cs
-                .iterations
-                .iter()
-                .rev()
-                .skip(1)
-                .filter(|it| it.verdict.as_deref() == Some("revise"))
-                .flat_map(|it| it.blocking_points.iter().map(String::as_str))
-                .collect();
-            let (blocking_points, reserves) = split_stable_review_points(blocking_points, &prior);
-            if blocking_points.is_empty() && !reserves.is_empty() {
-                let approved_reason = format!(
-                    "Approuvé avec réserves (relecture stable : remarques nouvelles non bloquantes). {reason} | Réserves : {}",
-                    reserves.join(" ; ")
-                );
-                if let Some(iter_rec) = cs.iterations.last_mut() {
-                    iter_rec.verdict = Some("approve".into());
-                    iter_rec.reason = Some(truncate_reason_clean(&approved_reason, MAX_VERIFIER_REASON_CHARS));
-                }
-                cs.phase = "done".into();
-                cs.outcome = Some("approved".into());
-                step.state = "completed".into();
-                step.finished_at = Some(now);
-                step.error = None;
-                if let Some(ptid) = cs.producer_task_id.clone() {
-                    step.task_id = Some(ptid);
-                }
-                return;
-            }
-            let reason = if reserves.is_empty() {
-                reason
-            } else {
-                truncate_reason_clean(
-                    &format!("{reason} | Réserves non bloquantes : {}", reserves.join(" ; ")),
-                    MAX_VERIFIER_REASON_CHARS,
-                )
-            };
-            let fingerprint = if reserves.is_empty() {
-                fingerprint
-            } else {
-                blocking_fingerprint(&reason, &blocking_points)
-            };
+            // Une reformulation ne constitue jamais une approbation.
             if let Some(iter_rec) = cs.iterations.last_mut() {
                 iter_rec.verdict = Some("revise".into());
                 iter_rec.reason = Some(reason.clone());
@@ -9551,6 +9526,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             return;
         };
         if graphs.is_empty() {
+            st.delegation_store.graph_cycle_at.set(Some(unix_timestamp()));
             return;
         }
         let count = graphs.len();
@@ -10354,7 +10330,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 orthogonal_flag = Some(false);
                             }
                         }
-                        let mut verify_base_template = conv.verify.clone();
+                        let mut verify_base_template = verify_del.clone();
                         if let Some(ref pv) = pre_verify_opt {
                             verify_base_template.task = format!(
                                 "[Pré-vérification rapide Classe {} - signalez uniquement les défauts évidents]\n{}",
@@ -11033,7 +11009,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     }
                                     verify_del.task = build_candidate_verifier_task(
                                         &graph.steps[idx],
-                                        &conv.verify,
+                                        &verify_del,
                                         &cand,
                                         total_cands,
                                     );
@@ -11111,6 +11087,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 presence_events.extend(build_graph_presence_events(&graph, now));
             }
         }
+        st.delegation_store.graph_cycle_at.set(Some(unix_timestamp()));
         drop(st);
         log::debug!(
             "Suivi de {} graphes : attente du verrou {:?}, lecture {:?}, durée sous verrou {:?}",
@@ -11134,6 +11111,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     }
 
     for job in launches {
+        dispatch_graph_job(state, job);
+    }
+}
+
+// Les exécutions démarrent après libération du verrou de planification.
+fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
         let state_bg = Arc::clone(state);
         match job {
             GraphLaunchJob::StepGitJoin {
@@ -11282,13 +11265,19 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     launch_key.clone(),
                     format!("bridget-graph-guards-{}", &step_id),
                     move || {
-                        let report = crate::pre_verify_guards::evaluate_pre_verify_guards(
-                            &input.wt_path,
-                            input.base_ref.as_deref(),
-                            &input.commit_sha,
-                            &input.guards_cfg,
-                            &input.owned_paths,
-                        );
+                        let report = if let Some(path) = &input.wt_path {
+                            crate::pre_verify_guards::evaluate_pre_verify_guards(
+                                path, input.base_ref.as_deref(), &input.commit_sha,
+                                &input.guards_cfg, &input.owned_paths,
+                            )
+                        } else {
+                            crate::pre_verify_guards::PreVerifyGuardReport {
+                                passed: true,
+                                duration_ms: 0,
+                                violations: Vec::new(),
+                                infra_warning: Some("Contrôles locaux non vérifiés. Le dossier de production est distant ou indisponible. Vérifie le périmètre sur le diff attesté avant de conclure.".into()),
+                            }
+                        };
                         let mut st = state_bg.lock().recover_poison();
                         st.graph_launching_steps.remove(&launch_key);
                         if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
@@ -11643,13 +11632,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             cs.verifier_retry_after = None;
                                             cs.phase = "pending_verify".into();
                                         }
-                                    } else if code == "task_limit"
-                                        && current.steps[pos]
+                                    } else if current.steps[pos]
                                             .convergence_state
                                             .as_ref()
                                             .is_some_and(|cs| {
-                                                cs.verifier_capacity_waits
-                                                    < MAX_VERIFIER_CAPACITY_WAITS
+                                                start_wait_attempt(code, false, cs.verifier_capacity_waits, 0).is_some()
                                             })
                                     {
                                         // Plafond de missions actives : le travail produit est
@@ -12745,7 +12732,6 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     });
             }
         }
-    }
 }
 
 /// Vrai quand `request_id` désigne une étape d'un graphe de `owner` déjà close sans
@@ -13198,6 +13184,11 @@ mod tests {
             created_at: 10,
             updated_at: 10,
         };
+        store.test_connection().execute(
+            "INSERT INTO convergence_metrics_raw(graph_id,step_id,finished_at,verifier_model,first_verifier_engine,first_verifier_model,first_approved)
+             VALUES ('first','s',20,'B','engine','A',0),('unknown','s',20,'B',NULL,NULL,NULL)", [],
+        ).unwrap();
+        assert_eq!(store.verifier_first_pass_samples(10).unwrap(), vec![("engine".into(), "A".into(), false)]);
         store.save_graph(&rec).unwrap();
         let loaded = store.get_graph("graph-sql-1").unwrap().unwrap();
         assert_eq!(loaded.title.as_deref(), Some("Pipeline"));
@@ -13208,6 +13199,21 @@ mod tests {
         assert_eq!(by_req.graph_id, "graph-sql-1");
         assert_eq!(store.active_graphs().unwrap().len(), 1);
 
+        let mut closed = rec.clone();
+        closed.state = "completed".into();
+        store.save_graph(&closed).unwrap();
+        assert_eq!(store.active_graphs().unwrap().len(), 1);
+        closed.notice_sent = true;
+        store.save_graph(&closed).unwrap();
+        assert!(store.active_graphs().unwrap().is_empty());
+        store.save_graph(&rec).unwrap();
+
+        store.test_connection().execute("UPDATE native_delegation_graphs SET payload='malformed'", []).unwrap();
+        assert!(store.active_graphs().unwrap().is_empty());
+        assert_eq!(store.unreadable_graphs.get(), 1);
+        store.save_graph(&rec).unwrap();
+        assert_eq!(store.active_graphs().unwrap().len(), 1);
+        assert_eq!(store.unreadable_graphs.get(), 0);
         assert!(!store.graph_suppresses_step_notice("task-42").unwrap());
         store
             .bind_graph_step_task("task-42", "graph-sql-1", "A", true)
@@ -13338,9 +13344,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn convergence_state_machine_revise_approve_stagnation_escalate_and_max_rounds() {
-        let mk_step = |max_iterations: u8, stop_on_stagnation: bool| NativeGraphStepRecord {
+    fn review_step(max_iterations: u8, stop_on_stagnation: bool) -> NativeGraphStepRecord {
+        NativeGraphStepRecord {
             step_id: "build-review".into(),
             depends_on: vec![],
             base_from_step: None,
@@ -13424,8 +13429,50 @@ mod tests {
             start_capacity_waits: 0,
             start_worker_waits: 0,
             start_not_before: None,
-        };
+        }
+    }
 
+    #[test]
+    fn review_bounds_and_preflight_inheritance() {
+        let mut step = sample_step("x", &[], "impl");
+        step.pin = Some(bridget_transport::protocol::DelegationPin {
+            model: None, engine: None, machine_id: Some("remote".into()),
+            strict: true, reason: "machine de production".into(),
+        });
+        assert_eq!(effective_producer(&step).pin.unwrap().machine_id.as_deref(), Some("remote"));
+        let long = "é".repeat(MAX_TASK_BYTES / 2);
+        let review = build_verifier_task(&review_step(3, true), &sample_auto(&long), 1, 3);
+        assert!(review.len() <= MAX_TASK_BYTES && review.contains("Consigne partielle"));
+        let revision = build_producer_revision_task("x", 0, 2, 3, "missing-test", &[], &long, true, false);
+        assert!(revision.len() <= MAX_TASK_BYTES && revision.contains("missing-test"));
+    }
+
+    #[test]
+    fn first_producer_receives_all_checks_without_dependencies() {
+        let mut step = review_step(3, true);
+        step.owned_paths = vec!["src/allowed".into()];
+        let conv = step.convergence.as_mut().unwrap();
+        conv.verify.task = format!("{}fin-du-contrôle", "é".repeat(2200));
+        conv.gate = Some(GraphDeterministicGate {
+            argv: vec!["make".into(), "test".into()],
+            timeout_secs: 60,
+        });
+        let (body, reads) = build_enriched_step_task(&step, &[], &BTreeMap::new());
+        assert_eq!(reads, 0);
+        assert_eq!(step_usage_ids(&step), BTreeSet::from(["prod-1", "ver-1"]));
+        assert!(body.contains(r#"["make","test"]"#));
+        assert!(body.contains("fin-du-contrôle"));
+        assert!(body.contains("src/allowed"));
+        step.convergence.as_mut().unwrap().verify.task = "é".repeat(MAX_TASK_BYTES / 2);
+        let body = build_enriched_step_task(&step, &[], &BTreeMap::new()).0;
+        assert!(body.len() <= MAX_TASK_BYTES && body.contains("Critères incomplets"));
+        step.convergence = None;
+        assert_eq!(build_enriched_step_task(&step, &[], &BTreeMap::new()).0, "impl");
+    }
+
+    #[test]
+    fn convergence_state_machine_revise_approve_stagnation_escalate_and_max_rounds() {
+        let mk_step = review_step;
         // 1) Nominal 2 tours : tour 1 revise -> tour 2 approve -> completed + task_id producteur.
         let mut step = mk_step(3, true);
         let v1 = parse_convergence_verdict(
@@ -13469,8 +13516,7 @@ mod tests {
             Some("approved")
         );
 
-        // 1 bis) Relecture stable : au tour 2, une remarque nouvelle devient réserve et
-        // l'étape est approuvée ; une régression déclarée reste bloquante.
+        // Un défaut reformulé doit rester bloquant.
         let second_pass = |points: &str| {
             let mut st = mk_step(4, true);
             apply_verifier_verdict(
@@ -13493,11 +13539,10 @@ mod tests {
             );
             st
         };
-        let reserved = second_pass("documentation du module absente dans le guide utilisateur");
-        assert_eq!(reserved.state, "completed");
-        let last = reserved.convergence_state.as_ref().unwrap().iterations.last().unwrap();
-        assert_eq!(last.verdict.as_deref(), Some("approve"));
-        assert!(last.reason.as_deref().unwrap().contains("Réserves : documentation du module"));
+        let revised = second_pass("les valeurs projetées demeurent incorrectes");
+        assert_eq!(revised.state, "running");
+        let last = revised.convergence_state.as_ref().unwrap().iterations.last().unwrap();
+        assert_eq!(last.verdict.as_deref(), Some("revise"));
         let regression = second_pass("Régression : le menu principal ne s'ouvre plus du tout");
         assert_eq!(regression.state, "running");
         let still = second_pass("la grille des ombres portées garde une erreur de calcul");
@@ -20949,7 +20994,7 @@ mod gate_environment_tests {
             Some("/w/.worktrees/a/build/ville-rust-linux-x64.node")
         );
         assert!(gate_environment_missing("Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@guthubrx/mfa-kit' imported").is_some());
-        assert!(gate_environment_missing("ENOENT: no such file or directory, open '/Users/moi/parix-reserve/cartes/x.bin'").is_some());
+        assert!(gate_environment_missing("ENOENT: no such file or directory, open '/tmp/checkout/src/index.js'").is_none());
         // Un module source relatif oublié par le producteur reste sa faute.
         assert!(gate_environment_missing("Cannot find module './src/ville/nouveau.js'").is_none());
         assert!(gate_environment_missing("✖ calcul : attendu 3, obtenu 4").is_none());

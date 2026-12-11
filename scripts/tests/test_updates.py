@@ -98,7 +98,7 @@ class Updates179Tests(unittest.TestCase):
                 update.private_json(path)
 
     def fixture(self, root):
-        home = root / "home"
+        home = root.resolve() / "home"
         namespace = home / "state"
         namespace.mkdir(parents=True, mode=0o700)
         install = home / ".local/lib/bridget-communication"
@@ -121,6 +121,23 @@ class Updates179Tests(unittest.TestCase):
         update.atomic_json(new.parent.parent / "receipt.json", {"version": "0.6.0", "sha256": digest})
         updater.save(candidate=c, checked_at=int(update.time.time()))
         return updater, old, new
+
+    def test_background_sync_single_flight_and_error_visibility(self):
+        with tempfile.TemporaryDirectory() as temp:
+            updater, _, _ = self.fixture(Path(temp))
+            with patch.object(update.threading, "Thread") as thread:
+                updater.start_automanaged()
+                thread.return_value.is_alive.return_value = True
+                updater.start_automanaged()
+                thread.return_value.start.assert_called_once()
+            for code in (1, "timeout"):
+                with patch.object(update.subprocess, "run") as run, patch("sys.stdout", new_callable=io.StringIO) as out:
+                    if code == "timeout":
+                        run.side_effect = update.subprocess.TimeoutExpired("sync", 300)
+                    else:
+                        run.return_value.returncode = code
+                    updater.run_automanaged()
+                    self.assertEqual(json.loads(out.getvalue())["automanaged_exit"], code)
 
     def test209_client_refusal_happens_before_prepare_restart_and_switch(self):
         for verdict in ["client_update_required", "client_check_unavailable"]:
