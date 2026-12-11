@@ -284,7 +284,7 @@ def repair_components(state, config):
     previous=private(path) if path.exists() else {}
     observed={}
     allowed={"bridget-core.service","bridget-mobile.service","bridget-updates.service",
-             "bridget-worker-cartae.service","bridget-worker-sysle2.service","bridget-worker-ksstore.service"}
+             "bridget-worker-cartae.service","bridget-worker-ksstore.service"}
     for unit in config.get("repair_units",[]):
         if unit not in allowed:
             raise ValueError("sentinel_component_not_owned")
