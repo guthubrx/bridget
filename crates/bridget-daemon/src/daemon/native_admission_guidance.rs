@@ -290,7 +290,7 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             Some("cwd"),
         ),
         "keep_alive_out_of_range" => (
-            "Donner keep_alive_secs entre60et7200secondes, ou omettre ce champ.",
+            "Donner keep_alive_secs entre 60 et 7200 secondes (2 h au plus), ou omettre ce champ.",
             "Ce paramètre borne la disponibilité conservée de l’enfant ; il ne règle ni l’attente d’un appel ni la durée de sa mission. Corriger le champ seulement après lecture du sort de l’admission ; ne pas remplacer une tâche connue ou d’issue inconnue.",
             Some("keep_alive_secs"),
         ),
