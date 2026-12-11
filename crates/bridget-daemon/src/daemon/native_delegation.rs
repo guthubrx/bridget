@@ -18534,6 +18534,8 @@ fn append_workspace_result(task: &mut Task) {
 /// worktree au tick suivant au lieu de figer `head_commit = None` définitivement.
 const WORKSPACE_REPORT_TRANSIENT_GRACE_SECS: i64 = 20;
 const WORKSPACE_REPORT_RPC_TIMEOUT_SECS: u64 = 10;
+/// Fenêtre de nouveaux essais d'un rapport de dossier distant en échec.
+const REMOTE_WORKSPACE_REPORT_RETRY_SECS: i64 = 300;
 
 /// Git sans verrou. CAS court par tâche/mission/ronde et premier rapport gagnant.
 /// O(B+log n), B sortie Git bornée ; la garde se libère aussi sur panique.
@@ -18621,6 +18623,20 @@ fn complete_workspace_report(state: &Arc<Mutex<DaemonState>>, job: WorkspaceRepo
                 warn!("rapport worktree différé : descendants indisponibles : {error}");
                 return;
             }
+        }
+    }
+    // Un rapport distant manqué (worker occupé, délai de 10 s dépassé…) se retente
+    // aux tours suivants pendant quelques minutes avant d'être figé « indisponible » :
+    // sans lui, un graphe relirait la base au lieu du travail produit
+    // (graph-1a0c4792, 11/12/2026).
+    if report.is_err() && job.remote.is_some() && !transient_worker_unavailable {
+        let anchor_ts = task.completed_at.unwrap_or(task.updated_at);
+        if unix_timestamp().saturating_sub(anchor_ts) < REMOTE_WORKSPACE_REPORT_RETRY_SECS {
+            warn!(
+                "rapport worktree distant retenté au prochain tour : tâche={}, mission={}, ronde={}",
+                job.task_id, job.mission, job.round
+            );
+            return;
         }
     }
     if transient_worker_unavailable && !job.stopped {
