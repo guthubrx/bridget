@@ -224,6 +224,11 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "Le code indique un refus de résolution de correspondance, sans prouver une absence sur tous les serveurs. Règle de placement : Bridget prépare un projet vers une machine seulement depuis l’hôte source de sa correspondance (souvent le poste de l’utilisateur) ou vers la machine où tourne déjà le parent. Un parent lancé sur un worker (par exemple dans un dépôt préparé sous bridget-projects) ne peut donc pas déléguer vers un autre worker : faire lancer cette mission par l’agent qui tourne sur l’hôte source du projet, ou garder la mission sur la machine du parent. Lire detail.project_checks lorsqu’il est présent : étape et machines concernées. Un ancien reçu sans ce détail ne permet pas de retrouver la machine ni de prouver qu’une cible était déjà choisie. Vérifier les registres source, maître et worker, le dossier source et project_id seulement s’il est imposé. Demander au responsable Bridget une préparation native autorisée ; ne pas inventer un identifiant, déplacer un dossier actif ou copier des clés. Ce code seul ne prouve aucune panne serveur.",
             Some("project_id"),
         ),
+        "remote_origin_host_mismatch" => (
+            "Faites lancer cette mission par un agent de l’hôte source du projet (souvent le poste de l’utilisateur), ou gardez-la sur la machine où vous tournez.",
+            "Règle de placement : une mission distante explicite (machine_id) n’est admise que depuis l’hôte source déclaré du projet, ou vers la machine même où tourne le parent. Un parent lancé sur un worker (par exemple dans un dépôt préparé sous bridget-projects) ne peut pas déléguer vers un autre worker. Deux voies : remettre la demande à l’agent propriétaire qui tourne sur l’hôte source, avec la liste exacte de ce qu’il faut faire ; ou déléguer sans machine_id, ou avec machine_id égal à votre machine, pour un travail qui peut s’y faire. Rien n’a été lancé. Ce refus ne prouve aucune panne de la machine cible ni de réseau. Ne pas copier de clés ni contourner par SSH. Une nouvelle demande corrigée prend une nouvelle request_id.",
+            Some("machine_id"),
+        ),
         "origin_request_invalid" => (
             "Transmettre ce refus au responsable Bridget pour vérifier la source et son attestation.",
             "L’enveloppe du relais d’origine n’a pas passé sa validation. Le champ divergent n’est pas attesté par ce reçu. Ce texte ne renseigne pas la version de la façade. Vérifier le cwd dans le périmètre du parent, la forme du SHA et les faits de session sans élargir les droits. Une réattestation seule ne prouve pas la résolution. Conserver la clé et vérifier son état durable ; ne pas créer de doublon.",
@@ -713,6 +718,7 @@ mod tests {
             "expected_base_commit_required",
             "cwd_outside_parent_project",
             "project_mapping_unknown",
+            "remote_origin_host_mismatch",
             "project_mapping_mismatch",
             "project_mapping_preference_invalid",
             "project_mapping_ambiguous",
