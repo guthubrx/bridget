@@ -16325,6 +16325,12 @@ fn handle_worker_message(
         st.connection_roles
             .insert(conn_id.into(), ConnectionRole::Worker);
         st.worker_probe_connections.remove(conn_id);
+        // Mesure de la reprise après livraison : délai entre le démarrage du maître et
+        // le retour de chaque worker (preuves d'origine indisponibles jusque-là).
+        eprintln!(
+            "bridget_worker_connected {}",
+            serde_json::json!({"machine_id":hello.identity.machine_id,"origin_proof":capabilities.contains(&WorkerCapability::OriginProofV1),"observed_at":unix_now_secs()})
+        );
         let epoch = uuid::Uuid::new_v4().to_string();
         st.remote_workers.insert(
             hello.identity.machine_id.clone(),
