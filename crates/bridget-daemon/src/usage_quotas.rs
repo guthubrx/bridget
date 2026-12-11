@@ -808,6 +808,9 @@ pub(crate) struct QuotaWindow {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta_1h: Option<i16>,
+    /// Compteur propre du sous-plafond chez le fournisseur, s'il diffère de l'usage effectif.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_used_percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1029,6 +1032,10 @@ struct CachedWindow {
     resets_at: Option<i64>,
     status: String,
     observed_at: i64,
+    /// Compteur propre du fournisseur pour un sous-plafond (ex. Fable), quand
+    /// `used_percent` est l'usage effectif borné par le pool hebdomadaire global.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own_used_percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1343,7 +1350,8 @@ fn format_plan_type(raw: &str) -> String {
         "enterprise" => "Enterprise".to_string(),
         "max" => "Max".to_string(),
         "max_5x" | "max5x" => "Max 5x".to_string(),
-        "max_20x" | "max20x" => "Max 20x".to_string(),
+        // Anthropic a renommé Max 20x en « Ultra » (page claude.ai/settings/usage).
+        "max_20x" | "max20x" => "Ultra".to_string(),
         other => other
             .split(['_', '-'])
             .filter(|p| !p.is_empty())
@@ -2595,6 +2603,7 @@ fn record_passive_observation_at(
                 resets_at: fact.resets_at,
                 status: fact.status.clone(),
                 observed_at: now,
+                own_used_percent: None,
             },
         );
         // Si une observation fraîche non épuisée arrive sur la fenêtre hebdomadaire globale (ou un tour
@@ -2804,6 +2813,7 @@ fn parse_codex_rate_limits_response(value: &Value, now: i64) -> Option<CodexProb
             resets_at,
             status,
             observed_at: now,
+            own_used_percent: None,
         });
     }
     Some(CodexProbeResult {
@@ -2879,6 +2889,7 @@ fn parse_antigravity_usage_response(value: &Value, now: i64) -> Option<AgyProbeR
                 resets_at,
                 status,
                 observed_at: now,
+                own_used_percent: None,
             });
         }
     }
@@ -3464,6 +3475,7 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
             resets_at,
             status,
             observed_at: now,
+            own_used_percent: None,
         })
     };
 
@@ -3500,6 +3512,7 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
             resets_at: None,
             status: "idle".to_string(),
             observed_at: now,
+            own_used_percent: None,
         });
     }
     if let Some(w7) = seven_day {
@@ -3592,6 +3605,9 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
                 resets_at,
                 status,
                 observed_at: now,
+                // Le compteur propre (page fournisseur) reste lisible à côté de l'usage
+                // effectif borné par le 7j global (inc. 11/12/2026 : Fable 98 % vs 0 %).
+                own_used_percent: Some(raw_used.round().clamp(0.0, 100.0) as u8),
             });
         }
     }
@@ -3634,6 +3650,7 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
             resets_at,
             status: "rejected".to_string(),
             observed_at: now,
+            own_used_percent: None,
         });
     }
 
@@ -3976,6 +3993,7 @@ fn parse_cursor_usage_response(val: &Value, now: i64) -> Option<CursorProbeResul
         resets_at,
         status,
         observed_at: now,
+        own_used_percent: None,
     };
     Some(CursorProbeResult {
         logged_in: true,
@@ -4155,6 +4173,7 @@ fn parse_glm_usage_response(val: &Value, now: i64) -> Option<GlmProbeResult> {
             resets_at,
             status,
             observed_at: now,
+            own_used_percent: None,
         });
     }
     if windows.is_empty() {
@@ -4436,6 +4455,7 @@ fn collect_live_daemon_rate_limits(now: i64) -> Vec<(String, String, Vec<CachedW
                 resets_at: f.resets_at,
                 status: f.status,
                 observed_at: now,
+                own_used_percent: None,
             })
             .collect::<Vec<_>>();
         if !windows.is_empty() {
@@ -4469,6 +4489,7 @@ fn materialize_windows(
                 resets_at: w.resets_at,
                 status: "reset_elapsed".to_string(),
                 delta_1h: None,
+                own_used_percent: None,
             });
         } else {
             any_live = true;
@@ -4482,6 +4503,7 @@ fn materialize_windows(
                 resets_at: w.resets_at,
                 status: w.status.clone(),
                 delta_1h: None,
+                own_used_percent: w.own_used_percent.filter(|own| Some(*own) != w.used_percent),
             });
         }
     }
@@ -4513,6 +4535,7 @@ fn materialize_remembered_windows(
                 resets_at: w.resets_at,
                 status: "reset_elapsed".to_string(),
                 delta_1h: None,
+                own_used_percent: None,
             });
         } else {
             let remaining = w.used_percent.map(|u| 100u8.saturating_sub(u.min(100)));
@@ -4525,6 +4548,7 @@ fn materialize_remembered_windows(
                 resets_at: w.resets_at,
                 status: w.status.clone(),
                 delta_1h: None,
+                own_used_percent: w.own_used_percent.filter(|own| Some(*own) != w.used_percent),
             });
         }
     }
@@ -4569,6 +4593,7 @@ fn update_remembered_accounts(
                     resets_at: w.resets_at,
                     status: w.status.clone(),
                     observed_at: obs,
+                    own_used_percent: None,
                 },
             );
         }
@@ -8375,7 +8400,7 @@ mod tests {
             auth_ok.account_email.as_deref(),
             Some("fullflare@runbox.com")
         );
-        assert_eq!(auth_ok.plan_type.as_deref(), Some("Max 20x"));
+        assert_eq!(auth_ok.plan_type.as_deref(), Some("Ultra"));
 
         let auth_no = parse_claude_auth_status_response(&json!({ "loggedIn": false })).unwrap();
         assert!(!auth_no.logged_in);
@@ -8411,6 +8436,7 @@ mod tests {
                     resets_at: Some(now + 3600 * 100),
                     status: "allowed".into(),
                     delta_1h: None,
+                    own_used_percent: None,
                 }],
                 credits_balance: None,
                 credits_unlimited: false,
@@ -8583,6 +8609,7 @@ mod tests {
                 resets_at: Some(now - 60),
                 status: "allowed".to_string(),
                 observed_at: now - 3600,
+                own_used_percent: None,
             },
         );
         let (mat, any_live) = materialize_windows(&map, now);
@@ -8605,6 +8632,7 @@ mod tests {
                 resets_at: Some(now + 3600 * 24),
                 status: "allowed".to_string(),
                 observed_at: now - 120,
+                own_used_percent: None,
             },
         );
         map.insert(
@@ -8616,6 +8644,7 @@ mod tests {
                 resets_at: None,
                 status: "allowed".to_string(),
                 observed_at: now - 120,
+                own_used_percent: None,
             },
         );
         let (mat, any_live) = materialize_windows(&map, now);
@@ -8791,6 +8820,7 @@ mod tests {
                     resets_at: Some(now + 400_000),
                     status: "available".into(),
                     observed_at: now - 60,
+                    own_used_percent: None,
                 },
             )])
         };
@@ -8862,6 +8892,7 @@ mod tests {
                         resets_at: Some(now + 180_000),
                         status: "rejected".into(),
                         observed_at: now - 120,
+                        own_used_percent: None,
                     },
                 )]),
                 ..Default::default()
@@ -8908,6 +8939,7 @@ mod tests {
                         resets_at: Some(now + 400_000),
                         status: "available".into(),
                         observed_at: now - 60,
+                        own_used_percent: None,
                     },
                 )]),
                 ..Default::default()
@@ -8932,6 +8964,7 @@ mod tests {
                         resets_at: Some(now + 240_000),
                         status: "available".into(),
                         observed_at: now - 30,
+                        own_used_percent: None,
                     },
                 )]),
                 ..Default::default()
@@ -9027,6 +9060,7 @@ mod tests {
                         resets_at: Some(now + 400_000),
                         status: "rate_limit_reached".into(),
                         observed_at: now - 3600,
+                        own_used_percent: None,
                     },
                 )]),
                 ..Default::default()
@@ -9101,6 +9135,7 @@ mod tests {
                             resets_at: Some(now + 64_000),
                             status: "available".into(),
                             observed_at: now - 60,
+                            own_used_percent: None,
                         },
                     ),
                     (
@@ -9112,6 +9147,7 @@ mod tests {
                             resets_at: Some(now + 200_000),
                             status: "rejected".into(),
                             observed_at: now - 60,
+                            own_used_percent: None,
                         },
                     ),
                 ]),
@@ -9141,6 +9177,7 @@ mod tests {
                             resets_at: Some(now + 500_000),
                             status: "rejected".into(),
                             observed_at: now - 60,
+                            own_used_percent: None,
                         },
                     ),
                     (
@@ -9152,6 +9189,7 @@ mod tests {
                             resets_at: Some(now + 290_000),
                             status: "available".into(),
                             observed_at: now - 60,
+                            own_used_percent: None,
                         },
                     ),
                 ]),
@@ -9228,6 +9266,7 @@ mod tests {
                         resets_at: None,
                         status: "rate_limit_reached".into(),
                         observed_at: now - 300,
+                        own_used_percent: None,
                     },
                 )]),
                 credits_balance: None,
@@ -9403,6 +9442,7 @@ mod tests {
                         resets_at: Some(now + 310_000),
                         status: "available".into(),
                         observed_at: now - 200,
+                        own_used_percent: None,
                     },
                 )]),
                 ..Default::default()
@@ -9430,6 +9470,7 @@ mod tests {
                         resets_at: Some(now + 310_000),
                         status: "rejected".into(),
                         observed_at: now - 200,
+                        own_used_percent: None,
                     },
                 )]),
                 ..Default::default()
@@ -9487,6 +9528,7 @@ mod tests {
                     resets_at: None,
                     status: "rate_limit_reached".into(),
                     observed_at: now - 10,
+                    own_used_percent: None,
                 },
             );
         save_cache_to(&path, &cache).unwrap();
@@ -9604,6 +9646,7 @@ mod tests {
             resets_at: Some(now + 400_000),
             status: "available".into(),
             observed_at: now - 600,
+            own_used_percent: None,
         };
         // Relevé ancien, sans connexions mémorisées : rapprochement par le nom du profil.
         cache.remembered_accounts.insert(
@@ -9681,6 +9724,7 @@ mod tests {
                     resets_at: Some(reset_5h),
                     status: if rem_5h == 0 { "rejected" } else { "available" }.into(),
                     delta_1h: None,
+                    own_used_percent: None,
                 },
                 QuotaWindow {
                     window: "gemini-weekly".into(),
@@ -9691,6 +9735,7 @@ mod tests {
                     resets_at: Some(reset_7d),
                     status: "available".into(),
                     delta_1h: None,
+                    own_used_percent: None,
                 },
             ],
             credits_balance: None,
@@ -9795,6 +9840,7 @@ __BRIDGET_AGY_RC__0
                         resets_at: Some(now + 600_000),
                         status: "available".into(),
                         delta_1h: None,
+                        own_used_percent: None,
                     },
                     QuotaWindow {
                         window: "3p-weekly".into(),
@@ -9805,6 +9851,7 @@ __BRIDGET_AGY_RC__0
                         resets_at: Some(now + 147_000),
                         status: "available".into(),
                         delta_1h: None,
+                        own_used_percent: None,
                     },
                 ],
                 credits_balance: None,
@@ -9837,6 +9884,7 @@ __BRIDGET_AGY_RC__0
                     resets_at: Some(now + 520_000),
                     status: "available".into(),
                     delta_1h: None,
+                    own_used_percent: None,
                 }],
                 credits_balance: None,
                 credits_unlimited: false,
@@ -9923,6 +9971,7 @@ __BRIDGET_AGY_RC__0
                 resets_at: Some(now + 288_000),
                 status: "available".into(),
                 delta_1h: None,
+                own_used_percent: None,
             }],
             credits_balance: None,
             credits_unlimited: false,
@@ -10036,6 +10085,7 @@ __BRIDGET_AGY_RC__0
                             resets_at: Some(now + 100_000),
                             status: "rejected".into(),
                             observed_at: now - 2_500,
+                            own_used_percent: None,
                         },
                     ),
                     (
@@ -10047,6 +10097,7 @@ __BRIDGET_AGY_RC__0
                             resets_at: Some(now + 100_000),
                             status: "allowed".into(),
                             observed_at: now - 60,
+                            own_used_percent: None,
                         },
                     ),
                 ]),
@@ -10092,6 +10143,7 @@ __BRIDGET_AGY_RC__0
                         resets_at: Some(now + 100_000),
                         status: "allowed".into(),
                         observed_at: now - 30,
+                        own_used_percent: None,
                     },
                 )]),
                 observed_at: now - 30,
@@ -10137,6 +10189,7 @@ __BRIDGET_AGY_RC__0
                             resets_at: Some(now + 100_000),
                             status: "rejected".into(),
                             observed_at: now - 600,
+                            own_used_percent: None,
                         },
                     ),
                     (
@@ -10148,6 +10201,7 @@ __BRIDGET_AGY_RC__0
                             resets_at: Some(now + 18_000),
                             status: "idle".into(),
                             observed_at: now - 30,
+                            own_used_percent: None,
                         },
                     ),
                 ]),
@@ -10203,6 +10257,7 @@ __BRIDGET_AGY_RC__0
                     resets_at: Some(now + 18_000),
                     status: "idle".into(),
                     delta_1h: None,
+                    own_used_percent: None,
                 },
                 QuotaWindow {
                     window: "seven_day".into(),
@@ -10213,6 +10268,7 @@ __BRIDGET_AGY_RC__0
                     resets_at: Some(reset_at),
                     status: "active".into(),
                     delta_1h: Some(-4),
+                    own_used_percent: None,
                 },
             ],
             credits_balance: None,
@@ -10245,6 +10301,7 @@ __BRIDGET_AGY_RC__0
                 resets_at: Some(now + 100 * 3600),
                 status: "active".into(),
                 delta_1h: None,
+                own_used_percent: None,
             }],
             credits_balance: None,
             credits_unlimited: false,
@@ -10482,6 +10539,7 @@ __BRIDGET_AGY_RC__0
                 resets_at: Some(now + 32_000),
                 status: "allowed_warning".into(),
                 observed_at: now - 120,
+                own_used_percent: None,
             },
         );
         wins.insert(
@@ -10493,6 +10551,7 @@ __BRIDGET_AGY_RC__0
                 resets_at: None,
                 status: "allowed".into(),
                 observed_at: now - 40,
+                own_used_percent: None,
             },
         );
         cache.entries.insert(
@@ -10549,6 +10608,7 @@ __BRIDGET_AGY_RC__0
             resets_at: None,
             status: "rate_limit_reached".into(),
             observed_at: now - 600,
+            own_used_percent: None,
         };
         let fact_allowed = RateLimitFact {
             window: "unknown".into(),
@@ -10570,6 +10630,7 @@ __BRIDGET_AGY_RC__0
             resets_at: Some(now + 32_000),
             status: "allowed_warning".into(),
             observed_at: now - 120,
+            own_used_percent: None,
         };
         let fact_7d = RateLimitFact {
             window: "seven_day".into(),
@@ -10623,6 +10684,7 @@ __BRIDGET_AGY_RC__0
                         resets_at: Some(now + 400_000),
                         status: "available".into(),
                         observed_at: now - 10,
+                        own_used_percent: None,
                     },
                 )]),
                 ..Default::default()
@@ -10646,6 +10708,7 @@ __BRIDGET_AGY_RC__0
                         resets_at: None,
                         status: "rate_limit_reached".into(),
                         observed_at: now - 128_000,
+                        own_used_percent: None,
                     },
                 )]),
                 ..Default::default()
@@ -10681,6 +10744,7 @@ __BRIDGET_AGY_RC__0
                             resets_at: Some(now + 312_000),
                             status: "rejected".into(),
                             observed_at: now - 149,
+                            own_used_percent: None,
                         },
                     ),
                     (
@@ -10692,6 +10756,7 @@ __BRIDGET_AGY_RC__0
                             resets_at: Some(now + 395_000),
                             status: "available".into(),
                             observed_at: now - 149,
+                            own_used_percent: None,
                         },
                     ),
                 ]),
@@ -10782,6 +10847,7 @@ __BRIDGET_AGY_RC__0
                         resets_at: Some(now + 455_000),
                         status: "available".into(),
                         observed_at: now + 30,
+                        own_used_percent: None,
                     },
                 )]),
                 ..Default::default()
@@ -10911,6 +10977,8 @@ __BRIDGET_AGY_RC__0
             Some(80),
             "Fable doit être borné par la marge restante du pool global seven_day"
         );
+        // Le compteur propre du fournisseur reste exposé à côté de l'usage effectif.
+        assert_eq!(wf_nested.own_used_percent, Some(20));
 
         // 3) Routage : Fable épuisé ne bloque PAS Opus, Sonnet ni Haiku ; mais bloque claude-fable-5-2.
         let dir = std::env::temp_dir().join(format!("bridget-spec477-{}", std::process::id()));
@@ -10983,6 +11051,7 @@ __BRIDGET_AGY_RC__0
             resets_at: Some(now + 400_000),
             status: "available".into(),
             delta_1h: None,
+            own_used_percent: None,
         }];
         merge_quota_windows(
             &mut merged_wins,
@@ -10995,6 +11064,7 @@ __BRIDGET_AGY_RC__0
                 resets_at: Some(now + 400_000),
                 status: "rejected".into(),
                 delta_1h: None,
+                own_used_percent: None,
             }],
             "claude",
         );
@@ -11163,6 +11233,7 @@ __BRIDGET_AGY_RC__0
                 status: status.into(),
                 delta_1h: None,
                 pool: None,
+                own_used_percent: None,
             }],
             credits_balance: None,
             credits_unlimited: false,

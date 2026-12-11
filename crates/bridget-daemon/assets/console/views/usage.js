@@ -1262,13 +1262,19 @@ export function renderUsageView(ctx) {
       return `<button type="button" class="u-mjump" ${attrs} title="${lang === "en" ? "Enter the end date of the paid period" : "Saisir la fin de la période payée"}">${lang === "en" ? "Renewal date: enter" : "Échéance : à saisir"}</button>`;
     }
     const days = Math.round((at - Math.floor(Date.now() / 1000)) / 86400);
-    const when = days > 1 ? `${days} j` : (days === 1 ? (lang === "en" ? "tomorrow" : "demain") : (days === 0 ? (lang === "en" ? "today" : "aujourd'hui") : (lang === "en" ? "passed" : "dépassée")));
+    const when = days > 1 ? `${days} j` : (days === 1 ? (lang === "en" ? "tomorrow" : "demain") : (lang === "en" ? "today" : "aujourd'hui"));
     let day = "";
     try { day = new Date(at * 1000).toLocaleDateString(lang === "en" ? "en-US" : "fr-FR", { day: "numeric", month: "short" }); } catch { day = formatShortDate(at, lang); }
     const label = cancelled
       ? (lang === "en" ? `Ends ${day} · cancelled` : `Fin le ${day} · résilié`)
       : (lang === "en" ? `Renews ${day}` : `Renouvelé le ${day}`);
-    const tone = days < 0 ? "u-muted" : (days <= 7 ? "u-warn" : "");
+    if (days < 0) {
+      const past = cancelled
+        ? (lang === "en" ? `Ended ${formatShortDate(at, lang)}` : `Terminé le ${formatShortDate(at, lang)}`)
+        : (lang === "en" ? `Renewal date passed: ${formatShortDate(at, lang)} · update` : `Échéance passée : ${formatShortDate(at, lang)} · à mettre à jour`);
+      return `<button type="button" class="u-mjump u-warn" ${attrs}>${esc(past)}</button>`;
+    }
+    const tone = days <= 7 ? "u-warn" : "";
     return `<button type="button" class="u-mjump ${tone}" ${attrs} title="${esc(formatShortDate(at, lang) + source)}">${esc(label)} (${esc(when)})</button>`;
   };
 
@@ -1336,7 +1342,11 @@ export function renderUsageView(ctx) {
       const col5 = w5List.length ? w5List.map((w) => renderPacingGauge(w.label || "5h", w, now, "", lang)).join("") : (s.engine === "claude" ? renderPacingGauge("5h", null, now, "via StatusLine", lang) : "");
       // Refus Claude sans type de fenêtre : le dire en clair plutôt qu'afficher « unknown ».
       const winLabel = (w) => (w.window === "unknown" || w.label === "unknown") ? (lang === "en" ? "Limit (type not given)" : "Limite (type non précisé)") : (w.label || "7j");
-      const col7 = w7List.length ? w7List.map((w) => renderPacingGauge(winLabel(w), w, now, "", lang)).join("") : (s.engine === "claude" ? renderPacingGauge("7j", null, now, "via StatusLine", lang) : "");
+      // Sous-plafond borné par le 7j global : montrer aussi le compteur propre du fournisseur.
+      const ownNote = (w) => (typeof w.own_used_percent === "number" && w.own_used_percent !== w.used_percent)
+        ? `<div class="u-rsub">${lang === "en" ? `Own counter: ${w.own_used_percent} % used · capped by the weekly limit` : `Compteur propre : ${w.own_used_percent} % utilisé · limité par le 7j`}</div>`
+        : "";
+      const col7 = w7List.length ? w7List.map((w) => renderPacingGauge(winLabel(w), w, now, "", lang) + ownNote(w)).join("") : (s.engine === "claude" ? renderPacingGauge("7j", null, now, "via StatusLine", lang) : "");
       gauges = `<div class="u-gauges-2"><div class="u-gcol">${col5}</div><div class="u-gcol">${col7}</div></div>`;
     }
 
