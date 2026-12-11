@@ -782,6 +782,30 @@ pub struct InstanceSettings {
     pub projects: BTreeMap<String, ProjectSettingsOverride>,
     #[serde(default)]
     pub introspection: IntrospectionConfig,
+    /// Missions actives simultanées permises à un même agent parent.
+    #[serde(default = "default_max_missions_per_agent")]
+    pub max_active_missions_per_agent: u16,
+    /// Missions actives simultanées permises sur toute la flotte.
+    #[serde(default = "default_max_missions_fleet")]
+    pub max_active_missions_fleet: u16,
+}
+
+pub const DEFAULT_MAX_MISSIONS_PER_AGENT: u16 = 16;
+pub const DEFAULT_MAX_MISSIONS_FLEET: u16 = 128;
+fn default_max_missions_per_agent() -> u16 {
+    DEFAULT_MAX_MISSIONS_PER_AGENT
+}
+fn default_max_missions_fleet() -> u16 {
+    DEFAULT_MAX_MISSIONS_FLEET
+}
+
+/// Plafonds de missions actives réglés (agent parent, flotte), lus sans bloquer.
+pub fn mission_caps() -> (usize, usize) {
+    let (settings, _, _) = settings_snapshot_nonblocking();
+    (
+        usize::from(settings.max_active_missions_per_agent),
+        usize::from(settings.max_active_missions_fleet),
+    )
 }
 
 impl Default for InstanceSettings {
@@ -808,6 +832,8 @@ impl InstanceSettings {
             machine_identities: BTreeMap::new(),
             projects: BTreeMap::new(),
             introspection: IntrospectionConfig::default(),
+            max_active_missions_per_agent: DEFAULT_MAX_MISSIONS_PER_AGENT,
+            max_active_missions_fleet: DEFAULT_MAX_MISSIONS_FLEET,
         }
     }
 
@@ -961,6 +987,14 @@ impl InstanceSettings {
             return Err(
                 "auto_demote_by_age_months doit etre compris entre 0 et 120 mois".into(),
             );
+        }
+        if !(1..=64).contains(&self.max_active_missions_per_agent) {
+            return Err("max_active_missions_per_agent doit être compris entre 1 et 64".into());
+        }
+        if !(8..=512).contains(&self.max_active_missions_fleet)
+            || self.max_active_missions_fleet < self.max_active_missions_per_agent
+        {
+            return Err("max_active_missions_fleet doit être compris entre 8 et 512, et au moins égal au plafond par agent".into());
         }
         for (cls, eff) in &self.class_default_efforts {
             let norm = eff.trim().to_ascii_lowercase();
@@ -1853,6 +1887,23 @@ fn apply_section_mutation_in_memory(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
 
+            // Plafonds de missions : réglage d'instance, jamais par projet.
+            let mut patch = patch.clone();
+            for (key, slot) in [
+                ("max_active_missions_per_agent", &mut current.max_active_missions_per_agent),
+                ("max_active_missions_fleet", &mut current.max_active_missions_fleet),
+            ] {
+                if let Some(value) = patch.as_object_mut().and_then(|p| p.remove(key)) {
+                    if scope != "global" {
+                        return Err(format!("{key} se règle seulement pour toute l'instance"));
+                    }
+                    *slot = value
+                        .as_u64()
+                        .and_then(|v| u16::try_from(v).ok())
+                        .ok_or_else(|| format!("{key} doit être un entier"))?;
+                }
+            }
+            let patch = &patch;
             if scope == "global" {
                 apply_global_patch(&mut current.global, patch, &reset_keys)?;
             } else if let Some(pid) = scope.strip_prefix("project:") {

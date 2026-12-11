@@ -15133,9 +15133,9 @@ fn admit_delegate(
             .count();
         drop(work);
         let existing_auto_slot = usize::from(auto_receipt.is_some());
-        if active + reservations >= crate::delegation::MAX_ACTIVE_ADMISSIONS + existing_auto_slot
-            || instance_active + instance_reservations
-                >= crate::delegation::MAX_ACTIVE_ADMISSIONS_PER_OWNER + existing_auto_slot
+        let (per_agent_cap, fleet_cap) = crate::instance_settings::mission_caps();
+        if active + reservations >= fleet_cap + existing_auto_slot
+            || instance_active + instance_reservations >= per_agent_cap + existing_auto_slot
         {
             return Err("task_limit".into());
         }
