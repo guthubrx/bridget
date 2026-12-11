@@ -2834,7 +2834,18 @@ impl LinkWorker {
                     .iter()
                     .any(|p| reply_id(&p.request_id) == id)
                 {
-                    warn!("réponse {id} non remise, conservée : {reason}");
+                    if reply_refusal_is_final(&reason) {
+                        // Refus définitif : la retenter ne changera rien. L'abandonner
+                        // évite une boucle de renvois toutes les 10 s.
+                        warn!("réponse {id} abandonnée, refus définitif : {reason}");
+                        self.response_sent.retain(|request, _| reply_id(request) != id);
+                        self.state.pending.retain(|p| reply_id(&p.request_id) != id);
+                        if let Err(e) = self.state.save(&self.state_path) {
+                            warn!("abandon de réponse : {e}");
+                        }
+                    } else {
+                        warn!("réponse {id} non remise, conservée : {reason}");
+                    }
                 }
             }
             DaemonToWrapper::RequestList { requests } => {
@@ -4435,6 +4446,11 @@ impl LinkWorker {
             );
             reply.id = reply_id(&pending.request_id);
             reply.in_reply_to = Some(pending.request_id.clone());
+            // Une réponse suit une demande que l'autre agent a lancée : l'échange
+            // inter-projets est déjà de son fait. Sans ce motif, une réponse vers un
+            // autre projet était refusée puis retentée sans fin (t3-9f0140c8, 26 h).
+            reply.cross_project_reason =
+                Some("Réponse à une demande reçue de cet agent.".to_string());
             send_wrapper_message(&self.writer, WrapperToDaemon::Send(reply));
             self.response_sent
                 .insert(pending.request_id.clone(), Instant::now());
@@ -4536,6 +4552,19 @@ fn publish_title(writer: &Arc<Mutex<Option<BufWriter<UnixStream>>>>, title: &str
 
 /// Identifiant déterministe de la réponse à une demande : deux envois issus
 /// du même `request_id` portent le même identifiant, jamais deux réponses.
+/// Refus d'une réponse relayée qu'un nouvel envoi identique ne lèvera jamais.
+fn reply_refusal_is_final(reason: &str) -> bool {
+    [
+        "cross_project_reason_required",
+        "invalid_cross_project_reason",
+        "hops_exhausted",
+        "duplicate_content",
+        "quarantined",
+    ]
+    .iter()
+    .any(|code| reason.starts_with(code))
+}
+
 pub(crate) fn reply_id(request_id: &str) -> String {
     format!("t3-{}", stable_uuid(&format!("t3code-reply:{request_id}")))
 }
