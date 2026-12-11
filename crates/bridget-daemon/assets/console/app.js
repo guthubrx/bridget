@@ -3548,7 +3548,7 @@ function handleEditSubscriptionProfile(engine, accountKey, current, options) {
   const curPrice = typeof cur.monthly_price === "number" ? cur.monthly_price : null;
   const presetsHtml = presets.length
     ? `<div class="field">
-        <span>Paliers ${esc(engine)} (sélection en 1 clic)</span>
+        <span>Paliers ${esc({ claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor", glm: "GLM" }[engKey] || engine)} (sélection en 1 clic)</span>
         <div class="plan-presets" id="profPresetList">
           ${presets.map((p, idx) => {
             const isAct = curLbl && curLbl === String(p.label).toLowerCase() && (curPrice === null || curPrice === p.monthly_price);
@@ -3559,19 +3559,31 @@ function handleEditSubscriptionProfile(engine, accountKey, current, options) {
         </div>
       </div>`
     : "";
-  const body = `<p>Choisissez un palier fournisseur ou ajustez le tarif mensuel. L'arbitre « Zéro gâchis » pondère la priorité selon la capacité réelle de chaque forfait.</p>
-    <div class="u-flex-col-9-mt8">
-      <div class="row-sub">Compte : <strong>${esc(cur.account_label || accountKey)}</strong> (${esc(engine)})</div>
-      ${presetsHtml}
-      <label class="field"><span>Nom du forfait</span><input id="profPlan" type="text" value="${esc(cur.plan_label || "")}" placeholder="Ultra, Pro 200, AI Pro, Plus…" /></label>
+  const vendorName = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor", glm: "GLM" }[engKey] || engine;
+  const planFields = `<label class="field"><span>Nom du forfait</span><input id="profPlan" type="text" value="${esc(cur.plan_label || "")}" placeholder="Ultra, Pro 200, AI Pro, Plus…" /></label>
       <div class="field-inline">
         <label class="field"><span>Tarif mensuel</span><input id="profPrice" type="number" min="0" step="1" value="${esc(cur.monthly_price ?? "")}" placeholder="200" /></label>
         <label class="field"><span>Devise</span><select id="profCur"><option value="€" ${cur.currency === "€" ? "selected" : ""}>€</option><option value="$" ${cur.currency !== "€" ? "selected" : ""}>$</option></select></label>
       </div>
-      <label class="field"><span>Page officielle d'usage / reset (optionnel)</span><input id="profUrl" type="url" value="${esc(cur.reset_url || "")}" placeholder="https://claude.ai/settings/usage" /></label>
-      <label class="field"><span>Fin de la période payée (renouvellement)</span><input id="profRenewal" type="date" value="${esc(epochToDateInput(cur.renewal_at))}" /></label>
+      <label class="field"><span>Page officielle d'usage / reset (optionnel)</span><input id="profUrl" type="url" value="${esc(cur.reset_url || "")}" placeholder="https://claude.ai/settings/usage" /></label>`;
+  const renewalFields = `<label class="field"><span>Fin de la période payée (renouvellement)</span><input id="profRenewal" type="date" value="${esc(epochToDateInput(cur.renewal_at))}" /></label>
       <label class="u-label-check-start"><input id="profCancelled" type="checkbox" ${cur.subscription_cancelled || cancelFlow ? "checked" : ""} /> <span>Résilié chez le fournisseur : l'abonnement s'arrête à cette date, sans renouvellement</span></label>
-      ${billingUrl ? `<div class="row-sub">${cancelFlow ? "La page du fournisseur vient de s'ouvrir. Vérifiez que vous êtes sur le bon compte, résiliez, puis enregistrez ici. Bridget ne résilie rien lui-même. " : ""}<button type="button" class="btn sm" id="profBillingBtn">Ouvrir la page de l'abonnement ↗</button></div>` : ""}
+      ${billingUrl ? `<div><button type="button" class="btn sm" id="profBillingBtn">Ouvrir la page de l'abonnement ${esc(vendorName)} ↗</button></div>` : ""}`;
+  const account = `<div class="row-sub">Compte : <strong>${esc(cur.account_label || accountKey)}</strong> (${esc(vendorName)})</div>`;
+  // La résiliation garde le forfait déjà saisi : ses champs restent présents mais masqués.
+  const body = cancelFlow
+    ? `<p>${billingUrl ? "La page d'abonnement du fournisseur vient de s'ouvrir dans une fenêtre dédiée. Vérifiez que vous êtes sur le bon compte et résiliez-y. " : ""}Indiquez ensuite ici la date de fin de la période payée. Bridget ne résilie rien lui-même : il note la décision et affiche la date de fin.</p>
+    <div class="u-flex-col-9-mt8">
+      ${account}
+      ${renewalFields}
+      <div hidden>${planFields}</div>
+    </div>`
+    : `<p>Choisissez un palier fournisseur ou ajustez le tarif mensuel. L'arbitre « Zéro gâchis » pondère la priorité selon la capacité réelle de chaque forfait.</p>
+    <div class="u-flex-col-9-mt8">
+      ${account}
+      ${presetsHtml}
+      ${planFields}
+      ${renewalFields}
     </div>`;
   openModal(cancelFlow ? "Résilier l'abonnement" : "Palier, tarif et échéance de l'abonnement", body, [
     { label: "Annuler", onClick: closeModal },

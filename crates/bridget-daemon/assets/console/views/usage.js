@@ -139,7 +139,7 @@ function renderHeadroomCard(data, lang, refreshing) {
   const summary = hr ? (lang === "en" ? hr.summary_en : hr.summary_fr) : (lang === "en" ? "Waiting for live quota probe." : "En attente de la sonde quotas.");
   const topOpp = hr && hr.opportunities && hr.opportunities[0];
   const oppPill = topOpp && topOpp.lag_points > 0
-    ? `<span class="pill lag">+${topOpp.lag_points} pts · ${esc(topOpp.engine)}</span>`
+    ? `<span class="pill lag">+${topOpp.lag_points} pts · ${esc(providerTitle(topOpp.engine))}</span>`
     : "";
 
   return `<section class="headroom-card">
@@ -410,6 +410,7 @@ function trajPoolTag(t) {
   if (t.engine !== "antigravity") return "";
   if (w.includes("gemini")) return "Gemini";
   if (w.includes("3p") || w.includes("claude") || w.includes("gpt")) return "Claude/GPT";
+  if (String(t.window || "").toLowerCase() === "unknown" || String(t.window_label || "").toLowerCase() === "unknown") return "Limite (type non précisé)";
   return t.window_label || "";
 }
 
@@ -1260,13 +1261,15 @@ export function renderUsageView(ctx) {
     if (!at) {
       return `<button type="button" class="u-mjump" ${attrs} title="${lang === "en" ? "Enter the end date of the paid period" : "Saisir la fin de la période payée"}">${lang === "en" ? "Renewal date: enter" : "Échéance : à saisir"}</button>`;
     }
-    const days = Math.ceil((at - now) / 86400);
-    const when = days > 1 ? (lang === "en" ? `in ${days} days` : `dans ${days} j`) : (days === 1 ? (lang === "en" ? "tomorrow" : "demain") : (days === 0 ? (lang === "en" ? "today" : "aujourd'hui") : (lang === "en" ? "passed" : "dépassée")));
+    const days = Math.round((at - Math.floor(Date.now() / 1000)) / 86400);
+    const when = days > 1 ? `${days} j` : (days === 1 ? (lang === "en" ? "tomorrow" : "demain") : (days === 0 ? (lang === "en" ? "today" : "aujourd'hui") : (lang === "en" ? "passed" : "dépassée")));
+    let day = "";
+    try { day = new Date(at * 1000).toLocaleDateString(lang === "en" ? "en-US" : "fr-FR", { day: "numeric", month: "short" }); } catch { day = formatShortDate(at, lang); }
     const label = cancelled
-      ? (lang === "en" ? `Ends ${formatShortDate(at, lang)} · cancelled` : `Se termine le ${formatShortDate(at, lang)} · résilié`)
-      : (lang === "en" ? `Renews ${formatShortDate(at, lang)}` : `Renouvellement le ${formatShortDate(at, lang)}`);
+      ? (lang === "en" ? `Ends ${day} · cancelled` : `Fin le ${day} · résilié`)
+      : (lang === "en" ? `Renews ${day}` : `Renouvelé le ${day}`);
     const tone = days < 0 ? "u-muted" : (days <= 7 ? "u-warn" : "");
-    return `<button type="button" class="u-mjump ${tone}" ${attrs}>${esc(label)} · ${esc(when)}${esc(source)}</button>`;
+    return `<button type="button" class="u-mjump ${tone}" ${attrs} title="${esc(formatShortDate(at, lang) + source)}">${esc(label)} (${esc(when)})</button>`;
   };
 
   const renderResets = (s) => {
@@ -1331,7 +1334,9 @@ export function renderUsageView(ctx) {
       const w5List = wins.filter((w) => isFiveHourWindow(w));
       const w7List = wins.filter((w) => !isFiveHourWindow(w));
       const col5 = w5List.length ? w5List.map((w) => renderPacingGauge(w.label || "5h", w, now, "", lang)).join("") : (s.engine === "claude" ? renderPacingGauge("5h", null, now, "via StatusLine", lang) : "");
-      const col7 = w7List.length ? w7List.map((w) => renderPacingGauge(w.label || "7j", w, now, "", lang)).join("") : (s.engine === "claude" ? renderPacingGauge("7j", null, now, "via StatusLine", lang) : "");
+      // Refus Claude sans type de fenêtre : le dire en clair plutôt qu'afficher « unknown ».
+      const winLabel = (w) => (w.window === "unknown" || w.label === "unknown") ? (lang === "en" ? "Limit (type not given)" : "Limite (type non précisé)") : (w.label || "7j");
+      const col7 = w7List.length ? w7List.map((w) => renderPacingGauge(winLabel(w), w, now, "", lang)).join("") : (s.engine === "claude" ? renderPacingGauge("7j", null, now, "via StatusLine", lang) : "");
       gauges = `<div class="u-gauges-2"><div class="u-gcol">${col5}</div><div class="u-gcol">${col7}</div></div>`;
     }
 
@@ -1348,7 +1353,7 @@ export function renderUsageView(ctx) {
       : (lang === "en" ? "Switch OAuth account on one or all machines" : "Changer le compte connecté sur une ou plusieurs machines d'un coup");
     const cancelBtn = ya && ya.subscription_cancelled
       ? ""
-      : `<button class="u-btn" type="button" title="${lang === "en" ? "Open the provider's subscription page, then record the cancellation" : "Ouvrir la page d'abonnement du fournisseur, puis noter la résiliation"}" data-usage-cancel-eng="${esc(s.engine)}" data-usage-cancel-key="${esc(s.account_email || s.account_id || s.id)}">${lang === "en" ? "Cancel…" : "Résilier…"}</button>`;
+      : `<button class="u-mjump" type="button" title="${lang === "en" ? "Open the provider's subscription page, then record the cancellation" : "Ouvrir la page d'abonnement du fournisseur, puis noter la résiliation"}" data-usage-cancel-eng="${esc(s.engine)}" data-usage-cancel-key="${esc(s.account_email || s.account_id || s.id)}">${lang === "en" ? "Cancel…" : "Résilier…"}</button>`;
     const manageBtn = `<button class="u-btn${s.logged_in === false ? " warn-b" : ""}" type="button" title="${esc(manageTitle)}" data-manage-sub="${esc(s.id)}">${s.logged_in === false ? (lang === "en" ? "Sign in" : "Connecter") : (lang === "en" ? "Switch" : "Changer")}</button>`;
 
     const subTrajs = trajsBySub.get(s.id) || [];
@@ -1374,12 +1379,12 @@ export function renderUsageView(ctx) {
       <div class="u-who">
         <div class="u-flex-row-wrap-5"><span class="u-email">${esc(s.account_label)}</span>${badge}${renderPlanBtn(s)}</div>
         ${chips}
-        ${renderRenewal(s)}
+        ${renderRenewal(s)}${cancelBtn}
       </div>
       ${gauges}
       ${sparkHtml}
       ${renderResets(s)}
-      <div class="u-acts">${pinBtn}${refBtn}${manageBtn}${cancelBtn}</div>
+      <div class="u-acts">${pinBtn}${refBtn}${manageBtn}</div>
     </div>`;
   };
 
