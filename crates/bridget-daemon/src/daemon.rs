@@ -9149,12 +9149,21 @@ fn handle_register_with_channel(
             }
             info!("agent '{}' enregistré ({})", final_agent_id, conn_id);
             state.revoke_identity_authorizations(conn_id);
-            let credential = state.conn_instances.contains_key(conn_id).then(|| {
-                let proof = bridget_transport::protocol::IdentityCredential::new(format!(
-                    "{}{}",
-                    uuid::Uuid::new_v4().simple(),
-                    uuid::Uuid::new_v4().simple()
-                ));
+            let credential = state.conn_instances.get(conn_id).cloned().map(|instance| {
+                // Même instance revenue après une mise à jour : garder sa preuve. Ses
+                // connexions auxiliaires (serveur MCP de la session) la détiennent déjà ;
+                // une preuve neuve les refusait « credential_mismatch » jusqu'à ce qu'elles
+                // relisent la nouvelle (11/12/2026).
+                let proof = active_hot_reload_grace_session(state, &final_agent_id)
+                    .filter(|grace| grace.instance_id == instance)
+                    .map(|grace| grace.credential.clone())
+                    .unwrap_or_else(|| {
+                        bridget_transport::protocol::IdentityCredential::new(format!(
+                            "{}{}",
+                            uuid::Uuid::new_v4().simple(),
+                            uuid::Uuid::new_v4().simple()
+                        ))
+                    });
                 state
                     .identity_credentials
                     .insert(conn_id.into(), proof.clone());
