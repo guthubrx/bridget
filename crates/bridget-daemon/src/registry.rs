@@ -2529,16 +2529,38 @@ fn validate_routing_policy(
         let Some(definition) = agents.get(&connection.agent_type) else {
             return Err("routing_connection_agent_unknown".into());
         };
-        if !profile_value(&connection.connection_id)
-            || (connection.enabled && !valid_routing_machine(&connection.machine_id, machines))
-            || !valid_routing_engine(&connection.engine, &definition.protocol)
-            || connection
-                .display_name
-                .as_deref()
-                .is_some_and(|name| !profile_value(name))
-            || !connection_ids.insert(connection.connection_id.as_str())
+        // Nommer la connexion et la cause : un refus sans détail laissait le registre
+        // bloqué sans piste (inc. 11/12/2026, machine absente de `machines`).
+        let cause = if !profile_value(&connection.connection_id) {
+            Some("identifiant de connexion invalide".to_string())
+        } else if connection.enabled && !valid_routing_machine(&connection.machine_id, machines) {
+            Some(format!(
+                "machine « {} » absente de la section machines (déclarer la machine ou désactiver la connexion)",
+                connection.machine_id
+            ))
+        } else if !valid_routing_engine(&connection.engine, &definition.protocol) {
+            Some(format!(
+                "moteur « {} » incompatible avec le protocole {:?}",
+                connection.engine, definition.protocol
+            ))
+        } else if connection
+            .display_name
+            .as_deref()
+            .is_some_and(|name| !profile_value(name))
         {
-            return Err("routing_connection_invalid".into());
+            Some("nom affiché invalide".to_string())
+        } else if !connection_ids.insert(connection.connection_id.as_str()) {
+            Some("identifiant de connexion en double".to_string())
+        } else {
+            None
+        };
+        if let Some(cause) = cause {
+            let id = if profile_value(&connection.connection_id) {
+                connection.connection_id.as_str()
+            } else {
+                "?"
+            };
+            return Err(format!("routing_connection_invalid: connexion {id} : {cause}"));
         }
         let Some(models) = policy.model_catalog.get(&connection.connection_id) else {
             return Err("routing_catalogue_connection_missing".into());

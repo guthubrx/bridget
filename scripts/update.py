@@ -582,7 +582,6 @@ class Updater:
                 if pending is not None:
                     self.save(candidate=None, error=None)
                 self.report("up_to_date")
-                self.run_automanaged()
             elif automatic or manual:
                 if self.state.get("client_probe_block_generation") == policy.get("check_generation", 0):
                     self.report("client_check_unavailable", installed)
@@ -805,14 +804,19 @@ def main():
         return
     lock_path = root / "update-host.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    watch = os.environ.get("BRIDGET_UPDATE_WATCH") == "1"
     with os.fdopen(fd, "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
+            if not watch:
+                return
+            # Un passage ponctuel (livraison) tient le verrou : la surveillance attend
+            # sa fin au lieu de quitter, sinon le service reste arrêté jusqu'au
+            # prochain redémarrage et plus rien n'est synchronisé.
+            fcntl.flock(lock, fcntl.LOCK_EX)
         updater = Updater(home, root)
         updater.recover()
-        watch = os.environ.get("BRIDGET_UPDATE_WATCH") == "1"
         while True:
             try:
                 updater.step(force=not watch)
@@ -824,6 +828,9 @@ def main():
                 except Exception:  # noqa: S110  l'état d'erreur est déjà enregistré par save() juste avant
                     pass
                 print(json.dumps({"status": "deferred", "code": code}), flush=True)
+            # Modèles et CLI fournisseurs : synchronisation due quel que soit l'état de
+            # la mise à jour de Bridget (un contrôle client bloqué ne doit pas la suspendre).
+            updater.run_automanaged()
             if not watch:
                 return
             if updater.link.resolve() != updater.original:
