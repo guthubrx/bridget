@@ -1,5 +1,6 @@
 ---
 name: bridget
+portable: true
 description: "Communiquer, déléguer, consulter les quotas restants (`usage`) et coordonner avec Bridget : missions natives, annuaire, messages, fils partagés, passations et console web. À utiliser pour `/bridget usage`, créer un sous-agent, contacter un agent, demander une revue ou transmettre un résultat."
 ---
 
