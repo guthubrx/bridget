@@ -42,6 +42,7 @@ jobs:
           cargo test -p bridget-transport --lib --locked
           cargo test -p bridget-daemon --lib --locked --features bridget-daemon/test-support -- spec306 mobile::store::tests mobile::http::tests sentinel::tests
       - name: Reprises, annulations, contrôle du travail et quotas
+        if: ${{ !cancelled() }}
         run: make test-fiabilite
   tests-e2e-baseline:
     runs-on: ubuntu-latest
