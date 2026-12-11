@@ -1,5 +1,6 @@
 ---
 name: bridget-usage
+portable: true
 description: "Afficher immédiatement les quotas restants de tous les abonnements Bridget (Codex, Antigravity, Claude, Cursor) à 0 jeton LLM."
 ---
 
