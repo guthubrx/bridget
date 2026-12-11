@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check clippy lint lint-scripts build release test daemon install install-k1 test-install-k1-preflight install-ronde test-ronde uninstall clean clean-builds test-build-cleanup check-build-target
+.PHONY: fmt fmt-check clippy lint lint-scripts build release test test-fiabilite daemon install install-k1 test-install-k1-preflight install-ronde test-ronde uninstall clean clean-builds test-build-cleanup check-build-target
 
 BINARY = bridget
 INSTALL_DIR = $(HOME)/.local/bin
@@ -22,6 +22,16 @@ test:
 	python3 scripts/build.py cargo build -p bridget-daemon
 	python3 scripts/build.py cargo test
 
+# Les essais de graphes ne doivent ni lire le registre personnel ni joindre le démon actif.
+test-fiabilite:
+	@set -eu; umask 077; \
+	root=$$(mktemp -d /tmp/b.XXXXXX); \
+	trap 'rm -rf "$$root"' EXIT; \
+	unset BRIDGET_SOCKET; \
+	export TMPDIR=$$(cd "$$root" && pwd -P); \
+	export BRIDGET_HOME="$$TMPDIR/home"; mkdir "$$BRIDGET_HOME"; \
+	python3 scripts/build.py cargo --local test -p bridget-daemon --lib --locked --features test-support -- daemon::native_graphs:: console_ui::tests
+
 fmt:
 	cargo fmt --all
 
@@ -31,7 +41,7 @@ fmt-check:
 clippy:
 	python3 scripts/build.py cargo clippy --workspace --all-targets --locked --features bridget-daemon/test-support -- -D warnings
 
-build release test clippy: check-build-target
+build release test test-fiabilite clippy: check-build-target
 
 check-build-target:
 	@test -n "$$CARGO_TARGET_DIR" || { printf '%s\n' 'Cible de compilation indisponible : vérifiez la configuration et le volume avant de relancer cette recette.' >&2; exit 2; }
