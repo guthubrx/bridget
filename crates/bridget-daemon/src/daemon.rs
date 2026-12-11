@@ -12872,6 +12872,20 @@ fn prepare_dispatch(
         {
             return Err(("routing", display_name_recipient_refusal(st, &target)));
         }
+        // Un avis sans réveil pour un enfant natif admis mais pas encore connecté
+        // (mission « starting ») se conserve : il lui sera montré à sa première
+        // réponse d'outil. Aucune remise ni réveil (inc. 11/12/2026).
+        RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(_))
+            if store_only
+                && st
+                    .delegation_store
+                    .for_child(&routing_to)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|task| !task.terminal()) =>
+        {
+            String::new()
+        }
         RouterAction::Reject(error) => return Err(("routing", error.to_string())),
     };
     Ok(PreparedDispatch {

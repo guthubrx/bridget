@@ -26084,3 +26084,77 @@ fn enfant_natif_sans_projet_atteste_prend_le_projet_de_son_parent() {
     drop(st);
     let _ = std::fs::remove_file(config.db_path);
 }
+
+#[test]
+fn avis_pour_enfant_admis_pas_encore_connecte_est_conserve() {
+    let label = "avis-enfant-starting";
+    let (template_state, template_config, tasks) = control158_state_with_tasks(label);
+    let mut task = tasks[1].clone();
+    drop(template_state);
+    let _ = std::fs::remove_file(template_config.db_path);
+    let (mut st, config) = state_with_registered_agent(label);
+    let (writer, _reader) = control_socket(label);
+    st.connections.insert("conn-1".into(), writer);
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "guidance-client",
+        "012_scope_guidance_avis1",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    shared
+        .lock()
+        .unwrap()
+        .client_negotiations
+        .get_mut("guidance-client")
+        .unwrap()
+        .capabilities
+        .push(ClientCapability::SendInformationV1);
+    let child = "89000000-0000-4000-8000-0000000009d1";
+    let mut message = idempotent_message("contexte complémentaire");
+    message.to = child.into();
+    message.intent = Some(bridget_core::MessageIntent::StoreOnly);
+    let send = |shared: &Arc<Mutex<DaemonState>>, message: &bridget_core::BridgetMessage, id: &str| {
+        handle_wrapper_message(
+            "guidance-client",
+            WrapperToDaemon::SendIdempotent {
+                message: message.clone(),
+                message_id: id.into(),
+                issued_at: unix_now_secs(),
+            },
+            shared,
+        )
+        .unwrap()
+    };
+    // Sans mission connue : refus ordinaire, rien n'est conservé.
+    let refused = send(&shared, &message, "avis-0");
+    assert!(
+        !matches!(
+            refused,
+            DaemonToWrapper::IdempotencyResult { issue: IdempotencyIssue::Accepted { .. }, .. }
+        ),
+        "{refused:?}"
+    );
+    {
+        let mut st = shared.lock().unwrap();
+        task.owner = message.from.clone();
+        task.child = child.into();
+        task.child_instance = None;
+        task.state = "starting".into();
+        st.delegation_store
+            .insert(&task, label, &serde_json::to_vec(&task.request).unwrap())
+            .unwrap();
+    }
+    let mut second = message.clone();
+    second.id = "avis-1-msg".into();
+    let response = send(&shared, &second, "avis-1");
+    assert!(
+        matches!(
+            response,
+            DaemonToWrapper::IdempotencyResult { issue: IdempotencyIssue::Accepted { .. }, .. }
+        ),
+        "{response:?}"
+    );
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
