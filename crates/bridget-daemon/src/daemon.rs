@@ -10746,9 +10746,50 @@ fn handle_delivery_ack(
     }
 }
 
+/// Refus explicite pour l'agent d'une mission native terminée : il ne reviendra
+/// pas. Le propriétaire de la mission garde le résultat et peut ouvrir une ronde.
+fn ended_mission_child_refusal(st: &DaemonState, target: &str) -> Option<String> {
+    let task = st.delegation_store.for_child(target).ok().flatten()?;
+    if !task.terminal() {
+        return None;
+    }
+    let owner_name = st
+        .store
+        .agent_display_name(&task.owner)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| task.owner.clone());
+    let ended = task
+        .completed_at
+        .map(|at| {
+            format!(
+                ", terminée depuis {} min",
+                unix_now_secs().saturating_sub(at).max(0) / 60
+            )
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "agent introuvable: {target} était l'agent de la mission {} (état {}{ended}) ; \
+         il n'existe plus et ne recevra plus de message. Rien n'a été envoyé. Adressez-vous \
+         au propriétaire de la mission, « {owner_name} » ({}) : il peut relire le résultat \
+         (bridget_task_status) ou ouvrir une nouvelle ronde (bridget_task_continue). \
+         Ce refus concerne ce seul destinataire ; vos autres envois continuent.",
+        task.task_id, task.state, task.owner
+    ))
+}
+
 /// Destinataire connu de Bridget sans route active à cet instant : présence
 /// enregistrée, session de reprise après rechargement ou mission enfant active.
 fn recipient_known_without_route(st: &DaemonState, recipient: &str) -> bool {
+    if st
+        .delegation_store
+        .for_child(recipient)
+        .ok()
+        .flatten()
+        .is_some_and(|task| task.terminal())
+    {
+        return false;
+    }
     st.presences.values().any(|presence| presence.name == recipient)
         || st.hot_reload_grace_sessions.contains_key(recipient)
         || st
@@ -12969,6 +13010,16 @@ fn prepare_dispatch(
                     || st.presences.values().any(|presence| presence.name == routing_to)) =>
         {
             String::new()
+        }
+        // Enfant d'une mission terminée : l'agent n'existe plus. Le dire, et
+        // nommer le propriétaire à contacter (inc. 11/12/2026, 68d04c43).
+        RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(target)) => {
+            return Err((
+                "routing",
+                ended_mission_child_refusal(st, &target).unwrap_or_else(|| {
+                    bridget_core::router::RouterError::AgentNotFound(target).to_string()
+                }),
+            ));
         }
         RouterAction::Reject(error) => return Err(("routing", error.to_string())),
     };

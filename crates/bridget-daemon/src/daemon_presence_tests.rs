@@ -26158,3 +26158,62 @@ fn avis_pour_enfant_admis_pas_encore_connecte_est_conserve() {
     drop(shared);
     let _ = std::fs::remove_file(config.db_path);
 }
+
+/// Incident 11/12/2026 : envoi vers l'agent d'une mission terminée. Le refus
+/// dit que l'agent n'existe plus et nomme le propriétaire, et la clé est figée.
+#[test]
+fn envoi_vers_enfant_de_mission_terminee_nomme_le_proprietaire() {
+    let label = "envoi-enfant-termine";
+    let (template_state, template_config, tasks) = control158_state_with_tasks(label);
+    let mut task = tasks[1].clone();
+    drop(template_state);
+    let _ = std::fs::remove_file(template_config.db_path);
+    let (mut st, config) = state_with_registered_agent(label);
+    let (writer, _reader) = control_socket(label);
+    st.connections.insert("conn-1".into(), writer);
+    let child = "89000000-0000-4000-8000-0000000009d2";
+    let owner = "89000000-0000-4000-8000-000000000301";
+    task.owner = owner.into();
+    task.child = child.into();
+    task.child_instance = None;
+    task.state = "result_available".into();
+    task.completed_at = Some(unix_now_secs() - 600);
+    st.delegation_store
+        .insert(&task, label, &serde_json::to_vec(&task.request).unwrap())
+        .unwrap();
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "enfant-termine-client",
+        "012_scope_enfant_termine",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    let mut message = idempotent_message("question pour un enfant fini");
+    message.to = child.into();
+    let response = handle_wrapper_message(
+        "enfant-termine-client",
+        WrapperToDaemon::SendIdempotent {
+            message,
+            message_id: "enfant-termine-1".into(),
+            issued_at: unix_now_secs(),
+        },
+        &shared,
+    )
+    .unwrap();
+    match response {
+        DaemonToWrapper::IdempotencyResult {
+            issue: IdempotencyIssue::Rejected { category, reason, .. },
+            ..
+        } => {
+            assert_eq!(category, "routing");
+            assert!(reason.contains("il n'existe plus"), "{reason}");
+            assert!(reason.contains(owner), "{reason}");
+            assert!(reason.contains(&task.task_id), "{reason}");
+            assert!(reason.contains("terminée depuis 10 min"), "{reason}");
+            assert!(!reason.starts_with("refus provisoire"), "{reason}");
+        }
+        other => panic!("refus attendu : {other:?}"),
+    }
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
