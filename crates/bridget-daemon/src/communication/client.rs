@@ -1480,11 +1480,13 @@ pub(crate) fn registered_connection_until(
     socket: &Path,
     deadline: Instant,
 ) -> Result<DaemonConnection, ClientError> {
-    // L'inscription n'émet aucune commande métier. Reprendre jusqu'à deux
+    // L'inscription n'émet aucune commande métier. Reprendre jusqu'à quatre
     // coupures transitoires (ex. micro-coupure tunnel socat ou redémarrage bref)
     // avec une courte temporisation bornée dans l'échéance du caller, sans
     // jamais rejouer sa mutation. Un délai consommé ou un refus d'identité reste terminal.
-    const BACKOFF_MS: [u64; 2] = [150, 350];
+    // Fenêtre portée à environ 2,8 s (11/12) : une coupure de tunnel de plus de
+    // 0,5 s rendait binding_transport_unavailable alors qu'un rejeu immédiat passait.
+    const BACKOFF_MS: [u64; 4] = [150, 350, 800, 1500];
     let mut attempt: usize = 0;
     loop {
         let result = (|| {
