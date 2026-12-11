@@ -22972,6 +22972,14 @@ pub(super) fn resolve_capability_class_excluding_pub(
             if blocked_profiles.contains(&(rc.machine_id.clone(), base_eng, profile_key, pool)) {
                 continue;
             }
+            // Un effort demandé exige un modèle qui l'expose : sinon la classe retenait un
+            // modèle sans axe effort (gemini-4-carbon-high) et l'admission refusait
+            // « effort_not_exposed » au lieu de prendre Claude Sonnet (Parix, 11/12/2026).
+            if let Some(effort) = delegation.effort.as_deref()
+                && !rc.supported_efforts.iter().any(|supported| supported == effort)
+            {
+                continue;
+            }
             let rank_fam = if eff_fam.is_empty() {
                 engine_norm
             } else {
