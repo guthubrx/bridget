@@ -1321,6 +1321,8 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
     let mut monthly_price: Option<u32> = None;
     let mut currency = String::new();
     let mut reset_url = String::new();
+    let mut renewal_at: Option<i64> = None;
+    let mut cancelled: Option<bool> = None;
     let mut email = String::new();
     let mut force = false;
 
@@ -1347,7 +1349,7 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
             k @ ("--registry" | "--path" | "--engine" | "--machines" | "--targets" | "--slot"
             | "--from" | "--machine" | "--profile-dir" | "--mode" | "--pinned" | "--relay"
             | "--model" | "--tier" | "--account" | "--plan" | "--price" | "--currency"
-            | "--reset-url" | "--email") => {
+            | "--reset-url" | "--email" | "--renewal-at" | "--cancelled") => {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| format!("argument manquant pour {k}"))?
@@ -1398,6 +1400,16 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                     }
                     "--currency" => currency = val,
                     "--reset-url" => reset_url = val,
+                    "--renewal-at" => {
+                        renewal_at = val.trim().parse::<i64>().ok().filter(|at| *at > 0);
+                    }
+                    "--cancelled" => {
+                        cancelled = match val.trim() {
+                            "true" | "yes" | "1" => Some(true),
+                            "false" | "no" | "0" => Some(false),
+                            other => return Err(format!("--cancelled attend true ou false, reçu {other:?}")),
+                        };
+                    }
                     "--email" => email = val,
                     _ => {}
                 }
@@ -1545,6 +1557,8 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                 monthly_price,
                 currency: (!currency.trim().is_empty()).then(|| currency.trim().to_string()),
                 reset_url: (!reset_url.trim().is_empty()).then(|| reset_url.trim().to_string()),
+                renewal_at,
+                cancelled: cancelled.filter(|c| *c),
             };
             file.subscription_profiles.insert(key.clone(), meta.clone());
             file.updated_at = std::time::SystemTime::now()

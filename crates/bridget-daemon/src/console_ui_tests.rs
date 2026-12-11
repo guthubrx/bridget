@@ -773,8 +773,8 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 11_800,
-        "budget UI dépassé : {ui_lines} lignes (max 11800 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons, Spec 326 Paramètres rail, Spec 327 grammaire-kit + CSP stricte, refonte Énergie & Routage, cockpit Efficacité et incident-kit 1.5.0 : pastille, boîte Mes incidents)"
+        ui_lines <= 11_900,
+        "budget UI dépassé : {ui_lines} lignes (max 11900 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons, Spec 326 Paramètres rail, Spec 327 grammaire-kit + CSP stricte, refonte Énergie & Routage, cockpit Efficacité et incident-kit 1.5.0 : pastille, boîte Mes incidents, échéance et résiliation des abonnements)"
     );
 }
 

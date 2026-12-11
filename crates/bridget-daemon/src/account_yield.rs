@@ -198,6 +198,12 @@ pub(crate) struct SubscriptionProfileMeta {
     pub currency: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_url: Option<String>,
+    /// Fin de la période payée (renouvellement ou fin si résilié), en secondes Unix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_at: Option<i64>,
+    /// Résilié chez le fournisseur : l'abonnement s'arrête à `renewal_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -509,6 +515,10 @@ pub(crate) struct AccountYieldScore {
     pub currency: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subscription_cancelled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining_7d_percent: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1263,6 +1273,8 @@ pub(crate) fn score_account_snapshots(
                 monthly_price,
                 currency,
                 reset_url,
+                renewal_at: None,
+                subscription_cancelled: false,
                 remaining_7d_percent: ex.rem_7d,
                 remaining_5h_percent: ex.rem_5h,
                 next_reset_7d_at: ex.reset_7d,
@@ -1439,6 +1451,8 @@ pub(crate) fn recommendations_from_subscriptions(
                     row.monthly_price = price;
                     row.currency = cur;
                     row.reset_url = url;
+                    row.renewal_at = ov.renewal_at.filter(|at| *at > 0);
+                    row.subscription_cancelled = ov.cancelled.unwrap_or(false);
                 }
             }
             out.push(rec);
@@ -1988,6 +2002,7 @@ mod tests {
             monthly_price: Some(250),
             currency: Some("€".into()),
             reset_url: None,
+            ..Default::default()
         };
         let (lbl2, price2, cur2, _) = infer_subscription_meta("antigravity", None, Some(&custom));
         assert_eq!(lbl2.as_deref(), Some("AI Ultra Perso"));
@@ -2105,6 +2120,7 @@ mod tests {
                 monthly_price: Some(20),
                 currency: Some("$".into()),
                 reset_url: None,
+                ..Default::default()
             },
         );
         arb.subscription_profiles.insert(
@@ -2114,10 +2130,19 @@ mod tests {
                 monthly_price: Some(200),
                 currency: Some("$".into()),
                 reset_url: None,
+                renewal_at: Some(now + 3 * 86_400),
+                cancelled: Some(true),
             },
         );
         let recs = recommendations_from_subscriptions(&[sub_pro, sub_ultra], &arb, now);
         let gem = recs.iter().find(|r| r.engine == "antigravity" && r.pool == "gemini").unwrap();
+        // L'échéance et la résiliation saisies remontent jusqu'à la console.
+        let ultra = gem.ranking.iter().find(|r| r.account_key == "b@runbox.com").unwrap();
+        assert_eq!(ultra.renewal_at, Some(now + 3 * 86_400));
+        assert!(ultra.subscription_cancelled);
+        let pro = gem.ranking.iter().find(|r| r.account_key == "a@gmail.com").unwrap();
+        assert_eq!(pro.renewal_at, None);
+        assert!(!pro.subscription_cancelled);
         assert_eq!(gem.recommended_account_key.as_deref(), Some("b@runbox.com"));
         assert!(gem.ranking[0].score > gem.ranking[1].score);
 
