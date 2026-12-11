@@ -3514,8 +3514,32 @@ const DEFAULT_PLAN_PRESETS = {
   ],
 };
 
-function handleEditSubscriptionProfile(engine, accountKey, current) {
+// Page officielle où l'utilisateur gère (ou résilie) son abonnement. Aucune API publique
+// ne permet de résilier à sa place : Bridget ouvre la page et note la décision.
+const SUBSCRIPTION_BILLING_URLS = {
+  codex: "https://chatgpt.com/#settings/Subscription",
+  claude: "https://claude.ai/settings/billing",
+  antigravity: "https://one.google.com/",
+  cursor: "https://www.cursor.com/settings",
+};
+
+function epochToDateInput(epochSecs) {
+  if (typeof epochSecs !== "number" || epochSecs <= 0) return "";
+  const d = new Date(epochSecs * 1000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function dateInputToEpoch(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || "").trim());
+  if (!m) return null;
+  return Math.floor(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0).getTime() / 1000);
+}
+
+function handleEditSubscriptionProfile(engine, accountKey, current, options) {
   const cur = current || {};
+  const cancelFlow = Boolean(options && options.cancel);
+  const billingUrl = SUBSCRIPTION_BILLING_URLS[String(engine || "").toLowerCase()] || "";
+  if (cancelFlow && billingUrl) openResetPopupWindow(billingUrl);
   const engKey = String(engine || "").toLowerCase();
   const presets = (state.arbitrageData && state.arbitrageData.plan_presets && state.arbitrageData.plan_presets[engKey])
     || DEFAULT_PLAN_PRESETS[engKey]
@@ -3545,8 +3569,11 @@ function handleEditSubscriptionProfile(engine, accountKey, current) {
         <label class="field"><span>Devise</span><select id="profCur"><option value="€" ${cur.currency === "€" ? "selected" : ""}>€</option><option value="$" ${cur.currency !== "€" ? "selected" : ""}>$</option></select></label>
       </div>
       <label class="field"><span>Page officielle d'usage / reset (optionnel)</span><input id="profUrl" type="url" value="${esc(cur.reset_url || "")}" placeholder="https://claude.ai/settings/usage" /></label>
+      <label class="field"><span>Fin de la période payée (renouvellement)</span><input id="profRenewal" type="date" value="${esc(epochToDateInput(cur.renewal_at))}" /></label>
+      <label class="u-label-check-start"><input id="profCancelled" type="checkbox" ${cur.subscription_cancelled || cancelFlow ? "checked" : ""} /> <span>Résilié chez le fournisseur : l'abonnement s'arrête à cette date, sans renouvellement</span></label>
+      ${billingUrl ? `<div class="row-sub">${cancelFlow ? "La page du fournisseur vient de s'ouvrir. Vérifiez que vous êtes sur le bon compte, résiliez, puis enregistrez ici. Bridget ne résilie rien lui-même. " : ""}<button type="button" class="btn sm" id="profBillingBtn">Ouvrir la page de l'abonnement ↗</button></div>` : ""}
     </div>`;
-  openModal("Palier & tarif de l'abonnement", body, [
+  openModal(cancelFlow ? "Résilier l'abonnement" : "Palier, tarif et échéance de l'abonnement", body, [
     { label: "Annuler", onClick: closeModal },
     {
       label: "Enregistrer",
@@ -3557,10 +3584,16 @@ function handleEditSubscriptionProfile(engine, accountKey, current) {
         const monthly_price = rawPrice !== "" ? Number(rawPrice) : null;
         const currency = document.getElementById("profCur").value || "$";
         const reset_url = (document.getElementById("profUrl").value || "").trim() || null;
+        const renewal_at = dateInputToEpoch(document.getElementById("profRenewal").value);
+        const cancelled = Boolean(document.getElementById("profCancelled").checked);
+        if (cancelled && !renewal_at) {
+          showFeedback("err", "✕", "Indiquez la date de fin de la période payée pour un abonnement résilié.");
+          return;
+        }
         try {
           await apiRequest("/api/accounts/profile", {
             method: "POST",
-            body: JSON.stringify({ engine, account_key: accountKey, plan_label, monthly_price, currency, reset_url }),
+            body: JSON.stringify({ engine, account_key: accountKey, plan_label, monthly_price, currency, reset_url, renewal_at, cancelled }),
           });
           closeModal();
           showFeedback("ok", "✓", `Palier enregistré pour ${cur.account_label || accountKey}.`);
@@ -3572,6 +3605,8 @@ function handleEditSubscriptionProfile(engine, accountKey, current) {
       },
     },
   ]);
+  const billingBtn = document.getElementById("profBillingBtn");
+  if (billingBtn) billingBtn.onclick = () => openResetPopupWindow(billingUrl);
   const presetRoot = document.getElementById("profPresetList");
   if (presetRoot) {
     for (const btn of presetRoot.querySelectorAll("[data-plan-preset]")) {

@@ -1245,6 +1245,30 @@ export function renderUsageView(ctx) {
     return `<button type="button" class="arb-plan-btn u-ml-6" data-usage-plan-eng="${esc(s.engine)}" data-usage-plan-key="${esc(key)}">${esc(txt)} ✎</button>`;
   };
 
+  // Échéance de l'abonnement : date saisie (ou cycle de facturation Cursor), résiliation notée.
+  const renderRenewal = (s) => {
+    const ya = findYieldAccount(data, arbitrageData, s);
+    const key = s.account_email || s.account_id || s.id;
+    const cancelled = Boolean(ya && ya.subscription_cancelled);
+    let at = ya && typeof ya.renewal_at === "number" ? ya.renewal_at : null;
+    let source = "";
+    if (!at && s.engine === "cursor") {
+      const w = (s.windows || []).find((x) => typeof x.resets_at === "number" && x.resets_at > now);
+      if (w) { at = w.resets_at; source = lang === "en" ? " (Cursor billing cycle)" : " (cycle de facturation Cursor)"; }
+    }
+    const attrs = `data-usage-plan-eng="${esc(s.engine)}" data-usage-plan-key="${esc(key)}"`;
+    if (!at) {
+      return `<button type="button" class="u-mjump" ${attrs} title="${lang === "en" ? "Enter the end date of the paid period" : "Saisir la fin de la période payée"}">${lang === "en" ? "Renewal date: enter" : "Échéance : à saisir"}</button>`;
+    }
+    const days = Math.ceil((at - now) / 86400);
+    const when = days > 1 ? (lang === "en" ? `in ${days} days` : `dans ${days} j`) : (days === 1 ? (lang === "en" ? "tomorrow" : "demain") : (days === 0 ? (lang === "en" ? "today" : "aujourd'hui") : (lang === "en" ? "passed" : "dépassée")));
+    const label = cancelled
+      ? (lang === "en" ? `Ends ${formatShortDate(at, lang)} · cancelled` : `Se termine le ${formatShortDate(at, lang)} · résilié`)
+      : (lang === "en" ? `Renews ${formatShortDate(at, lang)}` : `Renouvellement le ${formatShortDate(at, lang)}`);
+    const tone = days < 0 ? "u-muted" : (days <= 7 ? "u-warn" : "");
+    return `<button type="button" class="u-mjump ${tone}" ${attrs}>${esc(label)} · ${esc(when)}${esc(source)}</button>`;
+  };
+
   const renderResets = (s) => {
     if ((s.engine !== "codex" && s.engine !== "claude") || typeof s.manual_resets_available !== "number") {
       return `<div class="u-resets"><span class="u-muted">-</span></div>`;
@@ -1322,6 +1346,9 @@ export function renderUsageView(ctx) {
     const manageTitle = s.logged_in === false
       ? (lang === "en" ? "Sign in on one or more machines" : "Connecter sur une ou plusieurs machines")
       : (lang === "en" ? "Switch OAuth account on one or all machines" : "Changer le compte connecté sur une ou plusieurs machines d'un coup");
+    const cancelBtn = ya && ya.subscription_cancelled
+      ? ""
+      : `<button class="u-btn" type="button" title="${lang === "en" ? "Open the provider's subscription page, then record the cancellation" : "Ouvrir la page d'abonnement du fournisseur, puis noter la résiliation"}" data-usage-cancel-eng="${esc(s.engine)}" data-usage-cancel-key="${esc(s.account_email || s.account_id || s.id)}">${lang === "en" ? "Cancel…" : "Résilier…"}</button>`;
     const manageBtn = `<button class="u-btn${s.logged_in === false ? " warn-b" : ""}" type="button" title="${esc(manageTitle)}" data-manage-sub="${esc(s.id)}">${s.logged_in === false ? (lang === "en" ? "Sign in" : "Connecter") : (lang === "en" ? "Switch" : "Changer")}</button>`;
 
     const subTrajs = trajsBySub.get(s.id) || [];
@@ -1347,11 +1374,12 @@ export function renderUsageView(ctx) {
       <div class="u-who">
         <div class="u-flex-row-wrap-5"><span class="u-email">${esc(s.account_label)}</span>${badge}${renderPlanBtn(s)}</div>
         ${chips}
+        ${renderRenewal(s)}
       </div>
       ${gauges}
       ${sparkHtml}
       ${renderResets(s)}
-      <div class="u-acts">${pinBtn}${refBtn}${manageBtn}</div>
+      <div class="u-acts">${pinBtn}${refBtn}${manageBtn}${cancelBtn}</div>
     </div>`;
   };
 
@@ -1629,6 +1657,14 @@ export function renderUsageView(ctx) {
       const sub = subs.find((s) => s.engine === eng && (s.account_email === key || s.account_id === key || s.id === key));
       const ya = sub ? findYieldAccount(data, arbitrageData, sub) : null;
       if (onEditProfile) onEditProfile(eng, key, ya || { account_label: sub ? sub.account_label : key, plan_label: sub ? sub.plan_type : "" });
+    };
+  }
+  for (const cb of root.querySelectorAll("[data-usage-cancel-eng]")) {
+    cb.onclick = () => {
+      const eng = cb.getAttribute("data-usage-cancel-eng"), key = cb.getAttribute("data-usage-cancel-key");
+      const sub = subs.find((s) => s.engine === eng && (s.account_email === key || s.account_id === key || s.id === key));
+      const ya = sub ? findYieldAccount(data, arbitrageData, sub) : null;
+      if (onEditProfile) onEditProfile(eng, key, ya || { account_label: sub ? sub.account_label : key, plan_label: sub ? sub.plan_type : "" }, { cancel: true });
     };
   }
   for (const rb of root.querySelectorAll("[data-usage-reset]")) {

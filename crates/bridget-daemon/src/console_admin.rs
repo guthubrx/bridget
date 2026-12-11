@@ -3676,6 +3676,11 @@ pub(crate) struct SubscriptionProfileSetRequest {
     pub currency: Option<String>,
     #[serde(default)]
     pub reset_url: Option<String>,
+    /// Fin de la période payée, en secondes Unix (absent ou 0 : inconnue).
+    #[serde(default)]
+    pub renewal_at: Option<i64>,
+    #[serde(default)]
+    pub cancelled: Option<bool>,
 }
 
 pub(crate) async fn route_api_accounts_profile_set(
@@ -3721,6 +3726,16 @@ pub(crate) async fn route_api_accounts_profile_set(
             args.push("--reset-url".into());
             args.push(url.trim().to_string());
         }
+        let renewal_at = req.renewal_at.filter(|at| *at > 0);
+        if let Some(at) = renewal_at {
+            args.push("--renewal-at".into());
+            args.push(at.to_string());
+        }
+        let cancelled = req.cancelled.unwrap_or(false);
+        if cancelled {
+            args.push("--cancelled".into());
+            args.push("true".into());
+        }
         let master_res = run_bridget_accounts_on_host(&master.host, &local_machine, &args)?;
         // Miroir local immédiat.
         let local_arb = crate::account_yield::default_arbitrage_path();
@@ -3733,6 +3748,8 @@ pub(crate) async fn route_api_accounts_profile_set(
                 monthly_price: req.monthly_price.filter(|p| *p > 0),
                 currency: req.currency.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                 reset_url: req.reset_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                renewal_at,
+                cancelled: cancelled.then_some(true),
             },
         );
         let _ = crate::account_yield::save_arbitrage_file(&local_arb, &local_file);
