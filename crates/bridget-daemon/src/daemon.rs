@@ -12779,9 +12779,21 @@ fn prepare_dispatch(
         && reply_sender_conn.is_none()
         && !specialist_requests::is_human_request(st, message)
     {
+        // Trace fermée (sans corps) : rend ce refus mesurable dans le journal.
+        let auxiliary = st.auxiliary_connections.contains(conn_id);
+        let grace = active_hot_reload_grace_session(st, &routing_from).is_some();
+        warn!(
+            "bridget_reply_sender_unavailable {}",
+            serde_json::json!({"sender": routing_from, "auxiliary": auxiliary, "hot_reload_grace": grace, "observed_at": unix_timestamp()})
+        );
+        let detail = if auxiliary {
+            " Ici, la session MCP de cet agent est bien attestée, mais la route de réception de son fil n'est pas encore rétablie auprès de Bridget (souvent quelques secondes après une relance ou une reconnexion). Rejouez la même demande dans 10 à 30 s ; vos autres outils restent utilisables. Si le refus persiste plus de 2 min, envoyez sans reply et signalez ce code au mainteneur Bridget."
+        } else {
+            ""
+        };
         return Err((
             "reply_sender_unavailable",
-            "--reply requiert un agent Bridget connecté ; lance la commande depuis un wrapper actif ou envoie sans --reply".to_string(),
+            format!("--reply requiert un agent Bridget connecté ; lance la commande depuis un wrapper actif ou envoie sans --reply.{detail}"),
         ));
     }
     if message.reply
