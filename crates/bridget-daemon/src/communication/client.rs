@@ -1483,15 +1483,23 @@ pub(crate) fn registered_connection_until(
     // L'inscription n'émet aucune commande métier. Reprendre jusqu'à quatre
     // coupures transitoires (ex. micro-coupure tunnel socat ou redémarrage bref)
     // avec une courte temporisation bornée dans l'échéance du caller, sans
-    // jamais rejouer sa mutation. Un délai consommé ou un refus d'identité reste terminal.
-    // Fenêtre portée à environ 2,8 s (11/12) : une coupure de tunnel de plus de
-    // 0,5 s rendait binding_transport_unavailable alors qu'un rejeu immédiat passait.
+    // jamais rejouer sa mutation. Un refus d'identité reste terminal.
     const BACKOFF_MS: [u64; 4] = [150, 350, 800, 1500];
     let mut attempt: usize = 0;
     loop {
+        let now = Instant::now();
+        // Réserver une seconde ouverture si le premier canal reste muet.
+        // Les appels à échéance courte gardent leur fenêtre entière.
+        let attempt_deadline =
+            if attempt == 0 && deadline.saturating_duration_since(now) >= Duration::from_secs(7) {
+                now + Duration::from_secs(5)
+            } else {
+                deadline
+            };
         let result = (|| {
-            let mut connection = DaemonConnection::connect_until(socket, deadline)?;
+            let mut connection = DaemonConnection::connect_until(socket, attempt_deadline)?;
             authenticate_auxiliary(&mut connection, identity, instance_id, socket)?;
+            connection.set_deadline(deadline);
             Ok(connection)
         })();
         match result {

@@ -2,8 +2,21 @@ use super::*;
 
 #[test]
 fn spec241_registration_reply_lost_recovers_before_one_mutation() {
+    registration_recovers_before_one_mutation(false);
+}
+
+#[test]
+fn registration_silent_stream_recovers_before_one_mutation() {
+    registration_recovers_before_one_mutation(true);
+}
+
+fn registration_recovers_before_one_mutation(silent: bool) {
     let identity = "24100000-0000-4000-8000-000000000241";
-    let path = crate::mcp_identity::mock_socket("241-register-reply");
+    let path = crate::mcp_identity::mock_socket(if silent {
+        "silent-register"
+    } else {
+        "241-register-reply"
+    });
     let listener = UnixListener::bind(&path).unwrap();
     crate::mcp_identity::mock_private_identity(&path, identity, "instance-241");
     let server = thread::spawn(move || {
@@ -21,6 +34,14 @@ fn spec241_registration_reply_lost_recovers_before_one_mutation() {
                     if agent_id == identity && instance_id == "instance-241"));
             registrations += 1;
             if attempt == 0 {
+                if silent {
+                    // Garder le canal ouvert jusqu'à l'abandon du client.
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(8)))
+                        .unwrap();
+                    line.clear();
+                    assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+                }
                 continue;
             } // ACK d'inscription perdu, aucune mutation lue.
             writeln!(
@@ -54,7 +75,7 @@ fn spec241_registration_reply_lost_recovers_before_one_mutation() {
         identity,
         "instance-241",
         &path,
-        Instant::now() + Duration::from_secs(2),
+        Instant::now() + Duration::from_secs(if silent { 8 } else { 2 }),
     )
     .expect("le raccordement doit récupérer son ACK perdu");
     let response = connection
