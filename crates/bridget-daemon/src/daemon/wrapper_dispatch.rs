@@ -1117,6 +1117,55 @@ pub(super) fn on_client_hello(
     })
 }
 
+/// Rappel autonome d'une demande non livrée : destinataire, heure et début du
+/// texte, pour que l'expéditeur la reconnaisse sans outil de relecture (certains
+/// clients compacts n'exposent pas bridget_ledger).
+fn rejected_request_context(
+    st: &DaemonState,
+    request: &crate::store::TrackedRequest,
+) -> String {
+    let name = st
+        .store
+        .agent_display_name(&request.target)
+        .ok()
+        .flatten()
+        .filter(|name| !name.trim().is_empty() && *name != request.target);
+    let recipient = match name {
+        Some(name) => format!("« {name} » ({})", request.target),
+        None => request.target.clone(),
+    };
+    let preview: Option<String> = st
+        .store
+        .connection()
+        .query_row(
+            "SELECT body FROM ledger WHERE id = ?1 AND target = ?2 ORDER BY ts DESC LIMIT 1",
+            rusqlite::params![request.id, request.target],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .map(|body| {
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            if flat.chars().count() > 200 {
+                format!("{}…", flat.chars().take(200).collect::<String>())
+            } else {
+                flat
+            }
+        });
+    let age_min = unix_timestamp().saturating_sub(request.created_at).max(0) / 60;
+    let mut text = format!(
+        "Rappel de cette demande : envoyée par vous à {recipient} il y a {age_min} min (horodatage Unix {}).",
+        request.created_at
+    );
+    if let Some(preview) = preview.filter(|p| !p.is_empty()) {
+        text.push_str(&format!(" Début du texte : « {preview} »."));
+    }
+    text.push_str(&format!(
+        " Relecture complète : bridget_ledger action=read, id={}, target={}.",
+        request.id, request.target
+    ));
+    text
+}
+
 pub(super) fn on_delivery_rejected(
     id: String,
     reason: String,
@@ -1171,13 +1220,14 @@ pub(super) fn on_delivery_rejected(
             .get_agent(&request.sender)
             .and_then(|agent| st.connections.get(&agent.connection_id))
             .cloned();
+        let context = rejected_request_context(&st, &request);
         drop(st);
         if let Some(writer) = writer
             && let Err(error) = deliver_to_agent(
                 &writer,
                 &request.sender,
                 &format!(
-                    "{}Échec de livraison de la demande #{id} : {reason}",
+                    "{}Échec de livraison de la demande #{id} : {reason}\n\n{context}",
                     native_delegation::provider_error_recovery(&reason)
                         .map_or_else(String::new, |recovery| format!("{recovery}\n\n"))
                 ),
@@ -5273,4 +5323,33 @@ pub(super) fn on_usage_window(
 ) -> Option<DaemonToWrapper> {
     let st = state.lock().recover_poison();
     Some(handle_usage_window(&agent, from_secs, to_secs, &st))
+}
+
+#[cfg(test)]
+mod rejected_request_context_tests {
+    use super::*;
+
+    #[test]
+    fn rappel_nomme_destinataire_debut_et_relecture() {
+        let root = std::env::temp_dir().join(format!("bridget-rejet-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = super::super::DaemonConfig {
+            socket_path: root.join("s"),
+            db_path: root.join("b.db"),
+            log_path: root.join("log"),
+            ..super::super::DaemonConfig::default()
+        };
+        let (tx, _) = std::sync::mpsc::channel();
+        let st = DaemonState::new(&config, tx).unwrap();
+        let mut message = bridget_core::BridgetMessage::new("expediteur", "destinataire", "Peux-tu relire   le lot 12 ?");
+        message.id = "mcp-1-abc-1".into();
+        st.store.record_message(&message, "k").unwrap();
+        st.store.create_request("mcp-1-abc-1", "expediteur", "destinataire", 60).unwrap();
+        let request = st.store.get_request("mcp-1-abc-1").unwrap().unwrap();
+        let text = rejected_request_context(&st, &request);
+        assert!(text.contains("envoyée par vous à destinataire"), "{text}");
+        assert!(text.contains("« Peux-tu relire le lot 12 ? »"), "{text}");
+        assert!(text.contains("action=read, id=mcp-1-abc-1, target=destinataire"), "{text}");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

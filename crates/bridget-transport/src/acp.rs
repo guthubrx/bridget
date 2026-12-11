@@ -2487,6 +2487,7 @@ const ACP_DISCOVERY_ALLOWED_BRIDGET_MCP_TOOLS: &[&str] = &[
     "bridget_status",
     "bridget_who",
     "bridget_journal",
+    "bridget_ledger",
     "bridget_capabilities",
     "bridget_usage",
     "bridget_graph_status",
