@@ -11265,12 +11265,36 @@ fn connection_communication_project(
         && let Some((agent, _)) = live_connection_identity(st, conn_id)
     {
         st_project = active_hot_reload_grace_session(st, &agent)
-            .and_then(|g| g.communication_project.clone());
+            .and_then(|g| g.communication_project.clone())
+            .or_else(|| native_child_logical_project(st, &agent));
     }
     st_project
 }
 
+/// Projet logique d'un enfant natif dont la connexion n'a pas de projet attesté
+/// (worktree préparé sur un worker, par exemple) : celui de son parent, puisque
+/// l'admission exige un cwd dans le projet du parent. Sans cela, `bridget_who` et
+/// `bridget_specialists` ne voyaient aucun pair (inc-20261211-c83311dc).
+fn native_child_logical_project(
+    st: &DaemonState,
+    agent: &str,
+) -> Option<bridget_transport::protocol::CommunicationProject> {
+    let task = st.delegation_store.for_child(agent).ok()??;
+    if task.owner == agent {
+        return None;
+    }
+    attested_agent_communication_project(st, &task.owner)
+}
+
 fn agent_communication_project(
+    st: &DaemonState,
+    agent: &str,
+) -> Option<bridget_transport::protocol::CommunicationProject> {
+    attested_agent_communication_project(st, agent)
+        .or_else(|| native_child_logical_project(st, routing_agent_id(agent)))
+}
+
+fn attested_agent_communication_project(
     st: &DaemonState,
     agent: &str,
 ) -> Option<bridget_transport::protocol::CommunicationProject> {

@@ -26051,3 +26051,36 @@ fn message_ordinaire_vers_enfant_en_mission_annonce_la_remise_en_fin_de_tour() {
     drop(shared);
     let _ = std::fs::remove_file(config.db_path);
 }
+
+#[test]
+fn enfant_natif_sans_projet_atteste_prend_le_projet_de_son_parent() {
+    // inc-20261211-c83311dc : enfant dans un worktree préparé, project=null.
+    let label = "projet-enfant";
+    let (template_state, template_config, tasks) = control158_state_with_tasks(label);
+    let mut task = tasks[1].clone();
+    drop(template_state);
+    let _ = std::fs::remove_file(template_config.db_path);
+    let (mut st, config) = state_with_registered_agent(label);
+    let (writer, _reader) = control_socket(label);
+    st.connections.insert("conn-1".into(), writer);
+    let parent = "89000000-0000-4000-8000-000000000102";
+    let child = "89000000-0000-4000-8000-0000000009c1";
+    let project = bridget_transport::protocol::CommunicationProject {
+        host: "monordinateur".into(),
+        root: "/Users/moi/Nextcloud/10.Scripts/73.parix/.git".into(),
+    };
+    st.communication_projects
+        .insert("conn-1".into(), (Some(project.clone()), Some(project.clone()), false));
+    assert_eq!(agent_communication_project(&st, child), None);
+    task.owner = parent.into();
+    task.child = child.into();
+    task.state = "working".into();
+    st.delegation_store
+        .insert(&task, label, &serde_json::to_vec(&task.request).unwrap())
+        .unwrap();
+    assert_eq!(agent_communication_project(&st, child), Some(project.clone()));
+    // Le parent garde son propre projet attesté.
+    assert_eq!(agent_communication_project(&st, parent), Some(project));
+    drop(st);
+    let _ = std::fs::remove_file(config.db_path);
+}
