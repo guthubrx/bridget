@@ -10746,6 +10746,19 @@ fn handle_delivery_ack(
     }
 }
 
+/// Destinataire connu de Bridget sans route active à cet instant : présence
+/// enregistrée, session de reprise après rechargement ou mission enfant active.
+fn recipient_known_without_route(st: &DaemonState, recipient: &str) -> bool {
+    st.presences.values().any(|presence| presence.name == recipient)
+        || st.hot_reload_grace_sessions.contains_key(recipient)
+        || st
+            .delegation_store
+            .for_child(recipient)
+            .ok()
+            .flatten()
+            .is_some_and(|task| !task.terminal())
+}
+
 fn reject_idempotent_send(
     st: &mut DaemonState,
     key: &IdempotencyKey,
@@ -13558,6 +13571,25 @@ fn handle_idempotent_send_with_result_authority(
                 crate::guidance::GuidancePath::SendIdempotent,
                 category,
             );
+            // Agent connu dont le lien n'est pas encore revenu (redémarrage de Bridget,
+            // fil T3 en reconnexion) : refus provisoire, clé laissée ouverte pour que le
+            // rejeu à l'identique réévalue la route (inc. 11/12/2026, refus figé 3 fois).
+            if category == "routing" && recipient_known_without_route(st, &message.to) {
+                return issue_response(
+                    &key,
+                    IdempotencyIssue::Rejected {
+                        category: category.to_string(),
+                        reason: format!(
+                            "refus provisoire, non enregistré : {reason} Cet agent est connu \
+                             (présence ou mission en cours) ; son lien revient en général moins \
+                             de 30 s après une maintenance de Bridget. Rejouez ce même envoi \
+                             (même id et issued_at) dans 10 à 30 s : la clé reste ouverte et \
+                             la route sera réévaluée. Vos autres envois continuent."
+                        ),
+                        expires_at,
+                    },
+                );
+            }
             return reject_idempotent_send(st, &key, category, reason).unwrap_or_else(|error| {
                 DaemonToWrapper::Nack {
                     id: key.idempotency_key.clone(),

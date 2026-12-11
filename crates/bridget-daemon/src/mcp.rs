@@ -45,7 +45,7 @@ const PROJECT_UNKNOWN_NOTE: &str = "Avertissement seulement, pas un refus : Brid
 pub(crate) const QUEUED_UNTIL_TURN_END_MODE: &str = "queued_until_turn_end";
 const QUEUED_UNTIL_TURN_END_REASON: &str = "Votre enfant est en pleine mission : ce message ordinaire (intent=queue) ne sera lu qu'à la fin de son tour en cours, qui peut durer longtemps. S'il doit agir maintenant (arrêt, changement de cap), renvoyez-le avec intent=steer : Codex le lit aussitôt, Claude à la fin de l'outil en cours.";
 /// Refus passagers juste après une mise à jour de Bridget (reconnexion des liens).
-const RECONNECTION_HINT: &str = "Si Bridget vient d'être mise à jour, les liens des agents se rétablissent en quelques secondes à quelques minutes : réessayez dans 30 s avant de conclure à une panne (même id et issued_at pour un rejeu).";
+const RECONNECTION_HINT: &str = "Si le motif commence par « refus provisoire », rejouez ce même envoi (même id et issued_at) dans 10 à 30 s : la clé reste ouverte. Sinon le refus est enregistré pour cette clé et un rejeu identique rend le même refus : vérifiez que l'agent est connecté ou occupé (bridget_who), puis faites un nouvel envoi sans id. Après une mise à jour de Bridget, les liens reviennent en quelques secondes à quelques minutes.";
 pub(crate) const STEER_IN_TURN_MODE: &str = "steer_in_turn_or_next_turn";
 const STEER_IN_TURN_REASON: &str = "Claude lit la consigne à la fin de l'outil en cours et l'intègre au tour actif ; si aucun tour n'est actif, elle ouvre le tour suivant dans la même session. La mission continue, sans perte de contexte ni de worktree.";
 const MAX_IN_FLIGHT_TOOL_CALLS: usize = 8;

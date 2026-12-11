@@ -283,3 +283,64 @@ fn spec140_titre_client_ne_persiste_pas_dans_la_remise_idempotente() {
     drop(shared);
     let _ = std::fs::remove_file(config.db_path);
 }
+
+/// Incident 11/12/2026 : un envoi refusé pendant le retour du lien d'un agent
+/// connu (redémarrage de Bridget) ne doit pas figer la clé ; le rejeu à
+/// l'identique réévalue la route et livre une fois le lien revenu.
+#[test]
+fn refus_provisoire_agent_connu_sans_route_laisse_la_cle_rejouable() {
+    let (mut state, config) = presence_tests::state_with_registered_agent("route-provisoire");
+    let (writer, mut reader) = presence_tests::control_socket("route-provisoire");
+    state.connections.insert("conn-1".into(), writer);
+    let target = "89000000-0000-4000-8000-000000000102";
+    let registered = state.router.unregister_by_conn("conn-1").unwrap();
+    assert!(state.presences.values().any(|p| p.name == target));
+    let sender = "89000000-0000-4000-8000-000000000200";
+    let mut message = bridget_core::BridgetMessage::new("bridget", target, "corps rejouable");
+    message.from = sender.into();
+    let shared = Arc::new(Mutex::new(state));
+    let scope = "012_scope_routeprovisoire";
+    presence_tests::negotiate_idempotent_client(&shared, "client-route", scope, sender);
+    let issued_at = unix_now_secs();
+    let send = |shared: &Arc<Mutex<DaemonState>>| {
+        handle_wrapper_message(
+            "client-route",
+            WrapperToDaemon::SendIdempotent {
+                message: message.clone(),
+                message_id: "route-provisoire-1".into(),
+                issued_at,
+            },
+            shared,
+        )
+    };
+    match send(&shared) {
+        Some(DaemonToWrapper::IdempotencyResult {
+            issue: IdempotencyIssue::Rejected { category, reason, .. },
+            ..
+        }) => {
+            assert_eq!(category, "routing");
+            assert!(reason.starts_with("refus provisoire"), "{reason}");
+            assert!(reason.contains("même id et issued_at"), "{reason}");
+        }
+        other => panic!("refus provisoire attendu : {other:?}"),
+    }
+    shared
+        .lock()
+        .unwrap()
+        .router
+        .register(target, &registered.agent_type, "conn-1")
+        .unwrap();
+    assert!(matches!(
+        send(&shared),
+        Some(DaemonToWrapper::IdempotencyResult {
+            issue: IdempotencyIssue::OutcomeUnknown { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        presence_tests::read_control(&mut reader),
+        DaemonToWrapper::DeliverIdempotent { message, .. } if message.body == "corps rejouable"
+    ));
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
