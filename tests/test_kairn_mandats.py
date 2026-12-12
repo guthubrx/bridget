@@ -42,6 +42,31 @@ class Coordination(unittest.TestCase):
             "presence": False,
         }
 
+    def test_origins_are_limited_to_the_subprocess(self):
+        from unittest.mock import patch
+        import os, json
+
+        before = os.environ.get("ROADMAP_ORIGIN")
+        with patch(
+            "kairn.subprocess.run",
+            return_value=Mock(returncode=0, stdout=json.dumps(self.b)),
+        ) as call:
+            self.cycle.probe()
+            self.assertEqual(call.call_count, 2)
+            for record in call.call_args_list:
+                self.assertEqual(record.kwargs["env"]["ROADMAP_ORIGIN"], "probe")
+                self.assertEqual(record.kwargs["env"]["ROADMAP_ACTOR"], "chef")
+            self.b["propositions"] = []
+            call.return_value.stdout = json.dumps(self.b)
+            for apply, collect, source in [
+                (False, False, "simulation"),
+                (True, False, "coordinator"),
+                (False, True, "collect"),
+            ]:
+                self.cycle.run(2, False, apply, False, collect)
+                self.assertEqual(call.call_args.kwargs["env"]["ROADMAP_ORIGIN"], source)
+        self.assertEqual(os.environ.get("ROADMAP_ORIGIN"), before)
+
     def test_capacity_and_quota(self):
         a, b = self.b, board("b", 5)
         self.assertEqual(rank([a, b], 1)[0], b)
