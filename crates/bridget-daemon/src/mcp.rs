@@ -3841,11 +3841,11 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_wake",
-            "description": "Programmer un réveil, lister ou annuler ses propres programmations. Option probe (sonde déterministe sans shell à 0 jeton LLM : argv, cwd?, timeout_secs?, trigger_on=nonzero|change|always) : n'éveille la cible que sur anomalie ou changement. self est résolu par le daemon. Agent ou fil : droits de projet et de membre vérifiés. Intervalle minimum de 60 secondes, libellé entier de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list. Aucune relance d'un agent hors ligne. Une remise différée ou inconnue ne prouve pas l'exécution.",
+            "description": "Programmer un réveil, lister ou annuler ses propres programmations. list accepte uniquement action et affiche vos programmations. target et cadence sont obligatoires pour schedule seulement. cancel attend action et schedule_id. Option probe avec schedule (sonde déterministe sans shell à 0 jeton LLM : argv, cwd?, timeout_secs?, trigger_on=nonzero|change|always) : n'éveille la cible que sur anomalie ou changement. self est résolu par le daemon. Agent ou fil : droits de projet et de membre vérifiés. Intervalle minimum de 60 secondes, libellé entier de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list. Aucune relance d'un agent hors ligne. Une remise différée ou inconnue ne prouve pas l'exécution.",
             "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true},
             "inputSchema": {"type":"object","properties":{
                 "action":{"enum":["schedule","list","cancel"]},
-                "target":{"oneOf":[
+                "target":{"description":"Obligatoire avec action=schedule seulement. Omettre pour list et cancel.","oneOf":[
                     {"type":"object","properties":{"kind":{"const":"self"}},"required":["kind"],"additionalProperties":false},
                     {"type":"object","properties":{"kind":{"const":"agent"},"id":{"type":"string","minLength":36,"maxLength":36}},"required":["kind","id"],"additionalProperties":false},
                     {"type":"object","properties":{"kind":{"const":"thread"},"id":{"type":"string","minLength":36,"maxLength":36}},"required":["kind","id"],"additionalProperties":false}

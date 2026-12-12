@@ -4511,6 +4511,28 @@ fn wake158b_mcp_surface_wake_et_arguments_fermes() {
         );
     }
     assert_eq!(wake["annotations"]["readOnlyHint"], false);
+    assert!(
+        serde_json::from_value::<bridget_transport::protocol::WakeAction>(
+            json!({"action":"list","target":{"kind":"self"}})
+        )
+        .is_err()
+    );
+
+    let mut discovery_schema = schema.as_object().unwrap().clone();
+    flatten_top_level_schema_for_discovery(&mut discovery_schema);
+    assert!(!discovery_schema.contains_key("oneOf"));
+    assert!(
+        wake["description"]
+            .as_str()
+            .unwrap()
+            .contains("list accepte uniquement action")
+    );
+    assert!(
+        discovery_schema["properties"]["target"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Omettre pour list et cancel")
+    );
 }
 
 #[test]
