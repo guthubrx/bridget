@@ -1604,6 +1604,7 @@ fn fake_options(_trace: &std::path::Path) -> CodexAppServerOptions {
                             while [ ! -f "$BRIDGET_CODEX_STALL_RELEASE" ]; do sleep 0.01; done
                             printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-native","turn":{"id":"turn-native","status":"completed","items":[]}}}'
                             while :; do sleep 1; done ;;
+                        *'"method":"native155/aborted"'*) printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-native","turn":{"id":"turn-native","status":"interrupted","items":[]}}}' ;;
                         *'"method":"native155/finish"'*) printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-native","turn":{"id":"turn-native","status":"completed","items":[]}}}' ;;
                         *'"method":"turn/interrupt"'*)
                             interrupt_id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
@@ -3654,6 +3655,111 @@ fn TEMOIN_codex_approbation_repond_et_le_tour_se_poursuit() {
     );
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn forwarded_approval_reports_only_a_written_cancel_on_interruption() {
+    use crate::protocol::{ChildRequestAnswer, ChildRequestDecision};
+    for decline in [false, true] {
+        let root = root(if decline {
+            "forward-decline"
+        } else {
+            "forward-cancel"
+        });
+        let trace = root.join("trace.jsonl");
+        let file = root.join("request.jsonl");
+        let choices = if decline {
+            json!(["accept", "decline", "cancel"])
+        } else {
+            json!(["accept", "cancel"])
+        };
+        let request = json!({"id":"req","method":"item/commandExecution/requestApproval",
+            "params":{"threadId":"thread-native","turnId":"turn-native","itemId":"i",
+                "startedAtMs":1,"command":"private-command".repeat(90),"availableDecisions":choices}});
+        fs::write(&file, format!("{request}\n")).unwrap();
+        let mut options = fake_options(&trace);
+        options.child_requests = true;
+        let mut transport = CodexAppServerTransport::spawn_with_environment(
+            options,
+            &[
+                (
+                    "BRIDGET_CODEX_TRACE".into(),
+                    trace.to_string_lossy().into_owned(),
+                ),
+                ("BRIDGET_CODEX_HOLD_TURN".into(), "1".into()),
+                (
+                    "BRIDGET_CODEX_CHILD_REQUESTS_FILE".into(),
+                    file.to_string_lossy().into_owned(),
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        transport.deliver(&message("forward-approval")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while transport
+            .provider_identity()
+            .unwrap()
+            .active_turn_id
+            .as_deref()
+            != Some("turn-native")
+        {
+            assert!(Instant::now() < deadline, "tour absent");
+            thread::sleep(Duration::from_millis(10));
+        }
+        write_value(&transport.writer, json!({"method":"native155/requests"})).unwrap();
+        let mut answered = false;
+        let terminal = 'wait: loop {
+            assert!(Instant::now() < deadline, "terminal absent");
+            for event in transport.drain_events() {
+                match event.kind {
+                    ManagedEventKind::ProviderRequest { request } => {
+                        assert!(request.truncated);
+                        transport
+                            .answer_provider_request(&ChildRequestAnswer {
+                                request_id: "r".into(),
+                                provider_session: request.provider_session,
+                                turn_id: request.turn_id,
+                                provider_request_id: request.provider_request_id,
+                                decision: ChildRequestDecision::Decline,
+                                answer: None,
+                                outcome: "refused:details_incomplete".into(),
+                            })
+                            .unwrap();
+                        answered = true;
+                        write_value(&transport.writer, json!({"method":"native155/aborted"}))
+                            .unwrap();
+                    }
+                    ManagedEventKind::TurnFinished { terminal, .. } => break 'wait terminal,
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        transport.stop();
+        assert!(answered);
+        let reply = fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|value| value["id"] == "req")
+            .unwrap();
+        assert_eq!(
+            reply["result"]["decision"],
+            if decline { "decline" } else { "cancel" }
+        );
+        fs::remove_dir_all(root).unwrap();
+        if decline {
+            assert!(matches!(terminal, ManagedTerminal::Cancelled));
+        } else {
+            let ManagedTerminal::Failed { detail } = terminal else {
+                panic!("motif perdu {terminal:?}");
+            };
+            assert!(detail.starts_with("permission_refused_turn_stopped"));
+            assert!(detail.contains("details_incomplete") && detail.contains("1 024"));
+            assert!(!detail.contains("private-command") && detail.len() <= 1024);
+        }
+    }
 }
 
 /// T012 : présence réelle, absence de réponse automatique, puis nettoyage.

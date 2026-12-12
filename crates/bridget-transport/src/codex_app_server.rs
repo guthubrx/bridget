@@ -189,9 +189,8 @@ struct Observations {
     /// prouve la visibilité d’un `turn/steer`. La clé porte le thread ET le tour
     /// afin qu’une sortie tardive ne solde jamais un autre tour actif.
     consumed_steers_by_turn: HashMap<(String, String), HashSet<String>>,
-    /// Tours dont une demande d'autorisation a reçu `cancel` (refus sans
-    /// variante `decline`) : leur fin `interrupted` vient de Bridget.
-    permission_cancelled_turns: HashMap<String, Option<String>>,
+    /// Diagnostic borné du refus direct ou transmis, consommé à la fin du tour.
+    permission_cancelled_turns: HashMap<String, String>,
 }
 
 // Les deltas restent provisoires : seul le worker atteste leur présence au terminal.
@@ -1262,6 +1261,8 @@ impl ManagedSession for CodexAppServerTransport {
                 ));
             }
         };
+        let cancelled = entry.request.kind == ChildRequestKind::ApprovalCommand
+            && reply.pointer("/result/decision").and_then(Value::as_str) == Some("cancel");
         // Le verrou sérialise answer/fin/resolved. Une écriture partielle ne
         // prouve aucun refus : garder l'incertitude et fermer l'admission.
         if let Err(error) = write_value(&self.writer, reply) {
@@ -1271,6 +1272,17 @@ impl ManagedSession for CodexAppServerTransport {
             return Err(TransportError::Io(format!(
                 "child_request_write_uncertain: {error}"
             )));
+        }
+        // Le lecteur prend aussi le verrou des demandes avant turn/completed.
+        // Seule la décision réellement écrite fait foi (decline peut devenir cancel).
+        if cancelled {
+            let detail = forwarded_cancel_detail(answer, entry.request.truncated);
+            self.observations
+                .0
+                .lock()
+                .recover_poison()
+                .permission_cancelled_turns
+                .insert(answer.turn_id.clone(), detail);
         }
         pending.remove(index);
         Ok(())
@@ -4512,7 +4524,10 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                                 .lock()
                                 .recover_poison()
                                 .permission_cancelled_turns
-                                .insert(turn_id.to_string(), reference);
+                                .insert(
+                                    turn_id.to_string(),
+                                    permission_cancelled_detail(reference.as_deref()),
+                                );
                         }
                         record_or_terminal(
                             &journal,
@@ -4620,12 +4635,10 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                         let mut observed = observations.0.lock().recover_poison();
                         let permission_cancelled =
                             observed.permission_cancelled_turns.remove(turn_id);
-                        let terminal = if let Some(reference) = permission_cancelled
+                        let terminal = if let Some(detail) = permission_cancelled
                             && status == "interrupted"
                         {
-                            ManagedTerminal::Failed {
-                                detail: permission_cancelled_detail(reference.as_deref()),
-                            }
+                            ManagedTerminal::Failed { detail }
                         } else {
                             codex_turn_terminal(&value, status)
                         };
@@ -4915,6 +4928,27 @@ fn permission_cancelled_detail(reference: Option<&str>) -> String {
          (pages suivantes avec --after-seq et la valeur next_seq). Si le journal est absent, \
          incomplet ou inaccessible, demandez au propriétaire de vérifier la trace sur la \
          machine d’exécution. Ne relancez pas la tâche et ne modifiez pas les droits pour ce diagnostic."
+    )
+}
+
+// Ne jamais reprendre le texte de la commande, du motif ou de la réponse.
+fn forwarded_cancel_detail(answer: &ChildRequestAnswer, truncated: bool) -> String {
+    let reason = match (answer.outcome.as_str(), truncated) {
+        ("refused:details_incomplete", true) => {
+            "Bridget a refusé la demande car la commande ou sa justification dépassait 1 024 octets (details_incomplete). Pour une future demande, fournissez une commande et une justification courtes et complètes."
+        }
+        ("refused:details_incomplete", false) => {
+            "Bridget a refusé la demande car les informations étaient incomplètes (details_incomplete). Vérifiez la demande avec son propriétaire."
+        }
+        _ => "Vérifiez la décision d’autorisation de commande avec le propriétaire de la tâche.",
+    };
+    let action = if answer.decision == ChildRequestDecision::Decline {
+        "Le pilote ne permettait pas de refuser cette commande seule. Le refus a arrêté ce tour."
+    } else {
+        "La réponse à la demande d’autorisation a annulé ce tour."
+    };
+    format!(
+        "permission_refused_turn_stopped : {action} {reason} Vérifiez les travaux conservés avant toute suite. Ne relancez pas la tâche et ne modifiez pas les droits pour ce diagnostic."
     )
 }
 
