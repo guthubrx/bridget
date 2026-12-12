@@ -536,16 +536,19 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
         {
             continue;
         }
-        let has_attested_account = entry
-            .account_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty());
+        let has_attested_account = normalized_entry_account_id(entry).is_some()
+            || (target_engine == "claude"
+                && is_fable_win
+                && entry.source == "claude_oauth_usage"
+                && entry.logged_in == Some(true)
+                && entry.auth_checked_at.is_some()
+                && normalized_entry_account_email(entry).is_some());
         let fresh_enough = if is_exhausted {
             let not_expired = win.resets_at.map_or_else(
                 || now.saturating_sub(win.observed_at) <= ROUTING_UNKNOWN_EXHAUSTION_TTL_SECS,
                 |at| at > now,
             );
-            // Une observation passive sans `account_id` attesté (ex. machine distante non sondable
+            // Une observation passive sans compte attesté (ex. machine distante non sondable
             // en SSH retour après un changement de compte) ne doit jamais verrouiller la cible
             // pendant 7 jours complets.
             not_expired
@@ -1646,6 +1649,14 @@ fn acquire_usage_cache_lock(path: &Path) -> Result<File, String> {
 }
 
 fn entry_switched_account(dst: &CachedQuotaEntry, src: &CachedQuotaEntry) -> bool {
+    if src.engine == "claude"
+        && dst.engine == "claude"
+        && src.auth_checked_at > dst.auth_checked_at
+        && let Some(previous) = normalized_entry_account_email(dst)
+        && normalized_entry_account_email(src).as_deref() != Some(previous.as_str())
+    {
+        return true;
+    }
     if src.observed_at <= dst.observed_at {
         return false;
     }
@@ -3331,6 +3342,25 @@ fn probe_codex_app_server(
         }
     }
     Ok(parsed)
+}
+
+fn update_claude_auth(entry: &mut CachedQuotaEntry, auth: &ClaudeAuthProbeResult, now: i64) {
+    let email = auth.account_email.as_deref().filter(|_| auth.logged_in);
+    let switched = normalized_entry_account_email(entry)
+        .is_some_and(|previous| email.is_none_or(|email| !previous.eq_ignore_ascii_case(email)));
+    if switched || !auth.logged_in {
+        // Les fenêtres appartiennent au compte observé avant le changement.
+        entry.windows.clear();
+        entry.account_id = None;
+        entry.manual_resets_available = None;
+        entry.manual_reset_expirations.clear();
+        entry.source = "claude_auth_probe".to_string();
+        entry.observed_at = now;
+    }
+    entry.logged_in = Some(auth.logged_in);
+    entry.account_email = email.map(str::to_owned);
+    entry.plan_type = if auth.logged_in { auth.plan_type.clone() } else { None };
+    entry.auth_checked_at = Some(now);
 }
 
 fn parse_claude_auth_status_response(val: &Value) -> Option<ClaudeAuthProbeResult> {
@@ -6228,18 +6258,7 @@ fn collect_usage_targeted_inner(
                     observed_at: 0,
                     ..CachedQuotaEntry::default()
                 });
-            entry.logged_in = Some(auth.logged_in);
-            entry.account_email = if auth.logged_in {
-                auth.account_email.clone()
-            } else {
-                None
-            };
-            entry.plan_type = if auth.logged_in {
-                auth.plan_type.clone()
-            } else {
-                None
-            };
-            entry.auth_checked_at = Some(now);
+            update_claude_auth(entry, auth, now);
             cache_dirty = true;
         }
         let cached_entry = cache.entries.get(&ckey);
@@ -9412,6 +9431,101 @@ mod tests {
         assert!(runbox_gemini.launch_blocked, "runbox doit etre bloque sur Gemini");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_fable_routing_keeps_account_bound_refusal_until_the_observed_reset() {
+        let now = 1_797_104_527;
+        let reset = 1_798_761_600;
+        let dir = std::env::temp_dir().join(format!("bridget-fable-quota-{}", uuid::Uuid::new_v4()));
+        crate::environment::ensure_private_directory(&dir).unwrap();
+        let local = CachedQuotaEntry {
+            engine: "claude".into(),
+            machine_id: "cartae".into(),
+            connection_id: Some("claude-cartae".into()),
+            logged_in: Some(true),
+            account_email: Some("compte@example.test".into()),
+            auth_checked_at: Some(now - 300),
+            source: "claude_oauth_usage".into(),
+            observed_at: now - 300,
+            windows: BTreeMap::from([(
+                "seven_day".into(),
+                CachedWindow {
+                    window: "seven_day".into(),
+                    pool: None,
+                    used_percent: Some(32),
+                    resets_at: Some(now + 6000),
+                    status: "available".into(),
+                    observed_at: now - 300,
+                    own_used_percent: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let mut sibling = local.clone();
+        sibling.machine_id = "ksstore".into();
+        sibling.connection_id = Some("claude-ksstore".into());
+        sibling.windows.insert(
+            "seven_day_fable".into(),
+            CachedWindow {
+                window: "seven_day_fable".into(),
+                pool: Some("fable".into()),
+                used_percent: Some(100),
+                resets_at: Some(reset),
+                status: "rate_limit_reached".into(),
+                observed_at: now - 200_000,
+                own_used_percent: None,
+            },
+        );
+        let cache = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::from([("local".into(), local), ("sibling".into(), sibling.clone())]),
+            remembered_accounts: BTreeMap::new(),
+        };
+        let path = dir.join("usage-quotas.json");
+        save_cache_to(&path, &cache).unwrap();
+        let inspect = |path: &std::path::Path, model, at| {
+            routing_quota_from_cache_for_model_at(
+                path,
+                "claude-cartae",
+                "claude",
+                "cartae",
+                None,
+                Some(model),
+                at,
+            )
+        };
+        let quota = inspect(&path, "claude-fable-5-2", now).unwrap();
+        assert!(quota.launch_blocked);
+        assert_eq!(quota.resets_at, Some(reset));
+        assert!(
+            !inspect(&path, "claude-sonnet-5-5", now)
+                .unwrap()
+                .launch_blocked
+        );
+        assert!(inspect(&path, "claude-fable-5-2", reset).is_none());
+
+        let auth = ClaudeAuthProbeResult {
+            logged_in: true,
+            account_email: Some("autre@example.test".into()),
+            plan_type: None,
+        };
+        let mut replaced = sibling.clone();
+        update_claude_auth(&mut replaced, &auth, now);
+        assert!(replaced.windows.is_empty());
+        assert!(merge_cached_entry(&mut sibling, &replaced));
+        assert!(sibling.windows.is_empty());
+        assert_eq!(sibling.account_email, auth.account_email);
+        let mut changed = cache;
+        changed.entries.insert("sibling".into(), sibling);
+        let changed_path = dir.join("switched.json");
+        save_cache_to(&changed_path, &changed).unwrap();
+        assert!(
+            !inspect(&changed_path, "claude-fable-5-2", now)
+                .unwrap()
+                .launch_blocked
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
