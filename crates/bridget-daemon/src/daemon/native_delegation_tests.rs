@@ -1385,6 +1385,74 @@ fn spec221_catalogue_no_match_is_local_without_admission_or_probe() {
 }
 
 #[test]
+fn catalogue_tier_does_not_mask_an_unknown_engine() {
+    let (state, config, rx, _reader, mut request, root) = routing168_fixture(1);
+    // Isoler le fichier de classes du cache global et des réglages de l’opérateur.
+    const CHILD: &str = "BRIDGET_TEST_TIER_AXIS";
+    if std::env::var_os(CHILD).is_none() {
+        let path = root.join("classes.json");
+        let mut settings = crate::instance_settings::InstanceSettings::factory_defaults();
+        settings.classes.insert(
+            bridget_transport::protocol::CapabilityClass::A,
+            vec!["m000".into()],
+        );
+        crate::instance_settings::save_settings_to_path(&path, &settings).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BRIDGET_SETTINGS_PATH", path)
+            .status()
+            .unwrap();
+        drop(state);
+        cleanup(&config);
+        assert!(status.success());
+        return;
+    }
+    assert!(crate::instance_settings::settings_snapshot_nonblocking().1);
+    for (engine, tier, axis) in [
+        (
+            "missing-engine",
+            bridget_transport::protocol::CapabilityClass::A,
+            "engine",
+        ),
+        (
+            "codex",
+            bridget_transport::protocol::CapabilityClass::C,
+            "tier",
+        ),
+    ] {
+        request.request_id = format!("routing-axis-{axis}");
+        request.engine = Some(engine.into());
+        request.tier = Some(tier);
+        let DaemonToWrapper::NativeDelegationResult { result } = handle(
+            "conn-1",
+            NativeDelegationRequest::AutoDelegateV2(request.clone()),
+            &state,
+        ) else {
+            panic!("refus natif attendu")
+        };
+        assert_eq!(result["detail"]["blocking_axis"], axis);
+        if axis == "engine" {
+            assert!(
+                result["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fleet.options")
+            );
+            assert!(!result.to_string().contains("missing-engine"));
+        }
+        assert_eq!(result["detail"]["admission"]["state"], "not_recorded");
+        assert!(rx.try_recv().is_err());
+    }
+    drop(state);
+    cleanup(&config);
+}
+
+#[test]
 fn spec405_catalogue_effort_blocking_axis_is_named_without_leaking_values() {
     let (state, config, rx, _reader, mut request, root) = routing168_fixture(1);
     let path = root.join("routing405.json");

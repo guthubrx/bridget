@@ -255,7 +255,9 @@ fn routing_admission_plan(
             (candidate, imposed)
         })
         .collect::<Vec<_>>();
-    if filters.model.is_none() {
+    // Le niveau ne peut exclure que des candidats ayant passé les filtres
+    // du catalogue. Sinon, conserver le diagnostic du filtre initial.
+    if filters.model.is_none() && !annotated_candidates.is_empty() {
         let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
         let has_settings = from_file || !settings.classes.is_empty();
         let now = unix_timestamp();
@@ -302,7 +304,7 @@ fn routing_admission_plan(
                 }
                 annotated_candidates = filtered;
             }
-        } else if has_settings && !annotated_candidates.is_empty() {
+        } else if has_settings {
             // Sans `tier` ni `model` explicites, écarter les alias internes d'orchestration et
             // les modèles archivés s'il existe au moins un modèle actif routable.
             let active_only: Vec<_> = annotated_candidates
@@ -7794,9 +7796,13 @@ fn failure(code: &str) -> Value {
         c if c.starts_with("routing_candidate_unavailable:catalogue_axis_tier:") => Some("tier"),
         _ => None,
     } {
-        let message = format!(
-            "Consultez fleet.options : au moins une option active correspond aux autres contraintes, mais l’axe {axis} demandé exclut tous les candidats déclarés. Les autres travaux autorisés suivent leur propre état."
-        );
+        let message = if axis == "engine" {
+            "Vérifiez le champ engine dans bridget_capabilities, sous fleet.options. Aucun moteur de ce nom ne correspond aux filtres du catalogue avant le choix du niveau. Un agent présent dans l’annuaire ne garantit pas un moteur de même nom. Vérifiez le couple engine et model sans modifier les contraintes imposées. Seule cette demande est refusée.".to_owned()
+        } else {
+            format!(
+                "Consultez fleet.options : au moins une option active correspond aux autres contraintes, mais l’axe {axis} demandé exclut tous les candidats déclarés. Les autres travaux autorisés suivent leur propre état."
+            )
+        };
         let verification = format!(
             "Ce fait local décrit le catalogue, la politique de la machine coordinatrice et les contraintes à cet instant, avant toute sonde de cette tentative : des options actives correspondent aux autres filtres, mais aucune ne correspond à la valeur demandée sur l’axe {axis}. Il ne prouve ni refus du modèle par le fournisseur, ni problème d’abonnement, de compte ou d’installation, ni état actuel."
         );
