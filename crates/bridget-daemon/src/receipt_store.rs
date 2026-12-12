@@ -149,10 +149,17 @@ impl ReceiptStore {
                 }
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if self.would_exceed_quota(
-                    ReceiptEntry::Acked { expires_at }.serialize().len() as u64
-                )? {
-                    return Ok(ReceiptDecision::RejectedQuota);
+                let reserved = ReceiptEntry::Acked { expires_at }.serialize().len() as u64;
+                if self.would_exceed_quota(reserved)? {
+                    // Conserver le verrou entre collecte et réservation. Une
+                    // entrée illisible peut mettre le magasin en quarantaine.
+                    let removed = self.purge_expired_locked(now)?;
+                    if self.is_quarantined(now)? {
+                        return Ok(ReceiptDecision::Indeterminate);
+                    }
+                    if removed == 0 || self.would_exceed_quota(reserved)? {
+                        return Ok(ReceiptDecision::RejectedQuota);
+                    }
                 }
                 self.persist_entry(&path, ReceiptEntry::Seen { expires_at })?;
                 self.write_max_expires_at(self.read_max_expires_at()?.max(expires_at))?;
@@ -210,6 +217,10 @@ impl ReceiptStore {
 
     pub fn purge_expired(&self, now: i64) -> Result<usize, ReceiptError> {
         let _transition = self.transition_lock.lock().recover_poison();
+        self.purge_expired_locked(now)
+    }
+
+    fn purge_expired_locked(&self, now: i64) -> Result<usize, ReceiptError> {
         // La purge est atomique par entrée : le sentinel conserve un horizon
         // conservateur entre deux suppressions, donc un crash ne peut pas
         // transformer un reçu disparu en nouvelle injection.
