@@ -3841,7 +3841,7 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_wake",
-            "description": "Programmer un réveil, lister ou annuler ses propres programmations. list accepte uniquement action et affiche vos programmations. target et cadence sont obligatoires pour schedule seulement. cancel attend action et schedule_id. Option probe avec schedule (sonde déterministe sans shell à 0 jeton LLM : argv, cwd?, timeout_secs?, trigger_on=nonzero|change|always) : n'éveille la cible que sur anomalie ou changement. self est résolu par le daemon. Agent ou fil : droits de projet et de membre vérifiés. Intervalle minimum de 60 secondes, libellé entier de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list. Aucune relance d'un agent hors ligne. Une remise différée ou inconnue ne prouve pas l'exécution.",
+            "description": "Programmer un réveil, lister ou annuler ses propres programmations. list accepte uniquement action et affiche vos programmations. target et cadence sont obligatoires pour schedule seulement. cancel attend action et schedule_id. Option probe avec schedule. Le maître Bridget exécute la sonde sans shell. Le programme, son dossier de travail et les fichiers ouverts localement doivent être accessibles depuis le maître. target désigne le destinataire du réveil. self est résolu par le démon. Agent ou fil : droits de projet et de membre vérifiés. Intervalle minimum de 60 secondes, libellé entier de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list. Aucune relance d'un agent hors ligne. Une remise différée ou inconnue ne prouve pas l'exécution.",
             "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true},
             "inputSchema": {"type":"object","properties":{
                 "action":{"enum":["schedule","list","cancel"]},
@@ -3855,7 +3855,12 @@ pub(crate) fn tools() -> Vec<Value> {
                     {"type":"object","properties":{"kind":{"const":"at"},"time":{"type":"string","pattern":"^([01][0-9]|2[0-3]):[0-5][0-9]$"},"weekdays":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7},"minItems":1,"maxItems":7,"uniqueItems":true}},"required":["kind","time","weekdays"],"additionalProperties":false}
                 ]},
                 "label":{"type":"string","maxLength":2048,"description":"Maximum 2048 octets UTF-8, sans troncature"},
-                "probe":{"type":"object","description":"Sonde déterministe sans shell (0 jeton tant que muette) : exécute argv et ne réveille la cible que selon trigger_on (nonzero par défaut, change ou always).","properties":{"argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},"cwd":{"type":"string","minLength":1,"maxLength":4096},"timeout_secs":{"type":"integer","minimum":1,"maximum":60,"default":15},"trigger_on":{"enum":["nonzero","change","always"],"default":"nonzero"}},"required":["argv"],"additionalProperties":false},
+                "probe":{"type":"object","description":"Sonde exécutée sur le maître Bridget. Le déclencheur trigger_on décide du réveil (nonzero par défaut, change ou always). La sonde consomme zéro jeton tant qu'elle ne réveille pas la cible.","properties":{
+                    "argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Programme lancé sans shell sur le maître Bridget, suivi de ses arguments. Le programme et les chemins qu'il ouvre localement doivent être accessibles depuis le maître."},
+                    "cwd":{"type":"string","minLength":1,"maxLength":4096,"description":"Dossier de travail absolu, visible depuis le maître Bridget. Par défaut, la sonde hérite du dossier courant du démon."},
+                    "timeout_secs":{"type":"integer","minimum":1,"maximum":60,"default":15},
+                    "trigger_on":{"enum":["nonzero","change","always"],"default":"nonzero"}
+                },"required":["argv"],"additionalProperties":false},
                 "schedule_id":{"type":"string","minLength":36,"maxLength":36}
             },"required":["action"],"additionalProperties":false,"oneOf":[
                 {"properties":{"action":{"const":"schedule"}},"required":["target","cadence"],"not":{"required":["schedule_id"]}},

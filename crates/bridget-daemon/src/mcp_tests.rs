@@ -4497,6 +4497,22 @@ fn wake158b_mcp_surface_wake_et_arguments_fermes() {
         json!(["schedule", "list", "cancel"])
     );
     let properties = schema["properties"].as_object().expect("champs de wake");
+    let probe = &properties["probe"];
+    assert!(
+        wake["description"]
+            .as_str()
+            .unwrap()
+            .contains("maître Bridget")
+    );
+    for field in ["argv", "cwd"] {
+        assert!(
+            probe["properties"][field]["description"]
+                .as_str()
+                .unwrap()
+                .contains("depuis le maître"),
+            "l'aide locale de probe.{field} doit préciser où le chemin doit être visible"
+        );
+    }
     for forbidden in [
         "identity",
         "owner",

@@ -499,6 +499,14 @@ seulement sur les programmations de l’appelant ; cancel prend `schedule_id`.
 Aucun owner, from, scope ou horodatage libre. Champs inconnus et null explicite
 à la place d’une valeur facultative sont refusés.
 
+Avec `schedule`, la sonde facultative `probe` s’exécute sur la machine du service
+central Bridget (le maître). Le maître lance `argv` sans shell. Le programme et
+les fichiers que la commande ouvre localement doivent être accessibles depuis
+le maître. `probe.cwd` est un dossier absolu visible depuis ce même hôte. Si on
+l’omet, la sonde hérite du dossier courant du démon. `target` indique qui reçoit
+le réveil. Pour surveiller un dossier accessible uniquement sur un worker,
+utiliser un contrôle de lecture distant déjà autorisé depuis le maître.
+
 Base de l’outil : `sends`, `readOnlyHint:false`. `schedule self` et la gestion
 propre sont `writes_own_state`. Programmer vers agent ou fil reste `sends`,
 même si son UUID est celui de l’appelant. Un enfant discovery peut utiliser
