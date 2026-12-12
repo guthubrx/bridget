@@ -8590,6 +8590,8 @@ fn remote_result_slot_error_reason(error: &str) -> Option<&str> {
     }
 }
 
+const REMOTE_SPAWN_CHILD_LIMIT: &str = "remote_spawn_refused:children_quota_exceeded";
+
 // Texte fermé : conserver le code technique et ne jamais recopier stderr.
 fn remote_spawn_quota_limit(error: &str) -> Option<usize> {
     error
@@ -8613,6 +8615,11 @@ fn remote_start_error_message(error: &str) -> Option<&'static str> {
             None => detail,
             _ => "",
         };
+        if code == REMOTE_SPAWN_CHILD_LIMIT {
+            return Some(
+                "Attendez qu’une mission enfant de ce parent libère une place. Le plafond d’enfants a refusé le lancement avant tout démarrage. Consultez la tâche ou son graphe avant toute nouvelle demande. Les autres travaux autorisés peuvent continuer.",
+            );
+        }
         if code == "model_not_accepted" {
             return Some(
                 "Choisir un autre modèle parmi ceux que le programme annonce pour cette connexion (bridget delegate --catalogue --observed), ou laisser Bridget choisir le modèle. Le programme du fournisseur a refusé le modèle de cette tâche à l’ouverture de session : il n’apparaît pas dans la liste de son compte actuel. Ce constat ne prouve ni quota épuisé ni panne de la machine. Si ce modèle est indispensable, demander à l’utilisateur de vérifier l’abonnement de ce compte. Conserver tâche, clé et fichiers ; ce refus concerne cette tâche, les autres travaux autorisés suivent leur propre état.",
@@ -12750,7 +12757,10 @@ fn remote_admission_outcome(
         // L’admission et la clé sont déjà durables. Rendre leur reçu avec
         // l’erreur de démarrage, comme au rejeu ; aucun nouveau lancement.
         let commit_view_failed = code.starts_with("remote_commit_view_prepare:");
-        if remote_spawn_quota_limit(&code).is_some() || commit_view_failed {
+        if remote_spawn_quota_limit(&code).is_some()
+            || code == REMOTE_SPAWN_CHILD_LIMIT
+            || commit_view_failed
+        {
             task.state = "failed".into();
             if task.completed_at.is_none() {
                 task.completed_at = Some(unix_timestamp());
@@ -13491,6 +13501,11 @@ fn start_remote_task_with(
                         .filter(|limit| *limit > 0)
                         .ok_or("remote_spawn_not_new")?;
                     return Err(format!("remote_spawn_refused:quota_exceeded:{limit}"));
+                }
+                crate::fleet::SpawnSubmission::Terminal(
+                    crate::idempotency::SpawnCommandIssue::Failed { category, .. },
+                ) if category == "children_quota_exceeded" => {
+                    return Err(REMOTE_SPAWN_CHILD_LIMIT.into());
                 }
                 _ => return Err("remote_spawn_not_new".into()),
             };

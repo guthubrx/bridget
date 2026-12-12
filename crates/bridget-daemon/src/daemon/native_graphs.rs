@@ -2853,7 +2853,7 @@ Si tu produis des faits structurés utiles aux étapes suivantes, termine par un
                 }
             }
             variable_tail.push('\n');
-            if let Some(err) = dep.error.as_deref()
+            if let Some(err) = projected_graph_step_error(dep)
                 && !err.trim().is_empty()
             {
                 let clipped: String = err.trim().chars().take(400).collect();
@@ -3308,7 +3308,7 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
                 "blackboard_writes": s.blackboard_writes,
                 "state": s.state,
                 "task_id": s.task_id,
-                "error": s.error,
+                "error": projected_graph_step_error(s),
                 "error_detail": s.error_detail,
                 "factual_summary": s.factual_summary,
                 "result_excerpt": s.result_excerpt.as_deref().map(|r| truncate_chars(r, STATUS_EXCERPT_CHARS)),
@@ -3479,7 +3479,7 @@ fn format_graph_summary_message(graph: &NativeGraphRecord) -> String {
                 ms.reused_worker_hits
             ));
         }
-        if let Some(err) = step.error.as_deref() {
+        if let Some(err) = projected_graph_step_error(step) {
             out.push_str(&format!(" · erreur={err}"));
         }
         out.push('\n');
@@ -3540,7 +3540,7 @@ fn format_graph_handoff_message(
                 cs.current_iteration, cs.max_iterations
             ));
         }
-        if let Some(err) = step.error.as_deref() {
+        if let Some(err) = projected_graph_step_error(step) {
             out.push_str(&format!(" · erreur={err}"));
         }
         out.push('\n');
@@ -6415,7 +6415,7 @@ pub(super) fn handle_activity_detail(
                     "posture": step.delegation.posture,
                     "cwd": step.delegation.cwd,
                     "task_prompt_excerpt": truncate_chars(&step.delegation.task, 4000),
-                    "error": step.error,
+                    "error": projected_graph_step_error(step),
                     "error_detail": step.error_detail,
                     "factual_summary": step.factual_summary,
                     "result_excerpt": step.result_excerpt.as_deref().map(|r| truncate_chars(r, 4000)),
@@ -6563,6 +6563,37 @@ fn map_item_is_terminal(state: &str) -> bool {
     matches!(state, "completed" | "failed" | "cancelled" | "skipped")
 }
 
+fn map_items_failure_summary(items: &[NativeGraphMapItemRecord]) -> String {
+    let (mut failed, mut skipped, mut cancelled) = (0, 0, 0);
+    for item in items {
+        match item.state.as_str() {
+            "failed" => failed += 1,
+            "skipped" => skipped += 1,
+            "cancelled" => cancelled += 1,
+            _ => {}
+        }
+    }
+    let base = format!("map_items_failed:{failed}/{}", items.len());
+    match (skipped, cancelled) {
+        (0, 0) => base,
+        (s, 0) => format!("{base} (skipped={s})"),
+        (0, c) => format!("{base} (cancelled={c})"),
+        (s, c) => format!("{base} (skipped={s}, cancelled={c})"),
+    }
+}
+
+fn projected_graph_step_error(step: &NativeGraphStepRecord) -> Option<std::borrow::Cow<'_, str>> {
+    let error = step.error.as_deref()?;
+    // Les graphes terminés avant la correction gardent leur reçu d’origine.
+    if error.starts_with("map_items_failed:")
+        && let Some(map) = &step.map_state
+        && map.items.iter().all(|item| map_item_is_terminal(&item.state))
+    {
+        return Some(map_items_failure_summary(&map.items).into());
+    }
+    Some(error.into())
+}
+
 /// Finalise une étape Map-Reduce dès que tous ses éléments sont terminaux et produit
 /// un extrait agrégé lisible pour les étapes aval (`reduce`).
 pub(crate) fn finalize_map_step_if_done(step: &mut NativeGraphStepRecord, now: i64) -> bool {
@@ -6575,8 +6606,6 @@ pub(crate) fn finalize_map_step_if_done(step: &mut NativeGraphStepRecord, now: i
     let total = ms.items.len();
     let mut completed = 0usize;
     let mut cancelled = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
     let mut lines = Vec::with_capacity(total);
     let mut first_task_id: Option<String> = None;
     for item in &ms.items {
@@ -6586,8 +6615,7 @@ pub(crate) fn finalize_map_step_if_done(step: &mut NativeGraphStepRecord, now: i
         match item.state.as_str() {
             "completed" => completed += 1,
             "cancelled" => cancelled += 1,
-            "skipped" => skipped += 1,
-            _ => failed += 1,
+            _ => {}
         }
         let detail = item
             .result_excerpt
@@ -6617,11 +6645,7 @@ pub(crate) fn finalize_map_step_if_done(step: &mut NativeGraphStepRecord, now: i
         step.error = Some("map_cancelled".into());
     } else {
         step.state = "failed".into();
-        step.error = Some(if skipped > 0 {
-            format!("map_items_failed:{failed}/{total} (skipped={skipped})")
-        } else {
-            format!("map_items_failed:{failed}/{total}")
-        });
+        step.error = Some(map_items_failure_summary(&ms.items));
     }
     true
 }
@@ -14802,6 +14826,21 @@ mod tests {
             ff_graph.steps[0].error.as_deref(),
             Some("map_items_failed:1/3 (skipped=2)")
         );
+
+        let mut partial = map_graph.clone();
+        let step = &mut partial.steps[0];
+        let item = &mut step.map_state.as_mut().unwrap().items[2];
+        item.state = "cancelled".into();
+        item.result_excerpt = None;
+        assert!(finalize_map_step_if_done(step, 45));
+        let expected = "map_items_failed:0/3 (cancelled=1)";
+        assert_eq!(step.error.as_deref(), Some(expected));
+        assert_eq!(step.state, "failed");
+        // La lecture d’un reçu ancien présente le même bilan sans le modifier.
+        step.error = Some("map_items_failed:0/3".into());
+        assert_eq!(graph_view(&partial)["steps"][0]["error"], expected);
+        assert!(format_graph_summary_message(&partial).contains(expected));
+        assert_eq!(partial.steps[0].error.as_deref(), Some("map_items_failed:0/3"));
 
         // 5b) Validation P1-1 : workspace='shared' interdit pour Map max_concurrency>1 en écriture
         //     et pour Best-of-N candidates>1 hors discovery ; troncature P2-1 garde la ligne item intacte.
