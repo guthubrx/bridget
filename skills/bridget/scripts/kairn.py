@@ -170,11 +170,13 @@ class Cycle:
         self.actor = actor
         self.home = home
         self.native = native
+        self.origin = "coordinator"
 
     def cli(self, pid, *args):
         p = subprocess.run(
             [str(Path.home() / ".local/bin/roadmap"), *args, "--project", pid],
             cwd=self.roots[pid],
+            env=dict(os.environ, ROADMAP_ORIGIN=self.origin, ROADMAP_ACTOR=self.actor),
             text=True,
             capture_output=True,
             timeout=75,
@@ -403,6 +405,7 @@ class Cycle:
         return dict(key, etat=p["etat"])
 
     def probe(self):
+        self.origin = "probe"
         signals = []
         for pid in self.roots:
             signals.append(self.cli(pid, "probe"))
@@ -434,6 +437,7 @@ class Cycle:
         return digest(signals)
 
     def run(self, slots, low, apply, observe, collect=False):
+        self.origin = "collect" if collect else "coordinator" if apply else "simulation"
         boards = [self.cli(pid, "auto", "--limit", "100") for pid in self.roots]
         results = []
         if apply or collect:
