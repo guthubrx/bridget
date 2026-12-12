@@ -137,6 +137,41 @@ exit 1
             self.assertIn("start bridget-updates.service", calls)
             self.assertNotIn("restart bridget-core", calls)
 
+    def test_master_allow_active_restart_bypasses_busy_gate_after_drain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bindir = home / ".local/bin"
+            bindir.mkdir(parents=True)
+            link = bindir / "bridget"
+            old = home / "old"
+            old.write_text("""#!/bin/sh
+echo '{"status":"refused","code":"update_missions_active_or_unconfirmed"}'
+exit 1
+""")
+            old.chmod(0o700)
+            new = home / "new"
+            new.write_text("""#!/bin/sh
+echo '{"status":"ok"}'
+exit 0
+""")
+            new.chmod(0o700)
+            link.symlink_to(old)
+            systemctl = bindir / "systemctl"
+            systemctl.write_text('#!/bin/sh\necho "$@" >> "$HOME/calls"\nif [ "$2" = "is-active" ]; then echo "active"; fi\n')
+            systemctl.chmod(0o700)
+            script = deploy_fleet.build_activation_script(
+                os_name="Linux", remote_bin=str(new), previous_bin=str(old),
+                services=["bridget-core.service"], rollback_target=str(old),
+                preserve_existing_rollback=False, is_master=True,
+                drain_timeout_secs=0, allow_active_restart=True,
+            )
+            result = subprocess.run(["sh"], input=script, text=True, capture_output=True,
+                                    env=dict(os.environ, HOME=tmp, PATH=str(bindir) + ":" + os.environ["PATH"]))
+            self.assertNotEqual(result.returncode, 25, result.stderr)
+            self.assertIn("GATE:bypassed_active_restart(update_missions_active_or_unconfirmed)", result.stdout)
+            calls = (home / "calls").read_text()
+            self.assertIn("restart bridget-core.service", calls)
+
     def test_activation_script_darwin_app_bundle_swaps_and_verifies(self):
         script = deploy_fleet.build_activation_script(
             os_name="Darwin",

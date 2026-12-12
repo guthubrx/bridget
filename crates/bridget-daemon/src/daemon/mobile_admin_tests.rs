@@ -240,3 +240,93 @@ fn updates179_human_activation_blocks_delivery_and_sql_unknown_is_closed() {
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn spec600_activation_blockers_ignore_retired_machines_and_unprepared_start_failures() {
+    let known: std::collections::HashSet<&str> = ["cartae", "ksstore", "monordinateur"]
+        .into_iter()
+        .collect();
+    let make_task = |tid: &str, state: &str, machine: Option<&str>, prepared: bool, err: Option<&str>| {
+        let mut t = crate::delegation::lineage_test_task(
+            tid,
+            "owner-1",
+            "inst-1",
+            "inst-1",
+            "child-1",
+            None,
+            state,
+            100,
+        );
+        t.cleanup_done = false;
+        t.remote_prepared = prepared;
+        t.error = err.map(str::to_owned);
+        t.remote_placement = machine.map(|m| bridget_transport::protocol::RemotePlacement {
+            machine_id: m.into(),
+            worker_id: format!("worker-{m}"),
+            provisioning_revision: 1,
+            project_id: "proj-1".into(),
+            mapping_revision: 1,
+            origin_host: "monordinateur".into(),
+            origin_cwd: "/tmp/repo".into(),
+            source_root_identity: "/tmp/mirror.git".into(),
+            relative_cwd: ".".into(),
+            execution_cwd: "/tmp/wt".into(),
+            base_commit: None,
+            definition_digest: "def".into(),
+            permission_digest: "perm".into(),
+        });
+        t
+    };
+
+    // 1) Machine retiree du parc (sysle2) -> ignoree meme si non terminale.
+    let retired = make_task(
+        "214f8726-12e1-4b21-91bd-17fc0b18cbe2",
+        "starting",
+        Some("sysle2"),
+        true,
+        Some("remote_start_failed:remote_start:WorkerUnavailable"),
+    );
+    assert_eq!(
+        task_blocks_activation(&retired, "cartae", &known),
+        ("retired_machine", false)
+    );
+
+    // 2) Echec avant preparation distante (remote_prepared=false) -> ignore.
+    let unprepared = make_task(
+        "74e2de18-385d-41f3-bab3-dff44aeab98f",
+        "cancelled",
+        Some("cartae"),
+        false,
+        Some("remote_start_failed:remote_commit_view_prepare:resource_limit:cause=unknown"),
+    );
+    assert_eq!(
+        task_blocks_activation(&unprepared, "cartae", &known),
+        ("unprepared_remote_start_failed", false)
+    );
+
+    // 3) Vraie tache active sur machine connue -> continue de bloquer.
+    let active = make_task(
+        "2299d39d-ff4e-451c-b505-aaa994a5f8c6",
+        "working",
+        Some("monordinateur"),
+        true,
+        None,
+    );
+    assert_eq!(
+        task_blocks_activation(&active, "cartae", &known),
+        ("active_or_unconfirmed", true)
+    );
+
+    // 4) Echec distant apres preparation (remote_prepared=true) sur machine active -> continue de bloquer.
+    let prepared_fail = make_task(
+        "9670e641-c7c0-4aab-afff-944281c2a4ca",
+        "cancelled",
+        Some("cartae"),
+        true,
+        Some("remote_start_failed:remote_spawn_not_new"),
+    );
+    assert_eq!(
+        task_blocks_activation(&prepared_fail, "cartae", &known),
+        ("active_or_unconfirmed", true)
+    );
+}
