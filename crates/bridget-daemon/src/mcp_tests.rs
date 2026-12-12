@@ -4614,6 +4614,42 @@ fn wake158b_mcp_events_missed_passe_par_identite_attestee() {
 }
 
 #[test]
+fn events_catalogue_reserves_subscription_filters_for_sub() {
+    let events = tools()
+        .into_iter()
+        .find(|tool| tool["name"] == "bridget_events")
+        .unwrap();
+    let variants = events["inputSchema"]["oneOf"].as_array().unwrap();
+    let missed = variants
+        .iter()
+        .find(|variant| variant["properties"]["action"]["const"] == "missed")
+        .unwrap();
+    let refused = missed["not"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["required"][0].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(refused, ["event", "agent", "file", "once", "ttl_secs", "id"]);
+    assert!(
+        serde_json::from_value::<bridget_transport::protocol::ObservationRequest>(
+            json!({"action":"missed","limit":8,"after_seq":0})
+        )
+        .is_ok()
+    );
+    for field in refused {
+        let mut input = json!({"action":"missed","limit":8});
+        input[field] = json!("field");
+        assert!(
+            serde_json::from_value::<bridget_transport::protocol::ObservationRequest>(input)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field")
+        );
+    }
+}
+
+#[test]
 fn mcp158_discovery_events_sub_unsub_permis() {
     let socket = test_socket("mcp158-events");
     let listener = UnixListener::bind(&socket).unwrap();
