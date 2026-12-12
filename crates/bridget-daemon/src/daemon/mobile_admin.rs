@@ -18,12 +18,53 @@ pub(super) fn project_update_status(
 /// Même observation pour le refus de préparation et son diagnostic local.
 /// Lecture des tâches déjà requise par le garde. Admissions : O(a log a) pour
 /// le tri du lot. Seize détails par catégorie ; la réponse complète est mesurée.
+fn task_blocks_activation(
+    task: &crate::delegation::Task,
+    host: &str,
+    known_machines: &std::collections::HashSet<&str>,
+) -> (&'static str, bool) {
+    if let Some(placement) = task.remote_placement.as_ref() {
+        let machine = placement.machine_id.as_str();
+        if machine != host && !known_machines.contains(machine) {
+            return ("retired_machine", false);
+        }
+    }
+    if task.terminal()
+        && !task.remote_prepared
+        && task
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("remote_start_failed:"))
+    {
+        return ("unprepared_remote_start_failed", false);
+    }
+    ("active_or_unconfirmed", true)
+}
+
 fn activation_blockers(st: &DaemonState) -> Result<serde_json::Value, &'static str> {
     use serde_json::json;
-    let tasks = st
+    let all_pending = st
         .delegation_store
         .pending()
         .map_err(|_| "update_activity_unknown")?;
+    let mut known_machines: std::collections::HashSet<&str> = st
+        .registry
+        .machines()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    known_machines.extend(st.remote_workers.keys().map(String::as_str));
+    let mut tasks = Vec::new();
+    let mut retired_machine_ignored = 0usize;
+    let mut unprepared_start_failed_ignored = 0usize;
+    for task in all_pending {
+        match task_blocks_activation(&task, &st.host, &known_machines) {
+            (_, true) => tasks.push(task),
+            ("retired_machine", false) => retired_machine_ignored += 1,
+            ("unprepared_remote_start_failed", false) => unprepared_start_failed_ignored += 1,
+            _ => {}
+        }
+    }
     let mut blockers = Vec::new();
     if !tasks.is_empty() {
         blockers.push(json!({
@@ -102,6 +143,8 @@ fn activation_blockers(st: &DaemonState) -> Result<serde_json::Value, &'static s
     Ok(json!({
         "status":if blockers.is_empty() {"idle_observed"} else {"blocked"},
         "scope":"coordinator", "observed_at":unix_now_secs(), "blockers":blockers,
+        "retired_machine_tasks_ignored":retired_machine_ignored,
+        "unprepared_remote_start_failed_ignored":unprepared_start_failed_ignored,
         "next_action":"Traiter les éléments indiqués par les parcours natifs, puis refaire le contrôle. Cette lecture ne réserve pas l'activation. Ne pas effacer les preuves ni forcer la base. Les autres travaux suivent leur propre état."
     }))
 }

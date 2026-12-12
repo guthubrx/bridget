@@ -362,6 +362,7 @@ def build_activation_script(
     preserve_existing_rollback: bool,
     is_master: bool,
     drain_timeout_secs: int = 10,
+    allow_active_restart: bool = False,
     macos_app_tar_remote: str | None = None,
     macos_app_exec: str | None = None,
     build_name: str | None = None,
@@ -380,6 +381,7 @@ def build_activation_script(
         "preserve_existing_rollback": bool(preserve_existing_rollback),
         "is_master": bool(is_master),
         "drain_timeout_secs": max(0, int(drain_timeout_secs)),
+        "allow_active_restart": bool(allow_active_restart),
         "macos_app_tar_remote": macos_app_tar_remote,
         "macos_app_exec": macos_app_exec,
         "build_name": build_name,
@@ -411,6 +413,7 @@ rollback_target = cfg["rollback_target"]
 preserve_existing_rollback = cfg["preserve_existing_rollback"]
 is_master = cfg["is_master"]
 drain_timeout = cfg["drain_timeout_secs"]
+allow_active_restart = bool(cfg.get("allow_active_restart"))
 macos_app_tar_remote = cfg.get("macos_app_tar_remote")
 macos_app_exec = cfg.get("macos_app_exec")
 build_name = cfg.get("build_name")
@@ -622,8 +625,11 @@ with os.fdopen(lock_fd, "r+") as lf:
             break
         print(f"GATE:{{gate_reason}}")
     if is_master and not gate_acquired:
-        print(f"Activation différée sur cet hôte ({{gate_reason}}). Vérifiez bridget updates status et les missions avant de reprendre.", file=sys.stderr)
-        sys.exit(25)
+        if allow_active_restart and gate_reason in ("update_missions_active_or_unconfirmed", "update_operations_active"):
+            print(f"GATE:bypassed_active_restart({{gate_reason}})")
+        else:
+            print(f"Activation différée sur cet hôte ({{gate_reason}}). Vérifiez bridget updates status et les missions avant de reprendre.", file=sys.stderr)
+            sys.exit(25)
 
     # 3b. Ne jamais redémarrer un worker pendant le démarrage d'une mission : le canal
     # d'état du lanceur appartient au worker qui l'a créé. Un redémarrage à ce moment
@@ -794,6 +800,7 @@ def deploy_one_host(
     dry_run: bool,
     keep_db_backups: int | None = 3,
     drain_timeout_secs: int = 10,
+    allow_active_restart: bool = False,
     macos_app_tar: Path | None = None,
 ) -> dict[str, Any]:
     build_name = validate_build_name(build_name)
@@ -947,6 +954,7 @@ PY
         preserve_existing_rollback=preserve_existing_rollback,
         is_master=is_master,
         drain_timeout_secs=drain_timeout_secs,
+        allow_active_restart=allow_active_restart,
         macos_app_tar_remote=macos_app_tar_remote,
         macos_app_exec=macos_app_exec,
         build_name=build_name,
@@ -1100,6 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--master", default="cartae", help="machine_id du maître (défaut: cartae)")
     parser.add_argument("--canary", default="ksstore", help="machine_id du worker canari (défaut: ksstore)")
     parser.add_argument("--drain-timeout", type=int, default=10, help="Attente maximale (s) du Gate natif updates::prepare avant bascule sur le maître (défaut: 10)")
+    parser.add_argument("--allow-active-restart", action="store_true", help="Autoriser la bascule courte du maître (socket activation) même si updates::prepare signale des missions actives ou clôtures en attente")
     parser.add_argument("--local-machine", default=None, help="machine_id exécuté en local sans SSH")
     parser.add_argument("--ssh-map", action="append", default=[], help="Override SSH machine_id=alias")
     parser.add_argument("--rollback-policy", choices=("auto", "null"), default="auto")
@@ -1204,6 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
                     "dry_run": args.dry_run,
                     "keep_db_backups": args.keep_db_backups,
                     "drain_timeout_secs": args.drain_timeout,
+                    "allow_active_restart": args.allow_active_restart,
                 }
                 if macos_app_tar is not None:
                     deploy_kwargs["macos_app_tar"] = macos_app_tar
