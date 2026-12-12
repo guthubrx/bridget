@@ -71,6 +71,52 @@ fn quota_saturation_is_a_terminal_refusal_before_a_seen_write() {
 }
 
 #[test]
+fn saturation_reclaims_only_expired_receipts_before_injection() {
+    for (max_entries, max_bytes) in [(2, 1024), (10, 2 * 14)] {
+        let (store, root) = test_store(ReceiptQuota {
+            max_entries,
+            max_bytes,
+            horizon_max_secs: 60,
+        });
+        store.receive("old", NOW + 1, NOW).unwrap();
+        store.acknowledge("old", NOW).unwrap();
+        store.receive("live", NOW + 60, NOW).unwrap();
+        store.acknowledge("live", NOW).unwrap();
+        assert_eq!(
+            store.receive("new", NOW + 60, NOW + 1).unwrap(),
+            ReceiptDecision::Inject
+        );
+        assert!(!store.entry_path("old").exists());
+        assert_eq!(
+            store.receive("live", NOW + 60, NOW + 1).unwrap(),
+            ReceiptDecision::Acked
+        );
+        assert_eq!(
+            store.receive("new", NOW + 60, NOW + 1).unwrap(),
+            ReceiptDecision::Indeterminate
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn saturation_cannot_bypass_quarantine_during_collection() {
+    let (store, root) = test_store(ReceiptQuota {
+        max_entries: 1,
+        ..ReceiptQuota::default()
+    });
+    store.receive("old", NOW + 1, NOW).unwrap();
+    fs::write(store.entry_path("old"), b"broken").unwrap();
+    assert_eq!(
+        store.receive("new", NOW + 60, NOW + 1).unwrap(),
+        ReceiptDecision::Indeterminate
+    );
+    assert!(!store.entry_path("new").exists());
+    assert!(store.quarantine_path().exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_corrupted_acked_receipt_quarantines_without_reinjection() {
     let (store, root) = test_store(ReceiptQuota::default());
     assert_eq!(
