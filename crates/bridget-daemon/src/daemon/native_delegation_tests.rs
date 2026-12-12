@@ -429,6 +429,28 @@ fn spec269_refus_flotte_avant_start_termine_la_demande_sans_mission() {
     drop(state);
     cleanup(&config);
 }
+#[test]
+fn refus_plafond_enfants_distant_se_termine_sans_mission() {
+    let (state, config, mut task, _parent, _child) = native160_mission(false);
+    task.state = "queued".into();
+    task.launch_issued_at = None;
+    task.mission_issued_at = None;
+    task.child_instance = None;
+    task.workspace = None;
+    state.lock().unwrap().delegation_store.save(&task).unwrap();
+
+    let result =
+        remote_admission_outcome(&state, &task.task_id, Err(REMOTE_SPAWN_CHILD_LIMIT.into()))
+            .unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["error"], format!("remote_start_failed:{REMOTE_SPAWN_CHILD_LIMIT}"));
+    assert!(result["error_message"].as_str().unwrap().contains("plafond d’enfants"));
+    let saved = state.lock().unwrap().delegation_store.get(&task.task_id).unwrap().unwrap();
+    assert!(saved.child_instance.is_none() && saved.mission_issued_at.is_none());
+    drop(state);
+    cleanup(&config);
+}
+
 #[path = "local_result265_tests.rs"]
 mod local_result265_tests;
 use bridget_transport::poison::RecoverPoison;
