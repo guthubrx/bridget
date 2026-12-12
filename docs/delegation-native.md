@@ -613,6 +613,14 @@ Check the loaded capabilities before use. `bridget_wake` supports
 UUID. Intervals start at 60 seconds; calendar schedules use daemon-local
 `HH:MM` and distinct weekdays 1–7. Labels are at most 2048 UTF-8 bytes.
 
+The optional `probe` runs on the machine hosting the Bridget coordinator.
+It runs `argv` without a shell. The program and any files it opens locally
+must be accessible from the coordinator. `probe.cwd` is an absolute directory
+visible from that same machine and defaults to the daemon's working directory.
+`target` selects the wake recipient. To monitor a directory that is only
+accessible on a worker, use a remote read check already authorized from the
+coordinator.
+
 Schedule creation is not idempotent: if its response is lost, list before
 creating another. Limits are 16 schedules per owner and 128 total, including
 retained cancelled entries. Scheduling self can be own-state work for a
