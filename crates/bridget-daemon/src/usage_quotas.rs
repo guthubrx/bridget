@@ -221,21 +221,28 @@ fn normalized_entry_account_email(entry: &CachedQuotaEntry) -> Option<String> {
 }
 
 fn entries_have_conflicting_identity(a: &CachedQuotaEntry, b: &CachedQuotaEntry) -> bool {
-    if let (Some(id_a), Some(id_b)) = (
-        normalized_entry_account_id(a),
-        normalized_entry_account_id(b),
-    ) && id_a != id_b
-    {
-        return true;
-    }
-    if let (Some(em_a), Some(em_b)) = (
+    let same_email = match (
         normalized_entry_account_email(a),
         normalized_entry_account_email(b),
-    ) && em_a != em_b
-    {
-        return true;
-    }
-    false
+    ) {
+        (Some(a), Some(b)) if a != b => return true,
+        (Some(_), Some(_)) => true,
+        _ => false,
+    };
+    let (Some(id_a), Some(id_b)) = (
+        normalized_entry_account_id(a),
+        normalized_entry_account_id(b),
+    ) else {
+        return false;
+    };
+    // Antigravity calcule ces empreintes d’après les dates de recharge.
+    // Deux relevés du même compte peuvent avoir des dates différentes.
+    let same_antigravity_account = same_email
+        && a.engine == "antigravity"
+        && b.engine == "antigravity"
+        && id_a.starts_with("agy:")
+        && id_b.starts_with("agy:");
+    id_a != id_b && !same_antigravity_account
 }
 
 /// Extrait le prefixe commun d'un compte isole multi-machines (ex. `account-antigravity-gmail-monordinateur`
@@ -9405,6 +9412,94 @@ mod tests {
         assert!(runbox_gemini.launch_blocked, "runbox doit etre bloque sur Gemini");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_routing_quota_uses_verified_account_across_reset_fingerprints() {
+        let now = 1_797_065_836_i64;
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-agy-reset-fingerprints-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.join("usage-quotas.json");
+        let probe = CachedQuotaEntry {
+            engine: "antigravity".into(),
+            machine_id: "cartae".into(),
+            connection_id: Some("antigravity-cartae".into()),
+            account_id: Some("agy:gemini-weekly:1797202128".into()),
+            account_email: Some("compte@example.test".into()),
+            logged_in: Some(true),
+            observed_at: now - 45,
+            windows: BTreeMap::from([(
+                "gemini-weekly".into(),
+                CachedWindow {
+                    window: "gemini-weekly".into(),
+                    pool: Some("Gemini".into()),
+                    used_percent: Some(100),
+                    resets_at: Some(1_797_202_128),
+                    status: "rejected".into(),
+                    observed_at: now - 45,
+                    own_used_percent: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let profile = CachedQuotaEntry {
+            engine: "antigravity".into(),
+            machine_id: "monordinateur".into(),
+            connection_id: Some("isolated-mac".into()),
+            profile_dir: Some("/mac/antigravity".into()),
+            account_id: Some("agy:gemini-weekly:1797112468".into()),
+            account_email: Some("COMPTE@example.test".into()),
+            logged_in: Some(true),
+            observed_at: now - 20,
+            ..Default::default()
+        };
+        let mut cache = UsageCacheFile {
+            version: 1,
+            entries: BTreeMap::from([("sonde".into(), probe), ("profil".into(), profile)]),
+            remembered_accounts: BTreeMap::new(),
+        };
+        save_cache_to(&path, &cache).unwrap();
+        let quota = |model, at| {
+            routing_quota_from_cache_for_model_at(
+                &path,
+                "isolated-mac",
+                "antigravity",
+                "monordinateur",
+                Some("/mac/antigravity"),
+                Some(model),
+                at,
+            )
+        };
+        let exhausted = quota("gemini-4-carbon-high", now).expect("quota Gemini du compte connu");
+        assert!(exhausted.launch_blocked);
+        assert_eq!(exhausted.resets_at, Some(1_797_202_128));
+        assert!(quota("gemini-4-carbon-high", 1_797_202_128).is_none());
+        assert!(quota("claude-sonnet-5-5-medium", now).is_none());
+
+        // Même empreinte synthétique, mais comptes différents : aucune propagation.
+        let profile = cache.entries.get_mut("profil").unwrap();
+        profile.account_id = Some("agy:gemini-weekly:1797202128".into());
+        profile.account_email = Some("autre@example.test".into());
+        let other_path = dir.join("autre.json");
+        save_cache_to(&other_path, &cache).unwrap();
+        assert!(
+            routing_quota_from_cache_for_model_at(
+                &other_path,
+                "isolated-mac",
+                "antigravity",
+                "monordinateur",
+                Some("/mac/antigravity"),
+                Some("gemini-4-carbon-high"),
+                now,
+            )
+            .is_none()
+        );
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
