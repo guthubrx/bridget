@@ -3865,7 +3865,7 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_events",
-            "description": "S'abonner aux faits reçus après création, les lister ou se désabonner. Consulter types pour les sources compatibles ; une source impossible est refusée. turn_ended avec once=false reste silencieux (journal_only), même après redémarrage ; état et lacunes consultables via list, faits via bridget_journal. Pour attendre une seule fin de tour, utiliser once=true. Une fin de tour n'est pas un succès ni une fin de mission ; utiliser le contrôleur de missions pour les rappels. Autres notifications non bloquantes, DND respecté. once=une occurrence ; expiration défaut1h, max7j. Abonnements repris automatiquement après redémarrage. missed relit les faits connus non remis conservés 7 jours, paginés par séquence ; la lecture ne supprime rien et n'avance aucun cutoff. Une lacune jamais observée reste datée, sans reconstruction. Fichiers : écritures structurées attestées seulement, pas shell ni surveillance globale ; via T3, Codex uniquement et couverture partielle.",
+            "description": "S'abonner aux faits reçus après création, les lister ou se désabonner. Consulter types pour les sources compatibles ; une source impossible est refusée. turn_ended avec once=false reste silencieux (journal_only), même après redémarrage ; état et lacunes consultables via list, faits via bridget_journal. Pour attendre une seule fin de tour, utiliser once=true. Une fin de tour n'est pas un succès ni une fin de mission ; utiliser le contrôleur de missions pour les rappels. Autres notifications non bloquantes, DND respecté. once=une occurrence ; expiration défaut1h, max7j. Abonnements repris automatiquement après redémarrage. missed accepte uniquement limit et after_seq et relit vos faits connus non remis conservés 7 jours. Les filtres agent, event et file s’utilisent avec sub ; la lecture ne supprime rien et n'avance aucun cutoff. Une lacune jamais observée reste datée, sans reconstruction. Fichiers : écritures structurées attestées seulement, pas shell ni surveillance globale ; via T3, Codex uniquement et couverture partielle.",
             "inputSchema": {"type":"object","properties":{
                 "action":{"enum":["types","sub","list","unsub","missed"]},
                 "limit":{"type":"integer","minimum":1,"maximum":64,"default":20},
@@ -3876,7 +3876,16 @@ pub(crate) fn tools() -> Vec<Value> {
                 "once":{"type":"boolean","default":false},
                 "ttl_secs":{"type":"integer","minimum":1,"maximum":604800},
                 "id":{"type":"string","minLength":1}
-            },"required":["action"],"additionalProperties":false}
+            },"required":["action"],"additionalProperties":false,"oneOf":[
+                {"properties":{"action":{"enum":["types","list"]}},
+                    "not":{"anyOf":[{"required":["limit"]},{"required":["after_seq"]},{"required":["event"]},{"required":["agent"]},{"required":["file"]},{"required":["once"]},{"required":["ttl_secs"]},{"required":["id"]}]}},
+                {"properties":{"action":{"const":"sub"}},"required":["event"],
+                    "not":{"anyOf":[{"required":["limit"]},{"required":["after_seq"]},{"required":["id"]}]}},
+                {"properties":{"action":{"const":"unsub"}},"required":["id"],
+                    "not":{"anyOf":[{"required":["limit"]},{"required":["after_seq"]},{"required":["event"]},{"required":["agent"]},{"required":["file"]},{"required":["once"]},{"required":["ttl_secs"]}]}},
+                {"properties":{"action":{"const":"missed"}},
+                    "not":{"anyOf":[{"required":["event"]},{"required":["agent"]},{"required":["file"]},{"required":["once"]},{"required":["ttl_secs"]},{"required":["id"]}]}}
+            ]}
         }),
         json!({
             "name": "bridget_journal",
