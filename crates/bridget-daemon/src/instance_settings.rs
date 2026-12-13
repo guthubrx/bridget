@@ -314,13 +314,16 @@ pub fn known_model_release_month(base_model: &str) -> Option<&'static str> {
     match b.as_str() {
         "gemini-3.8-flash" | "composer-1" => Some("2026-02"),
         "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => Some("2026-03"),
-        "claude-opus-5" => Some("2026-06"),
+        "gpt-5.5" => Some("2026-04"),
+        "composer-2.5" => Some("2026-05"),
+        "claude-opus-5" => Some("2026-07"),
         "gpt-6-sol" | "gpt-6-astra" | "gpt-6-luna" => Some("2026-08"),
-        "gpt-6.1-sol" | "gpt-6.1-terra" | "claude-opus-5-5" | "claude-sonnet-5-5"
-        | "claude-haiku-5-5" => Some("2026-10"),
+        "gpt-6.1-sol" | "claude-opus-5-5" | "claude-sonnet-5-5" => Some("2026-09"),
+        "gpt-6.1-terra" | "claude-haiku-5-5" => Some("2026-10"),
         "claude-fable-5-2" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gemini-4-neon"
         | "gemini-4-carbon" | "gemini-4-hydrogen" | "gemini-4-argon" | "gpt-oss-120b"
-        | "composer-2.5" | "glm-5.4" => Some("2026-11"),
+        | "glm-5.4" => Some("2026-11"),
+        "gpt-6.3-astra" => Some("2026-12"),
         _ => None,
     }
 }
@@ -350,13 +353,20 @@ fn class_severity_index(class: CapabilityClass) -> u8 {
     }
 }
 
+pub(crate) fn gemini_4_lineage_class(model: &str) -> Option<CapabilityClass> {
+    match canonical_base_model(model).as_str() {
+        "gemini-4-carbon" => Some(CapabilityClass::S),
+        "gemini-4-neon" => Some(CapabilityClass::A),
+        "gemini-4-hydrogen" => Some(CapabilityClass::C),
+        _ => None,
+    }
+}
+
 fn natural_lineage_nominal_class(base_model: &str) -> Option<CapabilityClass> {
     let b = canonical_base_model(base_model);
-    if b.contains("opus")
-        || b.contains("fable")
-        || b.contains("astra")
-        || b.contains("gemini-4-neon")
-    {
+    if let Some(class) = gemini_4_lineage_class(&b) {
+        Some(class)
+    } else if b.contains("opus") || b.contains("fable") || b.contains("astra") {
         Some(CapabilityClass::S)
     } else if b.contains("haiku")
         || b.contains("luna")
@@ -366,11 +376,7 @@ fn natural_lineage_nominal_class(base_model: &str) -> Option<CapabilityClass> {
         Some(CapabilityClass::C)
     } else if b.contains("terra") || b.starts_with("glm-") {
         Some(CapabilityClass::B)
-    } else if b.contains("sonnet")
-        || b.contains("-sol")
-        || b.contains("carbon")
-        || b.starts_with("composer-")
-    {
+    } else if b.contains("sonnet") || b.contains("-sol") || b.starts_with("composer-") {
         Some(CapabilityClass::A)
     } else {
         None
@@ -2469,6 +2475,35 @@ mod tests {
     }
 
     #[test]
+    fn gemini_carbon_and_neon_use_class_before_effort() {
+        let s: InstanceSettings = serde_json::from_value(json!({
+            "version": 1,
+            "classes": {"S": ["gemini-4-carbon"], "A": ["gemini-4-neon"]}
+        }))
+        .unwrap();
+        let candidates = [
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-high",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+        ]
+        .map(str::to_string);
+        let now = 1_797_190_000;
+        assert_eq!(
+            s.effective_routable_class(&candidates[1], &candidates, None, now),
+            Some(CapabilityClass::S)
+        );
+        assert_eq!(
+            s.effective_routable_class(&candidates[2], &candidates, None, now),
+            Some(CapabilityClass::A)
+        );
+        assert_eq!(
+            s.effective_routable_class(&candidates[3], &candidates, Some("xhigh"), now),
+            Some(CapabilityClass::A)
+        );
+    }
+
+    #[test]
     fn spec326_lot5_base_models_efforts_release_dates_and_lineage_demotion() {
         let mut s: InstanceSettings = serde_json::from_value(json!({
             "version": 1,
@@ -2502,17 +2537,13 @@ mod tests {
                 "claude-fable-5-2",
                 "gemini-4-neon",
                 "gpt-6.2-astra",
-                "claude-opus-5-5"
+                "claude-opus-5-5",
+                "gemini-4-carbon",
             ]
         );
         assert_eq!(
             s.classes[&CapabilityClass::A],
-            vec![
-                "gpt-6.2-sol",
-                "claude-sonnet-5-5",
-                "gemini-4-carbon",
-                "composer-2.5"
-            ]
+            vec!["gpt-6.2-sol", "claude-sonnet-5-5", "composer-2.5"]
         );
         assert_eq!(
             s.classes[&CapabilityClass::C],
@@ -2635,7 +2666,7 @@ mod tests {
         assert_eq!(opus55.engines, vec!["antigravity", "claude"]);
         assert_eq!(opus55.effective_class, CapabilityClass::S);
         assert!(!opus55.archived);
-        assert_eq!(opus55.release_date.as_deref(), Some("2026-10"));
+        assert_eq!(opus55.release_date.as_deref(), Some("2026-09"));
 
         // Generation N-1 (claude-opus-5 sous claude-opus-5-5 en S) -> declassee en A :
         let opus5 = find("claude-opus-5");

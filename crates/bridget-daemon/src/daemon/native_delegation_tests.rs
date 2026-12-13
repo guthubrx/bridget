@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn gemini_confirmation_follows_master_class_even_with_suffixed_models() {
+    let settings = crate::instance_settings::InstanceSettings::factory_defaults();
+    let mut request: AutoDelegateV2 = serde_json::from_value(json!({
+        "request_id": "test-gemini-class",
+        "model": "gemini-4-carbon-high",
+        "task": "Examiner le dépôt",
+        "cwd": "/tmp"
+    }))
+    .unwrap();
+    assert!(gemini_class_s_confirmation_required(
+        &request, &settings, false
+    ));
+    request.model = Some("gemini-4-neon-xhigh".into());
+    assert!(!gemini_class_s_confirmation_required(
+        &request, &settings, false
+    ));
+
+    let configured = serde_json::from_value(json!({
+        "version": 1,
+        "classes": {"S": ["gemini-4-neon"], "A": ["gemini-4-carbon"]}
+    }))
+    .unwrap();
+    assert!(gemini_class_s_confirmation_required(
+        &request,
+        &configured,
+        true
+    ));
+    request.tier = Some(bridget_transport::protocol::CapabilityClass::S);
+    assert!(!gemini_class_s_confirmation_required(
+        &request,
+        &configured,
+        true
+    ));
+}
+
+#[test]
 fn spec273_round_budget_is_visible_before_refusal_without_opening_a_guard() {
     let (state, config, mut task, _parent, _child) = native160_mission(false);
     let before = serde_json::to_value(&task).unwrap();

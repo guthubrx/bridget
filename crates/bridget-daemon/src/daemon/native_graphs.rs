@@ -3774,8 +3774,27 @@ pub(super) fn handle_submit(
         // Pré-contrôle statique du catalogue et de allowed_agent_types sur les producteurs
         // (hors model_tier dynamique) et surtout sur chaque convergence.verify avant de lancer
         // quoi que ce soit, pour éviter qu'un producteur travaille puis échoue en vérification.
+        let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
         for s in &request.steps {
             let producer = effective_producer(s);
+            for (field, delegation) in std::iter::once(("delegation", &producer)).chain(
+                s.convergence
+                    .as_ref()
+                    .map(|conv| ("convergence.verify", &conv.verify)),
+            ) {
+                if super::native_delegation::gemini_class_s_confirmation_required(
+                    delegation, &settings, from_file,
+                ) {
+                    return graph_failure(
+                        "tier_confirmation_required",
+                        &format!(
+                            "Étape '{}' ({field}). {}",
+                            s.step_id,
+                            super::native_delegation::GEMINI_CLASS_S_REASON
+                        ),
+                    );
+                }
+            }
             if s.model_tier.is_none()
                 && let Err((code, msg)) = super::native_delegation::preflight_auto_delegate_static(
                     &st.registry,

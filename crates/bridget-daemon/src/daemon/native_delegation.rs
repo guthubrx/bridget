@@ -208,6 +208,29 @@ pub(super) fn preflight_auto_delegate_static(
     }
 }
 
+pub(super) const GEMINI_CLASS_S_REASON: &str = "Ce modèle Gemini est en classe S dans le classement actif. Pour cette demande, choisissez la classe A sans imposer de modèle, ou justifiez le besoin de classe S dans tier_reason ou dans pin.reason avec le modèle demandé.";
+
+pub(super) fn gemini_class_s_confirmation_required(
+    request: &AutoDelegateV2,
+    settings: &crate::instance_settings::InstanceSettings,
+    from_file: bool,
+) -> bool {
+    let pin = request.pin.as_ref();
+    let Some(model) = request
+        .model
+        .as_deref()
+        .or_else(|| pin.and_then(|pin| pin.model.as_deref()))
+    else {
+        return false;
+    };
+    use bridget_transport::protocol::CapabilityClass;
+    crate::instance_settings::gemini_4_lineage_class(model).is_some()
+        && effective_capability_class_for_model(settings, from_file, model).0 == CapabilityClass::S
+        && request.tier != Some(CapabilityClass::S)
+        && !pin
+            .is_some_and(|pin| pin.model.as_deref() == Some(model) && !pin.reason.trim().is_empty())
+}
+
 /// T011 : les axes de la requête ne se substituent jamais les uns aux autres.
 /// La sélection pure A applique les valeurs fixes, sans découverte.
 fn routing_admission_plan(
@@ -1218,7 +1241,7 @@ fn project_probe_constraints(result: &mut Value, reasons: &[Value]) {
                 "Vérifiez la forme de la demande et la version du protocole de la cible. Le champ précis refusé n'a pas été conservé ; ne modifiez pas l'enveloppe d'une demande en cours.",
                 "Si le champ invalide reste inconnu, demandez à l'utilisateur de faire examiner la demande et le protocole corrélés ; ne lancez pas de remplacement."),
             Some(CandidateProbeRefusal::MappingUnavailable) => (
-                "Vérifiez que le même projet et son dossier source ont un placement déclaré sur la machine demandée. Ce motif seul ne distingue pas un placement absent d'un contrôle Git refusé.",
+                "Vérifiez le placement du dossier source sur la machine demandée. Pour un worktree, le dossier et la racine autorisée doivent partager le même dépôt Git : comparez leurs git rev-parse --path-format=absolute --git-common-dir. Un clone imbriqué a son propre dépôt. Si le commit voulu est présent à la racine autorisée, demandez cette racine et ce commit avec une nouvelle clé après confirmation du refus sans tâche. Ce code seul ne prouve pas la présence d'un clone imbriqué.",
                 "Si le placement manque ou ne peut pas être vérifié, demandez à l'utilisateur de le faire qualifier sur cette machine avant toute modification."),
             Some(CandidateProbeRefusal::DefinitionUnavailable) => (
                 "Comparez le profil, le moteur, le modèle et l'effort demandés avec leur déclaration actuelle sur la même machine. Faites aussi vérifier la version et l'empreinte du programme face à l'observation enregistrée ; le contrôle précis refusé n'a pas été conservé. Ce motif seul ne prouve pas un défaut de compte ou d'abonnement.",
@@ -5433,6 +5456,7 @@ fn admit_auto_routing(
         permission_proof,
         state,
         None,
+        false,
     )
 }
 
@@ -5446,6 +5470,7 @@ fn admit_auto_routing_with_producer(
     permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
     state: &Arc<Mutex<DaemonState>>,
     producer_source: Option<&GraphProducerCommitSource>,
+    check_imposed_model: bool,
 ) -> Result<Value, String> {
     use bridget_transport::protocol::LineageDecisionSourceV4;
     let canonical = serde_json::to_vec(&NativeDelegationRequest::AutoDelegateV2(request.clone()))
@@ -5523,6 +5548,13 @@ fn admit_auto_routing_with_producer(
                 .by_agent_request(&owner, &request.request_id, &canonical)?
         {
             return current_task_view(&st, &task, true);
+        }
+        if check_imposed_model {
+            let (settings, from_file, _) =
+                crate::instance_settings::settings_snapshot_nonblocking();
+            if gemini_class_s_confirmation_required(request, &settings, from_file) {
+                return Err("tier_confirmation_required".into());
+            }
         }
         if request
             .service_tier
@@ -7523,6 +7555,10 @@ mod incident240_tests {
 }
 
 fn failure(code: &str) -> Value {
+    if code == "tier_confirmation_required" {
+        return json!({"version":1,"status":"refused","code":code,
+            "message":GEMINI_CLASS_S_REASON,"detail":{"scope":"this_request","stage":"catalogue_selection"}});
+    }
     if matches!(
         code,
         "origin_worker_unavailable" | "origin_proof_unavailable"
@@ -11201,6 +11237,7 @@ fn handle_with_fact(
         state,
         peer,
         None,
+        is_external_auto,
     );
     if is_external_auto
         && let DaemonToWrapper::NativeDelegationResult { result } = &mut resp
@@ -11229,6 +11266,7 @@ fn handle_with_fact_ext(
     state: &Arc<Mutex<DaemonState>>,
     peer: Option<&UnixStream>,
     producer_source: Option<&GraphProducerCommitSource>,
+    check_imposed_model: bool,
 ) -> DaemonToWrapper {
     let explicit =
         matches!(&request, NativeDelegationRequest::Delegate { .. }).then(|| request.clone());
@@ -11241,6 +11279,7 @@ fn handle_with_fact_ext(
         state,
         peer,
         producer_source,
+        check_imposed_model,
     );
     if let (Some(request), DaemonToWrapper::NativeDelegationResult { result }) =
         (explicit, &mut response)
@@ -11318,6 +11357,7 @@ pub(super) fn handle_with_fact_and_producer_commit_pub(
         state,
         peer,
         producer_source,
+        false,
     )
 }
 
@@ -11349,6 +11389,7 @@ fn handle_with_fact_inner(
     state: &Arc<Mutex<DaemonState>>,
     peer: Option<&UnixStream>,
     producer_source: Option<&GraphProducerCommitSource>,
+    check_imposed_model: bool,
 ) -> DaemonToWrapper {
     match request {
         NativeDelegationRequest::DelegateGraph(graph_req) => {
@@ -11437,6 +11478,7 @@ fn handle_with_fact_inner(
                 state,
                 peer,
                 producer_source,
+                check_imposed_model,
             )
         }
     }
@@ -11452,6 +11494,7 @@ fn handle_with_fact_inner_core(
     state: &Arc<Mutex<DaemonState>>,
     peer: Option<&UnixStream>,
     producer_source: Option<&GraphProducerCommitSource>,
+    check_imposed_model: bool,
 ) -> DaemonToWrapper {
     if let NativeDelegationRequest::Specialists { request: operation } = &request {
         if matches!(
@@ -11801,6 +11844,7 @@ fn handle_with_fact_inner_core(
             permission_proof,
             state,
             producer_source,
+            check_imposed_model,
         )
         .unwrap_or_else(|code| failure(&code));
         let result = routing_failure_admission(conn, request, thread, result, state);
@@ -22732,6 +22776,9 @@ pub(super) fn is_frontier_model_name(model: &str) -> bool {
 }
 
 fn neutral_factory_model_class(model: &str) -> bridget_transport::protocol::CapabilityClass {
+    if let Some(class) = crate::instance_settings::gemini_4_lineage_class(model) {
+        return class;
+    }
     let lower = model.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return bridget_transport::protocol::CapabilityClass::A;

@@ -380,7 +380,7 @@ fn enforce_tier_s_justification(
 /// Familles de modèles de classe S (les plus coûteux), comme le repli du cockpit.
 fn is_class_s_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
-    ["opus", "fable", "astra", "neon"]
+    ["opus", "fable", "astra"]
         .iter()
         .any(|family| lower.contains(family))
 }
@@ -403,13 +403,20 @@ fn enforce_class_s_model_confirmation(
     let Some(imposed) = imposed else {
         return Ok(());
     };
-    if !is_class_s_model(imposed) || tier_s_justified {
+    // Le maître décide de la classe Gemini à partir de ses réglages. Pour
+    // Néon, garder le marqueur historique si un pin l'avait déjà confirmé :
+    // la consigne fait partie de l'enveloppe des demandes conservées.
+    let legacy_neon = imposed.to_ascii_lowercase().contains("neon");
+    if (!is_class_s_model(imposed) && !legacy_neon) || tier_s_justified {
         return Ok(());
     }
     let confirmation = pin
         .filter(|p| p.model.as_deref().is_some_and(|m| m.trim() == imposed))
         .map(|p| p.reason.trim())
         .filter(|reason| !reason.is_empty());
+    if legacy_neon && confirmation.is_none() {
+        return Ok(());
+    }
     let Some(reason) = confirmation else {
         return Err(ClientError::InvalidParams(format!(
             "{prefix} : le modèle {imposed} est de classe S, la plus coûteuse en quota. Par défaut, Bridget travaille en classe A. Choisissez : 1) retirer model (et engine s'il n'est pas indispensable) et indiquer tier=\"A\", pour que Bridget choisisse un modèle de classe A ; 2) confirmer le besoin de classe S avec pin: {{\"model\": \"{imposed}\", \"reason\": \"...\"}}, où reason décrit en une phrase, propre à cette mission, ce que la classe A ne sait pas faire ici. La confirmation est accordée. {GRAPH_LOCAL_REFUSAL_FOOTER}"
@@ -5264,6 +5271,21 @@ mod class_s_confirmation_tests {
             reason: reason.into(),
             strict: false,
         }
+    }
+
+    #[test]
+    fn gemini_neon_no_longer_needs_confirmation_and_keeps_old_pinned_envelope() {
+        let model = Some("gemini-4-neon-xhigh");
+        let mut task = "travail".to_string();
+        enforce_class_s_model_confirmation(model, None, false, "p", &mut task).unwrap();
+        assert_eq!(task, "travail");
+
+        let confirmed = pin(model, "Analyse de la dette technique du projet");
+        enforce_class_s_model_confirmation(model, Some(&confirmed), false, "p", &mut task).unwrap();
+        assert_eq!(
+            task,
+            "[Justification modèle classe S : Analyse de la dette technique du projet]\n\ntravail"
+        );
     }
 
     #[test]
