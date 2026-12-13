@@ -322,6 +322,12 @@ fn execute_with_context(
 }
 
 fn closed_source_error(code: String) -> String {
+    if code.starts_with("workspace_base_unavailable:source_head:") {
+        return "workspace_base_source_head_unresolved".into();
+    }
+    if code.starts_with("workspace_base_preflight_failed: workspace_git_unsupported:") {
+        return "workspace_git_version_unsupported".into();
+    }
     let prefix = code.split(':').next().unwrap_or("");
     if !prefix.is_empty()
         && prefix.len() <= 128

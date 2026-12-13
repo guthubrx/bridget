@@ -733,3 +733,102 @@ fn spec412q_same_host_new_git_repo_prepares_without_ssh() {
         "https://github.com/guthubrx/75.roadmap.git"
     );
 }
+
+#[test]
+fn spec602_origin_proof_preserves_unborn_ancestor_head_diagnostic() {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("bridget602-unborn-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let nested = root.join("prive/sous-dossier");
+    std::fs::create_dir_all(&nested).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let parent = ProviderPermissions {
+        version: 1,
+        source: "provider_turn".into(),
+        run_id: "run-602".into(),
+        provider_session_id: "sess-602".into(),
+        provider_instance_id: "codex".into(),
+        revision: 1,
+        driver: "codex_app_server".into(),
+        cwd: root.to_string_lossy().into_owned(),
+        runtime_mode: "full-access".into(),
+        interaction_mode: "default".into(),
+        provider_policy: serde_json::json!({"kind":"codex","approval_policy":"never",
+            "approvals_reviewer":"user","sandbox_policy":{"type":"dangerFullAccess"}}),
+    };
+    let envelope = OriginProofRequest {
+        version: REMOTE_WORKER_VERSION,
+        worker: WorkerIdentity {
+            machine_id: "origin602".into(),
+            worker_id: "worker-origin602".into(),
+            provisioning_revision: 1,
+        },
+        correlation_id: "corr-602".into(),
+        connection_epoch: "epoch-602".into(),
+        expires_at_ms: 20_000,
+        request: OriginProofOperation::Sources {
+            parent,
+            source: Some(WorkerSourceBase {
+                cwd: nested.to_string_lossy().into_owned(),
+                expected_base_commit: None,
+                workspace: Some(WorkspaceRequest::Shared {}),
+                workload: AutoDelegateWorkload::General,
+            }),
+        },
+    };
+    let result = execute_with(&envelope, || 10_000, |_| panic!("no provider"));
+    let OriginProofResult::Sources {
+        source_error: Some(ref code),
+        ..
+    } = result
+    else {
+        panic!("expected source_error for unborn ancestor HEAD: {result:?}");
+    };
+    let code = code.clone();
+    assert_eq!(code, "workspace_base_source_head_unresolved");
+    let response = OriginProofResponse {
+        version: REMOTE_WORKER_VERSION,
+        worker: envelope.worker.clone(),
+        correlation_id: envelope.correlation_id.clone(),
+        connection_epoch: envelope.connection_epoch.clone(),
+        response: result,
+    };
+    assert!(
+        response.validate_shape().is_ok(),
+        "l'atome ferme doit passer la validation fil OriginProofResponse"
+    );
+    let guidance = crate::lifecycle::source_base_failure_guidance(&code)
+        .expect("le guidage source_head_unresolved doit s'appliquer a l'atome ferme");
+    assert_eq!(guidance["code"], "workspace_base_unavailable");
+    assert_eq!(guidance["detail"]["cause"], "source_head_unresolved");
+    assert_eq!(guidance["detail"]["reference"], "HEAD");
+    assert!(
+        guidance["detail"]["recovery"]
+            .as_str()
+            .unwrap()
+            .contains("ancêtre")
+    );
+    assert_eq!(
+        closed_source_error(
+            "workspace_base_preflight_failed: workspace_git_unsupported: Git 2.44 ou plus est requis"
+                .into()
+        ),
+        "workspace_git_version_unsupported"
+    );
+    let git_guidance =
+        crate::lifecycle::source_base_failure_guidance("workspace_git_version_unsupported")
+            .expect("le guidage version Git doit s'appliquer a l'atome ferme");
+    assert_eq!(git_guidance["detail"]["cause"], "git_version_unsupported");
+    let _ = std::fs::remove_dir_all(&root);
+}
