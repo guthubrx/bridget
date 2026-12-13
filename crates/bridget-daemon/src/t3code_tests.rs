@@ -4704,3 +4704,17 @@ fn fils_en_plein_tour_ouverts_en_premier() {
     let ids: Vec<&str> = ordered.iter().map(|summary| summary.id.as_str()).collect();
     assert_eq!(ids, ["tour", "session", "repos", "repos-2"]);
 }
+
+/// Inc. 13/12/2026 : une réponse relayée vers l'agent d'une mission terminée est
+/// abandonnée au lieu d'être renvoyée toutes les quelques secondes.
+#[test]
+fn reponse_vers_agent_de_mission_terminee_est_un_refus_definitif() {
+    let reason = format!(
+        "agent introuvable: x était l'agent de la mission y (état result_available) ; {}. Rien n'a été envoyé.",
+        crate::daemon::ENDED_MISSION_RECIPIENT_MARK
+    );
+    assert!(reply_refusal_is_final(&reason));
+    assert!(!reply_refusal_is_final(
+        "agent introuvable: x : aucune route active à cet instant."
+    ));
+}

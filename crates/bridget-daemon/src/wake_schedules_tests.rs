@@ -563,3 +563,185 @@ fn spec607_watch_missions_double_detente_stale_autocancel_and_paths() {
     assert!(!stats[2].exists);
     std::fs::remove_dir_all(tmp_dir).unwrap();
 }
+
+/// Durcissements issus de la relecture indépendante 1910013e (13/12/2026).
+#[test]
+fn watch_durcissements_relecture_1910013e() {
+    let schedule = |watch: WakeWatchSpec| WakeSchedule {
+        schedule_id: uuid::Uuid::new_v4().to_string(),
+        owner: "0caf843a-96fa-49b3-9bac-d4af07097d19".into(),
+        owner_project: None,
+        owner_native: None,
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Interval { seconds: 120 },
+        label: "durcissements".into(),
+        anchor_at: 1_000,
+        next_at: 1_120,
+        timezone: "UTC:0".into(),
+        next_calendar_date: None,
+        previous_calendar_date: None,
+        occurrence: None,
+        cancelled_at: None,
+        probe: None,
+        watch: Some(watch),
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: Some(1_000),
+        last_path_digest: None,
+        probe_suppressed_count: 0,
+    };
+    let task = |state: &str, error: Option<&str>, ack: bool| WatchedTaskSummary {
+        task_id: "22222222-2222-4222-8222-222222222222".into(),
+        state: state.into(),
+        updated_at: 1_050,
+        started_at: None,
+        acknowledged: ack,
+        waiting_input: false,
+        quota_hold: false,
+        restart_resumes: 0,
+        error: error.map(str::to_owned),
+        request_id: "vraie-request-id".into(),
+    };
+    let reason = |d: WatchDecision| match d {
+        WatchDecision::Wake { trigger_reason, .. } => trigger_reason,
+        other => panic!("réveil attendu, reçu {other:?}"),
+    };
+
+    // 1) WorkerUnavailable : issue inconnue, jamais présenté comme rejouable.
+    let watch = WakeWatchSpec {
+        missions: true,
+        auto_recover_technical: true,
+        ..Default::default()
+    };
+    let r = reason(evaluate_wake_watch(
+        &schedule(watch.clone()),
+        &watch,
+        &[task(
+            "failed",
+            Some("remote_start_failed:remote_start:WorkerUnavailable"),
+            false,
+        )],
+        &[],
+        None,
+        None,
+        1_100,
+    ));
+    assert!(r.starts_with("échec mission"), "{r}");
+    let r = reason(evaluate_wake_watch(
+        &schedule(watch.clone()),
+        &watch,
+        &[task(
+            "failed",
+            Some("remote_start_failed:remote_prepare:git"),
+            false,
+        )],
+        &[],
+        None,
+        None,
+        1_100,
+    ));
+    assert!(
+        r.contains("nouvelle demande") && r.contains("vraie-request-id"),
+        "{r}"
+    );
+    assert!(!r.contains("rejeu sûr"), "{r}");
+
+    // 3) Mission annulée non acquittée : réveil, pas d'auto-annulation silencieuse.
+    let idle = WakeWatchSpec {
+        missions: true,
+        auto_cancel_when_idle: true,
+        ..Default::default()
+    };
+    let r = reason(evaluate_wake_watch(
+        &schedule(idle.clone()),
+        &idle,
+        &[task("cancelled", None, false)],
+        &[],
+        None,
+        None,
+        1_100,
+    ));
+    assert!(r.contains("annulée"), "{r}");
+
+    // 2) Mission urgente déjà signalée + fichier qui change (wake_on_path_change=false) :
+    //    pas de nouveau réveil avant le seuil d'inactivité.
+    let mixed = WakeWatchSpec {
+        missions: true,
+        paths: vec!["/tmp/rendu".into()],
+        stale_after_secs: Some(600),
+        ..Default::default()
+    };
+    let mut s = schedule(mixed.clone());
+    let p1 = Ok(vec![WatchedPathStat {
+        path: "/tmp/rendu".into(),
+        exists: true,
+        is_dir: true,
+        entry_count: 1,
+        total_bytes: 10,
+        max_mtime_secs: 1_090,
+    }]);
+    let done = [task("result_available", None, false)];
+    match evaluate_wake_watch(&s, &mixed, &done, &[], Some(&p1), Some("m"), 1_100) {
+        WatchDecision::Wake {
+            digest,
+            path_digest,
+            ..
+        } => {
+            s.last_probe_digest = Some(digest);
+            s.last_path_digest = path_digest;
+            s.last_wake_at = Some(1_100);
+        }
+        other => panic!("premier réveil attendu : {other:?}"),
+    }
+    let p2 = Ok(vec![WatchedPathStat {
+        path: "/tmp/rendu".into(),
+        exists: true,
+        is_dir: true,
+        entry_count: 2,
+        total_bytes: 20,
+        max_mtime_secs: 1_200,
+    }]);
+    assert!(matches!(
+        evaluate_wake_watch(&s, &mixed, &done, &[], Some(&p2), Some("m"), 1_220),
+        WatchDecision::Suppress { .. }
+    ));
+
+    // 4) Toutes les missions actives en attente quota, graphe en cours : pas d'alerte d'inactivité.
+    let quota = WakeWatchSpec {
+        missions: true,
+        auto_recover_technical: true,
+        stale_after_secs: Some(60),
+        ..Default::default()
+    };
+    let mut held = task("working", None, false);
+    held.quota_hold = true;
+    held.updated_at = 1_000;
+    let graph = WatchedGraphSummary {
+        graph_id: "graph-quota".into(),
+        state: "running".into(),
+        updated_at: 1_000,
+        notice_sent: false,
+        running_steps: 1,
+        done_steps: 0,
+        failed_steps: 0,
+        total_steps: 2,
+    };
+    let mut qs = schedule(quota.clone());
+    qs.last_probe_digest = Some("x".into());
+    qs.last_wake_at = Some(1_000);
+    let d = evaluate_wake_watch(&qs, &quota, &[held], &[graph], None, None, 2_000);
+    assert!(
+        !matches!(d, WatchDecision::Wake { ref trigger_reason, .. } if trigger_reason.contains("inactivité")),
+        "{d:?}"
+    );
+
+    // 5) Hôte avec espace refusé à la programmation.
+    let spaced = WakeWatchSpec {
+        paths: vec!["/tmp/x".into()],
+        host: Some(" monordinateur".into()),
+        ..Default::default()
+    };
+    assert!(validate_wake_watch(&spaced).unwrap_err().contains("espace"));
+}

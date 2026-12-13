@@ -4495,7 +4495,7 @@ fn wake158b_mcp_surface_wake_et_arguments_fermes() {
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(
         schema["properties"]["action"]["enum"],
-        json!(["schedule", "list", "cancel"])
+        json!(["schedule", "list", "update", "cancel"])
     );
     let properties = schema["properties"].as_object().expect("champs de wake");
     let probe = &properties["probe"];
@@ -7728,8 +7728,9 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
     }
     assert!(
         // Garde-fou interne (la contrainte Antigravity constatée est par outil) ;
-        // 7 000 depuis l'ajout de bridget_ledger (11/12), relecture des échanges.
-        total_bytes <= 7_000,
+        // 7 000 depuis l'ajout de bridget_ledger (11/12), relecture des échanges ;
+        // 7 500 depuis l'ajout de bridget_wake (13/12), surveillance watch à 0 jeton.
+        total_bytes <= 7_500,
         "budget compact depasse ({total_bytes} octets)"
     );
     let auto = compact

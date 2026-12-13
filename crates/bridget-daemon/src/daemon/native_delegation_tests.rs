@@ -31175,3 +31175,59 @@ fn incident_verify_follows_strict_producer_machine_and_is_refused_before_launch(
     drop(state);
     cleanup(&config);
 }
+
+/// Inc. 13/12/2026 : un refus 7j ancien du compte ne bloque plus une connexion dont la
+/// sonde d'usage, plus récente, voit la même fenêtre disponible.
+#[test]
+fn refus_compte_ancien_cede_a_une_lecture_d_usage_plus_recente() {
+    let stale = crate::provider_limits::Quota {
+        windows: vec![
+            serde_json::json!({"window":"seven_day","resets_at":2_000_000,
+            "exhausted":true,"scope":"same_claude_account","observed_at":1_000}),
+        ],
+        exhausted: false,
+        launch_blocked: true,
+        credits: None,
+        limit_reached: true,
+        resets_at: Some(2_000_000),
+        observed_at: 5_000,
+    };
+    let fresh = crate::provider_limits::Quota {
+        windows: vec![serde_json::json!({"window":"seven_day","used_percent":26,
+            "resets_at":2_000_000,"exhausted":false,"observed_at":4_000})],
+        exhausted: false,
+        launch_blocked: false,
+        credits: None,
+        limit_reached: false,
+        resets_at: Some(2_000_000),
+        observed_at: 4_000,
+    };
+    let mut recent = crate::provider_limits::Quota {
+        windows: stale.windows.clone(),
+        exhausted: false,
+        launch_blocked: true,
+        credits: None,
+        limit_reached: true,
+        resets_at: Some(2_000_000),
+        observed_at: 5_000,
+    };
+    let merged = merge_routing_quota(Some(stale), Some(fresh)).unwrap();
+    assert!(!merged.launch_blocked, "{merged:?}");
+    // Un refus plus récent que la lecture d'usage garde le blocage.
+    recent.windows[0]["observed_at"] = serde_json::json!(4_500);
+    let old_read = crate::provider_limits::Quota {
+        windows: vec![serde_json::json!({"window":"seven_day","used_percent":26,
+            "exhausted":false,"observed_at":4_000})],
+        exhausted: false,
+        launch_blocked: false,
+        credits: None,
+        limit_reached: false,
+        resets_at: None,
+        observed_at: 4_000,
+    };
+    assert!(
+        merge_routing_quota(Some(recent), Some(old_read))
+            .unwrap()
+            .launch_blocked
+    );
+}

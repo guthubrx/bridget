@@ -1322,6 +1322,38 @@ fn execute_tool_at_with_identity_once(
                         ToolError::InvalidParams("wake : UUID de programmation requis".into())
                     })?;
                 }
+                WakeAction::Update {
+                    schedule_id,
+                    cadence,
+                    label,
+                    watch,
+                } => {
+                    crate::threads::require_uuid(schedule_id, "schedule_id").map_err(|_| {
+                        ToolError::InvalidParams("wake : UUID de programmation requis".into())
+                    })?;
+                    if cadence.is_none() && label.is_none() && watch.is_none() {
+                        return Err(ToolError::InvalidParams(
+                            "wake : update exige au moins cadence, label ou watch".into(),
+                        ));
+                    }
+                    if label.as_ref().is_some_and(|value| value.len() > 2048) {
+                        return Err(ToolError::InvalidParams(
+                            "wake : label limité à 2048 octets UTF-8".into(),
+                        ));
+                    }
+                    if let Some(WakeCadence::Interval { seconds }) = cadence
+                        && *seconds < 60
+                    {
+                        return Err(ToolError::InvalidParams(
+                            "wake : intervalle minimum 60 secondes".into(),
+                        ));
+                    }
+                    if let Some(spec) = watch.as_ref()
+                        && let Err(reason) = crate::wake_schedules::validate_wake_watch(spec)
+                    {
+                        return Err(ToolError::InvalidParams(format!("wake : {reason}")));
+                    }
+                }
                 WakeAction::List {} => {}
                 _ => {
                     return Err(ToolError::InvalidParams(
@@ -3331,6 +3363,18 @@ const COMPACT_MCP_TOOLS: &[&str] = &[
     "bridget_read_commit_file",
     "bridget_read_artifact",
     "bridget_ledger",
+    "bridget_wake",
+];
+
+// Champs compacts des réveils (la surveillance watch est le parcours recommandé ;
+// probe reste accepté côté serveur et décrit dans le schéma complet).
+const COMPACT_WAKE_FIELDS: &[&str] = &[
+    "action",
+    "target",
+    "cadence",
+    "label",
+    "watch",
+    "schedule_id",
 ];
 
 // Champs compacts de la relecture des échanges (6 sur 16, budget ACP commun) :
@@ -3424,6 +3468,9 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
         "bridget_ledger" => {
             "Relire ses échanges (recent, search+query, read+id+target).".to_owned()
         }
+        "bridget_wake" => {
+            "Réveil schedule|list|update|cancel ; watch à 0 jeton.".to_owned()
+        }
         "bridget_task_wait" => {
             "Attendre la fin d'une ou plusieurs tâches natives (task_ids), sans polling ni annulation sur timeout."
                 .to_owned()
@@ -3446,6 +3493,10 @@ fn compact_field_hint(tool_name: &str, field: &str) -> Option<&'static str> {
         ("bridget_delegate_graph", "steps") => Some(
             "[{step_id,tier?,owned_paths?,depends_on?,merge_from_steps?,git_join_only?,map?,delegation,convergence?}]",
         ),
+        ("bridget_wake", "watch") => {
+            Some("{missions,task_ids,graph_ids,paths,host,stale_after_secs,fallback_after_secs}")
+        }
+        ("bridget_wake", "cadence") => Some("{kind:interval,seconds}"),
         ("bridget_task_continue", "brief") => Some(
             "Objet fermé : objective et summary (requis), results, decisions, questions, next_step, references, limitations.",
         ),
@@ -3545,6 +3596,12 @@ pub(crate) fn compact_discovery_tools(catalogue: Vec<Value>) -> Vec<Value> {
                     }
                 } else if name == "bridget_delegate" {
                     for &field in COMPACT_DELEGATE_FIELDS {
+                        if let Some(val) = src_props.get(field) {
+                            insert_prop(&mut props, field, val);
+                        }
+                    }
+                } else if name == "bridget_wake" {
+                    for &field in COMPACT_WAKE_FIELDS {
                         if let Some(val) = src_props.get(field) {
                             insert_prop(&mut props, field, val);
                         }
@@ -3894,10 +3951,10 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_wake",
-            "description": "Programmer un réveil, lister ou annuler ses propres programmations. list accepte uniquement action. target et cadence sont obligatoires pour schedule. Préférer watch (surveillance mécanique native à 0 jeton : missions/graphes Bridget sur le maître et/ou stat lecture seule de fichiers/dossiers sur votre machine, avec double détente fallback_after_secs et détection d'inactivité stale_after_secs) à un réveil aveugle. Option probe : script sans shell exécuté sur le maître Bridget. Intervalle minimum de 60 secondes, libellé de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list.",
+            "description": "Programmer un réveil, lister, modifier (update) ou annuler ses propres programmations. list accepte uniquement action. update modifie sur place cadence, label ou watch d'une programmation (même schedule_id, compteurs conservés ; watch remplace la surveillance entière). target et cadence sont obligatoires pour schedule. Préférer watch (surveillance mécanique native à 0 jeton : missions/graphes Bridget sur le maître et/ou stat lecture seule de fichiers/dossiers sur votre machine, avec double détente fallback_after_secs et détection d'inactivité stale_after_secs) à un réveil aveugle. Option probe : script sans shell exécuté sur le maître Bridget. Intervalle minimum de 60 secondes, libellé de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list.",
             "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true},
             "inputSchema": {"type":"object","properties":{
-                "action":{"enum":["schedule","list","cancel"]},
+                "action":{"enum":["schedule","list","update","cancel"]},
                 "target":{"description":"Obligatoire avec action=schedule seulement. Omettre pour list et cancel.","oneOf":[
                     {"type":"object","properties":{"kind":{"const":"self"}},"required":["kind"],"additionalProperties":false},
                     {"type":"object","properties":{"kind":{"const":"agent"},"id":{"type":"string","minLength":36,"maxLength":36}},"required":["kind","id"],"additionalProperties":false},
@@ -3916,7 +3973,7 @@ pub(crate) fn tools() -> Vec<Value> {
                     "fallback_after_secs":{"type":"integer","minimum":300,"maximum":86400,"description":"Double détente : réveil de secours si aucun réveil depuis ce délai (s)."}
                 },"required":["argv"],"additionalProperties":false},
                 "watch":{"type":"object","description":"Surveillance mécanique native à 0 jeton (sans script ni shell, recommandée). Réveille immédiatement sur résultat, échec, attente validation ou inactivité dépassée ; reste muette tant que le travail progresse. Double détente optionnelle via fallback_after_secs.","properties":{
-                    "missions":{"type":"boolean","default":false,"description":"Surveiller toutes vos missions et graphes Bridget actifs."},
+                    "missions":{"type":"boolean","default":false,"description":"Surveiller vos missions et graphes Bridget actifs, plus ceux qui changent après la création du réveil ; l'historique déjà terminé est ignoré. Se combine avec task_ids et graph_ids."},
                     "task_ids":{"type":"array","maxItems":32,"items":{"type":"string","minLength":36,"maxLength":36},"description":"UUID de tâches précises à surveiller."},
                     "graph_ids":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":128},"description":"Identifiants de graphes précis à surveiller."},
                     "paths":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Chemins absolus (fichiers/dossiers) observés en lecture seule (stat/mtime/taille) sur host (défaut : votre machine)."},
@@ -3931,6 +3988,7 @@ pub(crate) fn tools() -> Vec<Value> {
             },"required":["action"],"additionalProperties":false,"oneOf":[
                 {"properties":{"action":{"const":"schedule"}},"required":["target","cadence"],"not":{"required":["schedule_id"]}},
                 {"properties":{"action":{"const":"list"}},"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]},{"required":["probe"]},{"required":["watch"]},{"required":["schedule_id"]}]}},
+                {"properties":{"action":{"const":"update"}},"required":["schedule_id"],"anyOf":[{"required":["cadence"]},{"required":["label"]},{"required":["watch"]}],"not":{"anyOf":[{"required":["target"]},{"required":["probe"]}]}},
                 {"properties":{"action":{"const":"cancel"}},"required":["schedule_id"],"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]},{"required":["probe"]},{"required":["watch"]}]}}
             ]}
         }),

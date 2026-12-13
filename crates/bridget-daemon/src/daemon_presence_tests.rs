@@ -26241,3 +26241,169 @@ fn envoi_vers_enfant_de_mission_terminee_nomme_le_proprietaire() {
     drop(shared);
     let _ = std::fs::remove_file(config.db_path);
 }
+
+/// Action `update` de bridget_wake : même identifiant, cadence/label/watch modifiés sur place,
+/// refus pour un autre propriétaire ou une demande vide.
+#[test]
+fn wake_update_modifie_sur_place_sans_changer_d_identifiant() {
+    use bridget_transport::protocol::{
+        WakeAction, WakeCadence, WakeRequest, WakeTarget, WakeWatchSpec,
+    };
+    let (mut st, _config) = state_with_registered_agent("wake-update");
+    let owner = st.presences["instance-1"].name.clone();
+    let (writer, _reader) = control_socket("wake-update");
+    st.connections.insert("conn-1".into(), writer);
+    let state = Arc::new(Mutex::new(st));
+    let now = unix_now_secs();
+    let send = |request: WakeAction| {
+        handle_wake_request(
+            "conn-1",
+            WakeRequest {
+                version: 1,
+                request,
+            },
+            &state,
+            now,
+        )
+    };
+    send(WakeAction::Schedule {
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Interval { seconds: 180 },
+        label: Some("avant".into()),
+        probe: None,
+        watch: Some(WakeWatchSpec {
+            missions: true,
+            fallback_after_secs: Some(600),
+            ..Default::default()
+        }),
+    });
+    let id = state
+        .lock()
+        .unwrap()
+        .store
+        .list_wake_schedules(Some(&owner))
+        .unwrap()[0]
+        .schedule_id
+        .clone();
+    let response = send(WakeAction::Update {
+        schedule_id: id.clone(),
+        cadence: Some(WakeCadence::Interval { seconds: 120 }),
+        label: Some("après".into()),
+        watch: Some(WakeWatchSpec {
+            missions: true,
+            fallback_after_secs: Some(1200),
+            ..Default::default()
+        }),
+    });
+    assert!(format!("{response:?}").contains("updated"), "{response:?}");
+    let schedule = state
+        .lock()
+        .unwrap()
+        .store
+        .wake_schedule(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(schedule.label, "après");
+    assert_eq!(schedule.cadence, WakeCadence::Interval { seconds: 120 });
+    assert_eq!(schedule.next_at, now + 120);
+    assert_eq!(schedule.watch.unwrap().fallback_after_secs, Some(1200));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .store
+            .list_wake_schedules(Some(&owner))
+            .unwrap()
+            .len(),
+        1
+    );
+    // Demande vide et identifiant inconnu refusés.
+    let empty = send(WakeAction::Update {
+        schedule_id: id.clone(),
+        cadence: None,
+        label: None,
+        watch: None,
+    });
+    assert!(!format!("{empty:?}").contains("updated"), "{empty:?}");
+    let unknown = send(WakeAction::Update {
+        schedule_id: Uuid::new_v4().to_string(),
+        cadence: None,
+        label: Some("x".into()),
+        watch: None,
+    });
+    assert!(
+        format!("{unknown:?}").contains("target_unknown"),
+        "{unknown:?}"
+    );
+}
+
+/// Inc. 13/12/2026 : `watch.missions` ne remonte ni l'historique terminé ni les tâches
+/// d'un autre propriétaire, et lit la vraie request_id sans relire toute la table.
+#[test]
+fn watch_tasks_missions_actives_et_changements_depuis_creation() {
+    let (template, template_config, tasks) = control158_state_with_tasks("watch-tasks");
+    drop(template);
+    let _ = std::fs::remove_file(template_config.db_path);
+    let (st, config) = state_with_registered_agent("watch-tasks");
+    let owner = "89000000-0000-4000-8000-0000000007a1";
+    let since = 10_000;
+    let mut ids = Vec::new();
+    for (i, (state, updated_at, acked)) in [
+        ("result_available", 5_000, true),   // historique acquitté
+        ("failed", 5_000, false),            // historique non acquitté : ignoré
+        ("working", 5_000, false),           // active
+        ("result_available", 12_000, false), // terminée après la création
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut task = tasks[0].clone();
+        task.task_id = Uuid::new_v4().to_string();
+        task.owner = owner.into();
+        task.child = Uuid::new_v4().to_string();
+        task.mission = Uuid::new_v4().to_string();
+        task.state = state.into();
+        task.updated_at = updated_at;
+        task.acknowledged_at = acked.then_some(updated_at);
+        st.delegation_store
+            .insert(
+                &task,
+                &format!("watch-req-{i}"),
+                &serde_json::to_vec(&task.request).unwrap(),
+            )
+            .unwrap();
+        // `insert` horodate updated_at : fixer la date voulue directement en base.
+        st.store
+            .connection()
+            .execute(
+                "UPDATE native_delegations SET payload=json_set(payload,'$.updated_at',?1) WHERE task_id=?2",
+                rusqlite::params![updated_at, task.task_id],
+            )
+            .unwrap();
+        ids.push(task.task_id.clone());
+    }
+    let watched = st
+        .delegation_store
+        .watch_tasks(owner, since, true, &[])
+        .unwrap();
+    let got: std::collections::BTreeSet<_> =
+        watched.iter().map(|(t, _)| t.task_id.clone()).collect();
+    assert_eq!(got, [ids[2].clone(), ids[3].clone()].into_iter().collect());
+    assert!(
+        watched.iter().any(|(_, r)| r == "watch-req-2"),
+        "{watched:?}"
+    );
+    // Identifiant explicite : retenu même terminé ; autre propriétaire : jamais.
+    let explicit = st
+        .delegation_store
+        .watch_tasks(owner, since, false, std::slice::from_ref(&ids[1]))
+        .unwrap();
+    assert_eq!(explicit.len(), 1);
+    let foreign = st
+        .delegation_store
+        .watch_tasks("89000000-0000-4000-8000-0000000007a2", since, false, &ids)
+        .unwrap();
+    assert!(foreign.is_empty());
+    drop(st);
+    let _ = std::fs::remove_file(config.db_path);
+}

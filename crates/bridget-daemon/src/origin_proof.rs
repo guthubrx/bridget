@@ -34,8 +34,11 @@ fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// Plafond d'entrées lues par dossier surveillé (un niveau, métadonnées seules).
+const MAX_WATCHED_DIR_ENTRIES: usize = 20_000;
+
 /// Lecture bornée des métadonnées fichiers/dossiers (aucun shell, aucun contenu lu).
-/// Max 16 chemins, 1 niveau de dossier plafonné à 256 entrées.
+/// Max 16 chemins, 1 niveau de dossier plafonné à 20 000 entrées.
 pub(crate) fn stat_watched_paths(paths: &[String]) -> Result<Vec<WatchedPathStat>, WorkerRefusal> {
     if paths.is_empty() || paths.len() > MAX_WAKE_WATCH_PATHS {
         return Err(WorkerRefusal::InvalidEnvelope);
@@ -46,29 +49,36 @@ pub(crate) fn stat_watched_paths(paths: &[String]) -> Result<Vec<WatchedPathStat
             return Err(WorkerRefusal::InvalidEnvelope);
         }
         let path = std::path::Path::new(raw);
-        let Ok(meta) = std::fs::metadata(path) else {
-            entries.push(WatchedPathStat {
-                path: raw.clone(),
-                exists: false,
-                is_dir: false,
-                entry_count: 0,
-                total_bytes: 0,
-                max_mtime_secs: 0,
-            });
-            continue;
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                entries.push(WatchedPathStat {
+                    path: raw.clone(),
+                    exists: false,
+                    is_dir: false,
+                    entry_count: 0,
+                    total_bytes: 0,
+                    max_mtime_secs: 0,
+                });
+                continue;
+            }
+            // Droit refusé, boucle de liens… : une erreur de lecture n'est pas une absence.
+            Err(_) => return Err(WorkerRefusal::FilesystemAccessDenied),
         };
         if meta.is_dir() {
             let mut max_mtime = mtime_secs(&meta);
             let mut total_bytes: u64 = 0;
             let mut count: u32 = 0;
-            if let Ok(read_dir) = std::fs::read_dir(path) {
-                for item in read_dir.take(256).flatten() {
-                    count = count.saturating_add(1);
-                    if let Ok(child_meta) = item.metadata() {
-                        max_mtime = max_mtime.max(mtime_secs(&child_meta));
-                        if child_meta.is_file() {
-                            total_bytes = total_bytes.saturating_add(child_meta.len());
-                        }
+            let read_dir =
+                std::fs::read_dir(path).map_err(|_| WorkerRefusal::FilesystemAccessDenied)?;
+            // Agrégats indépendants de l'ordre (nombre, somme, maximum) sur un plafond large :
+            // l'ancien `take(256)` lisait un sous-ensemble arbitraire des gros dossiers.
+            for item in read_dir.take(MAX_WATCHED_DIR_ENTRIES).flatten() {
+                count = count.saturating_add(1);
+                if let Ok(child_meta) = item.metadata() {
+                    max_mtime = max_mtime.max(mtime_secs(&child_meta));
+                    if child_meta.is_file() {
+                        total_bytes = total_bytes.saturating_add(child_meta.len());
                     }
                 }
             }

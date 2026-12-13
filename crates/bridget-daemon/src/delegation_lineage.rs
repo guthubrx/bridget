@@ -1066,16 +1066,27 @@ impl DelegationStore {
     /// Une transition de contact invalide les pages sans changer l'état métier.
     /// Le maître appelle cette méthode sous son verrou, seulement si l'état change.
     pub fn remote_contact_changed(&self, machine_id: &str, worker_id: &str) -> Result<(), String> {
-        let roots: HashSet<String> = self
-            .tasks()?
-            .into_iter()
-            .filter(|task| {
-                task.remote_placement.as_ref().is_some_and(|placement| {
-                    placement.machine_id == machine_id && placement.worker_id == worker_id
-                })
+        // Filtre SQLite sans désérialiser toute la table : appelé sous le verrou du
+        // maître à chaque reconnexion d'un worker (inc. 13/12/2026).
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT CASE WHEN coalesce(json_extract(payload,'$.root_owner_agent_id'),'')=''
+                        THEN json_extract(payload,'$.owner')
+                        ELSE json_extract(payload,'$.root_owner_agent_id') END
+                 FROM native_delegations
+                 WHERE json_extract(payload,'$.remote_placement.machine_id')=?1
+                   AND json_extract(payload,'$.remote_placement.worker_id')=?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let roots: HashSet<String> = statement
+            .query_map(rusqlite::params![machine_id, worker_id], |row| {
+                row.get::<_, Option<String>>(0)
             })
-            .map(|task| task.root_owner().to_owned())
+            .map_err(|e| e.to_string())?
+            .filter_map(|row| row.ok().flatten())
             .collect();
+        drop(statement);
         if roots.is_empty() {
             return Ok(());
         }

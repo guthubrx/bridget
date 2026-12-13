@@ -5696,6 +5696,21 @@ pub enum WakeAction {
     Cancel {
         schedule_id: String,
     },
+    /// Modifier sur place cadence, libellé ou surveillance d'une programmation
+    /// existante : même `schedule_id`, compteurs et empreintes conservés.
+    Update {
+        schedule_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cadence: Option<WakeCadence>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present_optional"
+        )]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watch: Option<WakeWatchSpec>,
+    },
     CliOnce {
         target: String,
         #[serde(
