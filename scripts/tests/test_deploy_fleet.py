@@ -276,6 +276,124 @@ exit 0
             # Le worker canari sysle2 ayant échoué en premier, ni cartae ni ksstore ni macbook-m1 ne doivent être touchés.
             self.assertEqual(probed, ["sysle2"])
 
+    def test_host_already_up_to_date_requires_matching_sha_and_active_services(self):
+        sha = "a" * 64
+        self.assertTrue(
+            deploy_fleet.host_already_up_to_date(
+                {"os": "Linux", "active_binary_sha256": sha, "services_active": True},
+                sha,
+                "605-test",
+            )
+        )
+        self.assertFalse(
+            deploy_fleet.host_already_up_to_date(
+                {"os": "Linux", "active_binary_sha256": sha, "services_active": False},
+                sha,
+                "605-test",
+            )
+        )
+        self.assertFalse(
+            deploy_fleet.host_already_up_to_date(
+                {"os": "Darwin", "active_binary_sha256": sha, "services_active": True, "app_build_name": "604-old"},
+                sha,
+                "605-test",
+            )
+        )
+        self.assertTrue(
+            deploy_fleet.host_already_up_to_date(
+                {"os": "Darwin", "active_binary_sha256": sha, "services_active": True, "app_build_name": "605-test"},
+                sha,
+                "605-test",
+            )
+        )
+
+    def test_already_up_to_date_skips_restart_and_only_targets_subset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            agents_file = tmp_dir / "agents.json"
+            agents_file.write_text(
+                json.dumps(
+                    {
+                        "machines": {
+                            "cartae": {"enabled": True},
+                            "ksstore": {"enabled": True},
+                            "ines": {"enabled": True},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            linux_bin = tmp_dir / "bridget-linux"
+            linux_bin.write_bytes(b"identical-linux-binary")
+            linux_sha = deploy_fleet.sha256_file(linux_bin)
+
+            deployed: list[str] = []
+
+            def fake_probe(runner):
+                return {
+                    "reachable": True,
+                    "os": "Linux",
+                    "arch": "x86_64",
+                    "home": "/home/moi",
+                    "active_binary": "/home/moi/.local/lib/bridget-communication/605-test/bin/bridget",
+                    "active_binary_sha256": linux_sha if runner.machine_id != "ines" else "0" * 64,
+                    "services_active": True,
+                    "update_host": {"services": ["core", "worker"] if runner.machine_id == "cartae" else ["worker"]},
+                }
+
+            def fake_deploy(runner, **kwargs):
+                deployed.append(runner.machine_id)
+                return {
+                    "machine_id": runner.machine_id,
+                    "os": "Linux",
+                    "arch": "x86_64",
+                    "services": ["bridget-worker.service"],
+                    "status": "activated",
+                }
+
+            with mock.patch.object(deploy_fleet, "probe_host", side_effect=fake_probe), mock.patch.object(
+                deploy_fleet, "deploy_one_host", side_effect=fake_deploy
+            ):
+                rc = deploy_fleet.main(
+                    [
+                        "--build-name",
+                        "605-test",
+                        "--linux-bin",
+                        str(linux_bin),
+                        "--agents-json",
+                        str(agents_file),
+                        "--no-smoke",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(deployed, ["ines"])
+
+            deployed.clear()
+            with mock.patch.object(deploy_fleet, "probe_host", side_effect=fake_probe), mock.patch.object(
+                deploy_fleet, "deploy_one_host", side_effect=fake_deploy
+            ):
+                rc2 = deploy_fleet.main(
+                    [
+                        "--build-name",
+                        "605-test",
+                        "--linux-bin",
+                        str(linux_bin),
+                        "--agents-json",
+                        str(agents_file),
+                        "--only",
+                        "cartae",
+                        "--force-restart",
+                        "--no-smoke",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(deployed, ["cartae"])
+
+            with self.assertRaises(ValueError):
+                deploy_fleet.parse_only_machines(["unknown-box"], ["cartae", "ksstore"])
+
 
 if __name__ == "__main__":
     unittest.main()

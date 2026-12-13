@@ -348,6 +348,18 @@ impl DelegationStore {
             .transpose()
     }
 
+    pub fn has_active_owner(&self, owner: &str) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_delegations \
+                 WHERE json_extract(payload,'$.owner')=?1 \
+                   AND json_extract(payload,'$.state') NOT IN ('result_available','failed','cancelled'))",
+                [owner],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
     pub fn parent_lineage(&self, parent: &Task) -> Result<(String, Option<String>), String> {
         let mut current = parent.clone();
         let mut visited = HashSet::new();

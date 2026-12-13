@@ -7881,3 +7881,80 @@ fn hot_reload_relink_backoff_covers_only_readonly_tools_and_transient_causes() {
         "champ inconnu".into()
     )));
 }
+
+#[test]
+fn spec605_provisional_routing_retry_recovers_on_same_idempotency_key() {
+    let socket = test_socket("provisional605");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = BufWriter::new(stream);
+        for attempt in 1..=2 {
+            match read_command(&mut reader) {
+                WrapperToDaemon::SendIdempotent {
+                    message_id,
+                    issued_at,
+                    ..
+                } => {
+                    assert_eq!(message_id, "msg-605-retry");
+                    assert_eq!(issued_at, 1_797_164_000);
+                    let issue = if attempt == 1 {
+                        IdempotencyIssue::Rejected {
+                            category: "routing".into(),
+                            reason: "refus provisoire, non enregistré : reconnexion".into(),
+                            expires_at: 1_797_165_000,
+                        }
+                    } else {
+                        IdempotencyIssue::accepted(1_797_165_000)
+                    };
+                    write_command(
+                        &mut writer,
+                        DaemonToWrapper::IdempotencyResult {
+                            operation_kind: "send".into(),
+                            idempotency_key: message_id,
+                            issue,
+                            project_warnings: Vec::new(),
+                        },
+                    );
+                }
+                other => panic!("SendIdempotent attendu, recu {other:?}"),
+            }
+        }
+    });
+    let mut connection = DaemonConnection::connect(&socket).unwrap();
+    let message = BridgetMessage::new("sender", "target", "salut");
+    let resp = send_idempotent_with_provisional_retry(
+        &mut connection,
+        &message,
+        "msg-605-retry",
+        1_797_164_000,
+        &[0, 0],
+    )
+    .unwrap();
+    assert!(matches!(
+        resp,
+        DaemonToWrapper::IdempotencyResult {
+            issue: IdempotencyIssue::Accepted { .. },
+            ..
+        }
+    ));
+    server.join().unwrap();
+    std::fs::remove_file(socket).unwrap();
+
+    // Un refus definitif (non provisoire) n'est pas classe comme provisoire.
+    let permanent = DaemonToWrapper::IdempotencyResult {
+        operation_kind: "send".into(),
+        idempotency_key: "msg-perm".into(),
+        issue: IdempotencyIssue::Rejected {
+            category: "routing".into(),
+            reason: "agent introuvable: x".into(),
+            expires_at: 0,
+        },
+        project_warnings: Vec::new(),
+    };
+    assert!(!is_provisional_routing_rejection(&permanent));
+}

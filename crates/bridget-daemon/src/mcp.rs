@@ -1793,11 +1793,13 @@ fn execute_send(
         }
         other => return unexpected_response(other),
     }
-    let mut result = match connection.send_then_wait(&WrapperToDaemon::SendIdempotent {
-        message,
-        message_id: id.clone(),
+    let mut result = match send_idempotent_with_provisional_retry(
+        &mut connection,
+        &message,
+        &id,
         issued_at,
-    }) {
+        PROVISIONAL_ROUTING_RETRY_DELAYS_MS,
+    ) {
         Ok(DaemonToWrapper::IdempotencyResult {
             issue,
             project_warnings,
@@ -1854,6 +1856,49 @@ fn execute_send(
         }
     }
     Ok(result)
+}
+
+const PROVISIONAL_ROUTING_RETRY_DELAYS_MS: &[u64] = &[600, 1200, 2000];
+
+pub(crate) fn is_provisional_routing_rejection(response: &DaemonToWrapper) -> bool {
+    matches!(
+        response,
+        DaemonToWrapper::IdempotencyResult {
+            issue: IdempotencyIssue::Rejected { category, reason, .. },
+            ..
+        } if category == "routing" && reason.starts_with("refus provisoire")
+    )
+}
+
+/// Rejoue un envoi idempotent strictement identique (même id et issued_at) sur
+/// un refus provisoire de routage (ex. reconnexion d'un destinataire juste après
+/// redémarrage de bridget-core). Borné dans le budget client (< 4 s) ; aucun
+/// changement de clé ni duplication possible.
+fn send_idempotent_with_provisional_retry(
+    connection: &mut DaemonConnection,
+    message: &BridgetMessage,
+    id: &str,
+    issued_at: i64,
+    delays_ms: &[u64],
+) -> Result<DaemonToWrapper, ToolError> {
+    let command = WrapperToDaemon::SendIdempotent {
+        message: message.clone(),
+        message_id: id.to_string(),
+        issued_at,
+    };
+    let mut response = connection.send_then_wait(&command)?;
+    for &delay_ms in delays_ms {
+        if !is_provisional_routing_rejection(&response) {
+            break;
+        }
+        check_tool_call(None)?;
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            check_tool_call(None)?;
+        }
+        response = connection.send_then_wait(&command)?;
+    }
+    Ok(response)
 }
 
 /// Façade commune MCP/CLI, sans autostart. La lecture nue garde le rôle Client.
