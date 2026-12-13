@@ -221,6 +221,28 @@ fn spec200_auto_type_refuse_avant_connexion_et_schema_sans_champ_interdit() {
 }
 
 #[test]
+fn auto_delegate_distingue_correspondance_bridget_et_projet_kairn() {
+    let catalogue = tools(&json!({}));
+    let auto = catalogue
+        .iter()
+        .find(|t| t["name"] == "bridget_auto_delegate")
+        .unwrap();
+    let fields = &auto["inputSchema"]["properties"];
+    assert!(
+        fields["project_id"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("correspondance Bridget")
+    );
+    assert!(
+        fields["roadmap_ref"]["properties"]["project_id"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("dans Kairn")
+    );
+}
+
+#[test]
 fn spec174_source_arguments_expliques_et_sha_valide_avant_connexion() {
     let catalogue = tools(&json!({}));
     for name in ["bridget_delegate", "bridget_auto_delegate"] {

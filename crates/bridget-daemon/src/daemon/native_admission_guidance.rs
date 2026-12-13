@@ -220,8 +220,8 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             Some("project_id"),
         ),
         "project_mapping_unknown" => (
-            "Vérifier depuis quelle machine tourne le parent : un projet n’est préparé vers une machine que depuis son hôte source déclaré ou sur la machine même du parent.",
-            "Le code indique un refus de résolution de correspondance, sans prouver une absence sur tous les serveurs. Règle de placement : Bridget prépare un projet vers une machine seulement depuis l’hôte source de sa correspondance (souvent le poste de l’utilisateur) ou vers la machine où tourne déjà le parent. Un parent lancé sur un worker (par exemple dans un dépôt préparé sous bridget-projects) ne peut donc pas déléguer vers un autre worker : faire lancer cette mission par l’agent qui tourne sur l’hôte source du projet, ou garder la mission sur la machine du parent. Lire detail.project_checks lorsqu’il est présent : étape et machines concernées. Un ancien reçu sans ce détail ne permet pas de retrouver la machine ni de prouver qu’une cible était déjà choisie. Vérifier les registres source, maître et worker, le dossier source et project_id seulement s’il est imposé. Demander au responsable Bridget une préparation native autorisée ; ne pas inventer un identifiant, déplacer un dossier actif ou copier des clés. Ce code seul ne prouve aucune panne serveur.",
+            "Si vous avez renseigné project_id, vérifiez l’identifiant de la correspondance Bridget. L’identifiant Kairn se renseigne dans roadmap_ref.project_id pour lier la mission à un lot.",
+            "Bridget n’a pas trouvé de correspondance applicable à ce contrôle. Si vous ne souhaitez pas imposer une correspondance, omettez project_id et conservez le cwd attesté du parent. Si le refus persiste, lisez detail.project_checks pour connaître l’étape et les machines concernées. Faites vérifier le dossier et l’hôte source dans les registres Bridget. La préparation se fait depuis l’hôte source déclaré ou sur la machine où tourne le parent. Gardez la clé et vérifiez detail.admission avant de corriger les paramètres. Ce diagnostic ne prouve pas une absence de correspondance sur tous les serveurs.",
             Some("project_id"),
         ),
         "remote_origin_host_mismatch" => (
@@ -469,7 +469,10 @@ pub(super) fn contextual_refusal(encoded: &str) -> Value {
         return fallback();
     }
     let mut result = refusal(code).expect("known refusal");
-    if code != "project_preparation_git_required" {
+    if !matches!(
+        code,
+        "project_mapping_unknown" | "project_preparation_git_required"
+    ) {
         result["message"] = json!(
             "Faire vérifier les correspondances indiquées dans detail.project_checks, sur les machines et à l’étape nommées. Ce refus concerne cette demande, sans prouver un choix final de machine ni une panne globale. Les autres travaux autorisés suivent leur propre état."
         );
@@ -589,6 +592,21 @@ mod tests {
             let view = contextual_refusal(error.strip_prefix("routing_project_refused:").unwrap());
             assert_eq!(view["code"], code);
             assert_eq!(view["detail"]["context_status"], "observed");
+            if code == "project_mapping_unknown" {
+                assert!(
+                    view["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("roadmap_ref.project_id")
+                );
+                assert!(
+                    view["detail"]["recovery"]
+                        .as_str()
+                        .unwrap()
+                        .contains("omettez project_id")
+                );
+                assert_eq!(view["detail"]["project_checks"][0]["machine_id"], "cartae");
+            }
         }
         for (first, second) in [
             ("project_mapping_unknown", "origin_proof_busy"),
