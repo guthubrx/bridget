@@ -57,7 +57,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufRead;
 use std::io::{BufReader, BufWriter, Write};
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(test)]
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1010,7 +1012,8 @@ fn active_hot_reload_grace_session<'a>(
 ) -> Option<&'a HotReloadGraceSession> {
     let grace = st.hot_reload_grace_sessions.get(agent_id)?;
     let now = unix_timestamp();
-    (grace.saved_at <= now + 5 && now.saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS)
+    (grace.saved_at <= now + 5
+        && now.saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS)
         .then_some(grace)
 }
 
@@ -1045,10 +1048,7 @@ fn save_hot_reload_grace_sessions(st: &DaemonState, state_root: &std::path::Path
             .get(instance_id)
             .map(|p| p.host.clone())
             .filter(|h| bridget_core::host_is_attested(h));
-        let t3_thread_binding = st
-            .t3_thread_bindings
-            .get(conn_id)
-            .and_then(|t| t.clone());
+        let t3_thread_binding = st.t3_thread_bindings.get(conn_id).and_then(|t| t.clone());
         sessions.push(HotReloadGraceSession {
             agent_id: agent_id.clone(),
             instance_id: instance_id.clone(),
@@ -2269,7 +2269,9 @@ fn handle_wake_request(
                 let mut scheduled = serde_json::json!({"status":"scheduled","schedule":schedule});
                 if schedule.owner_native.is_some() {
                     // Cycle de vie souvent mal compris (inc-20261211-7319c06d).
-                    scheduled["lifecycle"] = serde_json::json!("Ce rappel est rattaché à votre mission en cours : Bridget l'annule automatiquement à la fin de cette mission ou de sa ronde. Pour un rappel qui doit survivre à la mission, demandez à votre parent de le programmer.");
+                    scheduled["lifecycle"] = serde_json::json!(
+                        "Ce rappel est rattaché à votre mission en cours : Bridget l'annule automatiquement à la fin de cette mission ou de sa ronde. Pour un rappel qui doit survivre à la mission, demandez à votre parent de le programmer."
+                    );
                 }
                 if schedule.probe.is_none()
                     && schedule.watch.is_none()
@@ -2301,14 +2303,19 @@ fn handle_wake_request(
                     return Err("invalid_request");
                 }
                 let mut st = state.lock().recover_poison();
-                let pending_occurrence = st.store.wake_schedule(&schedule_id).ok().flatten().and_then(|schedule| {
-                    let recipient = match &schedule.target {
-                        WakeTarget::SelfTarget {} => Some(schedule.owner.clone()),
-                        WakeTarget::Agent { id } => Some(id.clone()),
-                        _ => None,
-                    }?;
-                    schedule.occurrence.map(|wake| (recipient, wake.id))
-                });
+                let pending_occurrence = st
+                    .store
+                    .wake_schedule(&schedule_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|schedule| {
+                        let recipient = match &schedule.target {
+                            WakeTarget::SelfTarget {} => Some(schedule.owner.clone()),
+                            WakeTarget::Agent { id } => Some(id.clone()),
+                            _ => None,
+                        }?;
+                        schedule.occurrence.map(|wake| (recipient, wake.id))
+                    });
                 let changed = st
                     .store
                     .cancel_wake_schedule((!admin).then_some(owner.as_str()), &schedule_id, now)
@@ -3033,75 +3040,71 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                     let watch_all_missions = watch_spec.missions
                         && watch_spec.task_ids.is_empty()
                         && watch_spec.graph_ids.is_empty();
-                    if watch_all_missions || !watch_spec.task_ids.is_empty() {
-                        if let Ok(all_tasks) = st.delegation_store.tasks() {
-                            for t in all_tasks {
-                                if t.owner != schedule.owner {
-                                    continue;
-                                }
-                                let explicit = watch_spec.task_ids.contains(&t.task_id);
-                                if !explicit && !watch_all_missions {
-                                    continue;
-                                }
-                                // Pour `missions: true` global, ignorer les vieilles tâches déjà terminales et acquittées.
-                                if watch_all_missions
-                                    && t.terminal()
-                                    && t.acknowledged_at.is_some()
-                                {
-                                    continue;
-                                }
-                                let waiting_input = matches!(
-                                    t.state.as_str(),
-                                    "waiting_approval" | "waiting_user_input"
-                                );
-                                tasks_out.push(crate::wake_schedules::WatchedTaskSummary {
-                                    task_id: t.task_id.clone(),
-                                    state: t.state.clone(),
-                                    updated_at: t.updated_at,
-                                    started_at: t.started_at,
-                                    acknowledged: t.acknowledged_at.is_some(),
-                                    waiting_input,
-                                    quota_hold: t.quota_hold.is_some(),
-                                    restart_resumes: t.restart_resumes,
-                                    error: t.projected_error().map(str::to_owned),
-                                    request_id: t.task_id.clone(),
-                                });
+                    if (watch_all_missions || !watch_spec.task_ids.is_empty())
+                        && let Ok(all_tasks) = st.delegation_store.tasks()
+                    {
+                        for t in all_tasks {
+                            if t.owner != schedule.owner {
+                                continue;
                             }
+                            let explicit = watch_spec.task_ids.contains(&t.task_id);
+                            if !explicit && !watch_all_missions {
+                                continue;
+                            }
+                            // Pour `missions: true` global, ignorer les vieilles tâches déjà terminales et acquittées.
+                            if watch_all_missions && t.terminal() && t.acknowledged_at.is_some() {
+                                continue;
+                            }
+                            let waiting_input = matches!(
+                                t.state.as_str(),
+                                "waiting_approval" | "waiting_user_input"
+                            );
+                            tasks_out.push(crate::wake_schedules::WatchedTaskSummary {
+                                task_id: t.task_id.clone(),
+                                state: t.state.clone(),
+                                updated_at: t.updated_at,
+                                started_at: t.started_at,
+                                acknowledged: t.acknowledged_at.is_some(),
+                                waiting_input,
+                                quota_hold: t.quota_hold.is_some(),
+                                restart_resumes: t.restart_resumes,
+                                error: t.projected_error().map(str::to_owned),
+                                request_id: t.task_id.clone(),
+                            });
                         }
                     }
                     let mut graphs_out = Vec::new();
                     let mut seen_graphs = std::collections::HashSet::new();
-                    if watch_all_missions {
-                        if let Ok(active_g) = st.delegation_store.active_graphs() {
-                            for g in active_g {
-                                if g.owner != schedule.owner {
-                                    continue;
-                                }
-                                seen_graphs.insert(g.graph_id.clone());
-                                let total_steps = g.steps.len();
-                                let running_steps =
-                                    g.steps.iter().filter(|s| s.state == "running").count();
-                                let done_steps = g
-                                    .steps
-                                    .iter()
-                                    .filter(|s| matches!(s.state.as_str(), "completed" | "approved"))
-                                    .count();
-                                let failed_steps = g
-                                    .steps
-                                    .iter()
-                                    .filter(|s| matches!(s.state.as_str(), "failed" | "cancelled"))
-                                    .count();
-                                graphs_out.push(crate::wake_schedules::WatchedGraphSummary {
-                                    graph_id: g.graph_id,
-                                    state: g.state,
-                                    updated_at: g.updated_at,
-                                    notice_sent: g.notice_sent,
-                                    running_steps,
-                                    done_steps,
-                                    failed_steps,
-                                    total_steps,
-                                });
+                    if watch_all_missions && let Ok(active_g) = st.delegation_store.active_graphs()
+                    {
+                        for g in active_g {
+                            if g.owner != schedule.owner {
+                                continue;
                             }
+                            seen_graphs.insert(g.graph_id.clone());
+                            let total_steps = g.steps.len();
+                            let running_steps =
+                                g.steps.iter().filter(|s| s.state == "running").count();
+                            let done_steps = g
+                                .steps
+                                .iter()
+                                .filter(|s| matches!(s.state.as_str(), "completed" | "approved"))
+                                .count();
+                            let failed_steps = g
+                                .steps
+                                .iter()
+                                .filter(|s| matches!(s.state.as_str(), "failed" | "cancelled"))
+                                .count();
+                            graphs_out.push(crate::wake_schedules::WatchedGraphSummary {
+                                graph_id: g.graph_id,
+                                state: g.state,
+                                updated_at: g.updated_at,
+                                notice_sent: g.notice_sent,
+                                running_steps,
+                                done_steps,
+                                failed_steps,
+                                total_steps,
+                            });
                         }
                     }
                     for gid in &watch_spec.graph_ids {
@@ -7306,7 +7309,7 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(Mutex::new(DaemonState::new(&config, managed_tx.clone())?));
     {
         let mut st = state.lock().recover_poison();
-        let restored = load_and_consume_hot_reload_grace_sessions(&mut st, &state_root);
+        let restored = load_and_consume_hot_reload_grace_sessions(&mut st, state_root);
         if restored > 0 {
             info!(
                 "bascule a chaud : {restored} session(s) primaire(s) pre-attestee(s) pour {HOT_RELOAD_SESSION_GRACE_SECS}s"
@@ -7811,7 +7814,7 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
             wake_pipe.drain();
             info!("shutdown demandé - notification des wrappers externes...");
             let st = state.lock().recover_poison();
-            save_hot_reload_grace_sessions(&st, &state_root);
+            save_hot_reload_grace_sessions(&st, state_root);
             for (conn_id, writer) in &st.connections {
                 if !st.notify_wrapper_on_daemon_shutdown(conn_id) {
                     continue;
@@ -7825,9 +7828,7 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             drop(st);
-            if unlink_socket_on_shutdown
-                && let Err(e) = std::fs::remove_file(&config.socket_path)
-            {
+            if unlink_socket_on_shutdown && let Err(e) = std::fs::remove_file(&config.socket_path) {
                 log::warn!(
                     "Impossible de supprimer socket {}: {}",
                     config.socket_path.display(),
@@ -9703,13 +9704,9 @@ fn handle_rate_limit(
     // Dernier usage de presence ci-dessus : la mémoire partagée ne garde pas son emprunt.
     if let Some(instance) = instance {
         let now_rl = unix_timestamp();
-        state.provider_limits.record_scoped(
-            &agent_type,
-            &instance,
-            fact.clone(),
-            source,
-            now_rl,
-        );
+        state
+            .provider_limits
+            .record_scoped(&agent_type, &instance, fact.clone(), source, now_rl);
         state.provider_limits.persist_agent_rate_limit(
             state.store.connection(),
             &agent_type,
@@ -11047,7 +11044,9 @@ fn recipient_known_without_route(st: &DaemonState, recipient: &str) -> bool {
     {
         return false;
     }
-    st.presences.values().any(|presence| presence.name == recipient)
+    st.presences
+        .values()
+        .any(|presence| presence.name == recipient)
         || st.hot_reload_grace_sessions.contains_key(recipient)
         || st
             .delegation_store
@@ -11617,8 +11616,7 @@ fn connection_communication_project(
                     .hot_reload_grace_sessions
                     .get(&agent)
                     .filter(|g| {
-                        unix_timestamp().saturating_sub(g.saved_at)
-                            <= HOT_RELOAD_SESSION_GRACE_SECS
+                        unix_timestamp().saturating_sub(g.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS
                     })
                     .and_then(|g| g.communication_project.clone());
             }
@@ -12059,7 +12057,8 @@ fn announce_communication_project_inner(
                     .router
                     .get_agent(&agent)
                     .is_some_and(|route| route.connection_id == conn_id)
-                && live_connection_identity(&st, conn_id) == Some((agent.clone(), instance.clone()))
+                && live_connection_identity(&st, conn_id)
+                    == Some((agent.clone(), instance.clone()))
                 && st
                     .presences
                     .get(&instance)
@@ -13109,12 +13108,12 @@ fn prepare_dispatch(
         };
         return Err((
             "reply_sender_unavailable",
-            format!("--reply requiert un agent Bridget connecté ; lance la commande depuis un wrapper actif ou envoie sans --reply.{detail}"),
+            format!(
+                "--reply requiert un agent Bridget connecté ; lance la commande depuis un wrapper actif ou envoie sans --reply.{detail}"
+            ),
         ));
     }
-    if message.reply
-        && !native_task_exchange
-        && !specialist_requests::is_human_request(st, message)
+    if message.reply && !native_task_exchange && !specialist_requests::is_human_request(st, message)
     {
         match crate::agent_tracking::dormant(st.store.connection(), &routing_from) {
             Ok(true) => {
@@ -16923,7 +16922,9 @@ fn handle_worker_message(
                         st.managed_terminal_instances.insert(lease.instance_id);
                     } else if let Ok(Some(task)) =
                         st.delegation_store.get(&response.command.task_id)
-                        && native_delegation::remote_command_identity(&st, &task).ok().as_ref()
+                        && native_delegation::remote_command_identity(&st, &task)
+                            .ok()
+                            .as_ref()
                             == Some(&response.command)
                     {
                         if st
@@ -17063,8 +17064,10 @@ fn handle_worker_message(
                 // ingress durable) ne doit jamais emettre WorkerRejected(CommandMismatch) :
                 // ce refus ferme tout le canal worker et interrompt les autres missions/preuves
                 // en vol sur cette machine.
-                if !matches!(&response.response, WorkerResponseOperation::FinalResult { .. })
-                    && remote_worker_has_command(&st, &response.worker, Some(&response.command))
+                if !matches!(
+                    &response.response,
+                    WorkerResponseOperation::FinalResult { .. }
+                ) && remote_worker_has_command(&st, &response.worker, Some(&response.command))
                 {
                     log::debug!(
                         "reponse tardive ignoree pour commande connue (machine={}, task={}, corr={})",
@@ -18634,9 +18637,10 @@ fn handle_wrapper_message_with_peer(
             wrapper_dispatch::on_daemon_identity_request(state)
         }
 
-        WrapperToDaemon::InformationNoticesTake { max_notices, max_bytes } => {
-            wrapper_dispatch::on_information_notices_take(conn_id, max_notices, max_bytes, state)
-        }
+        WrapperToDaemon::InformationNoticesTake {
+            max_notices,
+            max_bytes,
+        } => wrapper_dispatch::on_information_notices_take(conn_id, max_notices, max_bytes, state),
 
         WrapperToDaemon::HeavyWork { request } => {
             let mut st = state.lock().recover_poison();
@@ -20977,11 +20981,13 @@ fn spec322_registry_hot_reload_swaps_valid_and_preserves_on_invalid() {
     .unwrap();
 
     let (mut state, config) = presence_tests::state_with_registered_agent("spec322-hot-reload");
-    state.registry = crate::registry::AgentRegistry::load_from_path_quiet(reg_path.clone()).unwrap();
+    state.registry =
+        crate::registry::AgentRegistry::load_from_path_quiet(reg_path.clone()).unwrap();
     let conn_id = "hot-reload-local";
-    state
-        .peer_uids
-        .insert(conn_id.to_string(), bridget_transport::fsutil::effective_uid());
+    state.peer_uids.insert(
+        conn_id.to_string(),
+        bridget_transport::fsutil::effective_uid(),
+    );
     let shared = Arc::new(Mutex::new(state));
 
     // 1. Refuse si peer_uid différent.
@@ -21154,12 +21160,14 @@ fn lot1_forget_connection_clears_all_per_connection_tables() {
     st.conn_instances.insert(cid.into(), "inst-1".into());
     st.conn_names.insert(cid.into(), "agent-1".into());
     st.conn_hosts.insert(cid.into(), "host-1".into());
-    st.conn_operating_systems.insert(cid.into(), "darwin".into());
+    st.conn_operating_systems
+        .insert(cid.into(), "darwin".into());
     st.auxiliary_connections.insert(cid.into());
     st.worker_probe_connections.insert(cid.into());
     st.terminal_sessions.insert(cid.into());
     st.peer_uids.insert(cid.into(), 501);
-    st.communication_project_last_diag.insert(cid.into(), "diag".into());
+    st.communication_project_last_diag
+        .insert(cid.into(), "diag".into());
     st.thread_notice_versions.insert(cid.into(), 2);
 
     st.forget_connection(cid);
@@ -21200,11 +21208,7 @@ fn lot2_hot_reload_grace_preserves_host_thread_and_project() {
         root: "/Users/moi/Nextcloud/10.Scripts/73.parix/.git".into(),
     };
     let _primary = spec094_live_test_connection(&mut old_state, &conn_id);
-    old_state
-        .presences
-        .get_mut(&instance_id)
-        .unwrap()
-        .host = "monordinateur".into();
+    old_state.presences.get_mut(&instance_id).unwrap().host = "monordinateur".into();
     old_state
         .t3_thread_bindings
         .insert(conn_id.clone(), Some("thread-parix-123".into()));
@@ -21248,26 +21252,41 @@ fn lot2_hot_reload_grace_preserves_host_thread_and_project() {
         .saved_at = unix_timestamp() - HOT_RELOAD_SESSION_GRACE_SECS - 5;
     assert!(active_hot_reload_grace_session(&new_state, &agent_id).is_none());
     assert_eq!(agent_communication_project(&new_state, &agent_id), None);
-    assert_eq!(origin_proof::foreign_host(&new_state, &agent_id).unwrap(), None);
+    assert_eq!(
+        origin_proof::foreign_host(&new_state, &agent_id).unwrap(),
+        None
+    );
 
     // Verification reconnexion primaire pendant grace : le projet verifie est transfere sur la
     // nouvelle connexion afin qu'une sonde origin_proof temporairement indisponible ne produise pas project_unknown.
-    let (mut reconnect_state, reconnect_cfg) = presence_tests::state_with_registered_agent("lot2-reconn");
+    let (mut reconnect_state, reconnect_cfg) =
+        presence_tests::state_with_registered_agent("lot2-reconn");
     reconnect_state.router = Router::new();
     reconnect_state.conn_names.clear();
     reconnect_state.conn_instances.clear();
     reconnect_state.presences.clear();
     reconnect_state.host = "cartae".into();
     save_hot_reload_grace_sessions(&old_state, &dir);
-    assert_eq!(load_and_consume_hot_reload_grace_sessions(&mut reconnect_state, &dir), 1);
-    let restored_grace = reconnect_state.hot_reload_grace_sessions.remove(&agent_id).unwrap();
-    let proj = restored_grace.communication_project.expect("projet en grace");
+    assert_eq!(
+        load_and_consume_hot_reload_grace_sessions(&mut reconnect_state, &dir),
+        1
+    );
+    let restored_grace = reconnect_state
+        .hot_reload_grace_sessions
+        .remove(&agent_id)
+        .unwrap();
+    let proj = restored_grace
+        .communication_project
+        .expect("projet en grace");
     reconnect_state
         .communication_projects
         .entry("conn-reconnected".into())
         .or_insert((Some(proj.clone()), Some(proj.clone()), false));
     assert_eq!(
-        reconnect_state.communication_projects.get("conn-reconnected").and_then(|f| f.0.clone()),
+        reconnect_state
+            .communication_projects
+            .get("conn-reconnected")
+            .and_then(|f| f.0.clone()),
         Some(proj)
     );
     let _ = std::fs::remove_file(reconnect_cfg.db_path);

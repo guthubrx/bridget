@@ -895,28 +895,27 @@ pub(super) fn on_register(
         agent_id: final_agent_id,
         ..
     } = &response
+        && let Some(grace) = st.hot_reload_grace_sessions.get(final_agent_id).cloned()
     {
-        if let Some(grace) = st.hot_reload_grace_sessions.get(final_agent_id).cloned() {
-            let now = unix_timestamp();
-            let grace_fresh = grace.saved_at <= now + 5
-                && now.saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS;
-            if grace_fresh && let Some(proj) = grace.communication_project {
-                // Conserver le projet verifie avant redemarrage de bridget-core pendant que
-                // la nouvelle sonde origin_proof se re-etablit (evite project_unknown transitoire).
-                st.communication_projects
-                    .entry(conn_id.to_string())
-                    .or_insert((Some(proj.clone()), Some(proj), false));
-            }
-            let keep_for_t3_binding = grace_fresh
-                && grace.t3_thread_binding.is_some()
-                && st
-                    .t3_thread_bindings
-                    .get(conn_id)
-                    .and_then(|t| t.as_ref())
-                    .is_none();
-            if !keep_for_t3_binding {
-                st.hot_reload_grace_sessions.remove(final_agent_id);
-            }
+        let now = unix_timestamp();
+        let grace_fresh = grace.saved_at <= now + 5
+            && now.saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS;
+        if grace_fresh && let Some(proj) = grace.communication_project {
+            // Conserver le projet verifie avant redemarrage de bridget-core pendant que
+            // la nouvelle sonde origin_proof se re-etablit (evite project_unknown transitoire).
+            st.communication_projects
+                .entry(conn_id.to_string())
+                .or_insert((Some(proj.clone()), Some(proj), false));
+        }
+        let keep_for_t3_binding = grace_fresh
+            && grace.t3_thread_binding.is_some()
+            && st
+                .t3_thread_bindings
+                .get(conn_id)
+                .and_then(|t| t.as_ref())
+                .is_none();
+        if !keep_for_t3_binding {
+            st.hot_reload_grace_sessions.remove(final_agent_id);
         }
     }
     if let (
@@ -1130,10 +1129,7 @@ pub(super) fn on_client_hello(
 /// Rappel autonome d'une demande non livrée : destinataire, heure et début du
 /// texte, pour que l'expéditeur la reconnaisse sans outil de relecture (certains
 /// clients compacts n'exposent pas bridget_ledger).
-fn rejected_request_context(
-    st: &DaemonState,
-    request: &crate::store::TrackedRequest,
-) -> String {
+fn rejected_request_context(st: &DaemonState, request: &crate::store::TrackedRequest) -> String {
     let name = st
         .store
         .agent_display_name(&request.target)
@@ -1391,7 +1387,10 @@ pub(super) fn on_information_notices_take(
 ) -> Option<DaemonToWrapper> {
     let st = state.lock().recover_poison();
     let Some((agent, _)) = live_connection_identity(&st, conn_id) else {
-        return Some(DaemonToWrapper::InformationNotices { notices: Vec::new(), remaining: 0 });
+        return Some(DaemonToWrapper::InformationNotices {
+            notices: Vec::new(),
+            remaining: 0,
+        });
     };
     let now = unix_timestamp();
     let taken = crate::information_notices::take(
@@ -1405,7 +1404,10 @@ pub(super) fn on_information_notices_take(
         Ok((notices, remaining)) => DaemonToWrapper::InformationNotices { notices, remaining },
         Err(error) => {
             warn!("avis information illisibles pour {agent}: {error}");
-            DaemonToWrapper::InformationNotices { notices: Vec::new(), remaining: 0 }
+            DaemonToWrapper::InformationNotices {
+                notices: Vec::new(),
+                remaining: 0,
+            }
         }
     })
 }
@@ -3572,7 +3574,11 @@ pub(crate) fn apply_oauth_clipboard_relay(
             Ok(serde_json::json!({ "armed": true }).to_string())
         }
         "clear" => {
-            if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(sid) = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if store
                     .active_watch
                     .as_ref()
@@ -3608,10 +3614,16 @@ pub(crate) fn apply_oauth_clipboard_relay(
                 .filter(|c| !c.is_empty())
                 .ok_or_else(|| "code_required".to_string())?;
             let Some(watch) = store.active_watch.as_ref() else {
-                return Ok(serde_json::json!({ "accepted": false, "reason": "no_active_watch" }).to_string());
+                return Ok(
+                    serde_json::json!({ "accepted": false, "reason": "no_active_watch" })
+                        .to_string(),
+                );
             };
             if watch.session_id != sid {
-                return Ok(serde_json::json!({ "accepted": false, "reason": "session_mismatch" }).to_string());
+                return Ok(
+                    serde_json::json!({ "accepted": false, "reason": "session_mismatch" })
+                        .to_string(),
+                );
             }
             if !crate::accounts_connect::looks_like_oauth_clipboard_code(&watch.engine, raw_code) {
                 return Err("invalid_oauth_clipboard_code".to_string());
@@ -5352,15 +5364,24 @@ mod rejected_request_context_tests {
         };
         let (tx, _) = std::sync::mpsc::channel();
         let st = DaemonState::new(&config, tx).unwrap();
-        let mut message = bridget_core::BridgetMessage::new("expediteur", "destinataire", "Peux-tu relire   le lot 12 ?");
+        let mut message = bridget_core::BridgetMessage::new(
+            "expediteur",
+            "destinataire",
+            "Peux-tu relire   le lot 12 ?",
+        );
         message.id = "mcp-1-abc-1".into();
         st.store.record_message(&message, "k").unwrap();
-        st.store.create_request("mcp-1-abc-1", "expediteur", "destinataire", 60).unwrap();
+        st.store
+            .create_request("mcp-1-abc-1", "expediteur", "destinataire", 60)
+            .unwrap();
         let request = st.store.get_request("mcp-1-abc-1").unwrap().unwrap();
         let text = rejected_request_context(&st, &request);
         assert!(text.contains("envoyée par vous à destinataire"), "{text}");
         assert!(text.contains("« Peux-tu relire le lot 12 ? »"), "{text}");
-        assert!(text.contains("action=read, id=mcp-1-abc-1, target=destinataire"), "{text}");
+        assert!(
+            text.contains("action=read, id=mcp-1-abc-1, target=destinataire"),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -6,6 +6,8 @@
 //! `account = "<email>"` et de basculer d'un compte a l'autre sans reauthentification
 //! navigateur, sans jamais ecrire de secret sur disque ni dans les arguments de processus.
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -129,16 +131,17 @@ pub(crate) fn parse_vault_accounts_from_dump(dump: &str) -> Vec<String> {
     let mut svce: Option<String> = None;
     let mut acct: Option<String> = None;
 
-    let flush = |is_genp: bool, svce: &Option<String>, acct: &Option<String>, out: &mut Vec<String>| {
-        if is_genp
-            && svce.as_deref() == Some(VAULT_KEYCHAIN_SERVICE)
-            && let Some(raw_acct) = acct.as_deref()
-            && let Ok(email) = validate_email(raw_acct)
-            && !out.contains(&email)
-        {
-            out.push(email);
-        }
-    };
+    let flush =
+        |is_genp: bool, svce: &Option<String>, acct: &Option<String>, out: &mut Vec<String>| {
+            if is_genp
+                && svce.as_deref() == Some(VAULT_KEYCHAIN_SERVICE)
+                && let Some(raw_acct) = acct.as_deref()
+                && let Ok(email) = validate_email(raw_acct)
+                && !out.contains(&email)
+            {
+                out.push(email);
+            }
+        };
 
     for line in dump.lines() {
         let trimmed = line.trim();
@@ -252,14 +255,7 @@ pub(crate) fn vault_switch(_target_email: &str, _force: bool) -> Result<Value, S
 #[cfg(target_os = "macos")]
 fn keychain_read_raw(service: &str, account: &str) -> Result<Vec<u8>, String> {
     let out = Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-s",
-            service,
-            "-a",
-            account,
-            "-w",
-        ])
+        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("echec lancement security : {e}"))?;
@@ -294,9 +290,8 @@ fn keychain_write_raw(service: &str, account: &str, bytes: &[u8]) -> Result<(), 
             let _ = child.wait();
             return Err("entree standard security indisponible".to_string());
         };
-        let cmd = format!(
-            "add-generic-password -U -s \"{service}\" -a \"{account}\" -X \"{hex}\"\n"
-        );
+        let cmd =
+            format!("add-generic-password -U -s \"{service}\" -a \"{account}\" -X \"{hex}\"\n");
         stdin
             .write_all(cmd.as_bytes())
             .map_err(|e| format!("echec ecriture security -i : {e}"))?;

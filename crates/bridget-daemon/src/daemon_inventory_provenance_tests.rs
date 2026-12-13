@@ -390,7 +390,8 @@ fn agent_list_vide_confirme_inventaire_disponible() {
 
 #[test]
 fn sonde_identite_tolere_un_tunnel_federe_lent_au_dela_de_2s() {
-    let path = std::env::temp_dir().join(format!("bridget-slow-tunnel-{}.sock", uuid::Uuid::new_v4()));
+    let path =
+        std::env::temp_dir().join(format!("bridget-slow-tunnel-{}.sock", uuid::Uuid::new_v4()));
     let listener = UnixListener::bind(&path).unwrap();
     let thread_path = path.clone();
     let handle = std::thread::spawn(move || {

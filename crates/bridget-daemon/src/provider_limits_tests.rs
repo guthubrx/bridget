@@ -1427,12 +1427,7 @@ fn lot2_rejected_models_and_multi_engine_refusals_survive_restart() {
 
     // Simulation d'un redemarrage du daemon : nouveau ProviderLimits charge depuis SQLite.
     let restored = ProviderLimits::restore_routing244(&conn, now + 30);
-    assert!(restored.is_model_rejected(
-        "ksstore",
-        "antigravity",
-        "gpt-oss-120b-medium",
-        now + 30
-    ));
+    assert!(restored.is_model_rejected("ksstore", "antigravity", "gpt-oss-120b-medium", now + 30));
     let q = restored
         .quota("codex-cartae", now + 30)
         .expect("blocage Codex doit survivre au redemarrage");

@@ -2729,25 +2729,44 @@ fn acp_permissions_bidirectional_translation_and_arguments_preserve_ceiling() {
         .unwrap();
     let cur_dev_def = cur_dev.get("cursor-mac").unwrap();
     assert!(cur_dev_def.args.iter().any(|a| a == "--yolo"));
-    assert!(!cur_dev_def.args.iter().any(|a| a == "--dangerously-skip-permissions"));
-    assert!(cur_dev_def.args.windows(2).any(|w| w == ["--model", "composer-2.5"]));
+    assert!(
+        !cur_dev_def
+            .args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    );
+    assert!(
+        cur_dev_def
+            .args
+            .windows(2)
+            .any(|w| w == ["--model", "composer-2.5"])
+    );
 
     let cur_ro = cursor_reg
         .for_inherited_delegation("cursor-mac", "composer-2.5", None, &to_acp_ro)
         .unwrap();
     let cur_ro_def = cur_ro.get("cursor-mac").unwrap();
-    assert!(!cur_ro_def.args.iter().any(|a| a == "--yolo" || a == "--dangerously-skip-permissions"));
+    assert!(
+        !cur_ro_def
+            .args
+            .iter()
+            .any(|a| a == "--yolo" || a == "--dangerously-skip-permissions")
+    );
 
     let gem_dev = cursor_reg
         .for_inherited_delegation("gemini", "gemini-4-neon", None, &to_acp_dev)
         .unwrap();
     let gem_dev_def = gem_dev.get("gemini").unwrap();
     assert!(gem_dev_def.args.iter().any(|a| a == "--yolo"));
-    assert!(!gem_dev_def.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+    assert!(
+        !gem_dev_def
+            .args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    );
 
     fs::remove_dir_all(root).unwrap();
 }
-
 
 #[test]
 fn claude_discovery_uses_dontask_with_read_allowed_tools_and_blocks_escalation() {
@@ -2807,7 +2826,10 @@ fn claude_discovery_uses_dontask_with_read_allowed_tools_and_blocks_escalation()
 
     let mut args = claude_def.args.clone();
     apply_child_arguments("claude_stream_json", &policy, &mut args).unwrap();
-    assert!(args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"])
+    );
     assert!(!args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
     assert!(args.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
     assert!(args.windows(2).any(|w| {
@@ -2816,10 +2838,11 @@ fn claude_discovery_uses_dontask_with_read_allowed_tools_and_blocks_escalation()
             "Read,Glob,Grep,mcp__bridget__bridget_read_commit_file,mcp__bridget__bridget_read_artifact",
         ]
     }));
-    assert!(
-        args.windows(2)
-            .any(|w| w == ["--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"])
-    );
+    assert!(args.windows(2).any(|w| w
+        == [
+            "--disallowedTools",
+            "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"
+        ]));
 
     // 2. Sécurité en cascade : cet enfant Claude Discovery (dontAsk + outils lecture)
     // ne peut JAMAIS déléguer en Development, peut relayer en Discovery vers Claude
@@ -2948,7 +2971,10 @@ fn spec603_t3_codex_full_access_granular_mcp_only_normalizes_to_never_without_wi
     .unwrap();
     assert_eq!(dev_posture, SpawnPosture::Development);
     assert_eq!(codex_dev["approval_policy"], "never");
-    assert_eq!(codex_dev["sandbox_policy"], json!({"type": "dangerFullAccess"}));
+    assert_eq!(
+        codex_dev["sandbox_policy"],
+        json!({"type": "dangerFullAccess"})
+    );
     assert_eq!(runtime_mode(&codex_dev), "full-access");
 
     // Codex -> Codex discovery : normalise en never tout en gardant readOnly sans réseau.
@@ -3014,7 +3040,8 @@ fn spec603_t3_codex_full_access_granular_mcp_only_normalizes_to_never_without_wi
         (
             "request_permissions_true",
             Box::new(|p: &mut ProviderPermissions| {
-                p.provider_policy["approval_policy"]["granular"]["request_permissions"] = json!(true);
+                p.provider_policy["approval_policy"]["granular"]["request_permissions"] =
+                    json!(true);
             }),
         ),
         (
@@ -3049,8 +3076,7 @@ fn spec603_t3_codex_full_access_granular_mcp_only_normalizes_to_never_without_wi
         )
         .unwrap();
         assert_eq!(
-            kept_codex["approval_policy"],
-            restricted.provider_policy["approval_policy"],
+            kept_codex["approval_policy"], restricted.provider_policy["approval_policy"],
             "cas {label}: granular ne doit pas devenir never"
         );
         assert_eq!(

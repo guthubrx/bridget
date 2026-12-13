@@ -192,7 +192,10 @@ pub(crate) fn plan_registry_addition(
 ) -> Result<(Value, Value, VaultRecord), String> {
     let machine = input.machine_id.trim();
     if !crate::accounts_connect::valid_machine_id(machine) {
-        return Err("machine_id_invalid : utilisez uniquement lettres, chiffres, tirets et underscores.".into());
+        return Err(
+            "machine_id_invalid : utilisez uniquement lettres, chiffres, tirets et underscores."
+                .into(),
+        );
     }
     let engines = normalize_engines(&input.engines)?;
     let mut next = registry.clone();
@@ -226,7 +229,12 @@ pub(crate) fn plan_registry_addition(
     }
 
     let fingerprint = match input.credential_fingerprint.as_deref().map(str::trim) {
-        Some(fp) if fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => {
+        Some(fp)
+            if fp.len() == 64
+                && fp
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
             fp.to_owned()
         }
         Some(_) => {
@@ -298,9 +306,7 @@ pub(crate) fn plan_registry_addition(
                         pass_env.retain(|v| v.as_str() != Some("CODEX_HOME"));
                     }
                 }
-                let caps = obj
-                    .entry("capabilities")
-                    .or_insert_with(|| json!({}));
+                let caps = obj.entry("capabilities").or_insert_with(|| json!({}));
                 if let Some(caps_obj) = caps.as_object_mut() {
                     caps_obj.insert("account_profiles".into(), json!(true));
                 }
@@ -312,7 +318,10 @@ pub(crate) fn plan_registry_addition(
         }
         allowed_agent_types.push(agent_type.clone());
 
-        if let Some(policy) = next.get_mut("routing_policy").and_then(Value::as_object_mut) {
+        if let Some(policy) = next
+            .get_mut("routing_policy")
+            .and_then(Value::as_object_mut)
+        {
             let conn_id = format!("conn-{engine}-{machine}");
             let inherited_catalog = policy
                 .get("connections")
@@ -369,7 +378,9 @@ pub(crate) fn plan_registry_addition(
     }
 
     if !added_connections.is_empty()
-        && let Some(policy) = next.get_mut("routing_policy").and_then(Value::as_object_mut)
+        && let Some(policy) = next
+            .get_mut("routing_policy")
+            .and_then(Value::as_object_mut)
         && let Some(rev) = policy.get("revision").and_then(Value::as_u64)
     {
         policy.insert("revision".into(), json!(rev + 1));
@@ -432,8 +443,8 @@ pub(crate) fn plan_registry_addition(
 
 /// Parse la sortie JSON de `tailscale status --json` en liste triée de pairs.
 pub(crate) fn parse_tailscale_status_json(raw: &str) -> Result<Value, String> {
-    let parsed: Value = serde_json::from_str(raw)
-        .map_err(|e| format!("tailscale_json_invalid : {e}"))?;
+    let parsed: Value =
+        serde_json::from_str(raw).map_err(|e| format!("tailscale_json_invalid : {e}"))?;
     let self_uid = parsed["Self"]["UserID"]
         .as_i64()
         .map(|n| n.to_string())
@@ -651,11 +662,7 @@ printf 'OS=%s\nARCH=%s\nHOST=%s\nUSER=%s\nHOME=%s\nHAS_CLAUDE=%s\nHAS_CODEX=%s\n
         }
     }
     let flag = |k: &str| kv.get(k).map(|s| s == "1").unwrap_or(false);
-    let num = |k: &str| {
-        kv.get(k)
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
+    let num = |k: &str| kv.get(k).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let os = kv.get("OS").cloned().unwrap_or_else(|| "Linux".into());
     let arch = kv.get("ARCH").cloned().unwrap_or_else(|| "unknown".into());
     let remote_host = kv.get("HOST").cloned().unwrap_or_else(|| target.to_owned());
@@ -794,10 +801,7 @@ fn apply_registry(
     if !backup.exists() {
         write_private(&backup, original.as_bytes())?;
     }
-    let tmp = parent.join(format!(
-        ".fleet-add-{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let tmp = parent.join(format!(".fleet-add-{}.tmp", uuid::Uuid::new_v4().simple()));
     write_private(&tmp, text.as_bytes())?;
     fs::rename(&tmp, registry_path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -923,27 +927,27 @@ pub(crate) fn run_add_cli(args: &[String]) -> Result<Value, String> {
         VaultOs::Macos => format!("/Users/{remote_user}"),
         VaultOs::Linux => format!("/home/{remote_user}"),
     });
-    let encrypted_vault = encrypted_vault_opt.unwrap_or_else(|| {
-        matches!(mode_explicit, Some(DeploymentMode::EphemeralThirdParty))
-    });
-    let (mode, dedicated_unix_user, eff_user, eff_home) = if encrypted_vault_opt.is_some()
-        || dedicated_unix_user.is_some()
-    {
-        resolve_axes_to_mode(
-            encrypted_vault,
-            dedicated_unix_user.as_deref(),
-            remote_os,
-            &remote_user,
-            &base_home,
-        )?
-    } else {
-        (
-            mode_explicit.unwrap_or(DeploymentMode::Dedicated),
-            None,
-            remote_user,
-            base_home,
-        )
-    };
+    let encrypted_vault = encrypted_vault_opt.unwrap_or(matches!(
+        mode_explicit,
+        Some(DeploymentMode::EphemeralThirdParty)
+    ));
+    let (mode, dedicated_unix_user, eff_user, eff_home) =
+        if encrypted_vault_opt.is_some() || dedicated_unix_user.is_some() {
+            resolve_axes_to_mode(
+                encrypted_vault,
+                dedicated_unix_user.as_deref(),
+                remote_os,
+                &remote_user,
+                &base_home,
+            )?
+        } else {
+            (
+                mode_explicit.unwrap_or(DeploymentMode::Dedicated),
+                None,
+                remote_user,
+                base_home,
+            )
+        };
 
     let config = crate::daemon::DaemonConfig::default();
     let namespace_root = config
@@ -955,8 +959,7 @@ pub(crate) fn run_add_cli(args: &[String]) -> Result<Value, String> {
     let registry_path = namespace_root.join("agents.json");
     let raw = crate::registry::read_private_registry(&registry_path)?;
     let sha = sha256_hex(raw.as_bytes());
-    let value: Value =
-        serde_json::from_str(&raw).map_err(|e| format!("registry_invalid : {e}"))?;
+    let value: Value = serde_json::from_str(&raw).map_err(|e| format!("registry_invalid : {e}"))?;
 
     let cred_fp = if apply {
         let (_, fp, _) = ensure_master_worker_credential(&namespace_root, &machine)?;
@@ -1469,8 +1472,9 @@ mod tests {
         assert_eq!(vault.skills_path, "/dev/shm/bridget-vps-client/skills");
 
         let serialized = serde_json::to_string_pretty(&next).unwrap();
-        let parsed = crate::registry::AgentRegistry::from_json(&serialized, &reg_path)
-            .expect("le registre généré doit passer toutes les validations AgentRegistry::from_json");
+        let parsed = crate::registry::AgentRegistry::from_json(&serialized, &reg_path).expect(
+            "le registre généré doit passer toutes les validations AgentRegistry::from_json",
+        );
         assert!(parsed.machines().contains_key("vps-client"));
 
         // Régression : si le profil de base hérite CLAUDE_CONFIG_DIR ou CODEX_HOME

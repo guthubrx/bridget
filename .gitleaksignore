@@ -83,3 +83,16 @@ db46c7816777199da7c41bb9bc10063cd361dae7:specs/168-routage-flotte/validation/rel
 dedb5e39d1ad700d3dbc63ca443784e313e0036f:plugins/maicie/tests/integration/guichet_greffe.rs:generic-api-key:142
 e06d5c9531b7ffc8e40cf1759952c9dcd2f2992c:specs/090-codex-interactif/probe_shared_session.py:generic-api-key:78
 6f2ad5166ec1762b6726fbbf51acaf3ebc79c73f:crates/bridget-daemon/src/mobile/store.rs:generic-api-key:946
+0d70cf326d24b8a84bfb7d5446603a5f7fe72a12:crates/bridget-transport/src/acp_tests.rs:generic-api-key:2679
+24dd06a886eb6a18cc75cc80efb0868c062125e4:crates/bridget-daemon/src/console_ui_tests.rs:generic-api-key:1138
+4025720a30f4d6d2bcffc75c7442953a0d969116:crates/bridget-daemon/src/mobile/store_tests.rs:generic-api-key:394
+8d70bd23925eb0f2cda206d26e564bc97941a196:crates/bridget-daemon/src/console_ui_tests.rs:generic-api-key:2242
+b835ce348161fc642eda1b48309bba4d8d34f96b:crates/bridget-transport/src/acp_tests.rs:generic-api-key:2831
+b85f8f2a002d531bb9c2caa2a7bdeb130dc14a37:crates/bridget-daemon/src/cli_guidance156_tests.rs:generic-api-key:396
+b85f8f2a002d531bb9c2caa2a7bdeb130dc14a37:crates/bridget-daemon/src/mobile/store_tests.rs:generic-api-key:430
+b85f8f2a002d531bb9c2caa2a7bdeb130dc14a37:crates/bridget-daemon/src/wrapper_reconnect_tests.rs:generic-api-key:87
+dfa95a7e1b76bff7bcd931838f592c0490a83d72:crates/bridget-daemon/src/wrapper_reconnect_tests.rs:generic-api-key:85
+e3990584e33346c4948a2734aa7825bcb7487b57:crates/bridget-daemon/src/daily_introspector.rs:generic-api-key:447
+f73f4d87c5bd2ca4fdb2dfd506f5760174a80c23:crates/bridget-core/src/secret_filter.rs:generic-api-key:126
+f73f4d87c5bd2ca4fdb2dfd506f5760174a80c23:crates/bridget-core/src/secret_filter.rs:private-key:47
+f8ecc0914bb7a8642b8c774b503d09553c42a0d2:crates/bridget-daemon/src/cli_guidance156_tests.rs:generic-api-key:391

@@ -1922,7 +1922,9 @@ fn spawn_reader(
                             .pending_steers
                             .front()
                             .is_some_and(|(text, _)| *text == echoed);
-                        if front_matches || (active.prompt_echoed && !active.pending_steers.is_empty()) {
+                        if front_matches
+                            || (active.prompt_echoed && !active.pending_steers.is_empty())
+                        {
                             active.prompt_echoed = true;
                             active
                                 .pending_steers

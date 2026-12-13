@@ -382,8 +382,7 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
 ) -> Option<crate::provider_limits::Quota> {
     let cache = load_routing_cache_cached(path)?;
     let target_engine = engine.to_ascii_lowercase();
-    let target_pool =
-        model.map(|m| crate::account_yield::pool_for_model(&target_engine, Some(m)));
+    let target_pool = model.map(|m| crate::account_yield::pool_for_model(&target_engine, Some(m)));
 
     let matched = collect_identity_safe_entries(
         &cache,
@@ -439,12 +438,7 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
     for entry in &matched {
         for (wkey, win) in &entry.windows {
             if let Some(pool) = target_pool {
-                if !window_matches_routing_pool(
-                    &target_engine,
-                    wkey,
-                    win.pool.as_deref(),
-                    pool,
-                ) {
+                if !window_matches_routing_pool(&target_engine, wkey, win.pool.as_deref(), pool) {
                     continue;
                 }
             } else if target_engine == "claude"
@@ -626,7 +620,9 @@ pub(crate) fn yield_inputs_for_connections(
         matched_entries.sort_by(|a, b| {
             let a_att = a.account_email.is_some() || a.account_id.is_some();
             let b_att = b.account_email.is_some() || b.account_id.is_some();
-            b_att.cmp(&a_att).then_with(|| b.observed_at.cmp(&a.observed_at))
+            b_att
+                .cmp(&a_att)
+                .then_with(|| b.observed_at.cmp(&a.observed_at))
         });
 
         let primary = matched_entries.first().copied();
@@ -715,9 +711,7 @@ pub(crate) fn yield_inputs_for_connections(
                 machines: Vec::new(),
                 logged_in,
                 enabled: true,
-                plan_type: matched_entries
-                    .iter()
-                    .find_map(|e| e.plan_type.clone()),
+                plan_type: matched_entries.iter().find_map(|e| e.plan_type.clone()),
                 monthly_price: None,
                 credits_unlimited: matched_entries.iter().any(|e| e.credits_unlimited),
                 manual_resets_available: matched_entries
@@ -1145,10 +1139,11 @@ pub(crate) fn load_headroom_policy() -> HeadroomPolicy {
 pub(crate) fn save_headroom_policy(policy: &HeadroomPolicy) -> Result<(), String> {
     let path = headroom_policy_path()?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("création dossier politique marge : {e}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("création dossier politique marge : {e}"))?;
     }
-    let body = serde_json::to_vec_pretty(policy)
-        .map_err(|e| format!("encodage politique marge : {e}"))?;
+    let body =
+        serde_json::to_vec_pretty(policy).map_err(|e| format!("encodage politique marge : {e}"))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, body).map_err(|e| format!("écriture politique marge : {e}"))?;
     fs::rename(&tmp, &path).map_err(|e| format!("validation politique marge : {e}"))?;
@@ -1195,7 +1190,9 @@ pub(crate) fn compute_headroom_verdict(
             let Some(rem) = win.remaining_percent else {
                 continue;
             };
-            let used = win.used_percent.unwrap_or_else(|| 100u8.saturating_sub(rem));
+            let used = win
+                .used_percent
+                .unwrap_or_else(|| 100u8.saturating_sub(rem));
             live_weekly_count += 1;
             let resets_in = win.resets_at.map(|ts| (ts - now).max(0));
             let expected_rem: u8 = match resets_in {
@@ -1254,11 +1251,15 @@ pub(crate) fn compute_headroom_verdict(
             "go".to_string(),
             format!(
                 "Feu vert : {} % disponibles sur {} (remise à zéro dans {} h).",
-                top.remaining_percent, top.account_label, hrs.max(1)
+                top.remaining_percent,
+                top.account_label,
+                hrs.max(1)
             ),
             format!(
                 "GO: {}% left on {} (resets in {}h).",
-                top.remaining_percent, top.account_label, hrs.max(1)
+                top.remaining_percent,
+                top.account_label,
+                hrs.max(1)
             ),
         )
     } else if has_surplus {
@@ -1661,15 +1662,27 @@ fn entry_switched_account(dst: &CachedQuotaEntry, src: &CachedQuotaEntry) -> boo
         return false;
     }
     if let (Some(a), Some(b)) = (
-        dst.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        src.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        dst.account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        src.account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) && a != b
     {
         return true;
     }
     if let (Some(a), Some(b)) = (
-        dst.account_email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        src.account_email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        dst.account_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        src.account_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) && !a.eq_ignore_ascii_case(b)
     {
         return true;
@@ -1733,15 +1746,30 @@ fn merge_cached_entry(dst: &mut CachedQuotaEntry, src: &CachedQuotaEntry) -> boo
     // L'identité du compte suit la vérification de connexion la plus récente,
     // indépendamment de l'âge des fenêtres de quota.
     let auth_newer = src.auth_checked_at > dst.auth_checked_at;
-    if (src_newer || dst.account_id.as_deref().is_none_or(|s| s.trim().is_empty()))
-        && src.account_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+    if (src_newer
+        || dst
+            .account_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty()))
+        && src
+            .account_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
         && dst.account_id != src.account_id
     {
         dst.account_id = src.account_id.clone();
         changed = true;
     }
-    if (src_newer || auth_newer || dst.account_email.as_deref().is_none_or(|s| s.trim().is_empty()))
-        && src.account_email.as_deref().is_some_and(|s| !s.trim().is_empty())
+    if (src_newer
+        || auth_newer
+        || dst
+            .account_email
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty()))
+        && src
+            .account_email
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
         && dst.account_email != src.account_email
     {
         dst.account_email = src.account_email.clone();
@@ -2153,13 +2181,8 @@ fn inferred_window_duration_secs(window: &str, label: &str) -> i64 {
         || key.contains("billing_cycle")
     {
         30 * 86_400
-    } else if key.contains("7j")
-        || key.contains("7d")
-        || key.contains("week")
-        || key.contains("10080m")
-    {
-        7 * 86_400
     } else {
+        // Fenêtres hebdomadaires (`7j`, `7d`, `week`, `10080m`) et valeur par défaut.
         7 * 86_400
     }
 }
@@ -2634,14 +2657,13 @@ fn record_passive_observation_at(
         // Claude réussi `unknown=allowed`), purger les anciens rejets globaux (`unknown` ou `seven_day`),
         // mais jamais un sous-plafond modèle spécifique (`seven_day_fable` / `seven_day_overage_included`)
         // qui reste actif jusqu'au reset ou à une sonde OAuth confirmant la reprise de Fable.
-        let is_healthy_weekly_recovery = !matches!(
-            fact.status.as_str(),
-            "rejected" | "rate_limit_reached"
-        ) && effective_used.is_none_or(|p| p < 100)
-            && (fact.window == "seven_day"
-                || (engine.eq_ignore_ascii_case("claude")
-                    && fact.window == "unknown"
-                    && fact.status == "allowed"));
+        let is_healthy_weekly_recovery =
+            !matches!(fact.status.as_str(), "rejected" | "rate_limit_reached")
+                && effective_used.is_none_or(|p| p < 100)
+                && (fact.window == "seven_day"
+                    || (engine.eq_ignore_ascii_case("claude")
+                        && fact.window == "unknown"
+                        && fact.status == "allowed"));
         if is_healthy_weekly_recovery {
             let before_len = entry.windows.len();
             entry.windows.retain(|k, w| {
@@ -3359,7 +3381,11 @@ fn update_claude_auth(entry: &mut CachedQuotaEntry, auth: &ClaudeAuthProbeResult
     }
     entry.logged_in = Some(auth.logged_in);
     entry.account_email = email.map(str::to_owned);
-    entry.plan_type = if auth.logged_in { auth.plan_type.clone() } else { None };
+    entry.plan_type = if auth.logged_in {
+        auth.plan_type.clone()
+    } else {
+        None
+    };
     entry.auth_checked_at = Some(now);
 }
 
@@ -3569,9 +3595,7 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
     let mut saw_fable = false;
     let mut saw_opus = false;
     let mut saw_sonnet = false;
-    let shares = val
-        .get("weekly_scoped_shares")
-        .and_then(Value::as_array);
+    let shares = val.get("weekly_scoped_shares").and_then(Value::as_array);
     if let Some(limits) = val.get("limits").and_then(Value::as_array) {
         for (idx, lim) in limits.iter().enumerate() {
             if lim.get("kind").and_then(Value::as_str) != Some("weekly_scoped") {
@@ -4009,7 +4033,11 @@ fn parse_epoch_ms_value(val: Option<&Value>) -> Option<i64> {
     if raw <= 0 {
         return None;
     }
-    Some(if raw > 100_000_000_000 { raw / 1000 } else { raw })
+    Some(if raw > 100_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    })
 }
 
 fn parse_cursor_usage_response(val: &Value, now: i64) -> Option<CursorProbeResult> {
@@ -4070,12 +4098,7 @@ fn read_local_cursor_access_token(profile_dir: Option<&str>) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(out) = Command::new("security")
-            .args([
-                "find-generic-password",
-                "-s",
-                "cursor-access-token",
-                "-w",
-            ])
+            .args(["find-generic-password", "-s", "cursor-access-token", "-w"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -4355,7 +4378,13 @@ fn fetch_remote_cache_if_useful(
         return None;
     }
     let remote_cache = if master.core_dir.is_absolute() {
-        shell_single_quote(&master.core_dir.join("usage-quotas.json").display().to_string())
+        shell_single_quote(
+            &master
+                .core_dir
+                .join("usage-quotas.json")
+                .display()
+                .to_string(),
+        )
     } else {
         "~/.cache/bridget-core/usage-quotas.json".to_string()
     };
@@ -4546,7 +4575,9 @@ fn materialize_windows(
                 resets_at: w.resets_at,
                 status: w.status.clone(),
                 delta_1h: None,
-                own_used_percent: w.own_used_percent.filter(|own| Some(*own) != w.used_percent),
+                own_used_percent: w
+                    .own_used_percent
+                    .filter(|own| Some(*own) != w.used_percent),
             });
         }
     }
@@ -4591,7 +4622,9 @@ fn materialize_remembered_windows(
                 resets_at: w.resets_at,
                 status: w.status.clone(),
                 delta_1h: None,
-                own_used_percent: w.own_used_percent.filter(|own| Some(*own) != w.used_percent),
+                own_used_percent: w
+                    .own_used_percent
+                    .filter(|own| Some(*own) != w.used_percent),
             });
         }
     }
@@ -4624,9 +4657,10 @@ fn update_remembered_accounts(
         let obs = s.observed_at.unwrap_or(now);
         let mut wmap = BTreeMap::new();
         for w in &s.windows {
-            let used = w
-                .used_percent
-                .or_else(|| w.remaining_percent.map(|r| 100u8.saturating_sub(r.min(100))));
+            let used = w.used_percent.or_else(|| {
+                w.remaining_percent
+                    .map(|r| 100u8.saturating_sub(r.min(100)))
+            });
             wmap.insert(
                 w.window.clone(),
                 CachedWindow {
@@ -4754,7 +4788,9 @@ fn append_inactive_remembered_accounts(
             .collect();
         if let Some(sub) = subs.iter_mut().find(|s| {
             s.engine == entry.engine
-                && s.account_email.as_deref().is_none_or(|e| e.trim().is_empty())
+                && s.account_email
+                    .as_deref()
+                    .is_none_or(|e| e.trim().is_empty())
                 && s.connection_ids.iter().any(|c| {
                     seen.contains(c.as_str()) || (compact.len() >= 6 && c.contains(&compact))
                 })
@@ -4815,13 +4851,22 @@ fn merge_anonymous_slot_siblings(subs: &mut Vec<SubscriptionQuota>) {
     };
     let mut i = 0;
     while i < subs.len() {
-        let anonymous = subs[i].account_email.as_deref().is_none_or(|e| e.trim().is_empty());
-        let prefixes = if anonymous { slot_prefixes(&subs[i]) } else { Vec::new() };
+        let anonymous = subs[i]
+            .account_email
+            .as_deref()
+            .is_none_or(|e| e.trim().is_empty());
+        let prefixes = if anonymous {
+            slot_prefixes(&subs[i])
+        } else {
+            Vec::new()
+        };
         let target = (!prefixes.is_empty())
             .then(|| {
                 subs.iter().position(|t| {
                     t.engine == subs[i].engine
-                        && t.account_email.as_deref().is_some_and(|e| !e.trim().is_empty())
+                        && t.account_email
+                            .as_deref()
+                            .is_some_and(|e| !e.trim().is_empty())
                         && slot_prefixes(t).iter().any(|p| prefixes.contains(p))
                 })
             })
@@ -4903,6 +4948,7 @@ fn canonical_merge_window_key<'a>(engine: &str, window: &'a str) -> &'a str {
     }
 }
 
+#[cfg(test)]
 fn merge_quota_windows(target: &mut Vec<QuotaWindow>, incoming: Vec<QuotaWindow>, engine: &str) {
     merge_quota_windows_with_obs(target, incoming, engine, None, None);
 }
@@ -4936,9 +4982,9 @@ fn merge_quota_windows_with_obs(
                 && existing.window == "seven_day_overage_included";
             let prefer_new = if existing_is_canonical_fable {
                 false
-            } else if incoming_is_canonical_fable {
-                true
-            } else if w.remaining_percent.is_some() && existing.remaining_percent.is_none() {
+            } else if incoming_is_canonical_fable
+                || (w.remaining_percent.is_some() && existing.remaining_percent.is_none())
+            {
                 true
             } else if w.remaining_percent.is_none() && existing.remaining_percent.is_some() {
                 false
@@ -4946,7 +4992,8 @@ fn merge_quota_windows_with_obs(
                 true
             } else if existing.status != "reset_elapsed" && w.status == "reset_elapsed" {
                 false
-            } else if let (Some(w_rem), Some(e_rem)) = (w.remaining_percent, existing.remaining_percent)
+            } else if let (Some(w_rem), Some(e_rem)) =
+                (w.remaining_percent, existing.remaining_percent)
             {
                 let obs_delta = match (incoming_obs, existing_obs) {
                     (Some(io), Some(eo)) => Some(io - eo),
@@ -5057,13 +5104,17 @@ fn deduplicate_shared_accounts(
                 .clone()
                 .filter(|s| !s.is_empty())
                 .or_else(|| sub.account_email.clone().filter(|s| !s.is_empty()))
-                .or_else(|| managed_disconnected_fleet_slug(&sub).map(|slug| format!("slot:{slug}"))),
+                .or_else(|| {
+                    managed_disconnected_fleet_slug(&sub).map(|slug| format!("slot:{slug}"))
+                }),
             "antigravity" => sub
                 .account_email
                 .clone()
                 .filter(|s| !s.is_empty())
                 .or_else(|| sub.account_id.clone().filter(|s| !s.is_empty()))
-                .or_else(|| managed_disconnected_fleet_slug(&sub).map(|slug| format!("slot:{slug}"))),
+                .or_else(|| {
+                    managed_disconnected_fleet_slug(&sub).map(|slug| format!("slot:{slug}"))
+                }),
             "claude" => {
                 if sub.logged_in == Some(true) {
                     sub.account_email.clone().filter(|s| !s.is_empty())
@@ -5417,7 +5468,9 @@ fn build_machine_matrix(
                             .unwrap_or_else(|| "Connecté".to_string()),
                     ),
                     extra: None,
-                    tone: rem.map(tone_for_remaining).unwrap_or_else(|| "ok".to_string()),
+                    tone: rem
+                        .map(tone_for_remaining)
+                        .unwrap_or_else(|| "ok".to_string()),
                     connection_id: g.connection_ids.first().cloned(),
                 }
             }),
@@ -5503,7 +5556,9 @@ fn build_machine_matrix(
                             .unwrap_or_else(|| "Connecté".to_string()),
                     ),
                     extra: None,
-                    tone: rem.map(tone_for_remaining).unwrap_or_else(|| "ok".to_string()),
+                    tone: rem
+                        .map(tone_for_remaining)
+                        .unwrap_or_else(|| "ok".to_string()),
                     connection_id: cid,
                 }
             } else if !online || s.source_state == "unavailable" {
@@ -7056,7 +7111,13 @@ fn collect_usage_targeted_inner(
     {
         let _ = save_cache_merging_disk(path, &mut cache);
     }
-    append_inactive_remembered_accounts(&cache, &mut subscriptions, filter, &engine_connections, now);
+    append_inactive_remembered_accounts(
+        &cache,
+        &mut subscriptions,
+        filter,
+        &engine_connections,
+        now,
+    );
     merge_anonymous_slot_siblings(&mut subscriptions);
 
     // Enregistrer et annoter l'historique léger (tendance sur 1h) à 0 jeton.
@@ -7131,11 +7192,8 @@ fn collect_usage_targeted_inner(
         .map(crate::account_yield::arbitrage_path_for_registry)
         .unwrap_or_else(crate::account_yield::default_arbitrage_path);
     let arb_file = crate::account_yield::load_arbitrage_file(&arb_path);
-    let arbitrage = crate::account_yield::recommendations_from_subscriptions(
-        &subscriptions,
-        &arb_file,
-        now,
-    );
+    let arbitrage =
+        crate::account_yield::recommendations_from_subscriptions(&subscriptions, &arb_file, now);
 
     let headroom_policy = load_headroom_policy();
     let headroom = compute_headroom_verdict(&subscriptions, &headroom_policy, now);
@@ -8091,8 +8149,7 @@ pub(crate) fn usage_api_payload_targeted(
         .map(|p| load_history(&p, report.generated_at))
         .unwrap_or_default();
     let trajectories = build_trajectories(&report.subscriptions, &pts, report.generated_at);
-    let mut val =
-        serde_json::to_value(report).map_err(|e| format!("sérialisation usage : {e}"))?;
+    let mut val = serde_json::to_value(report).map_err(|e| format!("sérialisation usage : {e}"))?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert(
             "trajectories".to_string(),
@@ -8129,8 +8186,14 @@ mod tests {
         };
         assert!(merge_cached_entry(&mut master, &probe));
         assert_eq!(master.account_email.as_deref(), Some("a@example.org"));
-        assert_eq!(master.observed_at, 500, "les quotas du maître restent intacts");
-        assert!(!merge_cached_entry(&mut master, &probe), "même vérification : aucune réécriture");
+        assert_eq!(
+            master.observed_at, 500,
+            "les quotas du maître restent intacts"
+        );
+        assert!(
+            !merge_cached_entry(&mut master, &probe),
+            "même vérification : aucune réécriture"
+        );
         probe.account_email = Some("b@example.org".into());
         probe.auth_checked_at = Some(2000);
         assert!(merge_cached_entry(&mut master, &probe));
@@ -8856,10 +8919,25 @@ mod tests {
                 },
             )])
         };
-        let mut cache = UsageCacheFile { version: 1, ..Default::default() };
+        let mut cache = UsageCacheFile {
+            version: 1,
+            ..Default::default()
+        };
         for (key, machine, conn, logged, windows) in [
-            ("codex:cartae:default", "cartae", "codex-cartae-normal", false, window(100)),
-            ("codex:ksstore:default", "ksstore", "codex-ksstore", true, window(12)),
+            (
+                "codex:cartae:default",
+                "cartae",
+                "codex-cartae-normal",
+                false,
+                window(100),
+            ),
+            (
+                "codex:ksstore:default",
+                "ksstore",
+                "codex-ksstore",
+                true,
+                window(12),
+            ),
         ] {
             cache.entries.insert(
                 key.into(),
@@ -8881,11 +8959,17 @@ mod tests {
         let cartae =
             routing_quota_from_cache_at(&path, "codex-cartae-normal", "codex", "cartae", None, now)
                 .expect("profil cartae connu");
-        assert!(cartae.launch_blocked, "profil sans identifiants : jamais routé");
+        assert!(
+            cartae.launch_blocked,
+            "profil sans identifiants : jamais routé"
+        );
         let ksstore =
             routing_quota_from_cache_at(&path, "codex-ksstore", "codex", "ksstore", None, now)
                 .expect("profil ksstore connu");
-        assert!(!ksstore.launch_blocked, "le même compte reste utilisable ailleurs");
+        assert!(
+            !ksstore.launch_blocked,
+            "le même compte reste utilisable ailleurs"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9129,10 +9213,8 @@ mod tests {
     #[test]
     fn antigravity_routing_quota_isole_pools_gemini_et_3p() {
         let now = 1_796_502_000_i64;
-        let dir = std::env::temp_dir().join(format!(
-            "bridget-agy-pool-routing-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bridget-agy-pool-routing-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         #[cfg(unix)]
         {
@@ -9241,7 +9323,10 @@ mod tests {
             now,
         )
         .expect("quota 3p runbox attendu");
-        assert!(!runbox_3p.launch_blocked, "runbox doit rester ouvert sur Claude/GPT");
+        assert!(
+            !runbox_3p.launch_blocked,
+            "runbox doit rester ouvert sur Claude/GPT"
+        );
         assert_eq!(runbox_3p.windows.len(), 1);
         assert_eq!(runbox_3p.windows[0]["used_percent"], 41);
 
@@ -9257,7 +9342,10 @@ mod tests {
             now,
         )
         .expect("heritage cross-machine 3p attendu");
-        assert!(mon_gmail_3p.launch_blocked, "3p epuise sur gmail-cartae doit bloquer gmail-monordinateur");
+        assert!(
+            mon_gmail_3p.launch_blocked,
+            "3p epuise sur gmail-cartae doit bloquer gmail-monordinateur"
+        );
         let mon_gmail_gem = routing_quota_from_cache_for_model_at(
             &path,
             "account-antigravity-gmail-monordinateur",
@@ -9401,7 +9489,10 @@ mod tests {
             now,
         )
         .expect("quota 3p gmail attendu");
-        assert!(gmail_3p.launch_blocked, "gmail doit etre bloque sur Claude/GPT");
+        assert!(
+            gmail_3p.launch_blocked,
+            "gmail doit etre bloque sur Claude/GPT"
+        );
 
         // 2. Demande Gemini (pool gemini) : gmail OUVERT (64 %), runbox BLOQUE (100 %).
         let gmail_gemini = routing_quota_from_cache_for_model_at(
@@ -9414,7 +9505,10 @@ mod tests {
             now,
         )
         .expect("quota gemini gmail attendu");
-        assert!(!gmail_gemini.launch_blocked, "gmail doit rester ouvert sur Gemini");
+        assert!(
+            !gmail_gemini.launch_blocked,
+            "gmail doit rester ouvert sur Gemini"
+        );
         assert_eq!(gmail_gemini.windows.len(), 1);
         assert_eq!(gmail_gemini.windows[0]["used_percent"], 64);
 
@@ -9428,7 +9522,10 @@ mod tests {
             now,
         )
         .expect("quota gemini runbox attendu");
-        assert!(runbox_gemini.launch_blocked, "runbox doit etre bloque sur Gemini");
+        assert!(
+            runbox_gemini.launch_blocked,
+            "runbox doit etre bloque sur Gemini"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -9437,7 +9534,8 @@ mod tests {
     fn claude_fable_routing_keeps_account_bound_refusal_until_the_observed_reset() {
         let now = 1_797_104_527;
         let reset = 1_798_761_600;
-        let dir = std::env::temp_dir().join(format!("bridget-fable-quota-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("bridget-fable-quota-{}", uuid::Uuid::new_v4()));
         crate::environment::ensure_private_directory(&dir).unwrap();
         let local = CachedQuotaEntry {
             engine: "claude".into(),
@@ -9788,20 +9886,39 @@ mod tests {
             ],
             now,
         );
-        assert_eq!(y_inputs.len(), 2, "deux comptes reels distincts attendus : {y_inputs:?}");
+        assert_eq!(
+            y_inputs.len(),
+            2,
+            "deux comptes reels distincts attendus : {y_inputs:?}"
+        );
         let marg = y_inputs
             .iter()
             .find(|i| i.account_key == "marguerite.vergnais@gmail.com")
             .expect("compte marguerite.vergnais@gmail.com attendu");
-        assert_eq!(marg.connection_ids, vec!["account-antigravity-marguerite-cartae"]);
+        assert_eq!(
+            marg.connection_ids,
+            vec!["account-antigravity-marguerite-cartae"]
+        );
         assert_eq!(marg.windows[0].remaining_percent, 48);
         let gmail = y_inputs
             .iter()
             .find(|i| i.account_key == "fullflare@gmail.com")
             .expect("compte fullflare@gmail.com attendu");
-        assert!(gmail.connection_ids.contains(&"account-antigravity-marguerite-macbook-m1".into()));
-        assert!(gmail.connection_ids.contains(&"account-antigravity-gmail-cartae".into()));
-        assert!(!gmail.connection_ids.contains(&"account-antigravity-marguerite-cartae".into()));
+        assert!(
+            gmail
+                .connection_ids
+                .contains(&"account-antigravity-marguerite-macbook-m1".into())
+        );
+        assert!(
+            gmail
+                .connection_ids
+                .contains(&"account-antigravity-gmail-cartae".into())
+        );
+        assert!(
+            !gmail
+                .connection_ids
+                .contains(&"account-antigravity-marguerite-cartae".into())
+        );
         assert_eq!(gmail.windows[0].remaining_percent, 0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -9835,14 +9952,21 @@ mod tests {
             detail: None,
         };
         let mut subs = vec![
-            mk("moicartaeapp", None, &["ksstore", "macbook-m1", "monordinateur"]),
+            mk(
+                "moicartaeapp",
+                None,
+                &["ksstore", "macbook-m1", "monordinateur"],
+            ),
             mk("moi@cartae.app", Some("moi@cartae.app"), &["cartae"]),
             mk("autre", None, &["ines"]),
         ];
         subs[2].connection_ids = vec!["conn-claude-ines".into()];
         merge_anonymous_slot_siblings(&mut subs);
         assert_eq!(subs.len(), 2);
-        let line = subs.iter().find(|s| s.account_label == "moi@cartae.app").unwrap();
+        let line = subs
+            .iter()
+            .find(|s| s.account_label == "moi@cartae.app")
+            .unwrap();
         assert_eq!(line.machines.len(), 4);
         assert_eq!(line.connection_ids.len(), 4);
     }
@@ -9915,64 +10039,81 @@ mod tests {
             version: 1,
             ..Default::default()
         };
-        let mk_sub = |email: &str, rem_5h: u8, rem_7d: u8, reset_7d: i64, reset_5h: i64| SubscriptionQuota {
-            id: format!("antigravity:{email}"),
-            engine: "antigravity".into(),
-            provider_label: "Antigravity".into(),
-            account_label: email.into(),
-            account_email: Some(email.into()),
-            logged_in: Some(true),
-            machine_id: "monordinateur".into(),
-            machines: vec!["monordinateur".into()],
-            account_id: Some(format!("agy:gemini-weekly:{reset_7d}")),
-            connection_ids: vec!["antigravity-mac".into()],
-            plan_type: None,
-            source_state: "live_probe".into(),
-            source_label: "Sonde agy /usage (0 jeton)".into(),
-            windows: vec![
-                QuotaWindow {
-                    window: "gemini-5h".into(),
-                    label: "Gemini · 5h".into(),
-                    pool: Some("Gemini".into()),
-                    used_percent: Some(100 - rem_5h),
-                    remaining_percent: Some(rem_5h),
-                    resets_at: Some(reset_5h),
-                    status: if rem_5h == 0 { "rejected" } else { "available" }.into(),
-                    delta_1h: None,
-                    own_used_percent: None,
-                },
-                QuotaWindow {
-                    window: "gemini-weekly".into(),
-                    label: "Gemini · 7j".into(),
-                    pool: Some("Gemini".into()),
-                    used_percent: Some(100 - rem_7d),
-                    remaining_percent: Some(rem_7d),
-                    resets_at: Some(reset_7d),
-                    status: "available".into(),
-                    delta_1h: None,
-                    own_used_percent: None,
-                },
-            ],
-            credits_balance: None,
-            credits_unlimited: false,
-            manual_resets_available: None,
-            manual_reset_expirations: Vec::new(),
-            observed_at: Some(now - 300),
-            detail: None,
-        };
+        let mk_sub =
+            |email: &str, rem_5h: u8, rem_7d: u8, reset_7d: i64, reset_5h: i64| SubscriptionQuota {
+                id: format!("antigravity:{email}"),
+                engine: "antigravity".into(),
+                provider_label: "Antigravity".into(),
+                account_label: email.into(),
+                account_email: Some(email.into()),
+                logged_in: Some(true),
+                machine_id: "monordinateur".into(),
+                machines: vec!["monordinateur".into()],
+                account_id: Some(format!("agy:gemini-weekly:{reset_7d}")),
+                connection_ids: vec!["antigravity-mac".into()],
+                plan_type: None,
+                source_state: "live_probe".into(),
+                source_label: "Sonde agy /usage (0 jeton)".into(),
+                windows: vec![
+                    QuotaWindow {
+                        window: "gemini-5h".into(),
+                        label: "Gemini · 5h".into(),
+                        pool: Some("Gemini".into()),
+                        used_percent: Some(100 - rem_5h),
+                        remaining_percent: Some(rem_5h),
+                        resets_at: Some(reset_5h),
+                        status: if rem_5h == 0 { "rejected" } else { "available" }.into(),
+                        delta_1h: None,
+                        own_used_percent: None,
+                    },
+                    QuotaWindow {
+                        window: "gemini-weekly".into(),
+                        label: "Gemini · 7j".into(),
+                        pool: Some("Gemini".into()),
+                        used_percent: Some(100 - rem_7d),
+                        remaining_percent: Some(rem_7d),
+                        resets_at: Some(reset_7d),
+                        status: "available".into(),
+                        delta_1h: None,
+                        own_used_percent: None,
+                    },
+                ],
+                credits_balance: None,
+                credits_unlimited: false,
+                manual_resets_available: None,
+                manual_reset_expirations: Vec::new(),
+                observed_at: Some(now - 300),
+                detail: None,
+            };
 
         // 1) Compte 1 actif et mémorisé.
         let sub1 = mk_sub("fullflare@gmail.com", 0, 12, now + 300_000, now - 60);
         assert!(update_remembered_accounts(&mut cache, &[sub1], now));
-        assert!(cache.remembered_accounts.contains_key("antigravity:fullflare@gmail.com"));
+        assert!(
+            cache
+                .remembered_accounts
+                .contains_key("antigravity:fullflare@gmail.com")
+        );
 
         // 2) Bascule complète sur Compte 2 : Compte 1 réapparaît en `inactive_cached`,
         // avec sa fenêtre 5h expirée passée automatiquement à 100 % / reset_elapsed,
         // et sa fenêtre 7j conservée à 12 % avec son reset futur.
-        let mut active_subs = vec![mk_sub("fullflare@runbox.com", 80, 64, now + 500_000, now + 10_000)];
+        let mut active_subs = vec![mk_sub(
+            "fullflare@runbox.com",
+            80,
+            64,
+            now + 500_000,
+            now + 10_000,
+        )];
         let conns = BTreeMap::from([("antigravity".into(), vec!["antigravity-mac".into()])]);
         assert!(update_remembered_accounts(&mut cache, &active_subs, now));
-        append_inactive_remembered_accounts(&cache, &mut active_subs, Some("antigravity"), &conns, now);
+        append_inactive_remembered_accounts(
+            &cache,
+            &mut active_subs,
+            Some("antigravity"),
+            &conns,
+            now,
+        );
 
         assert_eq!(active_subs.len(), 2);
         let gmail = active_subs
@@ -9981,10 +10122,18 @@ mod tests {
             .expect("compte gmail mémorisé visible");
         assert_eq!(gmail.source_state, "inactive_cached");
         assert_eq!(gmail.logged_in, Some(false));
-        let w5 = gmail.windows.iter().find(|w| w.window == "gemini-5h").unwrap();
+        let w5 = gmail
+            .windows
+            .iter()
+            .find(|w| w.window == "gemini-5h")
+            .unwrap();
         assert_eq!(w5.remaining_percent, Some(100));
         assert_eq!(w5.status, "reset_elapsed");
-        let w7 = gmail.windows.iter().find(|w| w.window == "gemini-weekly").unwrap();
+        let w7 = gmail
+            .windows
+            .iter()
+            .find(|w| w.window == "gemini-weekly")
+            .unwrap();
         assert_eq!(w7.remaining_percent, Some(12));
         assert_eq!(w7.resets_at, Some(now + 300_000));
 
@@ -10242,7 +10391,11 @@ __BRIDGET_AGY_RC__0
         // Visible dans la vue éditeur, mais ines (unavailable) reste masquée.
         let visible = vendor_visible_subs(&deduped, "antigravity");
         assert_eq!(visible.len(), 2);
-        assert!(visible.iter().any(|s| s.account_label == "fullflare@gmail.com"));
+        assert!(
+            visible
+                .iter()
+                .any(|s| s.account_label == "fullflare@gmail.com")
+        );
         assert!(visible.iter().any(|s| s.account_label == "marguerite"));
 
         // Arbitrage : marguerite est marquée hors session et non éligible (score 0).
@@ -10338,7 +10491,12 @@ __BRIDGET_AGY_RC__0
 
         // 2) Même compte Claude partagé par `account_email` : une sonde OAuth fraîche sur cartae
         // débloque claude-mac sur monordinateur sans attendre un tour réussi sur le Mac.
-        cache.entries.get_mut("claude:monordinateur:default:claude-mac").unwrap().windows.remove("seven_day");
+        cache
+            .entries
+            .get_mut("claude:monordinateur:default:claude-mac")
+            .unwrap()
+            .windows
+            .remove("seven_day");
         cache.entries.insert(
             "claude:cartae:default:claude-cartae".into(),
             CachedQuotaEntry {
@@ -10679,10 +10837,18 @@ __BRIDGET_AGY_RC__0
         assert!(glm.logged_in);
         assert_eq!(glm.plan_type.as_deref(), Some("Max"));
         assert_eq!(glm.windows.len(), 2);
-        let tok_win = glm.windows.iter().find(|w| w.window == "five_hour").unwrap();
+        let tok_win = glm
+            .windows
+            .iter()
+            .find(|w| w.window == "five_hour")
+            .unwrap();
         assert_eq!(tok_win.used_percent, Some(12));
         assert_eq!(tok_win.resets_at, Some(1_796_555_165));
-        let mcp_win = glm.windows.iter().find(|w| w.window == "mcp_monthly").unwrap();
+        let mcp_win = glm
+            .windows
+            .iter()
+            .find(|w| w.window == "mcp_monthly")
+            .unwrap();
         assert_eq!(mcp_win.used_percent, Some(1));
 
         // Vérifier que build_trajectories choisit la fenêtre tokens (five_hour) et non mcp_monthly pour GLM.
@@ -11237,7 +11403,10 @@ __BRIDGET_AGY_RC__0
             now,
         )
         .expect("quota Fable");
-        assert!(q_fable.launch_blocked && q_fable.exhausted, "claude-fable-5-2 doit être bloqué");
+        assert!(
+            q_fable.launch_blocked && q_fable.exhausted,
+            "claude-fable-5-2 doit être bloqué"
+        );
 
         for m in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
             let q_std = routing_quota_from_cache_for_model_at(
@@ -11313,7 +11482,10 @@ __BRIDGET_AGY_RC__0
             detail: None,
         };
         let totals = build_provider_totals(&[sub]);
-        let t_global = totals.iter().find(|t| t.key == "claude").expect("total Claude");
+        let t_global = totals
+            .iter()
+            .find(|t| t.key == "claude")
+            .expect("total Claude");
         let t_fable = totals
             .iter()
             .find(|t| t.key == "claude-fable")
@@ -11411,12 +11583,19 @@ __BRIDGET_AGY_RC__0
             .unwrap()
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
-        assert!(has_quarantine, "le fichier corrompu devait etre mis en quarantaine");
+        assert!(
+            has_quarantine,
+            "le fichier corrompu devait etre mis en quarantaine"
+        );
 
         // 3) Si le verrou est detenu par un autre descripteur, acquire_usage_cache_lock_with_timeout echoue (fail-closed).
-        let held = acquire_usage_cache_lock_with_timeout(&path, Duration::from_millis(200)).unwrap();
+        let held =
+            acquire_usage_cache_lock_with_timeout(&path, Duration::from_millis(200)).unwrap();
         let busy = acquire_usage_cache_lock_with_timeout(&path, Duration::from_millis(60));
-        assert!(busy.is_err(), "le verrou occupe doit echouer proprement en fail-closed");
+        assert!(
+            busy.is_err(),
+            "le verrou occupe doit echouer proprement en fail-closed"
+        );
         drop(held);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -11460,7 +11639,8 @@ __BRIDGET_AGY_RC__0
         let s_cartae = mk_sub("cartae", 0, "rejected", 1_796_826_493);
         let s_mac = mk_sub("monordinateur", 32, "available", 1_796_826_545);
 
-        let merged_ab = deduplicate_shared_accounts(vec![s_cartae.clone(), s_mac.clone()], "cartae");
+        let merged_ab =
+            deduplicate_shared_accounts(vec![s_cartae.clone(), s_mac.clone()], "cartae");
         let merged_ba = deduplicate_shared_accounts(vec![s_mac, s_cartae], "cartae");
 
         assert_eq!(merged_ab.len(), 1);
@@ -11474,7 +11654,10 @@ __BRIDGET_AGY_RC__0
         // par un vieux releve hors ligne a 0 %.
         let s_stale_offline = mk_sub("ksstore", 0, "rejected", 1_796_820_000);
         let s_fresh_reset = mk_sub("cartae", 100, "available", 1_796_826_000);
-        let m1 = deduplicate_shared_accounts(vec![s_stale_offline.clone(), s_fresh_reset.clone()], "cartae");
+        let m1 = deduplicate_shared_accounts(
+            vec![s_stale_offline.clone(), s_fresh_reset.clone()],
+            "cartae",
+        );
         let m2 = deduplicate_shared_accounts(vec![s_fresh_reset, s_stale_offline], "cartae");
         assert_eq!(m1[0].windows[0].remaining_percent, Some(100));
         assert_eq!(m2[0].windows[0].remaining_percent, Some(100));

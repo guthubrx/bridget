@@ -17,7 +17,9 @@ use crate::instance_settings::{
     revert_setting_if_unchanged_at_path,
 };
 use bridget_transport::poison::RecoverPoison;
-use bridget_transport::protocol::{CapabilityClass, NativeDelegationRequest, QuotaExhaustionPolicy};
+use bridget_transport::protocol::{
+    CapabilityClass, NativeDelegationRequest, QuotaExhaustionPolicy,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -140,6 +142,7 @@ pub fn default_introspection_state_path() -> Result<PathBuf, String> {
         .join("introspection-state.json"))
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub fn default_daemon_db_path() -> Option<PathBuf> {
     if let Ok(ov) = std::env::var("BRIDGET_INTROSPECTION_DB_PATH") {
         let t = ov.trim();
@@ -148,16 +151,13 @@ pub fn default_daemon_db_path() -> Option<PathBuf> {
         }
     }
     let home = std::env::var("HOME").ok()?;
-    for candidate in [
+    [
         PathBuf::from(&home).join(".local/share/bridget/bridget.db"),
         PathBuf::from(&home).join(".cache/bridget-core/bridget.db"),
         PathBuf::from(&home).join("Library/Application Support/bridget/bridget.db"),
-    ] {
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|candidate| candidate.exists())
 }
 
 pub fn load_introspection_state(path: &Path) -> IntrospectionPersistentState {
@@ -179,8 +179,8 @@ fn save_introspection_state_locked(
             .map_err(|e| format!("creation dossier '{}' impossible : {e}", parent.display()))?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
-    let serialized =
-        serde_json::to_string_pretty(state).map_err(|e| format!("serialisation impossible : {e}"))?;
+    let serialized = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("serialisation impossible : {e}"))?;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     {
         let mut f = OpenOptions::new()
@@ -197,8 +197,7 @@ fn save_introspection_state_locked(
     }
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod 0600 impossible : {e}"))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("rename '{}' impossible : {e}", path.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename '{}' impossible : {e}", path.display()))?;
     Ok(())
 }
 
@@ -266,8 +265,8 @@ fn normalize_project_slug(cwd_or_pid: &str) -> String {
 
 fn lexical_tokens(text: &str) -> BTreeSet<String> {
     const STOP: &[&str] = &[
-        "dans", "pour", "avec", "sans", "plus", "cette", "sont", "etre", "doit", "faire",
-        "the", "and", "for", "with", "that", "this", "from", "chemin", "uuid", "sha",
+        "dans", "pour", "avec", "sans", "plus", "cette", "sont", "etre", "doit", "faire", "the",
+        "and", "for", "with", "that", "this", "from", "chemin", "uuid", "sha",
     ];
     text.to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -433,9 +432,9 @@ pub fn analyze_last_24h(
     }
 
     if metrics.total_tasks > 0 {
-        metrics.hard_pinned_pct =
-            ((u64::from(metrics.hard_pinned_count) * 100) / u64::from(metrics.total_tasks)).min(100)
-                as u8;
+        metrics.hard_pinned_pct = ((u64::from(metrics.hard_pinned_count) * 100)
+            / u64::from(metrics.total_tasks))
+        .min(100) as u8;
     }
 
     let eff24 = crate::efficiency_cockpit::summarize_efficiency_24h(db_path, settings, now);
@@ -460,9 +459,7 @@ pub fn analyze_last_24h(
                     .unwrap_or("");
                 let (suggested_cls, _) = settings.classify_model(top_model);
                 let resolved = settings.resolve_for_project(Some(proj));
-                if resolved
-                    .sources
-                    .get("default_producer_class")
+                if resolved.sources.get("default_producer_class")
                     == Some(&crate::instance_settings::SettingSource::Project)
                     && resolved.effective.default_producer_class == suggested_cls
                 {
@@ -635,11 +632,17 @@ pub fn analyze_last_24h(
                 }
                 // Proposer une garde concrete si la garde worktree propre est desactivee
                 if !settings.global.guards.require_clean_worktree
-                    && ctoks
-                        .iter()
-                        .any(|t| t.starts_with("dirty") || t.starts_with("worktree") || t.starts_with("commit"))
+                    && ctoks.iter().any(|t| {
+                        t.starts_with("dirty")
+                            || t.starts_with("worktree")
+                            || t.starts_with("commit")
+                    })
                 {
-                    let id = suggestion_stable_id("recurring_revise_cluster", "global:clean_wt", day_bucket);
+                    let id = suggestion_stable_id(
+                        "recurring_revise_cluster",
+                        "global:clean_wt",
+                        day_bucket,
+                    );
                     if !persisted.ignored_suggestion_ids.contains(&id) {
                         suggestions.push(IntrospectionSuggestion {
                             id,
@@ -840,7 +843,9 @@ pub fn apply_introspection_action(
                 .suggestions
                 .iter()
                 .find(|s| s.id == suggestion_id)
-                .ok_or_else(|| format!("suggestion '{suggestion_id}' introuvable ou deja traitee"))?;
+                .ok_or_else(|| {
+                    format!("suggestion '{suggestion_id}' introuvable ou deja traitee")
+                })?;
             let before_json = serde_json::to_value(&settings).unwrap_or(Value::Null);
             let prev_target_val = before_json
                 .pointer(&sug.target_pointer)
@@ -900,7 +905,9 @@ pub fn apply_introspection_action(
                 .iter_mut()
                 .rev()
                 .find(|r| r.suggestion_id == suggestion_id && r.reverted_at.is_none())
-                .ok_or_else(|| format!("application '{suggestion_id}' introuvable ou deja annulee"))?;
+                .ok_or_else(|| {
+                    format!("application '{suggestion_id}' introuvable ou deja annulee")
+                })?;
             let restored_settings = revert_setting_if_unchanged_at_path(
                 settings_path,
                 &rec.target_pointer,
@@ -909,7 +916,12 @@ pub fn apply_introspection_action(
             )?;
             rec.reverted_at = Some(now);
             save_introspection_state_locked(state_path, &persisted)?;
-            return Ok(analyze_last_24h(db_path, &restored_settings, &persisted, now));
+            return Ok(analyze_last_24h(
+                db_path,
+                &restored_settings,
+                &persisted,
+                now,
+            ));
         }
         other => return Err(format!("action introspection inconnue : '{other}'")),
     }
@@ -1079,7 +1091,10 @@ mod tests {
         assert!(rep_after_apply.applied_history[0].can_revert);
         let (s_after, _) = load_settings_from_path(&settings_path).unwrap();
         assert_eq!(
-            s_after.resolve_for_project(Some("parix")).effective.default_producer_class,
+            s_after
+                .resolve_for_project(Some("parix"))
+                .effective
+                .default_producer_class,
             CapabilityClass::S
         );
 

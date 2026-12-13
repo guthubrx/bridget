@@ -1486,10 +1486,12 @@ fn spec352_specialists_rejects_query_on_list_with_action_specific_guidance() {
         .iter()
         .find(|b| b["properties"]["action"]["const"] == "memory_recall")
         .unwrap();
-    assert!(recall["properties"]["query"]["description"]
-        .as_str()
-        .unwrap()
-        .contains("memory_recall"));
+    assert!(
+        recall["properties"]["query"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("memory_recall")
+    );
 
     let identity = ResolvedIdentity {
         name: "owner".into(),
@@ -1644,7 +1646,10 @@ fn specialists_compact_payload_is_flattened_and_validated() {
         Path::new("/missing/never-connected422.sock"),
         None,
     );
-    assert!(matches!(bad_payload_type, Err(ClientError::InvalidParams(_))));
+    assert!(matches!(
+        bad_payload_type,
+        Err(ClientError::InvalidParams(_))
+    ));
 
     let null_payload = execute_with_proof(
         &identity,
@@ -1865,8 +1870,14 @@ fn spec326_tier_s_requires_explicit_tier_reason_and_guides_tier_a_default() {
     )
     .unwrap_err();
     let msg = format!("{err_auto:?}");
-    assert!(msg.contains("tier_reason") && msg.contains("tier=\\\"A\\\"") || msg.contains("tier=\"A\""), "{msg}");
-    assert!(!msg.contains('\u{2014}') && !msg.contains('\u{2013}'), "{msg}");
+    assert!(
+        msg.contains("tier_reason") && msg.contains("tier=\\\"A\\\"") || msg.contains("tier=\"A\""),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains('\u{2014}') && !msg.contains('\u{2013}'),
+        "{msg}"
+    );
 
     // 2) Classe S avec tier_reason trop court -> refuse.
     let err_short = parse_auto_delegate_object(
@@ -1895,7 +1906,10 @@ fn spec326_tier_s_requires_explicit_tier_reason_and_guides_tier_a_default() {
         "def-s3".into(),
     )
     .unwrap();
-    assert!(ok_s.task.starts_with("[Justification classe S : Algorithme routeur horaire <= 90 us"));
+    assert!(
+        ok_s.task
+            .starts_with("[Justification classe S : Algorithme routeur horaire <= 90 us")
+    );
 
     // 4) Dans un graphe, steps[0].tier="S" sans tier_reason est refuse ; tier="A" passe sans tier_reason.
     let bad_graph_s = parse_delegate_graph(&json!({

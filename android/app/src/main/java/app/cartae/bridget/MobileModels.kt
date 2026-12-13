@@ -28,26 +28,47 @@ data class NotificationFilterPreferences(
         return project != null && projects.any { it.equals(project, ignoreCase = true) }
     }
 
+    fun toMap(): Map<String, Any> = mapOf(
+        "projects" to projects.sorted(),
+        "min_urgency" to minUrgency.wire,
+    )
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("projects", JSONArray(projects.sorted()))
         put("min_urgency", minUrgency.wire)
     }
 
     companion object {
-        fun fromJson(json: JSONObject?): NotificationFilterPreferences {
-            if (json == null) return NotificationFilterPreferences()
-            val array = json.optJSONArray("projects")
+        fun fromMap(map: Map<String, Any?>?): NotificationFilterPreferences {
+            if (map == null) return NotificationFilterPreferences()
+            val rawProjects = map["projects"] as? Iterable<*>
             val set = buildSet {
-                if (array != null) {
-                    for (i in 0 until array.length()) {
-                        val item = array.optString(i).trim()
-                        if (item.isNotEmpty()) add(item)
-                    }
+                rawProjects?.forEach { entry ->
+                    val item = entry?.toString()?.trim().orEmpty()
+                    if (item.isNotEmpty()) add(item)
                 }
             }
             return NotificationFilterPreferences(
                 projects = set,
-                minUrgency = NotificationUrgency.parse(json.optString("min_urgency")),
+                minUrgency = NotificationUrgency.parse(map["min_urgency"]?.toString()),
+            )
+        }
+
+        fun fromJson(json: JSONObject?): NotificationFilterPreferences {
+            if (json == null) return NotificationFilterPreferences()
+            val array = json.optJSONArray("projects")
+            val projectsList = buildList {
+                if (array != null) {
+                    for (i in 0 until array.length()) {
+                        add(array.optString(i))
+                    }
+                }
+            }
+            return fromMap(
+                mapOf(
+                    "projects" to projectsList,
+                    "min_urgency" to json.optString("min_urgency"),
+                ),
             )
         }
     }
@@ -63,18 +84,29 @@ data class MobileAgentSummary(
     val canRelaunch: Boolean,
 ) {
     companion object {
-        fun fromJson(json: JSONObject): MobileAgentSummary {
-            val state = json.optString("state", "unknown")
+        fun fromMap(map: Map<String, Any?>): MobileAgentSummary {
+            val state = map["state"]?.toString()?.takeIf { it.isNotEmpty() } ?: "unknown"
             return MobileAgentSummary(
-                id = json.optString("agent_id", json.optString("id")),
-                name = json.optString("display_name", json.optString("name")),
+                id = (map["agent_id"] ?: map["id"])?.toString().orEmpty(),
+                name = (map["display_name"] ?: map["name"])?.toString().orEmpty(),
                 state = state,
-                host = json.optString("host"),
-                project = json.optString("project"),
-                provider = json.optString("provider", json.optString("agent_type")),
+                host = map["host"]?.toString().orEmpty(),
+                project = map["project"]?.toString().orEmpty(),
+                provider = (map["provider"] ?: map["agent_type"])?.toString().orEmpty(),
                 canRelaunch = state == "stopped" || state == "unreachable",
             )
         }
+
+        fun fromJson(json: JSONObject): MobileAgentSummary = fromMap(
+            mapOf(
+                "agent_id" to json.optString("agent_id", json.optString("id")),
+                "display_name" to json.optString("display_name", json.optString("name")),
+                "state" to json.optString("state", "unknown"),
+                "host" to json.optString("host"),
+                "project" to json.optString("project"),
+                "provider" to json.optString("provider", json.optString("agent_type")),
+            ),
+        )
     }
 }
 
@@ -87,13 +119,24 @@ data class MobileLedgerSearchEntry(
     val timestampSecs: Long,
 ) {
     companion object {
-        fun fromJson(json: JSONObject): MobileLedgerSearchEntry = MobileLedgerSearchEntry(
-            id = json.optString("id"),
-            agentId = json.optString("agent_id"),
-            project = json.optString("project"),
-            sender = json.optString("from"),
-            body = json.optString("body"),
-            timestampSecs = json.optLong("ts", 0L),
+        fun fromMap(map: Map<String, Any?>): MobileLedgerSearchEntry = MobileLedgerSearchEntry(
+            id = map["id"]?.toString().orEmpty(),
+            agentId = map["agent_id"]?.toString().orEmpty(),
+            project = map["project"]?.toString().orEmpty(),
+            sender = map["from"]?.toString().orEmpty(),
+            body = map["body"]?.toString().orEmpty(),
+            timestampSecs = (map["ts"] as? Number)?.toLong() ?: map["ts"]?.toString()?.toLongOrNull() ?: 0L,
+        )
+
+        fun fromJson(json: JSONObject): MobileLedgerSearchEntry = fromMap(
+            mapOf(
+                "id" to json.optString("id"),
+                "agent_id" to json.optString("agent_id"),
+                "project" to json.optString("project"),
+                "from" to json.optString("from"),
+                "body" to json.optString("body"),
+                "ts" to json.optLong("ts", 0L),
+            ),
         )
     }
 }

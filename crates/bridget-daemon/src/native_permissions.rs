@@ -2822,6 +2822,7 @@ fn child_policy_reader_catalogue_scope171<'a>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn apply_child_arguments(
     protocol: &str,
     policy: &Value,
@@ -2837,7 +2838,13 @@ pub(crate) fn apply_child_arguments_for_command(
     args: &mut Vec<String>,
 ) -> Result<(), String> {
     let mut operation = PermissionReadOperation::default();
-    apply_child_arguments_in_operation_for_command(protocol, command, policy, args, &mut operation)?;
+    apply_child_arguments_in_operation_for_command(
+        protocol,
+        command,
+        policy,
+        args,
+        &mut operation,
+    )?;
     operation.finish()?;
     Ok(())
 }

@@ -315,7 +315,9 @@ fn refus_provisoire_agent_connu_sans_route_laisse_la_cle_rejouable() {
     };
     match send(&shared) {
         Some(DaemonToWrapper::IdempotencyResult {
-            issue: IdempotencyIssue::Rejected { category, reason, .. },
+            issue: IdempotencyIssue::Rejected {
+                category, reason, ..
+            },
             ..
         }) => {
             assert_eq!(category, "routing");

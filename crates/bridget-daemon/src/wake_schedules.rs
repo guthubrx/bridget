@@ -170,9 +170,7 @@ pub(crate) fn validate_wake_watch(watch: &WakeWatchSpec) -> Result<(), String> {
         ));
     }
     for gid in &watch.graph_ids {
-        if gid.is_empty()
-            || gid.len() > 128
-            || gid.chars().any(bridget_core::is_disallowed_control)
+        if gid.is_empty() || gid.len() > 128 || gid.chars().any(bridget_core::is_disallowed_control)
         {
             return Err(format!("watch.graph_ids invalide : {gid}"));
         }
@@ -307,14 +305,19 @@ pub(crate) fn evaluate_wake_watch(
             t.task_id, t.state, t.acknowledged, t.waiting_input, t.quota_hold, err_str
         ));
         let short_id = &t.task_id[..t.task_id.len().min(8)];
-        let is_terminal = matches!(t.state.as_str(), "result_available" | "failed" | "cancelled");
+        let is_terminal = matches!(
+            t.state.as_str(),
+            "result_available" | "failed" | "cancelled"
+        );
         if !is_terminal {
             active_tasks += 1;
             if t.quota_hold {
                 quota_held_tasks += 1;
             }
             if t.waiting_input {
-                urgent_reasons.push(format!("mission {short_id} en attente de validation/réponse"));
+                urgent_reasons.push(format!(
+                    "mission {short_id} en attente de validation/réponse"
+                ));
             }
             summary_lines.push(format!(
                 "- mission {short_id} : {} (maj il y a {} s{})",
@@ -486,7 +489,9 @@ pub(crate) fn evaluate_wake_watch(
         && active_tasks == 0
         && active_graphs == 0
         && urgent_reasons.is_empty()
-        && (!sorted_tasks.is_empty() || !sorted_graphs.is_empty() || schedule.last_probe_at.is_some())
+        && (!sorted_tasks.is_empty()
+            || !sorted_graphs.is_empty()
+            || schedule.last_probe_at.is_some())
     {
         return WatchDecision::AutoCancel {
             reason: "toutes les missions et graphes surveillés sont terminés et acquittés".into(),
@@ -495,8 +500,10 @@ pub(crate) fn evaluate_wake_watch(
 
     // 5) Inactivité anormale dépassée (`stale_after_secs`).
     let has_running_work = active_tasks > 0 || active_graphs > 0 || !watch.paths.is_empty();
-    let all_in_quota_hold =
-        watch.auto_recover_technical && active_tasks > 0 && active_tasks == quota_held_tasks && active_graphs == 0;
+    let all_in_quota_hold = watch.auto_recover_technical
+        && active_tasks > 0
+        && active_tasks == quota_held_tasks
+        && active_graphs == 0;
     let idle_secs = now.saturating_sub(latest_activity);
     if has_running_work
         && !all_in_quota_hold

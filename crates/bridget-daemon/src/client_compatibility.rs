@@ -551,8 +551,7 @@ pub(crate) fn valid_report(value: &Value, host: &str) -> bool {
             matches!(
                 c.engine.as_str(),
                 "claude" | "codex" | "antigravity" | "cursor"
-            )
-                && atom(&c.program, 4096)
+            ) && atom(&c.program, 4096)
                 && c.connections.len() <= 64
                 && c.connections.iter().all(|s| atom(s, 256))
                 && c.installed.as_deref().is_none_or(|v| triplet(v).is_some())

@@ -421,7 +421,11 @@ pub fn sync_usage_attribution_from_delegations(conn: &Connection, now: i64) -> u
             (String::new(), String::new())
         };
         let eff_first = if created_at > 0 { created_at } else { now };
-        let eff_upd = if updated_at > 0 { updated_at } else { eff_first };
+        let eff_upd = if updated_at > 0 {
+            updated_at
+        } else {
+            eff_first
+        };
         let eff_commits = if commits_count > 0 {
             commits_count
         } else if !head_commit.is_empty() {
@@ -581,7 +585,10 @@ pub fn estimate_tokens_cost_usd(
     cache_write: u64,
     cache_read: u64,
 ) -> f64 {
-    round_usd4(estimate_tokens_cost_breakdown(model, None, input, output, cache_write, cache_read).total_usd)
+    round_usd4(
+        estimate_tokens_cost_breakdown(model, None, input, output, cache_write, cache_read)
+            .total_usd,
+    )
 }
 
 fn ensure_raw_columns(conn: &Connection) -> rusqlite::Result<()> {
@@ -1773,7 +1780,11 @@ fn short_project_name(cwd: &str) -> String {
 
 /// Agrege `usage_samples` (enrichi par `native_delegations`) en buckets compacts
 /// `(day_utc, provider, machine, model, project, speed)` pour le poste Couts/Jetons (Spec 325).
-pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> Result<Value, String> {
+pub fn query_usage_analytics(
+    conn: &Connection,
+    window_days: u32,
+    now: i64,
+) -> Result<Value, String> {
     let window = window_days.clamp(1, 365);
     let since_ts = now.saturating_sub(i64::from(window) * 86_400);
     if !table_exists(conn, "usage_samples") {
@@ -2048,10 +2059,14 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
         BucketAcc,
     > = std::collections::BTreeMap::new();
     let mut all_agents = std::collections::BTreeSet::<String>::new();
-    let mut agents_by_provider: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
-    let mut agents_by_machine: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
+    let mut agents_by_provider: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
+    let mut agents_by_machine: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
     let mut agents_by_mp: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
         std::collections::BTreeMap::new();
     let mut samples_count: u64 = 0;
@@ -2209,10 +2224,12 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
             cov_task_tokens = cov_task_tokens.saturating_add(processed_sample);
             let (ckey, ckind) = if !a.head_commit.is_empty() {
                 cov_commit_tokens = cov_commit_tokens.saturating_add(processed_sample);
-                cov_commit_or_wip_tokens = cov_commit_or_wip_tokens.saturating_add(processed_sample);
+                cov_commit_or_wip_tokens =
+                    cov_commit_or_wip_tokens.saturating_add(processed_sample);
                 (a.head_commit.clone(), "commit")
             } else if !a.branch.is_empty() || !a.base_commit.is_empty() {
-                cov_commit_or_wip_tokens = cov_commit_or_wip_tokens.saturating_add(processed_sample);
+                cov_commit_or_wip_tokens =
+                    cov_commit_or_wip_tokens.saturating_add(processed_sample);
                 (
                     format!(
                         "wip:{}",
@@ -2317,13 +2334,41 @@ pub fn query_usage_analytics(conn: &Connection, window_days: u32, now: i64) -> R
                 .saturating_add(b.output_tokens)
                 .saturating_add(b.cache_creation_tokens)
                 .saturating_add(b.cache_read_tokens);
-            let r_in = if b.priced { round_usd4(b.input_usd) } else { 0.0 };
-            let r_out = if b.priced { round_usd4(b.output_usd) } else { 0.0 };
-            let r_cw = if b.priced { round_usd4(b.cache_write_usd) } else { 0.0 };
-            let r_cr = if b.priced { round_usd4(b.cache_read_usd) } else { 0.0 };
-            let r_tot = if b.priced { round_usd4(b.total_usd) } else { 0.0 };
-            let r_sav = if b.priced { round_usd4(b.cache_savings_usd) } else { 0.0 };
-            let r_prem = if b.priced { round_usd4(b.fast_premium_usd) } else { 0.0 };
+            let r_in = if b.priced {
+                round_usd4(b.input_usd)
+            } else {
+                0.0
+            };
+            let r_out = if b.priced {
+                round_usd4(b.output_usd)
+            } else {
+                0.0
+            };
+            let r_cw = if b.priced {
+                round_usd4(b.cache_write_usd)
+            } else {
+                0.0
+            };
+            let r_cr = if b.priced {
+                round_usd4(b.cache_read_usd)
+            } else {
+                0.0
+            };
+            let r_tot = if b.priced {
+                round_usd4(b.total_usd)
+            } else {
+                0.0
+            };
+            let r_sav = if b.priced {
+                round_usd4(b.cache_savings_usd)
+            } else {
+                0.0
+            };
+            let r_prem = if b.priced {
+                round_usd4(b.fast_premium_usd)
+            } else {
+                0.0
+            };
             if b.priced {
                 tot_in_usd += r_in;
                 tot_out_usd += r_out;
@@ -3340,9 +3385,10 @@ mod tests {
         row2.producer_model = "claude-sonnet-4-6".into();
         insert_raw_in_tx(&conn, &row2).unwrap();
 
-        let report =
-            query_metrics_report(&conn, None, Some(30), None, 1_796_500_200).unwrap();
-        let items = report["by_roadmap_item"].as_array().expect("by_roadmap_item");
+        let report = query_metrics_report(&conn, None, Some(30), None, 1_796_500_200).unwrap();
+        let items = report["by_roadmap_item"]
+            .as_array()
+            .expect("by_roadmap_item");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["roadmap_project"], "bridget");
         assert_eq!(items[0]["roadmap_item"], "BR-C6-PONT-KAIRN");
@@ -3381,13 +3427,17 @@ mod tests {
         let now = 1_796_578_000_i64;
         conn.execute(
             "INSERT INTO native_delegations VALUES ('t1','o','r1',X'01',?1,'b1')",
-            params![json!({
-                "child": "agent-opus",
-                "cwd": "/Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/abc",
-                "service_tier": "fast",
-                "remote_placement": {"machine_id": "cartae"}
-            }).to_string()],
-        ).unwrap();
+            params![
+                json!({
+                    "child": "agent-opus",
+                    "cwd": "/Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/abc",
+                    "service_tier": "fast",
+                    "remote_placement": {"machine_id": "cartae"}
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO usage_samples (agent, observed_at, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, source, provider_kind, model)
              VALUES ('agent-opus', ?1, 100000, 20000, 50000, 1000000, 'claude-stream-json', 'claude-cartae', 'claude-opus-5-5'),
@@ -3403,11 +3453,23 @@ mod tests {
         assert_eq!(buckets.len(), 3);
 
         // Conservation stricte : somme des buckets == totals.
-        let sum_tokens: u64 = buckets.iter().map(|b| b["processed_tokens"].as_u64().unwrap()).sum();
-        assert_eq!(sum_tokens, analytics["totals"]["processed_tokens"].as_u64().unwrap());
-        let sum_usd: f64 = buckets.iter().map(|b| b["total_usd"].as_f64().unwrap()).sum();
+        let sum_tokens: u64 = buckets
+            .iter()
+            .map(|b| b["processed_tokens"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            sum_tokens,
+            analytics["totals"]["processed_tokens"].as_u64().unwrap()
+        );
+        let sum_usd: f64 = buckets
+            .iter()
+            .map(|b| b["total_usd"].as_f64().unwrap())
+            .sum();
         let tot_usd = analytics["totals"]["total_usd"].as_f64().unwrap();
-        assert!((sum_usd - tot_usd).abs() < 0.001, "sum={sum_usd} tot={tot_usd}");
+        assert!(
+            (sum_usd - tot_usd).abs() < 0.001,
+            "sum={sum_usd} tot={tot_usd}"
+        );
 
         // GLM est marque priced=false et ses jetons vont dans unpriced_tokens.
         let glm = buckets.iter().find(|b| b["model"] == "glm-5.4").unwrap();
@@ -3416,7 +3478,10 @@ mod tests {
         assert_eq!(analytics["totals"]["unpriced_tokens"], 730_000);
 
         // Opus en service_tier=fast isole son surcout fast_premium_usd et ses economies cache.
-        let opus = buckets.iter().find(|b| b["model"] == "claude-opus-5-5").unwrap();
+        let opus = buckets
+            .iter()
+            .find(|b| b["model"] == "claude-opus-5-5")
+            .unwrap();
         assert_eq!(opus["speed"], "fast");
         assert_eq!(opus["project"], "64.bridget");
         assert_eq!(opus["machine"], "cartae");
@@ -3556,19 +3621,39 @@ mod tests {
         let commits1 = an1["by_commit"].as_array().unwrap();
         assert_eq!(commits1.len(), 2);
         let c_done = commits1.iter().find(|c| c["kind"] == "commit").unwrap();
-        assert_eq!(c_done["commit_sha"], "299c3b404f879577c543a08f4a7d55a290a4af11");
-        assert_eq!(c_done["subject"], "perf(ombres): Compiler les enveloppes en WASM");
+        assert_eq!(
+            c_done["commit_sha"],
+            "299c3b404f879577c543a08f4a7d55a290a4af11"
+        );
+        assert_eq!(
+            c_done["subject"],
+            "perf(ombres): Compiler les enveloppes en WASM"
+        );
         assert_eq!(c_done["roadmap_item"], "LOT-476");
         let c_wip = commits1.iter().find(|c| c["kind"] == "wip").unwrap();
         assert_eq!(c_wip["branch"], "bridget/t-wip");
         assert_eq!(c_wip["task_state"], "working");
-        assert_eq!(an1["attribution_coverage"]["commit_or_wip_tokens"], an1["attribution_coverage"]["total_tokens"]);
-        assert_eq!(an1["attribution_coverage"]["delivery_tokens"], an1["attribution_coverage"]["total_tokens"]);
+        assert_eq!(
+            an1["attribution_coverage"]["commit_or_wip_tokens"],
+            an1["attribution_coverage"]["total_tokens"]
+        );
+        assert_eq!(
+            an1["attribution_coverage"]["delivery_tokens"],
+            an1["attribution_coverage"]["total_tokens"]
+        );
 
         // 2) Simuler la purge 7 jours de `native_delegations` : `usage_attribution` doit tout conserver !
-        conn.execute("DELETE FROM native_delegations WHERE task_id = 't-done'", []).unwrap();
+        conn.execute(
+            "DELETE FROM native_delegations WHERE task_id = 't-done'",
+            [],
+        )
+        .unwrap();
         let an2 = query_usage_analytics(&conn, 1, now).unwrap();
         let commits2 = an2["by_commit"].as_array().unwrap();
-        assert!(commits2.iter().any(|c| c["commit_sha"] == "299c3b404f879577c543a08f4a7d55a290a4af11"));
+        assert!(
+            commits2
+                .iter()
+                .any(|c| c["commit_sha"] == "299c3b404f879577c543a08f4a7d55a290a4af11")
+        );
     }
 }

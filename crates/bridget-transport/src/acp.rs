@@ -1398,11 +1398,7 @@ fn acp_trailing_retriable_error_banner(response: &str) -> Option<String> {
     if fence_count % 2 == 1 {
         return None;
     }
-    let last = trimmed
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())?
-        .trim();
+    let last = trimmed.lines().rev().find(|l| !l.trim().is_empty())?.trim();
     if last.is_empty()
         || last.len() > 240
         || last.ends_with('`')
@@ -1777,7 +1773,10 @@ fn spawn_reader(
                         );
                     }
                     if let Some(id) = value.get("id") {
-                        let _ = write_json(&writer, json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                        let _ = write_json(
+                            &writer,
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        );
                     }
                 }
                 Some(method) if value.get("id").is_some() => {
@@ -2506,12 +2505,10 @@ fn canonical_discovery_bridget_mcp_tool(raw: &str) -> Option<&'static str> {
         .copied()
         .find(|tool| {
             matches_tool(trimmed, tool)
-                || trimmed
-                    .strip_prefix("Run ")
-                    .is_some_and(|rest| {
-                        rest.strip_prefix("mcp_bridget_") == Some(*tool)
-                            || rest.strip_prefix("mcp__bridget__") == Some(*tool)
-                    })
+                || trimmed.strip_prefix("Run ").is_some_and(|rest| {
+                    rest.strip_prefix("mcp_bridget_") == Some(*tool)
+                        || rest.strip_prefix("mcp__bridget__") == Some(*tool)
+                })
                 || trimmed
                     .strip_prefix("MCP: ")
                     .or_else(|| trimmed.strip_prefix("MCP Tool "))
@@ -2526,7 +2523,9 @@ fn canonical_discovery_bridget_mcp_tool(raw: &str) -> Option<&'static str> {
 }
 
 fn is_discovery_allowed_bridget_mcp_tool(value: &Value) -> bool {
-    let kind = value.pointer("/params/toolCall/kind").and_then(Value::as_str);
+    let kind = value
+        .pointer("/params/toolCall/kind")
+        .and_then(Value::as_str);
     if matches!(kind, Some("edit" | "delete" | "write")) {
         return false;
     }
@@ -2609,8 +2608,7 @@ fn path_is_strictly_inside_cwd(raw_path: &str, session_cwd: &Path) -> bool {
         session_cwd.join(trimmed)
     };
     if candidate.symlink_metadata().is_ok() {
-        return std::fs::canonicalize(&candidate)
-            .is_ok_and(|canon| canon.starts_with(&cwd_canon));
+        return std::fs::canonicalize(&candidate).is_ok_and(|canon| canon.starts_with(&cwd_canon));
     }
     let cand_lex = normalize_lexical_path(&candidate);
     if !cand_lex.starts_with(&cwd_lex) && !cand_lex.starts_with(&cwd_canon) {
@@ -2619,8 +2617,7 @@ fn path_is_strictly_inside_cwd(raw_path: &str, session_cwd: &Path) -> bool {
     let mut ancestor = cand_lex.as_path();
     while let Some(parent) = ancestor.parent() {
         if parent.symlink_metadata().is_ok() {
-            return std::fs::canonicalize(parent)
-                .is_ok_and(|canon| canon.starts_with(&cwd_canon));
+            return std::fs::canonicalize(parent).is_ok_and(|canon| canon.starts_with(&cwd_canon));
         }
         ancestor = parent;
     }

@@ -77,7 +77,10 @@ fn is_valid_http_authority(url: &str, allow_query_fragment: bool, max_len: usize
     }
     if !is_https {
         let (host, port_ok) = match authority.split_once(':') {
-            Some((h, port)) => (h, !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
+            Some((h, port)) => (
+                h,
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+            ),
             None => (authority, true),
         };
         if !port_ok || !matches!(host, "127.0.0.1" | "localhost") {
@@ -92,9 +95,7 @@ fn is_allowed_kairn_base_url(url: &str) -> bool {
 }
 
 fn is_valid_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 256
-        && token.bytes().all(|b| b > 0x20 && b != 0x7f)
+    !token.is_empty() && token.len() <= 256 && token.bytes().all(|b| b > 0x20 && b != 0x7f)
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -305,10 +306,7 @@ impl KairnClientConfig {
 
     pub(crate) fn load_opt_in_with_source() -> (Option<Self>, KairnConfigSource) {
         let saved = default_saved_config_path();
-        let env_pair = match (
-            std::env::var("ROADMAP_URL"),
-            std::env::var("ROADMAP_TOKEN"),
-        ) {
+        let env_pair = match (std::env::var("ROADMAP_URL"), std::env::var("ROADMAP_TOKEN")) {
             (Ok(u), Ok(t)) => Some((u, t)),
             _ => None,
         };
@@ -697,6 +695,7 @@ impl KairnTaxonomyCache {
         guard.last_attempt_at = 0;
     }
 
+    #[cfg(test)]
     pub(crate) fn is_configured(&self) -> bool {
         self.inner.lock().recover_poison().config.is_some()
     }
@@ -776,11 +775,7 @@ impl KairnTaxonomyCache {
     }
 }
 
-fn fetch_taxonomy_into(
-    cfg: &KairnClientConfig,
-    inner: &Mutex<TaxonomyInner>,
-    timeout_secs: u64,
-) {
+fn fetch_taxonomy_into(cfg: &KairnClientConfig, inner: &Mutex<TaxonomyInner>, timeout_secs: u64) {
     let now = now_unix();
     {
         let mut guard = inner.lock().recover_poison();
@@ -853,7 +848,10 @@ pub(crate) fn save_and_reload(
 ) -> Result<KairnBridgeStatus, String> {
     let path = default_saved_config_path()
         .ok_or_else(|| "impossible de determiner le chemin de configuration Bridget".to_string())?;
-    let effective_token = match token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+    let effective_token = match token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    {
         Some(t) => t,
         None => {
             let guard = GLOBAL_PRESENCE.lock().recover_poison();
@@ -885,7 +883,9 @@ pub(crate) fn save_config_to_path(
         );
     }
     if !is_valid_token(&trimmed_tok) {
-        return Err("Jeton API Kairn invalide : renseignez un jeton sans espace (ex. rdm_...).".to_string());
+        return Err(
+            "Jeton API Kairn invalide : renseignez un jeton sans espace (ex. rdm_...).".to_string(),
+        );
     }
     let cfg = KairnClientConfig::from_parts(trimmed_url.clone(), trimmed_tok.clone())
         .ok_or_else(|| "Configuration Kairn invalide.".to_string())?;
@@ -1150,13 +1150,38 @@ mod tests {
 
     #[test]
     fn spec323_config_redacts_token_and_validates_url() {
-        assert!(KairnClientConfig::from_parts("javascript:alert(1)".into(), "rdm_123".into()).is_none());
-        assert!(KairnClientConfig::from_parts("http://localhost.evil.com".into(), "rdm_123".into()).is_none());
-        assert!(KairnClientConfig::from_parts("http://127.0.0.1.evil.com".into(), "rdm_123".into()).is_none());
-        assert!(KairnClientConfig::from_parts("http://127.0.0.1:80@evil.com".into(), "rdm_123".into()).is_none());
-        assert!(KairnClientConfig::from_parts("https://user@roadmap.cartae.app".into(), "rdm_123".into()).is_none());
-        assert!(KairnClientConfig::from_parts("https://roadmap.cartae.app?x=1".into(), "rdm_123".into()).is_none());
-        assert!(KairnClientConfig::from_parts("https://roadmap.cartae.app".into(), "".into()).is_none());
+        assert!(
+            KairnClientConfig::from_parts("javascript:alert(1)".into(), "rdm_123".into()).is_none()
+        );
+        assert!(
+            KairnClientConfig::from_parts("http://localhost.evil.com".into(), "rdm_123".into())
+                .is_none()
+        );
+        assert!(
+            KairnClientConfig::from_parts("http://127.0.0.1.evil.com".into(), "rdm_123".into())
+                .is_none()
+        );
+        assert!(
+            KairnClientConfig::from_parts("http://127.0.0.1:80@evil.com".into(), "rdm_123".into())
+                .is_none()
+        );
+        assert!(
+            KairnClientConfig::from_parts(
+                "https://user@roadmap.cartae.app".into(),
+                "rdm_123".into()
+            )
+            .is_none()
+        );
+        assert!(
+            KairnClientConfig::from_parts(
+                "https://roadmap.cartae.app?x=1".into(),
+                "rdm_123".into()
+            )
+            .is_none()
+        );
+        assert!(
+            KairnClientConfig::from_parts("https://roadmap.cartae.app".into(), "".into()).is_none()
+        );
         let cfg = KairnClientConfig::from_parts(
             "https://roadmap.cartae.app/".into(),
             "rdm_super_secret_token".into(),
@@ -1177,7 +1202,8 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(3));
             }
         });
-        let cfg = KairnClientConfig::from_parts(format!("http://{}", addr), "rdm_tok".into()).unwrap();
+        let cfg =
+            KairnClientConfig::from_parts(format!("http://{}", addr), "rdm_tok".into()).unwrap();
         let dispatcher = KairnPresenceDispatcher::spawn(cfg, 60, [60, 120, 300], 1);
         let t0 = std::time::Instant::now();
         for i in 0..80 {
@@ -1276,7 +1302,10 @@ mod tests {
             );
             assert_eq!(items[0].1["state"], "running");
             assert_eq!(items[1].1["state"], "finished");
-            assert!(items[0].1.get("graph").is_none(), "retrocompatibilite v1 sans champ graph");
+            assert!(
+                items[0].1.get("graph").is_none(),
+                "retrocompatibilite v1 sans champ graph"
+            );
             assert!(!items[0].1.to_string().contains("rdm_test_bearer_token"));
         }
 
@@ -1324,8 +1353,8 @@ mod tests {
             }
         });
 
-        let cfg =
-            KairnClientConfig::from_parts(format!("http://{}", addr), "rdm_tax_tok".into()).unwrap();
+        let cfg = KairnClientConfig::from_parts(format!("http://{}", addr), "rdm_tax_tok".into())
+            .unwrap();
         let cache = KairnTaxonomyCache::new(Some(cfg), 900, 0, 2);
         cache.refresh_sync_for_test();
         let snap = cache.snapshot_nonblocking();
@@ -1388,7 +1417,10 @@ mod tests {
         // 3) Deliaison -> disabled:true sans jeton sur disque, bloque le repli.
         unlink_config_at_path(&saved).expect("unlink valide");
         let raw = fs::read_to_string(&saved).unwrap();
-        assert!(!raw.contains("rdm_secret_saved"), "jeton doit disparaitre du disque");
+        assert!(
+            !raw.contains("rdm_secret_saved"),
+            "jeton doit disparaitre du disque"
+        );
         let (cfg2, src2) = KairnClientConfig::load_from_paths(
             Some(&saved),
             Some(("https://env.example".into(), "rdm_env".into())),
@@ -1408,7 +1440,10 @@ mod tests {
             for stream in listener.incoming().flatten() {
                 let mut reply_stream = stream.try_clone().unwrap();
                 let (head, _body) = read_http_request(stream);
-                let resp = if head.to_ascii_lowercase().contains("authorization: bearer rdm_good") {
+                let resp = if head
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rdm_good")
+                {
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"items\":[{},{}]}"
                 } else {
                     "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}"
@@ -1417,14 +1452,17 @@ mod tests {
             }
         });
 
-        let ok_cfg = KairnClientConfig::from_parts(format!("http://{addr}"), "rdm_good".into()).unwrap();
+        let ok_cfg =
+            KairnClientConfig::from_parts(format!("http://{addr}"), "rdm_good".into()).unwrap();
         let ok_res = test_connection_with_config(&ok_cfg, 2);
         assert!(ok_res.ok, "connexion valide attendue : {ok_res:?}");
         assert_eq!(ok_res.http_status, Some(200));
         assert_eq!(ok_res.active_count, Some(2));
         assert!(!ok_res.message.contains("rdm_good"));
 
-        let bad_cfg = KairnClientConfig::from_parts(format!("http://{addr}"), "rdm_bad_secret".into()).unwrap();
+        let bad_cfg =
+            KairnClientConfig::from_parts(format!("http://{addr}"), "rdm_bad_secret".into())
+                .unwrap();
         let bad_res = test_connection_with_config(&bad_cfg, 2);
         assert!(!bad_res.ok);
         assert_eq!(bad_res.http_status, Some(401));
@@ -1444,13 +1482,13 @@ mod tests {
                 if let Ok(json) = serde_json::from_str::<Value>(&body) {
                     rec_clone.lock().unwrap().push(json);
                 }
-                let _ = reply_stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
-                );
+                let _ = reply_stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
             }
         });
 
-        let cfg = KairnClientConfig::from_parts(format!("http://{addr}"), "rdm_v11".into()).unwrap();
+        let cfg =
+            KairnClientConfig::from_parts(format!("http://{addr}"), "rdm_v11".into()).unwrap();
         let dispatcher = KairnPresenceDispatcher::spawn(cfg, 60, [60, 120, 300], 2);
 
         let make_ev = |step1_status: &str| KairnPresenceEvent {
@@ -1481,7 +1519,11 @@ mod tests {
                         } else {
                             "pending".into()
                         },
-                        depends_on: if i == 0 { vec![] } else { vec!["step-0".into()] },
+                        depends_on: if i == 0 {
+                            vec![]
+                        } else {
+                            vec!["step-0".into()]
+                        },
                         phase: Some("producing".into()),
                         iteration: Some(1),
                         max_iterations: Some(3),
@@ -1503,11 +1545,22 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(80));
         let items = received.lock().unwrap();
-        assert_eq!(items.len(), 2, "transition d'etape doit contourner la dedup 60 s");
+        assert_eq!(
+            items.len(),
+            2,
+            "transition d'etape doit contourner la dedup 60 s"
+        );
         let g = &items[0]["graph"];
         assert_eq!(g["title"], "Graphe Bridget");
-        assert_eq!(g["steps"].as_array().unwrap().len(), 16, "borne a 16 etapes");
-        assert_eq!(g["steps"][0]["label"], "step 0", "chemin prive remplace par libelle sur");
+        assert_eq!(
+            g["steps"].as_array().unwrap().len(),
+            16,
+            "borne a 16 etapes"
+        );
+        assert_eq!(
+            g["steps"][0]["label"], "step 0",
+            "chemin prive remplace par libelle sur"
+        );
         assert_eq!(g["steps"][0]["status"], "running");
         assert_eq!(items[1]["graph"]["steps"][0]["status"], "completed");
         assert!(!items[0].to_string().contains("/Users/moi"));

@@ -119,7 +119,10 @@ mod tests {
     fn read_bounded_line_accepts_exact_limit_and_rejects_plus_one() {
         let ok_data = b"abcd\n";
         let mut r = BufReader::new(&ok_data[..]);
-        assert_eq!(read_bounded_line(&mut r, 4).unwrap().as_deref(), Some("abcd"));
+        assert_eq!(
+            read_bounded_line(&mut r, 4).unwrap().as_deref(),
+            Some("abcd")
+        );
         assert_eq!(read_bounded_line(&mut r, 4).unwrap(), None);
 
         let too_big = b"abcde\n";

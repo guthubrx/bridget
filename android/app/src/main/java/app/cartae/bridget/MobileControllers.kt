@@ -28,6 +28,9 @@ object LedgerSearchController {
             .toList()
     }
 
+    fun parseSearchEntries(items: List<Map<String, Any?>>): List<MobileLedgerSearchEntry> =
+        items.map { MobileLedgerSearchEntry.fromMap(it) }
+
     fun parseSearchResponse(response: JSONObject): List<MobileLedgerSearchEntry> {
         val items = response.optJSONArray("items") ?: JSONArray()
         return buildList {
@@ -63,6 +66,9 @@ object OptInAgentActionController {
             put("command_id", commandId)
             if (!reason.isNullOrBlank()) put("reason", reason.trim())
         }
+
+    fun parseAgentSummaries(items: List<Map<String, Any?>>): List<MobileAgentSummary> =
+        items.map { MobileAgentSummary.fromMap(it) }
 
     fun parseAgentDirectory(response: JSONObject): List<MobileAgentSummary> {
         val items = response.optJSONArray("items") ?: JSONArray()

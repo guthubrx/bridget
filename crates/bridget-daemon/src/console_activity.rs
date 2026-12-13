@@ -130,11 +130,13 @@ fn map_delegation_refusal(
     reason: DelegationControlRefusal,
 ) -> (StatusCode, &'static str, &'static str) {
     match reason {
-        DelegationControlRefusal::InvalidRequest | DelegationControlRefusal::UnsupportedVersion => (
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Identifiant ou requête d'annulation invalide.",
-        ),
+        DelegationControlRefusal::InvalidRequest | DelegationControlRefusal::UnsupportedVersion => {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Identifiant ou requête d'annulation invalide.",
+            )
+        }
         DelegationControlRefusal::HumanActorRequired
         | DelegationControlRefusal::NegotiationRequired
         | DelegationControlRefusal::CapabilityNotNegotiated => (
@@ -231,7 +233,7 @@ pub(crate) fn clean_activity_title(raw: &str) -> String {
     for line in trimmed.lines() {
         let l = line
             .trim()
-            .trim_start_matches(|c: char| matches!(c, '#' | '-' | '*' | '>' | '•'))
+            .trim_start_matches(['#', '-', '*', '>', '•'])
             .trim();
         if l.is_empty() || l.chars().all(|c| c == '-' || c == '=' || c == '_') {
             continue;
@@ -279,7 +281,10 @@ pub(crate) fn clean_activity_title(raw: &str) -> String {
                 }
             }
         }
-        if !candidate.is_empty() && !candidate.to_ascii_lowercase().starts_with("tu es ") && !candidate.to_ascii_lowercase().starts_with("you are ") {
+        if !candidate.is_empty()
+            && !candidate.to_ascii_lowercase().starts_with("tu es ")
+            && !candidate.to_ascii_lowercase().starts_with("you are ")
+        {
             break;
         }
         candidate = l.to_string();
@@ -592,8 +597,17 @@ fn build_activity_card(detail: &Value, origin: &str) -> Option<Value> {
                 .collect();
             let focus_step = steps
                 .iter()
-                .find(|s| matches!(s.get("state").and_then(Value::as_str), Some("running" | "launching")))
-                .or_else(|| steps.iter().find(|s| s.get("state").and_then(Value::as_str) == Some("failed")))
+                .find(|s| {
+                    matches!(
+                        s.get("state").and_then(Value::as_str),
+                        Some("running" | "launching")
+                    )
+                })
+                .or_else(|| {
+                    steps
+                        .iter()
+                        .find(|s| s.get("state").and_then(Value::as_str) == Some("failed"))
+                })
                 .or_else(|| steps.last());
             let active_step = focus_step.map(|s| {
                 let conv = s.get("convergence");
@@ -619,7 +633,7 @@ fn build_activity_card(detail: &Value, origin: &str) -> Option<Value> {
             let finished_at = g.get("finished_at").and_then(Value::as_i64);
             let is_active = g.get("is_active").and_then(Value::as_bool).unwrap_or(false);
             let duration_secs = created_at.map(|s| {
-                let end = finished_at.unwrap_or_else(|| if is_active { now_secs } else { s });
+                let end = finished_at.unwrap_or(if is_active { now_secs } else { s });
                 (end - s).max(0)
             });
             let counts = g.get("counts").cloned().unwrap_or_else(|| json!({}));
@@ -654,7 +668,7 @@ fn build_activity_card(detail: &Value, origin: &str) -> Option<Value> {
             let completed_at = t.get("completed_at").and_then(Value::as_i64);
             let is_active = t.get("is_active").and_then(Value::as_bool).unwrap_or(false);
             let duration_secs = created_at.map(|s| {
-                let end = completed_at.unwrap_or_else(|| if is_active { now_secs } else { s });
+                let end = completed_at.unwrap_or(if is_active { now_secs } else { s });
                 (end - s).max(0)
             });
             let usage = t.get("usage");
@@ -765,7 +779,8 @@ pub(crate) fn fetch_daemon_kairn_bridge_status(
     if let Ok(val) = backend.call_native(req)
         && val.get("status").and_then(Value::as_str) == Some("ok")
         && let Some(kb) = val.get("kairn_bridge")
-        && let Ok(parsed) = serde_json::from_value::<crate::kairn_bridge::KairnBridgeStatus>(kb.clone())
+        && let Ok(parsed) =
+            serde_json::from_value::<crate::kairn_bridge::KairnBridgeStatus>(kb.clone())
     {
         return parsed;
     }

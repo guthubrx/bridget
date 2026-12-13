@@ -783,7 +783,8 @@ async fn spec413_incidents_console_routes_require_auth() {
     let dir = std::env::temp_dir().join(format!("bridget-inc-ui-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     let prefs = dir.join("prefs.json");
-    let (port, _token, _state) = spawn_test_server(None, None, prefs, Duration::from_secs(60)).await;
+    let (port, _token, _state) =
+        spawn_test_server(None, None, prefs, Duration::from_secs(60)).await;
 
     let r_get = raw_http(port, "GET", "/api/incidents", &[], None).await;
     assert_eq!(r_get.status, 401);
@@ -961,7 +962,14 @@ async fn spec319_activity_console_routes_auth_cancel_and_xss_guards() {
     ];
 
     // 2) Asset view + GET list / watermark / detail
-    let js_res = raw_http(port, "GET", "/assets/views/activity.js", &[("Cookie", cookie.as_str())], None).await;
+    let js_res = raw_http(
+        port,
+        "GET",
+        "/assets/views/activity.js",
+        &[("Cookie", cookie.as_str())],
+        None,
+    )
+    .await;
     assert_eq!(js_res.status, 200);
     assert!(js_res.body.contains("renderActivityView"));
     assert!(js_res.body.contains("esc("));
@@ -976,11 +984,25 @@ async fn spec319_activity_console_routes_auth_cancel_and_xss_guards() {
     let wm_json: Value = serde_json::from_str(&wm_res.body).unwrap();
     assert_eq!(wm_json["watermark"]["token"], "boot1:7");
 
-    let det_res = raw_http(port, "GET", "/api/activity/detail?kind=graph&id=g-1", &auth_get, None).await;
+    let det_res = raw_http(
+        port,
+        "GET",
+        "/api/activity/detail?kind=graph&id=g-1",
+        &auth_get,
+        None,
+    )
+    .await;
     assert_eq!(det_res.status, 200);
 
     // 3) Validation d'ID invalide -> 400
-    let bad_det = raw_http(port, "GET", "/api/activity/detail?kind=graph&id=../etc", &auth_get, None).await;
+    let bad_det = raw_http(
+        port,
+        "GET",
+        "/api/activity/detail?kind=graph&id=../etc",
+        &auth_get,
+        None,
+    )
+    .await;
     assert_eq!(bad_det.status, 400);
 
     // 4) POST /api/activity/cancel sans Origin / CSRF -> refusé (403)
@@ -1143,7 +1165,7 @@ async fn persistent_session_rehydrates_bookmark_safely_and_rejects_unpaired_or_c
     )
     .await;
     assert_eq!(bookmark.status, 200, "{}", bookmark.body);
-    assert!(bookmark.headers.get("access-control-allow-origin").is_none());
+    assert!(!bookmark.headers.contains_key("access-control-allow-origin"));
     assert_eq!(
         bookmark.headers.get("cache-control").map(String::as_str),
         Some("no-store")
@@ -1223,7 +1245,9 @@ async fn spec405_activity_card_deeplink_and_drawer_mode() {
                     "message": "Préfixe ambigu",
                     "candidates": ["graph-ambig0001", "graph-ambig0002"]
                 })),
-                _ => Ok(json!({ "status": "refused", "code": "graph_not_found", "message": "Introuvable" })),
+                _ => Ok(
+                    json!({ "status": "refused", "code": "graph_not_found", "message": "Introuvable" }),
+                ),
             }
         }
         fn cancel_standalone_task(
@@ -1292,7 +1316,14 @@ async fn spec405_activity_card_deeplink_and_drawer_mode() {
         ("Cookie", cookie.as_str()),
         ("X-Bridget-Token", state.client_token_ref()),
     ];
-    let card_res = raw_http(port, "GET", "/api/activity/card?ref=graph-389dcd07", &auth_get, None).await;
+    let card_res = raw_http(
+        port,
+        "GET",
+        "/api/activity/card?ref=graph-389dcd07",
+        &auth_get,
+        None,
+    )
+    .await;
     assert_eq!(card_res.status, 200, "{}", card_res.body);
     let card: Value = serde_json::from_str(&card_res.body).unwrap();
     assert_eq!(card["kind"], "graph");
@@ -1304,15 +1335,26 @@ async fn spec405_activity_card_deeplink_and_drawer_mode() {
     assert_eq!(card["active_step"]["last_gate_passed"], true);
     assert_eq!(
         card["console_url"],
-        format!("http://127.0.0.1:{port}/?view=activity&graph=graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa")
+        format!(
+            "http://127.0.0.1:{port}/?view=activity&graph=graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa"
+        )
     );
     assert_eq!(
         card["drawer_url"],
-        format!("http://127.0.0.1:{port}/?view=activity&graph=graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa&embed=drawer")
+        format!(
+            "http://127.0.0.1:{port}/?view=activity&graph=graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa&embed=drawer"
+        )
     );
 
     // 4) Préfixe ambigu -> 409 Conflict.
-    let ambig = raw_http(port, "GET", "/api/activity/card?ref=graph-ambig000", &auth_get, None).await;
+    let ambig = raw_http(
+        port,
+        "GET",
+        "/api/activity/card?ref=graph-ambig000",
+        &auth_get,
+        None,
+    )
+    .await;
     assert_eq!(ambig.status, 409, "{}", ambig.body);
     assert!(ambig.body.contains("ambiguous_prefix"));
 
@@ -1345,9 +1387,18 @@ async fn spec322_console_routes_require_auth_and_ui_exposes_controls() {
     let dir = std::env::temp_dir().join(format!("bridget-c322-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     let prefs = dir.join("ui-prefs.json");
-    let state = new_console_state(0, "tok322".into(), None, None, prefs, Duration::from_secs(60));
+    let state = new_console_state(
+        0,
+        "tok322".into(),
+        None,
+        None,
+        prefs,
+        Duration::from_secs(60),
+    );
     let app = build_console_router(state.clone());
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -1364,15 +1415,31 @@ async fn spec322_console_routes_require_auth_and_ui_exposes_controls() {
 
     for (path, body) in [
         ("/api/machines/preflight", r#"{"ssh_target":"vps"}"#),
-        ("/api/machines/add/preview", r#"{"machine_id":"vps","mode":"dedicated"}"#),
-        ("/api/machines/add/apply", r#"{"machine_id":"vps","mode":"dedicated"}"#),
+        (
+            "/api/machines/add/preview",
+            r#"{"machine_id":"vps","mode":"dedicated"}"#,
+        ),
+        (
+            "/api/machines/add/apply",
+            r#"{"machine_id":"vps","mode":"dedicated"}"#,
+        ),
         ("/api/machines/install-worker", r#"{"machine_id":"vps"}"#),
-        ("/api/machines/vault", r#"{"machine_id":"vps","action":"status"}"#),
+        (
+            "/api/machines/vault",
+            r#"{"machine_id":"vps","action":"status"}"#,
+        ),
         ("/api/registry/reload", r#"{}"#),
         ("/api/maintenance/config", r#"{"enabled":true}"#),
         ("/api/maintenance/run", r#"{}"#),
     ] {
-        let res = raw_http(port, "POST", path, &[("Content-Type", "application/json")], Some(body)).await;
+        let res = raw_http(
+            port,
+            "POST",
+            path,
+            &[("Content-Type", "application/json")],
+            Some(body),
+        )
+        .await;
         assert!(
             res.status == 401 || res.status == 403,
             "route {path} doit exiger l'authentification privée (reçu {})",
@@ -1457,22 +1524,33 @@ async fn spec412_modele_b_backend_features_and_routes() {
     let prefs = dir.join("ui-prefs.json");
     let reg = dir.join("agents.json");
     write_private_registry(&reg, false);
-    let (port, launch_token, _) = spawn_test_server(
-        Some(reg.clone()),
-        Some(reg),
-        prefs.clone(),
-        SESSION_TTL,
-    )
-    .await;
+    let (port, launch_token, _) =
+        spawn_test_server(Some(reg.clone()), Some(reg), prefs.clone(), SESSION_TTL).await;
 
     for (method, path, body) in [
         ("GET", "/api/actions/snooze", None),
-        ("POST", "/api/actions/snooze", Some(r#"{"key":"k1","hours":24}"#)),
-        ("POST", "/api/usage/headroom-policy", Some(r#"{"allow_background_on_surplus":true}"#)),
-        ("POST", "/api/usage/steer-notify", Some(r#"{"dry_run":true}"#)),
+        (
+            "POST",
+            "/api/actions/snooze",
+            Some(r#"{"key":"k1","hours":24}"#),
+        ),
+        (
+            "POST",
+            "/api/usage/headroom-policy",
+            Some(r#"{"allow_background_on_surplus":true}"#),
+        ),
+        (
+            "POST",
+            "/api/usage/steer-notify",
+            Some(r#"{"dry_run":true}"#),
+        ),
     ] {
         let r = raw_http(port, method, path, &[], body).await;
-        assert!(r.status == 401 || r.status == 403, "{method} {path} -> {}", r.status);
+        assert!(
+            r.status == 401 || r.status == 403,
+            "{method} {path} -> {}",
+            r.status
+        );
     }
 
     let (cookie, token) = bootstrap_session(port, &launch_token).await;
@@ -1487,24 +1565,52 @@ async fn spec412_modele_b_backend_features_and_routes() {
         ("x-bridget-token", token.as_str()),
     ];
 
-    let lang_res = raw_http(port, "POST", "/api/ui-prefs", &auth_post, Some(r#"{"lang":"en"}"#)).await;
+    let lang_res = raw_http(
+        port,
+        "POST",
+        "/api/ui-prefs",
+        &auth_post,
+        Some(r#"{"lang":"en"}"#),
+    )
+    .await;
     assert_eq!(lang_res.status, 200, "{}", lang_res.body);
     assert!(lang_res.body.contains(r#""lang":"en""#));
     let html_res = raw_http(port, "GET", "/", &[("Cookie", cookie.as_str())], None).await;
     assert_eq!(html_res.status, 200);
     assert!(html_res.body.contains(r#"lang="en""#));
 
-    let snz = raw_http(port, "POST", "/api/actions/snooze", &auth_post, Some(r#"{"key":"alert-kc-m1","hours":24}"#)).await;
+    let snz = raw_http(
+        port,
+        "POST",
+        "/api/actions/snooze",
+        &auth_post,
+        Some(r#"{"key":"alert-kc-m1","hours":24}"#),
+    )
+    .await;
     assert_eq!(snz.status, 200, "{}", snz.body);
     let snz_get = raw_http(port, "GET", "/api/actions/snooze", &auth_get, None).await;
     assert_eq!(snz_get.status, 200);
     assert!(snz_get.body.contains("alert-kc-m1"));
-    let snz_clr = raw_http(port, "POST", "/api/actions/snooze", &auth_post, Some(r#"{"key":"alert-kc-m1","hours":0}"#)).await;
+    let snz_clr = raw_http(
+        port,
+        "POST",
+        "/api/actions/snooze",
+        &auth_post,
+        Some(r#"{"key":"alert-kc-m1","hours":0}"#),
+    )
+    .await;
     assert_eq!(snz_clr.status, 200);
     let snz_get2 = raw_http(port, "GET", "/api/actions/snooze", &auth_get, None).await;
     assert!(!snz_get2.body.contains("alert-kc-m1"));
 
-    let dry = raw_http(port, "POST", "/api/usage/steer-notify", &auth_post, Some(r#"{"dry_run":true}"#)).await;
+    let dry = raw_http(
+        port,
+        "POST",
+        "/api/usage/steer-notify",
+        &auth_post,
+        Some(r#"{"dry_run":true}"#),
+    )
+    .await;
     assert_eq!(dry.status, 200, "{}", dry.body);
     assert!(dry.body.contains(r#""status":"dry_run""#));
 
@@ -1513,7 +1619,11 @@ async fn spec412_modele_b_backend_features_and_routes() {
     assert!(lay_unauth.status == 401 || lay_unauth.status == 403);
     let lay_empty = raw_http(port, "GET", "/api/machines/layout", &auth_get, None).await;
     assert_eq!(lay_empty.status, 200);
-    assert!(lay_empty.body.contains(r#""positions":{}"#), "{}", lay_empty.body);
+    assert!(
+        lay_empty.body.contains(r#""positions":{}"#),
+        "{}",
+        lay_empty.body
+    );
     let lay_save = raw_http(
         port,
         "POST",
@@ -1525,10 +1635,26 @@ async fn spec412_modele_b_backend_features_and_routes() {
     assert_eq!(lay_save.status, 200, "{}", lay_save.body);
     let lay_read = raw_http(port, "GET", "/api/machines/layout", &auth_get, None).await;
     assert_eq!(lay_read.status, 200);
-    assert!(lay_read.body.contains(r#""preset":"horizontal""#), "{}", lay_read.body);
-    assert!(lay_read.body.contains(r#""canvas_height":540"#), "{}", lay_read.body);
-    assert!(lay_read.body.contains(r#""zoom":1.25"#), "{}", lay_read.body);
-    assert!(lay_read.body.contains(r#""cartae":{"x":-115.0,"y":-37.0}"#), "{}", lay_read.body);
+    assert!(
+        lay_read.body.contains(r#""preset":"horizontal""#),
+        "{}",
+        lay_read.body
+    );
+    assert!(
+        lay_read.body.contains(r#""canvas_height":540"#),
+        "{}",
+        lay_read.body
+    );
+    assert!(
+        lay_read.body.contains(r#""zoom":1.25"#),
+        "{}",
+        lay_read.body
+    );
+    assert!(
+        lay_read.body.contains(r#""cartae":{"x":-115.0,"y":-37.0}"#),
+        "{}",
+        lay_read.body
+    );
     let lay_bad = raw_http(
         port,
         "POST",
@@ -1548,7 +1674,11 @@ async fn spec412_modele_b_backend_features_and_routes() {
     .await;
     assert_eq!(lay_reset.status, 200);
     let lay_after = raw_http(port, "GET", "/api/machines/layout", &auth_get, None).await;
-    assert!(lay_after.body.contains(r#""positions":{}"#), "{}", lay_after.body);
+    assert!(
+        lay_after.body.contains(r#""positions":{}"#),
+        "{}",
+        lay_after.body
+    );
 
     // 5) Pré-vol SSH sans utilisateur refusé explicitement (jamais de fallback silencieux sur "moi").
     let pf_no_user = raw_http(
@@ -1560,7 +1690,11 @@ async fn spec412_modele_b_backend_features_and_routes() {
     )
     .await;
     assert_eq!(pf_no_user.status, 400, "{}", pf_no_user.body);
-    assert!(pf_no_user.body.contains("ssh_user_required"), "{}", pf_no_user.body);
+    assert!(
+        pf_no_user.body.contains("ssh_user_required"),
+        "{}",
+        pf_no_user.body
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1571,26 +1705,27 @@ async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
     let prefs = dir.join("ui-prefs.json");
     let reg = dir.join("agents.json");
     write_private_registry(&reg, false);
-    let (port, launch_token, _) = spawn_test_server(
-        Some(reg.clone()),
-        Some(reg),
-        prefs,
-        SESSION_TTL,
-    )
-    .await;
+    let (port, launch_token, _) =
+        spawn_test_server(Some(reg.clone()), Some(reg), prefs, SESSION_TTL).await;
     let (cookie, token) = bootstrap_session(port, &launch_token).await;
     let status = raw_http(
         port,
         "GET",
         "/api/status",
-        &[("Cookie", cookie.as_str()), ("x-bridget-token", token.as_str())],
+        &[
+            ("Cookie", cookie.as_str()),
+            ("x-bridget-token", token.as_str()),
+        ],
         None,
     )
     .await;
     assert_eq!(status.status, 200, "{}", status.body);
     let parsed: serde_json::Value = serde_json::from_str(&status.body).expect("JSON /api/status");
     assert!(
-        parsed.get("kairn_configured").and_then(|v| v.as_bool()).is_some(),
+        parsed
+            .get("kairn_configured")
+            .and_then(|v| v.as_bool())
+            .is_some(),
         "champ kairn_configured manquant : {}",
         status.body
     );
@@ -1604,7 +1739,10 @@ async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
         status.body
     );
     assert!(
-        parsed.pointer("/kairn_bridge/presence_state").and_then(|v| v.as_str()).is_some(),
+        parsed
+            .pointer("/kairn_bridge/presence_state")
+            .and_then(|v| v.as_str())
+            .is_some(),
         "kairn_bridge manquant dans /api/status : {}",
         status.body
     );
@@ -1620,12 +1758,16 @@ async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
         port,
         "GET",
         "/api/kairn/costs?window_days=30",
-        &[("Cookie", cookie.as_str()), ("x-bridget-token", token.as_str())],
+        &[
+            ("Cookie", cookie.as_str()),
+            ("x-bridget-token", token.as_str()),
+        ],
         None,
     )
     .await;
     assert_eq!(costs.status, 200, "{}", costs.body);
-    let costs_json: serde_json::Value = serde_json::from_str(&costs.body).expect("JSON /api/kairn/costs");
+    let costs_json: serde_json::Value =
+        serde_json::from_str(&costs.body).expect("JSON /api/kairn/costs");
     assert_eq!(costs_json["window_days"], 30);
     assert!(costs_json["items"].is_array());
     assert!(costs_json.pointer("/bridge/presence_state").is_some());
@@ -1636,21 +1778,46 @@ async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
         port,
         "GET",
         "/api/settings",
-        &[("Cookie", cookie.as_str()), ("x-bridget-token", token.as_str())],
+        &[
+            ("Cookie", cookie.as_str()),
+            ("x-bridget-token", token.as_str()),
+        ],
         None,
     )
     .await;
     assert_eq!(settings.status, 200, "{}", settings.body);
-    let settings_json: serde_json::Value = serde_json::from_str(&settings.body).expect("JSON /api/settings");
-    assert!(settings_json.pointer("/kairn_bridge/presence_state").is_some());
-    assert!(settings_json.pointer("/kairn_bridge/config_source").is_some());
-    assert!(settings_json.pointer("/kairn_bridge/has_saved_token").is_some());
-    assert!(!settings.body.contains("rdm_"), "aucun jeton ne doit fuiter");
+    let settings_json: serde_json::Value =
+        serde_json::from_str(&settings.body).expect("JSON /api/settings");
+    assert!(
+        settings_json
+            .pointer("/kairn_bridge/presence_state")
+            .is_some()
+    );
+    assert!(
+        settings_json
+            .pointer("/kairn_bridge/config_source")
+            .is_some()
+    );
+    assert!(
+        settings_json
+            .pointer("/kairn_bridge/has_saved_token")
+            .is_some()
+    );
+    assert!(
+        !settings.body.contains("rdm_"),
+        "aucun jeton ne doit fuiter"
+    );
 
     // Spec 324 Lot 4 : routes POST /api/settings/kairn* exigent auth + CSRF et actifs UI presents.
     for (path, body) in [
-        ("/api/settings/kairn", r#"{"base_url":"https://roadmap.cartae.app","token":"rdm_x"}"#),
-        ("/api/settings/kairn/test", r#"{"base_url":"https://roadmap.cartae.app"}"#),
+        (
+            "/api/settings/kairn",
+            r#"{"base_url":"https://roadmap.cartae.app","token":"rdm_x"}"#,
+        ),
+        (
+            "/api/settings/kairn/test",
+            r#"{"base_url":"https://roadmap.cartae.app"}"#,
+        ),
         ("/api/settings/kairn/unlink", r#"{}"#),
     ] {
         let unauth = raw_http(port, "POST", path, &[], Some(body)).await;
@@ -1669,18 +1836,29 @@ async fn spec323_api_status_exposes_kairn_configured_and_taxonomy() {
     assert!(VIEW_SETTINGS_JS.contains("kairnUnlinkBtn"));
 
     // Spec 325 : /api/usage/analytics exige auth et renvoie 200 JSON.
-    let an_unauth = raw_http(port, "GET", "/api/usage/analytics?window_days=30", &[], None).await;
+    let an_unauth = raw_http(
+        port,
+        "GET",
+        "/api/usage/analytics?window_days=30",
+        &[],
+        None,
+    )
+    .await;
     assert!(an_unauth.status == 401 || an_unauth.status == 403);
     let an = raw_http(
         port,
         "GET",
         "/api/usage/analytics?window_days=30",
-        &[("Cookie", cookie.as_str()), ("x-bridget-token", token.as_str())],
+        &[
+            ("Cookie", cookie.as_str()),
+            ("x-bridget-token", token.as_str()),
+        ],
         None,
     )
     .await;
     assert_eq!(an.status, 200, "{}", an.body);
-    let an_json: serde_json::Value = serde_json::from_str(&an.body).expect("JSON /api/usage/analytics");
+    let an_json: serde_json::Value =
+        serde_json::from_str(&an.body).expect("JSON /api/usage/analytics");
     assert_eq!(an_json["window_days"], 30);
     assert!(an_json["by_roadmap_item"].is_array());
     let _ = fs::remove_dir_all(&dir);
@@ -1724,7 +1902,10 @@ async fn spec450_trusted_sso_origin_rehydrates_session_and_rejects_unauthenticat
         None,
     )
     .await;
-    assert_eq!(spoof.status, 401, "sans trusted_sso_origin, SSO doit etre refuse");
+    assert_eq!(
+        spoof.status, 401,
+        "sans trusted_sso_origin, SSO doit etre refuse"
+    );
 
     // 2) Avec --trusted-sso-origin https://bridget.cartae.app, un client SSO authentifie
     //    recupere son client_token et peut executer une mutation avec Origin=https://bridget.cartae.app.
@@ -1902,7 +2083,10 @@ async fn spec326_instance_settings_and_introspection_routes_require_auth_and_rou
     assert_eq!(g0.status, 200, "{}", g0.body);
     let j0: Value = serde_json::from_str(&g0.body).unwrap();
     assert_eq!(j0["exists_on_disk"], false);
-    assert_eq!(j0["resolved_global"]["effective"]["default_resume_on_limit"], false);
+    assert_eq!(
+        j0["resolved_global"]["effective"]["default_resume_on_limit"],
+        false
+    );
 
     // 4. Sauvegarde identite visuelle + surcharge projet parix + reset cle individuelle.
     let p_app = raw_http(
@@ -1989,7 +2173,14 @@ async fn spec326_instance_settings_and_introspection_routes_require_auth_and_rou
     let i_json: Value = serde_json::from_str(&i_get.body).unwrap();
     assert_eq!(i_json["suggestions"].as_array().unwrap().len(), 0);
 
-    let i_run = raw_http(port, "POST", "/api/introspection/run", &auth_post, Some("{}")).await;
+    let i_run = raw_http(
+        port,
+        "POST",
+        "/api/introspection/run",
+        &auth_post,
+        Some("{}"),
+    )
+    .await;
     assert_eq!(i_run.status, 200, "{}", i_run.body);
 
     let _ = fs::remove_dir_all(&dir);
@@ -2041,8 +2232,7 @@ fn spec327_console_assets_enforce_grammaire_kit_v011_strict_csp_and_zero_dashes(
     }
 
     // Le bundle IIFE vendor contient le message litteral de diagnostic GK-CSP-001 sans injecter de style.
-    let kit_js_sanitized =
-        GRAMMAIRE_KIT_JS.replace("Attribut HTML style=\"...\" détecté", "");
+    let kit_js_sanitized = GRAMMAIRE_KIT_JS.replace("Attribut HTML style=\"...\" détecté", "");
     assert!(
         !kit_js_sanitized.contains("style=\""),
         "grammaire-kit.iife.js ne doit injecter aucun attribut style inline"
@@ -2132,9 +2322,16 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     assert!(INDEX_HTML.contains("id=\"reportIncidentBtn\""));
     assert!(INDEX_HTML.contains("data-view=\"incidents\""));
     // 1.5.0 : pastille ronde, boite Outlook et vue de reglages pure montees par app.js.
-    for api in ["creerPastilleIncident", "creerBoiteIncidents", "creerSectionReglagesIncidents"] {
+    for api in [
+        "creerPastilleIncident",
+        "creerBoiteIncidents",
+        "creerSectionReglagesIncidents",
+    ] {
         assert!(INCIDENT_KIT_JS.contains(api), "vendor sans {api}");
-        assert!(APP_JS.contains(&format!("ik.{api}")), "app.js ne monte pas {api}");
+        assert!(
+            APP_JS.contains(&format!("ik.{api}")),
+            "app.js ne monte pas {api}"
+        );
     }
     assert!(APP_JS.contains("modeReglagesUniquement: true"));
     assert!(!APP_JS.contains("creerSectionIncidents("));
@@ -2142,7 +2339,10 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     assert!(!INCIDENT_KIT_JS.contains(".style.") && !INCIDENT_KIT_JS.contains("style=\""));
     assert!(!INDEX_HTML.contains("style=\""));
     for src in [INCIDENT_KIT_JS, INCIDENT_KIT_CSS, APP_JS, INDEX_HTML] {
-        assert!(!src.contains('\u{2014}') && !src.contains('\u{2013}'), "tiret cadratin ou demi-cadratin");
+        assert!(
+            !src.contains('\u{2014}') && !src.contains('\u{2013}'),
+            "tiret cadratin ou demi-cadratin"
+        );
     }
     for path in ["/vendor/incident-kit.css", "/vendor/incident-kit.iife.js"] {
         let resp = raw_http(port, "GET", path, &host_only, None).await;
@@ -2156,7 +2356,14 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     }
 
     // 2. Session authentifiee console.
-    let auth_resp = raw_http(port, "GET", &format!("/?token={launch_token}"), &host_only, None).await;
+    let auth_resp = raw_http(
+        port,
+        "GET",
+        &format!("/?token={launch_token}"),
+        &host_only,
+        None,
+    )
+    .await;
     assert_eq!(auth_resp.status, 303);
     let set_cookie = auth_resp
         .headers
@@ -2201,7 +2408,14 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
         "capturePngDataUrl": png_data_url,
     }))
     .unwrap();
-    let created = raw_http(port, "POST", "/api/incidents", &auth_headers, Some(&create_body)).await;
+    let created = raw_http(
+        port,
+        "POST",
+        "/api/incidents",
+        &auth_headers,
+        Some(&create_body),
+    )
+    .await;
     assert_eq!(created.status, 201, "{}", created.body);
     let created_json: Value = serde_json::from_str(&created.body).unwrap();
     let inc_id = created_json["incident"]["id"].as_str().unwrap().to_string();
@@ -2222,11 +2436,21 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
             .contains("supersecret123")
     );
     let state_raw = fs::read_to_string(state.incidents_store_dir().join("state.json")).unwrap();
-    assert!(!state_raw.contains("data:image/png"), "zero Base64 dans state.json");
+    assert!(
+        !state_raw.contains("data:image/png"),
+        "zero Base64 dans state.json"
+    );
     assert!(!state_raw.contains("supersecret123"));
 
     // 4. Liste support, reponse, statut, reglages publics (jeton jamais expose).
-    let listed = raw_http(port, "GET", "/api/incidents?source=support", &auth_headers, None).await;
+    let listed = raw_http(
+        port,
+        "GET",
+        "/api/incidents?source=support",
+        &auth_headers,
+        None,
+    )
+    .await;
     assert_eq!(listed.status, 200);
     let listed_json: Value = serde_json::from_str(&listed.body).unwrap();
     assert_eq!(listed_json["tickets"].as_array().unwrap().len(), 1);
@@ -2255,7 +2479,14 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     assert_eq!(reg_json["reglages"]["pontKairnJetonConfigure"], true);
 
     // 5. Routes entrantes Kairn (ping, relais image sandbox CSP, brouillon idempotent) protegees par Bearer SHA-256.
-    let unauth_ping = raw_http(port, "GET", "/api/incidents/pont-kairn/ping", &host_only, None).await;
+    let unauth_ping = raw_http(
+        port,
+        "GET",
+        "/api/incidents/pont-kairn/ping",
+        &host_only,
+        None,
+    )
+    .await;
     assert_eq!(unauth_ping.status, 401);
 
     let incoming_token = "ik_srv_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -2263,8 +2494,9 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
         &fs::read_to_string(state.incidents_store_dir().join("state.json")).unwrap(),
     )
     .unwrap();
-    state_doc["reglages"]["pontKairnJetonEntrantHash"] =
-        json!(crate::console_incidents::hacher_jeton_entrant(incoming_token));
+    state_doc["reglages"]["pontKairnJetonEntrantHash"] = json!(
+        crate::console_incidents::hacher_jeton_entrant(incoming_token)
+    );
     fs::write(
         state.incidents_store_dir().join("state.json"),
         serde_json::to_vec_pretty(&state_doc).unwrap(),
@@ -2272,12 +2504,25 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     .unwrap();
 
     let bearer_val = format!("Bearer {incoming_token}");
-    let kairn_headers = [("Host", host_val.as_str()), ("Authorization", bearer_val.as_str())];
+    let kairn_headers = [
+        ("Host", host_val.as_str()),
+        ("Authorization", bearer_val.as_str()),
+    ];
 
-    let ping = raw_http(port, "GET", "/api/incidents/pont-kairn/ping", &kairn_headers, None).await;
+    let ping = raw_http(
+        port,
+        "GET",
+        "/api/incidents/pont-kairn/ping",
+        &kairn_headers,
+        None,
+    )
+    .await;
     assert_eq!(ping.status, 200, "{}", ping.body);
     let ping_json: Value = serde_json::from_str(&ping.body).unwrap();
-    assert_eq!(ping_json, json!({"ok": true, "app": "bridget", "version": "1.5.0"}));
+    assert_eq!(
+        ping_json,
+        json!({"ok": true, "app": "bridget", "version": "1.5.0"})
+    );
 
     let relay = raw_http(
         port,
@@ -2293,7 +2538,10 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
         Some("image/png")
     );
     assert_eq!(
-        relay.headers.get("content-security-policy").map(String::as_str),
+        relay
+            .headers
+            .get("content-security-policy")
+            .map(String::as_str),
         Some("sandbox; default-src 'none'")
     );
 
@@ -2352,7 +2600,14 @@ async fn spec510_incident_kit_130_routes_csp_bearer_and_drafts() {
     )
     .await;
     assert_eq!(disc.status, 200);
-    let ping_after = raw_http(port, "GET", "/api/incidents/pont-kairn/ping", &kairn_headers, None).await;
+    let ping_after = raw_http(
+        port,
+        "GET",
+        "/api/incidents/pont-kairn/ping",
+        &kairn_headers,
+        None,
+    )
+    .await;
     assert_eq!(ping_after.status, 401);
 
     let _ = fs::remove_dir_all(&dir);
@@ -2418,7 +2673,14 @@ async fn spec512_efficiency_cockpit_routes_steps_and_simulator() {
     let origin_val = format!("http://127.0.0.1:{port}");
     let host_only = [("Host", host_val.as_str())];
 
-    let auth_resp = raw_http(port, "GET", &format!("/?token={launch_token}"), &host_only, None).await;
+    let auth_resp = raw_http(
+        port,
+        "GET",
+        &format!("/?token={launch_token}"),
+        &host_only,
+        None,
+    )
+    .await;
     assert_eq!(auth_resp.status, 303);
     let set_cookie = auth_resp
         .headers
@@ -2446,7 +2708,14 @@ async fn spec512_efficiency_cockpit_routes_steps_and_simulator() {
         ("x-bridget-token", client_token.as_str()),
     ];
 
-    let asset = raw_http(port, "GET", "/assets/views/efficiency_cockpit.js", &host_only, None).await;
+    let asset = raw_http(
+        port,
+        "GET",
+        "/assets/views/efficiency_cockpit.js",
+        &host_only,
+        None,
+    )
+    .await;
     assert_eq!(asset.status, 200);
     assert!(asset.body.contains("renderEfficiencyCockpitPanel"));
 
@@ -2455,7 +2724,14 @@ async fn spec512_efficiency_cockpit_routes_steps_and_simulator() {
         ("window_days=7&step=day&tz_offset_min=60", "day"),
         ("window_days=30&step=month&tz_offset_min=60", "month"),
     ] {
-        let resp = raw_http(port, "GET", &format!("/api/usage/efficiency?{qs}"), &auth_headers, None).await;
+        let resp = raw_http(
+            port,
+            "GET",
+            &format!("/api/usage/efficiency?{qs}"),
+            &auth_headers,
+            None,
+        )
+        .await;
         assert_eq!(resp.status, 200, "{}", resp.body);
         let j: Value = serde_json::from_str(&resp.body).unwrap();
         assert_eq!(j["step"], expected_step);
@@ -2493,23 +2769,39 @@ fn lot3_sso_guard_enforces_optional_proxy_secret_and_allowlist() {
     .with_trusted_sso_origin("https://bridget.cartae.app");
 
     let mut headers = HeaderMap::new();
-    headers.insert("x-authenticated-user", HeaderValue::from_static("moi@cartae.app"));
+    headers.insert(
+        "x-authenticated-user",
+        HeaderValue::from_static("moi@cartae.app"),
+    );
     headers.insert("x-authenticated-sub", HeaderValue::from_static("sub-1"));
 
     assert!(is_sso_authenticated(&headers, &base));
 
-    let guarded = base
-        .clone()
-        .with_sso_guard(Some("proxy-secret-42".into()), vec!["moi@cartae.app".into()]);
+    let guarded = base.clone().with_sso_guard(
+        Some("proxy-secret-42".into()),
+        vec!["moi@cartae.app".into()],
+    );
     assert!(!is_sso_authenticated(&headers, &guarded));
 
-    headers.insert("x-bridget-sso-secret", HeaderValue::from_static("wrong-secret"));
+    headers.insert(
+        "x-bridget-sso-secret",
+        HeaderValue::from_static("wrong-secret"),
+    );
     assert!(!is_sso_authenticated(&headers, &guarded));
 
-    headers.insert("x-bridget-sso-secret", HeaderValue::from_static("proxy-secret-42"));
+    headers.insert(
+        "x-bridget-sso-secret",
+        HeaderValue::from_static("proxy-secret-42"),
+    );
     assert!(is_sso_authenticated(&headers, &guarded));
 
-    headers.insert("x-authenticated-user", HeaderValue::from_static("intrus@example.com"));
-    headers.insert("x-authenticated-sub", HeaderValue::from_static("sub-intrus"));
+    headers.insert(
+        "x-authenticated-user",
+        HeaderValue::from_static("intrus@example.com"),
+    );
+    headers.insert(
+        "x-authenticated-sub",
+        HeaderValue::from_static("sub-intrus"),
+    );
     assert!(!is_sso_authenticated(&headers, &guarded));
 }

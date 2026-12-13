@@ -380,8 +380,10 @@ fn spec607_watch_missions_double_detente_stale_autocancel_and_paths() {
 
     // Validation : watch vide refuse ; watch + probe ensemble refuse ; path avec '..' refuse.
     assert!(validate_wake_watch(&WakeWatchSpec::default()).is_err());
-    let mut bad_path = WakeWatchSpec::default();
-    bad_path.paths = vec!["/tmp/../etc/passwd".into()];
+    let bad_path = WakeWatchSpec {
+        paths: vec!["/tmp/../etc/passwd".into()],
+        ..Default::default()
+    };
     assert!(validate_wake_watch(&bad_path).is_err());
 
     let watch = WakeWatchSpec {
@@ -551,7 +553,12 @@ fn spec607_watch_missions_double_detente_stale_autocancel_and_paths() {
     ])
     .unwrap();
     assert_eq!(stats.len(), 3);
-    assert!(stats[0].exists && stats[0].is_dir && stats[0].entry_count == 1 && stats[0].total_bytes == 11);
+    assert!(
+        stats[0].exists
+            && stats[0].is_dir
+            && stats[0].entry_count == 1
+            && stats[0].total_bytes == 11
+    );
     assert!(stats[1].exists && !stats[1].is_dir && stats[1].total_bytes == 11);
     assert!(!stats[2].exists);
     std::fs::remove_dir_all(tmp_dir).unwrap();

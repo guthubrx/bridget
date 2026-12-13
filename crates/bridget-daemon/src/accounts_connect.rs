@@ -55,7 +55,11 @@ pub(crate) fn local_core_dir() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        return Some(PathBuf::from(home.trim()).join(".cache").join("bridget-core"));
+        return Some(
+            PathBuf::from(home.trim())
+                .join(".cache")
+                .join("bridget-core"),
+        );
     }
     None
 }
@@ -84,7 +88,10 @@ fn query_live_daemon_identity() -> Option<(String, Option<PathBuf>)> {
         Instant::now() + Duration::from_millis(1200),
     )
     .ok()?;
-    match conn.exchange(&WrapperToDaemon::DaemonIdentityRequest).ok()? {
+    match conn
+        .exchange(&WrapperToDaemon::DaemonIdentityRequest)
+        .ok()?
+    {
         DaemonToWrapper::DaemonIdentityReport { host, db_path, .. }
             if bridget_core::host_is_attested(&host) && valid_machine_id(&host) =>
         {
@@ -160,6 +167,7 @@ fn resolve_federation_master_from_parts(
 /// 1) variable `BRIDGET_MASTER_HOST` (et `BRIDGET_MASTER_CORE_DIR` optionnelle),
 /// 2) identité attestée du daemon connecté sur `bridget.sock` (`DaemonIdentityReport`),
 /// 3) détection locale si `bridget.db` + `agents.json` sont présents sur cette machine.
+///
 /// Retourne `None` en mode autonome hors fédération.
 pub(crate) fn resolve_federation_master() -> Option<FederationMaster> {
     const CACHE_TTL_SECS: u64 = 15;
@@ -168,9 +176,7 @@ pub(crate) fn resolve_federation_master() -> Option<FederationMaster> {
     if cfg!(test) {
         let env_master = std::env::var("BRIDGET_MASTER_HOST").ok();
         let env_core = std::env::var("BRIDGET_MASTER_CORE_DIR").ok();
-        if env_master.is_none() {
-            return None;
-        }
+        env_master.as_ref()?;
         let local_machine = local_machine_name();
         return resolve_federation_master_from_parts(
             &local_machine,
@@ -506,8 +512,13 @@ fn load_master_registry_into_fleet(
             }
         }
     }
-    let targets =
-        extract_connections_from_registry(master_raw, master_path, master_host, local_machine, None);
+    let targets = extract_connections_from_registry(
+        master_raw,
+        master_path,
+        master_host,
+        local_machine,
+        None,
+    );
     for t in &targets {
         known_machines.insert(t.machine_id.clone());
     }
@@ -2061,7 +2072,10 @@ mod tests {
             is_local: false,
         };
         assert_eq!(exposed_engine(&target("/home/u/.local/bin/gclaude")), "glm");
-        assert_eq!(exposed_engine(&target("/home/u/.local/bin/claude")), "claude");
+        assert_eq!(
+            exposed_engine(&target("/home/u/.local/bin/claude")),
+            "claude"
+        );
     }
 
     #[test]
@@ -2177,8 +2191,10 @@ mod tests {
         assert!(agy_cmd.contains("security unlock-keychain"));
         assert!(agy_cmd.contains("[Bridget] KEYCHAIN_LOCKED"));
 
-        let cursor_cmd =
-            build_login_shell_command(&target("cursor", "/Users/moi/.local/bin/cursor-agent", None), false);
+        let cursor_cmd = build_login_shell_command(
+            &target("cursor", "/Users/moi/.local/bin/cursor-agent", None),
+            false,
+        );
         assert!(cursor_cmd.contains("security unlock-keychain"));
         assert!(cursor_cmd.contains("cursor-agent' login"));
 
@@ -2210,7 +2226,11 @@ mod tests {
         // remplacement d'auth.json seulement à la réussite.
         assert!(!local_codex_cmd.contains("logout"));
         assert!(local_codex_cmd.contains("CODEX_HOME=\"$_bt\""));
-        assert!(local_codex_cmd.contains("mv -f \"$HOME/.codex\"/.auth.json.bridget-new \"$HOME/.codex\"/auth.json"));
+        assert!(
+            local_codex_cmd.contains(
+                "mv -f \"$HOME/.codex\"/.auth.json.bridget-new \"$HOME/.codex\"/auth.json"
+            )
+        );
         assert!(local_codex_cmd.contains(" login && mkdir -p "));
         assert!(!local_codex_cmd.contains("--device-auth"));
 
@@ -2382,9 +2402,21 @@ mod tests {
         assert!(known.contains("cartae"));
         assert!(known.contains("monordinateur"));
         assert!(known.contains("macbook-m1"));
-        assert!(targets.iter().any(|t| t.connection_id == "claude-mac" && t.machine_id == "monordinateur" && !t.is_local));
-        assert!(targets.iter().any(|t| t.connection_id == "claude-macbook-m1" && t.machine_id == "macbook-m1" && !t.is_local));
-        assert!(targets.iter().any(|t| t.connection_id == "claude-cartae" && t.machine_id == "cartae" && t.is_local));
+        assert!(targets.iter().any(|t| t.connection_id == "claude-mac"
+            && t.machine_id == "monordinateur"
+            && !t.is_local));
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.connection_id == "claude-macbook-m1"
+                    && t.machine_id == "macbook-m1"
+                    && !t.is_local)
+        );
+        assert!(
+            targets.iter().any(|t| t.connection_id == "claude-cartae"
+                && t.machine_id == "cartae"
+                && t.is_local)
+        );
     }
 
     #[test]
@@ -2444,7 +2476,10 @@ mod tests {
         .expect("maître env résolu");
         assert_eq!(env_master.host, "hub-lyon");
         assert!(!env_master.is_local);
-        assert_eq!(env_master.registry_path(), PathBuf::from("/srv/bridget/agents.json"));
+        assert_eq!(
+            env_master.registry_path(),
+            PathBuf::from("/srv/bridget/agents.json")
+        );
 
         // 4. Mode autonome sans maître.
         let standalone = resolve_federation_master_from_parts(

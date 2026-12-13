@@ -265,8 +265,7 @@ fn is_legacy_alias_connection(connection_id: &str) -> bool {
 /// modèles déjà disponibles sur leurs moteurs natifs) ne sature `MAX_ROUTING_CANDIDATES`.
 fn is_automanaged_model_eligible(engine: &str, model: &str) -> bool {
     if engine == "cursor" {
-        return model == "auto"
-            || (model.starts_with("composer-") && !model.ends_with("-fast"));
+        return model == "auto" || (model.starts_with("composer-") && !model.ends_with("-fast"));
     }
     true
 }
@@ -380,9 +379,9 @@ pub(crate) fn merge_discovered_models_into_registry_value(
                 .pointer(&format!("/routing_policy/model_catalog/{cid}"))
                 .and_then(Value::as_array)
                 .is_some_and(|catalog| {
-                    !catalog
-                        .iter()
-                        .any(|m| m.get("model").and_then(Value::as_str) == Some(item.model.as_str()))
+                    !catalog.iter().any(|m| {
+                        m.get("model").and_then(Value::as_str) == Some(item.model.as_str())
+                    })
                 });
             if needs_catalog_slot && current_candidates >= max_candidates {
                 continue;
@@ -395,19 +394,13 @@ pub(crate) fn merge_discovered_models_into_registry_value(
                 .pointer_mut(&format!("/agents/{agent_type}/capabilities/models"))
                 .and_then(Value::as_object_mut)
             {
-                if !cap_models.contains_key(&item.model) {
-                    cap_models.insert(
-                        item.model.clone(),
-                        json!({ "efforts": item.supported_efforts }),
-                    );
-                    touched = true;
-                } else if !item.supported_efforts.is_empty()
+                let needs_efforts = !item.supported_efforts.is_empty()
                     && cap_models
                         .get(&item.model)
                         .and_then(|v| v.get("efforts"))
                         .and_then(Value::as_array)
-                        .is_none_or(Vec::is_empty)
-                {
+                        .is_none_or(Vec::is_empty);
+                if !cap_models.contains_key(&item.model) || needs_efforts {
                     cap_models.insert(
                         item.model.clone(),
                         json!({ "efforts": item.supported_efforts }),
@@ -445,18 +438,17 @@ pub(crate) fn merge_discovered_models_into_registry_value(
                         .get("supported_efforts")
                         .and_then(Value::as_array)
                         .is_none_or(Vec::is_empty)
+                    && let Some(obj) = existing.as_object_mut()
                 {
-                    if let Some(obj) = existing.as_object_mut() {
-                        obj.insert(
-                            "supported_efforts".to_string(),
-                            json!(item.supported_efforts),
-                        );
-                        if obj.get("default_effort").is_none_or(Value::is_null) {
-                            obj.insert("default_effort".to_string(), json!(valid_default));
-                        }
-                        obj.insert("observed_at".to_string(), json!(now_secs()));
-                        touched = true;
+                    obj.insert(
+                        "supported_efforts".to_string(),
+                        json!(item.supported_efforts),
+                    );
+                    if obj.get("default_effort").is_none_or(Value::is_null) {
+                        obj.insert("default_effort".to_string(), json!(valid_default));
                     }
+                    obj.insert("observed_at".to_string(), json!(now_secs()));
+                    touched = true;
                 }
             }
 
@@ -488,6 +480,7 @@ const RETIRED_MODEL_MIN_CONSECUTIVE_MISSES: u32 = 2;
 
 /// Retire du catalogue (`routing_policy.model_catalog.<cid>`) les modèles qui ne sont plus
 /// annoncés par une sonde live saine, en un seul passage (utilitaire direct/tests).
+#[cfg(test)]
 pub(crate) fn prune_retired_models_in_registry_value(
     value: &mut Value,
     discovered_by_connection: &BTreeMap<String, Vec<DiscoveredModel>>,
@@ -1443,14 +1436,20 @@ pub(crate) fn execute_sync(
             state.missing_model_strikes = strikes;
         }
         state.last_model_sync_at = Some(now);
-        if !dry_run && !state.model_results.is_empty()
-            && state.model_results.iter().all(|r| matches!(r.status.as_str(), "updated" | "up_to_date"))
+        if !dry_run
+            && !state.model_results.is_empty()
+            && state
+                .model_results
+                .iter()
+                .all(|r| matches!(r.status.as_str(), "updated" | "up_to_date"))
         {
             state.last_model_success_at = Some(now_secs());
         }
-        if let Some(failed) = state.model_results.iter().find(|r| {
-            !matches!(r.status.as_str(), "updated" | "up_to_date" | "dry_run")
-        }) {
+        if let Some(failed) = state
+            .model_results
+            .iter()
+            .find(|r| !matches!(r.status.as_str(), "updated" | "up_to_date" | "dry_run"))
+        {
             state.last_error = Some(format!("{}: {}", failed.registry_path, failed.status));
         } else if !dry_run
             && state
@@ -1532,7 +1531,10 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
         println!("Dernier passage : jamais execute");
     }
     if let Some(ts) = st.last_model_success_at {
-        println!("Dernière synchronisation réussie des modèles il y a {} min", now_secs().saturating_sub(ts) / 60);
+        println!(
+            "Dernière synchronisation réussie des modèles il y a {} min",
+            now_secs().saturating_sub(ts) / 60
+        );
     } else {
         println!("Aucune synchronisation réussie des modèles attestée");
     }
@@ -1882,9 +1884,21 @@ mod tests {
         });
 
         let mut cursor_models = vec![
-            DiscoveredModel { model: "auto".into(), supported_efforts: vec![], default_effort: None },
-            DiscoveredModel { model: "composer-2.5".into(), supported_efforts: vec![], default_effort: None },
-            DiscoveredModel { model: "composer-2.5-fast".into(), supported_efforts: vec![], default_effort: None },
+            DiscoveredModel {
+                model: "auto".into(),
+                supported_efforts: vec![],
+                default_effort: None,
+            },
+            DiscoveredModel {
+                model: "composer-2.5".into(),
+                supported_efforts: vec![],
+                default_effort: None,
+            },
+            DiscoveredModel {
+                model: "composer-2.5-fast".into(),
+                supported_efforts: vec![],
+                default_effort: None,
+            },
         ];
         for i in 0..300 {
             cursor_models.push(DiscoveredModel {
@@ -1914,7 +1928,10 @@ mod tests {
         let added = merge_discovered_models_into_registry_value(&mut reg, &discovered);
         assert_eq!(
             added.get("codex-ksstore"),
-            Some(&vec!["gpt-6.2-astra".to_string(), "gpt-6.2-sol".to_string()])
+            Some(&vec![
+                "gpt-6.2-astra".to_string(),
+                "gpt-6.2-sol".to_string()
+            ])
         );
         // Cursor n'ajoute que `composer-2.5` (jamais `-fast` ni les 300 variantes tierces).
         assert_eq!(
@@ -2040,7 +2057,12 @@ mod tests {
                 },
                 DiscoveredModel {
                     model: "claude-fable-5-2".into(),
-                    supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+                    supported_efforts: vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "max".into(),
+                    ],
                     default_effort: Some("medium".into()),
                 },
             ],
@@ -2055,7 +2077,10 @@ mod tests {
         let sonnet = reg
             .pointer("/routing_policy/model_catalog/claude-mac/0")
             .unwrap();
-        assert_eq!(sonnet["supported_efforts"], json!(["low", "medium", "high"]));
+        assert_eq!(
+            sonnet["supported_efforts"],
+            json!(["low", "medium", "high"])
+        );
         assert_eq!(sonnet["default_effort"], json!("medium"));
         // Entrée déjà renseignée : ne pas écraser ni réviser inutilement.
         let fable = reg
@@ -2171,8 +2196,16 @@ mod tests {
         degraded.insert(
             "antigravity-ksstore".to_string(),
             vec![
-                DiscoveredModel { model: "gemini-4-carbon-high".into(), supported_efforts: vec![], default_effort: None },
-                DiscoveredModel { model: "gemini-4-neon-high".into(), supported_efforts: vec![], default_effort: None },
+                DiscoveredModel {
+                    model: "gemini-4-carbon-high".into(),
+                    supported_efforts: vec![],
+                    default_effort: None,
+                },
+                DiscoveredModel {
+                    model: "gemini-4-neon-high".into(),
+                    supported_efforts: vec![],
+                    default_effort: None,
+                },
             ],
         );
         // Sonde degradee (< 3 modeles sur un catalogue de 4) -> aucun strike, aucun retrait.
@@ -2184,15 +2217,30 @@ mod tests {
         healthy.insert(
             "antigravity-ksstore".to_string(),
             vec![
-                DiscoveredModel { model: "gemini-4-carbon-high".into(), supported_efforts: vec![], default_effort: None },
-                DiscoveredModel { model: "gemini-4-neon-high".into(), supported_efforts: vec![], default_effort: None },
-                DiscoveredModel { model: "gemini-4-flash".into(), supported_efforts: vec![], default_effort: None },
+                DiscoveredModel {
+                    model: "gemini-4-carbon-high".into(),
+                    supported_efforts: vec![],
+                    default_effort: None,
+                },
+                DiscoveredModel {
+                    model: "gemini-4-neon-high".into(),
+                    supported_efforts: vec![],
+                    default_effort: None,
+                },
+                DiscoveredModel {
+                    model: "gemini-4-flash".into(),
+                    supported_efforts: vec![],
+                    default_effort: None,
+                },
             ],
         );
         // 1ere sonde saine sans gpt-oss-120b-medium -> strike = 1, pas encore retire.
         let r1 = prune_retired_models_with_strikes(&mut reg, &healthy, "reg-a", &mut strikes, 2);
         assert!(r1.is_empty());
-        assert_eq!(strikes.get("reg-a::antigravity-ksstore::gpt-oss-120b-medium"), Some(&1));
+        assert_eq!(
+            strikes.get("reg-a::antigravity-ksstore::gpt-oss-120b-medium"),
+            Some(&1)
+        );
 
         // 2eme sonde saine consecutive -> retrait effectif et nettoyage du strike.
         let r2 = prune_retired_models_with_strikes(&mut reg, &healthy, "reg-a", &mut strikes, 2);

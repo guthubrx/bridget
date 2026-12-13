@@ -22,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 
@@ -627,8 +628,9 @@ def clean_local_reproducible_caches(
     removed: list[str] = []
     preserved: list[dict[str, str]] = []
 
-    # 1. Binaires temporaires de staging sous /tmp/bridget-{macos,linux}-*.
-    tmp_dir = Path("/tmp")
+    # 1. Binaires temporaires de staging sous <tmpdir>/bridget-{macos,linux}-*.
+    tmp_dir = Path(tempfile.gettempdir())
+    allowed_tmp_parents = {tmp_dir, tmp_dir.resolve()}
     staging_candidates: set[Path] = set()
     for pattern in ("bridget-macos-*", "bridget-linux-*"):
         for match in tmp_dir.glob(pattern):
@@ -640,7 +642,7 @@ def clean_local_reproducible_caches(
         except OSError:
             continue
         if (
-            resolved.parent in {Path("/tmp"), Path("/private/tmp")}
+            resolved.parent in allowed_tmp_parents
             and resolved.name.startswith("bridget-")
             and resolved.is_file()
             and not resolved.is_symlink()

@@ -2138,9 +2138,10 @@ fn inc20261206_mark_send_key_dispatching_indeterminate_closes_only_dispatching()
         "wake:inc-test:2",
     )
     .unwrap();
-    let msg_bytes =
-        serde_json::to_vec(&bridget_core::BridgetMessage::new("bridget", "agent-w", "reveil"))
-            .unwrap();
+    let msg_bytes = serde_json::to_vec(&bridget_core::BridgetMessage::new(
+        "bridget", "agent-w", "reveil",
+    ))
+    .unwrap();
     for (k, did) in [(&key_disp, "deliv-wake-disp"), (&key_ack, "deliv-wake-ack")] {
         store.reserve(k, &msg_bytes, now, 86_400, now, 300).unwrap();
         store

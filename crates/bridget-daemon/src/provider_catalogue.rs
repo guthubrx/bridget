@@ -371,8 +371,7 @@ impl CatalogueService {
                     connection.engine == "claude" && def.protocol == "claude_stream_json";
                 let is_antigravity = connection.engine == "antigravity" && def.protocol == "acp";
                 let is_cursor = connection.engine == "cursor" && def.protocol == "acp";
-                if !connection.enabled
-                    || (!is_codex && !is_claude && !is_antigravity && !is_cursor)
+                if !connection.enabled || (!is_codex && !is_claude && !is_antigravity && !is_cursor)
                 {
                     let inactive_stamp = format!(
                         "{}:{}:{}",

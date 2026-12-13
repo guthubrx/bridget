@@ -47,12 +47,8 @@ fn activation_blockers(st: &DaemonState) -> Result<serde_json::Value, &'static s
         .delegation_store
         .pending()
         .map_err(|_| "update_activity_unknown")?;
-    let mut known_machines: std::collections::HashSet<&str> = st
-        .registry
-        .machines()
-        .keys()
-        .map(String::as_str)
-        .collect();
+    let mut known_machines: std::collections::HashSet<&str> =
+        st.registry.machines().keys().map(String::as_str).collect();
     known_machines.extend(st.remote_workers.keys().map(String::as_str));
     let mut tasks = Vec::new();
     let mut retired_machine_ignored = 0usize;

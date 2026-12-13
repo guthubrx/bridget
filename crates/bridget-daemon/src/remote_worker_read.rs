@@ -1538,7 +1538,10 @@ impl WorkerReadView<'_> {
             Some(bridget_transport::protocol::WorkspaceRequest::CommitView {})
         ) {
             if request.posture != Some(SpawnPosture::Discovery) {
-                return Err((CandidateProbeRefusal::InvalidRequest, Some("commit_view_posture")));
+                return Err((
+                    CandidateProbeRefusal::InvalidRequest,
+                    Some("commit_view_posture"),
+                ));
             }
             let base = request.base_commit.as_deref().ok_or((
                 CandidateProbeRefusal::WorkspaceBaseUnavailable,
@@ -1695,6 +1698,7 @@ impl ProbeReadContext {
         paths.extend(commands.iter().cloned());
         Ok(paths)
     }
+    #[cfg(test)]
     pub(super) fn probe_workspace_preconditions(
         &self,
         request: &WorkerPrepare,
@@ -1710,13 +1714,17 @@ impl ProbeReadContext {
         mapping: &ProjectMapping,
         cwd: &Path,
     ) -> Result<(), (CandidateProbeRefusal, Option<&'static str>)> {
-        self.read_view()
-            .probe_workspace_preconditions_with_code(request, mapping, cwd, |root, base| {
+        self.read_view().probe_workspace_preconditions_with_code(
+            request,
+            mapping,
+            cwd,
+            |root, base| {
                 if crate::workspace_git::shared_refresh_needed(root, base)? {
                     shared_paths_available(root, &self.active_workspace_roots()?)?;
                 }
                 Ok(())
-            })
+            },
+        )
     }
     fn candidate_prepare(
         &self,

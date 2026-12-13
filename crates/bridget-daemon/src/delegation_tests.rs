@@ -1737,7 +1737,9 @@ fn spec356_migre_168_128k_vers_512k_et_accepte_c512() {
         WHERE state='refused' AND task_id IS NULL;",
     )
     .unwrap();
-    let v2_existing = serde_json::to_vec(&serde_json::json!({"decision_level":"decision_service","kept":true})).unwrap();
+    let v2_existing =
+        serde_json::to_vec(&serde_json::json!({"decision_level":"decision_service","kept":true}))
+            .unwrap();
     conn.execute(
         "INSERT INTO auto_admission_receipts VALUES(?1,?2,?3,?4,2,'chosen',1,2,7,?5,'c092',?6,'automatic',NULL,NULL,NULL,10,11)",
         params!["owner", "existing-v2", b"canon-v2".as_slice(), v2_existing.as_slice(), "a".repeat(64), b"del-v2".as_slice()],
@@ -1776,7 +1778,9 @@ fn spec356_migre_168_128k_vers_512k_et_accepte_c512() {
     bad_candidate.request_id = "bad-c513".into();
     bad_candidate.candidate_id = Some("c513".into());
     assert_eq!(
-        store.insert_auto_admission_receipt(&bad_candidate).unwrap_err(),
+        store
+            .insert_auto_admission_receipt(&bad_candidate)
+            .unwrap_err(),
         "auto_admission_invalid"
     );
     drop(store);
@@ -3205,7 +3209,13 @@ fn retention_517_delete_tree_union_bound_and_orphan_admitted_pressure() {
     task.completed_at = Some(old_ts);
     task.updated_at = old_ts;
     store
-        .admit_auto_task(&rec, &task, "tree-cleaned", b"delegate-tree-cleaned", old_ts)
+        .admit_auto_task(
+            &rec,
+            &task,
+            "tree-cleaned",
+            b"delegate-tree-cleaned",
+            old_ts,
+        )
         .unwrap();
     assert_eq!(store.purge_trees(now, None, 16, |_| true).unwrap(), 1);
     assert_eq!(
@@ -3214,18 +3224,18 @@ fn retention_517_delete_tree_union_bound_and_orphan_admitted_pressure() {
         "delete_tree doit aussi supprimer le reçu admitted associé"
     );
     assert_eq!(
-        store.auto_admission_receipt(owner, "tree-cleaned").unwrap_err(),
+        store
+            .auto_admission_receipt(owner, "tree-cleaned")
+            .unwrap_err(),
         "request_expired"
     );
 
     // 2. Reproduction exacte de la saturation prod : native_delegations < MAX_RETAINED_TASKS
     //    mais UNION(native_delegations, auto_admission_receipts) == MAX_RETAINED_TASKS
     //    à cause de reçus admitted orphelins (tâche déjà purgée).
-    let tx = rusqlite::Transaction::new_unchecked(
-        &store.conn,
-        rusqlite::TransactionBehavior::Immediate,
-    )
-    .unwrap();
+    let tx =
+        rusqlite::Transaction::new_unchecked(&store.conn, rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
     for idx in 0..(MAX_RETAINED_TASKS - 1) {
         let req_id = format!("orphan-adm-{idx:04}");
         tx.execute(
@@ -3253,7 +3263,10 @@ fn retention_517_delete_tree_union_bound_and_orphan_admitted_pressure() {
     store
         .insert(&recent_task, "recent-settled", b"canonical-recent")
         .unwrap();
-    assert_eq!(store.admission_counts_for_owner(owner).unwrap().2, MAX_RETAINED_TASKS);
+    assert_eq!(
+        store.admission_counts_for_owner(owner).unwrap().2,
+        MAX_RETAINED_TASKS
+    );
 
     // 2a. Sous pression, reserve_auto_admission_receipt évacue un reçu admitted orphelin
     //     et admet la nouvelle clé au lieu de renvoyer retention_saturated.
@@ -3263,7 +3276,9 @@ fn retention_517_delete_tree_union_bound_and_orphan_admitted_pressure() {
         "la réservation doit libérer un reçu admitted orphelin au lieu de refuser retention_saturated"
     );
     assert_eq!(
-        store.auto_admission_receipt(owner, "orphan-adm-0000").unwrap_err(),
+        store
+            .auto_admission_receipt(owner, "orphan-adm-0000")
+            .unwrap_err(),
         "request_expired"
     );
 

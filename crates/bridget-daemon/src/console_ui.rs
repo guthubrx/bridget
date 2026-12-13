@@ -143,6 +143,7 @@ impl ConsoleState {
         self.activity_override.clone()
     }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn with_settings_paths(
         mut self,
         settings_path: PathBuf,
@@ -510,9 +511,7 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 
 fn valid_sso_header_value(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 256
-        || !trimmed.bytes().all(|b| b >= 0x20 && b != 0x7f)
+    if trimmed.is_empty() || trimmed.len() > 256 || !trimmed.bytes().all(|b| b >= 0x20 && b != 0x7f)
     {
         return None;
     }
@@ -718,8 +717,9 @@ pub(crate) fn resolve_registry_authority(
         let is_remote_master_registry = registry_path
             .to_string_lossy()
             .ends_with("/.cache/bridget-core/agents.json")
-            || crate::accounts_connect::resolve_federation_master()
-                .is_some_and(|m| m.is_master_host(machine_id) && m.registry_path() == registry_path);
+            || crate::accounts_connect::resolve_federation_master().is_some_and(|m| {
+                m.is_master_host(machine_id) && m.registry_path() == registry_path
+            });
         if is_remote_master_registry {
             return RegistryAuthority {
                 owner_kind: "master_remote".to_string(),
@@ -861,8 +861,7 @@ pub(crate) fn check_private_auth(
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|o| {
-                o == state.expected_origin
-                    || state.trusted_sso_origin.as_deref() == Some(o)
+                o == state.expected_origin || state.trusted_sso_origin.as_deref() == Some(o)
             });
         if !origin_ok {
             return Err((
@@ -1007,9 +1006,7 @@ async fn route_api_session(State(state): State<ConsoleState>, headers: HeaderMap
             "error",
         );
     }
-    if let Some(site) = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && site != "same-origin"
     {
         return error_response(
@@ -1098,13 +1095,16 @@ async fn route_theme_kit_css(State(state): State<ConsoleState>, headers: HeaderM
 }
 
 async fn route_theme_kit_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
-    serve_asset(state, headers, "application/javascript; charset=utf-8", THEME_KIT_JS).await
+    serve_asset(
+        state,
+        headers,
+        "application/javascript; charset=utf-8",
+        THEME_KIT_JS,
+    )
+    .await
 }
 
-async fn route_settings_kit_css(
-    State(state): State<ConsoleState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_settings_kit_css(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(state, headers, "text/css; charset=utf-8", SETTINGS_KIT_CSS).await
 }
 
@@ -1125,10 +1125,7 @@ async fn route_app_shell_kit_css(
     serve_asset(state, headers, "text/css; charset=utf-8", APP_SHELL_KIT_CSS).await
 }
 
-async fn route_app_shell_kit_js(
-    State(state): State<ConsoleState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_app_shell_kit_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(
         state,
         headers,
@@ -1145,10 +1142,7 @@ async fn route_grammaire_kit_css(
     serve_asset(state, headers, "text/css; charset=utf-8", GRAMMAIRE_KIT_CSS).await
 }
 
-async fn route_grammaire_kit_js(
-    State(state): State<ConsoleState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_grammaire_kit_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(
         state,
         headers,
@@ -1158,17 +1152,11 @@ async fn route_grammaire_kit_js(
     .await
 }
 
-async fn route_incident_kit_css(
-    State(state): State<ConsoleState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_incident_kit_css(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(state, headers, "text/css; charset=utf-8", INCIDENT_KIT_CSS).await
 }
 
-async fn route_incident_kit_js(
-    State(state): State<ConsoleState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_incident_kit_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
     serve_asset(
         state,
         headers,
@@ -1261,7 +1249,10 @@ async fn route_usage_js(State(state): State<ConsoleState>, headers: HeaderMap) -
     .await
 }
 
-async fn route_usage_analytics_js(State(state): State<ConsoleState>, headers: HeaderMap) -> Response {
+async fn route_usage_analytics_js(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
     serve_asset(
         state,
         headers,
@@ -1298,7 +1289,8 @@ async fn route_bridget_logo_svg(State(state): State<ConsoleState>, headers: Head
     if !check_host(&headers, &state.expected_host) {
         return (StatusCode::FORBIDDEN, security_headers(), "forbidden").into_response();
     }
-    let tight = BRIDGET_LOGO_SVG.replace("viewBox=\"0 0 1254 1254\"", "viewBox=\"240 140 780 880\"");
+    let tight =
+        BRIDGET_LOGO_SVG.replace("viewBox=\"0 0 1254 1254\"", "viewBox=\"240 140 780 880\"");
     let mut h = security_headers();
     h.insert(
         header::CONTENT_TYPE,
@@ -1675,7 +1667,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         .route("/assets/vendor/theme-kit.iife.js", get(route_theme_kit_js))
         .route("/vendor/settings-kit.css", get(route_settings_kit_css))
         .route("/vendor/settings-kit.iife.js", get(route_settings_kit_js))
-        .route("/assets/vendor/settings-kit.css", get(route_settings_kit_css))
+        .route(
+            "/assets/vendor/settings-kit.css",
+            get(route_settings_kit_css),
+        )
         .route(
             "/assets/vendor/settings-kit.iife.js",
             get(route_settings_kit_js),
@@ -1725,7 +1720,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
         )
         .route("/assets/views/settings.js", get(route_settings_js))
         .route("/assets/views/usage.js", get(route_usage_js))
-        .route("/assets/views/usage_analytics.js", get(route_usage_analytics_js))
+        .route(
+            "/assets/views/usage_analytics.js",
+            get(route_usage_analytics_js),
+        )
         .route(
             "/assets/views/efficiency_cockpit.js",
             get(route_efficiency_cockpit_js),
@@ -2084,10 +2082,11 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
     let mut persistent = false;
     let mut rotate_session = false;
     let mut registry: Option<PathBuf> = None;
-    let mut trusted_sso_origin: Option<String> = std::env::var("BRIDGET_CONSOLE_TRUSTED_SSO_ORIGIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let mut trusted_sso_origin: Option<String> =
+        std::env::var("BRIDGET_CONSOLE_TRUSTED_SSO_ORIGIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     let mut initial_view: Option<String> = None;
     let mut initial_graph: Option<String> = None;
     let mut initial_task: Option<String> = None;
@@ -2141,16 +2140,16 @@ pub(crate) fn cmd_ui(args: &[String]) -> Result<(), String> {
             }
             "--graph" => {
                 let raw = args.get(i + 1).ok_or("--graph exige un identifiant")?;
-                let clean = sanitize_query_token(Some(raw), 128)
-                    .ok_or("--graph : identifiant invalide")?;
+                let clean =
+                    sanitize_query_token(Some(raw), 128).ok_or("--graph : identifiant invalide")?;
                 initial_graph = Some(clean);
                 initial_view = Some("activity".to_string());
                 i += 2;
             }
             "--task" => {
                 let raw = args.get(i + 1).ok_or("--task exige un identifiant")?;
-                let clean = sanitize_query_token(Some(raw), 128)
-                    .ok_or("--task : identifiant invalide")?;
+                let clean =
+                    sanitize_query_token(Some(raw), 128).ok_or("--task : identifiant invalide")?;
                 initial_task = Some(clean);
                 initial_view = Some("activity".to_string());
                 i += 2;
@@ -2320,9 +2319,7 @@ fn normalize_console_view(raw: &str) -> Result<String, String> {
         "usage" | "quotas" | "quota" | "energy" | "energie" | "routage" => Ok("energy".to_string()),
         "accounts" | "comptes" | "all" => Ok("energy".to_string()),
         "actions" | "verify" | "verifier" => Ok("actions".to_string()),
-        "machines" | "cli" | "fleet" | "flotte" | "servers" | "serveurs" => {
-            Ok("fleet".to_string())
-        }
+        "machines" | "cli" | "fleet" | "flotte" | "servers" | "serveurs" => Ok("fleet".to_string()),
         "settings" | "parametres" | "updates" => Ok("settings".to_string()),
         other => Err(format!(
             "vue inconnue '{other}' (attendues : fleet, activity, energy, actions, settings)"

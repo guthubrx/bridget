@@ -391,10 +391,8 @@ fn spec318_cli_semver_et_detected_targets() {
 
 #[test]
 fn spec320_describe_and_remove_ssh_config_host_multi_alias_with_backup() {
-    let dir = std::env::temp_dir().join(format!(
-        "bridget-ssh-rm-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("bridget-ssh-rm-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = dir.join("config");
     let original = "Host *\n    ControlMaster auto\n\n# OVH SYS-LE-2\nHost sysle sysle2 sys-le-2\n    HostName 37.187.29.142\n    User moi\n    Port 22\n\nHost ksstore\n    HostName 192.168.1.50\n    User moi\n";
@@ -403,7 +401,10 @@ fn spec320_describe_and_remove_ssh_config_host_multi_alias_with_backup() {
     let desc = crate::console_admin::describe_ssh_config_host(&cfg, "sysle2");
     assert_eq!(desc["state"], "to_remove");
     assert_eq!(desc["hostname"], "37.187.29.142");
-    assert_eq!(desc["aliases"], serde_json::json!(["sysle", "sysle2", "sys-le-2"]));
+    assert_eq!(
+        desc["aliases"],
+        serde_json::json!(["sysle", "sysle2", "sys-le-2"])
+    );
 
     let (aliases, backup) = crate::console_admin::remove_ssh_config_host(&cfg, "sysle2")
         .unwrap()
@@ -441,11 +442,17 @@ fn worker_prepare_error_hint_dit_que_rien_n_est_inscrit_et_quoi_faire() {
         "ssh: Could not resolve hostname macbook-m1",
     );
     assert!(hint.contains("rien n'a été inscrit"), "{hint}");
-    assert!(hint.contains("cartae") && hint.contains("bridget ui"), "{hint}");
+    assert!(
+        hint.contains("cartae") && hint.contains("bridget ui"),
+        "{hint}"
+    );
     let other = crate::console_admin::worker_prepare_error_hint(
         "macbook-m1",
         "monordinateur",
         "worker_registry_not_found : aucun worker",
     );
-    assert!(other.contains("rien n'a été inscrit") && other.contains("worker_registry_not_found"), "{other}");
+    assert!(
+        other.contains("rien n'a été inscrit") && other.contains("worker_registry_not_found"),
+        "{other}"
+    );
 }

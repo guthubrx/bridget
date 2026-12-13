@@ -74,7 +74,9 @@ pub fn validate_safe_glob(pattern: &str) -> Result<(), String> {
         return Err(format!("motif glob vide ou > {MAX_GLOB_LEN} octets"));
     }
     if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
-        return Err("motif glob interdit (chemin absolu, antislash ou caractere de controle)".into());
+        return Err(
+            "motif glob interdit (chemin absolu, antislash ou caractere de controle)".into(),
+        );
     }
     if trimmed.split('/').any(|seg| seg == "..") {
         return Err("motif glob interdit (segment '..' non autorise)".into());
@@ -101,7 +103,9 @@ pub fn normalize_rel_git_path(raw: &str) -> Option<String> {
     if s.is_empty() || s.starts_with('/') || s.contains('\\') || s.contains('\0') {
         return None;
     }
-    if s.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+    if s.split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return None;
     }
     Some(s.to_string())
@@ -334,7 +338,10 @@ enum CharMatcher {
     Digit(bool),
     Word(bool),
     Space(bool),
-    Class { ranges: Vec<(char, char)>, negated: bool },
+    Class {
+        ranges: Vec<(char, char)>,
+        negated: bool,
+    },
 }
 
 impl CharMatcher {
@@ -424,7 +431,10 @@ impl RegexParser {
             }
             let mut atom = self.parse_atom()?;
             if self.pos < self.chars.len() && matches!(self.chars[self.pos], '*' | '+' | '?') {
-                if matches!(atom, RegexAst::AnchorStart | RegexAst::AnchorEnd | RegexAst::Empty) {
+                if matches!(
+                    atom,
+                    RegexAst::AnchorStart | RegexAst::AnchorEnd | RegexAst::Empty
+                ) {
                     return Err("quantifieur sur ancre ou groupe vide interdit".into());
                 }
                 let q = self.chars[self.pos];
@@ -537,7 +547,9 @@ impl RegexParser {
                     other => CharMatcher::Exact(other),
                 }))
             }
-            '{' | '}' => Err("quantifieurs '{m,n}' non supportes dans SafeRegex (utiliser *, +, ?)".into()),
+            '{' | '}' => {
+                Err("quantifieurs '{m,n}' non supportes dans SafeRegex (utiliser *, +, ?)".into())
+            }
             other => Ok(RegexAst::Char(CharMatcher::Exact(other))),
         }
     }
@@ -817,13 +829,14 @@ fn unquote_git_path(raw: &str) -> String {
 
 fn symlink_target_escapes_worktree(symlink_rel_path: &str, target_raw: &str) -> bool {
     let target = target_raw.trim_end_matches(['\r', '\n']);
-    if target.is_empty() || target.starts_with('/') || target.contains('\\') || target.contains('\0') {
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\\')
+        || target.contains('\0')
+    {
         return true;
     }
-    let parent_depth = symlink_rel_path
-        .split('/')
-        .count()
-        .saturating_sub(1) as isize;
+    let parent_depth = symlink_rel_path.split('/').count().saturating_sub(1) as isize;
     let mut depth = parent_depth;
     for seg in target.split('/') {
         match seg {
@@ -995,7 +1008,15 @@ pub fn evaluate_pre_verify_guards(
     }
 
     let diff_args: Vec<&str> = match valid_base {
-        Some(base) => vec!["diff-tree", "-r", "--no-commit-id", "--raw", "-z", base, head_commit],
+        Some(base) => vec![
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--raw",
+            "-z",
+            base,
+            head_commit,
+        ],
         None => vec![
             "diff-tree",
             "-r",
@@ -1036,17 +1057,16 @@ pub fn evaluate_pre_verify_guards(
             let p1 = String::from_utf8_lossy(tokens[idx + 1]).into_owned();
             all_touched_paths.push(p1.clone());
 
-            let final_path = if (status.starts_with('R') || status.starts_with('C'))
-                && idx + 2 < tokens.len()
-            {
-                let p2 = String::from_utf8_lossy(tokens[idx + 2]).into_owned();
-                all_touched_paths.push(p2.clone());
-                idx += 3;
-                p2
-            } else {
-                idx += 2;
-                p1
-            };
+            let final_path =
+                if (status.starts_with('R') || status.starts_with('C')) && idx + 2 < tokens.len() {
+                    let p2 = String::from_utf8_lossy(tokens[idx + 2]).into_owned();
+                    all_touched_paths.push(p2.clone());
+                    idx += 3;
+                    p2
+                } else {
+                    idx += 2;
+                    p1
+                };
 
             if !status.starts_with('D') {
                 active_files.push((final_path, dst_mode, dst_oid));
@@ -1202,10 +1222,8 @@ pub fn evaluate_pre_verify_guards(
                         } else {
                             let unquoted = unquote_git_path(raw_target);
                             let rel = unquoted.strip_prefix("b/").unwrap_or(&unquoted).to_string();
-                            current_excluded = guards
-                                .exclude_paths
-                                .iter()
-                                .any(|g| glob_matches(g, &rel));
+                            current_excluded =
+                                guards.exclude_paths.iter().any(|g| glob_matches(g, &rel));
                             current_file = Some(rel);
                         }
                         continue;
@@ -1268,7 +1286,9 @@ mod tests {
 
     #[test]
     fn spec326_safe_regex_linear_on_pathological_patterns_and_rejects_malformed() {
-        for bad in ["", "(abc", "abc)", "[a-z", "[z-a]", "a**", "*abc", "a|", "|b", "(?i)"] {
+        for bad in [
+            "", "(abc", "abc)", "[a-z", "[z-a]", "a**", "*abc", "a|", "|b", "(?i)",
+        ] {
             assert!(
                 SafeRegex::compile(bad).is_err(),
                 "devait rejeter le motif invalide '{bad}'"
@@ -1281,9 +1301,10 @@ mod tests {
         assert!(!re_redos.is_match(&long_a));
         assert!(t0.elapsed().as_millis() < 100);
 
-        let re_commit =
-            SafeRegex::compile("^(feat|fix|chore|docs|refactor|test|perf)(\\([a-z0-9._-]+\\))?: .+")
-                .unwrap();
+        let re_commit = SafeRegex::compile(
+            "^(feat|fix|chore|docs|refactor|test|perf)(\\([a-z0-9._-]+\\))?: .+",
+        )
+        .unwrap();
         assert!(re_commit.is_match("feat(orchestration): Ajouter les 4 classes S/A/B/C"));
         assert!(!re_commit.is_match("WIP quick hack"));
 
@@ -1302,8 +1323,14 @@ mod tests {
         assert!(validate_safe_glob("*test*").is_ok());
 
         assert!(glob_matches("*test*", "tests/foo.rs"));
-        assert!(glob_matches("*test*", "crates/bridget-daemon/src/console_ui_tests.rs"));
-        assert!(!glob_matches("*test*", "crates/bridget-daemon/src/console_ui.rs"));
+        assert!(glob_matches(
+            "*test*",
+            "crates/bridget-daemon/src/console_ui_tests.rs"
+        ));
+        assert!(!glob_matches(
+            "*test*",
+            "crates/bridget-daemon/src/console_ui.rs"
+        ));
         assert!(glob_matches("src/module_a/**", "src/module_a/sub/file.rs"));
         assert!(!glob_matches("src/module_a/**", "src/module_b/file.rs"));
     }
@@ -1388,10 +1415,19 @@ mod tests {
         fs::write(dir.join("src/forgotten.rs"), "// oublie\n").unwrap();
         let rep_dirty = evaluate_pre_verify_guards(&dir, Some(&base_sha), &head_ok, &cfg, &[]);
         assert!(!rep_dirty.passed);
-        assert!(rep_dirty.violations.iter().any(|v| v.code == "guard_worktree_dirty"));
+        assert!(
+            rep_dirty
+                .violations
+                .iter()
+                .any(|v| v.code == "guard_worktree_dirty")
+        );
         fs::remove_file(dir.join("src/forgotten.rs")).unwrap();
 
-        fs::write(dir.join("src/space file.rs"), "// Co-Authored-By: interdit\n").unwrap();
+        fs::write(
+            dir.join("src/space file.rs"),
+            "// Co-Authored-By: interdit\n",
+        )
+        .unwrap();
         std::os::unix::fs::symlink("../../etc/hosts", dir.join("src/escape_link")).unwrap();
         run_git(&["add", "."]);
         run_git(&["commit", "-q", "-m", "bad commit subject"]);
@@ -1409,14 +1445,25 @@ mod tests {
         .trim()
         .to_string();
 
-        let rep_bad =
-            evaluate_pre_verify_guards(&dir, Some(&base_sha), &head_bad, &cfg, &["tests/**".into()]);
+        let rep_bad = evaluate_pre_verify_guards(
+            &dir,
+            Some(&base_sha),
+            &head_bad,
+            &cfg,
+            &["tests/**".into()],
+        );
         assert!(!rep_bad.passed);
         let codes: Vec<&str> = rep_bad.violations.iter().map(|v| v.code.as_str()).collect();
         assert!(codes.contains(&"guard_commit_message"), "codes={codes:?}");
-        assert!(codes.contains(&"guard_forbidden_added_line"), "codes={codes:?}");
+        assert!(
+            codes.contains(&"guard_forbidden_added_line"),
+            "codes={codes:?}"
+        );
         assert!(codes.contains(&"guard_external_symlink"), "codes={codes:?}");
-        assert!(codes.contains(&"guard_owned_paths_violation"), "codes={codes:?}");
+        assert!(
+            codes.contains(&"guard_owned_paths_violation"),
+            "codes={codes:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1427,7 +1474,12 @@ mod tests {
             std::env::temp_dir().join(format!("bridget-guards-h2m3-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("src")).unwrap();
         let run_git = |args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(out.status.success(), "git {args:?} failed");
             out
         };
@@ -1477,7 +1529,10 @@ mod tests {
             no_external_symlinks: true,
         };
         let rep = evaluate_pre_verify_guards(&dir, Some(&base_sha), &head_spoof, &cfg, &[]);
-        assert!(!rep.passed, "l'usurpation ++ b/tests/fake.rs doit etre bloquee !");
+        assert!(
+            !rep.passed,
+            "l'usurpation ++ b/tests/fake.rs doit etre bloquee !"
+        );
         assert!(
             rep.violations
                 .iter()

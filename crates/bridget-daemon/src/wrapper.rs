@@ -919,7 +919,8 @@ ne les fusionne pas et ne les prends pas comme référence. Si la mission exige 
 
 fn prepared_repository_note(cwd: &Path) -> &'static str {
     let path = cwd.to_string_lossy();
-    if path.contains("/.local/share/bridget-projects/") && !path.contains("/.bridget-commit-views/") {
+    if path.contains("/.local/share/bridget-projects/") && !path.contains("/.bridget-commit-views/")
+    {
         PREPARED_REPOSITORY_NOTE
     } else {
         ""
@@ -948,16 +949,12 @@ impl DeferredNativeMissionContext {
                 .filter(|&secs| secs > 0)
                 .map(format_mission_budget_note)
                 .unwrap_or_default();
+            let repo_note = std::env::current_dir()
+                .map(|cwd| prepared_repository_note(&cwd))
+                .unwrap_or("");
             projected.body = format!(
-                "{}\n\n{MISSION_COMMON_RULES}\n\nMission Bridget :\n{}\n\nExécute la mission ci-dessus dans ce tour, dans les limites de ton mandat et de tes permissions, y compris la lecture seule. Une simple acceptation ou une promesse de travail ne constitue pas son résultat. Poursuis le travail autorisé ; si une décision ou un accès indispensable manque, rends le blocage précis et les éléments déjà produits. Réserve la réponse finale au résultat vérifié ou au blocage constaté, sans fabriquer de succès ni élargir tes droits.{}",
-                self.card,
-                message.body,
-                format!(
-                    "{budget_note}{}",
-                    std::env::current_dir()
-                        .map(|cwd| prepared_repository_note(&cwd))
-                        .unwrap_or("")
-                )
+                "{}\n\n{MISSION_COMMON_RULES}\n\nMission Bridget :\n{}\n\nExécute la mission ci-dessus dans ce tour, dans les limites de ton mandat et de tes permissions, y compris la lecture seule. Une simple acceptation ou une promesse de travail ne constitue pas son résultat. Poursuis le travail autorisé ; si une décision ou un accès indispensable manque, rends le blocage précis et les éléments déjà produits. Réserve la réponse finale au résultat vérifié ou au blocage constaté, sans fabriquer de succès ni élargir tes droits.{budget_note}{repo_note}",
+                self.card, message.body
             );
         }
         projected
@@ -986,7 +983,10 @@ fn format_mission_budget_note(timeout_secs: u64) -> String {
     .and_then(|lead| u64::try_from(lead).ok())
     .map(|lead| {
         if lead >= 60 && lead.is_multiple_of(60) {
-            format!(" ; pré-alerte automatique environ {} min avant échéance", lead / 60)
+            format!(
+                " ; pré-alerte automatique environ {} min avant échéance",
+                lead / 60
+            )
         } else {
             format!(" ; pré-alerte automatique environ {lead} s avant échéance")
         }
@@ -1059,7 +1059,10 @@ fn extract_handoff_file_references(body: &str) -> Vec<(String, String, String)> 
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json_slice[..json_end].trim()) else {
         return Vec::new();
     };
-    let Some(refs) = value.get("references").and_then(serde_json::Value::as_array) else {
+    let Some(refs) = value
+        .get("references")
+        .and_then(serde_json::Value::as_array)
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1220,10 +1223,7 @@ fn materialize_commit_view_brief_refs(
             .iter()
             .any(|h| h == &host_lower || (!host_short.is_empty() && h == host_short));
         if !host_matches {
-            let exec_host = local_hosts
-                .first()
-                .map(String::as_str)
-                .unwrap_or("locale");
+            let exec_host = local_hosts.first().map(String::as_str).unwrap_or("locale");
             skipped_lines.push(format!(
                 "- `{label}` : fichier sur `{host}` non copié dans la vue (copie `.bridget-brief-refs/` limitée aux fichiers présents sur la machine d'exécution `{exec_host}` ; pour un fichier non committé hors dépôt, le parent doit épingler `machine_id=\"{host}\"` ou joindre son contenu dans `task`/`brief`)"
             ));
@@ -1285,18 +1285,17 @@ fn materialize_commit_view_brief_refs(
             skipped_lines.push(format!("- `{label}` : lecture impossible, non copié"));
             continue;
         }
-        if !refs_dir.exists() {
-            if std::fs::DirBuilder::new()
+        if !refs_dir.exists()
+            && std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&refs_dir)
                 .is_err()
-            {
-                skipped_lines.push(format!(
-                    "- `{label}` : création du dossier `{}` impossible",
-                    crate::workspace_git::BRIEF_REFS_DIR
-                ));
-                continue;
-            }
+        {
+            skipped_lines.push(format!(
+                "- `{label}` : création du dossier `{}` impossible",
+                crate::workspace_git::BRIEF_REFS_DIR
+            ));
+            continue;
         }
         let fname = sanitize_brief_ref_filename(next_index, src_path);
         let dest = refs_dir.join(&fname);

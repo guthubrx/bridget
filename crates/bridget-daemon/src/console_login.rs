@@ -265,9 +265,7 @@ pub(crate) fn spawn_worker_oauth_clipboard_bridge(master_socket: std::path::Path
                     tracked_sid = Some(sid.clone());
                     last_fp = read_local_clipboard().map(|c| clipboard_fingerprint(&c));
                     submitted_for_sid = false;
-                } else if !submitted_for_sid
-                    && let Some(clip) = read_local_clipboard()
-                {
+                } else if !submitted_for_sid && let Some(clip) = read_local_clipboard() {
                     let fp = clipboard_fingerprint(&clip);
                     if last_fp.as_deref() != Some(fp.as_str()) {
                         last_fp = Some(fp);
@@ -529,7 +527,8 @@ fn pump_stream<R: std::io::Read>(reader: R, session: Arc<Mutex<LoginSession>>) {
                     if guard.engine == "gemini"
                         && !guard.gemini_menu_confirmed
                         && guard.auth_url.is_none()
-                        && (text.contains("Sign in with Google") || text.contains("Enter to select"))
+                        && (text.contains("Sign in with Google")
+                            || text.contains("Enter to select"))
                     {
                         guard.gemini_menu_confirmed = true;
                         confirm_gemini_menu = true;
@@ -698,10 +697,8 @@ pub(crate) async fn route_api_login_start(
     let child_handle = Arc::new(Mutex::new(Some(child)));
 
     let session_id = uuid::Uuid::new_v4().to_string();
-    let needs_oauth_clipboard = matches!(
-        target.engine.as_str(),
-        "antigravity" | "claude" | "gemini"
-    );
+    let needs_oauth_clipboard =
+        matches!(target.engine.as_str(), "antigravity" | "claude" | "gemini");
     if needs_oauth_clipboard {
         arm_federated_oauth_clipboard(session_id.clone(), target.engine.clone());
     }
@@ -995,14 +992,20 @@ mod tests {
     #[test]
     fn spec482_request_browser_is_local_distinguishes_loopback_proxy_and_headless() {
         let mut local_headers = HeaderMap::new();
-        local_headers.insert(axum::http::header::HOST, HeaderValue::from_static("127.0.0.1:43210"));
+        local_headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:43210"),
+        );
         local_headers.insert(
             axum::http::header::ORIGIN,
             HeaderValue::from_static("http://127.0.0.1:43210"),
         );
         assert!(request_browser_is_local_from_headers(&local_headers, true));
         // Même sur 127.0.0.1, un serveur Linux sans session graphique ne peut pas recevoir 1455.
-        assert!(!request_browser_is_local_from_headers(&local_headers, false));
+        assert!(!request_browser_is_local_from_headers(
+            &local_headers,
+            false
+        ));
 
         // Derrière un reverse proxy (Caddy/nginx) qui réécrit Host en 127.0.0.1 : détecté distant.
         let mut proxied = local_headers.clone();

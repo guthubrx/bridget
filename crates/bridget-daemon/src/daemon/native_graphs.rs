@@ -18,8 +18,7 @@ use bridget_transport::protocol::{
     AutoDelegateV2, ConvergenceMetricsPolicyUpdate, DelegateGraphRequest, GraphBudget,
     GraphConvergenceEscalation, GraphDeterministicGate, GraphFailurePolicy, GraphMapSpec,
     GraphModelTier, GraphNotifyPolicy, GraphSpecialistHandoff, GraphStepCondition,
-    MAX_CONVERGENCE_ITERATIONS,
-    MAX_ESCALATION_CANDIDATES, MAX_ESCALATION_CANDIDATES_WITHOUT_GATE,
+    MAX_CONVERGENCE_ITERATIONS, MAX_ESCALATION_CANDIDATES, MAX_ESCALATION_CANDIDATES_WITHOUT_GATE,
     MAX_ESCALATION_EXTRA_ITERATIONS, MAX_GRAPH_BUDGET_DURATION_SECS,
     MAX_GRAPH_BUDGET_FRONTIER_ROUNDS, MAX_GRAPH_BUDGET_ROUNDS, MAX_GRAPH_MAP_CONCURRENCY,
     MAX_GRAPH_MAP_ITEM_BYTES, MAX_GRAPH_MAP_ITEMS, MAX_TOTAL_CONVERGENCE_ITERATIONS,
@@ -174,9 +173,7 @@ fn validate_step_delegation_static(
     {
         return Err((
             "graph_invalid".into(),
-            format!(
-                "étape '{step_id}' : {label}.cwd doit être un chemin absolu sans '..'."
-            ),
+            format!("étape '{step_id}' : {label}.cwd doit être un chemin absolu sans '..'."),
         ));
     }
     if let Some(sha) = delegation.expected_base_commit.as_deref()
@@ -709,7 +706,11 @@ pub(crate) fn validate_and_order_graph(
 
     if let Some(ref land) = request.on_approve_land {
         let tb = land.target_branch.trim();
-        if tb.is_empty() || tb.contains("..") || tb.starts_with('-') || tb.chars().any(char::is_control) {
+        if tb.is_empty()
+            || tb.contains("..")
+            || tb.starts_with('-')
+            || tb.chars().any(char::is_control)
+        {
             return Err((
                 "graph_invalid".into(),
                 "on_approve_land.target_branch invalide.".into(),
@@ -755,10 +756,11 @@ pub(crate) fn validate_and_order_graph(
                 .is_some_and(|s| s.contains(a.step_id.as_str()));
             if !a_dep_b
                 && !b_dep_a
-                && let Some((pat_a, pat_b)) = crate::pre_verify_guards::owned_paths_obviously_overlap(
-                    &a.owned_paths,
-                    &b.owned_paths,
-                )
+                && let Some((pat_a, pat_b)) =
+                    crate::pre_verify_guards::owned_paths_obviously_overlap(
+                        &a.owned_paths,
+                        &b.owned_paths,
+                    )
             {
                 return Err((
                     "graph_owned_paths_overlap".into(),
@@ -1243,6 +1245,7 @@ fn apply_commit_to_delegation(delegation: &mut AutoDelegateV2, commit: Option<&s
 ///      une vue `commit_view` isolée en lecture seule afin d'éviter toute contention
 ///      sur le workspace `shared` (`routing_candidate_unavailable`) ;
 ///    - en posture `development`, bascule sur un `worktree` isolé épinglé sur ce commit.
+///
 ///    Un `workspace` explicitement fourni par l'appelant (`shared`, `worktree`,
 ///    `commit_view`) reste toujours respecté tel quel.
 fn prepare_convergence_verify_delegation(
@@ -2039,7 +2042,8 @@ fn collect_join_remote_sources(
             let Ok(Some(task)) = store.get(tid) else {
                 continue;
             };
-            let (Some(placement), Some(ws)) = (task.remote_placement.as_ref(), task.workspace.as_ref())
+            let (Some(placement), Some(ws)) =
+                (task.remote_placement.as_ref(), task.workspace.as_ref())
             else {
                 continue;
             };
@@ -2054,7 +2058,11 @@ fn collect_join_remote_sources(
             if ws.toplevel.is_empty() || out.iter().any(|(known, _, _)| known == sha) {
                 continue;
             }
-            out.push((sha.to_string(), placement.machine_id.clone(), ws.toplevel.clone()));
+            out.push((
+                sha.to_string(),
+                placement.machine_id.clone(),
+                ws.toplevel.clone(),
+            ));
         }
     }
     out
@@ -2110,7 +2118,7 @@ fn prepare_pre_verify_guards_for_step(
         .delegation
         .project_id
         .as_deref()
-        .or_else(|| Some(step.delegation.cwd.as_str()));
+        .or(Some(step.delegation.cwd.as_str()));
     let (active_settings, _, _) = crate::instance_settings::settings_snapshot_nonblocking();
     let resolved = active_settings.resolve_for_project(project_key);
     if !resolved.effective.guards.enabled && step.owned_paths.is_empty() {
@@ -2148,7 +2156,7 @@ fn effective_step_pre_verify_spec(
         .delegation
         .project_id
         .as_deref()
-        .or_else(|| Some(step.delegation.cwd.as_str()));
+        .or(Some(step.delegation.cwd.as_str()));
     let (active_settings, _, _) = crate::instance_settings::settings_snapshot_nonblocking();
     let resolved = active_settings.resolve_for_project(project_key);
     resolved.effective.default_pre_verify_class.map(|tier| {
@@ -2222,7 +2230,7 @@ fn prepare_graph_land_train_inputs(
                 .or_else(|| step_origin_base_commit(&step.delegation));
         }
         if leaf_gate.is_none()
-            && let Some(ref gate) = step.convergence.as_ref().and_then(|c| c.gate.as_ref())
+            && let Some(gate) = step.convergence.as_ref().and_then(|c| c.gate.as_ref())
         {
             leaf_gate = Some((gate.argv.clone(), gate.timeout_secs));
         }
@@ -2419,8 +2427,16 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
     } else {
         ""
     };
-    let guards = if step.factual_summary.as_ref().and_then(|v| v.get("pre_verify_guards_warning")).is_some() {
-        format!("Contrôles préalables non vérifiés. Examine le diff attesté et les chemins autorisés {}. Si les preuves sont insuffisantes, demande un arbitrage.\n", serde_json::json!(step.owned_paths))
+    let guards = if step
+        .factual_summary
+        .as_ref()
+        .and_then(|v| v.get("pre_verify_guards_warning"))
+        .is_some()
+    {
+        format!(
+            "Contrôles préalables non vérifiés. Examine le diff attesté et les chemins autorisés {}. Si les preuves sont insuffisantes, demande un arbitrage.\n",
+            serde_json::json!(step.owned_paths)
+        )
     } else {
         String::new()
     };
@@ -2478,7 +2494,6 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
     }
 
     bounded_review_task(invariant_prefix, &variable_tail)
-
 }
 
 /// Prompt vérificateur dédié à un candidat parallèle `Best-of-N` d'escalade (préfixe stable en tête).
@@ -2525,7 +2540,6 @@ Termine ta réponse par UNE ligne JSON autonome respectant exactement l'un des t
         variable_tail.push_str(&format!("- Extrait candidat : {clipped}\n"));
     }
     bounded_review_task(invariant_prefix, &variable_tail)
-
 }
 
 /// Formate la section attestée de preuve Git (`commits`, résultat de la porte `gate`,
@@ -2540,7 +2554,8 @@ fn format_verifier_git_diff_section(
     diff_stat: Option<&str>,
     diff_patch: Option<&str>,
 ) -> String {
-    let mut out = String::from("\n## Preuve Git et diff attestés par Bridget (vue lecture seule)\n");
+    let mut out =
+        String::from("\n## Preuve Git et diff attestés par Bridget (vue lecture seule)\n");
     if let Some(base) = base_commit {
         let b12: String = base.chars().take(12).collect();
         let h12: String = head_commit.chars().take(12).collect();
@@ -2663,11 +2678,7 @@ fn enrich_verifier_delegation_with_git_diff(
             range.clone(),
         ];
         let stat_out = super::native_delegation::run_deterministic_gate_for_task_pub(
-            state,
-            ptid,
-            head,
-            &stat_argv,
-            15,
+            state, ptid, head, &stat_argv, 15,
         );
         if stat_out.passed && !stat_out.output_excerpt.trim().is_empty() {
             diff_stat = Some(stat_out.output_excerpt);
@@ -2702,11 +2713,7 @@ fn enrich_verifier_delegation_with_git_diff(
             super::graph_git_train::bounded_git_diff_on_repo(repo_dir, &range, false, 8192, 15);
     }
 
-    if commits.is_empty()
-        && gate_summary.is_none()
-        && diff_stat.is_none()
-        && diff_patch.is_none()
-    {
+    if commits.is_empty() && gate_summary.is_none() && diff_stat.is_none() && diff_patch.is_none() {
         return;
     }
     let section = format_verifier_git_diff_section(
@@ -2772,7 +2779,6 @@ fn build_producer_revision_task(
         return format!("{heading}{original_task}\n\n{revision}");
     }
     bounded_review_task(revision, &format!("\n\n{heading}{original_task}"))
-
 }
 
 /// Construit la consigne finale d'une étape en plaçant le bloc invariant en tête
@@ -2902,10 +2908,17 @@ Si tu produis des faits structurés utiles aux étapes suivantes, termine par un
     if let Some(conv) = step.convergence.as_ref() {
         let mut checks = String::from("\n\n## Contrôles qui suivront ton travail\n");
         if !step.owned_paths.is_empty() {
-            checks.push_str(&format!("Limite les modifications aux chemins autorisés {}.\n", serde_json::json!(step.owned_paths)));
+            checks.push_str(&format!(
+                "Limite les modifications aux chemins autorisés {}.\n",
+                serde_json::json!(step.owned_paths)
+            ));
         }
         let (settings, _, _) = crate::instance_settings::settings_snapshot_nonblocking();
-        let project = step.delegation.project_id.as_deref().unwrap_or(&step.delegation.cwd);
+        let project = step
+            .delegation
+            .project_id
+            .as_deref()
+            .unwrap_or(&step.delegation.cwd);
         let guards = settings.resolve_for_project(Some(project)).effective.guards;
         if guards.enabled && guards.require_clean_worktree {
             checks.push_str("Vérifie que le dossier de travail est propre après ton commit.\n");
@@ -2920,7 +2933,8 @@ Si tu produis des faits structurés utiles aux étapes suivantes, termine par un
         // Ne jamais transmettre une commande partielle ni évincer les données des dépendances.
         let criteria = &conv.verify.task;
         let marker = "\n[Critères incomplets, demande le reste au responsable avant de conclure.]";
-        let room = MAX_TASK_BYTES.saturating_sub(invariant.len() + checks.len() + variable_tail.len().min(8192));
+        let room = MAX_TASK_BYTES
+            .saturating_sub(invariant.len() + checks.len() + variable_tail.len().min(8192));
         if criteria.len() <= room {
             invariant.push_str(&checks);
             invariant.push_str(criteria);
@@ -3558,7 +3572,10 @@ fn format_graph_handoff_message(
             } else {
                 encoded
             };
-            out.push_str(&format!("- `{k}` ({}) : {preview}\n", entry.updated_by_step));
+            out.push_str(&format!(
+                "- `{k}` ({}) : {preview}\n",
+                entry.updated_by_step
+            ));
         }
     }
     out
@@ -3590,10 +3607,11 @@ fn maybe_dispatch_graph_handoff(
         return true;
     }
     let project_hint = handoff.project_id.as_deref().or_else(|| {
-        graph
-            .communication_project
-            .as_ref()
-            .and_then(|p| std::path::Path::new(&p.root).file_name().and_then(|n| n.to_str()))
+        graph.communication_project.as_ref().and_then(|p| {
+            std::path::Path::new(&p.root)
+                .file_name()
+                .and_then(|n| n.to_str())
+        })
     });
     let resolved = super::specialist_requests::resolve_live_specialist_for_role(
         st,
@@ -3602,11 +3620,7 @@ fn maybe_dispatch_graph_handoff(
     )
     .or_else(|err| {
         if project_hint.is_some() && matches!(err, "role_not_found" | "role_scope_denied") {
-            super::specialist_requests::resolve_live_specialist_for_role(
-                st,
-                &handoff.role_id,
-                None,
-            )
+            super::specialist_requests::resolve_live_specialist_for_role(st, &handoff.role_id, None)
         } else {
             Err(err)
         }
@@ -3771,7 +3785,10 @@ pub(super) fn handle_submit(
             {
                 return graph_failure(
                     &code,
-                    &format!("Pré-contrôle refusé sur l'étape '{}' (delegation) : {msg}", s.step_id),
+                    &format!(
+                        "Pré-contrôle refusé sur l'étape '{}' (delegation) : {msg}",
+                        s.step_id
+                    ),
                 );
             }
             if let Some(conv) = &s.convergence {
@@ -3795,7 +3812,10 @@ pub(super) fn handle_submit(
                 {
                     return graph_failure(
                         "convergence_verify_machine_unavailable",
-                        &format!("Pré-contrôle refusé sur l'étape '{}' (convergence.verify) : {msg}", s.step_id),
+                        &format!(
+                            "Pré-contrôle refusé sur l'étape '{}' (convergence.verify) : {msg}",
+                            s.step_id
+                        ),
                     );
                 }
             }
@@ -3825,8 +3845,10 @@ pub(super) fn handle_submit(
             .map(|s| {
                 let mut delegation = effective_producer(s);
                 if delegation.roadmap_ref.is_none() {
-                    delegation.roadmap_ref =
-                        s.roadmap_ref.clone().or_else(|| request.roadmap_ref.clone());
+                    delegation.roadmap_ref = s
+                        .roadmap_ref
+                        .clone()
+                        .or_else(|| request.roadmap_ref.clone());
                 }
                 pin_worktree_base_ref(&mut delegation);
                 delegation.request_id = if s.convergence.is_some() {
@@ -3881,11 +3903,12 @@ pub(super) fn handle_submit(
                             pre_verify_active: false,
                         });
                 let is_root = s.depends_on.is_empty() && s.when == GraphStepCondition::AllSucceeded;
-                let origin_base_commit = if s.base_from_step.is_none() && s.merge_from_steps.is_empty() {
-                    step_origin_base_commit(&delegation)
-                } else {
-                    None
-                };
+                let origin_base_commit =
+                    if s.base_from_step.is_none() && s.merge_from_steps.is_empty() {
+                        step_origin_base_commit(&delegation)
+                    } else {
+                        None
+                    };
                 NativeGraphStepRecord {
                     step_id: s.step_id.clone(),
                     depends_on: s.depends_on.clone(),
@@ -4003,8 +4026,11 @@ pub(super) fn handle_submit(
                     current.steps[idx].model_tier,
                     &mut current.steps[idx].delegation,
                 );
-                let (base_task, bb_reads) =
-                    build_enriched_step_task(&current.steps[idx], &current.steps, &current.blackboard);
+                let (base_task, bb_reads) = build_enriched_step_task(
+                    &current.steps[idx],
+                    &current.steps,
+                    &current.blackboard,
+                );
                 let now_map = unix_timestamp();
                 current.steps[idx].delegation.task = base_task;
                 current.steps[idx].blackboard_reads_injected = bb_reads;
@@ -4039,8 +4065,11 @@ pub(super) fn handle_submit(
                 (String::new(), del, Some(reason))
             } else {
                 consume_graph_budget(&mut current, is_frontier);
-                let (task_text, bb_reads) =
-                    build_enriched_step_task(&current.steps[idx], &current.steps, &current.blackboard);
+                let (task_text, bb_reads) = build_enriched_step_task(
+                    &current.steps[idx],
+                    &current.steps,
+                    &current.blackboard,
+                );
                 del.task = task_text;
                 current.steps[idx].blackboard_reads_injected = bb_reads;
                 current.steps[idx].delegation.engine = del.engine.clone();
@@ -4229,10 +4258,13 @@ fn spawn_graph_launch_thread<F>(
         state: Arc::clone(state),
         key: launch_key.clone(),
     };
-    if let Err(err) = thread::Builder::new().name(thread_name.clone()).spawn(move || {
-        let _key_guard = key_guard;
-        job();
-    }) {
+    if let Err(err) = thread::Builder::new()
+        .name(thread_name.clone())
+        .spawn(move || {
+            let _key_guard = key_guard;
+            job();
+        })
+    {
         warn!(
             "échec de création du thread de lancement de graphe (thread={thread_name}, launch_key={launch_key}) : {err}"
         );
@@ -4277,9 +4309,10 @@ fn adopt_step_start_task_locked(
         cs.phase = "producing".into();
         cs.producer_task_id = Some(task_id.to_string());
         cs.producer_expected_round = 1;
-        let needs_push = cs.iterations.last().is_none_or(|it| {
-            it.iteration != cs.current_iteration || it.tier != cs.escalation_tier
-        });
+        let needs_push = cs
+            .iterations
+            .last()
+            .is_none_or(|it| it.iteration != cs.current_iteration || it.tier != cs.escalation_tier);
         if needs_push {
             cs.iterations.push(NativeGraphConvergenceIteration {
                 iteration: cs.current_iteration,
@@ -4597,7 +4630,10 @@ fn apply_admission_response_locked(
                 let step = &graph.steps[idx];
                 let worker = is_transient_worker_refusal(&result);
                 if let Some(attempt) = start_wait_attempt(
-                    code, worker, step.start_capacity_waits, step.start_worker_waits,
+                    code,
+                    worker,
+                    step.start_capacity_waits,
+                    step.start_worker_waits,
                 ) {
                     // Aucun lancement effectif : rendre la ronde et changer la clé une seule fois.
                     let frontier = step_is_frontier_launch(
@@ -4613,9 +4649,23 @@ fn apply_admission_response_locked(
                     }
                     if worker {
                         let machines = worker_refusal_machines(&result);
-                        notify_worker_wait(st, &graph.owner, &graph.graph_id, step_id, &machines, now);
+                        notify_worker_wait(
+                            st,
+                            &graph.owner,
+                            &graph.graph_id,
+                            step_id,
+                            &machines,
+                            now,
+                        );
                     } else if attempt == 0 {
-                        notify_capacity_wait(st, &graph.owner, &graph.graph_id, step_id, "étape", now);
+                        notify_capacity_wait(
+                            st,
+                            &graph.owner,
+                            &graph.graph_id,
+                            step_id,
+                            "étape",
+                            now,
+                        );
                     }
                     let step = &mut graph.steps[idx];
                     let waits = step.start_capacity_waits;
@@ -4623,18 +4673,21 @@ fn apply_admission_response_locked(
                         capacity_wait_request_id(&step.delegation.request_id, waits, waits + 1);
                     step.start_capacity_waits += 1;
                     step.start_worker_waits += u16::from(worker);
-                    step.start_not_before = Some(now.saturating_add(verifier_capacity_wait_secs(attempt)));
+                    step.start_not_before =
+                        Some(now.saturating_add(verifier_capacity_wait_secs(attempt)));
                     step.state = "waiting_dependencies".into();
                     return;
                 }
                 graph.steps[idx].state = "failed".into();
-                graph.steps[idx].error = Some(format_admission_refusal_error(
-                    None, &result, code, "", 768,
-                ));
-                let mut detail = extract_admission_error_detail(&result).unwrap_or_else(|| json!({}));
+                graph.steps[idx].error =
+                    Some(format_admission_refusal_error(None, &result, code, "", 768));
+                let mut detail =
+                    extract_admission_error_detail(&result).unwrap_or_else(|| json!({}));
                 // Le graphe ne rejoue pas cette clé et l'entretien clôt son admission :
                 // le dire au parent, qui sinon ignore s'il peut relancer sans doublon.
-                detail["graph_step_closed"] = json!("Étape close par le graphe avant toute tâche : aucune mission ne sera lancée sous cette clé. Pour reprendre ce travail, soumettre une nouvelle étape sous une nouvelle clé ; cela ne crée pas de doublon.");
+                detail["graph_step_closed"] = json!(
+                    "Étape close par le graphe avant toute tâche : aucune mission ne sera lancée sous cette clé. Pour reprendre ce travail, soumettre une nouvelle étape sous une nouvelle clé ; cela ne crée pas de doublon."
+                );
                 graph.steps[idx].error_detail = Some(detail);
                 graph.steps[idx].finished_at = Some(now);
                 if let Some(cs) = graph.steps[idx].convergence_state.as_mut() {
@@ -4898,9 +4951,17 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
             .filter(|s| !s.is_empty())
             .unwrap_or("auto")
             .to_string();
-        let producer_model = step.convergence_state.as_ref()
-            .and_then(|cs| cs.iterations.iter().rev().find_map(|it| it.producer_model.clone()))
-            .or_else(|| step.delegation.model.clone()).unwrap_or_default();
+        let producer_model = step
+            .convergence_state
+            .as_ref()
+            .and_then(|cs| {
+                cs.iterations
+                    .iter()
+                    .rev()
+                    .find_map(|it| it.producer_model.clone())
+            })
+            .or_else(|| step.delegation.model.clone())
+            .unwrap_or_default();
         let model_tier = step
             .model_tier
             .map(|t| t.as_str().to_string())
@@ -4972,13 +5033,22 @@ fn persist_graph_with_pending_metrics(st: &DaemonState, graph: &mut NativeGraphR
                 producer_model,
                 verifier_engine,
                 verifier_model,
-                first_verifier_engine: cs.iterations.first().and_then(|it| it.verifier_engine.clone()),
-                first_verifier_model: cs.iterations.first().and_then(|it| it.verifier_model.clone()),
-                first_approved: cs.iterations.first().and_then(|it| match it.verdict.as_deref() {
-                    Some("approve") => Some(true),
-                    Some("revise" | "escalate") => Some(false),
-                    _ => None,
-                }),
+                first_verifier_engine: cs
+                    .iterations
+                    .first()
+                    .and_then(|it| it.verifier_engine.clone()),
+                first_verifier_model: cs
+                    .iterations
+                    .first()
+                    .and_then(|it| it.verifier_model.clone()),
+                first_approved: cs
+                    .iterations
+                    .first()
+                    .and_then(|it| match it.verdict.as_deref() {
+                        Some("approve") => Some(true),
+                        Some("revise" | "escalate") => Some(false),
+                        _ => None,
+                    }),
                 verifier_orthogonal,
                 outcome,
                 iterations_used,
@@ -5154,7 +5224,8 @@ fn cancel_graph_phase1(
                         }
                     }
                     for cid in candidates {
-                        if !tasks_to_cancel.contains(&cid) && task_is_cancellable_for_graph(st, &cid)
+                        if !tasks_to_cancel.contains(&cid)
+                            && task_is_cancellable_for_graph(st, &cid)
                         {
                             tasks_to_cancel.push(cid);
                         }
@@ -5409,11 +5480,9 @@ fn extract_task_model_prompt_machine(
             prompt.clone(),
             machine_id.clone(),
         ),
-        NativeDelegationRequest::AutoDelegateV2(req) => (
-            req.model.clone(),
-            req.task.clone(),
-            req.machine_id.clone(),
-        ),
+        NativeDelegationRequest::AutoDelegateV2(req) => {
+            (req.model.clone(), req.task.clone(), req.machine_id.clone())
+        }
         _ => (None, String::new(), None),
     };
     let machine = task
@@ -5440,11 +5509,20 @@ fn task_phase_label(state: &str) -> &'static str {
 
 fn graph_summary_item(graph: &NativeGraphRecord) -> Value {
     let total = graph.steps.len();
-    let completed = graph.steps.iter().filter(|s| s.state == "completed").count();
+    let completed = graph
+        .steps
+        .iter()
+        .filter(|s| s.state == "completed")
+        .count();
     let skipped = graph
         .steps
         .iter()
-        .filter(|s| matches!(s.state.as_str(), "skipped_condition_not_met" | "skipped_dependency_failed"))
+        .filter(|s| {
+            matches!(
+                s.state.as_str(),
+                "skipped_condition_not_met" | "skipped_dependency_failed"
+            )
+        })
         .count();
     let running = graph
         .steps
@@ -5457,7 +5535,11 @@ fn graph_summary_item(graph: &NativeGraphRecord) -> Value {
         .filter(|s| s.state == "waiting_dependencies")
         .count();
     let failed = graph.steps.iter().filter(|s| s.state == "failed").count();
-    let cancelled = graph.steps.iter().filter(|s| s.state == "cancelled").count();
+    let cancelled = graph
+        .steps
+        .iter()
+        .filter(|s| s.state == "cancelled")
+        .count();
     let done = completed + skipped + failed + cancelled;
 
     let mut engines_set = BTreeSet::new();
@@ -5705,41 +5787,40 @@ pub(super) fn handle_activity_list(
     }
 
     let mut items: Vec<(bool, i64, String, Value, PageSource)> = Vec::new();
-    if kind_norm == "all" || kind_norm == "graph" || multi_only {
-        if let Ok(graphs) = st
+    if (kind_norm == "all" || kind_norm == "graph" || multi_only)
+        && let Ok(graphs) = st
             .delegation_store
             .list_activity_graphs(&state_norm, sql_limit)
-        {
-            for g in graphs {
-                if multi_only && g.steps.len() <= 1 {
-                    continue;
-                }
-                let row = graph_summary_item(&g);
-                items.push((
-                    row["is_active"].as_bool().unwrap_or(false),
-                    row["updated_at"].as_i64().unwrap_or(0),
-                    g.graph_id.clone(),
-                    row,
-                    PageSource::Graph(g),
-                ));
+    {
+        for g in graphs {
+            if multi_only && g.steps.len() <= 1 {
+                continue;
             }
+            let row = graph_summary_item(&g);
+            items.push((
+                row["is_active"].as_bool().unwrap_or(false),
+                row["updated_at"].as_i64().unwrap_or(0),
+                g.graph_id.clone(),
+                row,
+                PageSource::Graph(g),
+            ));
         }
     }
-    if !multi_only && (kind_norm == "all" || kind_norm == "task") {
-        if let Ok(tasks) = st
+    if !multi_only
+        && (kind_norm == "all" || kind_norm == "task")
+        && let Ok(tasks) = st
             .delegation_store
             .list_standalone_tasks(&state_norm, sql_limit)
-        {
-            for t in tasks {
-                let row = task_summary_item(&t);
-                items.push((
-                    row["is_active"].as_bool().unwrap_or(false),
-                    row["updated_at"].as_i64().unwrap_or(0),
-                    t.task_id.clone(),
-                    row,
-                    PageSource::Task(t),
-                ));
-            }
+    {
+        for t in tasks {
+            let row = task_summary_item(&t);
+            items.push((
+                row["is_active"].as_bool().unwrap_or(false),
+                row["updated_at"].as_i64().unwrap_or(0),
+                t.task_id.clone(),
+                row,
+                PageSource::Task(t),
+            ));
         }
     }
 
@@ -6014,7 +6095,9 @@ fn build_reconstructed_timeline(graph: &NativeGraphRecord) -> Vec<Value> {
                         it.iteration,
                         format!(
                             "Étape {} · itération {}/{}{tier_txt}",
-                            step.step_id, it.iteration, cs.total_max_iterations.max(cs.max_iterations)
+                            step.step_id,
+                            it.iteration,
+                            cs.total_max_iterations.max(cs.max_iterations)
                         ),
                         "iteration_started".to_string(),
                         Some("running".to_string()),
@@ -6152,19 +6235,21 @@ fn build_reconstructed_timeline(graph: &NativeGraphRecord) -> Vec<Value> {
     events
         .into_iter()
         .enumerate()
-        .map(|(seq, (ts, priority, step_id, iteration, label, kind, ev_state, estimated))| {
-            json!({
-                "seq": seq,
-                "ts": ts,
-                "priority": priority,
-                "kind": kind,
-                "step_id": if step_id.is_empty() { Value::Null } else { json!(step_id) },
-                "iteration": if iteration == 0 { Value::Null } else { json!(iteration) },
-                "state": ev_state,
-                "label": label,
-                "estimated": estimated,
-            })
-        })
+        .map(
+            |(seq, (ts, priority, step_id, iteration, label, kind, ev_state, estimated))| {
+                json!({
+                    "seq": seq,
+                    "ts": ts,
+                    "priority": priority,
+                    "kind": kind,
+                    "step_id": if step_id.is_empty() { Value::Null } else { json!(step_id) },
+                    "iteration": if iteration == 0 { Value::Null } else { json!(iteration) },
+                    "state": ev_state,
+                    "label": label,
+                    "estimated": estimated,
+                })
+            },
+        )
         .collect()
 }
 
@@ -6270,11 +6355,15 @@ pub(super) fn handle_activity_detail(
                 match resolve_task_by_id_or_prefix(&st.delegation_store, trimmed) {
                     Ok(Some(t)) => ResolvedActivityTarget::Task(t),
                     Err(refusal) => return refusal,
-                    Ok(None) => match resolve_graph_by_id_or_prefix(&st.delegation_store, trimmed) {
-                        Ok(Some(g)) => ResolvedActivityTarget::Graph(g),
-                        Ok(None) => return graph_failure("not_found", "Graphe ou tâche introuvable."),
-                        Err(refusal) => return refusal,
-                    },
+                    Ok(None) => {
+                        match resolve_graph_by_id_or_prefix(&st.delegation_store, trimmed) {
+                            Ok(Some(g)) => ResolvedActivityTarget::Graph(g),
+                            Ok(None) => {
+                                return graph_failure("not_found", "Graphe ou tâche introuvable.");
+                            }
+                            Err(refusal) => return refusal,
+                        }
+                    }
                 }
             }
         }
@@ -6448,7 +6537,10 @@ pub(super) fn handle_activity_detail(
                 obj.insert("is_active".into(), json!(graph.state == "running"));
                 obj.insert("created_at".into(), json!(graph.created_at));
                 obj.insert("updated_at".into(), json!(graph.updated_at));
-                obj.insert("finished_at".into(), json!(derive_graph_finished_at(&graph)));
+                obj.insert(
+                    "finished_at".into(),
+                    json!(derive_graph_finished_at(&graph)),
+                );
                 obj.insert("topological_order".into(), json!(graph.topological_order));
                 obj.insert("steps".into(), json!(enriched_steps));
                 obj.insert("usage".into(), graph_usage);
@@ -6587,7 +6679,10 @@ fn projected_graph_step_error(step: &NativeGraphStepRecord) -> Option<std::borro
     // Les graphes terminés avant la correction gardent leur reçu d’origine.
     if error.starts_with("map_items_failed:")
         && let Some(map) = &step.map_state
-        && map.items.iter().all(|item| map_item_is_terminal(&item.state))
+        && map
+            .items
+            .iter()
+            .all(|item| map_item_is_terminal(&item.state))
     {
         return Some(map_items_failure_summary(&map.items).into());
     }
@@ -6703,9 +6798,10 @@ fn requeue_map_item_after_start_failure(
         .as_deref()
         .is_some_and(|e| e.starts_with("remote_start_failed"));
     let produced = task.mission_issued_at.is_some()
-        || task.workspace.as_ref().is_some_and(|ws| {
-            ws.commit_count.unwrap_or(0) > 0 || ws.dirty == Some(true)
-        });
+        || task
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.commit_count.unwrap_or(0) > 0 || ws.dirty == Some(true));
     if !start_failed || produced {
         return false;
     }
@@ -6853,8 +6949,10 @@ fn sync_map_step_from_tasks(
                 changed = true;
             }
             "queued"
-                if super::native_delegation::task_admission_interrupted_before_prepared(st, &task)
-                    .unwrap_or(false) =>
+                if super::native_delegation::task_admission_interrupted_before_prepared(
+                    st, &task,
+                )
+                .unwrap_or(false) =>
             {
                 apply_map_item_failed(
                     graph,
@@ -6867,9 +6965,7 @@ fn sync_map_step_from_tasks(
                 to_cancel.push(task_id);
                 changed = true;
             }
-            "queued" | "starting"
-                if super::native_delegation::task_remote_start_stalled(&task) =>
-            {
+            "queued" | "starting" if super::native_delegation::task_remote_start_stalled(&task) => {
                 apply_map_item_failed(
                     graph,
                     idx,
@@ -7407,9 +7503,7 @@ fn try_schedule_flex_step_quota_failover(
                     step.delegation.pin = None;
                 }
             }
-        } else if has_model_or_engine
-            && step.delegation.quota_fallback_authorized != Some(true)
-        {
+        } else if has_model_or_engine && step.delegation.quota_fallback_authorized != Some(true) {
             // Jamais changer silencieusement de fournisseur/modele sur un pin moteur/modele
             // sans autorisation explicite `quota_fallback_authorized=true`.
             return false;
@@ -7492,12 +7586,10 @@ fn sync_steps_from_tasks(
                     &ptask,
                 )
             {
-                graph.steps[idx].factual_summary = Some(
-                    super::native_delegation::factual_summary(
-                        &ptask,
-                        ptask.result.as_ref().map(String::len),
-                    ),
-                );
+                graph.steps[idx].factual_summary = Some(super::native_delegation::factual_summary(
+                    &ptask,
+                    ptask.result.as_ref().map(String::len),
+                ));
                 changed = true;
             }
             continue;
@@ -7522,8 +7614,7 @@ fn sync_steps_from_tasks(
                 to_cancel.extend(cancels);
                 c
             } else {
-                let (c, cancels) =
-                    sync_convergence_step_from_tasks(st, &mut graph.steps[idx], now);
+                let (c, cancels) = sync_convergence_step_from_tasks(st, &mut graph.steps[idx], now);
                 to_cancel.extend(cancels);
                 c
             };
@@ -7590,8 +7681,10 @@ fn sync_steps_from_tasks(
                 changed = true;
             }
             "queued"
-                if super::native_delegation::task_admission_interrupted_before_prepared(st, &task)
-                    .unwrap_or(false) =>
+                if super::native_delegation::task_admission_interrupted_before_prepared(
+                    st, &task,
+                )
+                .unwrap_or(false) =>
             {
                 graph.steps[idx].state = "failed".into();
                 graph.steps[idx].finished_at = Some(now);
@@ -7601,9 +7694,7 @@ fn sync_steps_from_tasks(
                 to_cancel.push(task_id);
                 changed = true;
             }
-            "queued" | "starting"
-                if super::native_delegation::task_remote_start_stalled(&task) =>
-            {
+            "queued" | "starting" if super::native_delegation::task_remote_start_stalled(&task) => {
                 graph.steps[idx].state = "failed".into();
                 graph.steps[idx].finished_at = Some(now);
                 graph.steps[idx].error = task
@@ -7688,13 +7779,22 @@ const MAX_VERIFIER_CAPACITY_WAITS: u16 = 48;
 
 /// Prévient l'agent propriétaire du graphe qu'une étape attend une place libre
 /// (plafond de missions atteint), une seule fois par étape et par rôle.
-fn notify_capacity_wait(st: &DaemonState, owner: &str, graph_id: &str, step_id: &str, what: &str, now: i64) {
+fn notify_capacity_wait(
+    st: &DaemonState,
+    owner: &str,
+    graph_id: &str,
+    step_id: &str,
+    what: &str,
+    now: i64,
+) {
     let (per_agent, fleet) = crate::instance_settings::mission_caps();
     let body = format!(
         "Bridget : plafond de missions atteint ({per_agent} missions actives par agent, ou {fleet} sur la flotte). La {what} « {step_id} » du graphe {graph_id} attend qu'une place se libère ; nouvel essai dans 30 s, puis jusqu'à 5 min d'intervalle, pendant 4 h au plus. Rien à faire : le travail déjà produit est conservé. Pour aller plus vite, terminez ou annulez une mission devenue inutile. Ce plafond se règle dans la console Bridget, onglet Quotas & cache."
     );
     let id = format!("capacity-wait:{graph_id}:{step_id}:{what}");
-    if let Err(error) = crate::information_notices::post(st.store.connection(), owner, &id, &body, now) {
+    if let Err(error) =
+        crate::information_notices::post(st.store.connection(), owner, &id, &body, now)
+    {
         warn!("avis de plafond non déposé : {error}");
     }
 }
@@ -7720,7 +7820,10 @@ fn start_wait_attempt(code: &str, worker: bool, total: u16, disconnected: u16) -
 /// connues sont `worker_unavailable`. Une autre raison (compte, projet, capacité)
 /// garde l'échec immédiat, car attendre ne la résoudrait pas.
 fn is_transient_worker_refusal(result: &Value) -> bool {
-    let code = result["code"].as_str().or_else(|| result["error"].as_str()).unwrap_or("");
+    let code = result["code"]
+        .as_str()
+        .or_else(|| result["error"].as_str())
+        .unwrap_or("");
     if code == "worker_unavailable" {
         return true;
     }
@@ -7743,20 +7846,37 @@ fn is_transient_worker_refusal(result: &Value) -> bool {
 fn worker_refusal_machines(result: &Value) -> String {
     let mut machines: Vec<&str> = result["detail"]["probe_targets"]
         .as_array()
-        .map(|list| list.iter().filter_map(|t| t["machine_id"].as_str()).collect())
+        .map(|list| {
+            list.iter()
+                .filter_map(|t| t["machine_id"].as_str())
+                .collect()
+        })
         .unwrap_or_default();
     machines.sort_unstable();
     machines.dedup();
-    if machines.is_empty() { "la machine demandée".into() } else { machines.join(", ") }
+    if machines.is_empty() {
+        "la machine demandée".into()
+    } else {
+        machines.join(", ")
+    }
 }
 
 /// Prévient une fois l'agent propriétaire qu'une étape attend le retour d'un worker.
-fn notify_worker_wait(st: &DaemonState, owner: &str, graph_id: &str, step_id: &str, machines: &str, now: i64) {
+fn notify_worker_wait(
+    st: &DaemonState,
+    owner: &str,
+    graph_id: &str,
+    step_id: &str,
+    machines: &str,
+    now: i64,
+) {
     let body = format!(
         "Bridget : le worker de {machines} est momentanément déconnecté. L'étape « {step_id} » du graphe {graph_id} attend son retour au lieu d'échouer ; nouvel essai dans 30 s, puis jusqu'à 5 min d'intervalle, pendant 30 min au plus. Rien à faire : aucune mission n'a démarré et le graphe relance seul sous une nouvelle clé. Si l'attente dure, vérifiez que la machine est allumée et joignable."
     );
     let id = format!("worker-wait:{graph_id}:{step_id}");
-    if let Err(error) = crate::information_notices::post(st.store.connection(), owner, &id, &body, now) {
+    if let Err(error) =
+        crate::information_notices::post(st.store.connection(), owner, &id, &body, now)
+    {
         warn!("avis d'attente de worker non déposé : {error}");
     }
 }
@@ -7838,8 +7958,7 @@ pub(crate) fn sync_convergence_step_from_tasks(
                         step.state = "failed".into();
                         step.error = Some(format!(
                             "producer_workspace_unknown: Bridget n'a pas pu lire le dossier de travail du producteur (tâche {task_id}) : son commit produit est inconnu, la vérification n'a donc pas été lancée sur une autre révision. Le travail est conservé dans {} (branche {}). Relisez la tête de cette branche puis faites vérifier ce commit exact (expected_base_commit), sous une nouvelle clé.",
-                            ws.path,
-                            ws.branch
+                            ws.path, ws.branch
                         ));
                         step.finished_at = Some(now);
                         return (true, Vec::new());
@@ -7984,9 +8103,10 @@ pub(crate) fn sync_convergence_step_from_tasks(
                             Some(&task.definition.command),
                             task_effective_model(&task),
                         );
-                        let free = step.convergence.as_ref().is_some_and(|c| {
-                            c.verify.engine.is_none() && c.verify.model.is_none()
-                        });
+                        let free = step
+                            .convergence
+                            .as_ref()
+                            .is_some_and(|c| c.verify.engine.is_none() && c.verify.model.is_none());
                         if free
                             && !fam.is_empty()
                             && !cs.verifier_exhausted_families.iter().any(|f| f == fam)
@@ -8035,7 +8155,9 @@ pub(crate) fn sync_convergence_step_from_tasks(
                 "failed"
                     if (is_quota_exhausted_verifier_failure(task.error.as_deref())
                         || ((is_deterministic_verifier_engine_failure(task.error.as_deref())
-                            || is_recoverable_verifier_adapter_failure(task.error.as_deref()))
+                            || is_recoverable_verifier_adapter_failure(
+                                task.error.as_deref(),
+                            ))
                             && step.convergence.as_ref().is_some_and(|c| {
                                 c.verify.engine.is_none() && c.verify.model.is_none()
                             })))
@@ -8069,8 +8191,8 @@ pub(crate) fn sync_convergence_step_from_tasks(
                             .producer_task_id
                             .as_deref()
                             .and_then(|ptid| st.delegation_store.get(ptid).ok().flatten());
-                        let f = pt
-                            .as_ref()
+
+                        pt.as_ref()
                             .map(|t| {
                                 super::native_delegation::effective_engine_family(
                                     Some(&t.definition.command),
@@ -8083,8 +8205,7 @@ pub(crate) fn sync_convergence_step_from_tasks(
                                     step.delegation.engine.as_deref(),
                                     step.delegation.model.as_deref(),
                                 )
-                            });
-                        f
+                            })
                     } else {
                         ""
                     };
@@ -8366,8 +8487,7 @@ pub(crate) fn apply_producer_iteration_result(
             .iterations
             .iter()
             .rev()
-            .skip(1)
-            .next()
+            .nth(1)
             .is_some_and(|prev| prev.verdict.as_deref() == Some("gate_failed"));
     if cs.stop_on_stagnation
         && repeated_commit
@@ -8601,17 +8721,29 @@ pub(crate) fn apply_gate_result(
 /// produit : artefact compilé (build/, .node, .wasm), dépendance (node_modules, paquet nommé)
 /// ou données hors dépôt. Un fichier source relatif absent reste une faute du producteur.
 fn gate_environment_missing(output: &str) -> Option<String> {
-    let markers = ["Cannot find module '", "Cannot find package '", "ENOENT: no such file or directory, open '", "ENOENT: no such file or directory, stat '"];
+    let markers = [
+        "Cannot find module '",
+        "Cannot find package '",
+        "ENOENT: no such file or directory, open '",
+        "ENOENT: no such file or directory, stat '",
+    ];
     for line in output.lines() {
         for marker in markers {
-            let Some(start) = line.find(marker) else { continue };
+            let Some(start) = line.find(marker) else {
+                continue;
+            };
             let rest = &line[start + marker.len()..];
             let name = rest.split('\'').next().unwrap_or("");
             let lower = name.to_ascii_lowercase();
-            let artefact = lower.contains("/build/") || lower.starts_with("build/")
-                || lower.ends_with(".node") || lower.ends_with(".wasm") || lower.contains("/node_modules/");
-            let package = marker.starts_with("Cannot find") && !name.starts_with('.')
-                && !name.starts_with('/') && !name.is_empty()
+            let artefact = lower.contains("/build/")
+                || lower.starts_with("build/")
+                || lower.ends_with(".node")
+                || lower.ends_with(".wasm")
+                || lower.contains("/node_modules/");
+            let package = marker.starts_with("Cannot find")
+                && !name.starts_with('.')
+                && !name.starts_with('/')
+                && !name.is_empty()
                 && (!name.contains('/') || name.starts_with('@'));
             if artefact || package {
                 return Some(name.chars().take(160).collect());
@@ -8907,8 +9039,9 @@ fn admit_graph_delegation_with_retry(
     auto_orthogonal_fallback: bool,
 ) -> (DaemonToWrapper, bool) {
     // ~40 s au total : couvre aussi le retour des liaisons après un redémarrage du maître.
-    const PENDING_DELAYS_MS: &[u64] =
-        &[400, 800, 1200, 1600, 2000, 2500, 3000, 3500, 5000, 8000, 12000];
+    const PENDING_DELAYS_MS: &[u64] = &[
+        400, 800, 1200, 1600, 2000, 2500, 3000, 3500, 5000, 8000, 12000,
+    ];
     const START_RECOVERY_DELAYS_MS: &[u64] = &[1500, 3000, 5000];
     let call_once_with_pending = |del: &AutoDelegateV2| -> DaemonToWrapper {
         let mut resp = super::native_delegation::handle_with_fact_and_producer_commit_pub(
@@ -9510,8 +9643,7 @@ fn maybe_send_graph_terminal_notice(
     if matches!(
         outcome,
         DaemonToWrapper::IdempotencyResult {
-            issue: IdempotencyIssue::Accepted { .. }
-                | IdempotencyIssue::OutcomeUnknown { .. },
+            issue: IdempotencyIssue::Accepted { .. } | IdempotencyIssue::OutcomeUnknown { .. },
             ..
         }
     ) || matches!(
@@ -9550,7 +9682,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             return;
         };
         if graphs.is_empty() {
-            st.delegation_store.graph_cycle_at.set(Some(unix_timestamp()));
+            st.delegation_store
+                .graph_cycle_at
+                .set(Some(unix_timestamp()));
             return;
         }
         let count = graphs.len();
@@ -9657,21 +9791,17 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         let mut delegation = graph.steps[idx].delegation.clone();
                         // Reprise après redémarrage entre persistance `native_delegations` et mise à jour graphe :
                         // adopter la tâche déjà créée pour `(owner, request_id)` sans ré-admission ni double budget.
-                        if let Ok(Some(tid)) = st
-                            .delegation_store
-                            .find_task_id_by_owner_and_request_id(&graph.owner, &delegation.request_id)
+                        if let Ok(Some(tid)) =
+                            st.delegation_store.find_task_id_by_owner_and_request_id(
+                                &graph.owner,
+                                &delegation.request_id,
+                            )
                         {
                             st.graph_launching_steps.remove(&launch_key);
-                            let suppress = graph.notify_policy
-                                == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                            let suppress =
+                                graph.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
                             adopt_step_start_task_locked(
-                                &mut graph,
-                                idx,
-                                &step_id,
-                                &tid,
-                                suppress,
-                                &st,
-                                now,
+                                &mut graph, idx, &step_id, &tid, suppress, &st, now,
                             );
                             dirty = true;
                             continue;
@@ -9847,8 +9977,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             .find_task_id_by_owner_and_request_id(&graph.owner, &fallback_req_id)
                         {
                             st.graph_launching_steps.remove(&launch_key);
-                            let suppress = graph.notify_policy
-                                == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                            let suppress =
+                                graph.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
                             if let Some(ms) = graph.steps[idx].map_state.as_mut() {
                                 if let Some(slot) =
                                     ms.worker_slots.iter_mut().find(|s| s.slot_id == slot_id)
@@ -10026,20 +10156,20 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         }
                         let expected_commit_opt = cs.last_producer_commit.clone();
                         let producer_tid_opt = cs.producer_task_id.clone();
-                        let joined_cwd_opt = if producer_tid_opt.is_none()
-                            && (graph.steps[idx].git_join_only
-                                || !graph.steps[idx].merge_from_steps.is_empty())
-                        {
-                            Some(
-                                st.registry
-                                    .resolve_local_repo_path(graph.steps[idx].delegation.cwd.trim()),
-                            )
-                        } else {
-                            None
-                        };
-                        let Some(expected_commit) = expected_commit_opt.filter(|_| {
-                            producer_tid_opt.is_some() || joined_cwd_opt.is_some()
-                        }) else {
+                        let joined_cwd_opt =
+                            if producer_tid_opt.is_none()
+                                && (graph.steps[idx].git_join_only
+                                    || !graph.steps[idx].merge_from_steps.is_empty())
+                            {
+                                Some(st.registry.resolve_local_repo_path(
+                                    graph.steps[idx].delegation.cwd.trim(),
+                                ))
+                            } else {
+                                None
+                            };
+                        let Some(expected_commit) = expected_commit_opt
+                            .filter(|_| producer_tid_opt.is_some() || joined_cwd_opt.is_some())
+                        else {
                             apply_gate_result(
                                 &mut graph.steps[idx],
                                 crate::deterministic_gate::GateExecOutput {
@@ -10213,8 +10343,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         if !st.graph_launching_steps.insert(launch_key.clone()) {
                             continue;
                         }
-                        let mut verify_del = pre_verify_resolved_del
-                            .unwrap_or_else(|| conv.verify.clone());
+                        let mut verify_del =
+                            pre_verify_resolved_del.unwrap_or_else(|| conv.verify.clone());
                         verify_del.request_id = convergence_step_request_id(
                             &graph.request_id,
                             &step_id,
@@ -10225,13 +10355,15 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         // Reprise idempotente après redémarrage du coordinateur entre INSERT dans
                         // `native_delegations` et UPDATE de `native_delegation_graphs` : adopter la
                         // tâche vérificateur déjà persistée sans ré-admission (`envelope_mismatch`).
-                        if let Ok(Some(tid)) = st
-                            .delegation_store
-                            .find_task_id_by_owner_and_request_id(&graph.owner, &verify_del.request_id)
+                        if let Ok(Some(tid)) =
+                            st.delegation_store.find_task_id_by_owner_and_request_id(
+                                &graph.owner,
+                                &verify_del.request_id,
+                            )
                         {
                             st.graph_launching_steps.remove(&launch_key);
-                            let suppress = graph.notify_policy
-                                == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                            let suppress =
+                                graph.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
                             graph.steps[idx].task_id = Some(tid.clone());
                             if let Some(state_mut) = graph.steps[idx].convergence_state.as_mut() {
                                 state_mut.phase = "verifying".into();
@@ -10303,10 +10435,10 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 .map(String::as_str)
                                 .collect();
                             let enforce_diff = conv.different_provider
-                                && pre_verify_opt.as_ref().is_none_or(|pv| pv.different_provider);
-                            if enforce_diff
-                                && !prod_fam.is_empty()
-                                && !excluded.contains(&prod_fam)
+                                && pre_verify_opt
+                                    .as_ref()
+                                    .is_none_or(|pv| pv.different_provider);
+                            if enforce_diff && !prod_fam.is_empty() && !excluded.contains(&prod_fam)
                             {
                                 excluded.push(prod_fam);
                             }
@@ -10314,8 +10446,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 && !excluded.contains(&verify_fam)
                                 && (!enforce_diff
                                     || (!prod_fam.is_empty() && verify_fam != prod_fam));
-                            if explicit_ok && (is_pre_verify || cs.verifier_exhausted_families.is_empty()) {
-                                orthogonal_flag = Some(!prod_fam.is_empty() && verify_fam != prod_fam);
+                            if explicit_ok
+                                && (is_pre_verify || cs.verifier_exhausted_families.is_empty())
+                            {
+                                orthogonal_flag =
+                                    Some(!prod_fam.is_empty() && verify_fam != prod_fam);
                             } else if !excluded.is_empty() {
                                 // Choix automatique : écarter aussi les familles dont la relecture
                                 // mesurée est aberrante (presque tout refusé au premier passage).
@@ -10338,8 +10473,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         verify_del.machine_id.as_deref(),
                                     )
                                 });
-                                if let Some(pick) = pick
-                                {
+                                if let Some(pick) = pick {
                                     verify_del.engine = Some(pick.engine);
                                     verify_del.model = pick.model;
                                     verify_del.effort = None;
@@ -10411,8 +10545,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             .find_task_id_by_owner_and_request_id(&graph.owner, &fallback_req_id)
                         {
                             st.graph_launching_steps.remove(&launch_key);
-                            let suppress = graph.notify_policy
-                                == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                            let suppress =
+                                graph.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
                             adopt_convergence_next_produce_task_locked(
                                 &mut graph,
                                 idx,
@@ -10664,9 +10798,8 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         cs.current_iteration,
                                         &format!("cand{cid}-prod"),
                                     );
-                                    if let Ok(Some(tid)) = st
-                                        .delegation_store
-                                        .find_task_id_by_owner_and_request_id(
+                                    if let Ok(Some(tid)) =
+                                        st.delegation_store.find_task_id_by_owner_and_request_id(
                                             &graph.owner,
                                             &cand_prod_req_id,
                                         )
@@ -10755,10 +10888,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         .as_deref()
                                         .map(super::native_delegation::normalize_engine_family)
                                         .filter(|f| !f.is_empty())
+                                        && !used_families.iter().any(|u| u == fam)
                                     {
-                                        if !used_families.iter().any(|u| u == fam) {
-                                            used_families.push(fam.to_string());
-                                        }
+                                        used_families.push(fam.to_string());
                                     }
                                     // Garantir des worktrees isolés sans collision de branche entre candidats.
                                     match &mut cand_del.workspace {
@@ -10782,26 +10914,27 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         &mut cand_del,
                                         cs.last_producer_commit.as_deref(),
                                     );
-                                    let producer_source = resolve_convergence_producer_commit_source(
-                                        &st.delegation_store,
-                                        &graph.owner,
-                                        &graph.steps[idx].delegation,
-                                        graph.steps[idx].origin_base_commit.as_deref(),
-                                        &cs,
-                                        None,
-                                        &mut cand_del,
-                                    )
-                                    .or_else(|| {
-                                        resolve_joined_commit_source_for_step(
-                                            &graph.steps,
+                                    let producer_source =
+                                        resolve_convergence_producer_commit_source(
                                             &st.delegation_store,
                                             &graph.owner,
-                                            &graph.steps[idx],
+                                            &graph.steps[idx].delegation,
                                             graph.steps[idx].origin_base_commit.as_deref(),
-                                            cs.last_producer_commit.as_deref(),
+                                            &cs,
+                                            None,
                                             &mut cand_del,
                                         )
-                                    });
+                                        .or_else(|| {
+                                            resolve_joined_commit_source_for_step(
+                                                &graph.steps,
+                                                &st.delegation_store,
+                                                &graph.owner,
+                                                &graph.steps[idx],
+                                                graph.steps[idx].origin_base_commit.as_deref(),
+                                                cs.last_producer_commit.as_deref(),
+                                                &mut cand_del,
+                                            )
+                                        });
                                     cand_del.request_id = convergence_step_request_id(
                                         &graph.request_id,
                                         &step_id,
@@ -10950,9 +11083,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         cs.current_iteration,
                                         &format!("cand{cid}-ver"),
                                     );
-                                    if let Ok(Some(tid)) = st
-                                        .delegation_store
-                                        .find_task_id_by_owner_and_request_id(&graph.owner, &cand_verify_req_id)
+                                    if let Ok(Some(tid)) =
+                                        st.delegation_store.find_task_id_by_owner_and_request_id(
+                                            &graph.owner,
+                                            &cand_verify_req_id,
+                                        )
                                     {
                                         st.graph_launching_steps.remove(&launch_key);
                                         let suppress = graph.notify_policy
@@ -10982,20 +11117,22 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                         cand.producer_commit.as_deref(),
                                         &mut verify_del,
                                     );
-                                    let producer_source = resolve_graph_producer_commit_source_with_origin(
-                                        &st.delegation_store,
-                                        &graph.owner,
-                                        &graph.steps[idx].delegation,
-                                        graph.steps[idx].origin_base_commit.as_deref(),
-                                        cand.producer_task_id.as_deref(),
-                                        cand.producer_commit.as_deref(),
-                                        &mut verify_del,
-                                    );
+                                    let producer_source =
+                                        resolve_graph_producer_commit_source_with_origin(
+                                            &st.delegation_store,
+                                            &graph.owner,
+                                            &graph.steps[idx].delegation,
+                                            graph.steps[idx].origin_base_commit.as_deref(),
+                                            cand.producer_task_id.as_deref(),
+                                            cand.producer_commit.as_deref(),
+                                            &mut verify_del,
+                                        );
                                     let mut auto_orthogonal = false;
                                     if conv.different_provider {
-                                        let prod_task = cand.producer_task_id.as_deref().and_then(
-                                            |ptid| st.delegation_store.get(ptid).ok().flatten(),
-                                        );
+                                        let prod_task =
+                                            cand.producer_task_id.as_deref().and_then(|ptid| {
+                                                st.delegation_store.get(ptid).ok().flatten()
+                                            });
                                         let prod_fam = prod_task
                                             .as_ref()
                                             .map(|t| {
@@ -11111,7 +11248,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 presence_events.extend(build_graph_presence_events(&graph, now));
             }
         }
-        st.delegation_store.graph_cycle_at.set(Some(unix_timestamp()));
+        st.delegation_store
+            .graph_cycle_at
+            .set(Some(unix_timestamp()));
         drop(st);
         log::debug!(
             "Suivi de {} graphes : attente du verrou {:?}, lecture {:?}, durée sous verrou {:?}",
@@ -11141,244 +11280,244 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
 
 // Les exécutions démarrent après libération du verrou de planification.
 fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
-        let state_bg = Arc::clone(state);
-        match job {
-            GraphLaunchJob::StepGitJoin {
-                graph_id,
-                step_id,
-                launch_key,
-                repo_cwd,
-                upstream_commits,
-                root_origin,
-                remote_sources,
-                local_machine,
-            } => {
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-graph-join-{}", &step_id),
-                    move || {
-                        let merged_count = upstream_commits.len();
-                        let repo_cwd = super::graph_git_train::resolve_join_repo(&repo_cwd);
-                        // Les éléments d'un map distant laissent leurs commits sur leur worker.
-                        let fetch_failures = super::graph_git_train::fetch_missing_remote_commits(
-                            &repo_cwd,
-                            &local_machine,
-                            &remote_sources,
-                        );
-                        let join_res = super::graph_git_train::execute_git_join(
-                            &repo_cwd,
-                            &graph_id,
-                            &step_id,
-                            &upstream_commits,
-                        )
-                        .map_err(|err| {
-                            if fetch_failures.is_empty() {
-                                err
-                            } else {
-                                format!("{err} Rapatriement : {}.", fetch_failures.join(" ; "))
-                            }
-                        });
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && current.state == "running"
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "waiting_dependencies"
-                            && current.steps[pos].joined_commit.is_none()
-                        {
-                            let now = unix_timestamp();
-                            match join_res {
-                                Ok(joined_sha) => {
-                                    current.steps[pos].origin_base_commit = root_origin;
-                                    current.steps[pos].joined_commit = Some(joined_sha.clone());
-                                    apply_commit_to_delegation(
-                                        &mut current.steps[pos].delegation,
-                                        Some(&joined_sha),
-                                    );
-                                    if current.steps[pos].git_join_only {
-                                        current.steps[pos].started_at = Some(now);
-                                        current.steps[pos].factual_summary = Some(json!({
-                                            "git": {
-                                                "head_commit": joined_sha,
-                                                "report_status": "ready",
-                                            },
-                                            "git_join": {
-                                                "merged_commits_count": merged_count,
-                                            }
-                                        }));
-                                        current.steps[pos].result_excerpt = Some(format!(
-                                            "Fusion Git deterministe (0 jeton) de {merged_count} branche{} -> {joined_sha}",
-                                            if merged_count > 1 { "s" } else { "" }
-                                        ));
-                                        let has_gate = current.steps[pos]
-                                            .convergence
-                                            .as_ref()
-                                            .is_some_and(|c| c.gate.is_some());
-                                        if let Some(cs_mut) =
-                                            current.steps[pos].convergence_state.as_mut()
-                                        {
-                                            if cs_mut.current_iteration == 0 {
-                                                cs_mut.current_iteration = 1;
-                                            }
-                                            cs_mut.last_producer_commit = Some(joined_sha.clone());
-                                            cs_mut.seen_commits.push(joined_sha.clone());
-                                            if cs_mut.iterations.is_empty() {
-                                                cs_mut.iterations.push(
-                                                    NativeGraphConvergenceIteration {
-                                                        iteration: cs_mut.current_iteration,
-                                                        tier: cs_mut.escalation_tier,
-                                                        producer_task_id: None,
-                                                        producer_round: 0,
-                                                        producer_commit: Some(joined_sha),
-                                                        producer_engine: Some("git_join".into()),
-                                                        producer_model: Some("0-token".into()),
-                                                        gate_passed: None,
-                                                        gate_exit_code: None,
-                                                        gate_timed_out: false,
-                                                        gate_duration_ms: None,
-                                                        gate_output_excerpt: None,
-                                                        verifier_task_id: None,
-                                                        verifier_engine: None,
-                                                        verifier_model: None,
-                                                        verifier_orthogonal: None,
-                                                        verdict: None,
-                                                        reason: None,
-                                                        blocking_points: Vec::new(),
-                                                        blocking_fingerprint: None,
-                                                        started_at: Some(now),
-                                                        finished_at: None,
-                                                    },
-                                                );
-                                            }
-                                            cs_mut.phase = if has_gate {
-                                                "pending_gate".into()
-                                            } else {
-                                                "pending_verify".into()
-                                            };
-                                            current.steps[pos].state = "running".into();
-                                        } else {
-                                            current.steps[pos].state = "completed".into();
-                                            current.steps[pos].finished_at = Some(now);
-                                            let _ = propagate_graph_state(&mut current, now);
-                                        }
-                                    }
-                                }
-                                Err(err_msg) => {
-                                    current.steps[pos].state = "failed".into();
-                                    current.steps[pos].error = Some(err_msg);
-                                    current.steps[pos].started_at.get_or_insert(now);
-                                    current.steps[pos].finished_at = Some(now);
-                                    let _ = propagate_graph_state(&mut current, now);
-                                }
-                            }
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
+    let state_bg = Arc::clone(state);
+    match job {
+        GraphLaunchJob::StepGitJoin {
+            graph_id,
+            step_id,
+            launch_key,
+            repo_cwd,
+            upstream_commits,
+            root_origin,
+            remote_sources,
+            local_machine,
+        } => {
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-graph-join-{}", &step_id),
+                move || {
+                    let merged_count = upstream_commits.len();
+                    let repo_cwd = super::graph_git_train::resolve_join_repo(&repo_cwd);
+                    // Les éléments d'un map distant laissent leurs commits sur leur worker.
+                    let fetch_failures = super::graph_git_train::fetch_missing_remote_commits(
+                        &repo_cwd,
+                        &local_machine,
+                        &remote_sources,
+                    );
+                    let join_res = super::graph_git_train::execute_git_join(
+                        &repo_cwd,
+                        &graph_id,
+                        &step_id,
+                        &upstream_commits,
+                    )
+                    .map_err(|err| {
+                        if fetch_failures.is_empty() {
+                            err
+                        } else {
+                            format!("{err} Rapatriement : {}.", fetch_failures.join(" ; "))
                         }
                     });
-            }
-            GraphLaunchJob::PreVerifyGuards {
-                graph_id,
-                step_id,
-                launch_key,
-                input,
-            } => {
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-graph-guards-{}", &step_id),
-                    move || {
-                        let report = if let Some(path) = &input.wt_path {
-                            crate::pre_verify_guards::evaluate_pre_verify_guards(
-                                path, input.base_ref.as_deref(), &input.commit_sha,
-                                &input.guards_cfg, &input.owned_paths,
-                            )
-                        } else {
-                            crate::pre_verify_guards::PreVerifyGuardReport {
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && current.state == "running"
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "waiting_dependencies"
+                        && current.steps[pos].joined_commit.is_none()
+                    {
+                        let now = unix_timestamp();
+                        match join_res {
+                            Ok(joined_sha) => {
+                                current.steps[pos].origin_base_commit = root_origin;
+                                current.steps[pos].joined_commit = Some(joined_sha.clone());
+                                apply_commit_to_delegation(
+                                    &mut current.steps[pos].delegation,
+                                    Some(&joined_sha),
+                                );
+                                if current.steps[pos].git_join_only {
+                                    current.steps[pos].started_at = Some(now);
+                                    current.steps[pos].factual_summary = Some(json!({
+                                        "git": {
+                                            "head_commit": joined_sha,
+                                            "report_status": "ready",
+                                        },
+                                        "git_join": {
+                                            "merged_commits_count": merged_count,
+                                        }
+                                    }));
+                                    current.steps[pos].result_excerpt = Some(format!(
+                                        "Fusion Git deterministe (0 jeton) de {merged_count} branche{} -> {joined_sha}",
+                                        if merged_count > 1 { "s" } else { "" }
+                                    ));
+                                    let has_gate = current.steps[pos]
+                                        .convergence
+                                        .as_ref()
+                                        .is_some_and(|c| c.gate.is_some());
+                                    if let Some(cs_mut) =
+                                        current.steps[pos].convergence_state.as_mut()
+                                    {
+                                        if cs_mut.current_iteration == 0 {
+                                            cs_mut.current_iteration = 1;
+                                        }
+                                        cs_mut.last_producer_commit = Some(joined_sha.clone());
+                                        cs_mut.seen_commits.push(joined_sha.clone());
+                                        if cs_mut.iterations.is_empty() {
+                                            cs_mut.iterations.push(
+                                                NativeGraphConvergenceIteration {
+                                                    iteration: cs_mut.current_iteration,
+                                                    tier: cs_mut.escalation_tier,
+                                                    producer_task_id: None,
+                                                    producer_round: 0,
+                                                    producer_commit: Some(joined_sha),
+                                                    producer_engine: Some("git_join".into()),
+                                                    producer_model: Some("0-token".into()),
+                                                    gate_passed: None,
+                                                    gate_exit_code: None,
+                                                    gate_timed_out: false,
+                                                    gate_duration_ms: None,
+                                                    gate_output_excerpt: None,
+                                                    verifier_task_id: None,
+                                                    verifier_engine: None,
+                                                    verifier_model: None,
+                                                    verifier_orthogonal: None,
+                                                    verdict: None,
+                                                    reason: None,
+                                                    blocking_points: Vec::new(),
+                                                    blocking_fingerprint: None,
+                                                    started_at: Some(now),
+                                                    finished_at: None,
+                                                },
+                                            );
+                                        }
+                                        cs_mut.phase = if has_gate {
+                                            "pending_gate".into()
+                                        } else {
+                                            "pending_verify".into()
+                                        };
+                                        current.steps[pos].state = "running".into();
+                                    } else {
+                                        current.steps[pos].state = "completed".into();
+                                        current.steps[pos].finished_at = Some(now);
+                                        let _ = propagate_graph_state(&mut current, now);
+                                    }
+                                }
+                            }
+                            Err(err_msg) => {
+                                current.steps[pos].state = "failed".into();
+                                current.steps[pos].error = Some(err_msg);
+                                current.steps[pos].started_at.get_or_insert(now);
+                                current.steps[pos].finished_at = Some(now);
+                                let _ = propagate_graph_state(&mut current, now);
+                            }
+                        }
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    }
+                },
+            );
+        }
+        GraphLaunchJob::PreVerifyGuards {
+            graph_id,
+            step_id,
+            launch_key,
+            input,
+        } => {
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-graph-guards-{}", &step_id),
+                move || {
+                    let report = if let Some(path) = &input.wt_path {
+                        crate::pre_verify_guards::evaluate_pre_verify_guards(
+                            path,
+                            input.base_ref.as_deref(),
+                            &input.commit_sha,
+                            &input.guards_cfg,
+                            &input.owned_paths,
+                        )
+                    } else {
+                        crate::pre_verify_guards::PreVerifyGuardReport {
                                 passed: true,
                                 duration_ms: 0,
                                 violations: Vec::new(),
                                 infra_warning: Some("Contrôles locaux non vérifiés. Le dossier de production est distant ou indisponible. Vérifie le périmètre sur le diff attesté avant de conclure.".into()),
                             }
-                        };
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "running"
-                            && current.steps[pos]
-                                .convergence_state
-                                .as_ref()
-                                .is_some_and(|cs| cs.phase == "launching_guards")
-                        {
-                            let now = unix_timestamp();
-                            if let Some(ref warn_msg) = report.infra_warning {
-                                if let Some(obj) = current.steps[pos]
-                                    .factual_summary
-                                    .as_mut()
-                                    .and_then(Value::as_object_mut)
-                                {
-                                    obj.insert("pre_verify_guards_warning".into(), json!(warn_msg));
-                                } else {
-                                    current.steps[pos].factual_summary =
-                                        Some(json!({ "pre_verify_guards_warning": warn_msg }));
-                                }
-                            }
-                            if report.passed {
-                                let has_gate = current.steps[pos]
-                                    .convergence
-                                    .as_ref()
-                                    .is_some_and(|c| c.gate.is_some());
-                                if let Some(cs_mut) =
-                                    current.steps[pos].convergence_state.as_mut()
-                                {
-                                    cs_mut.phase = if has_gate {
-                                        "pending_gate".into()
-                                    } else {
-                                        "pending_verify".into()
-                                    };
-                                }
+                    };
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "running"
+                        && current.steps[pos]
+                            .convergence_state
+                            .as_ref()
+                            .is_some_and(|cs| cs.phase == "launching_guards")
+                    {
+                        let now = unix_timestamp();
+                        if let Some(ref warn_msg) = report.infra_warning {
+                            if let Some(obj) = current.steps[pos]
+                                .factual_summary
+                                .as_mut()
+                                .and_then(Value::as_object_mut)
+                            {
+                                obj.insert("pre_verify_guards_warning".into(), json!(warn_msg));
                             } else {
-                                apply_gate_result(
-                                    &mut current.steps[pos],
-                                    crate::deterministic_gate::GateExecOutput {
-                                        passed: false,
-                                        exit_code: Some(1),
-                                        timed_out: false,
-                                        duration_ms: report.duration_ms,
-                                        output_excerpt: report.format_feedback_for_producer(),
-                                        unavailable_reason: None,
-                                    },
-                                    now,
-                                );
+                                current.steps[pos].factual_summary =
+                                    Some(json!({ "pre_verify_guards_warning": warn_msg }));
                             }
-                            let _ = propagate_graph_state(&mut current, now);
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
                         }
-                    });
-            }
-            GraphLaunchJob::StepStart {
-                graph: graph_snapshot,
-                idx,
-                delegation,
-                producer_source,
-            } => {
-                let graph_id = graph_snapshot.graph_id.clone();
-                let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let suppress =
-                    graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let launch_key = format!("{graph_id}:{step_id}:start:1");
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-graph-{}", &step_id),
-                    move || {
-                        let response = match prepare_exec_conn(&graph_snapshot, &step_id, &state_bg)
-                        {
-                            Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
+                        if report.passed {
+                            let has_gate = current.steps[pos]
+                                .convergence
+                                .as_ref()
+                                .is_some_and(|c| c.gate.is_some());
+                            if let Some(cs_mut) = current.steps[pos].convergence_state.as_mut() {
+                                cs_mut.phase = if has_gate {
+                                    "pending_gate".into()
+                                } else {
+                                    "pending_verify".into()
+                                };
+                            }
+                        } else {
+                            apply_gate_result(
+                                &mut current.steps[pos],
+                                crate::deterministic_gate::GateExecOutput {
+                                    passed: false,
+                                    exit_code: Some(1),
+                                    timed_out: false,
+                                    duration_ms: report.duration_ms,
+                                    output_excerpt: report.format_feedback_for_producer(),
+                                    unavailable_reason: None,
+                                },
+                                now,
+                            );
+                        }
+                        let _ = propagate_graph_state(&mut current, now);
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    }
+                },
+            );
+        }
+        GraphLaunchJob::StepStart {
+            graph: graph_snapshot,
+            idx,
+            delegation,
+            producer_source,
+        } => {
+            let graph_id = graph_snapshot.graph_id.clone();
+            let step_id = graph_snapshot.steps[idx].step_id.clone();
+            let suppress = graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
+            let launch_key = format!("{graph_id}:{step_id}:start:1");
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-graph-{}", &step_id),
+                move || {
+                    let response = match prepare_exec_conn(&graph_snapshot, &step_id, &state_bg) {
+                        Ok((exec_conn, _guard)) => {
+                            admit_graph_delegation_with_retry(
                                 &exec_conn,
                                 delegation,
                                 graph_snapshot.attested_permissions.clone(),
@@ -11389,82 +11528,83 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                 producer_source.as_ref(),
                                 false,
                             )
-                            .0,
-                            Err(code) => DaemonToWrapper::NativeDelegationResult {
-                                result: graph_failure(
-                                    &code,
-                                    "Contexte parent révoqué ou indisponible.",
-                                ),
-                            },
-                        };
-
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "launching"
-                        {
-                            let now = unix_timestamp();
-                            apply_admission_response_locked(
-                                &mut current,
-                                pos,
-                                &step_id,
-                                response,
-                                suppress,
-                                &st,
-                                now,
-                            );
-                            let _ = propagate_graph_state(&mut current, now);
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
-                        } else if let DaemonToWrapper::NativeDelegationResult { result } = response
-                            && result["status"] != "refused"
-                            && let Some(orphan_tid) = result["task_id"].as_str().map(str::to_owned)
-                        {
-                            // Étape ou graphe annulé pendant l'admission : éviter toute tâche orpheline.
-                            drop(st);
-                            let _ = cancel_task_for_graph(&graph_snapshot, &orphan_tid, &state_bg);
+                            .0
                         }
-                    });
-            }
-            GraphLaunchJob::ConvergenceGate {
-                graph: graph_snapshot,
-                idx,
-                tier,
-                iteration,
-                producer_task_id,
-                joined_repo_cwd,
-                expected_commit,
-                gate,
-            } => {
-                let graph_id = graph_snapshot.graph_id.clone();
-                let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let launch_key = format!("{graph_id}:{step_id}:gate:t{tier}:i{iteration}");
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-graph-gate-{}", &step_id),
-                    move || {
-                        let gate_res = if let Some(ref ptid) = producer_task_id {
-                            super::native_delegation::run_deterministic_gate_for_task_pub(
-                                &state_bg,
-                                ptid,
-                                &expected_commit,
-                                &gate.argv,
-                                gate.timeout_secs,
-                            )
-                        } else if let Some(ref repo_cwd) = joined_repo_cwd {
-                            super::graph_git_train::execute_gate_on_joined_commit(
-                                repo_cwd,
-                                &graph_id,
-                                &step_id,
-                                &expected_commit,
-                                &gate.argv,
-                                gate.timeout_secs,
-                            )
-                        } else {
-                            crate::deterministic_gate::GateExecOutput {
+                        Err(code) => DaemonToWrapper::NativeDelegationResult {
+                            result: graph_failure(
+                                &code,
+                                "Contexte parent révoqué ou indisponible.",
+                            ),
+                        },
+                    };
+
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "launching"
+                    {
+                        let now = unix_timestamp();
+                        apply_admission_response_locked(
+                            &mut current,
+                            pos,
+                            &step_id,
+                            response,
+                            suppress,
+                            &st,
+                            now,
+                        );
+                        let _ = propagate_graph_state(&mut current, now);
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    } else if let DaemonToWrapper::NativeDelegationResult { result } = response
+                        && result["status"] != "refused"
+                        && let Some(orphan_tid) = result["task_id"].as_str().map(str::to_owned)
+                    {
+                        // Étape ou graphe annulé pendant l'admission : éviter toute tâche orpheline.
+                        drop(st);
+                        let _ = cancel_task_for_graph(&graph_snapshot, &orphan_tid, &state_bg);
+                    }
+                },
+            );
+        }
+        GraphLaunchJob::ConvergenceGate {
+            graph: graph_snapshot,
+            idx,
+            tier,
+            iteration,
+            producer_task_id,
+            joined_repo_cwd,
+            expected_commit,
+            gate,
+        } => {
+            let graph_id = graph_snapshot.graph_id.clone();
+            let step_id = graph_snapshot.steps[idx].step_id.clone();
+            let launch_key = format!("{graph_id}:{step_id}:gate:t{tier}:i{iteration}");
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-graph-gate-{}", &step_id),
+                move || {
+                    let gate_res = if let Some(ref ptid) = producer_task_id {
+                        super::native_delegation::run_deterministic_gate_for_task_pub(
+                            &state_bg,
+                            ptid,
+                            &expected_commit,
+                            &gate.argv,
+                            gate.timeout_secs,
+                        )
+                    } else if let Some(ref repo_cwd) = joined_repo_cwd {
+                        super::graph_git_train::execute_gate_on_joined_commit(
+                            repo_cwd,
+                            &graph_id,
+                            &step_id,
+                            &expected_commit,
+                            &gate.argv,
+                            gate.timeout_secs,
+                        )
+                    } else {
+                        crate::deterministic_gate::GateExecOutput {
                                 passed: false,
                                 exit_code: None,
                                 timed_out: false,
@@ -11475,243 +11615,241 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                         .into(),
                                 ),
                             }
+                    };
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "running"
+                        && current.steps[pos]
+                            .convergence_state
+                            .as_ref()
+                            .is_some_and(|cs| cs.phase == "launching_gate")
+                    {
+                        let now = unix_timestamp();
+                        apply_gate_result(&mut current.steps[pos], gate_res, now);
+                        let _ = propagate_graph_state(&mut current, now);
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    }
+                },
+            );
+        }
+        GraphLaunchJob::ConvergenceVerify {
+            graph: graph_snapshot,
+            idx,
+            tier,
+            iteration,
+            launch_key,
+            mut delegation,
+            producer_source,
+            auto_orthogonal,
+        } => {
+            let graph_id = graph_snapshot.graph_id.clone();
+            let step_id = graph_snapshot.steps[idx].step_id.clone();
+            let verify_req_id = delegation.request_id.clone();
+            let suppress = graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-graph-verify-{}", &step_id),
+                move || {
+                    let step_snap = &graph_snapshot.steps[idx];
+                    let prod_tid = step_snap
+                        .convergence_state
+                        .as_ref()
+                        .and_then(|cs| cs.producer_task_id.as_deref());
+                    let head_sha = step_snap
+                        .convergence_state
+                        .as_ref()
+                        .and_then(|cs| cs.last_producer_commit.as_deref());
+                    let gate_summary = step_snap
+                        .convergence_state
+                        .as_ref()
+                        .and_then(|cs| cs.iterations.last())
+                        .and_then(|it| {
+                            let passed = it.gate_passed?;
+                            let code = it.gate_exit_code.unwrap_or(0);
+                            let cmd = step_snap
+                                .convergence
+                                .as_ref()
+                                .and_then(|c| c.gate.as_ref())
+                                .map(|g| g.argv.join(" "))
+                                .unwrap_or_default();
+                            let tag = if passed { "PASS" } else { "FAIL" };
+                            Some(format!("{tag} (exit={code}) — `{cmd}`"))
+                        });
+                    enrich_verifier_delegation_with_git_diff(
+                        &state_bg,
+                        step_snap,
+                        prod_tid,
+                        head_sha,
+                        gate_summary,
+                        &mut delegation,
+                    );
+                    let aligned_verify_machine = delegation.machine_id.clone();
+                    let exec_tag = format!("{step_id}-verify-t{tier}-i{iteration}");
+                    let (response, used_orth_fallback) =
+                        match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
+                            Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
+                                &exec_conn,
+                                delegation,
+                                graph_snapshot.attested_permissions.clone(),
+                                None,
+                                None,
+                                &state_bg,
+                                None,
+                                producer_source.as_ref(),
+                                auto_orthogonal,
+                            ),
+                            Err(code) => (
+                                DaemonToWrapper::NativeDelegationResult {
+                                    result: graph_failure(
+                                        &code,
+                                        "Contexte parent révoqué ou indisponible.",
+                                    ),
+                                },
+                                false,
+                            ),
                         };
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "running"
-                            && current.steps[pos]
-                                .convergence_state
-                                .as_ref()
-                                .is_some_and(|cs| cs.phase == "launching_gate")
-                        {
-                            let now = unix_timestamp();
-                            apply_gate_result(&mut current.steps[pos], gate_res, now);
-                            let _ = propagate_graph_state(&mut current, now);
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
-                        }
-                    });
-            }
-            GraphLaunchJob::ConvergenceVerify {
-                graph: graph_snapshot,
-                idx,
-                tier,
-                iteration,
-                launch_key,
-                mut delegation,
-                producer_source,
-                auto_orthogonal,
-            } => {
-                let graph_id = graph_snapshot.graph_id.clone();
-                let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let verify_req_id = delegation.request_id.clone();
-                let suppress =
-                    graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-graph-verify-{}", &step_id),
-                    move || {
-                        let step_snap = &graph_snapshot.steps[idx];
-                        let prod_tid = step_snap
-                            .convergence_state
-                            .as_ref()
-                            .and_then(|cs| cs.producer_task_id.as_deref());
-                        let head_sha = step_snap
-                            .convergence_state
-                            .as_ref()
-                            .and_then(|cs| cs.last_producer_commit.as_deref());
-                        let gate_summary = step_snap
-                            .convergence_state
-                            .as_ref()
-                            .and_then(|cs| cs.iterations.last())
-                            .and_then(|it| {
-                                let passed = it.gate_passed?;
-                                let code = it.gate_exit_code.unwrap_or(0);
-                                let cmd = step_snap
-                                    .convergence
-                                    .as_ref()
-                                    .and_then(|c| c.gate.as_ref())
-                                    .map(|g| g.argv.join(" "))
-                                    .unwrap_or_default();
-                                let tag = if passed { "PASS" } else { "FAIL" };
-                                Some(format!("{tag} (exit={code}) — `{cmd}`"))
-                            });
-                        enrich_verifier_delegation_with_git_diff(
-                            &state_bg,
-                            step_snap,
-                            prod_tid,
-                            head_sha,
-                            gate_summary,
-                            &mut delegation,
-                        );
-                        let aligned_verify_machine = delegation.machine_id.clone();
-                        let exec_tag = format!("{step_id}-verify-t{tier}-i{iteration}");
-                        let (response, used_orth_fallback) =
-                            match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                                Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
-                                    &exec_conn,
-                                    delegation,
-                                    graph_snapshot.attested_permissions.clone(),
-                                    None,
-                                    None,
-                                    &state_bg,
-                                    None,
-                                    producer_source.as_ref(),
-                                    auto_orthogonal,
-                                ),
-                                Err(code) => (
-                                    DaemonToWrapper::NativeDelegationResult {
-                                        result: graph_failure(
-                                            &code,
-                                            "Contexte parent révoqué ou indisponible.",
-                                        ),
-                                    },
-                                    false,
-                                ),
-                            };
 
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "running"
-                            && current.steps[pos]
-                                .convergence_state
-                                .as_ref()
-                                .is_some_and(|cs| cs.phase == "launching_verify")
-                        {
-                            let now = unix_timestamp();
-                            match response {
-                                DaemonToWrapper::NativeDelegationResult { result }
-                                    if result["status"] != "refused"
-                                        && result["task_id"].as_str().is_some() =>
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "running"
+                        && current.steps[pos]
+                            .convergence_state
+                            .as_ref()
+                            .is_some_and(|cs| cs.phase == "launching_verify")
+                    {
+                        let now = unix_timestamp();
+                        match response {
+                            DaemonToWrapper::NativeDelegationResult { result }
+                                if result["status"] != "refused"
+                                    && result["task_id"].as_str().is_some() =>
+                            {
+                                let task_id = result["task_id"].as_str().unwrap().to_string();
+                                current.steps[pos].task_id = Some(task_id.clone());
+                                if let Some(cs) = current.steps[pos].convergence_state.as_mut() {
+                                    cs.phase = "verifying".into();
+                                    cs.verifier_task_id = Some(task_id.clone());
+                                    if let Some(iter_rec) = cs.iterations.last_mut() {
+                                        iter_rec.verifier_task_id = Some(task_id.clone());
+                                        if used_orth_fallback {
+                                            iter_rec.verifier_orthogonal = Some(false);
+                                        }
+                                    }
+                                }
+                                let _ = st
+                                    .delegation_store
+                                    .bind_graph_step_task(&task_id, &graph_id, &step_id, suppress);
+                            }
+                            DaemonToWrapper::NativeDelegationResult { result } => {
+                                let code = result["code"]
+                                    .as_str()
+                                    .or_else(|| result["error"].as_str())
+                                    .unwrap_or("verifier_admission_refused");
+                                // Filet de sécurité : si une course ou un redémarrage a déjà créé la
+                                // tâche pour `(owner, verify_req_id)`, l'adopter au lieu de tuer le graphe.
+                                if code == "envelope_mismatch"
+                                    && let Ok(Some(task_id)) =
+                                        st.delegation_store.find_task_id_by_owner_and_request_id(
+                                            &current.owner,
+                                            &verify_req_id,
+                                        )
                                 {
-                                    let task_id = result["task_id"].as_str().unwrap().to_string();
                                     current.steps[pos].task_id = Some(task_id.clone());
                                     if let Some(cs) = current.steps[pos].convergence_state.as_mut()
                                     {
                                         cs.phase = "verifying".into();
                                         cs.verifier_task_id = Some(task_id.clone());
+                                        cs.verifier_retry_after = None;
                                         if let Some(iter_rec) = cs.iterations.last_mut() {
                                             iter_rec.verifier_task_id = Some(task_id.clone());
-                                            if used_orth_fallback {
-                                                iter_rec.verifier_orthogonal = Some(false);
-                                            }
                                         }
                                     }
                                     let _ = st.delegation_store.bind_graph_step_task(
                                         &task_id, &graph_id, &step_id, suppress,
                                     );
-                                }
-                                DaemonToWrapper::NativeDelegationResult { result } => {
-                                    let code = result["code"]
-                                        .as_str()
-                                        .or_else(|| result["error"].as_str())
-                                        .unwrap_or("verifier_admission_refused");
-                                    // Filet de sécurité : si une course ou un redémarrage a déjà créé la
-                                    // tâche pour `(owner, verify_req_id)`, l'adopter au lieu de tuer le graphe.
-                                    if code == "envelope_mismatch"
-                                        && let Ok(Some(task_id)) = st
-                                            .delegation_store
-                                            .find_task_id_by_owner_and_request_id(
-                                                &current.owner,
-                                                &verify_req_id,
-                                            )
+                                } else if current.steps[pos]
+                                    .convergence_state
+                                    .as_ref()
+                                    .is_some_and(|cs| cs.pre_verify_active)
+                                {
+                                    // Fail-open à l'admission du pré-vérificateur rapide :
+                                    // ne jamais jeter le commit du producteur, passer la main
+                                    // au vérificateur principal.
+                                    if let Some(cs) = current.steps[pos].convergence_state.as_mut()
                                     {
-                                        current.steps[pos].task_id = Some(task_id.clone());
-                                        if let Some(cs) =
-                                            current.steps[pos].convergence_state.as_mut()
-                                        {
-                                            cs.phase = "verifying".into();
-                                            cs.verifier_task_id = Some(task_id.clone());
-                                            cs.verifier_retry_after = None;
-                                            if let Some(iter_rec) = cs.iterations.last_mut() {
-                                                iter_rec.verifier_task_id = Some(task_id.clone());
-                                            }
-                                        }
-                                        let _ = st.delegation_store.bind_graph_step_task(
-                                            &task_id, &graph_id, &step_id, suppress,
-                                        );
-                                    } else if current.steps[pos]
+                                        cs.pre_verify_active = false;
+                                        cs.pre_verify_completed_iteration = cs.current_iteration;
+                                        cs.verifier_task_id = None;
+                                        cs.verifier_start_retries = 0;
+                                        cs.verifier_retry_after = None;
+                                        cs.phase = "pending_verify".into();
+                                    }
+                                } else if current.steps[pos].convergence_state.as_ref().is_some_and(
+                                    |cs| {
+                                        start_wait_attempt(
+                                            code,
+                                            false,
+                                            cs.verifier_capacity_waits,
+                                            0,
+                                        )
+                                        .is_some()
+                                    },
+                                ) {
+                                    // Plafond de missions actives : le travail produit est
+                                    // conservé, le vérificateur attend une place libre.
+                                    if current.steps[pos]
                                         .convergence_state
                                         .as_ref()
-                                        .is_some_and(|cs| cs.pre_verify_active)
+                                        .is_some_and(|cs| cs.verifier_capacity_waits == 0)
                                     {
-                                        // Fail-open à l'admission du pré-vérificateur rapide :
-                                        // ne jamais jeter le commit du producteur, passer la main
-                                        // au vérificateur principal.
-                                        if let Some(cs) =
-                                            current.steps[pos].convergence_state.as_mut()
-                                        {
-                                            cs.pre_verify_active = false;
-                                            cs.pre_verify_completed_iteration =
-                                                cs.current_iteration;
-                                            cs.verifier_task_id = None;
-                                            cs.verifier_start_retries = 0;
-                                            cs.verifier_retry_after = None;
-                                            cs.phase = "pending_verify".into();
-                                        }
-                                    } else if current.steps[pos]
-                                            .convergence_state
-                                            .as_ref()
-                                            .is_some_and(|cs| {
-                                                start_wait_attempt(code, false, cs.verifier_capacity_waits, 0).is_some()
-                                            })
+                                        notify_capacity_wait(
+                                            &st,
+                                            &current.owner,
+                                            &current.graph_id,
+                                            &step_id,
+                                            "vérification de l'étape",
+                                            now,
+                                        );
+                                    }
+                                    if let Some(cs) = current.steps[pos].convergence_state.as_mut()
                                     {
-                                        // Plafond de missions actives : le travail produit est
-                                        // conservé, le vérificateur attend une place libre.
-                                        if current.steps[pos].convergence_state.as_ref().is_some_and(|cs| cs.verifier_capacity_waits == 0) {
-                                            notify_capacity_wait(&st, &current.owner, &current.graph_id, &step_id, "vérification de l'étape", now);
-                                        }
-                                        if let Some(cs) =
-                                            current.steps[pos].convergence_state.as_mut()
-                                        {
-                                            cs.verifier_retry_after = Some(now.saturating_add(
-                                                verifier_capacity_wait_secs(cs.verifier_capacity_waits),
-                                            ));
-                                            cs.verifier_capacity_waits =
-                                                cs.verifier_capacity_waits.saturating_add(1);
-                                            cs.verifier_task_id = None;
-                                            cs.phase = "pending_verify".into();
-                                        }
-                                    } else if (is_orthogonal_fallback_refusal(code)
-                                        || matches!(
-                                            code,
-                                            "worker_unavailable"
-                                                | "origin_worker_unavailable"
-                                                | "origin_binding_unavailable"
-                                                | "origin_proof_unavailable"
-                                                | "origin_proof_busy"
-                                                | "permission_attestation_unavailable"
-                                        )
-                                        || code.starts_with("remote_start_failed"))
-                                        && current.steps[pos]
-                                            .convergence_state
-                                            .as_ref()
-                                            .is_some_and(|cs| {
-                                                cs.verifier_start_retries
-                                                    < MAX_VERIFIER_START_RETRIES
-                                            })
+                                        cs.verifier_retry_after = Some(now.saturating_add(
+                                            verifier_capacity_wait_secs(cs.verifier_capacity_waits),
+                                        ));
+                                        cs.verifier_capacity_waits =
+                                            cs.verifier_capacity_waits.saturating_add(1);
+                                        cs.verifier_task_id = None;
+                                        cs.phase = "pending_verify".into();
+                                    }
+                                } else if (is_orthogonal_fallback_refusal(code)
+                                    || matches!(
+                                        code,
+                                        "worker_unavailable"
+                                            | "origin_worker_unavailable"
+                                            | "origin_binding_unavailable"
+                                            | "origin_proof_unavailable"
+                                            | "origin_proof_busy"
+                                            | "permission_attestation_unavailable"
+                                    )
+                                    || code.starts_with("remote_start_failed"))
+                                    && current.steps[pos].convergence_state.as_ref().is_some_and(
+                                        |cs| cs.verifier_start_retries < MAX_VERIFIER_START_RETRIES,
+                                    )
+                                {
+                                    let verifier_unpinned =
+                                        current.steps[pos].convergence.as_ref().is_some_and(|c| {
+                                            c.verify.engine.is_none() && c.verify.model.is_none()
+                                        });
+                                    if let Some(cs) = current.steps[pos].convergence_state.as_mut()
                                     {
-                                        let verifier_unpinned = current.steps[pos]
-                                            .convergence
-                                            .as_ref()
-                                            .is_some_and(|c| {
-                                                c.verify.engine.is_none()
-                                                    && c.verify.model.is_none()
-                                            });
-                                        if let Some(cs) =
-                                            current.steps[pos].convergence_state.as_mut()
+                                        if verifier_unpinned && is_orthogonal_fallback_refusal(code)
                                         {
-                                            if verifier_unpinned
-                                                && is_orthogonal_fallback_refusal(code)
-                                            {
-                                                let failed_fam = cs
+                                            let failed_fam = cs
                                                     .iterations
                                                     .last()
                                                     .map(|it| {
@@ -11721,44 +11859,251 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                                         )
                                                     })
                                                     .unwrap_or("");
-                                                if !failed_fam.is_empty()
-                                                    && !cs
-                                                        .verifier_exhausted_families
-                                                        .iter()
-                                                        .any(|f| f == failed_fam)
-                                                {
-                                                    cs.verifier_exhausted_families
-                                                        .push(failed_fam.to_string());
-                                                }
+                                            if !failed_fam.is_empty()
+                                                && !cs
+                                                    .verifier_exhausted_families
+                                                    .iter()
+                                                    .any(|f| f == failed_fam)
+                                            {
+                                                cs.verifier_exhausted_families
+                                                    .push(failed_fam.to_string());
                                             }
-                                            cs.verifier_start_retries =
-                                                cs.verifier_start_retries.saturating_add(1);
-                                            cs.verifier_retry_after = Some(
-                                                now.saturating_add(
-                                                    5 * i64::from(cs.verifier_start_retries),
-                                                ),
-                                            );
-                                            cs.verifier_task_id = None;
-                                            cs.phase = "pending_verify".into();
                                         }
-                                    } else {
-                                        let requested_verify_machine = current.steps[pos]
-                                            .convergence
-                                            .as_ref()
-                                            .and_then(|c| c.verify.machine_id.clone());
-                                        let hint = verify_admission_failure_hint(
+                                        cs.verifier_start_retries =
+                                            cs.verifier_start_retries.saturating_add(1);
+                                        cs.verifier_retry_after = Some(now.saturating_add(
+                                            5 * i64::from(cs.verifier_start_retries),
+                                        ));
+                                        cs.verifier_task_id = None;
+                                        cs.phase = "pending_verify".into();
+                                    }
+                                } else {
+                                    let requested_verify_machine = current.steps[pos]
+                                        .convergence
+                                        .as_ref()
+                                        .and_then(|c| c.verify.machine_id.clone());
+                                    let hint = verify_admission_failure_hint(
+                                        code,
+                                        requested_verify_machine.as_deref(),
+                                        aligned_verify_machine.as_deref(),
+                                    );
+                                    let hint = hint.as_str();
+                                    current.steps[pos].state = "failed".into();
+                                    current.steps[pos].error =
+                                        Some(format_admission_refusal_error(
+                                            Some("convergence_verify_failed"),
+                                            &result,
                                             code,
-                                            requested_verify_machine.as_deref(),
-                                            aligned_verify_machine.as_deref(),
+                                            hint,
+                                            768,
+                                        ));
+                                    current.steps[pos].error_detail =
+                                        extract_admission_error_detail(&result);
+                                    current.steps[pos].finished_at = Some(now);
+                                    if let Some(cs) = current.steps[pos].convergence_state.as_mut()
+                                    {
+                                        cs.phase = "done".into();
+                                        cs.outcome = Some("failed".into());
+                                    }
+                                }
+                            }
+                            other => {
+                                current.steps[pos].state = "failed".into();
+                                current.steps[pos].error = Some(
+                                    format!("convergence_verify_unexpected:{other:?}")
+                                        .chars()
+                                        .take(256)
+                                        .collect(),
+                                );
+                                current.steps[pos].finished_at = Some(now);
+                                if let Some(cs) = current.steps[pos].convergence_state.as_mut() {
+                                    cs.phase = "done".into();
+                                    cs.outcome = Some("failed".into());
+                                }
+                            }
+                        }
+                        let _ = propagate_graph_state(&mut current, now);
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    } else if let DaemonToWrapper::NativeDelegationResult { result } = response
+                        && result["status"] != "refused"
+                        && let Some(orphan_tid) = result["task_id"].as_str().map(str::to_owned)
+                    {
+                        // Étape ou graphe annulé pendant l'admission : éviter toute tâche orpheline.
+                        drop(st);
+                        let _ = cancel_task_for_graph(&graph_snapshot, &orphan_tid, &state_bg);
+                    }
+                },
+            );
+        }
+        GraphLaunchJob::ConvergenceNextProduce {
+            graph: graph_snapshot,
+            idx,
+            tier,
+            iteration,
+            continue_task_id,
+            continue_request_id,
+            continue_task,
+            fallback_delegation,
+            producer_source,
+        } => {
+            let graph_id = graph_snapshot.graph_id.clone();
+            let step_id = graph_snapshot.steps[idx].step_id.clone();
+            let fallback_req_id = fallback_delegation.request_id.clone();
+            let suppress = graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
+            let launch_key = format!("{graph_id}:{step_id}:produce:t{tier}:i{iteration}");
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-graph-produce-{}", &step_id),
+                move || {
+                    let exec_tag = format!("{step_id}-produce-t{tier}-i{iteration}");
+                    let mut continued: Option<(String, u32)> = None;
+                    let mut fallback_response: Option<DaemonToWrapper> = None;
+
+                    match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
+                        Ok((exec_conn, _guard)) => {
+                            if let Some(ptid) = continue_task_id.as_deref() {
+                                let cont_resp = continue_graph_task_with_retry(
+                                    &exec_conn,
+                                    ptid.to_string(),
+                                    continue_request_id,
+                                    continue_task,
+                                    graph_snapshot.attested_permissions.clone(),
+                                    &state_bg,
+                                );
+                                if let DaemonToWrapper::NativeDelegationResult { result } =
+                                    cont_resp
+                                    && result["status"] != "refused"
+                                {
+                                    let round = result["round"]
+                                        .as_u64()
+                                        .map(|r| r as u32)
+                                        .unwrap_or(iteration as u32);
+                                    continued = Some((ptid.to_string(), round));
+                                }
+                            }
+                            if continued.is_none() {
+                                let (resp, _) = admit_graph_delegation_with_retry(
+                                    &exec_conn,
+                                    fallback_delegation,
+                                    graph_snapshot.attested_permissions.clone(),
+                                    None,
+                                    None,
+                                    &state_bg,
+                                    None,
+                                    producer_source.as_ref(),
+                                    false,
+                                );
+                                fallback_response = Some(resp);
+                            }
+                        }
+                        Err(code) => {
+                            fallback_response = Some(DaemonToWrapper::NativeDelegationResult {
+                                result: graph_failure(
+                                    &code,
+                                    "Contexte parent révoqué ou indisponible.",
+                                ),
+                            });
+                        }
+                    }
+
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "running"
+                        && current.steps[pos]
+                            .convergence_state
+                            .as_ref()
+                            .is_some_and(|cs| cs.phase == "launching_produce")
+                    {
+                        let now = unix_timestamp();
+                        if let Some((ptid, expected_round)) = continued {
+                            current.steps[pos].task_id = Some(ptid.clone());
+                            let prod_engine = current.steps[pos].delegation.engine.clone();
+                            let prod_model = current.steps[pos].delegation.model.clone();
+                            if let Some(cs) = current.steps[pos].convergence_state.as_mut() {
+                                cs.phase = "producing".into();
+                                cs.producer_task_id = Some(ptid.clone());
+                                cs.producer_expected_round = expected_round;
+                                cs.verifier_task_id = None;
+                                cs.iterations.push(NativeGraphConvergenceIteration {
+                                    iteration,
+                                    tier: cs.escalation_tier,
+                                    producer_task_id: Some(ptid),
+                                    producer_round: expected_round,
+                                    producer_commit: None,
+                                    producer_engine: prod_engine,
+                                    producer_model: prod_model,
+                                    gate_passed: None,
+                                    gate_exit_code: None,
+                                    gate_timed_out: false,
+                                    gate_duration_ms: None,
+                                    gate_output_excerpt: None,
+                                    verifier_task_id: None,
+                                    verifier_engine: None,
+                                    verifier_model: None,
+                                    verifier_orthogonal: None,
+                                    verdict: None,
+                                    reason: None,
+                                    blocking_points: Vec::new(),
+                                    blocking_fingerprint: None,
+                                    started_at: Some(now),
+                                    finished_at: None,
+                                });
+                            }
+                        } else if let Some(response) = fallback_response {
+                            match response {
+                                DaemonToWrapper::NativeDelegationResult { result }
+                                    if result["status"] != "refused"
+                                        && result["task_id"].as_str().is_some() =>
+                                {
+                                    let new_tid = result["task_id"].as_str().unwrap().to_string();
+                                    adopt_convergence_next_produce_task_locked(
+                                        &mut current,
+                                        pos,
+                                        &step_id,
+                                        tier,
+                                        iteration,
+                                        &new_tid,
+                                        suppress,
+                                        &st,
+                                        now,
+                                    );
+                                }
+                                DaemonToWrapper::NativeDelegationResult { result } => {
+                                    let code = result["code"]
+                                        .as_str()
+                                        .or_else(|| result["error"].as_str())
+                                        .unwrap_or("producer_relaunch_refused");
+                                    if code == "envelope_mismatch"
+                                        && let Ok(Some(existing_tid)) = st
+                                            .delegation_store
+                                            .find_task_id_by_owner_and_request_id(
+                                                &current.owner,
+                                                &fallback_req_id,
+                                            )
+                                    {
+                                        adopt_convergence_next_produce_task_locked(
+                                            &mut current,
+                                            pos,
+                                            &step_id,
+                                            tier,
+                                            iteration,
+                                            &existing_tid,
+                                            suppress,
+                                            &st,
+                                            now,
                                         );
-                                        let hint = hint.as_str();
+                                    } else {
                                         current.steps[pos].state = "failed".into();
                                         current.steps[pos].error =
                                             Some(format_admission_refusal_error(
-                                                Some("convergence_verify_failed"),
+                                                Some("convergence_produce_failed"),
                                                 &result,
                                                 code,
-                                                hint,
+                                                "",
                                                 768,
                                             ));
                                         current.steps[pos].error_detail =
@@ -11775,7 +12120,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                 other => {
                                     current.steps[pos].state = "failed".into();
                                     current.steps[pos].error = Some(
-                                        format!("convergence_verify_unexpected:{other:?}")
+                                        format!("convergence_produce_unexpected:{other:?}")
                                             .chars()
                                             .take(256)
                                             .collect(),
@@ -11788,558 +12133,367 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                     }
                                 }
                             }
-                            let _ = propagate_graph_state(&mut current, now);
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
-                        } else if let DaemonToWrapper::NativeDelegationResult { result } = response
-                            && result["status"] != "refused"
-                            && let Some(orphan_tid) = result["task_id"].as_str().map(str::to_owned)
-                        {
-                            // Étape ou graphe annulé pendant l'admission : éviter toute tâche orpheline.
-                            drop(st);
-                            let _ = cancel_task_for_graph(&graph_snapshot, &orphan_tid, &state_bg);
                         }
-                    });
-            }
-            GraphLaunchJob::ConvergenceNextProduce {
-                graph: graph_snapshot,
-                idx,
-                tier,
-                iteration,
-                continue_task_id,
-                continue_request_id,
-                continue_task,
-                fallback_delegation,
-                producer_source,
-            } => {
-                let graph_id = graph_snapshot.graph_id.clone();
-                let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let fallback_req_id = fallback_delegation.request_id.clone();
-                let suppress =
-                    graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let launch_key = format!("{graph_id}:{step_id}:produce:t{tier}:i{iteration}");
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-graph-produce-{}", &step_id),
-                    move || {
-                        let exec_tag = format!("{step_id}-produce-t{tier}-i{iteration}");
-                        let mut continued: Option<(String, u32)> = None;
-                        let mut fallback_response: Option<DaemonToWrapper> = None;
-
-                        match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                            Ok((exec_conn, _guard)) => {
-                                if let Some(ptid) = continue_task_id.as_deref() {
-                                    let cont_resp = continue_graph_task_with_retry(
-                                        &exec_conn,
-                                        ptid.to_string(),
-                                        continue_request_id,
-                                        continue_task,
-                                        graph_snapshot.attested_permissions.clone(),
-                                        &state_bg,
-                                    );
-                                    if let DaemonToWrapper::NativeDelegationResult { result } =
-                                        cont_resp
-                                        && result["status"] != "refused"
-                                    {
-                                        let round = result["round"]
-                                            .as_u64()
-                                            .map(|r| r as u32)
-                                            .unwrap_or(iteration as u32);
-                                        continued = Some((ptid.to_string(), round));
-                                    }
+                        let _ = propagate_graph_state(&mut current, now);
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    } else {
+                        let orphan_tid = continued.map(|(ptid, _)| ptid).or_else(|| {
+                            fallback_response.and_then(|resp| match resp {
+                                DaemonToWrapper::NativeDelegationResult { result }
+                                    if result["status"] != "refused" =>
+                                {
+                                    result["task_id"].as_str().map(str::to_owned)
                                 }
-                                if continued.is_none() {
-                                    let (resp, _) = admit_graph_delegation_with_retry(
-                                        &exec_conn,
-                                        fallback_delegation,
-                                        graph_snapshot.attested_permissions.clone(),
-                                        None,
-                                        None,
-                                        &state_bg,
-                                        None,
-                                        producer_source.as_ref(),
-                                        false,
-                                    );
-                                    fallback_response = Some(resp);
+                                _ => None,
+                            })
+                        });
+                        drop(st);
+                        if let Some(tid) = orphan_tid {
+                            let _ = cancel_task_for_graph(&graph_snapshot, &tid, &state_bg);
+                        }
+                    }
+                },
+            );
+        }
+        GraphLaunchJob::MapItemDispatch {
+            graph: graph_snapshot,
+            idx,
+            item_index,
+            slot_id,
+            continue_task_id,
+            continue_request_id,
+            continue_task,
+            fallback_delegation,
+        } => {
+            let graph_id = graph_snapshot.graph_id.clone();
+            let step_id = graph_snapshot.steps[idx].step_id.clone();
+            let fallback_req_id = fallback_delegation.request_id.clone();
+            let suppress = graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
+            let launch_key = format!("{graph_id}:{step_id}:map:item:{item_index}");
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-map-{}-{}", &step_id, item_index),
+                move || {
+                    let exec_tag = format!("{step_id}-map-{item_index}");
+                    let mut continued: Option<(String, u32)> = None;
+                    let mut fallback_response: Option<DaemonToWrapper> = None;
+
+                    match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
+                        Ok((exec_conn, _guard)) => {
+                            if let Some(tid) = continue_task_id.as_deref() {
+                                let cont_resp = continue_graph_task_with_retry(
+                                    &exec_conn,
+                                    tid.to_string(),
+                                    continue_request_id,
+                                    continue_task,
+                                    graph_snapshot.attested_permissions.clone(),
+                                    &state_bg,
+                                );
+                                if let DaemonToWrapper::NativeDelegationResult { result } =
+                                    cont_resp
+                                    && result["status"] != "refused"
+                                {
+                                    let round =
+                                        result["round"].as_u64().map(|r| r as u32).unwrap_or(2);
+                                    continued = Some((tid.to_string(), round));
                                 }
                             }
-                            Err(code) => {
-                                fallback_response = Some(DaemonToWrapper::NativeDelegationResult {
-                                    result: graph_failure(
-                                        &code,
-                                        "Contexte parent révoqué ou indisponible.",
-                                    ),
-                                });
+                            if continued.is_none() {
+                                let (resp, _) = admit_graph_delegation_with_retry(
+                                    &exec_conn,
+                                    fallback_delegation,
+                                    graph_snapshot.attested_permissions.clone(),
+                                    None,
+                                    None,
+                                    &state_bg,
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                fallback_response = Some(resp);
                             }
                         }
-
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "running"
-                            && current.steps[pos]
-                                .convergence_state
-                                .as_ref()
-                                .is_some_and(|cs| cs.phase == "launching_produce")
-                        {
-                            let now = unix_timestamp();
-                            if let Some((ptid, expected_round)) = continued {
-                                current.steps[pos].task_id = Some(ptid.clone());
-                                let prod_engine = current.steps[pos].delegation.engine.clone();
-                                let prod_model = current.steps[pos].delegation.model.clone();
-                                if let Some(cs) = current.steps[pos].convergence_state.as_mut() {
-                                    cs.phase = "producing".into();
-                                    cs.producer_task_id = Some(ptid.clone());
-                                    cs.producer_expected_round = expected_round;
-                                    cs.verifier_task_id = None;
-                                    cs.iterations.push(NativeGraphConvergenceIteration {
-                                        iteration,
-                                        tier: cs.escalation_tier,
-                                        producer_task_id: Some(ptid),
-                                        producer_round: expected_round,
-                                        producer_commit: None,
-                                        producer_engine: prod_engine,
-                                        producer_model: prod_model,
-                                        gate_passed: None,
-                                        gate_exit_code: None,
-                                        gate_timed_out: false,
-                                        gate_duration_ms: None,
-                                        gate_output_excerpt: None,
-                                        verifier_task_id: None,
-                                        verifier_engine: None,
-                                        verifier_model: None,
-                                        verifier_orthogonal: None,
-                                        verdict: None,
-                                        reason: None,
-                                        blocking_points: Vec::new(),
-                                        blocking_fingerprint: None,
-                                        started_at: Some(now),
-                                        finished_at: None,
-                                    });
-                                }
-                            } else if let Some(response) = fallback_response {
-                                match response {
-                                    DaemonToWrapper::NativeDelegationResult { result }
-                                        if result["status"] != "refused"
-                                            && result["task_id"].as_str().is_some() =>
-                                    {
-                                        let new_tid =
-                                            result["task_id"].as_str().unwrap().to_string();
-                                        adopt_convergence_next_produce_task_locked(
-                                            &mut current,
-                                            pos,
-                                            &step_id,
-                                            tier,
-                                            iteration,
-                                            &new_tid,
-                                            suppress,
-                                            &st,
-                                            now,
-                                        );
-                                    }
-                                    DaemonToWrapper::NativeDelegationResult { result } => {
-                                        let code = result["code"]
-                                            .as_str()
-                                            .or_else(|| result["error"].as_str())
-                                            .unwrap_or("producer_relaunch_refused");
-                                        if code == "envelope_mismatch"
-                                            && let Ok(Some(existing_tid)) = st
-                                                .delegation_store
-                                                .find_task_id_by_owner_and_request_id(
-                                                    &current.owner,
-                                                    &fallback_req_id,
-                                                )
-                                        {
-                                            adopt_convergence_next_produce_task_locked(
-                                                &mut current,
-                                                pos,
-                                                &step_id,
-                                                tier,
-                                                iteration,
-                                                &existing_tid,
-                                                suppress,
-                                                &st,
-                                                now,
-                                            );
-                                        } else {
-                                            current.steps[pos].state = "failed".into();
-                                            current.steps[pos].error =
-                                                Some(format_admission_refusal_error(
-                                                    Some("convergence_produce_failed"),
-                                                    &result,
-                                                    code,
-                                                    "",
-                                                    768,
-                                                ));
-                                            current.steps[pos].error_detail =
-                                                extract_admission_error_detail(&result);
-                                            current.steps[pos].finished_at = Some(now);
-                                            if let Some(cs) =
-                                                current.steps[pos].convergence_state.as_mut()
-                                            {
-                                                cs.phase = "done".into();
-                                                cs.outcome = Some("failed".into());
-                                            }
-                                        }
-                                    }
-                                    other => {
-                                        current.steps[pos].state = "failed".into();
-                                        current.steps[pos].error = Some(
-                                            format!("convergence_produce_unexpected:{other:?}")
-                                                .chars()
-                                                .take(256)
-                                                .collect(),
-                                        );
-                                        current.steps[pos].finished_at = Some(now);
-                                        if let Some(cs) =
-                                            current.steps[pos].convergence_state.as_mut()
-                                        {
-                                            cs.phase = "done".into();
-                                            cs.outcome = Some("failed".into());
-                                        }
-                                    }
-                                }
-                            }
-                            let _ = propagate_graph_state(&mut current, now);
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
-                        } else {
-                            let orphan_tid = continued.map(|(ptid, _)| ptid).or_else(|| {
-                                fallback_response.and_then(|resp| match resp {
-                                    DaemonToWrapper::NativeDelegationResult { result }
-                                        if result["status"] != "refused" =>
-                                    {
-                                        result["task_id"].as_str().map(str::to_owned)
-                                    }
-                                    _ => None,
-                                })
+                        Err(code) => {
+                            fallback_response = Some(DaemonToWrapper::NativeDelegationResult {
+                                result: graph_failure(
+                                    &code,
+                                    "Contexte parent révoqué ou indisponible.",
+                                ),
                             });
-                            drop(st);
-                            if let Some(tid) = orphan_tid {
-                                let _ = cancel_task_for_graph(&graph_snapshot, &tid, &state_bg);
-                            }
                         }
-                    });
-            }
-            GraphLaunchJob::MapItemDispatch {
-                graph: graph_snapshot,
-                idx,
-                item_index,
-                slot_id,
-                continue_task_id,
-                continue_request_id,
-                continue_task,
-                fallback_delegation,
-            } => {
-                let graph_id = graph_snapshot.graph_id.clone();
-                let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let fallback_req_id = fallback_delegation.request_id.clone();
-                let suppress =
-                    graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let launch_key = format!("{graph_id}:{step_id}:map:item:{item_index}");
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-map-{}-{}", &step_id, item_index),
-                    move || {
-                        let exec_tag = format!("{step_id}-map-{item_index}");
-                        let mut continued: Option<(String, u32)> = None;
-                        let mut fallback_response: Option<DaemonToWrapper> = None;
+                    }
 
-                        match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                            Ok((exec_conn, _guard)) => {
-                                if let Some(tid) = continue_task_id.as_deref() {
-                                    let cont_resp = continue_graph_task_with_retry(
-                                        &exec_conn,
-                                        tid.to_string(),
-                                        continue_request_id,
-                                        continue_task,
-                                        graph_snapshot.attested_permissions.clone(),
-                                        &state_bg,
-                                    );
-                                    if let DaemonToWrapper::NativeDelegationResult { result } =
-                                        cont_resp
-                                        && result["status"] != "refused"
-                                    {
-                                        let round =
-                                            result["round"].as_u64().map(|r| r as u32).unwrap_or(2);
-                                        continued = Some((tid.to_string(), round));
-                                    }
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "running"
+                        && current.steps[pos]
+                            .map_state
+                            .as_ref()
+                            .and_then(|ms| ms.items.get(item_index))
+                            .is_some_and(|it| it.state == "launching")
+                    {
+                        let now = unix_timestamp();
+                        if let Some((tid, expected_round)) = continued {
+                            if let Some(ms) = current.steps[pos].map_state.as_mut() {
+                                if let Some(it) = ms.items.get_mut(item_index) {
+                                    it.state = "running".into();
+                                    it.task_id = Some(tid.clone());
+                                    it.expected_round = expected_round;
+                                    it.reused_worker = true;
                                 }
-                                if continued.is_none() {
-                                    let (resp, _) = admit_graph_delegation_with_retry(
-                                        &exec_conn,
-                                        fallback_delegation,
-                                        graph_snapshot.attested_permissions.clone(),
-                                        None,
-                                        None,
-                                        &state_bg,
-                                        None,
-                                        None,
-                                        false,
-                                    );
-                                    fallback_response = Some(resp);
+                                if let Some(slot) =
+                                    ms.worker_slots.iter_mut().find(|s| s.slot_id == slot_id)
+                                {
+                                    slot.task_id = Some(tid);
                                 }
+                                ms.reused_worker_hits = ms.reused_worker_hits.saturating_add(1);
                             }
-                            Err(code) => {
-                                fallback_response = Some(DaemonToWrapper::NativeDelegationResult {
-                                    result: graph_failure(
-                                        &code,
-                                        "Contexte parent révoqué ou indisponible.",
-                                    ),
-                                });
-                            }
-                        }
-
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "running"
-                            && current.steps[pos]
-                                .map_state
-                                .as_ref()
-                                .and_then(|ms| ms.items.get(item_index))
-                                .is_some_and(|it| it.state == "launching")
-                        {
-                            let now = unix_timestamp();
-                            if let Some((tid, expected_round)) = continued {
-                                if let Some(ms) = current.steps[pos].map_state.as_mut() {
-                                    if let Some(it) = ms.items.get_mut(item_index) {
-                                        it.state = "running".into();
-                                        it.task_id = Some(tid.clone());
-                                        it.expected_round = expected_round;
-                                        it.reused_worker = true;
+                        } else if let Some(response) = fallback_response {
+                            match response {
+                                DaemonToWrapper::NativeDelegationResult { result }
+                                    if result["status"] != "refused"
+                                        && result["task_id"].as_str().is_some() =>
+                                {
+                                    let new_tid = result["task_id"].as_str().unwrap().to_string();
+                                    if let Some(ms) = current.steps[pos].map_state.as_mut() {
+                                        if let Some(it) = ms.items.get_mut(item_index) {
+                                            it.state = "running".into();
+                                            it.task_id = Some(new_tid.clone());
+                                            it.expected_round = 1;
+                                            it.reused_worker = false;
+                                            it.error = None;
+                                            it.retry_after = None;
+                                        }
+                                        if let Some(slot) = ms
+                                            .worker_slots
+                                            .iter_mut()
+                                            .find(|s| s.slot_id == slot_id)
+                                        {
+                                            slot.task_id = Some(new_tid.clone());
+                                            slot.rounds_completed = 0;
+                                        }
                                     }
-                                    if let Some(slot) =
-                                        ms.worker_slots.iter_mut().find(|s| s.slot_id == slot_id)
-                                    {
-                                        slot.task_id = Some(tid);
-                                    }
-                                    ms.reused_worker_hits = ms.reused_worker_hits.saturating_add(1);
+                                    let _ = st.delegation_store.bind_graph_step_task(
+                                        &new_tid, &graph_id, &step_id, suppress,
+                                    );
                                 }
-                            } else if let Some(response) = fallback_response {
-                                match response {
-                                    DaemonToWrapper::NativeDelegationResult { result }
-                                        if result["status"] != "refused"
-                                            && result["task_id"].as_str().is_some() =>
+                                DaemonToWrapper::NativeDelegationResult { result } => {
+                                    let code = result["code"]
+                                        .as_str()
+                                        .or_else(|| result["error"].as_str())
+                                        .unwrap_or("map_admission_refused");
+                                    if code == "envelope_mismatch"
+                                        && let Ok(Some(existing_tid)) = st
+                                            .delegation_store
+                                            .find_task_id_by_owner_and_request_id(
+                                                &current.owner,
+                                                &fallback_req_id,
+                                            )
                                     {
-                                        let new_tid =
-                                            result["task_id"].as_str().unwrap().to_string();
                                         if let Some(ms) = current.steps[pos].map_state.as_mut() {
                                             if let Some(it) = ms.items.get_mut(item_index) {
                                                 it.state = "running".into();
-                                                it.task_id = Some(new_tid.clone());
+                                                it.task_id = Some(existing_tid.clone());
                                                 it.expected_round = 1;
                                                 it.reused_worker = false;
-                                                it.error = None;
-                                                it.retry_after = None;
                                             }
                                             if let Some(slot) = ms
                                                 .worker_slots
                                                 .iter_mut()
                                                 .find(|s| s.slot_id == slot_id)
                                             {
-                                                slot.task_id = Some(new_tid.clone());
+                                                slot.task_id = Some(existing_tid.clone());
                                                 slot.rounds_completed = 0;
                                             }
                                         }
                                         let _ = st.delegation_store.bind_graph_step_task(
-                                            &new_tid, &graph_id, &step_id, suppress,
+                                            &existing_tid,
+                                            &graph_id,
+                                            &step_id,
+                                            suppress,
                                         );
-                                    }
-                                    DaemonToWrapper::NativeDelegationResult { result } => {
-                                        let code = result["code"]
-                                            .as_str()
-                                            .or_else(|| result["error"].as_str())
-                                            .unwrap_or("map_admission_refused");
-                                        if code == "envelope_mismatch"
-                                            && let Ok(Some(existing_tid)) = st
-                                                .delegation_store
-                                                .find_task_id_by_owner_and_request_id(
-                                                    &current.owner,
-                                                    &fallback_req_id,
-                                                )
-                                        {
-                                            if let Some(ms) = current.steps[pos].map_state.as_mut()
-                                            {
-                                                if let Some(it) = ms.items.get_mut(item_index) {
-                                                    it.state = "running".into();
-                                                    it.task_id = Some(existing_tid.clone());
-                                                    it.expected_round = 1;
-                                                    it.reused_worker = false;
-                                                }
-                                                if let Some(slot) = ms
-                                                    .worker_slots
-                                                    .iter_mut()
-                                                    .find(|s| s.slot_id == slot_id)
-                                                {
-                                                    slot.task_id = Some(existing_tid.clone());
-                                                    slot.rounds_completed = 0;
-                                                }
+                                    } else if let Some(new_key) = map_item_transient_refusal(code)
+                                        && let Some(ms) = current.steps[pos].map_state.as_mut()
+                                        && ms.items.get(item_index).is_some_and(|it| {
+                                            (it.admission_retries as usize)
+                                                < MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len()
+                                        })
+                                    {
+                                        // Refus passager (verrou, plafond) : remettre en file,
+                                        // jamais en échec tant que les reprises restent bornées.
+                                        if let Some(it) = ms.items.get_mut(item_index) {
+                                            let delay = MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS
+                                                [it.admission_retries as usize];
+                                            it.admission_retries += 1;
+                                            if new_key {
+                                                it.key_generation += 1;
                                             }
-                                            let _ = st.delegation_store.bind_graph_step_task(
-                                                &existing_tid,
-                                                &graph_id,
-                                                &step_id,
-                                                suppress,
-                                            );
-                                        } else if let Some(new_key) =
-                                            map_item_transient_refusal(code)
-                                            && let Some(ms) = current.steps[pos].map_state.as_mut()
-                                            && ms.items.get(item_index).is_some_and(|it| {
-                                                (it.admission_retries as usize)
-                                                    < MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len()
-                                            })
-                                        {
-                                            // Refus passager (verrou, plafond) : remettre en file,
-                                            // jamais en échec tant que les reprises restent bornées.
-                                            if let Some(it) = ms.items.get_mut(item_index) {
-                                                let delay = MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS
-                                                    [it.admission_retries as usize];
-                                                it.admission_retries += 1;
-                                                if new_key {
-                                                    it.key_generation += 1;
-                                                }
-                                                it.state = "pending".into();
-                                                it.worker_slot = None;
-                                                it.started_at = None;
-                                                it.retry_after = Some(now + delay);
-                                                it.error = Some(format!(
-                                                    "admission_retry_scheduled:{code} (reprise {}/{} dans {delay} s)",
-                                                    it.admission_retries,
-                                                    MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len()
-                                                ));
-                                            }
-                                            if let Some(slot) =
-                                                ms.worker_slots.iter_mut().find(|s| s.slot_id == slot_id)
-                                            {
-                                                slot.busy = false;
-                                            }
-                                        } else {
-                                            apply_map_item_failed(
-                                                &mut current,
-                                                pos,
-                                                item_index,
-                                                false,
-                                                Some(format_admission_refusal_error(
-                                                    None, &result, code, "", 768,
-                                                )),
-                                                now,
-                                            );
-                                            if current.steps[pos].error_detail.is_none() {
-                                                current.steps[pos].error_detail =
-                                                    extract_admission_error_detail(&result);
-                                            }
+                                            it.state = "pending".into();
+                                            it.worker_slot = None;
+                                            it.started_at = None;
+                                            it.retry_after = Some(now + delay);
+                                            it.error = Some(format!(
+                                                "admission_retry_scheduled:{code} (reprise {}/{} dans {delay} s)",
+                                                it.admission_retries,
+                                                MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len()
+                                            ));
                                         }
-                                    }
-                                    other => {
+                                        if let Some(slot) = ms
+                                            .worker_slots
+                                            .iter_mut()
+                                            .find(|s| s.slot_id == slot_id)
+                                        {
+                                            slot.busy = false;
+                                        }
+                                    } else {
                                         apply_map_item_failed(
                                             &mut current,
                                             pos,
                                             item_index,
                                             false,
-                                            Some(
-                                                format!("map_unexpected:{other:?}")
-                                                    .chars()
-                                                    .take(256)
-                                                    .collect(),
-                                            ),
+                                            Some(format_admission_refusal_error(
+                                                None, &result, code, "", 768,
+                                            )),
                                             now,
                                         );
+                                        if current.steps[pos].error_detail.is_none() {
+                                            current.steps[pos].error_detail =
+                                                extract_admission_error_detail(&result);
+                                        }
                                     }
                                 }
-                            }
-                            let _ = propagate_graph_state(&mut current, now);
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
-                        } else {
-                            let orphan_tid = continued.map(|(tid, _)| tid).or_else(|| {
-                                fallback_response.and_then(|resp| match resp {
-                                    DaemonToWrapper::NativeDelegationResult { result }
-                                        if result["status"] != "refused" =>
-                                    {
-                                        result["task_id"].as_str().map(str::to_owned)
-                                    }
-                                    _ => None,
-                                })
-                            });
-                            drop(st);
-                            if let Some(tid) = orphan_tid {
-                                let _ = cancel_task_for_graph(&graph_snapshot, &tid, &state_bg);
+                                other => {
+                                    apply_map_item_failed(
+                                        &mut current,
+                                        pos,
+                                        item_index,
+                                        false,
+                                        Some(
+                                            format!("map_unexpected:{other:?}")
+                                                .chars()
+                                                .take(256)
+                                                .collect(),
+                                        ),
+                                        now,
+                                    );
+                                }
                             }
                         }
-                    });
-            }
-            GraphLaunchJob::EscalationCandidateProduce {
-                graph: graph_snapshot,
-                idx,
-                candidate_id,
-                delegation,
-                producer_source,
-            } => {
-                let graph_id = graph_snapshot.graph_id.clone();
-                let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let cand_prod_req_id = delegation.request_id.clone();
-                let suppress =
-                    graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let launch_key = format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:produce");
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-esc-prod-{}-c{}", &step_id, candidate_id),
-                    move || {
-                        let exec_tag = format!("{step_id}-esc-c{candidate_id}-prod");
-                        let response =
-                            match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                                Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
-                                    &exec_conn,
-                                    delegation,
-                                    graph_snapshot.attested_permissions.clone(),
-                                    None,
-                                    None,
-                                    &state_bg,
-                                    None,
-                                    producer_source.as_ref(),
-                                    false,
-                                )
-                                .0,
-                                Err(code) => DaemonToWrapper::NativeDelegationResult {
-                                    result: graph_failure(
-                                        &code,
-                                        "Contexte parent révoqué ou indisponible.",
-                                    ),
-                                },
-                            };
-
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "running"
-                            && current.steps[pos]
-                                .convergence_state
-                                .as_ref()
-                                .is_some_and(|cs| {
-                                    cs.phase == "escalating_candidates"
-                                        && cs.escalation_candidates.iter().any(|c| {
-                                            c.candidate_id == candidate_id
-                                                && c.phase == "launching_produce"
-                                        })
-                                })
-                        {
-                            let now = unix_timestamp();
-                            match response {
+                        let _ = propagate_graph_state(&mut current, now);
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    } else {
+                        let orphan_tid = continued.map(|(tid, _)| tid).or_else(|| {
+                            fallback_response.and_then(|resp| match resp {
                                 DaemonToWrapper::NativeDelegationResult { result }
-                                    if result["status"] != "refused"
-                                        && result["task_id"].as_str().is_some() =>
+                                    if result["status"] != "refused" =>
                                 {
-                                    let tid = result["task_id"].as_str().unwrap().to_string();
+                                    result["task_id"].as_str().map(str::to_owned)
+                                }
+                                _ => None,
+                            })
+                        });
+                        drop(st);
+                        if let Some(tid) = orphan_tid {
+                            let _ = cancel_task_for_graph(&graph_snapshot, &tid, &state_bg);
+                        }
+                    }
+                },
+            );
+        }
+        GraphLaunchJob::EscalationCandidateProduce {
+            graph: graph_snapshot,
+            idx,
+            candidate_id,
+            delegation,
+            producer_source,
+        } => {
+            let graph_id = graph_snapshot.graph_id.clone();
+            let step_id = graph_snapshot.steps[idx].step_id.clone();
+            let cand_prod_req_id = delegation.request_id.clone();
+            let suppress = graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
+            let launch_key = format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:produce");
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-esc-prod-{}-c{}", &step_id, candidate_id),
+                move || {
+                    let exec_tag = format!("{step_id}-esc-c{candidate_id}-prod");
+                    let response = match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
+                        Ok((exec_conn, _guard)) => {
+                            admit_graph_delegation_with_retry(
+                                &exec_conn,
+                                delegation,
+                                graph_snapshot.attested_permissions.clone(),
+                                None,
+                                None,
+                                &state_bg,
+                                None,
+                                producer_source.as_ref(),
+                                false,
+                            )
+                            .0
+                        }
+                        Err(code) => DaemonToWrapper::NativeDelegationResult {
+                            result: graph_failure(
+                                &code,
+                                "Contexte parent révoqué ou indisponible.",
+                            ),
+                        },
+                    };
+
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "running"
+                        && current.steps[pos]
+                            .convergence_state
+                            .as_ref()
+                            .is_some_and(|cs| {
+                                cs.phase == "escalating_candidates"
+                                    && cs.escalation_candidates.iter().any(|c| {
+                                        c.candidate_id == candidate_id
+                                            && c.phase == "launching_produce"
+                                    })
+                            })
+                    {
+                        let now = unix_timestamp();
+                        match response {
+                            DaemonToWrapper::NativeDelegationResult { result }
+                                if result["status"] != "refused"
+                                    && result["task_id"].as_str().is_some() =>
+                            {
+                                let tid = result["task_id"].as_str().unwrap().to_string();
+                                if let Some(cs) = current.steps[pos].convergence_state.as_mut()
+                                    && let Some(cand) = cs
+                                        .escalation_candidates
+                                        .iter_mut()
+                                        .find(|c| c.candidate_id == candidate_id)
+                                {
+                                    cand.phase = "producing".into();
+                                    cand.producer_task_id = Some(tid.clone());
+                                }
+                                let _ = st
+                                    .delegation_store
+                                    .bind_graph_step_task(&tid, &graph_id, &step_id, suppress);
+                            }
+                            DaemonToWrapper::NativeDelegationResult { result } => {
+                                let code = result["code"]
+                                    .as_str()
+                                    .or_else(|| result["error"].as_str())
+                                    .unwrap_or("candidate_produce_refused");
+                                if code == "envelope_mismatch"
+                                    && let Ok(Some(tid)) =
+                                        st.delegation_store.find_task_id_by_owner_and_request_id(
+                                            &current.owner,
+                                            &cand_prod_req_id,
+                                        )
+                                {
                                     if let Some(cs) = current.steps[pos].convergence_state.as_mut()
                                         && let Some(cand) = cs
                                             .escalation_candidates
@@ -12352,57 +12506,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                     let _ = st
                                         .delegation_store
                                         .bind_graph_step_task(&tid, &graph_id, &step_id, suppress);
-                                }
-                                DaemonToWrapper::NativeDelegationResult { result } => {
-                                    let code = result["code"]
-                                        .as_str()
-                                        .or_else(|| result["error"].as_str())
-                                        .unwrap_or("candidate_produce_refused");
-                                    if code == "envelope_mismatch"
-                                        && let Ok(Some(tid)) = st
-                                            .delegation_store
-                                            .find_task_id_by_owner_and_request_id(
-                                                &current.owner,
-                                                &cand_prod_req_id,
-                                            )
-                                    {
-                                        if let Some(cs) =
-                                            current.steps[pos].convergence_state.as_mut()
-                                            && let Some(cand) = cs
-                                                .escalation_candidates
-                                                .iter_mut()
-                                                .find(|c| c.candidate_id == candidate_id)
-                                        {
-                                            cand.phase = "producing".into();
-                                            cand.producer_task_id = Some(tid.clone());
-                                        }
-                                        let _ = st.delegation_store.bind_graph_step_task(
-                                            &tid, &graph_id, &step_id, suppress,
-                                        );
-                                    } else {
-                                        if let Some(cs) =
-                                            current.steps[pos].convergence_state.as_mut()
-                                            && let Some(cand) = cs
-                                                .escalation_candidates
-                                                .iter_mut()
-                                                .find(|c| c.candidate_id == candidate_id)
-                                        {
-                                            cand.phase = "failed".into();
-                                            cand.reason = Some(format_admission_refusal_error(
-                                                None, &result, code, "", 640,
-                                            ));
-                                        }
-                                        if current.steps[pos].error_detail.is_none() {
-                                            current.steps[pos].error_detail =
-                                                extract_admission_error_detail(&result);
-                                        }
-                                        finalize_candidates_if_all_failed(
-                                            &mut current.steps[pos],
-                                            now,
-                                        );
-                                    }
-                                }
-                                other => {
+                                } else {
                                     if let Some(cs) = current.steps[pos].convergence_state.as_mut()
                                         && let Some(cand) = cs
                                             .escalation_candidates
@@ -12410,179 +12514,219 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                             .find(|c| c.candidate_id == candidate_id)
                                     {
                                         cand.phase = "failed".into();
-                                        cand.reason = Some(
-                                            format!("candidate_produce_unexpected:{other:?}")
-                                                .chars()
-                                                .take(256)
-                                                .collect(),
-                                        );
+                                        cand.reason = Some(format_admission_refusal_error(
+                                            None, &result, code, "", 640,
+                                        ));
+                                    }
+                                    if current.steps[pos].error_detail.is_none() {
+                                        current.steps[pos].error_detail =
+                                            extract_admission_error_detail(&result);
                                     }
                                     finalize_candidates_if_all_failed(&mut current.steps[pos], now);
                                 }
                             }
-                            let _ = propagate_graph_state(&mut current, now);
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
-                        } else if let DaemonToWrapper::NativeDelegationResult { result } = response
-                            && result["status"] != "refused"
-                            && let Some(orphan_tid) = result["task_id"].as_str().map(str::to_owned)
-                        {
-                            drop(st);
-                            let _ = cancel_task_for_graph(&graph_snapshot, &orphan_tid, &state_bg);
+                            other => {
+                                if let Some(cs) = current.steps[pos].convergence_state.as_mut()
+                                    && let Some(cand) = cs
+                                        .escalation_candidates
+                                        .iter_mut()
+                                        .find(|c| c.candidate_id == candidate_id)
+                                {
+                                    cand.phase = "failed".into();
+                                    cand.reason = Some(
+                                        format!("candidate_produce_unexpected:{other:?}")
+                                            .chars()
+                                            .take(256)
+                                            .collect(),
+                                    );
+                                }
+                                finalize_candidates_if_all_failed(&mut current.steps[pos], now);
+                            }
                         }
-                    });
-            }
-            GraphLaunchJob::EscalationCandidateGate {
-                graph: graph_snapshot,
-                idx,
-                candidate_id,
-                producer_task_id,
-                expected_commit,
-                gate,
-            } => {
-                let graph_id = graph_snapshot.graph_id.clone();
-                let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let launch_key = format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:gate");
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-esc-gate-{}-c{}", &step_id, candidate_id),
-                    move || {
-                        let gate_res =
-                            super::native_delegation::run_deterministic_gate_for_task_pub(
-                                &state_bg,
-                                &producer_task_id,
-                                &expected_commit,
-                                &gate.argv,
-                                gate.timeout_secs,
-                            );
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "running"
-                            && current.steps[pos]
-                                .convergence_state
-                                .as_ref()
-                                .is_some_and(|cs| {
-                                    cs.phase == "escalating_candidates"
-                                        && cs.escalation_candidates.iter().any(|c| {
-                                            c.candidate_id == candidate_id
-                                                && c.phase == "launching_gate"
-                                        })
-                                })
-                        {
-                            let now = unix_timestamp();
-                            apply_escalation_candidate_gate(
-                                &mut current.steps[pos],
-                                candidate_id,
-                                gate_res,
-                                now,
-                            );
-                            let _ = propagate_graph_state(&mut current, now);
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
-                        }
-                    });
-            }
-            GraphLaunchJob::EscalationCandidateVerify {
-                graph: graph_snapshot,
-                idx,
-                candidate_id,
-                mut delegation,
-                producer_source,
-                auto_orthogonal,
-            } => {
-                let graph_id = graph_snapshot.graph_id.clone();
-                let step_id = graph_snapshot.steps[idx].step_id.clone();
-                let cand_verify_req_id = delegation.request_id.clone();
-                let suppress =
-                    graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                let launch_key = format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:verify");
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    format!("bridget-esc-ver-{}-c{}", &step_id, candidate_id),
-                    move || {
-                        let step_snap = &graph_snapshot.steps[idx];
-                        let cand_snap = step_snap
+                        let _ = propagate_graph_state(&mut current, now);
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    } else if let DaemonToWrapper::NativeDelegationResult { result } = response
+                        && result["status"] != "refused"
+                        && let Some(orphan_tid) = result["task_id"].as_str().map(str::to_owned)
+                    {
+                        drop(st);
+                        let _ = cancel_task_for_graph(&graph_snapshot, &orphan_tid, &state_bg);
+                    }
+                },
+            );
+        }
+        GraphLaunchJob::EscalationCandidateGate {
+            graph: graph_snapshot,
+            idx,
+            candidate_id,
+            producer_task_id,
+            expected_commit,
+            gate,
+        } => {
+            let graph_id = graph_snapshot.graph_id.clone();
+            let step_id = graph_snapshot.steps[idx].step_id.clone();
+            let launch_key = format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:gate");
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-esc-gate-{}-c{}", &step_id, candidate_id),
+                move || {
+                    let gate_res = super::native_delegation::run_deterministic_gate_for_task_pub(
+                        &state_bg,
+                        &producer_task_id,
+                        &expected_commit,
+                        &gate.argv,
+                        gate.timeout_secs,
+                    );
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "running"
+                        && current.steps[pos]
                             .convergence_state
                             .as_ref()
-                            .and_then(|cs| {
-                                cs.escalation_candidates
-                                    .iter()
-                                    .find(|c| c.candidate_id == candidate_id)
-                            });
-                        let prod_tid = cand_snap.and_then(|c| c.producer_task_id.as_deref());
-                        let head_sha = cand_snap.and_then(|c| c.producer_commit.as_deref());
-                        let gate_summary = cand_snap.and_then(|c| {
-                            let passed = c.gate_passed?;
-                            let cmd = step_snap
-                                .convergence
-                                .as_ref()
-                                .and_then(|cv| cv.gate.as_ref())
-                                .map(|g| g.argv.join(" "))
-                                .unwrap_or_default();
-                            let tag = if passed { "PASS" } else { "FAIL" };
-                            Some(format!("{tag} — `{cmd}`"))
-                        });
-                        enrich_verifier_delegation_with_git_diff(
-                            &state_bg,
-                            step_snap,
-                            prod_tid,
-                            head_sha,
-                            gate_summary,
-                            &mut delegation,
+                            .is_some_and(|cs| {
+                                cs.phase == "escalating_candidates"
+                                    && cs.escalation_candidates.iter().any(|c| {
+                                        c.candidate_id == candidate_id
+                                            && c.phase == "launching_gate"
+                                    })
+                            })
+                    {
+                        let now = unix_timestamp();
+                        apply_escalation_candidate_gate(
+                            &mut current.steps[pos],
+                            candidate_id,
+                            gate_res,
+                            now,
                         );
-                        let aligned_verify_machine = delegation.machine_id.clone();
-                        let exec_tag = format!("{step_id}-esc-c{candidate_id}-ver");
-                        let response =
-                            match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                                Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
-                                    &exec_conn,
-                                    delegation,
-                                    graph_snapshot.attested_permissions.clone(),
-                                    None,
-                                    None,
-                                    &state_bg,
-                                    None,
-                                    producer_source.as_ref(),
-                                    auto_orthogonal,
-                                )
-                                .0,
-                                Err(code) => DaemonToWrapper::NativeDelegationResult {
-                                    result: graph_failure(
-                                        &code,
-                                        "Contexte parent révoqué ou indisponible.",
-                                    ),
-                                },
-                            };
+                        let _ = propagate_graph_state(&mut current, now);
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    }
+                },
+            );
+        }
+        GraphLaunchJob::EscalationCandidateVerify {
+            graph: graph_snapshot,
+            idx,
+            candidate_id,
+            mut delegation,
+            producer_source,
+            auto_orthogonal,
+        } => {
+            let graph_id = graph_snapshot.graph_id.clone();
+            let step_id = graph_snapshot.steps[idx].step_id.clone();
+            let cand_verify_req_id = delegation.request_id.clone();
+            let suppress = graph_snapshot.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
+            let launch_key = format!("{graph_id}:{step_id}:esc_cand:{candidate_id}:verify");
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                format!("bridget-esc-ver-{}-c{}", &step_id, candidate_id),
+                move || {
+                    let step_snap = &graph_snapshot.steps[idx];
+                    let cand_snap = step_snap.convergence_state.as_ref().and_then(|cs| {
+                        cs.escalation_candidates
+                            .iter()
+                            .find(|c| c.candidate_id == candidate_id)
+                    });
+                    let prod_tid = cand_snap.and_then(|c| c.producer_task_id.as_deref());
+                    let head_sha = cand_snap.and_then(|c| c.producer_commit.as_deref());
+                    let gate_summary = cand_snap.and_then(|c| {
+                        let passed = c.gate_passed?;
+                        let cmd = step_snap
+                            .convergence
+                            .as_ref()
+                            .and_then(|cv| cv.gate.as_ref())
+                            .map(|g| g.argv.join(" "))
+                            .unwrap_or_default();
+                        let tag = if passed { "PASS" } else { "FAIL" };
+                        Some(format!("{tag} — `{cmd}`"))
+                    });
+                    enrich_verifier_delegation_with_git_diff(
+                        &state_bg,
+                        step_snap,
+                        prod_tid,
+                        head_sha,
+                        gate_summary,
+                        &mut delegation,
+                    );
+                    let aligned_verify_machine = delegation.machine_id.clone();
+                    let exec_tag = format!("{step_id}-esc-c{candidate_id}-ver");
+                    let response = match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
+                        Ok((exec_conn, _guard)) => {
+                            admit_graph_delegation_with_retry(
+                                &exec_conn,
+                                delegation,
+                                graph_snapshot.attested_permissions.clone(),
+                                None,
+                                None,
+                                &state_bg,
+                                None,
+                                producer_source.as_ref(),
+                                auto_orthogonal,
+                            )
+                            .0
+                        }
+                        Err(code) => DaemonToWrapper::NativeDelegationResult {
+                            result: graph_failure(
+                                &code,
+                                "Contexte parent révoqué ou indisponible.",
+                            ),
+                        },
+                    };
 
-                        let mut st = state_bg.lock().recover_poison();
-                        st.graph_launching_steps.remove(&launch_key);
-                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            && let Some(pos) =
-                                current.steps.iter().position(|s| s.step_id == step_id)
-                            && current.steps[pos].state == "running"
-                            && current.steps[pos]
-                                .convergence_state
-                                .as_ref()
-                                .is_some_and(|cs| {
-                                    cs.phase == "escalating_candidates"
-                                        && cs.escalation_candidates.iter().any(|c| {
-                                            c.candidate_id == candidate_id
-                                                && c.phase == "launching_verify"
-                                        })
-                                })
-                        {
-                            let now = unix_timestamp();
-                            match response {
-                                DaemonToWrapper::NativeDelegationResult { result }
-                                    if result["status"] != "refused"
-                                        && result["task_id"].as_str().is_some() =>
+                    let mut st = state_bg.lock().recover_poison();
+                    st.graph_launching_steps.remove(&launch_key);
+                    if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
+                        && let Some(pos) = current.steps.iter().position(|s| s.step_id == step_id)
+                        && current.steps[pos].state == "running"
+                        && current.steps[pos]
+                            .convergence_state
+                            .as_ref()
+                            .is_some_and(|cs| {
+                                cs.phase == "escalating_candidates"
+                                    && cs.escalation_candidates.iter().any(|c| {
+                                        c.candidate_id == candidate_id
+                                            && c.phase == "launching_verify"
+                                    })
+                            })
+                    {
+                        let now = unix_timestamp();
+                        match response {
+                            DaemonToWrapper::NativeDelegationResult { result }
+                                if result["status"] != "refused"
+                                    && result["task_id"].as_str().is_some() =>
+                            {
+                                let tid = result["task_id"].as_str().unwrap().to_string();
+                                if let Some(cs) = current.steps[pos].convergence_state.as_mut()
+                                    && let Some(cand) = cs
+                                        .escalation_candidates
+                                        .iter_mut()
+                                        .find(|c| c.candidate_id == candidate_id)
                                 {
-                                    let tid = result["task_id"].as_str().unwrap().to_string();
+                                    cand.phase = "verifying".into();
+                                    cand.verifier_task_id = Some(tid.clone());
+                                }
+                                let _ = st
+                                    .delegation_store
+                                    .bind_graph_step_task(&tid, &graph_id, &step_id, suppress);
+                            }
+                            DaemonToWrapper::NativeDelegationResult { result } => {
+                                let code = result["code"]
+                                    .as_str()
+                                    .or_else(|| result["error"].as_str())
+                                    .unwrap_or("candidate_verify_refused");
+                                if code == "envelope_mismatch"
+                                    && let Ok(Some(tid)) =
+                                        st.delegation_store.find_task_id_by_owner_and_request_id(
+                                            &current.owner,
+                                            &cand_verify_req_id,
+                                        )
+                                {
                                     if let Some(cs) = current.steps[pos].convergence_state.as_mut()
                                         && let Some(cand) = cs
                                             .escalation_candidates
@@ -12595,67 +12739,17 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                     let _ = st
                                         .delegation_store
                                         .bind_graph_step_task(&tid, &graph_id, &step_id, suppress);
-                                }
-                                DaemonToWrapper::NativeDelegationResult { result } => {
-                                    let code = result["code"]
-                                        .as_str()
-                                        .or_else(|| result["error"].as_str())
-                                        .unwrap_or("candidate_verify_refused");
-                                    if code == "envelope_mismatch"
-                                        && let Ok(Some(tid)) = st
-                                            .delegation_store
-                                            .find_task_id_by_owner_and_request_id(
-                                                &current.owner,
-                                                &cand_verify_req_id,
-                                            )
-                                    {
-                                        if let Some(cs) =
-                                            current.steps[pos].convergence_state.as_mut()
-                                            && let Some(cand) = cs
-                                                .escalation_candidates
-                                                .iter_mut()
-                                                .find(|c| c.candidate_id == candidate_id)
-                                        {
-                                            cand.phase = "verifying".into();
-                                            cand.verifier_task_id = Some(tid.clone());
-                                        }
-                                        let _ = st.delegation_store.bind_graph_step_task(
-                                            &tid, &graph_id, &step_id, suppress,
-                                        );
-                                    } else {
-                                        let requested_verify_machine = current.steps[pos]
-                                            .convergence
-                                            .as_ref()
-                                            .and_then(|c| c.verify.machine_id.clone());
-                                        let hint = verify_admission_failure_hint(
-                                            code,
-                                            requested_verify_machine.as_deref(),
-                                            aligned_verify_machine.as_deref(),
-                                        );
-                                        let hint = hint.as_str();
-                                        if let Some(cs) =
-                                            current.steps[pos].convergence_state.as_mut()
-                                            && let Some(cand) = cs
-                                                .escalation_candidates
-                                                .iter_mut()
-                                                .find(|c| c.candidate_id == candidate_id)
-                                        {
-                                            cand.phase = "failed".into();
-                                            cand.reason = Some(format_admission_refusal_error(
-                                                None, &result, code, hint, 768,
-                                            ));
-                                        }
-                                        if current.steps[pos].error_detail.is_none() {
-                                            current.steps[pos].error_detail =
-                                                extract_admission_error_detail(&result);
-                                        }
-                                        finalize_candidates_if_all_failed(
-                                            &mut current.steps[pos],
-                                            now,
-                                        );
-                                    }
-                                }
-                                other => {
+                                } else {
+                                    let requested_verify_machine = current.steps[pos]
+                                        .convergence
+                                        .as_ref()
+                                        .and_then(|c| c.verify.machine_id.clone());
+                                    let hint = verify_admission_failure_hint(
+                                        code,
+                                        requested_verify_machine.as_deref(),
+                                        aligned_verify_machine.as_deref(),
+                                    );
+                                    let hint = hint.as_str();
                                     if let Some(cs) = current.steps[pos].convergence_state.as_mut()
                                         && let Some(cand) = cs
                                             .escalation_candidates
@@ -12663,99 +12757,119 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                             .find(|c| c.candidate_id == candidate_id)
                                     {
                                         cand.phase = "failed".into();
-                                        cand.reason = Some(
-                                            format!("candidate_verify_unexpected:{other:?}")
-                                                .chars()
-                                                .take(256)
-                                                .collect(),
-                                        );
+                                        cand.reason = Some(format_admission_refusal_error(
+                                            None, &result, code, hint, 768,
+                                        ));
+                                    }
+                                    if current.steps[pos].error_detail.is_none() {
+                                        current.steps[pos].error_detail =
+                                            extract_admission_error_detail(&result);
                                     }
                                     finalize_candidates_if_all_failed(&mut current.steps[pos], now);
                                 }
                             }
-                            let _ = propagate_graph_state(&mut current, now);
-                            current.updated_at = now;
-                            persist_graph_with_pending_metrics(&st, &mut current, now);
-                        } else if let DaemonToWrapper::NativeDelegationResult { result } = response
-                            && result["status"] != "refused"
-                            && let Some(orphan_tid) = result["task_id"].as_str().map(str::to_owned)
-                        {
-                            drop(st);
-                            let _ = cancel_task_for_graph(&graph_snapshot, &orphan_tid, &state_bg);
-                        }
-                    });
-            }
-            GraphLaunchJob::GraphLand {
-                graph_id,
-                launch_key,
-                prepared,
-            } => {
-                spawn_graph_launch_thread(
-                    state,
-                    launch_key.clone(),
-                    "bridget-graph-land".into(),
-                    move || {
-                        let now_exec = unix_timestamp();
-                        let receipt = match prepared.repo_cwd_opt.as_deref() {
-                            Some(repo_cwd) => {
-                                let gate_argv_ref =
-                                    prepared.leaf_gate.as_ref().map(|(a, _)| a.as_slice());
-                                let gate_to =
-                                    prepared.leaf_gate.as_ref().map(|(_, t)| *t).unwrap_or(120);
-                                super::graph_git_train::execute_on_approve_land(
-                                    repo_cwd,
-                                    &graph_id,
-                                    &prepared.policy,
-                                    prepared.origin_base.as_deref(),
-                                    &prepared.leaf_commits,
-                                    gate_argv_ref,
-                                    gate_to,
-                                    now_exec,
-                                )
-                            }
-                            None => json!({
-                                "status": "skipped_remote_or_missing_cwd",
-                                "recorded_at": now_exec,
-                            }),
-                        };
-                        let mut land_controls = Vec::new();
-                        {
-                            let mut st = state_bg.lock().recover_poison();
-                            st.graph_launching_steps.remove(&launch_key);
-                            if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id)
-                            {
-                                let now_done = unix_timestamp();
-                                if current.land_receipt.is_none() {
-                                    current.land_receipt = Some(receipt);
-                                }
-                                if current.state != "running"
-                                    && current.on_complete_handoff.is_some()
-                                    && current.handoff_receipt.is_none()
+                            other => {
+                                if let Some(cs) = current.steps[pos].convergence_state.as_mut()
+                                    && let Some(cand) = cs
+                                        .escalation_candidates
+                                        .iter_mut()
+                                        .find(|c| c.candidate_id == candidate_id)
                                 {
-                                    let _ = maybe_dispatch_graph_handoff(
-                                        &mut st,
-                                        &mut current,
-                                        now_done,
-                                        &mut land_controls,
+                                    cand.phase = "failed".into();
+                                    cand.reason = Some(
+                                        format!("candidate_verify_unexpected:{other:?}")
+                                            .chars()
+                                            .take(256)
+                                            .collect(),
                                     );
                                 }
-                                if current.state != "running" && !current.notice_sent {
-                                    let _ = maybe_send_graph_terminal_notice(
-                                        &mut st,
-                                        &mut current,
-                                        &mut land_controls,
-                                    );
-                                }
-                                current.updated_at = now_done;
-                                persist_graph_with_pending_metrics(&st, &mut current, now_done);
+                                finalize_candidates_if_all_failed(&mut current.steps[pos], now);
                             }
                         }
-                        if !land_controls.is_empty() {
-                            let _ = execute_controls(land_controls);
-                        }
-                    });
-            }
+                        let _ = propagate_graph_state(&mut current, now);
+                        current.updated_at = now;
+                        persist_graph_with_pending_metrics(&st, &mut current, now);
+                    } else if let DaemonToWrapper::NativeDelegationResult { result } = response
+                        && result["status"] != "refused"
+                        && let Some(orphan_tid) = result["task_id"].as_str().map(str::to_owned)
+                    {
+                        drop(st);
+                        let _ = cancel_task_for_graph(&graph_snapshot, &orphan_tid, &state_bg);
+                    }
+                },
+            );
         }
+        GraphLaunchJob::GraphLand {
+            graph_id,
+            launch_key,
+            prepared,
+        } => {
+            spawn_graph_launch_thread(
+                state,
+                launch_key.clone(),
+                "bridget-graph-land".into(),
+                move || {
+                    let now_exec = unix_timestamp();
+                    let receipt = match prepared.repo_cwd_opt.as_deref() {
+                        Some(repo_cwd) => {
+                            let gate_argv_ref =
+                                prepared.leaf_gate.as_ref().map(|(a, _)| a.as_slice());
+                            let gate_to =
+                                prepared.leaf_gate.as_ref().map(|(_, t)| *t).unwrap_or(120);
+                            super::graph_git_train::execute_on_approve_land(
+                                repo_cwd,
+                                &graph_id,
+                                &prepared.policy,
+                                prepared.origin_base.as_deref(),
+                                &prepared.leaf_commits,
+                                gate_argv_ref,
+                                gate_to,
+                                now_exec,
+                            )
+                        }
+                        None => json!({
+                            "status": "skipped_remote_or_missing_cwd",
+                            "recorded_at": now_exec,
+                        }),
+                    };
+                    let mut land_controls = Vec::new();
+                    {
+                        let mut st = state_bg.lock().recover_poison();
+                        st.graph_launching_steps.remove(&launch_key);
+                        if let Ok(Some(mut current)) = st.delegation_store.get_graph(&graph_id) {
+                            let now_done = unix_timestamp();
+                            if current.land_receipt.is_none() {
+                                current.land_receipt = Some(receipt);
+                            }
+                            if current.state != "running"
+                                && current.on_complete_handoff.is_some()
+                                && current.handoff_receipt.is_none()
+                            {
+                                let _ = maybe_dispatch_graph_handoff(
+                                    &mut st,
+                                    &mut current,
+                                    now_done,
+                                    &mut land_controls,
+                                );
+                            }
+                            if current.state != "running" && !current.notice_sent {
+                                let _ = maybe_send_graph_terminal_notice(
+                                    &mut st,
+                                    &mut current,
+                                    &mut land_controls,
+                                );
+                            }
+                            current.updated_at = now_done;
+                            persist_graph_with_pending_metrics(&st, &mut current, now_done);
+                        }
+                    }
+                    if !land_controls.is_empty() {
+                        let _ = execute_controls(land_controls);
+                    }
+                },
+            );
+        }
+    }
 }
 
 /// Vrai quand `request_id` désigne une étape d'un graphe de `owner` déjà close sans
@@ -13212,7 +13326,10 @@ mod tests {
             "INSERT INTO convergence_metrics_raw(graph_id,step_id,finished_at,verifier_model,first_verifier_engine,first_verifier_model,first_approved)
              VALUES ('first','s',20,'B','engine','A',0),('unknown','s',20,'B',NULL,NULL,NULL)", [],
         ).unwrap();
-        assert_eq!(store.verifier_first_pass_samples(10).unwrap(), vec![("engine".into(), "A".into(), false)]);
+        assert_eq!(
+            store.verifier_first_pass_samples(10).unwrap(),
+            vec![("engine".into(), "A".into(), false)]
+        );
         store.save_graph(&rec).unwrap();
         let loaded = store.get_graph("graph-sql-1").unwrap().unwrap();
         assert_eq!(loaded.title.as_deref(), Some("Pipeline"));
@@ -13232,7 +13349,13 @@ mod tests {
         assert!(store.active_graphs().unwrap().is_empty());
         store.save_graph(&rec).unwrap();
 
-        store.test_connection().execute("UPDATE native_delegation_graphs SET payload='malformed'", []).unwrap();
+        store
+            .test_connection()
+            .execute(
+                "UPDATE native_delegation_graphs SET payload='malformed'",
+                [],
+            )
+            .unwrap();
         assert!(store.active_graphs().unwrap().is_empty());
         assert_eq!(store.unreadable_graphs.get(), 1);
         store.save_graph(&rec).unwrap();
@@ -13378,10 +13501,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -13431,14 +13554,14 @@ mod tests {
                 escalation_candidates: Vec::new(),
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
-                            verifier_start_retries: 0,
-                            verifier_capacity_waits: 0,
-                            verifier_retry_after: None,
-                            verifier_exhausted_families: Vec::new(),
-                            gate_transient_retries: 0,
-                            gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -13460,14 +13583,21 @@ mod tests {
     fn review_bounds_and_preflight_inheritance() {
         let mut step = sample_step("x", &[], "impl");
         step.pin = Some(bridget_transport::protocol::DelegationPin {
-            model: None, engine: None, machine_id: Some("remote".into()),
-            strict: true, reason: "machine de production".into(),
+            model: None,
+            engine: None,
+            machine_id: Some("remote".into()),
+            strict: true,
+            reason: "machine de production".into(),
         });
-        assert_eq!(effective_producer(&step).pin.unwrap().machine_id.as_deref(), Some("remote"));
+        assert_eq!(
+            effective_producer(&step).pin.unwrap().machine_id.as_deref(),
+            Some("remote")
+        );
         let long = "é".repeat(MAX_TASK_BYTES / 2);
         let review = build_verifier_task(&review_step(3, true), &sample_auto(&long), 1, 3);
         assert!(review.len() <= MAX_TASK_BYTES && review.contains("Consigne partielle"));
-        let revision = build_producer_revision_task("x", 0, 2, 3, "missing-test", &[], &long, true, false);
+        let revision =
+            build_producer_revision_task("x", 0, 2, 3, "missing-test", &[], &long, true, false);
         assert!(revision.len() <= MAX_TASK_BYTES && revision.contains("missing-test"));
     }
 
@@ -13491,7 +13621,10 @@ mod tests {
         let body = build_enriched_step_task(&step, &[], &BTreeMap::new()).0;
         assert!(body.len() <= MAX_TASK_BYTES && body.contains("Critères incomplets"));
         step.convergence = None;
-        assert_eq!(build_enriched_step_task(&step, &[], &BTreeMap::new()).0, "impl");
+        assert_eq!(
+            build_enriched_step_task(&step, &[], &BTreeMap::new()).0,
+            "impl"
+        );
     }
 
     #[test]
@@ -13551,9 +13684,18 @@ mod tests {
                 20,
             );
             st.convergence_state.as_mut().unwrap().phase = "verifying".into();
-            st.convergence_state.as_mut().unwrap().iterations.push(mk_test_iter(
-                2, 0, "prod-1", 2, Some("d".repeat(40)), Some("ver-2"),
-            ));
+            st.convergence_state
+                .as_mut()
+                .unwrap()
+                .iterations
+                .push(mk_test_iter(
+                    2,
+                    0,
+                    "prod-1",
+                    2,
+                    Some("d".repeat(40)),
+                    Some("ver-2"),
+                ));
             apply_verifier_verdict(
                 &mut st,
                 parse_convergence_verdict(&format!(
@@ -13565,12 +13707,21 @@ mod tests {
         };
         let revised = second_pass("les valeurs projetées demeurent incorrectes");
         assert_eq!(revised.state, "running");
-        let last = revised.convergence_state.as_ref().unwrap().iterations.last().unwrap();
+        let last = revised
+            .convergence_state
+            .as_ref()
+            .unwrap()
+            .iterations
+            .last()
+            .unwrap();
         assert_eq!(last.verdict.as_deref(), Some("revise"));
         let regression = second_pass("Régression : le menu principal ne s'ouvre plus du tout");
         assert_eq!(regression.state, "running");
         let still = second_pass("la grille des ombres portées garde une erreur de calcul");
-        assert_eq!(still.state, "running", "un point déjà signalé reste bloquant");
+        assert_eq!(
+            still.state, "running",
+            "un point déjà signalé reste bloquant"
+        );
 
         // 2) Stagnation sur mêmes blocking_points dès le tour 2 (avant max_iterations=4).
         let mut stag = mk_step(4, true);
@@ -13842,10 +13993,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -13888,14 +14039,14 @@ mod tests {
                 escalation_candidates: Vec::new(),
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
-                            verifier_start_retries: 0,
-                            verifier_capacity_waits: 0,
-                            verifier_retry_after: None,
-                            verifier_exhausted_families: Vec::new(),
-                            gate_transient_retries: 0,
-                            gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -14169,14 +14320,14 @@ mod tests {
                         escalation_candidates: Vec::new(),
                         winning_candidate_id: None,
                         candidates_cancelled: 0,
-                            verifier_start_retries: 0,
-                            verifier_capacity_waits: 0,
-                            verifier_retry_after: None,
-                            verifier_exhausted_families: Vec::new(),
-                            gate_transient_retries: 0,
-                            gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                        verifier_start_retries: 0,
+                        verifier_capacity_waits: 0,
+                        verifier_retry_after: None,
+                        verifier_exhausted_families: Vec::new(),
+                        gate_transient_retries: 0,
+                        gate_retry_after: None,
+                        pre_verify_completed_iteration: 0,
+                        pre_verify_active: false,
                     }),
                     map: None,
                     map_state: None,
@@ -14287,10 +14438,17 @@ mod tests {
         g_fb.steps[0].result_excerpt = Some("r".repeat(3000));
         g_fb.steps[0].factual_summary = Some(serde_json::json!({"result_bytes": 9000}));
         let (partial, _) = build_enriched_step_task(&g_fb.steps[1], &g_fb.steps, &g_fb.blackboard);
-        assert!(partial.contains("Extrait partiel : 3000 octets sur 9000"), "{partial}");
+        assert!(
+            partial.contains("Extrait partiel : 3000 octets sur 9000"),
+            "{partial}"
+        );
         assert!(partial.contains("dis-le dans ta réponse finale"));
         // La vue du graphe garde un extrait court.
-        let shown = graph_view(&g_fb)["steps"][0]["result_excerpt"].as_str().unwrap().chars().count();
+        let shown = graph_view(&g_fb)["steps"][0]["result_excerpt"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count();
         assert!(shown <= STATUS_EXCERPT_CHARS + 4, "{shown}");
         g_fb.steps[0].result_excerpt = None;
         g_fb.steps[0].factual_summary = None;
@@ -14372,10 +14530,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: Some(GraphModelTier::Standard),
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: vec!["api_contract".into()],
             blackboard_reads_injected: 0,
@@ -14840,7 +14998,10 @@ mod tests {
         step.error = Some("map_items_failed:0/3".into());
         assert_eq!(graph_view(&partial)["steps"][0]["error"], expected);
         assert!(format_graph_summary_message(&partial).contains(expected));
-        assert_eq!(partial.steps[0].error.as_deref(), Some("map_items_failed:0/3"));
+        assert_eq!(
+            partial.steps[0].error.as_deref(),
+            Some("map_items_failed:0/3")
+        );
 
         // 5b) Validation P1-1 : workspace='shared' interdit pour Map max_concurrency>1 en écriture
         //     et pour Best-of-N candidates>1 hors discovery ; troncature P2-1 garde la ligne item intacte.
@@ -14885,10 +15046,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -14941,14 +15102,14 @@ mod tests {
                 escalation_candidates: Vec::new(),
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
-                            verifier_start_retries: 0,
-                            verifier_capacity_waits: 0,
-                            verifier_retry_after: None,
-                            verifier_exhausted_families: Vec::new(),
-                            gate_transient_retries: 0,
-                            gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -15240,14 +15401,14 @@ mod tests {
                         escalation_candidates: vec![],
                         winning_candidate_id: None,
                         candidates_cancelled: 0,
-                            verifier_start_retries: 0,
-                            verifier_capacity_waits: 0,
-                            verifier_retry_after: None,
-                            verifier_exhausted_families: Vec::new(),
-                            gate_transient_retries: 0,
-                            gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                        verifier_start_retries: 0,
+                        verifier_capacity_waits: 0,
+                        verifier_retry_after: None,
+                        verifier_exhausted_families: Vec::new(),
+                        gate_transient_retries: 0,
+                        gate_retry_after: None,
+                        pre_verify_completed_iteration: 0,
+                        pre_verify_active: false,
                     }),
                     map: None,
                     map_state: None,
@@ -15319,7 +15480,10 @@ mod tests {
         let wm0 = st.delegation_store.activity_watermark();
         st.delegation_store.save_graph(&graph_active).unwrap();
         let wm1 = st.delegation_store.activity_watermark();
-        assert!(wm1.1 > wm0.1, "watermark generation doit croître même dans la même seconde");
+        assert!(
+            wm1.1 > wm0.1,
+            "watermark generation doit croître même dans la même seconde"
+        );
         st.delegation_store.save_graph(&graph_done).unwrap();
 
         // Insérer 1 tâche unitaire et 1 sous-tâche liée au graphe.
@@ -15360,7 +15524,18 @@ mod tests {
 
         // 1) Refus agent enregistré sur les 3 endpoints
         for res in [
-            handle_activity_list("agent-conn", None, None, None, None, None, false, None, false, &shared),
+            handle_activity_list(
+                "agent-conn",
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                false,
+                &shared,
+            ),
             handle_activity_detail("agent-conn", "graph", "g-act-1", &shared),
             handle_activity_graph_cancel("agent-conn", "g-act-1", &shared),
         ] {
@@ -15369,17 +15544,47 @@ mod tests {
         }
 
         // 2) Watermark O(1) humain
-        let wm = handle_activity_list("human-cli", None, None, None, None, None, false, None, true, &shared);
+        let wm = handle_activity_list(
+            "human-cli",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            true,
+            &shared,
+        );
         assert_eq!(wm["status"], "ok");
         assert_eq!(wm["watermark"]["active_graphs"], 1);
         assert_eq!(wm["watermark"]["active_tasks"], 1);
 
         // 3) Liste unifiée : la sous-tâche `aaaa...` NE doit PAS apparaître comme tâche unitaire !
-        let list = handle_activity_list("human-cli", None, None, None, None, None, false, Some(10), false, &shared);
+        let list = handle_activity_list(
+            "human-cli",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(10),
+            false,
+            &shared,
+        );
         assert_eq!(list["status"], "ok");
         let items = list["items"].as_array().unwrap();
-        assert_eq!(items.len(), 3, "2 graphes + 1 tâche unitaire (sous-tâche exclue)");
-        assert!(!items.iter().any(|it| it["id"] == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
+        assert_eq!(
+            items.len(),
+            3,
+            "2 graphes + 1 tâche unitaire (sous-tâche exclue)"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|it| it["id"] == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        );
         // Actifs en tête
         assert_eq!(items[0]["is_active"], true);
         assert_eq!(items[1]["is_active"], true);
@@ -15417,7 +15622,10 @@ mod tests {
         );
         assert_eq!(searched["items"].as_array().unwrap().len(), 1);
         assert_eq!(searched["items"][0]["id"], "g-done-1");
-        assert_eq!(short_project_name("/Volumes/8TB2/opus2D/.git").as_deref(), Some("opus2D"));
+        assert_eq!(
+            short_project_name("/Volumes/8TB2/opus2D/.git").as_deref(),
+            Some("opus2D")
+        );
 
         // 4) Détail graphe : timeline reconstituée déterministe + finished_at dérivé + exit_conditions
         let det_g = handle_activity_detail("human-cli", "graph", "g-done-1", &shared);
@@ -15428,7 +15636,10 @@ mod tests {
         assert!(tl.len() >= 5);
         assert_eq!(tl[0]["kind"], "graph_created");
         assert_eq!(tl.last().unwrap()["kind"], "graph_finished");
-        assert_eq!(det_g["graph"]["steps"][0]["exit_conditions"]["convergence"]["max_iterations"], 3);
+        assert_eq!(
+            det_g["graph"]["steps"][0]["exit_conditions"]["convergence"]["max_iterations"],
+            3
+        );
 
         // 5) Détail tâche liée -> expose `graph_link`
         let det_sub = handle_activity_detail(
@@ -15498,8 +15709,9 @@ mod tests {
             commit_view: None,
             state: crate::delegation::WorkspaceState::Kept,
             toplevel: "/home/moi/.local/share/bridget-projects/auto-54c0/repository".into(),
-            path: "/home/moi/.local/share/bridget-projects/auto-54c0/repository/.worktrees/aad84539"
-                .into(),
+            path:
+                "/home/moi/.local/share/bridget-projects/auto-54c0/repository/.worktrees/aad84539"
+                    .into(),
             branch: "bridget/aad84539".into(),
             base_commit: sha_origin.into(),
             head_commit: Some(sha_prod.into()),
@@ -15542,11 +15754,9 @@ mod tests {
 
         // La validation côté hôte parent vérifie le commit d'origine (`sha_origin`),
         // tandis que la requête vers le worker conserve `sha_prod`.
-        let val_source = super::native_delegation::routing_source_base_for_validation(
-            &verify_same,
-            Some(&src),
-        )
-        .unwrap();
+        let val_source =
+            super::native_delegation::routing_source_base_for_validation(&verify_same, Some(&src))
+                .unwrap();
         assert_eq!(val_source.expected_base_commit.as_deref(), Some(sha_origin));
         assert_eq!(verify_same.expected_base_commit.as_deref(), Some(sha_prod));
 
@@ -15684,8 +15894,8 @@ mod tests {
             verifier_capacity_waits: 0,
             verifier_exhausted_families: Vec::new(),
             gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+            pre_verify_completed_iteration: 0,
+            pre_verify_active: false,
             gate_transient_retries: 0,
         };
         let mut esc_auto = sample_auto("esc-t1");
@@ -15820,10 +16030,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -15876,14 +16086,14 @@ mod tests {
                 escalation_candidates: vec![],
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
-                            verifier_start_retries: 0,
-                            verifier_capacity_waits: 0,
-                            verifier_retry_after: None,
-                            verifier_exhausted_families: Vec::new(),
-                            gate_transient_retries: 0,
-                            gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -15962,9 +16172,13 @@ mod tests {
         assert!(fb_id.len() <= 128);
         assert_ne!(fb_id, long_req);
         assert!(is_orthogonal_fallback_refusal("provider_quota_exhausted"));
-        assert!(is_orthogonal_fallback_refusal("routing_candidate_unavailable"));
+        assert!(is_orthogonal_fallback_refusal(
+            "routing_candidate_unavailable"
+        ));
         assert!(is_orthogonal_fallback_refusal("model_unavailable"));
-        assert!(!is_orthogonal_fallback_refusal("workspace_base_unavailable"));
+        assert!(!is_orthogonal_fallback_refusal(
+            "workspace_base_unavailable"
+        ));
         assert!(!is_orthogonal_fallback_refusal("admission_pending"));
     }
 
@@ -15980,10 +16194,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -16037,14 +16251,14 @@ mod tests {
                 escalation_candidates: vec![],
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
-                            verifier_start_retries: 0,
-                            verifier_capacity_waits: 0,
-                            verifier_retry_after: None,
-                            verifier_exhausted_families: Vec::new(),
-                            gate_transient_retries: 0,
-                            gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -16102,16 +16316,29 @@ mod tests {
         // 1) Fenêtre de pré-alerte douce avant timeout (Priorité 1)
         assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(120), None);
         assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(299), None);
-        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(300), Some(100));
-        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(1800), Some(180));
-        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(3600), Some(300));
-        assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(14400), Some(300));
+        assert_eq!(
+            crate::delegation::pre_timeout_warning_lead_secs(300),
+            Some(100)
+        );
+        assert_eq!(
+            crate::delegation::pre_timeout_warning_lead_secs(1800),
+            Some(180)
+        );
+        assert_eq!(
+            crate::delegation::pre_timeout_warning_lead_secs(3600),
+            Some(300)
+        );
+        assert_eq!(
+            crate::delegation::pre_timeout_warning_lead_secs(14400),
+            Some(300)
+        );
         let warn_msg = crate::delegation::format_pre_timeout_warning("task-42", 240);
         assert!(warn_msg.contains("git commit"));
         assert!(warn_msg.contains("task-42"));
 
         // 2) Compaction d'un avis parent volumineux avec persistance sur disque (Priorité 2)
-        let dir = std::env::temp_dir().join(format!("bridget-test-handoff-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("bridget-test-handoff-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("bridget.db");
         let short = "court résultat ok";
@@ -16183,7 +16410,12 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut st = DaemonState::new(&config, tx).unwrap();
         let mut controls = Vec::new();
-        assert!(maybe_dispatch_graph_handoff(&mut st, &mut graph, 200, &mut controls));
+        assert!(maybe_dispatch_graph_handoff(
+            &mut st,
+            &mut graph,
+            200,
+            &mut controls
+        ));
         assert_eq!(
             graph.handoff_receipt.as_ref().unwrap().status,
             "skipped_state"
@@ -16192,7 +16424,12 @@ mod tests {
         // Si le graphe est `completed` mais le rôle n'a pas de spécialiste -> refused factuel.
         graph.state = "completed".into();
         graph.handoff_receipt = None;
-        assert!(maybe_dispatch_graph_handoff(&mut st, &mut graph, 210, &mut controls));
+        assert!(maybe_dispatch_graph_handoff(
+            &mut st,
+            &mut graph,
+            210,
+            &mut controls
+        ));
         let receipt = graph.handoff_receipt.as_ref().unwrap();
         assert_eq!(receipt.status, "refused");
         assert_eq!(receipt.reason.as_deref(), Some("role_not_found"));
@@ -16235,7 +16472,8 @@ mod tests {
             other => panic!("approve attendu, reçu {other:?}"),
         }
 
-        let long_reason = "Motif très détaillé de contre-revue avec preuves et SHA 324398cf. ".repeat(35);
+        let long_reason =
+            "Motif très détaillé de contre-revue avec preuves et SHA 324398cf. ".repeat(35);
         assert!(long_reason.chars().count() > MAX_VERIFIER_REASON_CHARS);
         let truncated = truncate_reason_clean(&long_reason, MAX_VERIFIER_REASON_CHARS);
         assert!(truncated.chars().count() <= MAX_VERIFIER_REASON_CHARS);
@@ -16314,10 +16552,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -16360,7 +16598,10 @@ mod tests {
         .expect("résolution chaîne B -> C");
         assert_eq!(resolved_commit, commit_b);
         assert_eq!(resolved_origin.as_deref(), Some(base_m0.as_str()));
-        assert_eq!(del_c.expected_base_commit.as_deref(), Some(commit_b.as_str()));
+        assert_eq!(
+            del_c.expected_base_commit.as_deref(),
+            Some(commit_b.as_str())
+        );
         assert_eq!(
             del_c.workspace,
             Some(WorkspaceRequest::Worktree {
@@ -16398,14 +16639,27 @@ mod tests {
             &head,
             &commits,
             Some("PASS (exit=0) — `cargo test --locked`"),
-            Some(" crates/parix-noyau/src/lib.rs | 12 ++++++++----\n 1 file changed, 8 insertions(+), 4 deletions(-)"),
-            Some("diff --git a/crates/parix-noyau/src/lib.rs b/crates/parix-noyau/src/lib.rs\n+pub fn budget() -> u64 { 42 }"),
+            Some(
+                " crates/parix-noyau/src/lib.rs | 12 ++++++++----\n 1 file changed, 8 insertions(+), 4 deletions(-)",
+            ),
+            Some(
+                "diff --git a/crates/parix-noyau/src/lib.rs b/crates/parix-noyau/src/lib.rs\n+pub fn budget() -> u64 { 42 }",
+            ),
         );
         assert!(section.contains("aaaaaaaaaaaa..bbbbbbbbbbbb"), "{section}");
-        assert!(section.contains("feat(noyau): budget trimestriel"), "{section}");
+        assert!(
+            section.contains("feat(noyau): budget trimestriel"),
+            "{section}"
+        );
         assert!(section.contains("PASS (exit=0)"), "{section}");
-        assert!(section.contains("crates/parix-noyau/src/lib.rs"), "{section}");
-        assert!(section.contains("+pub fn budget() -> u64 { 42 }"), "{section}");
+        assert!(
+            section.contains("crates/parix-noyau/src/lib.rs"),
+            "{section}"
+        );
+        assert!(
+            section.contains("+pub fn budget() -> u64 { 42 }"),
+            "{section}"
+        );
 
         // Vérifier que l'ajout en pied ne dépasse jamais MAX_TASK_BYTES et préserve le préfixe invariant.
         let prefix = "## Contrat de verdict fermé\nConsigne stable.";
@@ -16455,7 +16709,13 @@ mod tests {
         let stat = crate::deterministic_gate::execute_gate_in_dir(
             &dir,
             &sha_head,
-            &["git".into(), "diff".into(), "--stat".into(), "--no-color".into(), range.clone()],
+            &[
+                "git".into(),
+                "diff".into(),
+                "--stat".into(),
+                "--no-color".into(),
+                range.clone(),
+            ],
             15,
         );
         assert!(stat.passed, "{stat:?}");
@@ -16464,12 +16724,24 @@ mod tests {
         let patch = crate::deterministic_gate::execute_gate_in_dir(
             &dir,
             &sha_head,
-            &["git".into(), "diff".into(), "--no-color".into(), "--unified=3".into(), range],
+            &[
+                "git".into(),
+                "diff".into(),
+                "--no-color".into(),
+                "--unified=3".into(),
+                range,
+            ],
             15,
         );
         assert!(patch.passed, "{patch:?}");
-        assert!(patch.output_excerpt.contains("-pub fn v() -> i32 { 1 }"), "{patch:?}");
-        assert!(patch.output_excerpt.contains("+pub fn v() -> i32 { 2 }"), "{patch:?}");
+        assert!(
+            patch.output_excerpt.contains("-pub fn v() -> i32 { 1 }"),
+            "{patch:?}"
+        );
+        assert!(
+            patch.output_excerpt.contains("+pub fn v() -> i32 { 2 }"),
+            "{patch:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16500,7 +16772,10 @@ mod tests {
             false,
             false,
         );
-        assert!(verify_rev.contains("produis un nouveau commit"), "{verify_rev}");
+        assert!(
+            verify_rev.contains("produis un nouveau commit"),
+            "{verify_rev}"
+        );
     }
 
     #[test]
@@ -16515,10 +16790,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -16564,14 +16839,14 @@ mod tests {
                 escalation_candidates: vec![],
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
-                            verifier_start_retries: 0,
-                            verifier_capacity_waits: 0,
-                            verifier_retry_after: None,
-                            verifier_exhausted_families: Vec::new(),
-                            gate_transient_retries: 0,
-                            gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -16621,7 +16896,10 @@ mod tests {
             160,
         );
         assert_eq!(step.state, "running");
-        assert_eq!(step.convergence_state.as_ref().unwrap().current_iteration, 2);
+        assert_eq!(
+            step.convergence_state.as_ref().unwrap().current_iteration,
+            2
+        );
 
         // Itération 2 : le producteur constate le blocage et garde `sha`.
         step.convergence_state
@@ -16637,7 +16915,10 @@ mod tests {
             json!({"commit": sha}),
             200,
         );
-        assert_eq!(step.convergence_state.as_ref().unwrap().phase, "pending_gate");
+        assert_eq!(
+            step.convergence_state.as_ref().unwrap().phase,
+            "pending_gate"
+        );
         apply_gate_result(
             &mut step,
             crate::deterministic_gate::GateExecOutput {
@@ -16817,10 +17098,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: vec![],
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -16868,14 +17149,14 @@ mod tests {
                 escalation_candidates: vec![],
                 winning_candidate_id: None,
                 candidates_cancelled: 0,
-                            verifier_start_retries: 0,
-                            verifier_capacity_waits: 0,
-                            verifier_retry_after: None,
-                            verifier_exhausted_families: Vec::new(),
-                            gate_transient_retries: 0,
-                            gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                verifier_start_retries: 0,
+                verifier_capacity_waits: 0,
+                verifier_retry_after: None,
+                verifier_exhausted_families: Vec::new(),
+                gate_transient_retries: 0,
+                gate_retry_after: None,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             state: "running".into(),
             task_id: Some("cb192ea4".into()),
@@ -16899,7 +17180,10 @@ mod tests {
             json!({"git": {"report_status": "observed", "head_commit": sha_r1}}),
             120,
         );
-        assert_eq!(step.convergence_state.as_ref().unwrap().phase, "pending_gate");
+        assert_eq!(
+            step.convergence_state.as_ref().unwrap().phase,
+            "pending_gate"
+        );
         assert_eq!(
             step.convergence_state
                 .as_ref()
@@ -16916,7 +17200,8 @@ mod tests {
             cs.current_iteration = 2;
             cs.producer_expected_round = 2;
             cs.phase = "producing".into();
-            cs.iterations.push(mk_test_iter(2, 0, "cb192ea4", 2, None, None));
+            cs.iterations
+                .push(mk_test_iter(2, 0, "cb192ea4", 2, None, None));
         }
         apply_producer_iteration_result(
             &mut step,
@@ -16931,9 +17216,9 @@ mod tests {
         assert_eq!(cs.phase, "done");
         assert_eq!(cs.outcome.as_deref(), Some("gate_unavailable"));
         assert!(
-            step.error
-                .as_deref()
-                .is_some_and(|e| e.contains("rapport Git indisponible") && e.contains("itération 2")),
+            step.error.as_deref().is_some_and(
+                |e| e.contains("rapport Git indisponible") && e.contains("itération 2")
+            ),
             "erreur explicite attendue sans rejeu de l'ancien SHA : {:?}",
             step.error
         );
@@ -16986,7 +17271,9 @@ mod tests {
         let view = graph_view(&g1);
         assert_eq!(
             view["console_url"].as_str(),
-            Some("http://127.0.0.1:4747/?view=activity&graph=graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa")
+            Some(
+                "http://127.0.0.1:4747/?view=activity&graph=graph-389dcd07aaaaaaaaaaaaaaaaaaaaaaaa"
+            )
         );
 
         // Résolution unique par préfixe court (avec ou sans "graph-")
@@ -16996,7 +17283,11 @@ mod tests {
         assert_eq!(found2.unwrap().graph_id, g1.graph_id);
 
         // Préfixe trop court -> None
-        assert!(resolve_graph_by_id_or_prefix(&store, "graph-389").unwrap().is_none());
+        assert!(
+            resolve_graph_by_id_or_prefix(&store, "graph-389")
+                .unwrap()
+                .is_none()
+        );
 
         // Préfixe ambigu -> erreur structurée ambiguous_prefix avec candidats
         let err = resolve_graph_by_id_or_prefix(&store, "graph-aabbccdd").unwrap_err();
@@ -17020,9 +17311,7 @@ mod tests {
         assert!(!is_transient_verifier_start_failure(Some(
             "verifier_task_failed"
         )));
-        assert!(!is_transient_verifier_start_failure(Some(
-            "task_cancelled"
-        )));
+        assert!(!is_transient_verifier_start_failure(Some("task_cancelled")));
         assert!(!is_transient_verifier_start_failure(None));
         assert_eq!(MAX_VERIFIER_START_RETRIES, 2);
     }
@@ -17299,7 +17588,10 @@ mod tests {
 
         // `ready_waiting_steps` sélectionne immédiatement la racine `veille` ET la dépendante `dep_orphaned`.
         let ready = ready_waiting_steps(&graph);
-        assert_eq!(ready, vec!["veille".to_string(), "dep_orphaned".to_string()]);
+        assert_eq!(
+            ready,
+            vec!["veille".to_string(), "dep_orphaned".to_string()]
+        );
         // Idempotent au tick suivant.
         assert!(!recover_orphaned_launching_steps(&mut graph, &active_keys));
     }
@@ -17315,11 +17607,15 @@ mod tests {
         assert!(is_transient_gate_unavailable(
             "gate_worker_unavailable: ProbeExpired"
         ));
-        assert!(!is_transient_gate_unavailable("gate_worktree_dirty: modified"));
+        assert!(!is_transient_gate_unavailable(
+            "gate_worktree_dirty: modified"
+        ));
         assert!(!is_transient_gate_unavailable(
             "gate_worker_unavailable: Unauthorized"
         ));
-        assert!(!is_transient_gate_unavailable("gate_worker_unexpected_response"));
+        assert!(!is_transient_gate_unavailable(
+            "gate_worker_unexpected_response"
+        ));
 
         let mk_step = || NativeGraphStepRecord {
             step_id: "lot4_apl_rust".into(),
@@ -17330,10 +17626,10 @@ mod tests {
             when: GraphStepCondition::AllSucceeded,
             when_outcomes: Vec::new(),
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -17374,8 +17670,8 @@ mod tests {
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
                 gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -17493,26 +17789,39 @@ mod tests {
         ms.worker_slots[0].busy = true;
         step.map_state = Some(ms);
         graph.steps.push(step);
-        let mut task = crate::delegation::lineage_test_task("t1", "o", "i", "i", "c1", None, "failed", 10);
+        let mut task =
+            crate::delegation::lineage_test_task("t1", "o", "i", "i", "c1", None, "failed", 10);
         task.error = Some("remote_start_failed".into());
-        assert!(requeue_map_item_after_start_failure(&mut graph, 0, 0, &task, 100));
+        assert!(requeue_map_item_after_start_failure(
+            &mut graph, 0, 0, &task, 100
+        ));
         let it = &graph.steps[0].map_state.as_ref().unwrap().items[0];
-        assert_eq!((it.state.as_str(), it.key_generation, it.retry_after), ("pending", 1, Some(130)));
+        assert_eq!(
+            (it.state.as_str(), it.key_generation, it.retry_after),
+            ("pending", 1, Some(130))
+        );
         assert!(it.task_id.is_none());
         assert!(!graph.steps[0].map_state.as_ref().unwrap().worker_slots[0].busy);
         // Une mission qui a démarré (ou un autre échec) n'est jamais rejouée.
         task.mission_issued_at = Some(20);
-        assert!(!requeue_map_item_after_start_failure(&mut graph, 0, 0, &task, 100));
+        assert!(!requeue_map_item_after_start_failure(
+            &mut graph, 0, 0, &task, 100
+        ));
         task.mission_issued_at = None;
         task.error = Some("mission_reply_timeout".into());
-        assert!(!requeue_map_item_after_start_failure(&mut graph, 0, 0, &task, 100));
+        assert!(!requeue_map_item_after_start_failure(
+            &mut graph, 0, 0, &task, 100
+        ));
     }
 
     #[test]
     fn inc3cad7fbb_refus_passager_d_un_element_de_map_est_remis_en_file() {
         // task_limit clôt l'admission : clé neuve ; verrou occupé : même clé rejouable.
         assert_eq!(map_item_transient_refusal("task_limit"), Some(true));
-        assert_eq!(map_item_transient_refusal("project_preparation_source_busy"), Some(false));
+        assert_eq!(
+            map_item_transient_refusal("project_preparation_source_busy"),
+            Some(false)
+        );
         assert_eq!(map_item_transient_refusal("provider_quota_exhausted"), None);
         assert_eq!(map_item_new_mode(0), "new");
         assert_eq!(map_item_new_mode(2), "new-g2");
@@ -17525,8 +17834,14 @@ mod tests {
             "index": 0, "item": "a", "state": "pending", "expected_round": 1
         }))
         .unwrap();
-        assert_eq!((old.admission_retries, old.key_generation, old.retry_after), (0, 0, None));
-        assert_eq!(MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.iter().sum::<i64>(), 750);
+        assert_eq!(
+            (old.admission_retries, old.key_generation, old.retry_after),
+            (0, 0, None)
+        );
+        assert_eq!(
+            MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.iter().sum::<i64>(),
+            750
+        );
     }
 
     #[test]
@@ -17604,7 +17919,9 @@ mod tests {
         store.save_graph(&make("failed", None)).unwrap();
         assert!(closed(&store, "req-g:controles_m1"));
         assert!(!closed(&store, "req-g:autre"));
-        assert!(!graph_step_closed_without_task(&store, "autre-owner", "req-g:controles_m1").unwrap());
+        assert!(
+            !graph_step_closed_without_task(&store, "autre-owner", "req-g:controles_m1").unwrap()
+        );
         assert!(!closed(&store, "sans-graphe"));
         store.save_graph(&make("running", None)).unwrap();
         assert!(!closed(&store, "req-g:controles_m1"));
@@ -17735,13 +18052,8 @@ mod tests {
                 ]
             }
         });
-        let formatted = format_admission_refusal_error(
-            None,
-            &refusal,
-            "project_mapping_unknown",
-            "",
-            768,
-        );
+        let formatted =
+            format_admission_refusal_error(None, &refusal, "project_mapping_unknown", "", 768);
         assert!(formatted.contains("stage=candidate_mapping"), "{formatted}");
         assert!(
             formatted.contains("project_checks=monordinateur:project_mapping_unknown"),
@@ -17750,7 +18062,10 @@ mod tests {
         let detail = extract_admission_error_detail(&refusal).expect("detail preserved");
         assert_eq!(detail["stage"], "candidate_mapping");
         assert_eq!(detail["project_checks"][0]["machine_id"], "monordinateur");
-        assert_eq!(detail["project_checks"][0]["code"], "project_mapping_unknown");
+        assert_eq!(
+            detail["project_checks"][0]["code"],
+            "project_mapping_unknown"
+        );
     }
 
     #[test]
@@ -17911,88 +18226,89 @@ mod tests {
         insert_interrupted_task(&st, "task-conv-verif", "req-conv-verif", original_epoch);
         insert_interrupted_task(&st, "task-simple", "req-simple", original_epoch);
 
-        let make_conv_step = |step_id: &str, phase: &str, ptid: Option<&str>, vtid: Option<&str>| {
-            let mut step = NativeGraphStepRecord {
-                step_id: step_id.into(),
-                depends_on: Vec::new(),
-                when: GraphStepCondition::AllSucceeded,
-                when_outcomes: Vec::new(),
-                pass_dependency_results: false,
-                delegation: sample_auto(step_id),
-                state: "running".into(),
-                task_id: ptid.map(str::to_string),
-                started_at: Some(100),
-                finished_at: None,
-                start_capacity_waits: 0,
-                start_worker_waits: 0,
-                start_not_before: None,
-                result_excerpt: None,
-                factual_summary: None,
-                error: None,
-                error_detail: None,
-                model_tier: None,
+        let make_conv_step =
+            |step_id: &str, phase: &str, ptid: Option<&str>, vtid: Option<&str>| {
+                let mut step = NativeGraphStepRecord {
+                    step_id: step_id.into(),
+                    depends_on: Vec::new(),
+                    when: GraphStepCondition::AllSucceeded,
+                    when_outcomes: Vec::new(),
+                    pass_dependency_results: false,
+                    delegation: sample_auto(step_id),
+                    state: "running".into(),
+                    task_id: ptid.map(str::to_string),
+                    started_at: Some(100),
+                    finished_at: None,
+                    start_capacity_waits: 0,
+                    start_worker_waits: 0,
+                    start_not_before: None,
+                    result_excerpt: None,
+                    factual_summary: None,
+                    error: None,
+                    error_detail: None,
+                    model_tier: None,
                     owned_paths: Vec::new(),
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
-                base_from_step: None,
-                origin_base_commit: None,
-                blackboard_reads: Vec::new(),
-                blackboard_writes: Vec::new(),
-                blackboard_reads_injected: 0,
-                blackboard_writes_applied: 0,
-                convergence: Some(GraphConvergenceLoop {
-                    verify: sample_auto("review"),
-                    max_iterations: 3,
-                    stop_on_stagnation: true,
-                    escalation: None,
-                    gate: None,
-                    different_provider: true,
-                    pre_verify: None,
-                }),
-                convergence_state: Some(NativeGraphConvergenceState {
-                    current_iteration: 1,
-                    max_iterations: 3,
-                    total_max_iterations: 3,
-                    stop_on_stagnation: true,
-                    phase: phase.into(),
-                    escalation_tier: 0,
-                    tier_escalated: false,
-                    escalated_from_reason: None,
-                    producer_task_id: ptid.map(str::to_string),
-                    prior_producer_task_ids: Vec::new(),
-                    producer_expected_round: 1,
-                    verifier_task_id: vtid.map(str::to_string),
-                    last_producer_commit: None,
-                    last_blocking_fingerprint: None,
-                    seen_commits: Vec::new(),
-                    seen_blocking_fingerprints: Vec::new(),
-                    gate_runs: 0,
-                    gate_failures: 0,
-                    gate_saved_verifier_calls: 0,
-                    stagnation_saved_iterations: 0,
+                    base_from_step: None,
+                    origin_base_commit: None,
+                    blackboard_reads: Vec::new(),
+                    blackboard_writes: Vec::new(),
+                    blackboard_reads_injected: 0,
+                    blackboard_writes_applied: 0,
+                    convergence: Some(GraphConvergenceLoop {
+                        verify: sample_auto("review"),
+                        max_iterations: 3,
+                        stop_on_stagnation: true,
+                        escalation: None,
+                        gate: None,
+                        different_provider: true,
+                        pre_verify: None,
+                    }),
+                    convergence_state: Some(NativeGraphConvergenceState {
+                        current_iteration: 1,
+                        max_iterations: 3,
+                        total_max_iterations: 3,
+                        stop_on_stagnation: true,
+                        phase: phase.into(),
+                        escalation_tier: 0,
+                        tier_escalated: false,
+                        escalated_from_reason: None,
+                        producer_task_id: ptid.map(str::to_string),
+                        prior_producer_task_ids: Vec::new(),
+                        producer_expected_round: 1,
+                        verifier_task_id: vtid.map(str::to_string),
+                        last_producer_commit: None,
+                        last_blocking_fingerprint: None,
+                        seen_commits: Vec::new(),
+                        seen_blocking_fingerprints: Vec::new(),
+                        gate_runs: 0,
+                        gate_failures: 0,
+                        gate_saved_verifier_calls: 0,
+                        stagnation_saved_iterations: 0,
+                        metrics_recorded: false,
+                        outcome: None,
+                        iterations: Vec::new(),
+                        escalation_candidates: Vec::new(),
+                        winning_candidate_id: None,
+                        candidates_cancelled: 0,
+                        verifier_retry_after: None,
+                        verifier_start_retries: 0,
+                        verifier_capacity_waits: 0,
+                        verifier_exhausted_families: Vec::new(),
+                        gate_retry_after: None,
+                        pre_verify_completed_iteration: 0,
+                        pre_verify_active: false,
+                        gate_transient_retries: 0,
+                    }),
+                    map: None,
+                    map_state: None,
                     metrics_recorded: false,
-                    outcome: None,
-                    iterations: Vec::new(),
-                    escalation_candidates: Vec::new(),
-                    winning_candidate_id: None,
-                    candidates_cancelled: 0,
-                    verifier_retry_after: None,
-                    verifier_start_retries: 0,
-                    verifier_capacity_waits: 0,
-                    verifier_exhausted_families: Vec::new(),
-                    gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
-                    gate_transient_retries: 0,
-                }),
-                map: None,
-                map_state: None,
-                metrics_recorded: false,
+                };
+                step.state = "running".into();
+                step
             };
-            step.state = "running".into();
-            step
-        };
 
         let mut graph = NativeGraphRecord {
             graph_id: "graph-restart-test".into(),
@@ -18007,14 +18323,15 @@ mod tests {
             budget: None,
             budget_usage: NativeGraphBudgetUsage::default(),
             state: "running".into(),
-            topological_order: vec![
-                "s_prod".into(),
-                "s_verif".into(),
-                "s_simple".into(),
-            ],
+            topological_order: vec!["s_prod".into(), "s_verif".into(), "s_simple".into()],
             steps: vec![
                 make_conv_step("s_prod", "producing", Some("task-conv-prod"), None),
-                make_conv_step("s_verif", "verifying", Some("task-done"), Some("task-conv-verif")),
+                make_conv_step(
+                    "s_verif",
+                    "verifying",
+                    Some("task-done"),
+                    Some("task-conv-verif"),
+                ),
                 NativeGraphStepRecord {
                     step_id: "s_simple".into(),
                     depends_on: Vec::new(),
@@ -18192,86 +18509,87 @@ mod tests {
         );
         insert_starting("t-relaunched", "r-relaunched", inbound_err, true);
 
-        let make_conv_step = |step_id: &str, phase: &str, ptid: Option<&str>, vtid: Option<&str>| {
-            NativeGraphStepRecord {
-                step_id: step_id.into(),
-                depends_on: Vec::new(),
-                when: GraphStepCondition::AllSucceeded,
-                when_outcomes: Vec::new(),
-                pass_dependency_results: false,
-                delegation: sample_auto(step_id),
-                state: "running".into(),
-                task_id: ptid.map(str::to_string),
-                started_at: Some(100),
-                finished_at: None,
-                start_capacity_waits: 0,
-                start_worker_waits: 0,
-                start_not_before: None,
-                result_excerpt: None,
-                factual_summary: None,
-                error: None,
-                error_detail: None,
-                model_tier: None,
+        let make_conv_step =
+            |step_id: &str, phase: &str, ptid: Option<&str>, vtid: Option<&str>| {
+                NativeGraphStepRecord {
+                    step_id: step_id.into(),
+                    depends_on: Vec::new(),
+                    when: GraphStepCondition::AllSucceeded,
+                    when_outcomes: Vec::new(),
+                    pass_dependency_results: false,
+                    delegation: sample_auto(step_id),
+                    state: "running".into(),
+                    task_id: ptid.map(str::to_string),
+                    started_at: Some(100),
+                    finished_at: None,
+                    start_capacity_waits: 0,
+                    start_worker_waits: 0,
+                    start_not_before: None,
+                    result_excerpt: None,
+                    factual_summary: None,
+                    error: None,
+                    error_detail: None,
+                    model_tier: None,
                     owned_paths: Vec::new(),
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
-                base_from_step: None,
-                origin_base_commit: None,
-                blackboard_reads: Vec::new(),
-                blackboard_writes: Vec::new(),
-                blackboard_reads_injected: 0,
-                blackboard_writes_applied: 0,
-                convergence: Some(GraphConvergenceLoop {
-                    verify: sample_auto("review"),
-                    max_iterations: 3,
-                    stop_on_stagnation: true,
-                    escalation: None,
-                    gate: None,
-                    different_provider: true,
-                    pre_verify: None,
-                }),
-                convergence_state: Some(NativeGraphConvergenceState {
-                    current_iteration: 2,
-                    max_iterations: 3,
-                    total_max_iterations: 3,
-                    stop_on_stagnation: true,
-                    phase: phase.into(),
-                    escalation_tier: 0,
-                    tier_escalated: false,
-                    escalated_from_reason: None,
-                    producer_task_id: ptid.map(str::to_string),
-                    prior_producer_task_ids: Vec::new(),
-                    producer_expected_round: 1,
-                    verifier_task_id: vtid.map(str::to_string),
-                    last_producer_commit: None,
-                    last_blocking_fingerprint: None,
-                    seen_commits: Vec::new(),
-                    seen_blocking_fingerprints: Vec::new(),
-                    gate_runs: 0,
-                    gate_failures: 0,
-                    gate_saved_verifier_calls: 0,
-                    stagnation_saved_iterations: 0,
+                    base_from_step: None,
+                    origin_base_commit: None,
+                    blackboard_reads: Vec::new(),
+                    blackboard_writes: Vec::new(),
+                    blackboard_reads_injected: 0,
+                    blackboard_writes_applied: 0,
+                    convergence: Some(GraphConvergenceLoop {
+                        verify: sample_auto("review"),
+                        max_iterations: 3,
+                        stop_on_stagnation: true,
+                        escalation: None,
+                        gate: None,
+                        different_provider: true,
+                        pre_verify: None,
+                    }),
+                    convergence_state: Some(NativeGraphConvergenceState {
+                        current_iteration: 2,
+                        max_iterations: 3,
+                        total_max_iterations: 3,
+                        stop_on_stagnation: true,
+                        phase: phase.into(),
+                        escalation_tier: 0,
+                        tier_escalated: false,
+                        escalated_from_reason: None,
+                        producer_task_id: ptid.map(str::to_string),
+                        prior_producer_task_ids: Vec::new(),
+                        producer_expected_round: 1,
+                        verifier_task_id: vtid.map(str::to_string),
+                        last_producer_commit: None,
+                        last_blocking_fingerprint: None,
+                        seen_commits: Vec::new(),
+                        seen_blocking_fingerprints: Vec::new(),
+                        gate_runs: 0,
+                        gate_failures: 0,
+                        gate_saved_verifier_calls: 0,
+                        stagnation_saved_iterations: 0,
+                        metrics_recorded: false,
+                        outcome: None,
+                        iterations: Vec::new(),
+                        escalation_candidates: Vec::new(),
+                        winning_candidate_id: None,
+                        candidates_cancelled: 0,
+                        verifier_retry_after: None,
+                        verifier_start_retries: 0,
+                        verifier_capacity_waits: 0,
+                        verifier_exhausted_families: Vec::new(),
+                        gate_retry_after: None,
+                        pre_verify_completed_iteration: 0,
+                        pre_verify_active: false,
+                        gate_transient_retries: 0,
+                    }),
+                    map: None,
+                    map_state: None,
                     metrics_recorded: false,
-                    outcome: None,
-                    iterations: Vec::new(),
-                    escalation_candidates: Vec::new(),
-                    winning_candidate_id: None,
-                    candidates_cancelled: 0,
-                    verifier_retry_after: None,
-                    verifier_start_retries: 0,
-                    verifier_capacity_waits: 0,
-                    verifier_exhausted_families: Vec::new(),
-                    gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
-                    gate_transient_retries: 0,
-                }),
-                map: None,
-                map_state: None,
-                metrics_recorded: false,
-            }
-        };
+                }
+            };
         let make_simple = |step_id: &str, tid: &str| NativeGraphStepRecord {
             step_id: step_id.into(),
             depends_on: Vec::new(),
@@ -18291,10 +18609,10 @@ mod tests {
             error: None,
             error_detail: None,
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -18460,8 +18778,8 @@ mod tests {
                         verifier_capacity_waits: 0,
                         verifier_exhausted_families: Vec::new(),
                         gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                        pre_verify_completed_iteration: 0,
+                        pre_verify_active: false,
                         gate_transient_retries: 0,
                     }),
                     map: None,
@@ -18600,7 +18918,9 @@ mod tests {
         assert!(is_quota_exhausted_verifier_failure(Some(
             "provider_quota_exhausted"
         )));
-        assert!(!is_quota_exhausted_verifier_failure(Some("remote_start_failed")));
+        assert!(!is_quota_exhausted_verifier_failure(Some(
+            "remote_start_failed"
+        )));
     }
 
     #[test]
@@ -18671,7 +18991,9 @@ mod tests {
             now - 120,
         );
         prod.definition.command = "claude".into();
-        st.delegation_store.insert(&prod, "req-prod-63e3", b"c1").unwrap();
+        st.delegation_store
+            .insert(&prod, "req-prod-63e3", b"c1")
+            .unwrap();
 
         let mut verif = crate::delegation::lineage_test_task(
             "t-verif-1c66",
@@ -18685,7 +19007,9 @@ mod tests {
         );
         verif.definition.command = "codex".into();
         verif.error = Some(r#"{"code":"usage_limit","limit_reset_at":1796887603}"#.into());
-        st.delegation_store.insert(&verif, "req-verif-1c66", b"c2").unwrap();
+        st.delegation_store
+            .insert(&verif, "req-verif-1c66", b"c2")
+            .unwrap();
 
         let mut verify_del = sample_auto("verify");
         verify_del.machine_id = Some("monordinateur".into());
@@ -18696,10 +19020,10 @@ mod tests {
             when_outcomes: Vec::new(),
             pass_dependency_results: false,
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -18760,8 +19084,8 @@ mod tests {
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
                 gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -18819,7 +19143,9 @@ mod tests {
         assert!(is_recoverable_verifier_adapter_failure(Some(
             "acp_empty_response : réponse vide (stop_reason=cancelled)"
         )));
-        assert!(!is_recoverable_verifier_adapter_failure(Some("usage_limit")));
+        assert!(!is_recoverable_verifier_adapter_failure(Some(
+            "usage_limit"
+        )));
         assert!(is_recoverable_verifier_adapter_failure(Some(
             "livraison échouée: acp_provider_exited : le programme du fournisseur a fermé sa sortie"
         )));
@@ -18889,7 +19215,9 @@ mod tests {
             now - 120,
         );
         prod.definition.command = "claude".into();
-        st.delegation_store.insert(&prod, "req-prod-455", b"c1").unwrap();
+        st.delegation_store
+            .insert(&prod, "req-prod-455", b"c1")
+            .unwrap();
 
         let mut verif = crate::delegation::lineage_test_task(
             "t-verif-455",
@@ -18906,7 +19234,9 @@ mod tests {
             "acp_permission_denied : réponse vide après refus de permission ACP (File ../db1ae3/main.rs)"
                 .into(),
         );
-        st.delegation_store.insert(&verif, "req-verif-455", b"c2").unwrap();
+        st.delegation_store
+            .insert(&verif, "req-verif-455", b"c2")
+            .unwrap();
 
         // Cas 1 : verificateur orthogonal auto-choisi -> bascule vers codex en preservant le commit.
         let mut verify_del = sample_auto("verify");
@@ -18919,10 +19249,10 @@ mod tests {
             when_outcomes: Vec::new(),
             pass_dependency_results: false,
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -18983,8 +19313,8 @@ mod tests {
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
                 gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -18997,7 +19327,10 @@ mod tests {
         let cs = step.convergence_state.as_ref().unwrap();
         assert_eq!(cs.phase, "pending_verify");
         assert_eq!(cs.verifier_start_retries, 1);
-        assert_eq!(cs.verifier_exhausted_families, vec!["antigravity".to_string()]);
+        assert_eq!(
+            cs.verifier_exhausted_families,
+            vec!["antigravity".to_string()]
+        );
         assert_eq!(
             cs.last_producer_commit.as_deref(),
             Some("77354b7f40eb01d704c70c748dbc550b03fb1ef0")
@@ -19015,8 +19348,17 @@ mod tests {
         let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
         assert!(changed);
         assert_eq!(step.state, "running");
-        assert_eq!(step.convergence_state.as_ref().unwrap().phase, "pending_verify");
-        assert_eq!(step.convergence_state.as_ref().unwrap().verifier_start_retries, 1);
+        assert_eq!(
+            step.convergence_state.as_ref().unwrap().phase,
+            "pending_verify"
+        );
+        assert_eq!(
+            step.convergence_state
+                .as_ref()
+                .unwrap()
+                .verifier_start_retries,
+            1
+        );
 
         {
             let cs_mut = step.convergence_state.as_mut().unwrap();
@@ -19026,7 +19368,12 @@ mod tests {
         let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
         assert!(changed);
         assert_eq!(step.state, "failed");
-        assert!(step.error.as_deref().unwrap_or("").starts_with("acp_permission_denied"));
+        assert!(
+            step.error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("acp_permission_denied")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -19098,7 +19445,9 @@ mod tests {
             now - 120,
         );
         prod.definition.command = "claude".into();
-        st.delegation_store.insert(&prod, "req-prod-455", b"c1").unwrap();
+        st.delegation_store
+            .insert(&prod, "req-prod-455", b"c1")
+            .unwrap();
 
         let mut verif = crate::delegation::lineage_test_task(
             "t-verif-455",
@@ -19114,7 +19463,9 @@ mod tests {
         verif.result = Some(
             "Vérification terminée : je formalise le verdict à partir des preuves lues.".into(),
         );
-        st.delegation_store.insert(&verif, "req-verif-455", b"c2").unwrap();
+        st.delegation_store
+            .insert(&verif, "req-verif-455", b"c2")
+            .unwrap();
 
         // Cas 1 : verificateur orthogonal auto-choisi -> bascule vers codex en preservant le commit.
         let mut verify_del = sample_auto("verify");
@@ -19127,10 +19478,10 @@ mod tests {
             when_outcomes: Vec::new(),
             pass_dependency_results: false,
             model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
+            owned_paths: Vec::new(),
+            merge_from_steps: Vec::new(),
+            git_join_only: false,
+            joined_commit: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -19191,8 +19542,8 @@ mod tests {
                 verifier_exhausted_families: Vec::new(),
                 gate_transient_retries: 0,
                 gate_retry_after: None,
-                            pre_verify_completed_iteration: 0,
-                            pre_verify_active: false,
+                pre_verify_completed_iteration: 0,
+                pre_verify_active: false,
             }),
             map: None,
             map_state: None,
@@ -19201,17 +19552,25 @@ mod tests {
 
         let (changed, _) = sync_convergence_step_from_tasks(&st, &mut step, now);
         assert!(changed);
-        assert_eq!(step.state, "running", "un verdict illisible ne fait pas échouer l'étape");
+        assert_eq!(
+            step.state, "running",
+            "un verdict illisible ne fait pas échouer l'étape"
+        );
         let cs = step.convergence_state.as_ref().unwrap();
         assert_eq!(cs.phase, "pending_verify");
         assert_eq!(cs.verifier_start_retries, 1);
         assert!(cs.verifier_task_id.is_none());
-        assert_eq!(cs.verifier_exhausted_families.len(), 1, "famille du vérificateur muet écartée");
+        assert_eq!(
+            cs.verifier_exhausted_families.len(),
+            1,
+            "famille du vérificateur muet écartée"
+        );
         assert_eq!(
             cs.last_producer_commit.as_deref(),
             Some("77354b7f40eb01d704c70c748dbc550b03fb1ef0")
         );
-        for expected_retries in [2u8] {
+        {
+            let expected_retries = 2u8;
             let cs_mut = step.convergence_state.as_mut().unwrap();
             cs_mut.phase = "verifying".into();
             cs_mut.verifier_task_id = Some("t-verif-455".into());
@@ -19219,7 +19578,10 @@ mod tests {
             assert!(changed);
             assert_eq!(step.state, "running");
             assert_eq!(
-                step.convergence_state.as_ref().unwrap().verifier_start_retries,
+                step.convergence_state
+                    .as_ref()
+                    .unwrap()
+                    .verifier_start_retries,
                 expected_retries
             );
         }
@@ -19240,7 +19602,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn spec326_graph_admission_rejects_parallel_owned_paths_overlap_and_accepts_git_join() {
@@ -19317,26 +19678,28 @@ mod tests {
         let mut req_ok = req_overlap;
         req_ok.steps[0].owned_paths = vec!["src/mod_a/*".into()];
         req_ok.steps[1].owned_paths = vec!["src/mod_b/*".into()];
-        req_ok.steps.push(bridget_transport::protocol::DelegateGraphStep {
-            step_id: "join_ab".into(),
-            depends_on: vec!["branch_a".into(), "branch_b".into()],
-            base_from_step: None,
-            when: GraphStepCondition::AllSucceeded,
-            when_outcomes: Vec::new(),
-            pass_dependency_results: false,
-            model_tier: None,
-            tier: None,
-            pin: None,
-            owned_paths: Vec::new(),
-            merge_from_steps: vec!["branch_a".into(), "branch_b".into()],
-            git_join_only: true,
-            blackboard_reads: Vec::new(),
-            blackboard_writes: Vec::new(),
-            delegation: mk_del("s3"),
-            convergence: None,
-            map: None,
-            roadmap_ref: None,
-        });
+        req_ok
+            .steps
+            .push(bridget_transport::protocol::DelegateGraphStep {
+                step_id: "join_ab".into(),
+                depends_on: vec!["branch_a".into(), "branch_b".into()],
+                base_from_step: None,
+                when: GraphStepCondition::AllSucceeded,
+                when_outcomes: Vec::new(),
+                pass_dependency_results: false,
+                model_tier: None,
+                tier: None,
+                pin: None,
+                owned_paths: Vec::new(),
+                merge_from_steps: vec!["branch_a".into(), "branch_b".into()],
+                git_join_only: true,
+                blackboard_reads: Vec::new(),
+                blackboard_writes: Vec::new(),
+                delegation: mk_del("s3"),
+                convergence: None,
+                map: None,
+                roadmap_ref: None,
+            });
         let order = validate_and_order_graph(&req_ok).unwrap();
         assert_eq!(order.last().map(String::as_str), Some("join_ab"));
     }
@@ -19348,8 +19711,8 @@ mod tests {
         st.host = "cartae".into();
         let now = unix_timestamp();
 
-        let mk_cat = |conn: &str, models: &[&str]| {
-            super::native_provider_catalogue::CachedCatalogue {
+        let mk_cat =
+            |conn: &str, models: &[&str]| super::native_provider_catalogue::CachedCatalogue {
                 sequence: 1,
                 received: std::time::Instant::now(),
                 received_at: now,
@@ -19372,8 +19735,7 @@ mod tests {
                         .collect(),
                     cause: None,
                 },
-            }
-        };
+            };
 
         // Sur monordinateur : uniquement des modeles Classe S (claude-opus-5-5 et gemini-4-neon-high), aucun Classe B.
         let mut mon_cats = std::collections::HashMap::new();
@@ -19529,8 +19891,8 @@ mod tests {
         });
         std::fs::write(&cache_path, serde_json::to_vec(&cache_json).unwrap()).unwrap();
 
-        let mk_cat = |conn: &str, models: &[&str]| {
-            super::native_provider_catalogue::CachedCatalogue {
+        let mk_cat =
+            |conn: &str, models: &[&str]| super::native_provider_catalogue::CachedCatalogue {
                 sequence: 1,
                 received: std::time::Instant::now(),
                 received_at: now,
@@ -19553,12 +19915,14 @@ mod tests {
                         .collect(),
                     cause: None,
                 },
-            }
-        };
+            };
 
         let mut mon_cats = std::collections::HashMap::new();
         mon_cats.insert("codex".into(), mk_cat("codex-mac", &["gpt-6.2-sol"]));
-        mon_cats.insert("claude".into(), mk_cat("claude-mac", &["claude-sonnet-5-5"]));
+        mon_cats.insert(
+            "claude".into(),
+            mk_cat("claude-mac", &["claude-sonnet-5-5"]),
+        );
         mon_cats.insert(
             "antigravity".into(),
             mk_cat("antigravity-mac", &["gemini-4-carbon"]),
@@ -19615,7 +19979,10 @@ mod tests {
             &["claude"],
         );
         let _ = std::fs::remove_file(&cache_path);
-        assert!(found_ag, "antigravity pool gemini doit rester eligible malgre 3p epuise");
+        assert!(
+            found_ag,
+            "antigravity pool gemini doit rester eligible malgre 3p epuise"
+        );
         assert_eq!(del_ag.engine.as_deref(), Some("antigravity"));
         assert_eq!(del_ag.model.as_deref(), Some("gemini-4-carbon"));
     }
@@ -19651,8 +20018,8 @@ mod tests {
             "monordinateur"
         );
 
-        let parent: bridget_transport::protocol::ProviderPermissions = serde_json::from_value(
-            json!({
+        let parent: bridget_transport::protocol::ProviderPermissions =
+            serde_json::from_value(json!({
                 "version": 1,
                 "source": "provider_turn",
                 "run_id": "run:thread:49d1:7047",
@@ -19664,9 +20031,8 @@ mod tests {
                 "runtime_mode": "full-access",
                 "interaction_mode": "default",
                 "provider_policy": { "kind": "acp", "permission_mode": "full-access" }
-            }),
-        )
-        .unwrap();
+            }))
+            .unwrap();
         let source = bridget_transport::protocol::WorkerSourceBase {
             cwd: "/Users/moi/Nextcloud/10.Scripts/73.parix".into(),
             expected_base_commit: Some("6847a8cc6b2188dd9b970c03cb4e3d23fc7e42eb".into()),
@@ -19715,7 +20081,8 @@ mod tests {
     }
 
     #[test]
-    fn incident458_failed_producer_waits_bounded_for_git_workspace_report_and_refreshes_retroactively() {
+    fn incident458_failed_producer_waits_bounded_for_git_workspace_report_and_refreshes_retroactively()
+     {
         let label = format!("inc458-git-{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let (st, _config) = super::super::presence_tests::state_with_registered_agent(&label);
         let now = 1_796_646_850_i64;
@@ -19922,7 +20289,9 @@ mod tests {
 
     #[test]
     fn incident459_graph_retries_verifier_on_remote_execution_ended_and_enriches_producer_error() {
-        assert!(is_transient_verifier_start_failure(Some("remote_execution_ended")));
+        assert!(is_transient_verifier_start_failure(Some(
+            "remote_execution_ended"
+        )));
         assert!(is_transient_verifier_start_failure(Some("unreachable")));
 
         let mut prod = crate::delegation::lineage_test_task(
@@ -19979,7 +20348,10 @@ mod tests {
         assert_eq!(code, "graph_invalid");
         assert!(msg.contains("merge_from_steps: ['map_lots']"), "{msg}");
         assert!(msg.contains("git_join_only: true"), "{msg}");
-        assert!(!msg.contains('\u{2014}') && !msg.contains('\u{2013}'), "{msg}");
+        assert!(
+            !msg.contains('\u{2014}') && !msg.contains('\u{2013}'),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -20026,18 +20398,27 @@ mod tests {
         let mut d = sample_auto("Lot");
         d.engine = Some("codex".into());
         d.tier = None;
-        d.pin = serde_json::from_value(serde_json::json!({"model":"gpt-5","reason":"préférence du lot","strict":false})).ok();
+        d.pin = serde_json::from_value(
+            serde_json::json!({"model":"gpt-5","reason":"préférence du lot","strict":false}),
+        )
+        .ok();
         assert!(d.pin.is_some(), "pin souple construit");
         // Depuis 6bc410b7 : un pin souple moteur/modele ne change jamais de fournisseur
         // sans `quota_fallback_authorized=true`.
         let mut unauthorized = mk(&d);
-        assert!(!try_schedule_flex_step_quota_failover(&mut unauthorized, &task));
+        assert!(!try_schedule_flex_step_quota_failover(
+            &mut unauthorized,
+            &task
+        ));
         d.quota_fallback_authorized = Some(true);
         let mut step = mk(&d);
         assert!(try_schedule_flex_step_quota_failover(&mut step, &task));
         assert_eq!(step.state, "waiting_dependencies");
         assert!(step.delegation.engine.is_none() && step.delegation.pin.is_none());
-        d.pin = serde_json::from_value(serde_json::json!({"model":"gpt-5","reason":"exigence matérielle","strict":true})).ok();
+        d.pin = serde_json::from_value(
+            serde_json::json!({"model":"gpt-5","reason":"exigence matérielle","strict":true}),
+        )
+        .ok();
         let mut strict = mk(&d);
         assert!(!try_schedule_flex_step_quota_failover(&mut strict, &task));
 
@@ -20058,29 +20439,37 @@ mod tests {
         }))
         .ok();
         let mut hosted_step = mk(&hosted);
-        assert!(try_schedule_flex_step_quota_failover(&mut hosted_step, &task));
-        assert_eq!(hosted_step.delegation.engine.as_deref(), Some("antigravity"));
+        assert!(try_schedule_flex_step_quota_failover(
+            &mut hosted_step,
+            &task
+        ));
+        assert_eq!(
+            hosted_step.delegation.engine.as_deref(),
+            Some("antigravity")
+        );
         assert_eq!(
             hosted_step.delegation.model.as_deref(),
             Some("gemini-4-carbon-high")
         );
         assert!(hosted_step.delegation.machine_id.is_none());
         assert!(hosted_step.delegation.connection_id.is_none());
-        assert!(
-            hosted_step
-                .delegation
-                .pin
-                .as_ref()
-                .is_some_and(|p| p.machine_id.is_none() && p.model.as_deref() == Some("gemini-4-carbon-high"))
-        );
+        assert!(hosted_step.delegation.pin.as_ref().is_some_and(
+            |p| p.machine_id.is_none() && p.model.as_deref() == Some("gemini-4-carbon-high")
+        ));
         // Second repli si toute la flotte echoue sur ce modele : relache moteur et modele,
         // uniquement avec l'autorisation explicite (6bc410b7).
         hosted_step.state = "running".into();
         hosted_step.task_id = Some("t-504-2".into());
         let mut hosted_unauthorized = hosted_step.clone();
-        assert!(!try_schedule_flex_step_quota_failover(&mut hosted_unauthorized, &task));
+        assert!(!try_schedule_flex_step_quota_failover(
+            &mut hosted_unauthorized,
+            &task
+        ));
         hosted_step.delegation.quota_fallback_authorized = Some(true);
-        assert!(try_schedule_flex_step_quota_failover(&mut hosted_step, &task));
+        assert!(try_schedule_flex_step_quota_failover(
+            &mut hosted_step,
+            &task
+        ));
         assert!(hosted_step.delegation.engine.is_none());
         assert!(hosted_step.delegation.model.is_none());
         assert!(hosted_step.delegation.pin.is_none());
@@ -20151,7 +20540,10 @@ mod tests {
         ));
         assert_eq!(flex_step.state, "waiting_dependencies");
         assert_eq!(flex_step.task_id, None);
-        assert_eq!(flex_step.delegation.request_id, "graph-suprematie:v1_1-qfb1");
+        assert_eq!(
+            flex_step.delegation.request_id,
+            "graph-suprematie:v1_1-qfb1"
+        );
 
         // 2e echec -> bascule auto (-qfb2).
         flex_step.state = "running".into();
@@ -20160,7 +20552,10 @@ mod tests {
             &mut flex_step,
             &failed_task
         ));
-        assert_eq!(flex_step.delegation.request_id, "graph-suprematie:v1_1-qfb2");
+        assert_eq!(
+            flex_step.delegation.request_id,
+            "graph-suprematie:v1_1-qfb2"
+        );
 
         // 3e echec -> borne atteinte (MAX_STEP_QUOTA_FAILOVERS = 2), pas de boucle infinie.
         flex_step.state = "running".into();
@@ -20248,32 +20643,36 @@ mod tests {
 
         // Les noms de modeles n'ont pas de suffixe d'effort `-high` : sans `settings.json` (HOME vide),
         // la classification neutre classe `*-high` en Classe S, alors que ce test vise la Classe A.
-        let mk_cat = |conn: &str, models: &[&str]| super::native_provider_catalogue::CachedCatalogue {
-            sequence: 1,
-            received: std::time::Instant::now(),
-            received_at: now,
-            value: bridget_transport::provider_catalogue::ProviderCatalogue {
-                connection_id: conn.into(),
-                definition_digest: "d".into(),
-                observed_at: now,
-                state: bridget_transport::provider_catalogue::CatalogueState::Observed,
-                account_scope: None,
-                models: models
-                    .iter()
-                    .map(|m| bridget_transport::provider_catalogue::CatalogueModel {
-                        service_tiers_unavailable: false,
-                        model: (*m).into(),
-                        supported_efforts: vec!["medium".into(), "high".into()],
-                        default_effort: Some("high".into()),
-                        service_tiers: Vec::new(),
-                        default_service_tier: None,
-                    })
-                    .collect(),
-                cause: None,
-            },
-        };
+        let mk_cat =
+            |conn: &str, models: &[&str]| super::native_provider_catalogue::CachedCatalogue {
+                sequence: 1,
+                received: std::time::Instant::now(),
+                received_at: now,
+                value: bridget_transport::provider_catalogue::ProviderCatalogue {
+                    connection_id: conn.into(),
+                    definition_digest: "d".into(),
+                    observed_at: now,
+                    state: bridget_transport::provider_catalogue::CatalogueState::Observed,
+                    account_scope: None,
+                    models: models
+                        .iter()
+                        .map(|m| bridget_transport::provider_catalogue::CatalogueModel {
+                            service_tiers_unavailable: false,
+                            model: (*m).into(),
+                            supported_efforts: vec!["medium".into(), "high".into()],
+                            default_effort: Some("high".into()),
+                            service_tiers: Vec::new(),
+                            default_service_tier: None,
+                        })
+                        .collect(),
+                    cause: None,
+                },
+            };
         let mut mon_cats = std::collections::HashMap::new();
-        mon_cats.insert("claude".into(), mk_cat("claude-mac", &["claude-sonnet-5-5"]));
+        mon_cats.insert(
+            "claude".into(),
+            mk_cat("claude-mac", &["claude-sonnet-5-5"]),
+        );
         mon_cats.insert(
             "antigravity".into(),
             mk_cat(
@@ -20405,8 +20804,18 @@ mod tests {
             t
         };
 
-        let t1 = make_remote_task("04221dd9-f5a5-453c-9b26-e3050fa5a29b", "req-v1-2", sha_up1, "cartae");
-        let t2 = make_remote_task("c1e99f56-eef8-4ecc-a159-a28893cae1bc", "req-v1-4", sha_up2, "cartae");
+        let t1 = make_remote_task(
+            "04221dd9-f5a5-453c-9b26-e3050fa5a29b",
+            "req-v1-2",
+            sha_up1,
+            "cartae",
+        );
+        let t2 = make_remote_task(
+            "c1e99f56-eef8-4ecc-a159-a28893cae1bc",
+            "req-v1-4",
+            sha_up2,
+            "cartae",
+        );
 
         let make_step = |step_id: &str, tid: Option<String>| NativeGraphStepRecord {
             step_id: step_id.into(),
@@ -20490,12 +20899,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(val_prod.expected_base_commit.as_deref(), Some(sha_origin));
-        assert!(super::native_delegation::skip_project_preparation_for_producer(
-            &prod_new,
-            "cartae",
-            Some(project_id),
-            Some(&src_prod),
-        ));
+        assert!(
+            super::native_delegation::skip_project_preparation_for_producer(
+                &prod_new,
+                "cartae",
+                Some(project_id),
+                Some(&src_prod),
+            )
+        );
 
         // 2) Verificateur (CommitView) sans machine_id explicite : epingle automatiquement cartae.
         let mut verify_del = sample_auto("verify-join");
@@ -20522,16 +20933,18 @@ mod tests {
         verify_other.machine_id = Some("macbook-m1".into());
         verify_other.workspace = Some(WorkspaceRequest::CommitView {});
         apply_commit_to_delegation(&mut verify_other, Some(sha_joined));
-        assert!(resolve_joined_commit_source_for_step(
-            &steps,
-            &store,
-            owner,
-            &steps[2],
-            steps[2].origin_base_commit.as_deref(),
-            Some(sha_joined),
-            &mut verify_other,
-        )
-        .is_none());
+        assert!(
+            resolve_joined_commit_source_for_step(
+                &steps,
+                &store,
+                owner,
+                &steps[2],
+                steps[2].origin_base_commit.as_deref(),
+                Some(sha_joined),
+                &mut verify_other,
+            )
+            .is_none()
+        );
 
         // 4) Etape aval chainee avec base_from_step vers le git_join_only -> retrouve sha_joined et cartae.
         let mut downstream = sample_auto("after-join");
@@ -20554,25 +20967,34 @@ mod tests {
         assert_eq!(p_origin.as_deref(), Some(sha_origin));
         assert_eq!(downstream.machine_id.as_deref(), Some("cartae"));
         assert_eq!(
-            p_src.expect("source distante aval attendue").produced_commit,
+            p_src
+                .expect("source distante aval attendue")
+                .produced_commit,
             sha_joined
         );
 
         // 5) Deux taches amont sur deux machines differentes -> conflit propre (None).
-        let t3 = make_remote_task("99999999-eef8-4ecc-a159-a28893cae1bc", "req-other-m", sha_up2, "macbook-m1");
+        let t3 = make_remote_task(
+            "99999999-eef8-4ecc-a159-a28893cae1bc",
+            "req-other-m",
+            sha_up2,
+            "macbook-m1",
+        );
         let mut mixed_steps = steps.clone();
         mixed_steps[1].task_id = Some(t3.task_id);
         let mut mixed_del = s_join.delegation.clone();
-        assert!(resolve_joined_commit_source_for_step(
-            &mixed_steps,
-            &store,
-            owner,
-            &mixed_steps[2],
-            mixed_steps[2].origin_base_commit.as_deref(),
-            Some(sha_joined),
-            &mut mixed_del,
-        )
-        .is_none());
+        assert!(
+            resolve_joined_commit_source_for_step(
+                &mixed_steps,
+                &store,
+                owner,
+                &mixed_steps[2],
+                mixed_steps[2].origin_base_commit.as_deref(),
+                Some(sha_joined),
+                &mut mixed_del,
+            )
+            .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -20955,7 +21377,10 @@ mod tests {
         assert!(kept_pin.validate().is_ok());
         assert_eq!(kept_pin.machine_id, None);
         assert_eq!(kept_pin.model.as_deref(), Some("claude-opus-5"));
-        assert_eq!(ps_mixed.expect("producer_source mixte").machine_id, "cartae");
+        assert_eq!(
+            ps_mixed.expect("producer_source mixte").machine_id,
+            "cartae"
+        );
 
         // 3) Pin strict (`strict: true`) vers `ksstore` alors que le parent a produit sur `cartae` :
         //    refus explicite `base_from_step_machine_conflict` (pas de `workspace_base_unavailable`).
@@ -20986,7 +21411,10 @@ mod tests {
             err.starts_with("base_from_step_machine_conflict:"),
             "erreur inattendue: {err}"
         );
-        assert!(err.contains("cartae") && err.contains("ksstore"), "err={err}");
+        assert!(
+            err.contains("cartae") && err.contains("ksstore"),
+            "err={err}"
+        );
         assert_eq!(
             strict_pin_del
                 .pin
@@ -21029,11 +21457,24 @@ mod gate_environment_tests {
     #[test]
     fn echec_d_environnement_distingue_d_une_faute_du_producteur() {
         assert_eq!(
-            gate_environment_missing("Error: Cannot find module '/w/.worktrees/a/build/ville-rust-linux-x64.node'").as_deref(),
+            gate_environment_missing(
+                "Error: Cannot find module '/w/.worktrees/a/build/ville-rust-linux-x64.node'"
+            )
+            .as_deref(),
             Some("/w/.worktrees/a/build/ville-rust-linux-x64.node")
         );
-        assert!(gate_environment_missing("Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@guthubrx/mfa-kit' imported").is_some());
-        assert!(gate_environment_missing("ENOENT: no such file or directory, open '/tmp/checkout/src/index.js'").is_none());
+        assert!(
+            gate_environment_missing(
+                "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@guthubrx/mfa-kit' imported"
+            )
+            .is_some()
+        );
+        assert!(
+            gate_environment_missing(
+                "ENOENT: no such file or directory, open '/tmp/checkout/src/index.js'"
+            )
+            .is_none()
+        );
         // Un module source relatif oublié par le producteur reste sa faute.
         assert!(gate_environment_missing("Cannot find module './src/ville/nouveau.js'").is_none());
         assert!(gate_environment_missing("✖ calcul : attendu 3, obtenu 4").is_none());
@@ -21049,7 +21490,11 @@ mod verifier_calibration_tests {
         let mut samples = Vec::new();
         for i in 0..30 {
             samples.push(("codex".to_string(), "gpt-6.2-sol".to_string(), i < 2));
-            samples.push(("claude".to_string(), "claude-sonnet-5-5".to_string(), i < 24));
+            samples.push((
+                "claude".to_string(),
+                "claude-sonnet-5-5".to_string(),
+                i < 24,
+            ));
         }
         for _ in 0..5 {
             samples.push(("cursor".to_string(), "composer-2.5".to_string(), false));
@@ -21057,7 +21502,10 @@ mod verifier_calibration_tests {
         let out = verifier_families_below_threshold(&samples);
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(!out.iter().any(|f| f.contains("claude")));
-        assert!(!out.iter().any(|f| f.contains("cursor")), "5 mesures ne suffisent pas");
+        assert!(
+            !out.iter().any(|f| f.contains("cursor")),
+            "5 mesures ne suffisent pas"
+        );
     }
 }
 
@@ -21072,9 +21520,22 @@ mod verify_admission_hint_tests {
             None,
             Some("macbook-m1"),
         );
-        assert!(hint.contains("macbook-m1") && hint.contains("vous n'avez pas demandé de machine"), "{hint}");
-        assert!(verify_admission_failure_hint("routing_candidate_unavailable", Some("macbook-m1"), Some("macbook-m1")).is_empty());
-        assert!(verify_admission_failure_hint("workspace_base_unavailable", None, None).contains("verify.machine_id"));
+        assert!(
+            hint.contains("macbook-m1") && hint.contains("vous n'avez pas demandé de machine"),
+            "{hint}"
+        );
+        assert!(
+            verify_admission_failure_hint(
+                "routing_candidate_unavailable",
+                Some("macbook-m1"),
+                Some("macbook-m1")
+            )
+            .is_empty()
+        );
+        assert!(
+            verify_admission_failure_hint("workspace_base_unavailable", None, None)
+                .contains("verify.machine_id")
+        );
     }
 }
 
@@ -21085,8 +21546,14 @@ mod verifier_capacity_wait_tests {
     #[test]
     fn cle_de_nouvelle_tentative_apres_attente_de_place() {
         use super::capacity_wait_request_id;
-        assert_eq!(capacity_wait_request_id("g:etape:i1:produce", 0, 1), "g:etape:i1:produce-w1");
-        assert_eq!(capacity_wait_request_id("g:etape:i1:produce-w1", 1, 2), "g:etape:i1:produce-w2");
+        assert_eq!(
+            capacity_wait_request_id("g:etape:i1:produce", 0, 1),
+            "g:etape:i1:produce-w1"
+        );
+        assert_eq!(
+            capacity_wait_request_id("g:etape:i1:produce-w1", 1, 2),
+            "g:etape:i1:produce-w2"
+        );
         let long = "x".repeat(128);
         let next = capacity_wait_request_id(&long, 0, 1);
         assert!(next.len() <= 128 && next.ends_with("-w1"));
@@ -21094,7 +21561,9 @@ mod verifier_capacity_wait_tests {
 
     #[test]
     fn plafond_de_missions_attend_une_place_environ_quatre_heures() {
-        let total: i64 = (0..MAX_VERIFIER_CAPACITY_WAITS).map(verifier_capacity_wait_secs).sum();
+        let total: i64 = (0..MAX_VERIFIER_CAPACITY_WAITS)
+            .map(verifier_capacity_wait_secs)
+            .sum();
         assert_eq!(verifier_capacity_wait_secs(0), 30);
         assert_eq!(verifier_capacity_wait_secs(3), 300);
         assert!((3 * 3600..=5 * 3600).contains(&total), "{total}");
@@ -21103,11 +21572,20 @@ mod verifier_capacity_wait_tests {
     #[test]
     fn attentes_alternees_conservent_les_deux_budgets() {
         use super::start_wait_attempt;
-        assert_eq!(start_wait_attempt("worker_unavailable", true, 8, 0), Some(0));
+        assert_eq!(
+            start_wait_attempt("worker_unavailable", true, 8, 0),
+            Some(0)
+        );
         assert_eq!(start_wait_attempt("task_limit", false, 9, 1), Some(8));
-        assert_eq!(start_wait_attempt("worker_unavailable", true, 10, 1), Some(1));
+        assert_eq!(
+            start_wait_attempt("worker_unavailable", true, 10, 1),
+            Some(1)
+        );
         assert_eq!(start_wait_attempt("task_limit", false, 48, 0), None);
-        assert_eq!(start_wait_attempt("worker_unavailable", true, 48, 0), Some(0));
+        assert_eq!(
+            start_wait_attempt("worker_unavailable", true, 48, 0),
+            Some(0)
+        );
         assert_eq!(start_wait_attempt("worker_unavailable", true, 8, 8), None);
         assert_eq!(start_wait_attempt("task_limit", false, 8, 8), Some(0));
         assert_eq!(start_wait_attempt("other", false, 0, 0), None);
@@ -21116,7 +21594,9 @@ mod verifier_capacity_wait_tests {
 
     #[test]
     fn worker_deconnecte_seul_motif_fait_attendre_l_etape() {
-        use super::{MAX_WORKER_RETURN_WAITS, is_transient_worker_refusal, worker_refusal_machines};
+        use super::{
+            MAX_WORKER_RETURN_WAITS, is_transient_worker_refusal, worker_refusal_machines,
+        };
         use serde_json::json;
         // Cas réel du 11/12 : épinglage strict sur macbook-m1 pendant une coupure du tunnel.
         let m1 = json!({"status":"refused","code":"routing_candidate_unavailable","detail":{
@@ -21124,15 +21604,23 @@ mod verifier_capacity_wait_tests {
             "probe_targets":[{"machine_id":"macbook-m1","kind":"worker","code":"worker_unavailable","candidates":1}]}});
         assert!(is_transient_worker_refusal(&m1));
         assert_eq!(worker_refusal_machines(&m1), "macbook-m1");
-        assert!(is_transient_worker_refusal(&json!({"status":"refused","code":"worker_unavailable"})));
+        assert!(is_transient_worker_refusal(
+            &json!({"status":"refused","code":"worker_unavailable"})
+        ));
         // Un autre motif mêlé (compte, capacité) garde l'échec immédiat.
         let mixte = json!({"status":"refused","code":"routing_candidate_unavailable","detail":{
             "reasons":[{"kind":"worker","code":"worker_unavailable","candidates":1},
                        {"kind":"candidate","code":"capability_unavailable","candidates":2}]}});
         assert!(!is_transient_worker_refusal(&mixte));
-        assert!(!is_transient_worker_refusal(&json!({"status":"refused","code":"routing_candidate_unavailable","detail":{}})));
-        assert!(!is_transient_worker_refusal(&json!({"status":"refused","code":"task_limit"})));
-        let total: i64 = (0..MAX_WORKER_RETURN_WAITS).map(verifier_capacity_wait_secs).sum();
+        assert!(!is_transient_worker_refusal(
+            &json!({"status":"refused","code":"routing_candidate_unavailable","detail":{}})
+        ));
+        assert!(!is_transient_worker_refusal(
+            &json!({"status":"refused","code":"task_limit"})
+        ));
+        let total: i64 = (0..MAX_WORKER_RETURN_WAITS)
+            .map(verifier_capacity_wait_secs)
+            .sum();
         assert!((20 * 60..=40 * 60).contains(&total), "{total}");
     }
 }

@@ -26,6 +26,7 @@ import sys
 import tempfile
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_CONSOLE_URL = "http://127.0.0.1:4747/"
@@ -119,8 +120,11 @@ def check_console_http(
             except (OSError, subprocess.SubprocessError) as exc:
                 return {"name": "console_http", "ok": False, "mode": "master_systemd", "error": str(exc)}
         return {"name": "console_http", "ok": True, "skipped": True, "reason": "local_console_disabled"}
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return {"name": "console_http", "ok": False, "url": url, "error": f"unsupported_scheme:{parsed.scheme}"}
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - schéma http/https vérifié ci-dessus
             code = int(getattr(resp, "status", 0) or resp.getcode())
             return {"name": "console_http", "ok": code == 200, "url": url, "http_status": code}
     except (urllib.error.URLError, OSError, TimeoutError) as exc:

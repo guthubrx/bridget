@@ -297,7 +297,7 @@ def build_and_sign_macos_app_bundle(
     macos_dir.mkdir(parents=True, exist_ok=True)
     exec_path = macos_dir / "bridget"
     shutil.copyfile(binary_path, exec_path)
-    os.chmod(exec_path, 0o755)
+    os.chmod(exec_path, 0o755)  # noqa: S103 - exécutable de bundle macOS Bridget.app
 
     info_plist_path = app_bundle_path / "Contents" / "Info.plist"
     info_plist_path.write_bytes(

@@ -429,7 +429,11 @@ fn local_ymd_hms(ts_utc: i64, tz_offset_min: i32) -> (i32, u32, u32, u32, u32) {
     (y, m, d, hh, mm)
 }
 
-fn bucket_bounds_for_ts(ts_utc: i64, step: EfficiencyStep, tz_offset_min: i32) -> (i64, i64, String) {
+fn bucket_bounds_for_ts(
+    ts_utc: i64,
+    step: EfficiencyStep,
+    tz_offset_min: i32,
+) -> (i64, i64, String) {
     let tz_secs = i64::from(tz_offset_min) * 60;
     let local = ts_utc + tz_secs;
     match step {
@@ -468,7 +472,8 @@ fn build_empty_axis(
     short_hour_labels: bool,
 ) -> Vec<EfficiencyBucket> {
     let mut out = Vec::new();
-    let (mut cur_start, mut cur_end, mut label) = bucket_bounds_for_ts(start_ts, step, tz_offset_min);
+    let (mut cur_start, mut cur_end, mut label) =
+        bucket_bounds_for_ts(start_ts, step, tz_offset_min);
     let mut guard = 0usize;
     while cur_start <= end_ts && guard < 1000 {
         guard += 1;
@@ -636,12 +641,23 @@ fn generic_project_name(name: &str) -> bool {
 
 fn detect_project(attr_project: &str, cwd: &str, req_id: &str) -> String {
     let ap = attr_project.trim();
-    if !ap.is_empty() && !generic_project_name(normalize_project_slug(ap).as_str()) && ap != "10.Scripts" {
+    if !ap.is_empty()
+        && !generic_project_name(normalize_project_slug(ap).as_str())
+        && ap != "10.Scripts"
+    {
         return normalize_project_slug(ap);
     }
     // Une copie préparée (…/bridget-projects/auto-…) contient « bridget » sans l'être.
-    let named_cwd = if prepared_copy_id(cwd).is_some() { "" } else { cwd };
-    let hay = format!("{} {}", named_cwd.to_ascii_lowercase(), req_id.to_ascii_lowercase());
+    let named_cwd = if prepared_copy_id(cwd).is_some() {
+        ""
+    } else {
+        cwd
+    };
+    let hay = format!(
+        "{} {}",
+        named_cwd.to_ascii_lowercase(),
+        req_id.to_ascii_lowercase()
+    );
     for (needle, slug) in [
         ("parix", "parix"),
         ("bridget", "bridget"),
@@ -677,7 +693,11 @@ pub(crate) fn normalize_project_slug(raw: &str) -> String {
     let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
     // Enleve un prefixe numerique type "73.parix" -> "parix"
     let clean = match last.split_once('.') {
-        Some((p, rest)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() => rest,
+        Some((p, rest))
+            if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() =>
+        {
+            rest
+        }
         _ => last,
     };
     if clean.is_empty() {
@@ -828,23 +848,21 @@ fn load_tasks_and_usage(
         }
     } else if let Ok(mut stmt) = conn.prepare(
         "SELECT task_id, mode FROM auto_admission_receipts WHERE created_at >= ?1 AND task_id IS NOT NULL",
-    ) {
-        if let Ok(rows) = stmt.query_map([start_ts], |r| Ok((sql_text(r, 0), sql_text(r, 1)))) {
+    )
+        && let Ok(rows) = stmt.query_map([start_ts], |r| Ok((sql_text(r, 0), sql_text(r, 1)))) {
             for r in rows.flatten() {
                 if !r.0.is_empty() && !r.1.is_empty() {
                     aar_mode_by_task.insert(r.0, r.1);
                 }
             }
         }
-    }
 
     // 2. Attribution (project, machine, graph_id, agent_id)
     let mut attr_by_task: HashMap<String, (String, String, bool, String)> = HashMap::new();
     let mut task_by_agent: HashMap<String, String> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT task_id, project, machine, graph_id, agent_id FROM usage_attribution",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT task_id, project, machine, graph_id, agent_id FROM usage_attribution")
+        && let Ok(rows) = stmt.query_map([], |r| {
             Ok((
                 sql_text(r, 0),
                 sql_text(r, 1),
@@ -852,14 +870,14 @@ fn load_tasks_and_usage(
                 sql_text(r, 3),
                 sql_text(r, 4),
             ))
-        }) {
-            for (tid, proj, mach, gid, aid) in rows.flatten() {
-                if !tid.is_empty() {
-                    if !aid.is_empty() {
-                        task_by_agent.insert(aid.clone(), tid.clone());
-                    }
-                    attr_by_task.insert(tid, (proj, mach, !gid.is_empty(), aid));
+        })
+    {
+        for (tid, proj, mach, gid, aid) in rows.flatten() {
+            if !tid.is_empty() {
+                if !aid.is_empty() {
+                    task_by_agent.insert(aid.clone(), tid.clone());
                 }
+                attr_by_task.insert(tid, (proj, mach, !gid.is_empty(), aid));
             }
         }
     }
@@ -869,8 +887,8 @@ fn load_tasks_and_usage(
     if let Ok(mut stmt) = conn.prepare(
         "SELECT agent, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, model
          FROM usage_samples WHERE observed_at >= ?1",
-    ) {
-        if let Ok(rows) = stmt.query_map([start_ts], |r| {
+    )
+        && let Ok(rows) = stmt.query_map([start_ts], |r| {
             Ok((
                 sql_text(r, 0),
                 r.get::<_, i64>(1).unwrap_or(0).max(0) as u64,
@@ -888,128 +906,130 @@ fn load_tasks_and_usage(
                 entry.2 = entry.2.saturating_add(cr);
             }
         }
-    }
 
     // 4. Native delegations
     let copy_sources = prepared_copy_sources(conn);
     let mut tasks = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT task_id, request_id, canonical, payload FROM native_delegations",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT task_id, request_id, canonical, payload FROM native_delegations")
+        && let Ok(rows) = stmt.query_map([], |r| {
             Ok((
                 sql_text(r, 0),
                 sql_text(r, 1),
                 sql_text(r, 2),
                 sql_text(r, 3),
             ))
-        }) {
-            for (tid, req_id, canonical, payload_s) in rows.flatten() {
-                let Ok(p) = serde_json::from_str::<Value>(&payload_s) else {
-                    continue;
-                };
-                let cts = {
-                    let c = parse_ts_value(p.get("created_at"));
-                    if c > 0 {
-                        c
-                    } else {
-                        parse_ts_value(p.get("started_at"))
-                    }
-                };
-                if cts < start_ts {
-                    continue;
-                }
-                let uts = parse_ts_value(p.get("updated_at"));
-                let state = p
-                    .get("state")
-                    .or_else(|| p.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                let duration_secs = if state == "result_available" && uts > cts {
-                    Some((uts - cts) as u64)
+        })
+    {
+        for (tid, req_id, canonical, payload_s) in rows.flatten() {
+            let Ok(p) = serde_json::from_str::<Value>(&payload_s) else {
+                continue;
+            };
+            let cts = {
+                let c = parse_ts_value(p.get("created_at"));
+                if c > 0 {
+                    c
                 } else {
-                    None
-                };
-                let model = p
-                    .get("model")
-                    .or_else(|| p.get("request").and_then(|r| r.get("model")))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let raw_engine = p
-                    .get("engine")
-                    .or_else(|| p.get("agent_type"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let engine = detect_engine(raw_engine, &canonical, &model);
-                let rp_machine = p
-                    .get("remote_placement")
-                    .and_then(|rp| {
-                        rp.get("machine_id")
-                            .or_else(|| rp.get("target_machine"))
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or("");
-                let attr = attr_by_task.get(&tid);
-                let attr_proj = attr.map(|a| a.0.as_str()).unwrap_or("");
-                let attr_mach = attr.map(|a| a.1.as_str()).unwrap_or("");
-                let has_graph = attr.map(|a| a.2).unwrap_or(false);
-                let attr_agent = attr.map(|a| a.3.as_str()).unwrap_or("");
-                let cwd = p
-                    .get("cwd")
-                    .or_else(|| p.get("workspace").and_then(|w| w.get("cwd")))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                // Le dossier de la demande, sur la machine du parent, nomme le vrai projet ;
-                // une copie préparée est ramenée à son dossier source connu.
-                let request_cwd = p
-                    .get("request")
-                    .and_then(|r| r.get("cwd"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let mut source_cwd = if request_cwd.is_empty() { cwd } else { request_cwd };
-                if let Some(known) = prepared_copy_id(source_cwd).and_then(|id| copy_sources.get(id)) {
-                    source_cwd = known.as_str();
+                    parse_ts_value(p.get("started_at"))
                 }
-                let machine = detect_machine(rp_machine, attr_mach, &canonical);
-                let project = detect_project(attr_proj, source_cwd, &req_id);
-                let role = detect_role(&req_id, has_graph);
-                let class_code = classify_model_code(settings, &model);
-                let aar_mode = aar_mode_by_task
-                    .get(&tid)
-                    .cloned()
-                    .unwrap_or_else(|| "direct".into());
-                let agent_id = p
-                    .get("child_agent")
-                    .or_else(|| p.get("agent_id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(attr_agent)
-                    .to_string();
-                let (api_usd, output_tokens, cache_read_tokens) = usage_by_agent
-                    .get(&agent_id)
-                    .copied()
-                    .unwrap_or((0.0, 0, 0));
-                let failure_category = classify_failure_category(&p, &state);
-
-                tasks.push(TaskRow {
-                    created_at: cts,
-                    duration_secs,
-                    state,
-                    model,
-                    class_code,
-                    engine,
-                    machine,
-                    project,
-                    role,
-                    aar_mode,
-                    api_usd,
-                    output_tokens,
-                    cache_read_tokens,
-                    failure_category,
-                });
+            };
+            if cts < start_ts {
+                continue;
             }
+            let uts = parse_ts_value(p.get("updated_at"));
+            let state = p
+                .get("state")
+                .or_else(|| p.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let duration_secs = if state == "result_available" && uts > cts {
+                Some((uts - cts) as u64)
+            } else {
+                None
+            };
+            let model = p
+                .get("model")
+                .or_else(|| p.get("request").and_then(|r| r.get("model")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let raw_engine = p
+                .get("engine")
+                .or_else(|| p.get("agent_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let engine = detect_engine(raw_engine, &canonical, &model);
+            let rp_machine = p
+                .get("remote_placement")
+                .and_then(|rp| {
+                    rp.get("machine_id")
+                        .or_else(|| rp.get("target_machine"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("");
+            let attr = attr_by_task.get(&tid);
+            let attr_proj = attr.map(|a| a.0.as_str()).unwrap_or("");
+            let attr_mach = attr.map(|a| a.1.as_str()).unwrap_or("");
+            let has_graph = attr.map(|a| a.2).unwrap_or(false);
+            let attr_agent = attr.map(|a| a.3.as_str()).unwrap_or("");
+            let cwd = p
+                .get("cwd")
+                .or_else(|| p.get("workspace").and_then(|w| w.get("cwd")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            // Le dossier de la demande, sur la machine du parent, nomme le vrai projet ;
+            // une copie préparée est ramenée à son dossier source connu.
+            let request_cwd = p
+                .get("request")
+                .and_then(|r| r.get("cwd"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut source_cwd = if request_cwd.is_empty() {
+                cwd
+            } else {
+                request_cwd
+            };
+            if let Some(known) = prepared_copy_id(source_cwd).and_then(|id| copy_sources.get(id)) {
+                source_cwd = known.as_str();
+            }
+            let machine = detect_machine(rp_machine, attr_mach, &canonical);
+            let project = detect_project(attr_proj, source_cwd, &req_id);
+            let role = detect_role(&req_id, has_graph);
+            let class_code = classify_model_code(settings, &model);
+            let aar_mode = aar_mode_by_task
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| "direct".into());
+            let agent_id = p
+                .get("child_agent")
+                .or_else(|| p.get("agent_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(attr_agent)
+                .to_string();
+            let (api_usd, output_tokens, cache_read_tokens) = usage_by_agent
+                .get(&agent_id)
+                .copied()
+                .unwrap_or((0.0, 0, 0));
+            let failure_category = classify_failure_category(&p, &state);
+
+            tasks.push(TaskRow {
+                created_at: cts,
+                duration_secs,
+                state,
+                model,
+                class_code,
+                engine,
+                machine,
+                project,
+                role,
+                aar_mode,
+                api_usd,
+                output_tokens,
+                cache_read_tokens,
+                failure_category,
+            });
         }
     }
 
@@ -1026,35 +1046,35 @@ fn load_quota_history_points(
 ) -> Vec<(String, String, i64, f64)> {
     // Deduplique par (sub_id, window, ts) entre SQLite et JSONL
     let mut map: BTreeMap<(String, String, i64), f64> = BTreeMap::new();
-    if let Some(c) = conn {
-        if let Ok(mut stmt) = c.prepare(
+    if let Some(c) = conn
+        && let Ok(mut stmt) = c.prepare(
             "SELECT sub_id, window, ts, remaining_percent
              FROM usage_quota_history
              WHERE ts >= ?1 AND ts <= ?2",
-        ) {
-            if let Ok(rows) = stmt.query_map([start_ts, now + 60], |r| {
-                Ok((
-                    sql_text(r, 0),
-                    sql_text(r, 1),
-                    r.get::<_, i64>(2).unwrap_or(0),
-                    r.get::<_, f64>(3).unwrap_or(0.0),
-                ))
-            }) {
-                for (sub, win, ts, rem) in rows.flatten() {
-                    map.insert((sub, win, ts), rem);
-                }
-            }
+        )
+        && let Ok(rows) = stmt.query_map([start_ts, now + 60], |r| {
+            Ok((
+                sql_text(r, 0),
+                sql_text(r, 1),
+                r.get::<_, i64>(2).unwrap_or(0),
+                r.get::<_, f64>(3).unwrap_or(0.0),
+            ))
+        })
+    {
+        for (sub, win, ts, rem) in rows.flatten() {
+            map.insert((sub, win, ts), rem);
         }
     }
-    if let Some(path) = history_jsonl_path {
-        if let Ok(raw) = fs::read_to_string(path) {
-            for line in raw.lines() {
-                if let Ok(pt) = serde_json::from_str::<RawHistoryLine>(line) {
-                    if pt.ts >= start_ts && pt.ts <= now + 60 {
-                        map.entry((pt.sub_id, pt.window, pt.ts))
-                            .or_insert(pt.remaining_percent);
-                    }
-                }
+    if let Some(path) = history_jsonl_path
+        && let Ok(raw) = fs::read_to_string(path)
+    {
+        for line in raw.lines() {
+            if let Ok(pt) = serde_json::from_str::<RawHistoryLine>(line)
+                && pt.ts >= start_ts
+                && pt.ts <= now + 60
+            {
+                map.entry((pt.sub_id, pt.window, pt.ts))
+                    .or_insert(pt.remaining_percent);
             }
         }
     }
@@ -1093,11 +1113,15 @@ fn compute_quota_burn_rows(
 
     let mut rows = Vec::new();
     for ((sub_id, window), mut pts) in by_series {
-        let engine = sub_id.split(':').next().unwrap_or("autre").to_ascii_lowercase();
-        if let Some(pf) = provider_filter {
-            if engine != pf {
-                continue;
-            }
+        let engine = sub_id
+            .split(':')
+            .next()
+            .unwrap_or("autre")
+            .to_ascii_lowercase();
+        if let Some(pf) = provider_filter
+            && engine != pf
+        {
+            continue;
         }
         // Ne garder que les comptes nommes canoniques (`*:account:*`) s'ils existent
         if !sub_id.contains(":account:") {
@@ -1127,7 +1151,11 @@ fn compute_quota_burn_rows(
                     while j + 1 < pts.len() {
                         let (tn, rn) = pts[j + 1];
                         let (tp, _) = pts[j];
-                        let expected = if (j + 1 - i) % 2 == 0 { r0 } else { r1 };
+                        let expected = if (j + 1 - i).is_multiple_of(2) {
+                            r0
+                        } else {
+                            r1
+                        };
                         if (tn - tp) <= 600 && (rn - expected).abs() <= 1.0 {
                             j += 1;
                         } else {
@@ -1218,7 +1246,8 @@ pub fn compute_efficiency_report(
     let window_days = filter.window_days.clamp(1, 365);
     let step = EfficiencyStep::from_opt(filter.step.as_deref(), window_days);
     // Borne de lisibilite pour le pas horaire sur tres longue fenetre (<= 14 jours = 336 barres)
-    let (effective_window_days, step_capped_note) = if step == EfficiencyStep::Hour && window_days > 14
+    let (effective_window_days, step_capped_note) = if step == EfficiencyStep::Hour
+        && window_days > 14
     {
         (
             14,
@@ -1262,20 +1291,20 @@ pub fn compute_efficiency_report(
     let filtered: Vec<&TaskRow> = all_tasks
         .iter()
         .filter(|t| {
-            if let Some(m) = f_machine.as_deref() {
-                if t.machine.to_ascii_lowercase() != m {
-                    return false;
-                }
+            if let Some(m) = f_machine.as_deref()
+                && t.machine.to_ascii_lowercase() != m
+            {
+                return false;
             }
-            if let Some(p) = f_provider.as_deref() {
-                if t.engine.to_ascii_lowercase() != p {
-                    return false;
-                }
+            if let Some(p) = f_provider.as_deref()
+                && t.engine.to_ascii_lowercase() != p
+            {
+                return false;
             }
-            if let Some(pr) = f_project.as_deref() {
-                if t.project.to_ascii_lowercase() != pr {
-                    return false;
-                }
+            if let Some(pr) = f_project.as_deref()
+                && t.project.to_ascii_lowercase() != pr
+            {
+                return false;
             }
             true
         })
@@ -1300,52 +1329,48 @@ pub fn compute_efficiency_report(
     };
 
     // Injecter les deploiements de builds (bridget_build_history)
-    if let Some(c) = conn.as_ref() {
-        if let Ok(mut stmt) = c.prepare(
+    if let Some(c) = conn.as_ref()
+        && let Ok(mut stmt) = c.prepare(
             "SELECT build_id, package_version, first_seen_at
              FROM bridget_build_history
              WHERE first_seen_at >= ?1 AND first_seen_at <= ?2
              ORDER BY first_seen_at ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map([start_ts, now], |r| {
-                Ok(BuildDeployMarker {
-                    build_id: sql_text(r, 0),
-                    package_version: sql_text(r, 1),
-                    first_seen_at: r.get::<_, i64>(2).unwrap_or(0),
-                })
-            }) {
-                for m in rows.flatten() {
-                    if let Some(idx) = find_bucket_idx(&series, m.first_seen_at) {
-                        if !series[idx]
-                            .builds_deployed
-                            .iter()
-                            .any(|x| x.build_id == m.build_id)
-                        {
-                            series[idx].builds_deployed.push(m);
-                        }
-                    }
-                }
+        )
+        && let Ok(rows) = stmt.query_map([start_ts, now], |r| {
+            Ok(BuildDeployMarker {
+                build_id: sql_text(r, 0),
+                package_version: sql_text(r, 1),
+                first_seen_at: r.get::<_, i64>(2).unwrap_or(0),
+            })
+        })
+    {
+        for m in rows.flatten() {
+            if let Some(idx) = find_bucket_idx(&series, m.first_seen_at)
+                && !series[idx]
+                    .builds_deployed
+                    .iter()
+                    .any(|x| x.build_id == m.build_id)
+            {
+                series[idx].builds_deployed.push(m);
             }
         }
     }
 
     // Injecter les signalements (ledger)
     let mut total_signals: u32 = 0;
-    if let Some(c) = conn.as_ref() {
-        if let Ok(mut stmt) = c.prepare(
-            "SELECT ts, body FROM ledger WHERE ts >= ?1 AND ts <= ?2",
-        ) {
-            if let Ok(rows) = stmt.query_map([start_ts, now], |r| {
-                Ok((r.get::<_, i64>(0).unwrap_or(0), sql_text(r, 1)))
-            }) {
-                for (ts, body) in rows.flatten() {
-                    let low = body.to_ascii_lowercase();
-                    if low.contains("signalement") && (low.contains("bridget") || low.contains("incident")) {
-                        total_signals = total_signals.saturating_add(1);
-                        if let Some(idx) = find_bucket_idx(&series, ts) {
-                            series[idx].signals_count = series[idx].signals_count.saturating_add(1);
-                        }
-                    }
+    if let Some(c) = conn.as_ref()
+        && let Ok(mut stmt) = c.prepare("SELECT ts, body FROM ledger WHERE ts >= ?1 AND ts <= ?2")
+        && let Ok(rows) = stmt.query_map([start_ts, now], |r| {
+            Ok((r.get::<_, i64>(0).unwrap_or(0), sql_text(r, 1)))
+        })
+    {
+        for (ts, body) in rows.flatten() {
+            let low = body.to_ascii_lowercase();
+            if low.contains("signalement") && (low.contains("bridget") || low.contains("incident"))
+            {
+                total_signals = total_signals.saturating_add(1);
+                if let Some(idx) = find_bucket_idx(&series, ts) {
+                    series[idx].signals_count = series[idx].signals_count.saturating_add(1);
                 }
             }
         }
@@ -1354,11 +1379,11 @@ pub fn compute_efficiency_report(
     // Mesure premier coup depuis convergence_metrics_raw
     let mut conv_steps: u32 = 0;
     let mut conv_first_pass: u32 = 0;
-    if let Some(c) = conn.as_ref() {
-        if let Ok(mut stmt) = c.prepare(
+    if let Some(c) = conn.as_ref()
+        && let Ok(mut stmt) = c.prepare(
             "SELECT project, outcome, iterations_used FROM convergence_metrics_raw WHERE finished_at >= ?1",
-        ) {
-            if let Ok(rows) = stmt.query_map([start_ts], |r| {
+        )
+            && let Ok(rows) = stmt.query_map([start_ts], |r| {
                 Ok((
                     sql_text(r, 0),
                     sql_text(r, 1),
@@ -1366,19 +1391,16 @@ pub fn compute_efficiency_report(
                 ))
             }) {
                 for (proj, outcome, iters) in rows.flatten() {
-                    if let Some(pr) = f_project.as_deref() {
-                        if normalize_project_slug(&proj) != pr {
+                    if let Some(pr) = f_project.as_deref()
+                        && normalize_project_slug(&proj) != pr {
                             continue;
                         }
-                    }
                     conv_steps = conv_steps.saturating_add(1);
                     if outcome == "approved" && iters <= 1 {
                         conv_first_pass = conv_first_pass.saturating_add(1);
                     }
                 }
             }
-        }
-    }
 
     // Agregats globaux, par classe, par role et top depensiers S
     let mut ok_tot = 0u32;
@@ -1397,8 +1419,10 @@ pub fn compute_efficiency_report(
     // (tasks, ok, fail, canc, api_usd, wasted_usd, fallback, aar_total)
     let mut cls_agg: BTreeMap<String, (u32, u32, u32, u32, f64, f64, u32, u32)> = BTreeMap::new();
     // (total, s, a, b, c, other, ok, fail, canc, api_usd, fallback, aar_total)
-    let mut role_agg: BTreeMap<String, (u32, u32, u32, u32, u32, u32, u32, u32, u32, f64, u32, u32)> =
-        BTreeMap::new();
+    let mut role_agg: BTreeMap<
+        String,
+        (u32, u32, u32, u32, u32, u32, u32, u32, u32, f64, u32, u32),
+    > = BTreeMap::new();
     // (project, role, model) -> (tasks, ok, term, api_usd)
     let mut s_consumers: BTreeMap<(String, String, String), (u32, u32, u32, f64)> = BTreeMap::new();
     let mut bucket_fail_cats: Vec<HashMap<&'static str, u32>> = vec![HashMap::new(); series.len()];
@@ -1575,7 +1599,11 @@ pub fn compute_efficiency_report(
 
         let cats = &bucket_fail_cats[idx];
         if let Some(&cnt) = cats.get("quota") {
-            let pl = if cnt > 1 { "tâches bloquées" } else { "tâche bloquée" };
+            let pl = if cnt > 1 {
+                "tâches bloquées"
+            } else {
+                "tâche bloquée"
+            };
             push_diag(
                 b,
                 &mut period_diag_map,
@@ -1598,7 +1626,11 @@ pub fn compute_efficiency_report(
             );
         }
         if let Some(&cnt) = cats.get("model") {
-            let pl = if cnt > 1 { "démarrages refusés" } else { "démarrage refusé" };
+            let pl = if cnt > 1 {
+                "démarrages refusés"
+            } else {
+                "démarrage refusé"
+            };
             push_diag(
                 b,
                 &mut period_diag_map,
@@ -1622,7 +1654,11 @@ pub fn compute_efficiency_report(
             );
         }
         if let Some(&cnt) = cats.get("worker") {
-            let pl = if cnt > 1 { "tâches touchées" } else { "tâche touchée" };
+            let pl = if cnt > 1 {
+                "tâches touchées"
+            } else {
+                "tâche touchée"
+            };
             push_diag(
                 b,
                 &mut period_diag_map,
@@ -1634,7 +1670,11 @@ pub fn compute_efficiency_report(
             );
         }
         if let Some(&cnt) = cats.get("timeout") {
-            let pl = if cnt > 1 { "tâches coupées" } else { "tâche coupée" };
+            let pl = if cnt > 1 {
+                "tâches coupées"
+            } else {
+                "tâche coupée"
+            };
             push_diag(
                 b,
                 &mut period_diag_map,
@@ -1690,7 +1730,10 @@ pub fn compute_efficiency_report(
                 "warn",
                 "Replis routeur élevés",
                 b.fallback_count,
-                format!("{} bascules en repli routeur ({pct} % du créneau)", b.fallback_count),
+                format!(
+                    "{} bascules en repli routeur ({pct} % du créneau)",
+                    b.fallback_count
+                ),
             );
         }
     }
@@ -1724,7 +1767,9 @@ pub fn compute_efficiency_report(
     let throughput_per_step = round1(f64::from(total_tasks) / elapsed_steps);
 
     let first_pass_pct = if conv_steps > 0 {
-        Some(round1(100.0 * f64::from(conv_first_pass) / f64::from(conv_steps)))
+        Some(round1(
+            100.0 * f64::from(conv_first_pass) / f64::from(conv_steps),
+        ))
     } else {
         None
     };
@@ -1735,7 +1780,10 @@ pub fn compute_efficiency_report(
         None
     };
 
-    let s_stats = cls_agg.get("S").copied().unwrap_or((0, 0, 0, 0, 0.0, 0.0, 0, 0));
+    let s_stats = cls_agg
+        .get("S")
+        .copied()
+        .unwrap_or((0, 0, 0, 0, 0.0, 0.0, 0, 0));
     let class_s_task_pct = if total_tasks > 0 {
         round1(100.0 * f64::from(s_stats.0) / f64::from(total_tasks))
     } else {
@@ -1829,7 +1877,13 @@ pub fn compute_efficiency_report(
 
     // Matrice role x classe
     let mut role_class_matrix = Vec::new();
-    for role in ["produce", "verify", "pre_verify", "standalone", "graphe_autre"] {
+    for role in [
+        "produce",
+        "verify",
+        "pre_verify",
+        "standalone",
+        "graphe_autre",
+    ] {
         let Some(&(tot, cs, ca, cb, cc, co, ok, fail, canc, usd, fb, atot)) = role_agg.get(role)
         else {
             continue;
@@ -1866,23 +1920,25 @@ pub fn compute_efficiency_report(
     // Top depensiers S
     let mut top_s_consumers: Vec<TopSConsumer> = s_consumers
         .into_iter()
-        .map(|((proj, role, model), (tasks, ok, term, usd))| TopSConsumer {
-            project: proj,
-            role,
-            model,
-            tasks,
-            yield_pct: if term > 0 {
-                Some(round1(100.0 * f64::from(ok) / f64::from(term)))
-            } else {
-                None
+        .map(
+            |((proj, role, model), (tasks, ok, term, usd))| TopSConsumer {
+                project: proj,
+                role,
+                model,
+                tasks,
+                yield_pct: if term > 0 {
+                    Some(round1(100.0 * f64::from(ok) / f64::from(term)))
+                } else {
+                    None
+                },
+                api_usd: round2(usd),
+                share_of_s_cost_pct: if s_stats.4 > 0.0 {
+                    round1(100.0 * usd / s_stats.4)
+                } else {
+                    0.0
+                },
             },
-            api_usd: round2(usd),
-            share_of_s_cost_pct: if s_stats.4 > 0.0 {
-                round1(100.0 * usd / s_stats.4)
-            } else {
-                0.0
-            },
-        })
+        )
         .collect();
     top_s_consumers.sort_by(|a, b| {
         b.api_usd
@@ -1898,9 +1954,11 @@ pub fn compute_efficiency_report(
 
     // Alertes de derive deterministes (0 jeton)
     let mut drift_alerts = Vec::new();
-    if let Some(prod) = role_class_matrix.iter().find(|r| r.role == "produce") {
-        if prod.total >= 5 && prod.s_share_pct >= 35.0 {
-            drift_alerts.push(DriftAlert {
+    if let Some(prod) = role_class_matrix.iter().find(|r| r.role == "produce")
+        && prod.total >= 5
+        && prod.s_share_pct >= 35.0
+    {
+        drift_alerts.push(DriftAlert {
                 code: "produce_class_s_overuse".into(),
                 severity: "warn".into(),
                 title: format!(
@@ -1913,11 +1971,12 @@ pub fn compute_efficiency_report(
                 ),
                 action_hint: "Tester l'impact dans le simulateur ci-dessous ou appliquer via Paramètres > Introspection 24 h.".into(),
             });
-        }
     }
-    if let Some(fb) = fallback_pct {
-        if aar_tot >= 10 && fb >= 30.0 {
-            drift_alerts.push(DriftAlert {
+    if let Some(fb) = fallback_pct
+        && aar_tot >= 10
+        && fb >= 30.0
+    {
+        drift_alerts.push(DriftAlert {
                 code: "high_fallback_rate".into(),
                 severity: if fb >= 50.0 { "bad".into() } else { "warn".into() },
                 title: format!("Taux de repli (fallback) élevé ({fb:.0} %)"),
@@ -1926,11 +1985,12 @@ pub fn compute_efficiency_report(
                 ),
                 action_hint: "Vérifier les comptes à 0 % dans l'onglet Limites ou passer producer_quota_policy à switch_and_report.".into(),
             });
-        }
     }
-    if let Some(wp) = waste_pct {
-        if total_api_usd >= 20.0 && wp >= 10.0 {
-            drift_alerts.push(DriftAlert {
+    if let Some(wp) = waste_pct
+        && total_api_usd >= 20.0
+        && wp >= 10.0
+    {
+        drift_alerts.push(DriftAlert {
                 code: "high_api_waste".into(),
                 severity: if wp >= 20.0 { "bad".into() } else { "warn".into() },
                 title: format!("Gaspillage notable sur tâches ratées/annulées ({wp:.1} %)"),
@@ -1940,14 +2000,17 @@ pub fn compute_efficiency_report(
                 ),
                 action_hint: "Repérer les créneaux rouges dans la courbe de burn rate pour isoler la cause (quota, timeout ou annulation).".into(),
             });
-        }
     }
     for qb in &quota_burn {
         let is_long_win = qb.window.contains("weekly")
             || qb.window.contains("seven_day")
             || qb.window.contains("10080")
             || qb.window.contains("monthly");
-        if is_long_win && qb.burn_per_hour >= 3.0 && qb.current_remaining_pct > 0.0 && qb.current_remaining_pct <= 60.0 {
+        if is_long_win
+            && qb.burn_per_hour >= 3.0
+            && qb.current_remaining_pct > 0.0
+            && qb.current_remaining_pct <= 60.0
+        {
             drift_alerts.push(DriftAlert {
                 code: format!("fast_quota_burn:{}", qb.sub_id),
                 severity: "warn".into(),
@@ -2039,20 +2102,20 @@ pub fn simulate_policy_on_history(
     let filtered: Vec<&TaskRow> = all_tasks
         .iter()
         .filter(|t| {
-            if let Some(m) = f_machine.as_deref() {
-                if t.machine.to_ascii_lowercase() != m {
-                    return false;
-                }
+            if let Some(m) = f_machine.as_deref()
+                && t.machine.to_ascii_lowercase() != m
+            {
+                return false;
             }
-            if let Some(p) = f_provider.as_deref() {
-                if t.engine.to_ascii_lowercase() != p {
-                    return false;
-                }
+            if let Some(p) = f_provider.as_deref()
+                && t.engine.to_ascii_lowercase() != p
+            {
+                return false;
             }
-            if let Some(pr) = f_project.as_deref() {
-                if t.project.to_ascii_lowercase() != pr {
-                    return false;
-                }
+            if let Some(pr) = f_project.as_deref()
+                && t.project.to_ascii_lowercase() != pr
+            {
+                return false;
             }
             true
         })
@@ -2117,7 +2180,8 @@ pub fn simulate_policy_on_history(
                 let kept_s = 1.0 - shift;
                 let solved_in_a = shift * (1.0 - esc_rate);
                 let escalated_to_s = shift * esc_rate;
-                let cost_factor = kept_s + solved_in_a * a_over_s + escalated_to_s * (a_over_s + 1.0);
+                let cost_factor =
+                    kept_s + solved_in_a * a_over_s + escalated_to_s * (a_over_s + 1.0);
                 simulated_usd += t.api_usd * cost_factor;
                 sim_s_tasks += kept_s + escalated_to_s;
                 migrated_tasks += shift;
@@ -2249,10 +2313,12 @@ pub fn summarize_efficiency_24h(
 }
 
 pub fn default_history_jsonl_path(db_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = db_path.and_then(|d| d.parent()).map(|d| d.join("usage-history.jsonl")) {
-        if p.exists() {
-            return Some(p);
-        }
+    if let Some(p) = db_path
+        .and_then(|d| d.parent())
+        .map(|d| d.join("usage-history.jsonl"))
+        && p.exists()
+    {
+        return Some(p);
     }
     let home = std::env::var("HOME").ok()?;
     let candidate = PathBuf::from(home).join(".cache/bridget-core/usage-history.jsonl");
@@ -2352,10 +2418,70 @@ mod tests {
 
         // 4 taches : 2 produce en S (1 ok, 1 cancelled), 1 verify en A (ok), 1 pre_verify en B (ok)
         let rows = [
-            ("t1", "req:step1:produce", "account-claude-cartae", "claude-opus-5-5", "result_available", "fallback", "parix", "cartae", "g1", "a1", now - 9000, 1000, 50_000, 100_000),
-            ("t2", "req:step2:produce", "account-claude-cartae", "claude-opus-5-5", "cancelled", "fallback", "parix", "cartae", "g1", "a2", now - 8400, 500, 20_000, 50_000),
-            ("t3", "req:step1:verify", "account-claude-ksstore", "claude-sonnet-5-5", "result_available", "automatic", "parix", "ksstore", "g1", "a3", now - 3000, 1000, 20_000, 50_000),
-            ("t4", "req:step1:preverify", "account-cursor-cartae", "composer-2.5", "result_available", "automatic", "parix", "cartae", "g1", "a4", now - 1800, 500, 10_000, 10_000),
+            (
+                "t1",
+                "req:step1:produce",
+                "account-claude-cartae",
+                "claude-opus-5-5",
+                "result_available",
+                "fallback",
+                "parix",
+                "cartae",
+                "g1",
+                "a1",
+                now - 9000,
+                1000,
+                50_000,
+                100_000,
+            ),
+            (
+                "t2",
+                "req:step2:produce",
+                "account-claude-cartae",
+                "claude-opus-5-5",
+                "cancelled",
+                "fallback",
+                "parix",
+                "cartae",
+                "g1",
+                "a2",
+                now - 8400,
+                500,
+                20_000,
+                50_000,
+            ),
+            (
+                "t3",
+                "req:step1:verify",
+                "account-claude-ksstore",
+                "claude-sonnet-5-5",
+                "result_available",
+                "automatic",
+                "parix",
+                "ksstore",
+                "g1",
+                "a3",
+                now - 3000,
+                1000,
+                20_000,
+                50_000,
+            ),
+            (
+                "t4",
+                "req:step1:preverify",
+                "account-cursor-cartae",
+                "composer-2.5",
+                "result_available",
+                "automatic",
+                "parix",
+                "cartae",
+                "g1",
+                "a4",
+                now - 1800,
+                500,
+                10_000,
+                10_000,
+            ),
         ];
         for (tid, rid, can, model, st, mode, proj, mach, gid, aid, ts, inp, out, cr) in rows {
             let payload = json!({
@@ -2467,7 +2593,10 @@ mod tests {
                 .iter()
                 .find(|q| q.sub_id == "antigravity:account:fullflare@gmail.com")
                 .expect("agy row");
-            assert_eq!(agy_q.net_burn_pct, 0.0, "le rebond 32 -> 0 -> 32 doit etre filtre");
+            assert_eq!(
+                agy_q.net_burn_pct, 0.0,
+                "le rebond 32 -> 0 -> 32 doit etre filtre"
+            );
             assert!(agy_q.bounce_filtered >= 1);
         }
 
@@ -2499,14 +2628,54 @@ mod tests {
         let base = 1_796_800_000i64;
         // 4 vrais cycles de reset 5h : 100->20 (80), 100->30 (70), 100->10 (90), 100->40 (60) => total 300 %
         let mut pts = vec![
-            ("codex:account:acct1".into(), "primary/300m".into(), base, 100.0),
-            ("codex:account:acct1".into(), "primary/300m".into(), base + 3600, 20.0),
-            ("codex:account:acct1".into(), "primary/300m".into(), base + 4000, 100.0),
-            ("codex:account:acct1".into(), "primary/300m".into(), base + 7600, 30.0),
-            ("codex:account:acct1".into(), "primary/300m".into(), base + 8000, 100.0),
-            ("codex:account:acct1".into(), "primary/300m".into(), base + 11600, 10.0),
-            ("codex:account:acct1".into(), "primary/300m".into(), base + 12000, 100.0),
-            ("codex:account:acct1".into(), "primary/300m".into(), base + 15600, 40.0),
+            (
+                "codex:account:acct1".into(),
+                "primary/300m".into(),
+                base,
+                100.0,
+            ),
+            (
+                "codex:account:acct1".into(),
+                "primary/300m".into(),
+                base + 3600,
+                20.0,
+            ),
+            (
+                "codex:account:acct1".into(),
+                "primary/300m".into(),
+                base + 4000,
+                100.0,
+            ),
+            (
+                "codex:account:acct1".into(),
+                "primary/300m".into(),
+                base + 7600,
+                30.0,
+            ),
+            (
+                "codex:account:acct1".into(),
+                "primary/300m".into(),
+                base + 8000,
+                100.0,
+            ),
+            (
+                "codex:account:acct1".into(),
+                "primary/300m".into(),
+                base + 11600,
+                10.0,
+            ),
+            (
+                "codex:account:acct1".into(),
+                "primary/300m".into(),
+                base + 12000,
+                100.0,
+            ),
+            (
+                "codex:account:acct1".into(),
+                "primary/300m".into(),
+                base + 15600,
+                40.0,
+            ),
         ];
         // Serie ping-pong 0, 32, 0, 32, 0, 32 toutes les 60 s => burn net = 0 %
         for k in 0..8 {
@@ -2522,7 +2691,11 @@ mod tests {
             .iter()
             .find(|r| r.sub_id == "codex:account:acct1")
             .expect("codex row");
-        assert!((codex.net_burn_pct - 300.0).abs() < 0.2, "got {}", codex.net_burn_pct);
+        assert!(
+            (codex.net_burn_pct - 300.0).abs() < 0.2,
+            "got {}",
+            codex.net_burn_pct
+        );
         assert_eq!(codex.bounce_filtered, 0);
 
         let pp = rows
@@ -2536,27 +2709,45 @@ mod tests {
     #[test]
     fn algorithmic_bucket_diagnostics_classify_quota_acp_timeout_and_worker() {
         assert_eq!(
-            classify_failure_category(&json!({"failure_reason": "{\"code\":\"usage_limit\"}"}), "failed"),
+            classify_failure_category(
+                &json!({"failure_reason": "{\"code\":\"usage_limit\"}"}),
+                "failed"
+            ),
             Some("quota")
         );
         assert_eq!(
-            classify_failure_category(&json!({"error": "acp_permission_denied : MCP Tool"}), "failed"),
+            classify_failure_category(
+                &json!({"error": "acp_permission_denied : MCP Tool"}),
+                "failed"
+            ),
             Some("acp")
         );
         assert_eq!(
-            classify_failure_category(&json!({"failure_reason": "mission_reply_timeout"}), "failed"),
+            classify_failure_category(
+                &json!({"failure_reason": "mission_reply_timeout"}),
+                "failed"
+            ),
             Some("timeout")
         );
         assert_eq!(
-            classify_failure_category(&json!({"failure_reason": "remote_start_failed:remote_parent_proof:WorkerUnavailable"}), "failed"),
+            classify_failure_category(
+                &json!({"failure_reason": "remote_start_failed:remote_parent_proof:WorkerUnavailable"}),
+                "failed"
+            ),
             Some("worker")
         );
         assert_eq!(
-            classify_failure_category(&json!({"failure_reason": "remote_start_failed:model_not_accepted:exit=1"}), "failed"),
+            classify_failure_category(
+                &json!({"failure_reason": "remote_start_failed:model_not_accepted:exit=1"}),
+                "failed"
+            ),
             Some("model")
         );
         assert_eq!(
-            classify_failure_category(&json!({"failure_reason": "usage_limit"}), "result_available"),
+            classify_failure_category(
+                &json!({"failure_reason": "usage_limit"}),
+                "result_available"
+            ),
             None
         );
     }
@@ -2617,14 +2808,30 @@ mod prepared_copy_project_tests {
     #[test]
     fn copie_preparee_ramenee_au_vrai_projet() {
         assert_eq!(
-            prepared_copy_id("/home/moi/.local/share/bridget-projects/auto-54c0/repository/.worktrees/x"),
+            prepared_copy_id(
+                "/home/moi/.local/share/bridget-projects/auto-54c0/repository/.worktrees/x"
+            ),
             Some("auto-54c0")
         );
-        assert_eq!(prepared_copy_id("/Users/moi/Nextcloud/10.Scripts/73.parix"), None);
-        // L'attribution générique « repository » ne nomme jamais le projet.
-        assert_eq!(detect_project("repository", "/Users/moi/Nextcloud/10.Scripts/73.parix", "r"), "parix");
         assert_eq!(
-            detect_project("", "/home/moi/.local/share/bridget-projects/auto-1/repository", "r"),
+            prepared_copy_id("/Users/moi/Nextcloud/10.Scripts/73.parix"),
+            None
+        );
+        // L'attribution générique « repository » ne nomme jamais le projet.
+        assert_eq!(
+            detect_project(
+                "repository",
+                "/Users/moi/Nextcloud/10.Scripts/73.parix",
+                "r"
+            ),
+            "parix"
+        );
+        assert_eq!(
+            detect_project(
+                "",
+                "/home/moi/.local/share/bridget-projects/auto-1/repository",
+                "r"
+            ),
             "autre"
         );
         assert_eq!(detect_project("73.parix", "", "r"), "parix");

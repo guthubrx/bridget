@@ -932,8 +932,11 @@ pub(crate) fn switch_fleet_connections_in_registry(
     let mut next: Value =
         serde_json::from_str(&original).map_err(|_| "account_registry_invalid".to_string())?;
     let eng_norm = engine.trim().to_ascii_lowercase();
-    let machine_filter: std::collections::BTreeSet<String> =
-        machines.iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+    let machine_filter: std::collections::BTreeSet<String> = machines
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
     let target_set: std::collections::BTreeSet<String> = target_connection_ids
         .iter()
         .map(|s| s.trim().to_string())
@@ -965,7 +968,9 @@ pub(crate) fn switch_fleet_connections_in_registry(
         if !machine_filter.is_empty() && !machine_filter.contains(r_mach) {
             continue;
         }
-        let entry = machine_has_target.entry(r_mach.to_string()).or_insert(false);
+        let entry = machine_has_target
+            .entry(r_mach.to_string())
+            .or_insert(false);
         if target_set.contains(r_cid) {
             *entry = true;
         }
@@ -1098,10 +1103,10 @@ pub(crate) fn local_worker_registry_path(machine_id: &str) -> std::result::Resul
             let Some((owner, command)) = line.trim_start().split_once(char::is_whitespace) else {
                 continue;
             };
-            if owner.parse::<u32>().ok() == Some(uid) {
-                if let Some(path) = worker_registry_from_tokens(command, machine_id) {
-                    return Ok(path);
-                }
+            if owner.parse::<u32>().ok() == Some(uid)
+                && let Some(path) = worker_registry_from_tokens(command, machine_id)
+            {
+                return Ok(path);
             }
         }
     }
@@ -1111,10 +1116,10 @@ pub(crate) fn local_worker_registry_path(machine_id: &str) -> std::result::Resul
             format!("{home}/Library/LaunchAgents/com.bridget.worker.{machine_id}.plist"),
             format!("{home}/.config/systemd/user/bridget-worker-{machine_id}.service"),
         ] {
-            if let Ok(text) = fs::read_to_string(&unit) {
-                if let Some(path) = worker_registry_from_tokens(&text, machine_id) {
-                    return Ok(path);
-                }
+            if let Ok(text) = fs::read_to_string(&unit)
+                && let Some(path) = worker_registry_from_tokens(&text, machine_id)
+            {
+                return Ok(path);
             }
         }
     }
@@ -1245,7 +1250,8 @@ pub(crate) fn prepare_fleet_slot_in_registry(
         .ok_or_else(|| "account_registry_invalid".to_string())?
         .insert(
             connection_id.clone(),
-            serde_json::to_value(&definition).map_err(|_| "account_registry_invalid".to_string())?,
+            serde_json::to_value(&definition)
+                .map_err(|_| "account_registry_invalid".to_string())?,
         );
     next["routing_policy"]["connections"]
         .as_array_mut()
@@ -1298,8 +1304,8 @@ pub(crate) fn prepare_fleet_slot_in_registry(
 
 fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, String> {
     let sub = args.first().map(String::as_str).unwrap_or("");
-    let mut registry_path = crate::registry::config_path()
-        .map_err(|_| "account_registry_unsafe".to_string())?;
+    let mut registry_path =
+        crate::registry::config_path().map_err(|_| "account_registry_unsafe".to_string())?;
     let mut arb_path: Option<PathBuf> = None;
     let mut engine = String::new();
     let mut machines: Vec<String> = Vec::new();
@@ -1407,7 +1413,11 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                         cancelled = match val.trim() {
                             "true" | "yes" | "1" => Some(true),
                             "false" | "no" | "0" => Some(false),
-                            other => return Err(format!("--cancelled attend true ou false, reçu {other:?}")),
+                            other => {
+                                return Err(format!(
+                                    "--cancelled attend true ou false, reçu {other:?}"
+                                ));
+                            }
                         };
                     }
                     "--email" => email = val,
@@ -1535,10 +1545,7 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let stats = crate::account_yield::collect_model_empirical_stats(
-                &db_path,
-                &file,
-                &declared,
-                now,
+                &db_path, &file, &declared, now,
             );
             serde_json::to_value(stats).map_err(|e| e.to_string())
         }

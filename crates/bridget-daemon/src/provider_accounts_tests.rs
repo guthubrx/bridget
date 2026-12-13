@@ -505,7 +505,13 @@ fn spec321_prepare_fleet_slot_and_switch_scoped_machines() {
         }
     });
     let reg_path = f.path();
-    write_new(&reg_path, serde_json::to_string_pretty(&registry_json).unwrap().as_bytes()).unwrap();
+    write_new(
+        &reg_path,
+        serde_json::to_string_pretty(&registry_json)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
 
     // 1. Préparer un 2e compte sur cartae uniquement.
     let slot_res = prepare_fleet_slot_in_registry(
@@ -520,8 +526,14 @@ fn spec321_prepare_fleet_slot_and_switch_scoped_machines() {
     assert_eq!(slot_res["connection_id"], "account-agy-b-cartae");
     let raw_after = fs::read_to_string(&reg_path).unwrap();
     let val_after: Value = serde_json::from_str(&raw_after).unwrap();
-    let allowed = val_after["machines"]["cartae"]["allowed_agent_types"].as_array().unwrap();
-    assert!(allowed.iter().any(|v| v.as_str() == Some("account-agy-b-cartae")));
+    let allowed = val_after["machines"]["cartae"]["allowed_agent_types"]
+        .as_array()
+        .unwrap();
+    assert!(
+        allowed
+            .iter()
+            .any(|v| v.as_str() == Some("account-agy-b-cartae"))
+    );
 
     // 2. Switch manuel vers compte B sur cartae + monordinateur :
     // cartae bascule vers account-agy-b-cartae ; monordinateur (qui n'a pas le compte B) reste protégé et listé dans skipped_machines.
@@ -560,7 +572,9 @@ fn worker_registry_from_tokens_lit_le_registre_reel_de_chaque_worker() {
     let plist = "<array>\n\t\t<string>/Users/moi/.local/bin/bridget</string>\n\t\t<string>worker</string>\n\t\t<string>--machine-id</string>\n\t\t<string>monordinateur</string>\n\t\t<string>--registry-file</string>\n\t\t<string>/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json</string>\n</array>";
     assert_eq!(
         worker_registry_from_tokens(plist, "monordinateur"),
-        Some(PathBuf::from("/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json"))
+        Some(PathBuf::from(
+            "/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json"
+        ))
     );
     let unit = "[Service]\nExecStart=/home/moi/.local/bin/bridget worker --machine-id cartae --registry-file /home/moi/.config/bridget/agents.json\n";
     assert_eq!(
@@ -568,11 +582,17 @@ fn worker_registry_from_tokens_lit_le_registre_reel_de_chaque_worker() {
         Some(PathBuf::from("/home/moi/.config/bridget/agents.json"))
     );
     assert_eq!(
-        worker_registry_from_tokens("bridget worker --machine-id cartae --registry-file relatif.json", "cartae"),
+        worker_registry_from_tokens(
+            "bridget worker --machine-id cartae --registry-file relatif.json",
+            "cartae"
+        ),
         None
     );
     assert_eq!(
-        worker_registry_from_tokens("bridget mcp --machine-id cartae --registry-file /x.json", "cartae"),
+        worker_registry_from_tokens(
+            "bridget mcp --machine-id cartae --registry-file /x.json",
+            "cartae"
+        ),
         None
     );
 }

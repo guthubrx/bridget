@@ -82,7 +82,10 @@ fn native148_mission_context_is_retained_until_success_and_preserves_envelope() 
     let body = projected["body"].as_str().unwrap();
     assert!(body.starts_with("carte durable\n\nRègles communes"));
     assert!(body.contains("\n\nMission Bridget :\nmission originale\n\n"));
-    assert!(super::MISSION_COMMON_RULES.len() < 1024, "socle borné sous 1 Kio");
+    assert!(
+        super::MISSION_COMMON_RULES.len() < 1024,
+        "socle borné sous 1 Kio"
+    );
     assert!(!super::MISSION_COMMON_RULES.contains(['\u{2014}', '\u{2013}']));
     // Dépôt préparé sur une autre machine : origin/* figées, jamais fusionnées.
     let note = super::prepared_repository_note(std::path::Path::new(
@@ -90,7 +93,10 @@ fn native148_mission_context_is_retained_until_success_and_preserves_envelope() 
     ));
     assert!(note.contains("origin/main") && note.contains("git_join"));
     assert!(!note.contains(['\u{2014}', '\u{2013}']));
-    assert_eq!(super::prepared_repository_note(std::path::Path::new("/Users/moi/projet")), "");
+    assert_eq!(
+        super::prepared_repository_note(std::path::Path::new("/Users/moi/projet")),
+        ""
+    );
     assert_eq!(
         super::prepared_repository_note(std::path::Path::new(
             "/home/moi/.local/share/bridget-projects/auto-x/.bridget-commit-views/v"
@@ -765,27 +771,43 @@ fn commit_view_brief_refs_materializes_local_files_readonly_and_blocks_sensitive
     let rendered = crate::handoff::validate_and_render(&brief).unwrap();
     let body = format!("{}\n\n--- Consigne ---\nRelire objet-r2.", rendered.body);
 
-    let note = super::materialize_commit_view_brief_refs(&view_dir, &["monordinateur".into()], &body)
-        .expect("la note de références doit être produite dans commit_view");
+    let note =
+        super::materialize_commit_view_brief_refs(&view_dir, &["monordinateur".into()], &body)
+            .expect("la note de références doit être produite dans commit_view");
     let copied = view_dir.join(".bridget-brief-refs/01-objet-r2.md");
-    assert!(copied.is_file(), "le document régulier local doit être copié");
+    assert!(
+        copied.is_file(),
+        "le document régulier local doit être copié"
+    );
     assert_eq!(
         fs::read_to_string(&copied).unwrap(),
         "# Arbitrages Ronde 2\nContenu vérifié.\n"
     );
-    assert_eq!(fs::metadata(&copied).unwrap().permissions().mode() & 0o777, 0o400);
-    assert!(note.contains(".bridget-brief-refs/01-objet-r2.md"), "{note}");
+    assert_eq!(
+        fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert!(
+        note.contains(".bridget-brief-refs/01-objet-r2.md"),
+        "{note}"
+    );
     assert!(note.contains("secret-env"), "{note}");
     assert!(note.contains("garde de sécurité"), "{note}");
     assert!(note.contains("symlink-doc"), "{note}");
     assert!(note.contains("autre-serveur"), "{note}");
-    assert!(note.contains("machine d'exécution `monordinateur`"), "{note}");
+    assert!(
+        note.contains("machine d'exécution `monordinateur`"),
+        "{note}"
+    );
     assert!(note.contains("machine_id=\"autre-serveur\""), "{note}");
 
     // Hors commit_view (absence de `.bridget-commit-view.json`), aucune copie n'a lieu.
     let non_view = root.join("non-view");
     fs::create_dir_all(&non_view).unwrap();
-    assert!(super::materialize_commit_view_brief_refs(&non_view, &["monordinateur".into()], &body).is_none());
+    assert!(
+        super::materialize_commit_view_brief_refs(&non_view, &["monordinateur".into()], &body)
+            .is_none()
+    );
     assert!(!non_view.join(".bridget-brief-refs").exists());
 
     fs::remove_dir_all(root).unwrap();

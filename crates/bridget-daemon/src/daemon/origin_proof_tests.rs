@@ -895,7 +895,8 @@ fn mobile177_origin_live_two_hosts_no_task_or_provider_launch() {
 }
 
 #[test]
-fn spec606_hot_reload_grace_authority_allows_reconnected_t3_until_binding_returns_and_stays_fail_closed() {
+fn spec606_hot_reload_grace_authority_allows_reconnected_t3_until_binding_returns_and_stays_fail_closed()
+ {
     let (shared, root, _identity) = fixture();
     let thread = "thread-606-grace";
     let owner = crate::t3code::stable_uuid(thread);
@@ -916,9 +917,7 @@ fn spec606_hot_reload_grace_authority_allows_reconnected_t3_until_binding_return
             HotReloadGraceSession {
                 agent_id: owner.clone(),
                 instance_id: instance.clone(),
-                credential: bridget_transport::protocol::IdentityCredential::new(
-                    "a".repeat(64),
-                ),
+                credential: bridget_transport::protocol::IdentityCredential::new("a".repeat(64)),
                 host: Some("origin177".into()),
                 t3_thread_binding: Some(thread.into()),
                 communication_project: Some(project.clone()),

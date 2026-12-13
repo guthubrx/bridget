@@ -1458,7 +1458,9 @@ fn codex_structured_model_not_found_reaches_real_transport_and_journal() {
     transport
         .activate_journal(&root, "codex-native", None)
         .unwrap();
-    transport.deliver(&message("model-not-found-structured")).unwrap();
+    transport
+        .deliver(&message("model-not-found-structured"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut finished = false;
     while Instant::now() < deadline && !finished {
@@ -1841,7 +1843,9 @@ fn refus_cancel_d_une_autorisation_nomme_la_cause_du_tour_arrete() {
         false,
     )
     .expect("session native");
-    transport.activate_journal(&root, "codex-native", None).unwrap();
+    transport
+        .activate_journal(&root, "codex-native", None)
+        .unwrap();
     transport
         .deliver(&message("cancel-only"))
         .expect("livraison");
@@ -1858,12 +1862,25 @@ fn refus_cancel_d_une_autorisation_nomme_la_cause_du_tour_arrete() {
         thread::sleep(Duration::from_millis(10));
     }
     transport.stop();
-    let path = fs::read_dir(root.join("codex-native")).unwrap().next().unwrap().unwrap().path();
+    let path = fs::read_dir(root.join("codex-native"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     let events = crate::journal::valid_events(&path);
-    let approval = events.iter().find(|e| e["payload"]["kind"] == "approval").unwrap();
-    let refusal = events.iter().find(|e| e["event"] == "permission" && e["payload"]["decision"] == "cancel").unwrap();
+    let approval = events
+        .iter()
+        .find(|e| e["payload"]["kind"] == "approval")
+        .unwrap();
+    let refusal = events
+        .iter()
+        .find(|e| e["event"] == "permission" && e["payload"]["decision"] == "cancel")
+        .unwrap();
     assert_eq!(approval["payload"]["text"], "rm -rf /tmp/essai");
-    let reference = approval["payload"]["approval_ref"].as_str().expect("repère après arrêt");
+    let reference = approval["payload"]["approval_ref"]
+        .as_str()
+        .expect("repère après arrêt");
     assert!(!reference.is_empty());
     assert_eq!(refusal["payload"]["approval_ref"], reference);
     let trace = fs::read_to_string(&trace).expect("trace");

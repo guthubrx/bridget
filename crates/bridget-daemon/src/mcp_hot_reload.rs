@@ -422,9 +422,7 @@ fn resolve_watch_target(inputs: &WatchEnvInputs) -> Option<ResolvedWatch> {
                 watch_link: abs_t3,
             });
         }
-        if root_of(&abs_t3).is_none() {
-            return None;
-        }
+        root_of(&abs_t3)?;
     }
 
     // Cas A : invoqué directement via un lien symbolique (ex. ~/.local/bin/bridget).

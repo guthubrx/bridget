@@ -143,9 +143,8 @@ pub(crate) fn sync(
         // Sortir un fil T3 de « settled » (y compris lorsque T3 efface
         // `settledOverride` à `null` lors d'une reprise utilisateur) réveille
         // automatiquement sa fiche Bridget synchronisée.
-        let left_settled = dormant
-            && last_state.as_deref() == Some("settled")
-            && o.explicit_state.is_none();
+        let left_settled =
+            dormant && last_state.as_deref() == Some("settled") && o.explicit_state.is_none();
         if synchronize
             && !pending(&tx, &agent).map_err(|_| "storage_unavailable")?
             && ((o.explicit_state != last_state

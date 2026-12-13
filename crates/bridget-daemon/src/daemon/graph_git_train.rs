@@ -28,11 +28,7 @@ fn sanitize_ref_component(raw: &str) -> String {
             out.push('_');
         }
     }
-    if out.is_empty() {
-        "step".into()
-    } else {
-        out
-    }
+    if out.is_empty() { "step".into() } else { out }
 }
 
 pub(crate) fn is_sha40(raw: &str) -> bool {
@@ -45,7 +41,12 @@ fn resolve_git_common_dir(repo_cwd: &Path) -> Result<PathBuf, String> {
         .arg(repo_cwd)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .output()
-        .map_err(|e| format!("git rev-parse impossible dans '{}' : {e}", repo_cwd.display()))?;
+        .map_err(|e| {
+            format!(
+                "git rev-parse impossible dans '{}' : {e}",
+                repo_cwd.display()
+            )
+        })?;
     if out.status.success() {
         let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !p.is_empty() {
@@ -66,11 +67,7 @@ fn resolve_git_common_dir(repo_cwd: &Path) -> Result<PathBuf, String> {
     }
     let rel = String::from_utf8_lossy(&fallback.stdout).trim().to_string();
     let p = PathBuf::from(&rel);
-    Ok(if p.is_absolute() {
-        p
-    } else {
-        repo_cwd.join(p)
-    })
+    Ok(if p.is_absolute() { p } else { repo_cwd.join(p) })
 }
 
 fn repo_has_git_identity(repo_cwd: &Path) -> bool {
@@ -91,9 +88,12 @@ fn repo_has_git_identity(repo_cwd: &Path) -> bool {
 
 fn git_cmd_no_hooks(dir: &Path, needs_fallback_identity: bool) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"]);
+    cmd.arg("-C").arg(dir).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "commit.gpgsign=false",
+    ]);
     if needs_fallback_identity {
         cmd.args(["-c", "user.name=Developer", "-c", "user.email=dev@local"]);
     }
@@ -106,7 +106,12 @@ struct TempWorktreeGuard {
 }
 
 impl TempWorktreeGuard {
-    fn create(repo_cwd: &Path, parent_dir: &Path, prefix: &str, commit: &str) -> Result<Self, String> {
+    fn create(
+        repo_cwd: &Path,
+        parent_dir: &Path,
+        prefix: &str,
+        commit: &str,
+    ) -> Result<Self, String> {
         fs::create_dir_all(parent_dir)
             .map_err(|e| format!("creation dossier temporaire worktree impossible : {e}"))?;
         let wt_dir = parent_dir.join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
@@ -166,7 +171,12 @@ impl AdvisoryFlockGuard {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(lock_path)
-            .map_err(|e| format!("ouverture verrou '{}' impossible : {e}", lock_path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "ouverture verrou '{}' impossible : {e}",
+                    lock_path.display()
+                )
+            })?;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             // SAFETY: `file` est un descripteur ouvert et vivant ; `LOCK_EX | LOCK_NB`
@@ -218,7 +228,9 @@ fn read_unmerged_files_z(wt_dir: &Path) -> Vec<String> {
 
 fn verify_commit_exists_locally(repo_cwd: &Path, sha: &str) -> Result<(), String> {
     if !is_sha40(sha) {
-        return Err(format!("git_join_invalid_sha: '{sha}' n'est pas un SHA-1 Git de 40 caracteres"));
+        return Err(format!(
+            "git_join_invalid_sha: '{sha}' n'est pas un SHA-1 Git de 40 caracteres"
+        ));
     }
     let spec = format!("{sha}^{{commit}}");
     let ok = Command::new("git")
@@ -332,9 +344,15 @@ pub(crate) fn fetch_missing_remote_commits(
                     use std::io::Read;
                     let _ = stderr.read_to_string(&mut detail);
                 }
-                let first = detail.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                let first = detail
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
                 let first: String = first.chars().take(200).collect();
-                failures.push(format!("{sha} sur {machine} : git fetch a échoué ({status}) {first}"));
+                failures.push(format!(
+                    "{sha} sur {machine} : git fetch a échoué ({status}) {first}"
+                ));
             }
             None => failures.push(format!(
                 "{sha} sur {machine} : git fetch interrompu après {} s",
@@ -515,7 +533,12 @@ pub(crate) fn execute_gate_on_joined_commit(
             };
         }
     };
-    crate::deterministic_gate::execute_gate_in_dir(&guard.wt_dir, expected_commit, argv, timeout_secs)
+    crate::deterministic_gate::execute_gate_in_dir(
+        &guard.wt_dir,
+        expected_commit,
+        argv,
+        timeout_secs,
+    )
 }
 
 /// Collecte bornee en memoire (`max_bytes`) et en duree (`timeout_secs`) de `git diff`
@@ -965,42 +988,52 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir_all(&dir).unwrap();
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["init", "-b", "main"])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["config", "user.name", "Test Owner"])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["config", "user.email", "owner@example.test"])
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["init", "-b", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["config", "user.name", "Test Owner"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["config", "user.email", "owner@example.test"])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(dir.join("README.md"), "# Base\n").unwrap();
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["add", "README.md"])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["commit", "-m", "chore(init): Base repository"])
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["add", "README.md"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["commit", "-m", "chore(init): Base repository"])
+                .status()
+                .unwrap()
+                .success()
+        );
         let sha = String::from_utf8_lossy(
             &Command::new("git")
                 .arg("-C")
@@ -1031,65 +1064,116 @@ mod tests {
         let (worker, _) = init_temp_repo("worker-src");
         let (local, _) = init_temp_repo("master-dst");
         fs::write(worker.join("item.txt"), "élément\n").unwrap();
-        for args in [vec!["add", "item.txt"], vec!["commit", "-m", "feat(map): item"]] {
-            assert!(Command::new("git").arg("-C").arg(&worker).args(&args).status().unwrap().success());
+        for args in [
+            vec!["add", "item.txt"],
+            vec!["commit", "-m", "feat(map): item"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&worker)
+                    .args(&args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let sha = String::from_utf8_lossy(
-            &Command::new("git").arg("-C").arg(&worker).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+            &Command::new("git")
+                .arg("-C")
+                .arg(&worker)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .trim()
         .to_string();
         // Le commit cesse d'être la pointe de sa branche (cas d'une mission ksstore) :
         // il reste atteignable mais n'est plus annoncé par le serveur Git.
         fs::write(worker.join("suite.txt"), "suite\n").unwrap();
-        for args in [vec!["add", "suite.txt"], vec!["commit", "-m", "feat(map): suite"]] {
-            assert!(Command::new("git").arg("-C").arg(&worker).args(&args).status().unwrap().success());
+        for args in [
+            vec!["add", "suite.txt"],
+            vec!["commit", "-m", "feat(map): suite"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&worker)
+                    .args(&args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         assert!(verify_commit_exists_locally(&local, &sha).is_err());
-        let sources = vec![(sha.clone(), "maitre".to_string(), worker.display().to_string())];
+        let sources = vec![(
+            sha.clone(),
+            "maitre".to_string(),
+            worker.display().to_string(),
+        )];
         // Machine source = maître : récupération par chemin local, sans SSH.
         assert!(fetch_missing_remote_commits(&local, "maitre", &sources).is_empty());
         assert!(verify_commit_exists_locally(&local, &sha).is_ok());
         // Déjà présent : aucun nouvel essai ; alias invalide : échec explicite, jamais d'option.
         assert!(fetch_missing_remote_commits(&local, "maitre", &sources).is_empty());
-        let bad = vec![("a".repeat(40), "-oProxyCommand=x".to_string(), "/tmp".to_string())];
-        assert_eq!(fetch_missing_remote_commits(&local, "maitre", &bad).len(), 1);
+        let bad = vec![(
+            "a".repeat(40),
+            "-oProxyCommand=x".to_string(),
+            "/tmp".to_string(),
+        )];
+        assert_eq!(
+            fetch_missing_remote_commits(&local, "maitre", &bad).len(),
+            1
+        );
         let _ = fs::remove_dir_all(&worker);
         let _ = fs::remove_dir_all(&local);
     }
 
-    fn make_branch_commit(repo: &Path, base: &str, branch: &str, rel_file: &str, content: &str) -> String {
-        let wt = repo.parent().unwrap().join(format!(
-            "wt-{branch}-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["worktree", "add", "-b", branch])
-            .arg(&wt)
-            .arg(base)
-            .status()
+    fn make_branch_commit(
+        repo: &Path,
+        base: &str,
+        branch: &str,
+        rel_file: &str,
+        content: &str,
+    ) -> String {
+        let wt = repo
+            .parent()
             .unwrap()
-            .success());
+            .join(format!("wt-{branch}-{}", uuid::Uuid::new_v4().simple()));
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["worktree", "add", "-b", branch])
+                .arg(&wt)
+                .arg(base)
+                .status()
+                .unwrap()
+                .success()
+        );
         if let Some(p) = wt.join(rel_file).parent() {
             fs::create_dir_all(p).unwrap();
         }
         fs::write(wt.join(rel_file), content).unwrap();
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(&wt)
-            .args(["add", rel_file])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(&wt)
-            .args(["commit", "-m", &format!("feat({branch}): Add {rel_file}")])
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&wt)
+                .args(["add", rel_file])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&wt)
+                .args(["commit", "-m", &format!("feat({branch}): Add {rel_file}")])
+                .status()
+                .unwrap()
+                .success()
+        );
         let sha = String::from_utf8_lossy(
             &Command::new("git")
                 .arg("-C")
@@ -1114,11 +1198,24 @@ mod tests {
     #[test]
     fn spec326_git_join_merges_disjoint_branches_and_aborts_cleanly_on_conflict() {
         let (repo, base) = init_temp_repo("join");
-        let sha_a = make_branch_commit(&repo, &base, "feat-a", "src/a.rs", "pub fn a() -> i32 { 1 }\n");
-        let sha_b = make_branch_commit(&repo, &base, "feat-b", "src/b.rs", "pub fn b() -> i32 { 2 }\n");
+        let sha_a = make_branch_commit(
+            &repo,
+            &base,
+            "feat-a",
+            "src/a.rs",
+            "pub fn a() -> i32 { 1 }\n",
+        );
+        let sha_b = make_branch_commit(
+            &repo,
+            &base,
+            "feat-b",
+            "src/b.rs",
+            "pub fn b() -> i32 { 2 }\n",
+        );
 
         // 1. Fusion deterministe de 2 branches paralleles disjointes a 0 jeton.
-        let joined = execute_git_join(&repo, "graph-test", "join_ab", &[sha_a.clone(), sha_b]).unwrap();
+        let joined =
+            execute_git_join(&repo, "graph-test", "join_ab", &[sha_a.clone(), sha_b]).unwrap();
         assert!(is_sha40(&joined));
         let tree_files = String::from_utf8_lossy(
             &Command::new("git")
@@ -1134,8 +1231,15 @@ mod tests {
         assert!(tree_files.contains("src/b.rs"));
 
         // 2. Conflit sur le meme fichier -> avortement propre + liste exacte du fichier en conflit.
-        let sha_c = make_branch_commit(&repo, &base, "feat-c", "src/a.rs", "pub fn a() -> i32 { 999 }\n");
-        let err = execute_git_join(&repo, "graph-test", "join_conflict", &[sha_a, sha_c]).unwrap_err();
+        let sha_c = make_branch_commit(
+            &repo,
+            &base,
+            "feat-c",
+            "src/a.rs",
+            "pub fn a() -> i32 { 999 }\n",
+        );
+        let err =
+            execute_git_join(&repo, "graph-test", "join_conflict", &[sha_a, sha_c]).unwrap_err();
         assert!(err.starts_with("git_join_conflict:"), "{err}");
         assert!(err.contains("src/a.rs"), "{err}");
 
@@ -1145,7 +1249,13 @@ mod tests {
     #[test]
     fn spec326_on_approve_land_advances_clean_main_and_preserves_dirty_main_checkout() {
         let (repo, base) = init_temp_repo("land");
-        let sha_ok = make_branch_commit(&repo, &base, "lot-1", "src/lot1.rs", "pub const LOT1: bool = true;\n");
+        let sha_ok = make_branch_commit(
+            &repo,
+            &base,
+            "lot-1",
+            "src/lot1.rs",
+            "pub const LOT1: bool = true;\n",
+        );
         let policy = GraphLandPolicy {
             enabled: true,
             target_branch: "main".into(),
@@ -1176,7 +1286,10 @@ mod tests {
         )
         .trim()
         .to_string();
-        assert_eq!(main_head_still, base, "main sale ne doit jamais avancer sous les pieds de l'utilisateur");
+        assert_eq!(
+            main_head_still, base,
+            "main sale ne doit jamais avancer sous les pieds de l'utilisateur"
+        );
         assert!(repo.join("WIP_USER_NOTE.txt").exists());
         assert!(!repo.join("src/lot1.rs").exists());
 
@@ -1242,12 +1355,7 @@ mod tests {
             &repo,
             "graph-map-join",
             "join_map",
-            &[
-                sha_slot0.clone(),
-                sha_slot1.clone(),
-                sha_slot0,
-                sha_slot1,
-            ],
+            &[sha_slot0.clone(), sha_slot1.clone(), sha_slot0, sha_slot1],
         )
         .expect("git_join sur commits map non adjacents doit reussir");
         assert!(is_sha40(&joined));
@@ -1258,7 +1366,13 @@ mod tests {
             "graph-map-join",
             "join_map",
             &joined,
-            &["git".into(), "ls-files".into(), "--error-unmatch".into(), "src/item0.rs".into(), "src/item1.rs".into()],
+            &[
+                "git".into(),
+                "ls-files".into(),
+                "--error-unmatch".into(),
+                "src/item0.rs".into(),
+                "src/item1.rs".into(),
+            ],
             15,
         );
         assert!(gate_ok.passed, "gate_ok attendue : {gate_ok:?}");
@@ -1269,17 +1383,28 @@ mod tests {
             "graph-map-join",
             "join_map",
             &joined,
-            &["git".into(), "ls-files".into(), "--error-unmatch".into(), "src/missing.rs".into()],
+            &[
+                "git".into(),
+                "ls-files".into(),
+                "--error-unmatch".into(),
+                "src/missing.rs".into(),
+            ],
             15,
         );
         assert!(!gate_fail.passed);
         assert!(gate_fail.unavailable_reason.is_none());
-        assert!(gate_fail.output_excerpt.contains("missing.rs"), "{gate_fail:?}");
+        assert!(
+            gate_fail.output_excerpt.contains("missing.rs"),
+            "{gate_fail:?}"
+        );
 
         let range = format!("{base}..{joined}");
         let stat = bounded_git_diff_on_repo(&repo, &range, true, 4096, 10)
             .expect("diff --stat borne attendu");
-        assert!(stat.contains("item0.rs") && stat.contains("item1.rs"), "{stat}");
+        assert!(
+            stat.contains("item0.rs") && stat.contains("item1.rs"),
+            "{stat}"
+        );
         let patch = bounded_git_diff_on_repo(&repo, &range, false, 512, 10)
             .expect("diff patch borne attendu");
         assert!(patch.len() <= 512, "patch len={}", patch.len());

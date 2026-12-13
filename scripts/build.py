@@ -2135,7 +2135,7 @@ def execute_remote_build(
                     raise RuntimeError(
                         f"SHA-256 après rapatriement incohérent : attendu {expected_bin_sha}, reçu {actual_bin_sha}"
                     )
-                os.chmod(staged_local, 0o755)
+                os.chmod(staged_local, 0o755)  # noqa: S103 - binaire CLI exécutable attendu par l'hôte
                 os.replace(staged_local, dest_path)
             finally:
                 if staged_local.exists():
