@@ -2443,6 +2443,53 @@ pub(crate) fn child_policy_reader_for_catalogue171<'a>(
     child_policy_reader_catalogue_scope171(parent, definition, cwd, source, false, None, catalogue)
 }
 
+/// Cas fermé T3 `full-access` sur Codex : tous les verrous d'exécution et de
+/// permissions (`sandbox_approval`, `rules`, `request_permissions`,
+/// `skill_approval`) sont désactivés (`false` ou absents) avec une sandbox
+/// `dangerFullAccess`, et seul `mcp_elicitations` reste présent pour l'UI du
+/// parent. Un enfant Bridget sans UI d'élicitation MCP (tout formulaire MCP
+/// tiers est refusé) équivaut à `approval_policy = "never"`, ce qui évite le
+/// faux prompt Codex `is_dangerous_command` sans option `decline` sous
+/// `granular` (openai/codex#59120, pingdotgg/t3code#37298).
+fn codex_approval_is_headless_never(parent: &ProviderPermissions, policy: &Value) -> bool {
+    if policy["approval_policy"] == "never" {
+        return true;
+    }
+    if parent.source != "provider_turn"
+        || parent.runtime_mode != "full-access"
+        || parent.provider_policy["sandbox_policy"]["type"] != "dangerFullAccess"
+    {
+        return false;
+    }
+    let Some(granular) = policy
+        .pointer("/approval_policy/granular")
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    granular.get("sandbox_approval") == Some(&Value::Bool(false))
+        && granular.get("rules") == Some(&Value::Bool(false))
+        && granular
+            .get("request_permissions")
+            .is_none_or(|value| value == &Value::Bool(false))
+        && granular
+            .get("skill_approval")
+            .is_none_or(|value| value == &Value::Bool(false))
+        && granular
+            .get("mcp_elicitations")
+            .is_some_and(Value::is_boolean)
+        && granular.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "sandbox_approval"
+                    | "rules"
+                    | "request_permissions"
+                    | "skill_approval"
+                    | "mcp_elicitations"
+            )
+        })
+}
+
 fn child_policy_reader_catalogue_scope171<'a>(
     parent: &'a ProviderPermissions,
     definition: &'a AgentDefinition,
@@ -2475,8 +2522,12 @@ fn child_policy_reader_catalogue_scope171<'a>(
                 {
                     return Err("permission_not_inherited".into());
                 }
-                // La politique réelle est conservée. Le transport refuse toute
-                // extension nécessitant une approbation ; il n'ouvre pas de UI.
+                if codex_approval_is_headless_never(parent, &policy) {
+                    policy["approval_policy"] = json!("never");
+                }
+                // La politique réelle est conservée pour tout mode interactif ou
+                // verrou granulaire actif. Le transport refuse toute extension
+                // nécessitant une approbation ; il n'ouvre pas de UI.
             }
             ("codex_app_server", "claude_stream_json") => {
                 let inherited_readonly = policy["sandbox_policy"]["type"] == "readOnly";
@@ -2490,7 +2541,7 @@ fn child_policy_reader_catalogue_scope171<'a>(
                 if !read && policy["sandbox_policy"]["type"] != "dangerFullAccess" {
                     return Err("provider_confinement_unavailable".into());
                 }
-                if !read && policy["approval_policy"] != "never" {
+                if !read && !codex_approval_is_headless_never(parent, &policy) {
                     return Err("permission_mapping_unavailable".into());
                 }
                 policy = json!({"kind":"claude","permission_mode":if read{"dontAsk"}else{"bypassPermissions"},"tools":{"type":"preset","preset":"claude_code"},"permission_callback":{"kind":"native_wrapper","tool_approval":"allow","plan_exit":"deny"},"settings_sources":"provider_default","launch_context":captured.get_or_insert_with(|| capture_context(definition,cwd,source)).clone()?});
@@ -2688,7 +2739,7 @@ fn child_policy_reader_catalogue_scope171<'a>(
                 if !read && policy["sandbox_policy"]["type"] != "dangerFullAccess" {
                     return Err("provider_confinement_unavailable".into());
                 }
-                if !read && policy["approval_policy"] != "never" {
+                if !read && !codex_approval_is_headless_never(parent, &policy) {
                     return Err("permission_mapping_unavailable".into());
                 }
                 policy = json!({
