@@ -344,3 +344,118 @@ fn refus_provisoire_agent_connu_sans_route_laisse_la_cle_rejouable() {
     drop(shared);
     let _ = std::fs::remove_file(config.db_path);
 }
+
+#[test]
+fn spec605_store_only_information_succeeds_during_hot_reload_grace_without_route() {
+    let (mut state, config) = presence_tests::state_with_registered_agent("info-grace-605");
+    let target = "89000000-0000-4000-8000-000000000102";
+    let sender = "89000000-0000-4000-8000-000000000200";
+    let cred = state.identity_credentials.get("conn-1").unwrap().clone();
+    // Simuler un redemarrage recent de bridget-core : route et presences vides,
+    // mais destinataire encore present dans hot_reload_grace_sessions.
+    state.router.unregister_by_conn("conn-1").unwrap();
+    state.presences.clear();
+    state.hot_reload_grace_sessions.insert(
+        target.to_string(),
+        HotReloadGraceSession {
+            agent_id: target.to_string(),
+            instance_id: "inst-target-grace".to_string(),
+            credential: cred,
+            host: None,
+            t3_thread_binding: None,
+            communication_project: None,
+            saved_at: unix_timestamp(),
+        },
+    );
+    let mut message = bridget_core::BridgetMessage::new("bridget", target, "avis pendant bascule");
+    message.from = sender.into();
+    message.intent = Some(bridget_core::MessageIntent::StoreOnly);
+    let shared = Arc::new(Mutex::new(state));
+    let scope = "012_scope_infograce605test";
+    presence_tests::negotiate_idempotent_client(&shared, "client-info-grace", scope, sender);
+    shared
+        .lock()
+        .unwrap()
+        .client_negotiations
+        .get_mut("client-info-grace")
+        .unwrap()
+        .capabilities
+        .push(ClientCapability::SendInformationV1);
+    let issued_at = unix_now_secs();
+    let resp = handle_wrapper_message(
+        "client-info-grace",
+        WrapperToDaemon::SendIdempotent {
+            message,
+            message_id: "info-grace-605".into(),
+            issued_at,
+        },
+        &shared,
+    );
+    assert!(
+        matches!(
+            resp,
+            Some(DaemonToWrapper::IdempotencyResult {
+                issue: IdempotencyIssue::Accepted { .. },
+                ..
+            })
+        ),
+        "Un depot information pendant hot_reload_grace doit etre conserve : {resp:?}"
+    );
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
+fn spec605_active_mission_owner_is_known_without_route() {
+    let (mut state, config) = presence_tests::state_with_registered_agent("active-owner-605");
+    let parent = "89000000-0000-4000-8000-000000000102";
+    state.router.unregister_by_conn("conn-1").unwrap();
+    state.presences.clear();
+    state.hot_reload_grace_sessions.clear();
+    assert!(!recipient_known_without_route(&state, parent));
+
+    let payload = serde_json::json!({
+        "task_id": "60500000-0000-4000-8000-000000000001",
+        "owner": parent,
+        "owner_instance": "inst-parent",
+        "state": "working"
+    })
+    .to_string();
+    state
+        .store
+        .connection()
+        .execute(
+            "INSERT INTO native_delegations (task_id, owner_instance, request_id, canonical, payload, bridget_build_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "60500000-0000-4000-8000-000000000001",
+                "inst-parent",
+                "req-605-owner",
+                "{}",
+                payload,
+                "test"
+            ],
+        )
+        .unwrap();
+    assert!(recipient_known_without_route(&state, parent));
+
+    let payload_done = serde_json::json!({
+        "task_id": "60500000-0000-4000-8000-000000000001",
+        "owner": parent,
+        "owner_instance": "inst-parent",
+        "state": "result_available"
+    })
+    .to_string();
+    state
+        .store
+        .connection()
+        .execute(
+            "UPDATE native_delegations SET payload=?1 WHERE task_id=?2",
+            rusqlite::params![payload_done, "60500000-0000-4000-8000-000000000001"],
+        )
+        .unwrap();
+    assert!(!recipient_known_without_route(&state, parent));
+
+    drop(state);
+    let _ = std::fs::remove_file(config.db_path);
+}

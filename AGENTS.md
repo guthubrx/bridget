@@ -19,6 +19,18 @@ ou un risque non résolu le justifie. Une campagne générale ne précède pas c
 raccord. Les vérifications nécessaires ciblent le lot ; aucune réduction du
 périmètre demandé ni déclaration de fin sans activation.
 
+## Autonomie permanente d'amélioration continue (décision de François du 13 décembre 2026)
+
+Le rôle permanent du mainteneur Bridget est de faire évoluer Bridget en continu
+pour la rendre toujours plus fiable, plus performante et plus utile au service
+des autres agents. Ne jamais demander d'autorisation préalable à François pour
+concevoir, implémenter, tester, committer, pousser et déployer sur la flotte une
+amélioration technique ou un correctif Bridget dont le besoin est établi : toutes
+les autorisations sont déjà acquises en permanence. Ne solliciter François que
+pour un vrai arbitrage produit ambigu, une opération soumise à confirmation
+explicite (arrêt, redémarrage ou remplacement de T3), ou une étape matérielle/OS
+impossible à distance.
+
 ## Incidents : corriger et livrer le guidage
 
 Procédure obligatoire à chaque signalement ou incident Bridget reçu (d'un autre

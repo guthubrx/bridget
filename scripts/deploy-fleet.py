@@ -244,28 +244,29 @@ class HostRunner:
 
 
 def probe_host(runner: HostRunner) -> dict[str, Any]:
-    probe_script = r"""
+    probe_script = f"""
 set -e
 OS=$(uname -s)
 ARCH=$(uname -m)
 HOME_DIR="$HOME"
+MACHINE_ID={shlex.quote(runner.machine_id)}
 ACTIVE=$(readlink "$HOME/.local/bin/bridget" 2>/dev/null || true)
-if [ -n "$ACTIVE" ] && [ "${ACTIVE#/}" = "$ACTIVE" ]; then
+if [ -n "$ACTIVE" ] && [ "${{ACTIVE#/}}" = "$ACTIVE" ]; then
   ACTIVE=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$HOME/.local/bin/bridget" 2>/dev/null || echo "$ACTIVE")
 fi
 HOST_CFG=""
 if [ -f "$HOME/.cache/bridget-core/update-host.json" ]; then
   HOST_CFG=$(cat "$HOME/.cache/bridget-core/update-host.json")
 fi
-python3 - "$OS" "$ARCH" "$HOME_DIR" "$ACTIVE" "$HOST_CFG" <<'PY'
-import json, os, plistlib, sys
-os_name, arch, home_dir, active, cfg_raw = sys.argv[1:6]
-cfg = {}
+python3 - "$OS" "$ARCH" "$HOME_DIR" "$ACTIVE" "$HOST_CFG" "$MACHINE_ID" <<'PY'
+import hashlib, json, os, plistlib, subprocess, sys
+os_name, arch, home_dir, active, cfg_raw, machine_id = sys.argv[1:7]
+cfg = {{}}
 if cfg_raw.strip():
     try:
         cfg = json.loads(cfg_raw)
     except Exception:
-        cfg = {}
+        cfg = {{}}
 app_build_name = None
 if os_name == "Darwin":
     plist_path = os.path.join(home_dir, "Applications", "Bridget.app", "Contents", "Info.plist")
@@ -283,15 +284,57 @@ if os_name == "Darwin" and app_build_name and (not prev_archive or "/bridget-com
     cand = os.path.join(home_dir, ".local", "lib", "bridget-communication", app_build_name, "bin", "bridget")
     if os.path.isfile(cand) and os.access(cand, os.X_OK):
         prev_archive = cand
-print(json.dumps({
+active_sha = None
+if active and os.path.isfile(active):
+    try:
+        h = hashlib.sha256()
+        with open(active, "rb") as bf:
+            for chunk in iter(lambda: bf.read(1024 * 1024), b""):
+                h.update(chunk)
+        active_sha = h.hexdigest()
+    except Exception:
+        active_sha = None
+raw_services = [s for s in (cfg.get("services") or []) if isinstance(s, str) and "t3" not in s.lower()]
+services_active = False
+if raw_services:
+    if os_name == "Linux":
+        mapped = []
+        for s in raw_services:
+            if s == "core":
+                mapped.append("bridget-core.service")
+            elif s == "worker":
+                mapped.append(f"bridget-worker-{{machine_id}}.service")
+            elif s == "mobile":
+                mapped.append("bridget-mobile.service")
+            else:
+                mapped.append(s if s.endswith(".service") else f"{{s}}.service")
+        ok_all = True
+        for svc in mapped:
+            r = subprocess.run(["systemctl", "--user", "is-active", svc], capture_output=True, text=True)
+            if r.returncode != 0 or r.stdout.strip() != "active":
+                ok_all = False
+                break
+        services_active = ok_all
+    elif os_name == "Darwin":
+        uid = os.getuid()
+        ok_all = True
+        for svc in raw_services:
+            r = subprocess.run(["launchctl", "print", f"gui/{{uid}}/{{svc}}"], capture_output=True, text=True)
+            if r.returncode != 0 or "state = running" not in r.stdout:
+                ok_all = False
+                break
+        services_active = ok_all
+print(json.dumps({{
     "os": os_name,
     "arch": arch,
     "home": home_dir,
     "active_binary": active or None,
+    "active_binary_sha256": active_sha,
+    "services_active": services_active,
     "app_build_name": app_build_name,
     "previous_archive_binary": prev_archive,
     "update_host": cfg,
-}))
+}}))
 PY
 """
     try:
@@ -1099,6 +1142,37 @@ def parse_ssh_map(entries: list[str]) -> dict[str, str]:
     return mapping
 
 
+def host_already_up_to_date(info: dict[str, Any], expected_sha: str, build_name: str) -> bool:
+    if not expected_sha or info.get("active_binary_sha256") != expected_sha:
+        return False
+    if info.get("services_active") is not True:
+        return False
+    if info.get("os") == "Darwin" and info.get("app_build_name") != build_name:
+        return False
+    return True
+
+
+def parse_only_machines(raw_only: list[str], discovered: list[str]) -> set[str] | None:
+    if not raw_only:
+        return None
+    requested: list[str] = []
+    for entry in raw_only:
+        for item in entry.split(","):
+            name = item.strip()
+            if name:
+                requested.append(name)
+    if not requested:
+        return None
+    known = set(discovered)
+    unknown = [m for m in requested if m not in known]
+    if unknown:
+        raise ValueError(
+            f"--only contient des machines inconnues dans agents.json : {', '.join(unknown)} "
+            f"(connues : {', '.join(discovered)})"
+        )
+    return set(requested)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-name", required=True, help="Nom de répertoire de build (ex. 357-fix-r1)")
@@ -1107,6 +1181,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agents-json", type=Path, default=None, help="Fichier agents.json local (sinon lu sur --master)")
     parser.add_argument("--master", default="cartae", help="machine_id du maître (défaut: cartae)")
     parser.add_argument("--canary", default="ksstore", help="machine_id du worker canari (défaut: ksstore)")
+    parser.add_argument("--only", action="append", default=[], help="Limiter le déploiement à une ou plusieurs machines (répétable ou séparées par virgule, ex. --only macbook-m1)")
+    parser.add_argument("--force-restart", action="store_true", help="Redéployer et redémarrer même si le binaire actif a déjà le même SHA-256 et ses services actifs")
     parser.add_argument("--drain-timeout", type=int, default=10, help="Attente maximale (s) du Gate natif updates::prepare avant bascule sur le maître (défaut: 10)")
     parser.add_argument("--allow-active-restart", action="store_true", help="Autoriser la bascule courte du maître (socket activation) même si updates::prepare signale des missions actives ou clôtures en attente")
     parser.add_argument("--local-machine", default=None, help="machine_id exécuté en local sans SSH")
@@ -1143,7 +1219,11 @@ def main(argv: list[str] | None = None) -> int:
 
     agents_data = load_agents_json(args.agents_json, args.master, ssh_map.get(args.master, args.master))
     machines = discover_enabled_machines(agents_data)
+    only_set = parse_only_machines(args.only, machines)
     canary_ids, rest_ids = plan_rollout_order(machines, args.master, args.canary)
+    if only_set is not None:
+        canary_ids = [m for m in canary_ids if m in only_set]
+        rest_ids = [m for m in rest_ids if m in only_set]
 
     report: dict[str, Any] = {
         "build_name": args.build_name,
@@ -1152,6 +1232,7 @@ def main(argv: list[str] | None = None) -> int:
         "canary_plan": canary_ids,
         "fleet_plan": rest_ids,
         "activated": [],
+        "already_up_to_date": [],
         "unreachable": [],
         "skipped_missing_binary": [],
         "failed": [],
@@ -1200,6 +1281,18 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 macos_app_tar, src, expected_sha = ensure_macos_app_bundle(stage_root)
             assert expected_sha is not None
+            if not args.force_restart and not args.dry_run and host_already_up_to_date(info, expected_sha, args.build_name):
+                report["already_up_to_date"].append(
+                    {
+                        "machine_id": mid,
+                        "phase": phase,
+                        "os": info.get("os"),
+                        "arch": info.get("arch"),
+                        "sha256": expected_sha,
+                        "status": "already_up_to_date",
+                    }
+                )
+                continue
             try:
                 deploy_kwargs: dict[str, Any] = {
                     "runner": runner,
@@ -1318,6 +1411,11 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"  OK [{item['phase']}] {item['machine_id']} ({item['os']}/{item['arch']}) "
                 f"services={item['services']} rollback={item.get('rollback')}"
+            )
+        for item in report["already_up_to_date"]:
+            print(
+                f"  DEJA A JOUR [{item['phase']}] {item['machine_id']} ({item['os']}/{item['arch']}) "
+                f"sha256 identique, services actifs (aucun redemarrage)"
             )
         for item in report["unreachable"]:
             print(f"  INJOIGNABLE [{item['phase']}] {item['machine_id']} : {item['error']}")

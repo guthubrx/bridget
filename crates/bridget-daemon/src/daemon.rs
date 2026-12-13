@@ -10779,7 +10779,8 @@ fn ended_mission_child_refusal(st: &DaemonState, target: &str) -> Option<String>
 }
 
 /// Destinataire connu de Bridget sans route active à cet instant : présence
-/// enregistrée, session de reprise après rechargement ou mission enfant active.
+/// enregistrée, session de reprise après rechargement, mission enfant active
+/// ou propriétaire d'une mission non terminale.
 fn recipient_known_without_route(st: &DaemonState, recipient: &str) -> bool {
     if st
         .delegation_store
@@ -10798,6 +10799,10 @@ fn recipient_known_without_route(st: &DaemonState, recipient: &str) -> bool {
             .ok()
             .flatten()
             .is_some_and(|task| !task.terminal())
+        || st
+            .delegation_store
+            .has_active_owner(recipient)
+            .unwrap_or(false)
 }
 
 fn reject_idempotent_send(
@@ -12994,20 +12999,12 @@ fn prepare_dispatch(
         {
             return Err(("routing", display_name_recipient_refusal(st, &target)));
         }
-        // Un avis sans réveil pour un enfant natif admis mais pas encore connecté
-        // (mission « starting ») se conserve : il lui sera montré à sa première
-        // réponse d'outil. Aucune remise ni réveil (inc. 11/12/2026).
+        // Un avis sans réveil pour un agent connu sans route active à cet instant
+        // (enfant en démarrage, reconnexion après redémarrage de Bridget ou
+        // propriétaire d'une mission active) se conserve en base durable : il lui
+        // sera montré à sa prochaine réponse d'outil, sans réveil.
         RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(_))
-            if store_only
-                && (st
-                    .delegation_store
-                    .for_child(&routing_to)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|task| !task.terminal())
-                    // Agent connu sans route active (reconnexion après une livraison,
-                    // fil T3 en veille) : l'avis attend sa prochaine réponse d'outil.
-                    || st.presences.values().any(|presence| presence.name == routing_to)) =>
+            if store_only && recipient_known_without_route(st, &routing_to) =>
         {
             String::new()
         }
