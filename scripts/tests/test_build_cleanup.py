@@ -367,7 +367,8 @@ class CleanupTests(unittest.TestCase):
                    "m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\n"
                    f"m.BUILD_SETTINGS=Path({str(self.settings)!r})\n"
                    "m.SYSTEM_DEVICE=-1;m.__file__=__file__\n"
-                   "m.busy_paths=lambda *a,**k: []\nsys.exit(m.main())\n")
+                   "m.busy_paths=lambda *a,**k: []\n"
+                   "m.local_glibc_version=lambda: (2, 36)\nsys.exit(m.main())\n")
         (scripts / "build.py").write_text(wrapper)
         log = self.repo / "wire.jsonl"
         fake = self.repo / "fake-cargo"
