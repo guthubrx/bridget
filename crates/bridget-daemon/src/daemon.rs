@@ -3147,6 +3147,14 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                                 restart_resumes: t.restart_resumes,
                                 error: t.projected_error().map(str::to_owned),
                                 request_id,
+                                child_busy: t
+                                    .child_instance
+                                    .as_deref()
+                                    .and_then(|instance| st.presences.get(instance))
+                                    .is_some_and(|p| {
+                                        (p.busy_since.is_some() || p.state == "busy")
+                                            && p.link_seen.elapsed() <= Duration::from_secs(180)
+                                    }),
                             });
                         }
                     }
