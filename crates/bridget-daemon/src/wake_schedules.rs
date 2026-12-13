@@ -234,6 +234,9 @@ pub(crate) struct WatchedTaskSummary {
     pub restart_resumes: u8,
     pub error: Option<String>,
     pub request_id: String,
+    /// L'agent de la mission est en plein tour avec un lien vivant : le travail avance
+    /// même si l'état visible de la tâche ne change pas (fausses alertes d'inactivité).
+    pub child_busy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +320,9 @@ pub(crate) fn evaluate_wake_watch(
         );
         if !is_terminal {
             active_tasks += 1;
+            if t.child_busy {
+                latest_activity = latest_activity.max(now);
+            }
             if t.quota_hold {
                 quota_held_tasks += 1;
             }
@@ -326,10 +332,15 @@ pub(crate) fn evaluate_wake_watch(
                 ));
             }
             summary_lines.push(format!(
-                "- mission {short_id} : {} (maj il y a {} s{})",
+                "- mission {short_id} : {} (maj il y a {} s{}{})",
                 t.state,
                 now.saturating_sub(t.updated_at).max(0),
-                if t.quota_hold { ", attente quota" } else { "" }
+                if t.quota_hold { ", attente quota" } else { "" },
+                if t.child_busy {
+                    ", agent en plein tour"
+                } else {
+                    ""
+                }
             ));
         } else {
             if t.state == "result_available" && !t.acknowledged {

@@ -410,6 +410,7 @@ fn spec607_watch_missions_double_detente_stale_autocancel_and_paths() {
         restart_resumes: 0,
         error: None,
         request_id: "req-1".into(),
+        child_busy: false,
     };
     let path_v1 = Ok(vec![WatchedPathStat {
         path: "/tmp/rendu".into(),
@@ -603,6 +604,7 @@ fn watch_durcissements_relecture_1910013e() {
         restart_resumes: 0,
         error: error.map(str::to_owned),
         request_id: "vraie-request-id".into(),
+        child_busy: false,
     };
     let reason = |d: WatchDecision| match d {
         WatchDecision::Wake { trigger_reason, .. } => trigger_reason,
@@ -744,4 +746,81 @@ fn watch_durcissements_relecture_1910013e() {
         ..Default::default()
     };
     assert!(validate_wake_watch(&spaced).unwrap_err().contains("espace"));
+}
+
+/// Signalement Parix 13/12 15 h 56 : missions en plein travail signalées inactives.
+/// Un agent en plein tour avec un lien vivant compte comme une activité.
+#[test]
+fn watch_agent_en_plein_tour_n_est_pas_inactif() {
+    let watch = WakeWatchSpec {
+        missions: true,
+        stale_after_secs: Some(1200),
+        ..Default::default()
+    };
+    let schedule = WakeSchedule {
+        schedule_id: uuid::Uuid::new_v4().to_string(),
+        owner: "84afcde7-dfaf-42af-93cb-020b63c5f53c".into(),
+        owner_project: None,
+        owner_native: None,
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Interval { seconds: 180 },
+        label: "plein tour".into(),
+        anchor_at: 1_000,
+        next_at: 1_180,
+        timezone: "UTC:0".into(),
+        next_calendar_date: None,
+        previous_calendar_date: None,
+        occurrence: None,
+        cancelled_at: None,
+        probe: None,
+        watch: Some(watch.clone()),
+        last_probe_digest: Some("x".into()),
+        last_probe_exit: None,
+        last_probe_at: Some(1_000),
+        last_wake_at: Some(1_000),
+        last_activity_at: Some(1_000),
+        last_path_digest: None,
+        probe_suppressed_count: 0,
+    };
+    let mut task = WatchedTaskSummary {
+        task_id: "33333333-3333-4333-8333-333333333333".into(),
+        state: "working".into(),
+        updated_at: 1_000,
+        started_at: Some(1_000),
+        acknowledged: false,
+        waiting_input: false,
+        quota_hold: false,
+        restart_resumes: 0,
+        error: None,
+        request_id: "r".into(),
+        child_busy: true,
+    };
+    let now = 1_000 + 3_000;
+    let mut schedule = schedule;
+    match evaluate_wake_watch(
+        &schedule,
+        &watch,
+        std::slice::from_ref(&task),
+        &[],
+        None,
+        None,
+        now,
+    ) {
+        WatchDecision::Suppress { digest, .. } => schedule.last_probe_digest = Some(digest),
+        other => panic!("silence attendu pendant le tour : {other:?}"),
+    }
+    task.child_busy = false;
+    let decision = evaluate_wake_watch(
+        &schedule,
+        &watch,
+        std::slice::from_ref(&task),
+        &[],
+        None,
+        None,
+        now,
+    );
+    assert!(
+        matches!(&decision, WatchDecision::Wake { trigger_reason, .. } if trigger_reason.contains("inactivité")),
+        "{decision:?}"
+    );
 }
