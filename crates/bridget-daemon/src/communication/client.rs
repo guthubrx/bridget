@@ -243,12 +243,12 @@ pub(crate) fn oauth_clipboard_relay(
         code,
         ttl_secs,
     })? {
-        DaemonToWrapper::Ack { id, .. } => serde_json::from_str(&id).map_err(|e| {
-            ClientError::Technical {
+        DaemonToWrapper::Ack { id, .. } => {
+            serde_json::from_str(&id).map_err(|e| ClientError::Technical {
                 code: "oauth_clipboard_relay_invalid_json",
                 message: e.to_string(),
-            }
-        }),
+            })
+        }
         DaemonToWrapper::Nack { reason, .. } => Err(ClientError::Technical {
             code: "oauth_clipboard_relay_rejected",
             message: reason,

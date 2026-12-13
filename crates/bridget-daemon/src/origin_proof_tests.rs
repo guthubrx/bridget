@@ -176,7 +176,12 @@ fn spec254_local_directory_prepare_reaches_real_helper_without_git_or_ssh() {
     }
     assert!(non_git_commit.validate_shape().is_ok());
     assert!(matches!(
-        execute_with_context(&non_git_commit, || 10_000, |_| panic!("no provider"), Some(&path)),
+        execute_with_context(
+            &non_git_commit,
+            || 10_000,
+            |_| panic!("no provider"),
+            Some(&path)
+        ),
         OriginProofResult::ProjectPrepared {
             preparation_error: Some(_),
             project: None,
@@ -490,7 +495,10 @@ fn mobile177_origin_sources_read_real_git_and_reject_escape_without_launching() 
             },
             AutoDelegateWorkload::General,
         ),
-        (WorkspaceRequest::Shared {}, AutoDelegateWorkload::Compilation),
+        (
+            WorkspaceRequest::Shared {},
+            AutoDelegateWorkload::Compilation,
+        ),
     ] {
         let mut wrong = valid.clone();
         if let OriginProofOperation::PrepareProject { source, .. } = &mut wrong.request {
@@ -584,7 +592,11 @@ fn spec412q_same_host_new_git_repo_prepares_without_ssh() {
                 .current_dir(repo)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{args:?}: {:?}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{args:?}: {:?}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         };
         run_git(&["init"]);
@@ -595,7 +607,12 @@ fn spec412q_same_host_new_git_repo_prepares_without_ssh() {
         run_git(&["commit", "-m", "init"]);
     }
     let set_origin = std::process::Command::new("git")
-        .args(["remote", "add", "origin", "https://github.com/guthubrx/75.roadmap.git"])
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/guthubrx/75.roadmap.git",
+        ])
         .current_dir(&repo_with_remote)
         .output()
         .unwrap();
@@ -670,7 +687,8 @@ fn spec412q_same_host_new_git_repo_prepares_without_ssh() {
         return_context: true,
     };
     assert!(envelope.validate_shape().is_ok());
-    let refused = execute_with_context(&envelope, || 10_000, |_| panic!("no provider"), Some(&path));
+    let refused =
+        execute_with_context(&envelope, || 10_000, |_| panic!("no provider"), Some(&path));
     assert!(
         matches!(
             refused,
@@ -714,7 +732,8 @@ fn spec412q_same_host_new_git_repo_prepares_without_ssh() {
         return_context: true,
     };
     assert!(envelope.validate_shape().is_ok());
-    let prepared = execute_with_context(&envelope, || 10_000, |_| panic!("no provider"), Some(&path));
+    let prepared =
+        execute_with_context(&envelope, || 10_000, |_| panic!("no provider"), Some(&path));
     let OriginProofResult::ProjectPrepared {
         preparation_error: None,
         project: Some(project),

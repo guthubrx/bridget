@@ -2974,7 +2974,8 @@ fn native149_f2_autorite_retenue_recoupe_chaque_champ_du_resultat() {
     // Compaction parent (> 2048 octets) : le corps compact déterministe est autorisé,
     // tandis qu'une altération d'un seul caractère reste rejetée en native_result_invalid.
     let mut grande = task.clone();
-    let big_result = "Bilan complet de mission native sur Cartae avec 3 commits propres.\n".repeat(80);
+    let big_result =
+        "Bilan complet de mission native sur Cartae avec 3 commits propres.\n".repeat(80);
     assert!(big_result.len() > PARENT_NOTICE_COMPACT_THRESHOLD_BYTES);
     grande.result = Some(big_result.clone());
     st.delegation_store.save(&grande).unwrap();

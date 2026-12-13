@@ -666,14 +666,14 @@ fn compose(conn: &str, context: &Context, state: &Arc<Mutex<DaemonState>>) -> Re
                 if let Ok(key) = IdempotencyKey::new(scope, OperationKind::Send, request_id.clone())
                 {
                     match st.idempotency.lookup(&key, unix_timestamp()) {
-                        Ok(
-                            LookupResult::Accepted { .. } | LookupResult::Retained { .. },
-                        ) => compose_outcome(
-                            &mut saved,
-                            "accepted",
-                            None,
-                            "Message accepté par Bridget pour cet enfant.",
-                        ),
+                        Ok(LookupResult::Accepted { .. } | LookupResult::Retained { .. }) => {
+                            compose_outcome(
+                                &mut saved,
+                                "accepted",
+                                None,
+                                "Message accepté par Bridget pour cet enfant.",
+                            )
+                        }
                         Ok(LookupResult::Rejected {
                             category, reason, ..
                         }) => compose_outcome(&mut saved, "refused", Some(&category), &reason),

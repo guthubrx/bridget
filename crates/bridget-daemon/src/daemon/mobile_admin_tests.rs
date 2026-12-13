@@ -243,40 +243,33 @@ fn updates179_human_activation_blocks_delivery_and_sql_unknown_is_closed() {
 
 #[test]
 fn spec600_activation_blockers_ignore_retired_machines_and_unprepared_start_failures() {
-    let known: std::collections::HashSet<&str> = ["cartae", "ksstore", "monordinateur"]
-        .into_iter()
-        .collect();
-    let make_task = |tid: &str, state: &str, machine: Option<&str>, prepared: bool, err: Option<&str>| {
-        let mut t = crate::delegation::lineage_test_task(
-            tid,
-            "owner-1",
-            "inst-1",
-            "inst-1",
-            "child-1",
-            None,
-            state,
-            100,
-        );
-        t.cleanup_done = false;
-        t.remote_prepared = prepared;
-        t.error = err.map(str::to_owned);
-        t.remote_placement = machine.map(|m| bridget_transport::protocol::RemotePlacement {
-            machine_id: m.into(),
-            worker_id: format!("worker-{m}"),
-            provisioning_revision: 1,
-            project_id: "proj-1".into(),
-            mapping_revision: 1,
-            origin_host: "monordinateur".into(),
-            origin_cwd: "/tmp/repo".into(),
-            source_root_identity: "/tmp/mirror.git".into(),
-            relative_cwd: ".".into(),
-            execution_cwd: "/tmp/wt".into(),
-            base_commit: None,
-            definition_digest: "def".into(),
-            permission_digest: "perm".into(),
-        });
-        t
-    };
+    let known: std::collections::HashSet<&str> =
+        ["cartae", "ksstore", "monordinateur"].into_iter().collect();
+    let make_task =
+        |tid: &str, state: &str, machine: Option<&str>, prepared: bool, err: Option<&str>| {
+            let mut t = crate::delegation::lineage_test_task(
+                tid, "owner-1", "inst-1", "inst-1", "child-1", None, state, 100,
+            );
+            t.cleanup_done = false;
+            t.remote_prepared = prepared;
+            t.error = err.map(str::to_owned);
+            t.remote_placement = machine.map(|m| bridget_transport::protocol::RemotePlacement {
+                machine_id: m.into(),
+                worker_id: format!("worker-{m}"),
+                provisioning_revision: 1,
+                project_id: "proj-1".into(),
+                mapping_revision: 1,
+                origin_host: "monordinateur".into(),
+                origin_cwd: "/tmp/repo".into(),
+                source_root_identity: "/tmp/mirror.git".into(),
+                relative_cwd: ".".into(),
+                execution_cwd: "/tmp/wt".into(),
+                base_commit: None,
+                definition_digest: "def".into(),
+                permission_digest: "perm".into(),
+            });
+            t
+        };
 
     // 1) Machine retiree du parc (sysle2) -> ignoree meme si non terminale.
     let retired = make_task(

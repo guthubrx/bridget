@@ -137,8 +137,7 @@ fn normalize_gate_line(line: &str) -> String {
             || (core.ends_with('s')
                 && core.len() > 1
                 && is_numeric_duration_value(&core[..core.len() - 1]));
-        let is_labeled_duration =
-            is_duration_label(&prev_core) && is_numeric_duration_value(core);
+        let is_labeled_duration = is_duration_label(&prev_core) && is_numeric_duration_value(core);
         let next_prev = core.to_string();
         if has_dur_suffix || is_labeled_duration {
             out.push("<dur>".to_string());
@@ -259,8 +258,7 @@ pub(crate) fn build_sanitized_gate_path() -> String {
         "/usr/bin",
         "/bin",
     ] {
-        if Path::new(sys_dir).is_dir()
-            || matches!(sys_dir, "/usr/local/bin" | "/usr/bin" | "/bin")
+        if Path::new(sys_dir).is_dir() || matches!(sys_dir, "/usr/local/bin" | "/usr/bin" | "/bin")
         {
             push_unique(sys_dir.to_string());
         }
@@ -809,7 +807,9 @@ pub fn execute_wake_probe(probe: &WakeProbeSpec) -> ProbeExecOutput {
     if let Some(cwd) = probe.cwd.as_deref() {
         let dir = Path::new(cwd);
         if !dir.is_dir() {
-            let err = format!("probe_cwd_missing:{cwd} (absent de la machine maître de Bridget, où la sonde s'exécute)");
+            let err = format!(
+                "probe_cwd_missing:{cwd} (absent de la machine maître de Bridget, où la sonde s'exécute)"
+            );
             let digest = make_digest(None, false, Some(&err), "");
             return ProbeExecOutput {
                 exit_code: None,
@@ -841,7 +841,9 @@ pub fn execute_wake_probe(probe: &WakeProbeSpec) -> ProbeExecOutput {
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
-            let err = format!("probe_spawn_failed:{error} (sur la machine maître de Bridget, où la sonde s'exécute)");
+            let err = format!(
+                "probe_spawn_failed:{error} (sur la machine maître de Bridget, où la sonde s'exécute)"
+            );
             let digest = make_digest(None, false, Some(&err), "");
             return ProbeExecOutput {
                 exit_code: None,
@@ -976,11 +978,25 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".bridget")).unwrap();
         std::fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
         let script = dir.path().join(".bridget/prepare-gate");
-        std::fs::write(&script, "#!/bin/sh\nmkdir -p build && touch build/module.node\n").unwrap();
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nmkdir -p build && touch build/module.node\n",
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for args in [&["add", ".gitignore", ".bridget/prepare-gate"][..], &["commit", "-q", "-m", "preparation"][..]] {
-            assert!(Command::new("git").args(args).current_dir(dir.path()).status().unwrap().success());
+        for args in [
+            &["add", ".gitignore", ".bridget/prepare-gate"][..],
+            &["commit", "-q", "-m", "preparation"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let sha = git_head_sha(dir.path()).unwrap();
         let check = [
@@ -1288,7 +1304,10 @@ mod head_tail_excerpt_tests {
         assert!(text.trim_end().ends_with("# fail 1"));
         let excerpt = format_bounded_output(text.as_bytes(), b"erreur finale", truncated);
         assert!(excerpt.len() <= MAX_GATE_OUTPUT_BYTES + 64);
-        assert!(excerpt.contains("erreur finale"), "la fin de stderr reste visible");
+        assert!(
+            excerpt.contains("erreur finale"),
+            "la fin de stderr reste visible"
+        );
         // Sortie courte : intacte, sans marqueur.
         let (short, cut) = drain_bounded(&b"ok\n"[..], MAX_GATE_OUTPUT_BYTES);
         assert_eq!((short.as_slice(), cut), (&b"ok\n"[..], false));
@@ -1311,7 +1330,10 @@ mod prepare_gate_tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(prepare_gate_script(&dir).is_none(), "non exécutable");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(prepare_gate_script(&dir).as_deref(), Some("./.bridget/prepare-gate"));
+        assert_eq!(
+            prepare_gate_script(&dir).as_deref(),
+            Some("./.bridget/prepare-gate")
+        );
         std::fs::remove_file(&script).unwrap();
         std::os::unix::fs::symlink("/bin/true", &script).unwrap();
         assert!(prepare_gate_script(&dir).is_none(), "lien refusé");

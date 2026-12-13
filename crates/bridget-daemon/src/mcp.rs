@@ -26,7 +26,7 @@ use std::io::BufReader;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(test)]
 use std::time::Instant;
@@ -971,9 +971,7 @@ fn caller_scope_refusal_message(result: &Value) -> String {
     if matches!(
         result["detail"]["cause"].as_str(),
         Some(
-            "origin_worker_unavailable"
-                | "origin_proof_unavailable"
-                | "origin_binding_unavailable"
+            "origin_worker_unavailable" | "origin_proof_unavailable" | "origin_binding_unavailable"
         )
     ) {
         return json!({"status":"refused","code":code,"stage":"caller_scope","verification":verification,
@@ -1480,10 +1478,9 @@ fn execute_request_wait(
         .ok_or_else(|| {
             ToolError::InvalidParams("request_id doit être une chaîne non vide".into())
         })?;
-    let wait_timeout =
-        crate::delegation_mcp::effective_mcp_wait_timeout(crate::delegation_mcp::parse_wait_timeout(
-            arguments,
-        )?);
+    let wait_timeout = crate::delegation_mcp::effective_mcp_wait_timeout(
+        crate::delegation_mcp::parse_wait_timeout(arguments)?,
+    );
     if !crate::communication::client::daemon_supports_wait(socket)? {
         return Err(ToolError::Technical {
             code: "native_delegation_refused",
@@ -3011,9 +3008,7 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                 result["delivery_mode"] = json!("queued_next_turn");
                 result["steer_fallback"] = json!(true);
                 result["effect"] = json!("queued_next_turn");
-                result["reason"] = json!(
-                    STEER_QUEUED_REASON
-                );
+                result["reason"] = json!(STEER_QUEUED_REASON);
             } else if delivery_mode.as_deref() == Some(STEER_IN_TURN_MODE) {
                 result["delivery_mode"] = json!(STEER_IN_TURN_MODE);
                 result["reason"] = json!(STEER_IN_TURN_REASON);
@@ -3055,15 +3050,17 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                     result["delivery_mode"] = json!("queued_next_turn");
                     result["steer_fallback"] = json!(true);
                     result["effect"] = json!("queued_next_turn");
-                    result["reason"] = json!(format!(
-                        "{STEER_QUEUED_REASON} ; {REJEU_A_L_IDENTIQUE}"
-                    ));
+                    result["reason"] =
+                        json!(format!("{STEER_QUEUED_REASON} ; {REJEU_A_L_IDENTIQUE}"));
                 } else if delivery_mode.as_deref() == Some(STEER_IN_TURN_MODE) {
                     result["delivery_mode"] = json!(STEER_IN_TURN_MODE);
-                    result["reason"] = json!(format!("{STEER_IN_TURN_REASON} ; {REJEU_A_L_IDENTIQUE}"));
+                    result["reason"] =
+                        json!(format!("{STEER_IN_TURN_REASON} ; {REJEU_A_L_IDENTIQUE}"));
                 } else if delivery_mode.as_deref() == Some(QUEUED_UNTIL_TURN_END_MODE) {
                     result["delivery_mode"] = json!(QUEUED_UNTIL_TURN_END_MODE);
-                    result["reason"] = json!(format!("{QUEUED_UNTIL_TURN_END_REASON} ; {REJEU_A_L_IDENTIQUE}"));
+                    result["reason"] = json!(format!(
+                        "{QUEUED_UNTIL_TURN_END_REASON} ; {REJEU_A_L_IDENTIQUE}"
+                    ));
                 }
                 result
             }
@@ -3912,7 +3909,7 @@ pub(crate) fn tools() -> Vec<Value> {
                 ]},
                 "label":{"type":"string","maxLength":2048,"description":"Maximum 2048 octets UTF-8, sans troncature"},
                 "probe":{"type":"object","description":"Sonde script exécutée sur le maître Bridget (0 jeton tant qu'elle ne réveille pas). Incompatible avec watch.","properties":{
-                    "argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Programme lancé sans shell sur le maître Bridget, suivi de ses arguments."},
+                    "argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Programme lancé sans shell, visible depuis le maître Bridget, suivi de ses arguments."},
                     "cwd":{"type":"string","minLength":1,"maxLength":4096,"description":"Dossier de travail absolu, visible depuis le maître Bridget."},
                     "timeout_secs":{"type":"integer","minimum":1,"maximum":60,"default":15},
                     "trigger_on":{"enum":["nonzero","change","always"],"default":"nonzero"},

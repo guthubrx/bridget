@@ -82,7 +82,8 @@ const NAMESPACE_098: uuid::Uuid = uuid::Uuid::from_bytes([
 // Entrée CLI
 // ---------------------------------------------------------------------------
 
-const USAGE: &str = "Usage : bridget t3 <install [--no-service] | status | uninstall | serve | open-session>
+const USAGE: &str =
+    "Usage : bridget t3 <install [--no-service] | status | uninstall | serve | open-session>
 
   install       Émet une session t3 dédiée (`t3 auth session issue`), enregistre
                 le service de pont, n'écrit rien dans t3code. Idempotent.
@@ -719,10 +720,7 @@ fn open_session_cli(paths: &Paths, args: &[String]) -> Result<i32, String> {
         .find(|p| {
             p.workspace_root == project_root
                 || wanted_canon.as_ref().is_some_and(|w| {
-                    std::fs::canonicalize(&p.workspace_root)
-                        .ok()
-                        .as_ref()
-                        == Some(w)
+                    std::fs::canonicalize(&p.workspace_root).ok().as_ref() == Some(w)
                 })
         })
         .ok_or_else(|| format!("project_not_found_in_t3:{project_root}"))?;
@@ -809,7 +807,10 @@ fn open_session_cli(paths: &Paths, args: &[String]) -> Result<i32, String> {
     if as_json {
         println!("{payload}");
     } else {
-        println!("fil T3 ouvert : {thread_id} (projet {}, titre : {title})", project.id);
+        println!(
+            "fil T3 ouvert : {thread_id} (projet {}, titre : {title})",
+            project.id
+        );
     }
     Ok(0)
 }
@@ -2478,7 +2479,10 @@ impl LinkWorker {
                 self.observed_busy = busy;
                 self.report_project_context(&summary);
                 send_wrapper_message(&self.writer, WrapperToDaemon::Heartbeat);
-                send_wrapper_message(&self.writer, WrapperToDaemon::TurnState { in_progress: busy });
+                send_wrapper_message(
+                    &self.writer,
+                    WrapperToDaemon::TurnState { in_progress: busy },
+                );
                 let title = display_title(&summary.title);
                 let retry = self
                     .title_refused_at
@@ -2838,7 +2842,8 @@ impl LinkWorker {
                         // Refus définitif : la retenter ne changera rien. L'abandonner
                         // évite une boucle de renvois toutes les 10 s.
                         warn!("réponse {id} abandonnée, refus définitif : {reason}");
-                        self.response_sent.retain(|request, _| reply_id(request) != id);
+                        self.response_sent
+                            .retain(|request, _| reply_id(request) != id);
                         self.state.pending.retain(|p| reply_id(&p.request_id) != id);
                         if let Err(e) = self.state.save(&self.state_path) {
                             warn!("abandon de réponse : {e}");
@@ -4645,9 +4650,10 @@ fn summary_is_actively_busy(summary: &ThreadSummary) -> bool {
         .session
         .as_ref()
         .is_some_and(|session| session.active_turn_id.is_some())
-        || summary.latest_turn.as_ref().is_some_and(|turn| {
-            matches!(turn.state.as_str(), "preparing" | "starting" | "waiting")
-        })
+        || summary
+            .latest_turn
+            .as_ref()
+            .is_some_and(|turn| matches!(turn.state.as_str(), "preparing" | "starting" | "waiting"))
 }
 
 fn deliverable_while_busy(provider: Option<&str>, groupable_front: bool) -> bool {
@@ -5328,7 +5334,10 @@ mod mobile183_compaction_projection_tests {
             }),
         };
 
-        assert!(summary_is_actively_busy(&make(Some("run:1"), Some("running"))));
+        assert!(summary_is_actively_busy(&make(
+            Some("run:1"),
+            Some("running")
+        )));
         for state in ["preparing", "starting", "waiting"] {
             assert!(
                 summary_is_actively_busy(&make(None, Some(state))),

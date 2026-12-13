@@ -316,21 +316,11 @@ pub fn known_model_release_month(base_model: &str) -> Option<&'static str> {
         "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => Some("2026-03"),
         "claude-opus-5" => Some("2026-06"),
         "gpt-6-sol" | "gpt-6-astra" | "gpt-6-luna" => Some("2026-08"),
-        "gpt-6.1-sol"
-        | "gpt-6.1-terra"
-        | "claude-opus-5-5"
-        | "claude-sonnet-5-5"
+        "gpt-6.1-sol" | "gpt-6.1-terra" | "claude-opus-5-5" | "claude-sonnet-5-5"
         | "claude-haiku-5-5" => Some("2026-10"),
-        "claude-fable-5-2"
-        | "gpt-6.2-sol"
-        | "gpt-6.2-astra"
-        | "gemini-4-neon"
-        | "gemini-4-carbon"
-        | "gemini-4-hydrogen"
-        | "gemini-4-argon"
-        | "gpt-oss-120b"
-        | "composer-2.5"
-        | "glm-5.4" => Some("2026-11"),
+        "claude-fable-5-2" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gemini-4-neon"
+        | "gemini-4-carbon" | "gemini-4-hydrogen" | "gemini-4-argon" | "gpt-oss-120b"
+        | "composer-2.5" | "glm-5.4" => Some("2026-11"),
         _ => None,
     }
 }
@@ -376,7 +366,11 @@ fn natural_lineage_nominal_class(base_model: &str) -> Option<CapabilityClass> {
         Some(CapabilityClass::C)
     } else if b.contains("terra") || b.starts_with("glm-") {
         Some(CapabilityClass::B)
-    } else if b.contains("sonnet") || b.contains("-sol") || b.contains("carbon") || b.starts_with("composer-") {
+    } else if b.contains("sonnet")
+        || b.contains("-sol")
+        || b.contains("carbon")
+        || b.starts_with("composer-")
+    {
         Some(CapabilityClass::A)
     } else {
         None
@@ -553,7 +547,9 @@ impl ScopedOrchestrationSettings {
 
     pub fn validate(&self) -> Result<(), String> {
         if self.cache_affinity_ttl_secs > 3600 {
-            return Err("cache_affinity_ttl_secs doit etre compris entre 0 et 3600 secondes".into());
+            return Err(
+                "cache_affinity_ttl_secs doit etre compris entre 0 et 3600 secondes".into(),
+            );
         }
         if self.cache_affinity_min_quota_pct > 95 {
             return Err("cache_affinity_min_quota_pct doit etre compris entre 0 et 95 %".into());
@@ -599,9 +595,7 @@ mod double_option_class {
         }
     }
 
-    pub fn deserialize<'de, D>(
-        deserializer: D,
-    ) -> Result<Option<Option<CapabilityClass>>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Option<CapabilityClass>>, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -904,7 +898,8 @@ impl InstanceSettings {
         //    gagne ; en cas d'egalite entre plusieurs classes (ex. -high en S, -medium en A, -low en C),
         //    la classe nominale naturelle de la lignee departage si elle figure parmi les ex-aequo.
         let mut explicit_unsuffixed: BTreeMap<String, CapabilityClass> = BTreeMap::new();
-        let mut counts_by_base: BTreeMap<String, BTreeMap<CapabilityClass, usize>> = BTreeMap::new();
+        let mut counts_by_base: BTreeMap<String, BTreeMap<CapabilityClass, usize>> =
+            BTreeMap::new();
         for cls in CapabilityClass::ALL {
             if let Some(list) = self.classes.get(&cls) {
                 for raw in list {
@@ -984,9 +979,7 @@ impl InstanceSettings {
             ));
         }
         if self.auto_demote_by_age_months > 120 {
-            return Err(
-                "auto_demote_by_age_months doit etre compris entre 0 et 120 mois".into(),
-            );
+            return Err("auto_demote_by_age_months doit etre compris entre 0 et 120 mois".into());
         }
         if !(1..=64).contains(&self.max_active_missions_per_agent) {
             return Err("max_active_missions_per_agent doit être compris entre 1 et 64".into());
@@ -1174,7 +1167,10 @@ impl InstanceSettings {
             }
             if let Some(v) = ov.cache_affinity_min_quota_pct {
                 eff.cache_affinity_min_quota_pct = v;
-                sources.insert("cache_affinity_min_quota_pct".into(), SettingSource::Project);
+                sources.insert(
+                    "cache_affinity_min_quota_pct".into(),
+                    SettingSource::Project,
+                );
             }
             if let Some(v) = ov.auto_land_approved_commits {
                 eff.auto_land_approved_commits = v;
@@ -1186,7 +1182,10 @@ impl InstanceSettings {
             }
             if let Some(v) = ov.guards.require_clean_worktree {
                 eff.guards.require_clean_worktree = v;
-                sources.insert("guards.require_clean_worktree".into(), SettingSource::Project);
+                sources.insert(
+                    "guards.require_clean_worktree".into(),
+                    SettingSource::Project,
+                );
             }
             if let Some(v) = &ov.guards.commit_message_regex {
                 eff.guards.commit_message_regex = if v.trim().is_empty() {
@@ -1259,8 +1258,7 @@ impl InstanceSettings {
                             && best.is_none_or(|(bver, bcls)| {
                                 ver > bver
                                     || (ver == bver
-                                        && class_severity_index(class)
-                                            < class_severity_index(bcls))
+                                        && class_severity_index(class) < class_severity_index(bcls))
                             })
                         {
                             best = Some((ver, class));
@@ -1393,16 +1391,14 @@ impl InstanceSettings {
 
         // Calculer les generations distinctes par lignee (hors modeles archives manuellement).
         let mut lineage_versions: BTreeMap<String, BTreeSet<(u32, u32)>> = BTreeMap::new();
-        let mut lineage_top_class: BTreeMap<(String, (u32, u32)), CapabilityClass> = BTreeMap::new();
+        let mut lineage_top_class: BTreeMap<(String, (u32, u32)), CapabilityClass> =
+            BTreeMap::new();
         for base in by_base.keys() {
             if manual_arch_set.contains(base) {
                 continue;
             }
             if let Some((lin, ver)) = parse_model_lineage_version(base) {
-                lineage_versions
-                    .entry(lin.clone())
-                    .or_default()
-                    .insert(ver);
+                lineage_versions.entry(lin.clone()).or_default().insert(ver);
                 let (nom_cls, _) = self.classify_model(base);
                 lineage_top_class
                     .entry((lin, ver))
@@ -1504,9 +1500,8 @@ impl InstanceSettings {
                         match step_down_class(leader_class, 1) {
                             None => {
                                 archived = true;
-                                demotion_reason = Some(format!(
-                                    "Dépassé N-1 sous Classe C ({lin_label})"
-                                ));
+                                demotion_reason =
+                                    Some(format!("Dépassé N-1 sous Classe C ({lin_label})"));
                             }
                             Some(cap_cls) => {
                                 if class_severity_index(effective_class)
@@ -1669,6 +1664,7 @@ pub fn load_settings_from_path(path: &Path) -> Result<(InstanceSettings, bool), 
     Ok((parsed, from_file))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save_settings_to_path(path: &Path, settings: &InstanceSettings) -> Result<(), String> {
     settings.validate()?;
     let _guard = SETTINGS_WRITE_LOCK.lock().recover_poison();
@@ -1713,8 +1709,12 @@ fn save_settings_to_path_locked(path: &Path, settings: &InstanceSettings) -> Res
     }
     fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod 0600 '{}' impossible : {e}", tmp_path.display()))?;
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("remplacement atomique '{}' impossible : {e}", path.display()))?;
+    fs::rename(&tmp_path, path).map_err(|e| {
+        format!(
+            "remplacement atomique '{}' impossible : {e}",
+            path.display()
+        )
+    })?;
 
     // Rafraichir immediatement le cache local si le chemin correspond.
     if let Ok(meta) = fs::metadata(path) {
@@ -1798,7 +1798,10 @@ fn apply_section_mutation_in_memory(
 
     match section {
         "appearance" => {
-            let src = payload.get("patch").filter(|v| v.is_object()).unwrap_or(payload);
+            let src = payload
+                .get("patch")
+                .filter(|v| v.is_object())
+                .unwrap_or(payload);
             if let Some(acc) = src.get("console_accent_color").and_then(Value::as_str) {
                 current.console_accent_color = acc.trim().to_string();
             }
@@ -1812,7 +1815,10 @@ fn apply_section_mutation_in_memory(
             }
         }
         "classes" => {
-            let src = payload.get("patch").filter(|v| v.is_object()).unwrap_or(payload);
+            let src = payload
+                .get("patch")
+                .filter(|v| v.is_object())
+                .unwrap_or(payload);
             if let Some(cls) = src.get("classes") {
                 current.classes = serde_json::from_value(cls.clone())
                     .map_err(|e| format!("classes invalide : {e}"))?;
@@ -1890,8 +1896,14 @@ fn apply_section_mutation_in_memory(
             // Plafonds de missions : réglage d'instance, jamais par projet.
             let mut patch = patch.clone();
             for (key, slot) in [
-                ("max_active_missions_per_agent", &mut current.max_active_missions_per_agent),
-                ("max_active_missions_fleet", &mut current.max_active_missions_fleet),
+                (
+                    "max_active_missions_per_agent",
+                    &mut current.max_active_missions_per_agent,
+                ),
+                (
+                    "max_active_missions_fleet",
+                    &mut current.max_active_missions_fleet,
+                ),
             ] {
                 if let Some(value) = patch.as_object_mut().and_then(|p| p.remove(key)) {
                     if scope != "global" {
@@ -1917,11 +1929,16 @@ fn apply_section_mutation_in_memory(
                     current.projects.remove(pid);
                 }
             } else {
-                return Err(format!("scope '{scope}' invalide (attendu 'global' ou 'project:<id>')"));
+                return Err(format!(
+                    "scope '{scope}' invalide (attendu 'global' ou 'project:<id>')"
+                ));
             }
         }
         "introspection_config" => {
-            let src = payload.get("patch").filter(|v| v.is_object()).unwrap_or(payload);
+            let src = payload
+                .get("patch")
+                .filter(|v| v.is_object())
+                .unwrap_or(payload);
             if let Some(en) = src.get("enabled").and_then(Value::as_bool) {
                 current.introspection.enabled = en;
             }
@@ -2001,13 +2018,23 @@ fn apply_global_patch(
     let factory = ScopedOrchestrationSettings::factory_defaults();
     for key in reset_keys {
         match key.as_str() {
-            "default_producer_class" => global.default_producer_class = factory.default_producer_class,
-            "default_verifier_class" => global.default_verifier_class = factory.default_verifier_class,
-            "default_pre_verify_class" => global.default_pre_verify_class = factory.default_pre_verify_class,
-            "default_resume_on_limit" => global.default_resume_on_limit = factory.default_resume_on_limit,
+            "default_producer_class" => {
+                global.default_producer_class = factory.default_producer_class
+            }
+            "default_verifier_class" => {
+                global.default_verifier_class = factory.default_verifier_class
+            }
+            "default_pre_verify_class" => {
+                global.default_pre_verify_class = factory.default_pre_verify_class
+            }
+            "default_resume_on_limit" => {
+                global.default_resume_on_limit = factory.default_resume_on_limit
+            }
             "producer_quota_policy" => global.producer_quota_policy = factory.producer_quota_policy,
             "verifier_quota_policy" => global.verifier_quota_policy = factory.verifier_quota_policy,
-            "cache_affinity_ttl_secs" => global.cache_affinity_ttl_secs = factory.cache_affinity_ttl_secs,
+            "cache_affinity_ttl_secs" => {
+                global.cache_affinity_ttl_secs = factory.cache_affinity_ttl_secs
+            }
             "cache_affinity_min_quota_pct" => {
                 global.cache_affinity_min_quota_pct = factory.cache_affinity_min_quota_pct
             }
@@ -2025,7 +2052,9 @@ fn apply_global_patch(
                 global.guards.forbidden_added_line_regex =
                     factory.guards.forbidden_added_line_regex.clone()
             }
-            "guards.exclude_paths" => global.guards.exclude_paths = factory.guards.exclude_paths.clone(),
+            "guards.exclude_paths" => {
+                global.guards.exclude_paths = factory.guards.exclude_paths.clone()
+            }
             "guards.forbidden_paths_glob" => {
                 global.guards.forbidden_paths_glob = factory.guards.forbidden_paths_glob.clone()
             }
@@ -2068,10 +2097,16 @@ fn apply_global_patch(
     if let Some(v) = obj.get("cache_affinity_ttl_secs").and_then(Value::as_u64) {
         global.cache_affinity_ttl_secs = v;
     }
-    if let Some(v) = obj.get("cache_affinity_min_quota_pct").and_then(Value::as_u64) {
+    if let Some(v) = obj
+        .get("cache_affinity_min_quota_pct")
+        .and_then(Value::as_u64)
+    {
         global.cache_affinity_min_quota_pct = v.min(100) as u8;
     }
-    if let Some(v) = obj.get("auto_land_approved_commits").and_then(Value::as_bool) {
+    if let Some(v) = obj
+        .get("auto_land_approved_commits")
+        .and_then(Value::as_bool)
+    {
         global.auto_land_approved_commits = v;
     }
     if let Some(g) = obj.get("guards").and_then(Value::as_object) {
@@ -2158,10 +2193,16 @@ fn apply_project_patch(
     if let Some(v) = obj.get("cache_affinity_ttl_secs").and_then(Value::as_u64) {
         ov.cache_affinity_ttl_secs = Some(v);
     }
-    if let Some(v) = obj.get("cache_affinity_min_quota_pct").and_then(Value::as_u64) {
+    if let Some(v) = obj
+        .get("cache_affinity_min_quota_pct")
+        .and_then(Value::as_u64)
+    {
         ov.cache_affinity_min_quota_pct = Some(v.min(100) as u8);
     }
-    if let Some(v) = obj.get("auto_land_approved_commits").and_then(Value::as_bool) {
+    if let Some(v) = obj
+        .get("auto_land_approved_commits")
+        .and_then(Value::as_bool)
+    {
         ov.auto_land_approved_commits = Some(v);
     }
     if let Some(g) = obj.get("guards").and_then(Value::as_object) {
@@ -2215,7 +2256,10 @@ mod tests {
         assert_eq!(def.family_preference_rank("codex"), 0);
         assert_eq!(def.family_preference_rank("antigravity"), 0);
         assert!(!def.global.default_resume_on_limit);
-        assert_eq!(def.global.producer_quota_policy, QuotaExhaustionPolicy::Propose);
+        assert_eq!(
+            def.global.producer_quota_policy,
+            QuotaExhaustionPolicy::Propose
+        );
         assert_eq!(
             def.global.verifier_quota_policy,
             QuotaExhaustionPolicy::SwitchAndReport
@@ -2226,7 +2270,8 @@ mod tests {
 
     #[test]
     fn spec326_atomic_0600_cascade_3_levels_and_newer_version_guard() {
-        let dir = std::env::temp_dir().join(format!("bridget-settings-326-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("bridget-settings-326-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
 
@@ -2273,7 +2318,10 @@ mod tests {
         )
         .unwrap();
         let res_parix = s2.resolve_for_project(Some("parix"));
-        assert_eq!(res_parix.effective.default_producer_class, CapabilityClass::S);
+        assert_eq!(
+            res_parix.effective.default_producer_class,
+            CapabilityClass::S
+        );
         assert_eq!(
             res_parix.sources.get("default_producer_class"),
             Some(&SettingSource::Project)
@@ -2285,7 +2333,11 @@ mod tests {
         );
         // Herite de l'instance globale :
         assert_eq!(
-            res_parix.effective.guards.forbidden_added_line_regex.as_deref(),
+            res_parix
+                .effective
+                .guards
+                .forbidden_added_line_regex
+                .as_deref(),
             Some("(?i)co-authored-by:")
         );
         assert_eq!(
@@ -2308,7 +2360,10 @@ mod tests {
             }),
         )
         .unwrap();
-        assert!(!s3.projects.contains_key("parix"), "surcharge vide nettoyee");
+        assert!(
+            !s3.projects.contains_key("parix"),
+            "surcharge vide nettoyee"
+        );
         let res_after = s3.resolve_for_project(Some("parix"));
         assert_eq!(res_after.effective.guards.max_file_bytes, Some(5_242_880));
         assert_eq!(
@@ -2330,11 +2385,13 @@ mod tests {
             CapabilityClass::S,
             vec!["claude-fable-5-2".into(), "gpt-6.2-astra".into()],
         );
-        s.classes
-            .insert(CapabilityClass::B, vec!["glm-5.4".into()]);
+        s.classes.insert(CapabilityClass::B, vec!["glm-5.4".into()]);
         s.family_order = vec!["claude".into(), "codex".into(), "antigravity".into()];
 
-        assert_eq!(s.classify_model("gpt-6.2-astra"), (CapabilityClass::S, false));
+        assert_eq!(
+            s.classify_model("gpt-6.2-astra"),
+            (CapabilityClass::S, false)
+        );
         assert_eq!(s.classify_model("GLM-5.4"), (CapabilityClass::B, false));
         assert_eq!(
             s.classify_model("brand-new-model-2027"),
@@ -2528,13 +2585,23 @@ mod tests {
             DiscoveredModelInput {
                 engine: "codex".into(),
                 model: "gpt-6.2-sol".into(),
-                supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                ],
                 observed_at: Some(1_795_950_305),
             },
             DiscoveredModelInput {
                 engine: "codex".into(),
                 model: "gpt-6.1-sol".into(),
-                supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                ],
                 observed_at: Some(1_792_053_123),
             },
             DiscoveredModelInput {

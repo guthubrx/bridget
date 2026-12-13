@@ -224,7 +224,9 @@ enum CodexActKind {
     File,
     // Idem pour `item/plan/delta` — producteur présent, zéro émission mesurée.
     Plan,
-    Approval { cancelled: bool },
+    Approval {
+        cancelled: bool,
+    },
 }
 
 impl CodexActKind {
@@ -520,7 +522,10 @@ impl CodexAppServerTransport {
                 .stdout
                 .take()
                 .ok_or_else(|| TransportError::Io("stdout Codex absent".to_string()))?;
-            (Box::new(crate::bounded_lines::BoundedLines::new(stdout)), Box::new(stdin))
+            (
+                Box::new(crate::bounded_lines::BoundedLines::new(stdout)),
+                Box::new(stdin),
+            )
         };
         let writer: Writer = Arc::new(Mutex::new(Some(output)));
         let waiters = Arc::new(Mutex::new(HashMap::new()));
@@ -2363,7 +2368,9 @@ fn record_active_act(
         // Le repère est indépendant du texte et des identifiants du fournisseur.
         let reference = (matches!(kind, CodexActKind::Approval { cancelled: true })
             && detail == Some(COMMAND_EXECUTION_APPROVAL_METHOD)
-            && value.pointer("/params/command").and_then(Value::as_str)
+            && value
+                .pointer("/params/command")
+                .and_then(Value::as_str)
                 .is_some_and(|command| !command.trim().is_empty()))
         .then(|| uuid::Uuid::new_v4().simple().to_string());
         if let Some(key) = &reference {
@@ -4494,7 +4501,9 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                 }
                 Some(method) if is_approval_request(method) => {
                     let response = approval_response(&value, &permissions);
-                    let cancelled = response.as_ref().is_some_and(|(_, p)| p["decision"] == "cancel");
+                    let cancelled = response
+                        .as_ref()
+                        .is_some_and(|(_, p)| p["decision"] == "cancel");
                     let reference = record_active_act(
                         &journal,
                         &observations,
@@ -4918,7 +4927,8 @@ fn permission_cancelled_detail(reference: Option<&str>) -> String {
              dans l’entrée approval associée à la décision cancel."
         ),
         None => "Aucune commande identifiée avec certitude. Ne déduisez pas la commande \
-                 refusée de la dernière commande du journal.".to_string(),
+                 refusée de la dernière commande du journal."
+            .to_string(),
     };
     format!(
         "permission_refused_turn_stopped : le profil a refusé une autorisation sans option \

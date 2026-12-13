@@ -2036,7 +2036,8 @@ fn decision_isolee_accepte_les_extensions_integrees_de_claude_2_1_340() {
     let ok = super::parse_isolated_decision_output(trace(builtin).as_bytes()).unwrap();
     assert_eq!(ok.candidate_id, "c001");
     // Une extension installée par l'utilisateur casse l'isolement : refus.
-    let installed = json!([{"name":"tiers","path":"/home/x/.claude/plugins/tiers","source":"tiers@market"}]);
+    let installed =
+        json!([{"name":"tiers","path":"/home/x/.claude/plugins/tiers","source":"tiers@market"}]);
     assert!(super::parse_isolated_decision_output(trace(installed).as_bytes()).is_err());
 }
 
@@ -2619,7 +2620,9 @@ fn run_steer_scenario(mode: &str, strict: bool) -> Vec<ManagedEvent> {
     let mut events = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !events.iter().any(|e: &ManagedEvent| {
-        serde_json::from_slice::<Value>(&e.raw).ok().is_some_and(|v| v["barrier"] == 1)
+        serde_json::from_slice::<Value>(&e.raw)
+            .ok()
+            .is_some_and(|v| v["barrier"] == 1)
     }) {
         assert!(Instant::now() < deadline, "barrière du faux Claude absente");
         events.extend(transport.drain_events());
@@ -2651,9 +2654,9 @@ fn finished_turns(events: &[ManagedEvent]) -> Vec<(String, String)> {
     events
         .iter()
         .filter_map(|e| match &e.kind {
-            ManagedEventKind::TurnFinished { message, response, .. } => {
-                Some((message.id.clone(), response.clone()))
-            }
+            ManagedEventKind::TurnFinished {
+                message, response, ..
+            } => Some((message.id.clone(), response.clone())),
             _ => None,
         })
         .collect()

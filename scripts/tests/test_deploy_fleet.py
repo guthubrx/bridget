@@ -98,8 +98,8 @@ class DeployFleetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             deploy_fleet.build_activation_script(
                 os_name="Darwin",
-                remote_bin="/tmp/new",
-                previous_bin="/tmp/old",
+                remote_bin="/opt/bridget-test/new",
+                previous_bin="/opt/bridget-test/old",
                 services=["com.bridget.t3"],
                 rollback_target=None,
                 preserve_existing_rollback=False,

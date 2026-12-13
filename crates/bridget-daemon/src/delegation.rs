@@ -18,7 +18,9 @@ pub(crate) const MAX_AUTO_ADMISSION_METADATA_V2_BYTES: usize = 512 * 1024;
 #[cfg(test)]
 pub(crate) const MAX_AUTO_ADMISSION_METADATA_BYTES: usize = MAX_AUTO_ADMISSION_METADATA_V1_BYTES;
 pub(crate) const MAX_TASK_ROUNDS: u32 = 8;
+#[cfg(test)]
 pub(crate) const MAX_ACTIVE_ADMISSIONS: usize = 128;
+#[cfg(test)]
 pub(crate) const MAX_ACTIVE_ADMISSIONS_PER_OWNER: usize = 16;
 
 const NATIVE_HOLDS_SLOT_SQL: &str = "json_extract(payload,'$.state') IN ('queued','starting','mission_pending','working','waiting_for_children','cancelling') OR (json_extract(payload,'$.state') IN ('result_available','failed','cancelled') AND coalesce(json_extract(payload,'$.guarded'),0)=1 AND coalesce(json_extract(payload,'$.cleanup_done'),0)=0)";
@@ -1280,7 +1282,11 @@ pub(crate) fn pre_timeout_warning_lead_secs(reply_timeout_secs: i64) -> Option<i
     if reply_timeout_secs < 300 {
         return None;
     }
-    Some((reply_timeout_secs / 10).clamp(180, 300).min(reply_timeout_secs / 3))
+    Some(
+        (reply_timeout_secs / 10)
+            .clamp(180, 300)
+            .min(reply_timeout_secs / 3),
+    )
 }
 
 /// Message de réorientation douce (`steer`) injecté à l'enfant avant l'échéance.
@@ -3000,7 +3006,10 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
     }
 
     /// Relectures terminées depuis `since` : (moteur, modèle du relecteur, approuvée au premier tour).
-    pub fn verifier_first_pass_samples(&self, since: i64) -> Result<Vec<(String, String, bool)>, String> {
+    pub fn verifier_first_pass_samples(
+        &self,
+        since: i64,
+    ) -> Result<Vec<(String, String, bool)>, String> {
         let mut stmt = self
             .conn
             .prepare(
@@ -3010,11 +3019,15 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             )
             .map_err(|error| error.to_string())?;
         let rows = stmt
-            .query_map([since], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?)))
+            .query_map([since], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?))
+            })
             .map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn quality_note(&self, task_id: &str) -> Result<Option<(String, Option<String>)>, String> {
         self.conn
             .query_row(
@@ -3156,7 +3169,10 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             let (machine, recent, compiling) = row.map_err(|error| error.to_string())?;
             out.insert(
                 machine,
-                (recent.clamp(0, 1000) as u16, compiling.clamp(0, 1000) as u16),
+                (
+                    recent.clamp(0, 1000) as u16,
+                    compiling.clamp(0, 1000) as u16,
+                ),
             );
         }
         Ok(out)
@@ -3730,7 +3746,9 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
     ) -> Result<Vec<Task>, String> {
         let capped = limit.clamp(1, 512) as i64;
         let state_clause = match state_filter {
-            "active" => "AND json_extract(t.payload,'$.state') IN ('queued','starting','mission_pending','working','waiting_for_children','cancelling')",
+            "active" => {
+                "AND json_extract(t.payload,'$.state') IN ('queued','starting','mission_pending','working','waiting_for_children','cancelling')"
+            }
             "completed" => "AND json_extract(t.payload,'$.state') = 'result_available'",
             "failed" => "AND json_extract(t.payload,'$.state') = 'failed'",
             "cancelled" => "AND json_extract(t.payload,'$.state') = 'cancelled'",

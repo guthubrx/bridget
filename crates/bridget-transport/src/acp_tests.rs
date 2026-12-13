@@ -2182,9 +2182,12 @@ fn spec511_cursor_retriable_error_banner_is_rejected_not_normal_result() {
     }
 
     // Aucun faux positif sur un compte rendu citant l'erreur ou suivi d'une conclusion.
-    assert!(acp_trailing_retriable_error_banner(
-        "J'ai vu le message « Error: RetriableError: [internal] read EADDRNOTAVAIL »."
-    ).is_none());
+    assert!(
+        acp_trailing_retriable_error_banner(
+            "J'ai vu le message « Error: RetriableError: [internal] read EADDRNOTAVAIL »."
+        )
+        .is_none()
+    );
     assert!(acp_trailing_retriable_error_banner(
         "Erreur observee :\nError: RetriableError: [internal] read EADDRNOTAVAIL\nCorrectif applique et tests verts."
     ).is_none());
@@ -2712,10 +2715,7 @@ fn lot507_discovery_allows_mcp_tool_prefix_for_bridget_read_commit_file() {
 
 #[test]
 fn spec454_discovery_allows_self_commit_view_read_with_parent_dir_and_rejects_escape_or_write() {
-    let root = std::env::temp_dir().join(format!(
-        "bridget-acp-454-{}",
-        std::process::id()
-    ));
+    let root = std::env::temp_dir().join(format!("bridget-acp-454-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let view_name = "9f0fc1fb6a159f824be52f0d7c1ce112";
     let view_dir = root.join(view_name);
@@ -2807,16 +2807,12 @@ fn spec454_discovery_allows_self_commit_view_read_with_parent_dir_and_rejects_es
 
 #[test]
 fn spec455_discovery_allows_nonexistent_commit_view_hash_typo_and_blocks_real_siblings_or_writes() {
-    let root = std::env::temp_dir().join(format!(
-        "bridget-acp-455-{}",
-        std::process::id()
-    ));
+    let root = std::env::temp_dir().join(format!("bridget-acp-455-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let views_root = root.join(".bridget-commit-views");
     // Empreintes exactes des incidents reels de 03h07 et 07h58 (64 hex).
     let actual_key = "db1ae3d0518d6d9d989d354b972ec0b062b6ebb84aaec74bd5c906a355447a81";
-    let stuttered_98 =
-        "db1ae3d0518d6d9d989d354b972ec0b062b6ebb84aaec74bd5c906a354b972ec0b062b6ebb84aaec74bd5c906a355447a81";
+    let stuttered_98 = "db1ae3d0518d6d9d989d354b972ec0b062b6ebb84aaec74bd5c906a354b972ec0b062b6ebb84aaec74bd5c906a355447a81";
     let flipped_64 = "db1ae3d0518d6d9d989d354b972ec0b062b6ebb84aaec74bd5c906a355447a82";
     let existing_sibling = "db1ae3d0518d6d9d989d354b972ec0b062b6ebb84aaec74bd5c906a355447a89";
     let unrelated_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -2899,10 +2895,8 @@ fn spec455_discovery_allows_nonexistent_commit_view_hash_typo_and_blocks_real_si
 
     // 5b) Lot 505 : collage du prefixe `project_id` et du suffixe du hash de vue (sans
     //     `.bridget-commit-views`) vers un dossier inexistant -> AUTORISE pour renvoyer ENOENT.
-    let projects_root = std::env::temp_dir().join(format!(
-        "bridget-acp-505-{}",
-        std::process::id()
-    ));
+    let projects_root =
+        std::env::temp_dir().join(format!("bridget-acp-505-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&projects_root);
     let proj_id = "auto-54c0347616de987c5493e28c7690a30a";
     let view_key_505 = "34ab6db7ffa27a0e4044d2146096b6e3690f17ca43fab918f3e275aed2356fbe";
@@ -3056,7 +3050,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 read session
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-434"}}'
 read prompt
-sleep 1.4
+sleep 2.3
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-434","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reponse apres la moitie de la fenetre"}}}}'
 echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 while read remaining; do :; done
@@ -3083,17 +3077,18 @@ while read remaining; do :; done
     )
     .unwrap();
 
-    // Fenetre deadline_at = now + 2 s : le script dort 1,4 s, donc les derniers
-    // ~400 ms se deroulent dans la seconde moitie de la fenetre (elapsed > remaining).
+    // Fenetre deadline_at = now_secs + 4 s (3,0..4,0 s reels quelle que soit la fraction
+    // de seconde) : le script dort 2,3 s, donc > 2,0 s (toujours dans la seconde moitie)
+    // tout en gardant >= 0,7 s de marge avant l'expiration meme sur un runner CI charge.
     let now_secs = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let mut msg = message("msg-434-no-spin");
-    msg.deadline_at = Some(now_secs + 2);
+    msg.deadline_at = Some(now_secs + 4);
     transport.deliver(&msg).unwrap();
 
-    let wait_until = Instant::now() + Duration::from_secs(5);
+    let wait_until = Instant::now() + Duration::from_secs(7);
     let mut finished = None;
     while Instant::now() < wait_until && finished.is_none() {
         for event in transport.drain_events() {
@@ -3113,10 +3108,10 @@ while read remaining; do :; done
     assert_eq!(message_id, "msg-434-no-spin");
     assert_eq!(response, "Reponse apres la moitie de la fenetre");
     let calls = clock_calls.load(Ordering::Relaxed);
-    // Avec poll_interval=20 ms sur ~1,4 s, on attend ~70 iterations (<< 300).
-    // Avant le correctif, les 400 ms de la seconde moitie faisaient > 100 000 iterations.
+    // Avec poll_interval=20 ms sur ~2,3 s, on attend ~115 iterations (<< 400).
+    // Avant le correctif, la seconde moitie faisait > 100 000 iterations.
     assert!(
-        calls < 300,
+        calls < 400,
         "boucle serree detectee dans la seconde moitie de deadline_at : {calls} appels horloge"
     );
 }
@@ -3154,10 +3149,8 @@ fn inc_20261206_acp_third_party_quota_banner_rejected_as_usage_limit() {
 
 #[test]
 fn lot1_discovery_strict_allowlist_denies_unknown_kinds_and_write_payload_keys() {
-    let root = std::env::temp_dir().join(format!(
-        "bridget-acp-lot1-allowlist-{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("bridget-acp-lot1-allowlist-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
@@ -3195,8 +3188,7 @@ fn lot1_discovery_strict_allowlist_denies_unknown_kinds_and_write_payload_keys()
         "kind": "fetch",
         "title": "File src/lib.rs"
     }));
-    let (reply, _) =
-        permission_response_in_cwd(&fetch_kind, "deny", false, Some(&root)).unwrap();
+    let (reply, _) = permission_response_in_cwd(&fetch_kind, "deny", false, Some(&root)).unwrap();
     assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
 
     // 3) kind absent avec titre non liste-blanche -> REFUSE
@@ -3205,12 +3197,18 @@ fn lot1_discovery_strict_allowlist_denies_unknown_kinds_and_write_payload_keys()
         "title": "Apply src/lib.rs",
         "locations": [{"path": "src/lib.rs"}]
     }));
-    let (reply, _) =
-        permission_response_in_cwd(&custom_title, "deny", false, Some(&root)).unwrap();
+    let (reply, _) = permission_response_in_cwd(&custom_title, "deny", false, Some(&root)).unwrap();
     assert_eq!(reply["result"]["outcome"]["optionId"], "reject-1");
 
     // 4) kind = "read" mais rawInput contient une cle d'ecriture (`file_text` / `new_content` / `body`) -> REFUSE
-    for write_key in ["file_text", "new_content", "body", "text", "old_text", "new_text"] {
+    for write_key in [
+        "file_text",
+        "new_content",
+        "body",
+        "text",
+        "old_text",
+        "new_text",
+    ] {
         let disguised = make_req(json!({
             "toolCallId": format!("tc-{write_key}"),
             "kind": "read",

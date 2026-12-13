@@ -208,8 +208,7 @@ pub(crate) fn masquer_texte_secrets(texte: &str, mots_sup: &[String]) -> String 
             let has_open_quote = matches!(pbytes[idx], b'"' | b'\'');
             let key_start = if has_open_quote { idx + 1 } else { idx };
             let boundary_ok = key_start == 0
-                || !lbytes[key_start - 1].is_ascii_alphanumeric()
-                    && lbytes[key_start - 1] != b'_';
+                || !lbytes[key_start - 1].is_ascii_alphanumeric() && lbytes[key_start - 1] != b'_';
             if boundary_ok && key_start < lbytes.len() {
                 for mot in &mots {
                     let mb = mot.as_bytes();
@@ -217,9 +216,10 @@ pub(crate) fn masquer_texte_secrets(texte: &str, mots_sup: &[String]) -> String 
                         && &lbytes[key_start..key_start + mb.len()] == mb
                     {
                         let mut k = key_start + mb.len();
-                        if has_open_quote && k < pbytes.len() && pbytes[k] == pbytes[idx] {
-                            k += 1;
-                        } else if k < pbytes.len() && matches!(pbytes[k], b'"' | b'\'') {
+                        if k < pbytes.len()
+                            && ((has_open_quote && pbytes[k] == pbytes[idx])
+                                || matches!(pbytes[k], b'"' | b'\''))
+                        {
                             k += 1;
                         }
                         while k < pbytes.len() && matches!(pbytes[k], b' ' | b'\t') {
@@ -373,7 +373,9 @@ pub(crate) fn valider_url_https_publique(brut: &str, libelle: &str) -> Result<St
         return Err(format!("L'URL {libelle} doit utiliser le protocole HTTPS."));
     }
     if has_creds {
-        return Err(format!("L'URL {libelle} ne doit pas contenir d'identifiants."));
+        return Err(format!(
+            "L'URL {libelle} ne doit pas contenir d'identifiants."
+        ));
     }
     if est_hote_interdit(host) {
         return Err(format!(
@@ -977,7 +979,10 @@ pub(crate) fn decoder_code_appairage_kairn(brut: &str) -> Result<CodeAppairageKa
     })
 }
 
-fn assainir_liaison_roadmap(brut: Option<&Value>, projet_id_defaut: &str) -> Option<LiaisonRoadmap> {
+fn assainir_liaison_roadmap(
+    brut: Option<&Value>,
+    projet_id_defaut: &str,
+) -> Option<LiaisonRoadmap> {
     let obj = brut?.as_object()?;
     if let Some(f) = obj.get("fournisseur").and_then(Value::as_str)
         && f != "kairn"
@@ -1081,7 +1086,11 @@ fn spawn_kairn_ingest_sync(base_dir: PathBuf, incident_id: String, base_url: Str
                 if !store.reglages.pont_kairn_actif {
                     return;
                 }
-                let Some(found) = store.incidents.iter().find(|i| i.id == incident_id).cloned()
+                let Some(found) = store
+                    .incidents
+                    .iter()
+                    .find(|i| i.id == incident_id)
+                    .cloned()
                 else {
                     return;
                 };
@@ -1103,13 +1112,12 @@ fn spawn_kairn_ingest_sync(base_dir: PathBuf, incident_id: String, base_url: Str
                 url.trim_end_matches('/'),
                 url_encode_component(projet_id)
             );
-            let charge =
-                construire_charge_pont_kairn(
-                    &inc,
-                    &base_url,
-                    &reglages.mots_cles_masques_sup,
-                    &reglages.ton_reponse,
-                );
+            let charge = construire_charge_pont_kairn(
+                &inc,
+                &base_url,
+                &reglages.mots_cles_masques_sup,
+                &reglages.ton_reponse,
+            );
             let Ok(body) = serde_json::to_string(&charge) else {
                 return;
             };
@@ -1173,10 +1181,7 @@ fn spawn_kairn_ingest_sync(base_dir: PathBuf, incident_id: String, base_url: Str
     });
 }
 
-fn check_kairn_incoming_bearer(
-    state: &ConsoleState,
-    headers: &HeaderMap,
-) -> Result<(), Response> {
+fn check_kairn_incoming_bearer(state: &ConsoleState, headers: &HeaderMap) -> Result<(), Response> {
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
@@ -1488,7 +1493,11 @@ pub(crate) async fn route_api_incidents_statut_patch(
         cloned
     };
 
-    spawn_kairn_ingest_sync(base_dir, updated.id.clone(), state.public_base_url(&headers));
+    spawn_kairn_ingest_sync(
+        base_dir,
+        updated.id.clone(),
+        state.public_base_url(&headers),
+    );
     json_with_headers(
         StatusCode::OK,
         json!({ "ok": true, "incident": incident_to_summary_json(&updated) }),
@@ -1605,7 +1614,11 @@ pub(crate) async fn route_api_incidents_reponses_post(
         cloned
     };
 
-    spawn_kairn_ingest_sync(base_dir, updated.id.clone(), state.public_base_url(&headers));
+    spawn_kairn_ingest_sync(
+        base_dir,
+        updated.id.clone(),
+        state.public_base_url(&headers),
+    );
     json_with_headers(
         StatusCode::CREATED,
         json!({ "ok": true, "incident": incident_to_summary_json(&updated) }),
@@ -1999,7 +2012,11 @@ pub(crate) async fn route_api_incidents_piece_relais(
             .incidents
             .iter()
             .find(|i| i.id == id)
-            .and_then(|i| i.pieces.iter().find(|p| p.id == piece_id && p.purgee_le.is_none()))
+            .and_then(|i| {
+                i.pieces
+                    .iter()
+                    .find(|p| p.id == piece_id && p.purgee_le.is_none())
+            })
             .cloned()
     };
     let Some(piece) = piece_meta else {
@@ -2145,10 +2162,7 @@ pub(crate) async fn route_api_incidents_brouillon_post(
                 json!({ "ok": true, "idempotent": true, "incident": incident_to_summary_json(inc) }),
             );
         }
-        let message = truncate_chars(
-            masquer_texte_secrets(&body.message, &mots).trim(),
-            4000,
-        );
+        let message = truncate_chars(masquer_texte_secrets(&body.message, &mots).trim(), 4000);
         if message.is_empty() {
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -2306,7 +2320,11 @@ pub(crate) async fn route_api_incidents_brouillon_valider(
         cloned
     };
 
-    spawn_kairn_ingest_sync(base_dir, updated.id.clone(), state.public_base_url(&headers));
+    spawn_kairn_ingest_sync(
+        base_dir,
+        updated.id.clone(),
+        state.public_base_url(&headers),
+    );
     json_with_headers(
         StatusCode::OK,
         json!({ "ok": true, "incident": incident_to_summary_json(&updated) }),
@@ -2468,19 +2486,11 @@ mod tests {
             brouillon_reponse: None,
             cles_brouillons_vues: Vec::new(),
         };
-        let charge = construire_charge_pont_kairn(
-            &inc,
-            "https://bridget.cartae.app",
-            &[],
-            "tutoiement",
-        );
+        let charge =
+            construire_charge_pont_kairn(&inc, "https://bridget.cartae.app", &[], "tutoiement");
         assert_eq!(charge["ticket"]["tonReponse"], json!("tutoiement"));
-        let charge_def = construire_charge_pont_kairn(
-            &inc,
-            "https://bridget.cartae.app",
-            &[],
-            "invalide",
-        );
+        let charge_def =
+            construire_charge_pont_kairn(&inc, "https://bridget.cartae.app", &[], "invalide");
         assert_eq!(charge_def["ticket"]["tonReponse"], json!("vouvoiement"));
     }
 }

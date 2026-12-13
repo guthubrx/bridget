@@ -940,7 +940,10 @@ fn check_daemon_master_matches_local(
     Ok(())
 }
 
-pub(crate) fn require_local_master_authority(namespace_root: &Path, socket_path: &Path) -> Result<(), String> {
+pub(crate) fn require_local_master_authority(
+    namespace_root: &Path,
+    socket_path: &Path,
+) -> Result<(), String> {
     let local_machine = crate::build_info::local_host();
     let daemon_host = query_daemon_host(socket_path);
     check_daemon_master_matches_local(&local_machine, daemon_host.as_deref())?;

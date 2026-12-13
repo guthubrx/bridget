@@ -572,8 +572,8 @@ pub(super) fn reattest(
 ) -> Result<crate::t3code_mcp::SessionProof, String> {
     let binding = {
         let st = state.lock().recover_poison();
-        let (owner, instance) = live_connection_identity(&st, connection)
-            .ok_or("origin_binding_unavailable")?;
+        let (owner, instance) =
+            live_connection_identity(&st, connection).ok_or("origin_binding_unavailable")?;
         let (primary_opt, thread) = if let Some(route) = st.router.get_agent(&owner) {
             let primary = route.connection_id.clone();
             if let Some(thread) = st.t3_thread_bindings.get(&primary).and_then(|t| t.clone()) {
@@ -601,14 +601,13 @@ pub(super) fn reattest(
             return Err("origin_worker_unavailable".into());
         }
         if primary_opt.is_some() {
-            human_authority_guard(&st, &thread, &agent_communication_project(&st, &owner)).map_err(
-                |err| match err {
+            human_authority_guard(&st, &thread, &agent_communication_project(&st, &owner))
+                .map_err(|err| match err {
                     bridget_transport::protocol::HumanThreadViewError::BindingUnavailable => {
                         "origin_binding_unavailable"
                     }
                     _ => "permission_attestation_unavailable",
-                },
-            )?;
+                })?;
         } else {
             verify_hot_reload_grace_authority(&st, &owner, &instance, &thread, &host)?;
         }
@@ -985,10 +984,7 @@ fn parent_operation(
                 && !st.delegation_store.revoked(instance)?
         }
     };
-    if !binding_valid
-        || host_for_owner(&st, owner)? != binding.0
-        || current_worker != binding.2
-    {
+    if !binding_valid || host_for_owner(&st, owner)? != binding.0 || current_worker != binding.2 {
         return Err("origin_binding_unavailable".into());
     }
     if binding.2.as_ref().is_some_and(|expected| {

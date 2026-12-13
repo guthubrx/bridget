@@ -457,9 +457,7 @@ fn run_with_args(args: Vec<String>) {
                 }
             },
             _ => {
-                eprintln!(
-                    "Usage : bridget fleet <preflight|add-machine|remove-machine> ..."
-                );
+                eprintln!("Usage : bridget fleet <preflight|add-machine|remove-machine> ...");
                 crate::cli_table::exit(2);
             }
         },
@@ -503,7 +501,10 @@ fn run_with_args(args: Vec<String>) {
                     }
                     Err(error) => {
                         if as_json {
-                            println!("{}", serde_json::json!({"status":"error","reloaded":false,"error":error}));
+                            println!(
+                                "{}",
+                                serde_json::json!({"status":"error","reloaded":false,"error":error})
+                            );
                         } else {
                             eprintln!("bridget registry reload : {error}");
                         }
@@ -5730,9 +5731,9 @@ fn print_idempotency_issue(issue: &IdempotencyIssue, options: &IdempotentSendOpt
                 "CONSERVÉ SANS RÉVEIL ({reason_code}): id={} issued_at={} — {}",
                 options.id,
                 options.issued_at,
-                retained_detail.as_deref().unwrap_or(
-                    "réponse conservée dans le ledger sans réveil du destinataire"
-                )
+                retained_detail
+                    .as_deref()
+                    .unwrap_or("réponse conservée dans le ledger sans réveil du destinataire")
             );
         }
         IdempotencyIssue::Accepted {
@@ -9488,9 +9489,7 @@ mod depot_tests {
             delivery_id: Some("livraison-1".to_string()),
             delivery_mode: None,
         }));
-        assert!(send_deposited(&IdempotencyIssue::accepted(
-            1_700_000_060,
-        )));
+        assert!(send_deposited(&IdempotencyIssue::accepted(1_700_000_060,)));
     }
 
     /// La contre-épreuve : sans `delivery_id`, le sort est réellement inconnu.

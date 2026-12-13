@@ -10,14 +10,13 @@ use bridget_transport::protocol::{
     DEFAULT_GRAPH_MAP_CONCURRENCY, DelegateGraphRequest, DelegateGraphStep, FallbackTarget,
     GraphBudget, GraphConvergenceEscalation, GraphConvergenceLoop, GraphDeterministicGate,
     GraphFailurePolicy, GraphMapSpec, GraphModelTier, GraphNotifyPolicy, GraphSpecialistHandoff,
-    GraphStepCondition,
-    MAX_CONVERGENCE_ITERATIONS, MAX_ESCALATION_CANDIDATES, MAX_ESCALATION_CANDIDATES_WITHOUT_GATE,
-    MAX_ESCALATION_EXTRA_ITERATIONS, MAX_GATE_TIMEOUT_SECS, MAX_GRAPH_BUDGET_DURATION_SECS,
-    MAX_GRAPH_BUDGET_FRONTIER_ROUNDS, MAX_GRAPH_BUDGET_ROUNDS, MAX_GRAPH_MAP_CONCURRENCY,
-    MAX_GRAPH_MAP_ITEM_BYTES, MAX_GRAPH_MAP_ITEMS, MAX_TOTAL_CONVERGENCE_ITERATIONS,
-    MIN_CONVERGENCE_ITERATIONS, MIN_ESCALATION_EXTRA_ITERATIONS, MIN_GATE_TIMEOUT_SECS,
-    MIN_GRAPH_BUDGET_DURATION_SECS, MIN_GRAPH_MAP_ITEMS, NativeDelegationRequest, SpawnPosture,
-    WorkspaceRequest,
+    GraphStepCondition, MAX_CONVERGENCE_ITERATIONS, MAX_ESCALATION_CANDIDATES,
+    MAX_ESCALATION_CANDIDATES_WITHOUT_GATE, MAX_ESCALATION_EXTRA_ITERATIONS, MAX_GATE_TIMEOUT_SECS,
+    MAX_GRAPH_BUDGET_DURATION_SECS, MAX_GRAPH_BUDGET_FRONTIER_ROUNDS, MAX_GRAPH_BUDGET_ROUNDS,
+    MAX_GRAPH_MAP_CONCURRENCY, MAX_GRAPH_MAP_ITEM_BYTES, MAX_GRAPH_MAP_ITEMS,
+    MAX_TOTAL_CONVERGENCE_ITERATIONS, MIN_CONVERGENCE_ITERATIONS, MIN_ESCALATION_EXTRA_ITERATIONS,
+    MIN_GATE_TIMEOUT_SECS, MIN_GRAPH_BUDGET_DURATION_SECS, MIN_GRAPH_MAP_ITEMS,
+    NativeDelegationRequest, SpawnPosture, WorkspaceRequest,
 };
 use bridget_transport::{DaemonToWrapper, WrapperToDaemon};
 use serde_json::{Value, json};
@@ -285,7 +284,9 @@ fn parse_task_quality(
     let text = |key: &str| match args.get(key) {
         None => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(ClientError::InvalidParams(format!("{key} doit être une chaîne"))),
+        Some(_) => Err(ClientError::InvalidParams(format!(
+            "{key} doit être une chaîne"
+        ))),
     };
     let (quality, reason) = (text("quality")?, text("quality_reason")?);
     crate::delegation::validate_task_quality(quality.as_deref(), reason.as_deref())
@@ -325,10 +326,7 @@ const AUTO_DELEGATE_ALLOWED_FIELDS: &[&str] = &[
 const TIER_S_REASON_MIN_CHARS: usize = 12;
 const TIER_S_REASON_MAX_CHARS: usize = 240;
 
-fn parse_tier_reason_opt(
-    raw: Option<&Value>,
-    prefix: &str,
-) -> Result<Option<String>, ClientError> {
+fn parse_tier_reason_opt(raw: Option<&Value>, prefix: &str) -> Result<Option<String>, ClientError> {
     let Some(val) = raw else {
         return Ok(None);
     };
@@ -342,8 +340,7 @@ fn parse_tier_reason_opt(
     })?;
     let trimmed = s.trim();
     let count = trimmed.chars().count();
-    if count < TIER_S_REASON_MIN_CHARS
-        || count > TIER_S_REASON_MAX_CHARS
+    if !(TIER_S_REASON_MIN_CHARS..=TIER_S_REASON_MAX_CHARS).contains(&count)
         || trimmed.chars().any(bridget_core::is_disallowed_control)
     {
         return Err(ClientError::InvalidParams(format!(
@@ -383,7 +380,9 @@ fn enforce_tier_s_justification(
 /// Familles de modèles de classe S (les plus coûteux), comme le repli du cockpit.
 fn is_class_s_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
-    ["opus", "fable", "astra", "neon"].iter().any(|family| lower.contains(family))
+    ["opus", "fable", "astra", "neon"]
+        .iter()
+        .any(|family| lower.contains(family))
 }
 
 /// Un modèle de classe S imposé doit être confirmé : la classe A reste le défaut.
@@ -396,10 +395,11 @@ fn enforce_class_s_model_confirmation(
     prefix: &str,
     task: &mut String,
 ) -> Result<(), ClientError> {
-    let imposed = model
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .or_else(|| pin.and_then(|p| p.model.as_deref()).map(str::trim).filter(|m| !m.is_empty()));
+    let imposed = model.map(str::trim).filter(|m| !m.is_empty()).or_else(|| {
+        pin.and_then(|p| p.model.as_deref())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    });
     let Some(imposed) = imposed else {
         return Ok(());
     };
@@ -559,7 +559,9 @@ fn parse_graph_pre_verify(
     }
     let tier = match obj.get("tier") {
         None | Some(Value::Null) => bridget_transport::protocol::CapabilityClass::B,
-        Some(v) => parse_capability_class_field(v, &format!("steps[{idx}].convergence.pre_verify.tier"))?,
+        Some(v) => {
+            parse_capability_class_field(v, &format!("steps[{idx}].convergence.pre_verify.tier"))?
+        }
     };
     if tier == bridget_transport::protocol::CapabilityClass::S {
         return Err(ClientError::InvalidParams(format!(
@@ -619,7 +621,11 @@ fn parse_graph_land_policy(
     let enabled = match obj.get("enabled") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
-        _ => return Err(ClientError::InvalidParams("on_approve_land.enabled doit etre un booleen.".into())),
+        _ => {
+            return Err(ClientError::InvalidParams(
+                "on_approve_land.enabled doit etre un booleen.".into(),
+            ));
+        }
     };
     let target_branch = match obj.get("target_branch") {
         None | Some(Value::Null) => "main".into(),
@@ -1543,7 +1549,10 @@ fn required_machine(step: &DelegateGraphStep) -> Option<String> {
 /// Deux machines exigées incompatibles sont refusées dès l'admission.
 fn co_locate_base_steps(steps: &mut [DelegateGraphStep]) -> Result<(), ClientError> {
     for idx in 0..steps.len() {
-        let (Some(parent_id), Some(machine)) = (steps[idx].base_from_step.clone(), required_machine(&steps[idx])) else {
+        let (Some(parent_id), Some(machine)) = (
+            steps[idx].base_from_step.clone(),
+            required_machine(&steps[idx]),
+        ) else {
             continue;
         };
         let Some(parent) = steps.iter().position(|s| s.step_id == parent_id) else {
@@ -1551,8 +1560,17 @@ fn co_locate_base_steps(steps: &mut [DelegateGraphStep]) -> Result<(), ClientErr
         };
         let child_id = steps[idx].step_id.clone();
         let parent_machine = required_machine(&steps[parent]).or_else(|| {
-            steps[parent].pin.as_ref().and_then(|p| p.machine_id.clone())
-                .or_else(|| steps[parent].delegation.pin.as_ref().and_then(|p| p.machine_id.clone()))
+            steps[parent]
+                .pin
+                .as_ref()
+                .and_then(|p| p.machine_id.clone())
+                .or_else(|| {
+                    steps[parent]
+                        .delegation
+                        .pin
+                        .as_ref()
+                        .and_then(|p| p.machine_id.clone())
+                })
         });
         match parent_machine {
             Some(existing) if existing != machine => {
@@ -1682,10 +1700,15 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         }
         let step_tier = match step_obj.get("tier") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(parse_capability_class_field(v, &format!("steps[{idx}].tier"))?),
+            Some(v) => Some(parse_capability_class_field(
+                v,
+                &format!("steps[{idx}].tier"),
+            )?),
         };
-        let step_tier_reason =
-            parse_tier_reason_opt(step_obj.get("tier_reason"), &format!("steps[{idx}].tier_reason"))?;
+        let step_tier_reason = parse_tier_reason_opt(
+            step_obj.get("tier_reason"),
+            &format!("steps[{idx}].tier_reason"),
+        )?;
         let step_pin = match step_obj.get("pin") {
             None | Some(Value::Null) => None,
             Some(v) => Some(parse_delegation_pin(v, &format!("steps[{idx}].pin"))?),
@@ -1914,10 +1937,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         // Accepter aussi `delegation.workspace.base_from_step` comme sucre syntaxique et le remonter
         // au niveau de l'étape sans altérer `WorkspaceRequest` sur le fil protocolaire.
         let mut normalized_del;
-        let del_for_parse = if raw_del
-            .pointer("/workspace/base_from_step")
-            .is_some()
-        {
+        let del_for_parse = if raw_del.pointer("/workspace/base_from_step").is_some() {
             normalized_del = raw_del.clone();
             let ws_base = normalized_del
                 .as_object_mut()
@@ -3451,10 +3471,7 @@ fn execute_with_proof(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let compact = args
-                    .get("compact")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(true);
                 if machine_filter.is_some() || engine_filter.is_some() || compact {
                     apply_capabilities_filter(&mut result, machine_filter, engine_filter, compact);
                 }
@@ -3485,14 +3502,19 @@ pub(crate) fn apply_capabilities_filter(
     let matches_engine = |entry: &Value| -> bool {
         match engine {
             None => true,
-            Some(target) => entry
-                .get("engine")
-                .and_then(Value::as_str)
-                .is_some_and(|e| e.eq_ignore_ascii_case(target))
-                || entry
-                    .get("agent_type")
+            Some(target) => {
+                entry
+                    .get("engine")
                     .and_then(Value::as_str)
-                    .is_some_and(|a| a.to_ascii_lowercase().contains(&target.to_ascii_lowercase())),
+                    .is_some_and(|e| e.eq_ignore_ascii_case(target))
+                    || entry
+                        .get("agent_type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|a| {
+                            a.to_ascii_lowercase()
+                                .contains(&target.to_ascii_lowercase())
+                        })
+            }
         }
     };
 
@@ -4852,8 +4874,17 @@ mod workspace_text321_tests {
         assert!(after * 5 < before, "before={before} after={after}");
         assert_eq!(raw["fleet"]["options"].as_array().unwrap().len(), 1);
         assert_eq!(raw["fleet"]["options"][0]["model"], "gpt-6.2-sol");
-        assert_eq!(raw["fleet"]["connection_catalogues"].as_array().unwrap().len(), 1);
-        assert_eq!(raw["fleet"]["connection_catalogues"][0]["announced_models_count"], 1);
+        assert_eq!(
+            raw["fleet"]["connection_catalogues"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            raw["fleet"]["connection_catalogues"][0]["announced_models_count"],
+            1
+        );
         assert!(raw.get("catalogue_guidance").is_none());
         assert_eq!(raw["providers"].as_array().unwrap().len(), 1);
         assert_eq!(raw["filtered"]["compact"], true);
@@ -4880,17 +4911,19 @@ mod workspace_text321_tests {
         assert!(handoff.include_blackboard);
         assert!(handoff.include_commits);
 
-        assert!(parse_delegate_graph(&json!({
-            "request_id": "g-handoff-bad",
-            "on_complete_handoff": {
-                "role_id": "role-x",
-                "on_states": ["unknown_state"]
-            },
-            "steps": [
-                { "step_id": "build", "delegation": { "task": "build", "cwd": "/tmp" } }
-            ]
-        }))
-        .is_err());
+        assert!(
+            parse_delegate_graph(&json!({
+                "request_id": "g-handoff-bad",
+                "on_complete_handoff": {
+                    "role_id": "role-x",
+                    "on_states": ["unknown_state"]
+                },
+                "steps": [
+                    { "step_id": "build", "delegation": { "task": "build", "cwd": "/tmp" } }
+                ]
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -4927,23 +4960,25 @@ mod workspace_text321_tests {
         ));
 
         // Conflit entre step.base_from_step et delegation.workspace.base_from_step -> refusé.
-        assert!(parse_delegate_graph(&json!({
-            "request_id": "g-chain-conflict",
-            "steps": [
-                { "step_id": "a", "delegation": { "task": "a", "cwd": "/tmp" } },
-                {
-                    "step_id": "b",
-                    "depends_on": ["a"],
-                    "base_from_step": "a",
-                    "delegation": {
-                        "task": "b",
-                        "cwd": "/tmp",
-                        "workspace": { "strategy": "worktree", "base_from_step": "autre" }
+        assert!(
+            parse_delegate_graph(&json!({
+                "request_id": "g-chain-conflict",
+                "steps": [
+                    { "step_id": "a", "delegation": { "task": "a", "cwd": "/tmp" } },
+                    {
+                        "step_id": "b",
+                        "depends_on": ["a"],
+                        "base_from_step": "a",
+                        "delegation": {
+                            "task": "b",
+                            "cwd": "/tmp",
+                            "workspace": { "strategy": "worktree", "base_from_step": "autre" }
+                        }
                     }
-                }
-            ]
-        }))
-        .is_err());
+                ]
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -4990,7 +5025,10 @@ mod workspace_text321_tests {
             Some("BR-C6-PONT-KAIRN")
         );
         assert_eq!(
-            graph.steps[0].roadmap_ref.as_ref().map(|r| r.item_id.as_str()),
+            graph.steps[0]
+                .roadmap_ref
+                .as_ref()
+                .map(|r| r.item_id.as_str()),
             Some("spec323-lot1a-roadmap-ref-liens")
         );
 
@@ -5020,7 +5058,10 @@ mod workspace_text321_tests {
         ) else {
             panic!("InvalidParams attendu sur URL javascript:");
         };
-        assert!(msg_xss.contains("https://"), "message inattendu : {msg_xss}");
+        assert!(
+            msg_xss.contains("https://"),
+            "message inattendu : {msg_xss}"
+        );
 
         // Rejet local sur item_id invalide dans bridget_delegate_graph.
         let Err(ClientError::InvalidParams(msg_bad_id)) = execute_with_proof(
@@ -5086,7 +5127,9 @@ mod workspace_text321_tests {
             never_touched,
             None,
         ) else {
-            panic!("InvalidParams local attendu pour worktree sans expected_base_commit ni base_from_step");
+            panic!(
+                "InvalidParams local attendu pour worktree sans expected_base_commit ni base_from_step"
+            );
         };
         assert_ne!(msg.trim(), "graph_invalid");
         for expected in [
@@ -5223,24 +5266,65 @@ mod class_s_confirmation_tests {
     fn modele_classe_s_impose_demande_confirmation_puis_l_accorde() {
         let mut task = "travail".to_string();
         let Err(ClientError::InvalidParams(message)) = enforce_class_s_model_confirmation(
-            Some("claude-opus-5-5"), None, false, "bridget_auto_delegate", &mut task,
+            Some("claude-opus-5-5"),
+            None,
+            false,
+            "bridget_auto_delegate",
+            &mut task,
         ) else {
             panic!("confirmation attendue");
         };
-        assert!(message.contains("classe S") && message.contains("tier=\"A\"") && message.contains("pin"));
+        assert!(
+            message.contains("classe S")
+                && message.contains("tier=\"A\"")
+                && message.contains("pin")
+        );
         assert!(!message.contains(['\u{2014}', '\u{2013}']));
-        assert!(!message.contains("monument"), "aucune raison toute faite à recopier");
+        assert!(
+            !message.contains("monument"),
+            "aucune raison toute faite à recopier"
+        );
         // Une raison de pin portant sur une machine ne confirme pas le modèle.
         let machine_only = pin(None, "Chrome Metal disponible sur le M1 seulement");
-        assert!(enforce_class_s_model_confirmation(
-            Some("claude-opus-5-5"), Some(&machine_only), false, "p", &mut task).is_err());
+        assert!(
+            enforce_class_s_model_confirmation(
+                Some("claude-opus-5-5"),
+                Some(&machine_only),
+                false,
+                "p",
+                &mut task
+            )
+            .is_err()
+        );
         // Confirmée : accordée et tracée dans la consigne.
-        let confirmed = pin(Some("claude-opus-5-5"), "Refonte du solveur de contraintes, échec en A");
-        enforce_class_s_model_confirmation(Some("claude-opus-5-5"), Some(&confirmed), false, "p", &mut task).unwrap();
+        let confirmed = pin(
+            Some("claude-opus-5-5"),
+            "Refonte du solveur de contraintes, échec en A",
+        );
+        enforce_class_s_model_confirmation(
+            Some("claude-opus-5-5"),
+            Some(&confirmed),
+            false,
+            "p",
+            &mut task,
+        )
+        .unwrap();
         assert!(task.starts_with("[Justification modèle classe S : Refonte du solveur"));
         // Classe S déjà justifiée par tier=S, ou modèle de classe A : rien à demander.
-        assert!(enforce_class_s_model_confirmation(Some("gpt-6.2-astra"), None, true, "p", &mut task).is_ok());
-        assert!(enforce_class_s_model_confirmation(Some("claude-sonnet-5-5"), None, false, "p", &mut task).is_ok());
+        assert!(
+            enforce_class_s_model_confirmation(Some("gpt-6.2-astra"), None, true, "p", &mut task)
+                .is_ok()
+        );
+        assert!(
+            enforce_class_s_model_confirmation(
+                Some("claude-sonnet-5-5"),
+                None,
+                false,
+                "p",
+                &mut task
+            )
+            .is_ok()
+        );
         assert!(enforce_class_s_model_confirmation(None, None, false, "p", &mut task).is_ok());
     }
 }
@@ -5254,7 +5338,8 @@ mod co_location_tests {
             "expected_base_commit":"a".repeat(40),"posture":"development","workspace":{"strategy":"worktree"}}});
         if let Some(pin) = parent_extra.get("pin") {
             parent["pin"] = pin.clone();
-            parent["delegation"]["task"] = json!("[Justification machine (cartae) : essai]\n\ncorriger");
+            parent["delegation"]["task"] =
+                json!("[Justification machine (cartae) : essai]\n\ncorriger");
         }
         json!({"request_id":"g-coloc","steps":[parent,
             {"step_id":"controles_m1","depends_on":["correction"],"base_from_step":"correction","pin":child_pin,
@@ -5264,12 +5349,16 @@ mod co_location_tests {
 
     #[test]
     fn etape_de_base_placee_sur_la_machine_exigee_ou_refus_des_l_admission() {
-        let pin = json!({"machine_id":"macbook-m1","reason":"Chrome Metal sur le M1","strict":true});
+        let pin =
+            json!({"machine_id":"macbook-m1","reason":"Chrome Metal sur le M1","strict":true});
         let parsed = parse_delegate_graph(&graph(pin.clone(), json!({}))).expect("graphe admis");
         let parent_pin = parsed.steps[0].pin.as_ref().expect("pin de colocalisation");
         assert_eq!(parent_pin.machine_id.as_deref(), Some("macbook-m1"));
         assert!(parent_pin.strict);
-        let conflict = graph(pin, json!({"pin":{"machine_id":"cartae","reason":"données sur cartae","strict":true}}));
+        let conflict = graph(
+            pin,
+            json!({"pin":{"machine_id":"cartae","reason":"données sur cartae","strict":true}}),
+        );
         let Err(ClientError::InvalidParams(message)) = parse_delegate_graph(&conflict) else {
             panic!("refus attendu");
         };

@@ -598,8 +598,14 @@ fn routing338_declared_order_and_antigravity_claude_explicit_only() {
             },
         )
         .unwrap();
-    let agy_models: Vec<&str> = agy_only.iter().map(|s| s.candidate.model.as_str()).collect();
-    assert_eq!(agy_models, vec!["gemini-4-neon-high", "gemini-3.8-flash-high"]);
+    let agy_models: Vec<&str> = agy_only
+        .iter()
+        .map(|s| s.candidate.model.as_str())
+        .collect();
+    assert_eq!(
+        agy_models,
+        vec!["gemini-4-neon-high", "gemini-3.8-flash-high"]
+    );
 
     // 3. Avec connection_id="antigravity-cartae" seul : idem, claude-* exclu.
     let agy_conn_only = registry
@@ -649,7 +655,10 @@ fn routing338_declared_order_and_antigravity_claude_explicit_only() {
         )
         .unwrap();
     assert_eq!(explicit_engine.len(), 1);
-    assert_eq!(explicit_engine[0].candidate.connection_id, "antigravity-cartae");
+    assert_eq!(
+        explicit_engine[0].candidate.connection_id,
+        "antigravity-cartae"
+    );
     assert_eq!(explicit_engine[0].candidate.model, "claude-opus-5-5-high");
 
     // 6. Avec connection_id="antigravity-cartae" ET model="claude-opus-5-5-high" : autorisé.
@@ -664,7 +673,10 @@ fn routing338_declared_order_and_antigravity_claude_explicit_only() {
         )
         .unwrap();
     assert_eq!(explicit_conn.len(), 1);
-    assert_eq!(explicit_conn[0].candidate.connection_id, "antigravity-cartae");
+    assert_eq!(
+        explicit_conn[0].candidate.connection_id,
+        "antigravity-cartae"
+    );
     assert_eq!(explicit_conn[0].candidate.model, "claude-opus-5-5-high");
 
     // 7. Le catalogue public continue d'annoncer claude-opus-5-5-high sur antigravity-cartae.
@@ -1166,12 +1178,11 @@ fn spec_076_coordinateurs_decouverte_sont_derives_et_restreints() {
             .windows(2)
             .any(|pair| pair == ["--tools", "Read,Glob,Grep"])
     );
-    assert!(
-        discovery_claude
-            .args
-            .windows(2)
-            .any(|pair| pair == ["--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"])
-    );
+    assert!(discovery_claude.args.windows(2).any(|pair| pair
+        == [
+            "--disallowedTools",
+            "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"
+        ]));
     assert!(
         discovery_claude
             .args
@@ -1831,8 +1842,15 @@ fn routing341_cursor_native_auto_and_third_party_explicit_only() {
             },
         )
         .unwrap();
-    assert!(auto.iter().any(|s| s.candidate.connection_id == "cursor-cartae" && s.candidate.model == "auto"));
-    assert!(auto.iter().any(|s| s.candidate.connection_id == "cursor-cartae" && s.candidate.model == "composer-1"));
+    assert!(
+        auto.iter()
+            .any(|s| s.candidate.connection_id == "cursor-cartae" && s.candidate.model == "auto")
+    );
+    assert!(
+        auto.iter()
+            .any(|s| s.candidate.connection_id == "cursor-cartae"
+                && s.candidate.model == "composer-1")
+    );
     assert!(
         !auto.iter().any(|s| {
             s.candidate.engine == "cursor"
@@ -1907,9 +1925,12 @@ fn connexion_vers_machine_non_declaree_nomme_connexion_et_cause() {
     value["routing_policy"]["connections"].as_array_mut().unwrap().push(
         serde_json::json!({"connection_id":"glm-absente", "machine_id":"machine-absente", "engine":"codex", "agent_type":"codex-work", "enabled":true}),
     );
-    value["routing_policy"]["model_catalog"]["glm-absente"] =
-        serde_json::json!([{"model":"m","supported_efforts":[],"default_effort":null,"provenance":"declared"}]);
-    let error = AgentRegistry::from_json(&value.to_string(), "/tmp/agents-machine-absente.json").unwrap_err();
-    assert!(error.starts_with("routing_connection_invalid: connexion glm-absente"), "{error}");
+    value["routing_policy"]["model_catalog"]["glm-absente"] = serde_json::json!([{"model":"m","supported_efforts":[],"default_effort":null,"provenance":"declared"}]);
+    let error = AgentRegistry::from_json(&value.to_string(), "/tmp/agents-machine-absente.json")
+        .unwrap_err();
+    assert!(
+        error.starts_with("routing_connection_invalid: connexion glm-absente"),
+        "{error}"
+    );
     assert!(error.contains("machine-absente"), "{error}");
 }

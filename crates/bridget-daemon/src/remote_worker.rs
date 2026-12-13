@@ -1798,7 +1798,8 @@ impl WorkerStore {
                 }
                 mutated = true;
             } else {
-                remaining_command_hashes.insert(digest_bytes(command.identity.command_id.as_bytes()));
+                remaining_command_hashes
+                    .insert(digest_bytes(command.identity.command_id.as_bytes()));
                 remaining_journal_keys.insert(format!(
                     "{}-g{}",
                     command.identity.instance_id, command.identity.generation
@@ -2098,8 +2099,9 @@ impl WorkerStore {
         }
 
         let now_instant = Instant::now();
-        skipped_dirty
-            .retain(|_, marked_at| now_instant.saturating_duration_since(*marked_at).as_secs() < DIRTY_RECHECK_SECS);
+        skipped_dirty.retain(|_, marked_at| {
+            now_instant.saturating_duration_since(*marked_at).as_secs() < DIRTY_RECHECK_SECS
+        });
 
         let mut candidates = Vec::new();
         let mut lazy_proofs: Option<crate::workspace_git::ViewProofs> = None;
@@ -2128,7 +2130,9 @@ impl WorkerStore {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let Ok(Some(receipt)) = read_optional::<WorkspacePreparationReceipt>(&path, MAX_METADATA_BYTES) else {
+            let Ok(Some(receipt)) =
+                read_optional::<WorkspacePreparationReceipt>(&path, MAX_METADATA_BYTES)
+            else {
                 continue;
             };
             if let Some(rec) = receipt.record.as_ref()
@@ -2188,10 +2192,8 @@ impl WorkerStore {
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
                     == Some(".bridget-commit-views");
-                let safe_name = view_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    == Some(view.key.as_str());
+                let safe_name =
+                    view_path.file_name().and_then(|n| n.to_str()) == Some(view.key.as_str());
                 if !safe_parent || !safe_name || protected_paths.contains(&view_path) {
                     continue;
                 }
@@ -2313,8 +2315,12 @@ impl WorkerStore {
 
         let live_cwds = collect_live_process_cwds();
         let path_in_use = |target: &Path| {
-            protected_paths.iter().any(|p| p == target || p.starts_with(target))
-                || live_cwds.iter().any(|cwd| cwd == target || cwd.starts_with(target))
+            protected_paths
+                .iter()
+                .any(|p| p == target || p.starts_with(target))
+                || live_cwds
+                    .iter()
+                    .any(|cwd| cwd == target || cwd.starts_with(target))
         };
 
         let mut pruned_repos: BTreeSet<PathBuf> = BTreeSet::new();
@@ -2348,7 +2354,13 @@ impl WorkerStore {
                     let status = std::process::Command::new("git")
                         .arg("-C")
                         .arg(&worktree_path)
-                        .args(["status", "--porcelain=v1", "--untracked-files=normal", "--", "."])
+                        .args([
+                            "status",
+                            "--porcelain=v1",
+                            "--untracked-files=normal",
+                            "--",
+                            ".",
+                        ])
                         .args(crate::disk_maintenance::BUILD_OUTPUT_EXCLUDES)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::piped())
@@ -10200,7 +10212,7 @@ impl WorkerRuntime {
                 log::warn!("worker_reconcile_pending reason={reason:?}");
             }
         }
-        let cancelled_empty = self.cancelled.lock().map_or(false, |set| set.is_empty());
+        let cancelled_empty = self.cancelled.lock().is_ok_and(|set| set.is_empty());
         if !has_active_work
             && self.running.is_empty()
             && self.held.is_empty()
@@ -10292,7 +10304,7 @@ impl WorkerRuntime {
             && self.running.is_empty()
             && self.held.is_empty()
             && self.abandoned.is_empty()
-            && self.cancelled.lock().map_or(false, |set| set.is_empty());
+            && self.cancelled.lock().is_ok_and(|set| set.is_empty());
         let reconcile_interval = if reconcile_is_idle {
             Duration::from_secs(30)
         } else {
@@ -10896,10 +10908,10 @@ fn handle_parent_proof_request(
                 crate::native_permissions::prove_parent_permissions(parent, parent.revision)
                     .map_err(|_| WorkerRefusal::PermissionsChanged)?;
             let source_error = (|| {
-                let root = fs::canonicalize(&parent.cwd)
-                    .map_err(|_| "workspace_base_preflight_failed")?;
-                let cwd = fs::canonicalize(&source.cwd)
-                    .map_err(|_| "workspace_base_preflight_failed")?;
+                let root =
+                    fs::canonicalize(&parent.cwd).map_err(|_| "workspace_base_preflight_failed")?;
+                let cwd =
+                    fs::canonicalize(&source.cwd).map_err(|_| "workspace_base_preflight_failed")?;
                 if !cwd.starts_with(&root) {
                     return Err("cwd_outside_parent_project".to_owned());
                 }
@@ -11280,7 +11292,7 @@ fn unexpected_frame_diagnostic235(
             ("master_rejected", None, None, None, Some(*reason))
         }
         DaemonToWrapper::UpdateInProgress => ("update_in_progress", None, None, None, None),
-        DaemonToWrapper::Disconnect { .. } => ("disconnect", None, None, None, None),
+        DaemonToWrapper::Disconnect => ("disconnect", None, None, None, None),
         DaemonToWrapper::OriginProofRequest { request } => (
             "origin_proof_request",
             Some(request.worker == *worker),
@@ -11344,9 +11356,7 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
         runtime.identity.machine_id.clone(),
         runtime.config.registry_path.clone(),
     );
-    crate::console_login::spawn_worker_oauth_clipboard_bridge(
-        runtime.config.master_socket.clone(),
-    );
+    crate::console_login::spawn_worker_oauth_clipboard_bridge(runtime.config.master_socket.clone());
     let origin_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let origin_preparation_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let parent_proof_slots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -12264,11 +12274,23 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
     let wt_dirty = wt_dir.join("dirty456");
     git(
         &repo,
-        &["worktree", "add", "-b", "bridget/clean123", wt_clean.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "bridget/clean123",
+            wt_clean.to_str().unwrap(),
+        ],
     );
     git(
         &repo,
-        &["worktree", "add", "-b", "bridget/dirty456", wt_dirty.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "bridget/dirty456",
+            wt_dirty.to_str().unwrap(),
+        ],
     );
 
     // Worktree propre avec un vrai commit + gros dossier ignore target/.
@@ -12322,10 +12344,24 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
             }),
             commit_view: None,
         };
-        store.persist(&store.workspace_path(&cmd), &receipt).unwrap();
+        store
+            .persist(&store.workspace_path(&cmd), &receipt)
+            .unwrap();
     };
-    write_ws("cmd-clean", "task-clean", "bridget/clean123", &wt_clean, &committed_sha);
-    write_ws("cmd-dirty", "task-dirty", "bridget/dirty456", &wt_dirty, &base_sha);
+    write_ws(
+        "cmd-clean",
+        "task-clean",
+        "bridget/clean123",
+        &wt_clean,
+        &committed_sha,
+    );
+    write_ws(
+        "cmd-dirty",
+        "task-dirty",
+        "bridget/dirty456",
+        &wt_dirty,
+        &base_sha,
+    );
 
     let now = worker_now();
     let mut skipped_dirty = BTreeMap::new();
@@ -12356,8 +12392,14 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
     assert_eq!(report.worktrees_removed, 1);
     assert_eq!(report.dirty_worktrees_salvaged, 0);
     assert_eq!(report.skipped_dirty, 1);
-    assert!(!wt_clean.exists(), "worktree propre doit etre retire du disque");
-    assert!(wt_dirty.exists(), "worktree dirty < 48h doit rester strictement preserve");
+    assert!(
+        !wt_clean.exists(),
+        "worktree propre doit etre retire du disque"
+    );
+    assert!(
+        wt_dirty.exists(),
+        "worktree dirty < 48h doit rester strictement preserve"
+    );
     assert_eq!(
         git(&repo, &["rev-parse", "bridget/clean123"]),
         committed_sha,
@@ -12375,9 +12417,15 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
         8,
     );
     assert_eq!(salvaged.dirty_worktrees_salvaged, 1);
-    assert!(!wt_dirty.exists(), "worktree dirty sauve doit etre retire du disque");
+    assert!(
+        !wt_dirty.exists(),
+        "worktree dirty sauve doit etre retire du disque"
+    );
     assert_eq!(
-        git(&repo, &["show", "refs/bridget-salvage/dirty456:uncommitted.txt"]),
+        git(
+            &repo,
+            &["show", "refs/bridget-salvage/dirty456:uncommitted.txt"]
+        ),
         "ne pas perdre",
         "le fichier non commite doit rester recuperable dans refs/bridget-salvage"
     );
@@ -12409,7 +12457,11 @@ fn spec409_prune_stale_commit_view_removes_readonly_tree_and_keeps_open_view() {
     fs::create_dir_all(closed_dir.join("sub")).unwrap();
     fs::write(closed_dir.join("sub/file.rs"), "fn main() {}\n").unwrap();
     // Permissions lecture seule (comme un vrai commit_view exporte).
-    fs::set_permissions(closed_dir.join("sub/file.rs"), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(
+        closed_dir.join("sub/file.rs"),
+        fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
     fs::set_permissions(closed_dir.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
     fs::set_permissions(&closed_dir, fs::Permissions::from_mode(0o555)).unwrap();
     fs::create_dir_all(&open_dir).unwrap();
@@ -12461,7 +12513,9 @@ fn spec409_prune_stale_commit_view_removes_readonly_tree_and_keeps_open_view() {
                 materialization: None,
             }),
         };
-        store.persist(&store.workspace_path(&cmd), &receipt).unwrap();
+        store
+            .persist(&store.workspace_path(&cmd), &receipt)
+            .unwrap();
     };
     write_cv("cmd-closed", "task-closed", &closed_key, &closed_dir, true);
     write_cv("cmd-open", "task-open", &open_key, &open_dir, false);
@@ -12490,8 +12544,14 @@ fn spec409_prune_stale_commit_view_removes_readonly_tree_and_keeps_open_view() {
         8,
     );
     assert_eq!(report.commit_views_removed, 1);
-    assert!(!closed_dir.exists(), "vue close doit etre purgee meme en 0555/0444");
-    assert!(open_dir.exists(), "vue ouverte doit rester strictement preservee");
+    assert!(
+        !closed_dir.exists(),
+        "vue close doit etre purgee meme en 0555/0444"
+    );
+    assert!(
+        open_dir.exists(),
+        "vue ouverte doit rester strictement preservee"
+    );
 
     let _ = fs::remove_dir_all(root);
 }
@@ -12535,11 +12595,23 @@ fn prune_stale_commit_view_without_record_and_orphan_worktree_salvaged() {
     let wt_orphan = wt_dir.join("orphan99");
     git(
         &repo,
-        &["worktree", "add", "-b", "bridget/active12", wt_active.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "bridget/active12",
+            wt_active.to_str().unwrap(),
+        ],
     );
     git(
         &repo,
-        &["worktree", "add", "-b", "bridget/orphan99", wt_orphan.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "bridget/orphan99",
+            wt_orphan.to_str().unwrap(),
+        ],
     );
     fs::write(wt_orphan.join("draft.txt"), "sauvetage orphelin\n").unwrap();
 
@@ -12655,7 +12727,10 @@ fn prune_stale_commit_view_without_record_and_orphan_worktree_salvaged() {
         &mut skipped_dirty,
         8,
     );
-    assert_eq!(report.commit_views_removed, 1, "vue close avec record=None doit etre purgee");
+    assert_eq!(
+        report.commit_views_removed, 1,
+        "vue close avec record=None doit etre purgee"
+    );
     assert!(!cv_dir.exists());
     assert_eq!(
         report.dirty_worktrees_salvaged, 1,
@@ -12783,7 +12858,6 @@ fn dispatch_parent_proof_runs_out_of_band_and_bounds_slots() {
     let _ = fs::remove_dir_all(root);
 }
 
-
 /// Identité Git de repli d'un dossier de mission : l'auteur du commit courant, seulement
 /// si aucune identité n'est configurée pour ce dossier. `None` en cas de doute.
 fn fallback_git_identity(cwd: &std::path::Path) -> Option<(String, String)> {
@@ -12793,7 +12867,11 @@ fn fallback_git_identity(cwd: &std::path::Path) -> Option<(String, String)> {
         .args(["config", "user.name"])
         .output()
         .ok()?;
-    if configured.status.success() && !String::from_utf8_lossy(&configured.stdout).trim().is_empty() {
+    if configured.status.success()
+        && !String::from_utf8_lossy(&configured.stdout)
+            .trim()
+            .is_empty()
+    {
         return None;
     }
     let out = std::process::Command::new("git")
@@ -12807,8 +12885,10 @@ fn fallback_git_identity(cwd: &std::path::Path) -> Option<(String, String)> {
     }
     let text = String::from_utf8(out.stdout).ok()?;
     let (name, email) = text.trim_end().split_once('\0')?;
-    let valid = |v: &str| !v.trim().is_empty() && v.len() <= 256 && !v.chars().any(char::is_control);
-    (valid(name) && valid(email) && email.contains('@')).then(|| (name.to_string(), email.to_string()))
+    let valid =
+        |v: &str| !v.trim().is_empty() && v.len() <= 256 && !v.chars().any(char::is_control);
+    (valid(name) && valid(email) && email.contains('@'))
+        .then(|| (name.to_string(), email.to_string()))
 }
 
 #[cfg(test)]
@@ -12838,7 +12918,10 @@ mod fallback_git_identity_tests {
         let identity = super::fallback_git_identity(&dir);
         // Une identité globale de la machine de test peut exister : alors aucun repli.
         if let Some((name, email)) = identity {
-            assert_eq!((name.as_str(), email.as_str()), ("Auteur Projet", "auteur@exemple.fr"));
+            assert_eq!(
+                (name.as_str(), email.as_str()),
+                ("Auteur Projet", "auteur@exemple.fr")
+            );
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

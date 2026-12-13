@@ -8443,11 +8443,7 @@ fn spec501_steer_or_queue_claude_et_acp_natif_accepte_et_repond_queued_next_turn
             task.definition.protocol = protocol.into();
             task.state = "working".into();
             st.delegation_store
-                .insert(
-                    &task,
-                    &label,
-                    &serde_json::to_vec(&task.request).unwrap(),
-                )
+                .insert(&task, &label, &serde_json::to_vec(&task.request).unwrap())
                 .unwrap();
         }
         let mut soft = idempotent_message("contrainte cloudflare");
@@ -8519,7 +8515,11 @@ fn spec501_steer_or_queue_claude_et_acp_natif_accepte_et_repond_queued_next_turn
             } if category == "steer_unavailable"
         );
         // ACP refuse le guidage strict ; Claude l'accepte et l'écrit dans le tour actif.
-        assert_eq!(strict_refused, protocol == "acp", "steer strict sur {protocol} : {refused:?}");
+        assert_eq!(
+            strict_refused,
+            protocol == "acp",
+            "steer strict sur {protocol} : {refused:?}"
+        );
         drop(shared);
         let _ = std::fs::remove_file(config.db_path);
     }
@@ -23163,13 +23163,24 @@ fn projection_ledger_est_bornee_et_lit_le_store_du_daemon() {
     // Un agent ne lit que ses échanges ; la vue globale reste celle de la CLI.
     let mut third = bridget_core::BridgetMessage::new("carol", "alice", "pour alice");
     third.id = "m-3".to_string();
-    shared.lock().unwrap().store.record_message(&third, "carol:alice").unwrap();
+    shared
+        .lock()
+        .unwrap()
+        .store
+        .record_message(&third, "carol:alice")
+        .unwrap();
     let guard = shared.lock().unwrap();
     let store = &guard.store;
     let own = store.recent_messages_for(Some("bob"), 10).unwrap();
     assert_eq!(own.len(), 2);
-    assert!(own.iter().all(|message| message.sender == "bob" || message.target == "bob"));
-    assert_eq!(store.recent_messages_for(Some("carol"), 10).unwrap().len(), 1);
+    assert!(
+        own.iter()
+            .all(|message| message.sender == "bob" || message.target == "bob")
+    );
+    assert_eq!(
+        store.recent_messages_for(Some("carol"), 10).unwrap().len(),
+        1
+    );
     assert_eq!(store.recent_messages_for(None, 10).unwrap().len(), 3);
     drop(guard);
     drop(shared);
@@ -25978,10 +25989,7 @@ fn inc20261206_wake_dispatching_settled_on_reconnect_without_replay() {
     // Cas 1 : reprise liée d'exécution (settle_wakes = false) ne clôture pas un réveil vivant.
     schedule_idempotent_delivery_recovery_inner(&mut st, "conn-1", "inst-parix", false);
     assert_eq!(
-        st.idempotency
-            .send_delivery_phase(&key)
-            .unwrap()
-            .as_deref(),
+        st.idempotency.send_delivery_phase(&key).unwrap().as_deref(),
         Some("dispatching")
     );
     assert!(!st.pending_post_response_controls.contains_key("conn-1"));
@@ -25990,10 +25998,7 @@ fn inc20261206_wake_dispatching_settled_on_reconnect_without_replay() {
     // réveil en vol de l'ancienne connexion en `indeterminate` sans jamais le rejouer.
     schedule_idempotent_delivery_recovery(&mut st, "conn-1", "inst-parix");
     assert_eq!(
-        st.idempotency
-            .send_delivery_phase(&key)
-            .unwrap()
-            .as_deref(),
+        st.idempotency.send_delivery_phase(&key).unwrap().as_deref(),
         Some("indeterminate")
     );
     assert!(!st.pending_post_response_controls.contains_key("conn-1"));
@@ -26074,8 +26079,10 @@ fn enfant_natif_sans_projet_atteste_prend_le_projet_de_son_parent() {
         host: "monordinateur".into(),
         root: "/Users/moi/Nextcloud/10.Scripts/73.parix/.git".into(),
     };
-    st.communication_projects
-        .insert("conn-1".into(), (Some(project.clone()), Some(project.clone()), false));
+    st.communication_projects.insert(
+        "conn-1".into(),
+        (Some(project.clone()), Some(project.clone()), false),
+    );
     assert_eq!(agent_communication_project(&st, child), None);
     task.owner = parent.into();
     task.child = child.into();
@@ -26083,7 +26090,10 @@ fn enfant_natif_sans_projet_atteste_prend_le_projet_de_son_parent() {
     st.delegation_store
         .insert(&task, label, &serde_json::to_vec(&task.request).unwrap())
         .unwrap();
-    assert_eq!(agent_communication_project(&st, child), Some(project.clone()));
+    assert_eq!(
+        agent_communication_project(&st, child),
+        Some(project.clone())
+    );
     // Le parent garde son propre projet attesté.
     assert_eq!(agent_communication_project(&st, parent), Some(project));
     drop(st);
@@ -26119,29 +26129,33 @@ fn avis_pour_enfant_admis_pas_encore_connecte_est_conserve() {
     let mut message = idempotent_message("contexte complémentaire");
     message.to = child.into();
     message.intent = Some(bridget_core::MessageIntent::StoreOnly);
-    let send = |shared: &Arc<Mutex<DaemonState>>, message: &bridget_core::BridgetMessage, id: &str| {
-        handle_wrapper_message(
-            "guidance-client",
-            WrapperToDaemon::SendIdempotent {
-                message: message.clone(),
-                message_id: id.into(),
-                issued_at: unix_now_secs(),
-            },
-            shared,
-        )
-        .unwrap()
-    };
+    let send =
+        |shared: &Arc<Mutex<DaemonState>>, message: &bridget_core::BridgetMessage, id: &str| {
+            handle_wrapper_message(
+                "guidance-client",
+                WrapperToDaemon::SendIdempotent {
+                    message: message.clone(),
+                    message_id: id.into(),
+                    issued_at: unix_now_secs(),
+                },
+                shared,
+            )
+            .unwrap()
+        };
     // Sans mission connue : refus ordinaire, rien n'est conservé.
     let refused = send(&shared, &message, "avis-0");
     assert!(
         !matches!(
             refused,
-            DaemonToWrapper::IdempotencyResult { issue: IdempotencyIssue::Accepted { .. }, .. }
+            DaemonToWrapper::IdempotencyResult {
+                issue: IdempotencyIssue::Accepted { .. },
+                ..
+            }
         ),
         "{refused:?}"
     );
     {
-        let mut st = shared.lock().unwrap();
+        let st = shared.lock().unwrap();
         task.owner = message.from.clone();
         task.child = child.into();
         task.child_instance = None;
@@ -26156,7 +26170,10 @@ fn avis_pour_enfant_admis_pas_encore_connecte_est_conserve() {
     assert!(
         matches!(
             response,
-            DaemonToWrapper::IdempotencyResult { issue: IdempotencyIssue::Accepted { .. }, .. }
+            DaemonToWrapper::IdempotencyResult {
+                issue: IdempotencyIssue::Accepted { .. },
+                ..
+            }
         ),
         "{response:?}"
     );
@@ -26207,7 +26224,9 @@ fn envoi_vers_enfant_de_mission_terminee_nomme_le_proprietaire() {
     .unwrap();
     match response {
         DaemonToWrapper::IdempotencyResult {
-            issue: IdempotencyIssue::Rejected { category, reason, .. },
+            issue: IdempotencyIssue::Rejected {
+                category, reason, ..
+            },
             ..
         } => {
             assert_eq!(category, "routing");

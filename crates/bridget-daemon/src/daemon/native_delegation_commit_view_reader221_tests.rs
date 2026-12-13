@@ -507,7 +507,10 @@ fn spec221_c19_unsupported_path_materialization_refusal_explains_missing_commit_
     assert_eq!(refused["code"], "commit_file_materialization_refused");
     assert_eq!(refused["detail"]["cause"], "unsupported_path");
     assert_eq!(refused["detail"]["cause_kind"], "commit_view");
-    assert_eq!(refused["detail"]["worker_reason"], "workspace_prepare_failed");
+    assert_eq!(
+        refused["detail"]["worker_reason"],
+        "workspace_prepare_failed"
+    );
     let message = refused["message"].as_str().unwrap();
     assert!(message.contains("absent du commit"));
     assert!(message.contains("omitted_at_export"));
@@ -1469,7 +1472,9 @@ fn spec354_commit_view_conservation_backoff_progression() {
 #[test]
 fn spec412s_commit_view_prepare_refusal_before_start_marks_failed_and_enables_conservation() {
     use crate::delegation::ViewBinding;
-    use bridget_transport::protocol::{CommitViewFailure as V, WorkerCommandIdentity, WorkerRefusal};
+    use bridget_transport::protocol::{
+        CommitViewFailure as V, WorkerCommandIdentity, WorkerRefusal,
+    };
 
     let (state, config, mut task, _) = super::tests::remote162_capture_fixture();
     let state = Arc::new(Mutex::new(state));

@@ -171,12 +171,10 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| format!("tmp_open_failed: {e}"))?;
-    f.write_all(bytes)
-        .and_then(|_| f.sync_all())
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("tmp_write_failed: {e}")
-        })?;
+    f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("tmp_write_failed: {e}")
+    })?;
     drop(f);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -299,7 +297,11 @@ pub fn rotate_db_backups(namespace_root: &Path, keep: usize, compress: bool) -> 
     }
     if compress {
         for path in kept {
-            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".bak")) {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".bak"))
+            {
                 let zst_ok = Command::new("zstd")
                     .args(["-q", "-T0", "-3", "--rm", "-f"])
                     .arg(&path)
@@ -311,7 +313,10 @@ pub fn rotate_db_backups(namespace_root: &Path, keep: usize, compress: bool) -> 
                 if zst_ok {
                     let mut zst_path = path.as_os_str().to_os_string();
                     zst_path.push(".zst");
-                    let _ = fs::set_permissions(PathBuf::from(zst_path), fs::Permissions::from_mode(0o600));
+                    let _ = fs::set_permissions(
+                        PathBuf::from(zst_path),
+                        fs::Permissions::from_mode(0o600),
+                    );
                 } else {
                     let gz_ok = Command::new("gzip")
                         .args(["-1", "-f"])
@@ -324,7 +329,10 @@ pub fn rotate_db_backups(namespace_root: &Path, keep: usize, compress: bool) -> 
                     if gz_ok {
                         let mut gz_path = path.as_os_str().to_os_string();
                         gz_path.push(".gz");
-                        let _ = fs::set_permissions(PathBuf::from(gz_path), fs::Permissions::from_mode(0o600));
+                        let _ = fs::set_permissions(
+                            PathBuf::from(gz_path),
+                            fs::Permissions::from_mode(0o600),
+                        );
                     }
                 }
             }
@@ -497,7 +505,9 @@ pub fn run_db_maintenance(
     ));
 
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-    let wal_bytes_before = fs::symlink_metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let wal_bytes_before = fs::symlink_metadata(&wal_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
 
     let min_vacuum_bytes = u64::from(cfg.db_vacuum_min_freelist_mb) * 1024 * 1024;
     if force_vacuum || freelist_bytes >= min_vacuum_bytes {
@@ -587,7 +597,11 @@ pub(crate) fn trim_federation_logs_default() -> usize {
         return 0;
     };
     let root = PathBuf::from(home).join(".local/share/bridget-federation");
-    trim_federation_logs_in_dir(&root, FEDERATION_LOG_MAX_BYTES, FEDERATION_LOG_KEEP_TAIL_BYTES)
+    trim_federation_logs_in_dir(
+        &root,
+        FEDERATION_LOG_MAX_BYTES,
+        FEDERATION_LOG_KEEP_TAIL_BYTES,
+    )
 }
 
 /// Sauvegarde sans perte tous les fichiers modifiés et non suivis (hors `.gitignore`) d'un
@@ -669,8 +683,7 @@ pub(crate) fn salvage_dirty_worktree_to_git(
         run_with_idx(&add_args)?;
         let tree_sha = run_with_idx(&["write-tree"])?;
         let msg = format!("bridget-salvage: {clean_id}");
-        let commit_sha =
-            run_with_idx(&["commit-tree", &tree_sha, "-p", &head_sha, "-m", &msg])?;
+        let commit_sha = run_with_idx(&["commit-tree", &tree_sha, "-p", &head_sha, "-m", &msg])?;
         if commit_sha.len() != 40 || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("salvage_commit_invalid".into());
         }
@@ -711,11 +724,7 @@ pub(crate) fn salvage_dirty_worktree_to_git(
 
 /// Supprime les références `refs/bridget-salvage/*` plus anciennes que `retention_days` jours
 /// et déclenche `git gc --auto` si au moins une référence a expiré.
-pub(crate) fn prune_expired_salvage_refs(
-    toplevel: &Path,
-    now: i64,
-    retention_days: u32,
-) -> usize {
+pub(crate) fn prune_expired_salvage_refs(toplevel: &Path, now: i64, retention_days: u32) -> usize {
     let cutoff = now.saturating_sub(i64::from(retention_days.max(1)) * 86_400);
     let Ok(out) = Command::new("git")
         .arg("-C")
@@ -884,7 +893,16 @@ mod tests {
 
         let wt = repo.join(".worktrees/dirty999");
         fs::create_dir_all(repo.join(".worktrees")).unwrap();
-        git(&repo, &["worktree", "add", "-b", "bridget/dirty999", wt.to_str().unwrap()]);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "bridget/dirty999",
+                wt.to_str().unwrap(),
+            ],
+        );
         fs::write(wt.join("src.rs"), "fn v2_unsaved() {}\n").unwrap();
         fs::write(wt.join("new_draft.txt"), "brouillon precieux\n").unwrap();
         fs::create_dir_all(wt.join("target")).unwrap();
@@ -894,23 +912,36 @@ mod tests {
 
         let salvage_sha = salvage_dirty_worktree_to_git(&repo, &wt, "dirty999").unwrap();
         assert_eq!(git(&repo, &["rev-parse", "main"]), main_before);
-        assert_eq!(git(&repo, &["rev-parse", "refs/bridget-salvage/dirty999"]), salvage_sha);
+        assert_eq!(
+            git(&repo, &["rev-parse", "refs/bridget-salvage/dirty999"]),
+            salvage_sha
+        );
         // Supprimer le worktree ne perd aucun fichier modifie ou cree : tout reste dans refs/bridget-salvage/dirty999.
-        git(&repo, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+        git(
+            &repo,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
         assert!(!wt.exists());
         assert_eq!(
             git(&repo, &["show", "refs/bridget-salvage/dirty999:src.rs"]),
             "fn v2_unsaved() {}"
         );
         assert_eq!(
-            git(&repo, &["show", "refs/bridget-salvage/dirty999:new_draft.txt"]),
+            git(
+                &repo,
+                &["show", "refs/bridget-salvage/dirty999:new_draft.txt"]
+            ),
             "brouillon precieux"
         );
         // Le fichier ignore target/heavy.bin n'a pas pollue Git.
         let ignored_check = Command::new("git")
             .arg("-C")
             .arg(&repo)
-            .args(["cat-file", "-e", "refs/bridget-salvage/dirty999:target/heavy.bin"])
+            .args([
+                "cat-file",
+                "-e",
+                "refs/bridget-salvage/dirty999:target/heavy.bin",
+            ])
             .status()
             .unwrap();
         assert!(!ignored_check.success());
@@ -918,7 +949,11 @@ mod tests {
         let banc_check = Command::new("git")
             .arg("-C")
             .arg(&repo)
-            .args(["cat-file", "-e", "refs/bridget-salvage/dirty999:target-banc/release/heavy.bin"])
+            .args([
+                "cat-file",
+                "-e",
+                "refs/bridget-salvage/dirty999:target-banc/release/heavy.bin",
+            ])
             .status()
             .unwrap();
         assert!(!banc_check.success());
@@ -1018,10 +1053,18 @@ mod tests {
             .query_row("SELECT count(*) FROM ledger", [], |r| r.get(0))
             .unwrap();
         let live_del: i64 = check
-            .query_row("SELECT count(*) FROM native_delegations WHERE task_id='t-live'", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM native_delegations WHERE task_id='t-live'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         let live_adm: i64 = check
-            .query_row("SELECT count(*) FROM auto_admission_receipts WHERE task_id='t-live'", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM auto_admission_receipts WHERE task_id='t-live'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(ledger_cnt, 1, "ledger jamais touche");
         assert_eq!(live_del, 1, "tache active preservee");
@@ -1067,7 +1110,10 @@ mod tests {
         }
 
         let wal_before = fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
-        assert!(wal_before > 0, "le WAL doit contenir des pages non checkpointees");
+        assert!(
+            wal_before > 0,
+            "le WAL doit contenir des pages non checkpointees"
+        );
 
         store.maintain_storage();
 

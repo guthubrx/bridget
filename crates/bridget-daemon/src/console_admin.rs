@@ -1538,8 +1538,7 @@ fn classify_ssh_error(raw: &str) -> (&'static str, String) {
     let cleaned = raw
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))
-        .next_back()
+        .rfind(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))
         .unwrap_or_else(|| raw.trim());
     let summary: String = cleaned.chars().take(220).collect();
     let low = raw.to_ascii_lowercase();
@@ -1670,9 +1669,10 @@ fn probe_one_machine(
                         }
                     }
                     Some("DISK") if parts.len() >= 3 => {
-                        if let (Ok(total_kb), Ok(avail_kb)) =
-                            (parts[1].trim().parse::<u64>(), parts[2].trim().parse::<u64>())
-                            && total_kb > 0
+                        if let (Ok(total_kb), Ok(avail_kb)) = (
+                            parts[1].trim().parse::<u64>(),
+                            parts[2].trim().parse::<u64>(),
+                        ) && total_kb > 0
                         {
                             let total_bytes = total_kb.saturating_mul(1024);
                             let free_bytes = avail_kb.saturating_mul(1024);
@@ -1903,8 +1903,9 @@ pub(crate) async fn route_api_machines_get(
                 if let Some(vr) = vault_records.get(&id) {
                     item["deployment_mode"] = json!(vr.mode.as_str());
                     item["deployment_mode_label"] = json!(vr.mode.label_fr());
-                    item["vault_configured"] =
-                        json!(vr.mode == crate::ephemeral_vault::DeploymentMode::EphemeralThirdParty);
+                    item["vault_configured"] = json!(
+                        vr.mode == crate::ephemeral_vault::DeploymentMode::EphemeralThirdParty
+                    );
                     if vr.mode == crate::ephemeral_vault::DeploymentMode::EphemeralThirdParty {
                         item["vault_paths"] = json!({
                             "cipher": vr.cipher_path,
@@ -2946,7 +2947,14 @@ fn target_home_dir(machine: &str, local_machine: &str) -> Option<String> {
         return None;
     }
     let out = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", machine, "printf %s \"$HOME\""])
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            machine,
+            "printf %s \"$HOME\"",
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -2992,13 +3000,31 @@ fn run_fleet_remove(args: &[String]) -> Result<Value, String> {
     })?;
     let output = if master.is_local {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        Command::new(exe).arg("fleet").arg("remove-machine").args(args).stdin(Stdio::null()).output()
+        Command::new(exe)
+            .arg("fleet")
+            .arg("remove-machine")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
     } else {
-        let quoted = args.iter().map(|a| crate::accounts_connect::sh_quote(a)).collect::<Vec<_>>().join(" ");
+        let quoted = args
+            .iter()
+            .map(|a| crate::accounts_connect::sh_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
         let home_expr = remote_bridget_home_expr(&master);
-        let cmd = format!("BRIDGET_HOME={home_expr} \"$HOME/.local/bin/bridget\" fleet remove-machine {quoted}");
+        let cmd = format!(
+            "BRIDGET_HOME={home_expr} \"$HOME/.local/bin/bridget\" fleet remove-machine {quoted}"
+        );
         Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", &master.host, &cmd])
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                &master.host,
+                &cmd,
+            ])
             .stdin(Stdio::null())
             .output()
     }
@@ -3177,14 +3203,13 @@ fn run_bridget_accounts_on_host(
             format!("commande accounts échouée sur {host} ({})", out.status)
         });
     }
-    serde_json::from_str::<Value>(&stdout)
-        .or_else(|_| {
-            stdout
-                .lines()
-                .rev()
-                .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
-                .ok_or_else(|| format!("sortie JSON illisible depuis {host} : {stdout}"))
-        })
+    serde_json::from_str::<Value>(&stdout).or_else(|_| {
+        stdout
+            .lines()
+            .rev()
+            .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .ok_or_else(|| format!("sortie JSON illisible depuis {host} : {stdout}"))
+    })
 }
 
 fn load_master_arbitrage(local_machine: &str) -> crate::account_yield::AccountArbitrageFile {
@@ -3204,7 +3229,8 @@ fn load_master_arbitrage(local_machine: &str) -> crate::account_yield::AccountAr
             "--path".into(),
             master_arb.display().to_string(),
         ],
-    ) && let Ok(parsed) = serde_json::from_value::<crate::account_yield::AccountArbitrageFile>(val)
+    ) && let Ok(parsed) =
+        serde_json::from_value::<crate::account_yield::AccountArbitrageFile>(val)
     {
         let _ = crate::account_yield::save_arbitrage_file(&local_path, &parsed);
         return parsed;
@@ -3415,8 +3441,7 @@ pub(crate) async fn route_api_accounts_switch(
             switch_args.push("--targets".to_string());
             switch_args.push(req.target_connection_ids.join(","));
         }
-        let switch_res =
-            run_bridget_accounts_on_host(&master.host, &local_machine, &switch_args)?;
+        let switch_res = run_bridget_accounts_on_host(&master.host, &local_machine, &switch_args)?;
 
         Ok(json!({
             "status": "ok",
@@ -3447,9 +3472,15 @@ pub(crate) async fn route_api_accounts_switch(
 
 /// Message d'échec de la préparation sur la machine cible, avec l'action à faire.
 pub(crate) fn worker_prepare_error_hint(machine: &str, local_machine: &str, error: &str) -> String {
-    let unreachable = ["Could not resolve hostname", "Connection refused", "timed out", "Permission denied", "No route to host"]
-        .iter()
-        .any(|k| error.contains(k));
+    let unreachable = [
+        "Could not resolve hostname",
+        "Connection refused",
+        "timed out",
+        "Permission denied",
+        "No route to host",
+    ]
+    .iter()
+    .any(|k| error.contains(k));
     if unreachable {
         format!(
             "{machine} : rien n'a été inscrit. Cette console ({local_machine}) ne peut pas ouvrir de connexion SSH vers {machine} ({error}). Ouvrez la console Bridget sur une machine qui joint {machine} par SSH, ou sur {machine} elle-même (`bridget ui`), puis relancez la préparation."
@@ -3744,10 +3775,19 @@ pub(crate) async fn route_api_accounts_profile_set(
         local_file.subscription_profiles.insert(
             key,
             crate::account_yield::SubscriptionProfileMeta {
-                plan_label: req.plan_label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                plan_label: req
+                    .plan_label
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
                 monthly_price: req.monthly_price.filter(|p| *p > 0),
-                currency: req.currency.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-                reset_url: req.reset_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                currency: req
+                    .currency
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                reset_url: req
+                    .reset_url
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
                 renewal_at,
                 cancelled: cancelled.then_some(true),
             },
@@ -3863,8 +3903,7 @@ pub(crate) async fn route_api_accounts_macos_vault_get(
         let mut candidates: Vec<String> = targets
             .iter()
             .filter(|t| {
-                t.engine == "antigravity"
-                    && !crate::accounts_connect::is_master_host(&t.machine_id)
+                t.engine == "antigravity" && !crate::accounts_connect::is_master_host(&t.machine_id)
             })
             .map(|t| t.machine_id.clone())
             .collect();
@@ -3936,40 +3975,41 @@ pub(crate) async fn route_api_accounts_macos_vault_switch(
     if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
         return error_response(status, code, msg, &format!("Refusé : {msg}"));
     }
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, &'static str, String)> {
-        let host = req.machine_id.trim().to_string();
-        if !valid_machine_id(&host) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid_machine_id",
-                format!("Identifiant machine invalide : {host}"),
-            ));
-        }
-        let email = crate::macos_agy_vault::validate_email(&req.email).map_err(|e| {
-            (StatusCode::BAD_REQUEST, "invalid_email", e)
-        })?;
-        if !req.force
-            && let Some(reason) = active_master_antigravity_task_on_machine(&host)
-        {
-            return Err((
-                StatusCode::CONFLICT,
-                "macos_vault_busy",
-                format!("Bascule refusee : {reason}"),
-            ));
-        }
-        let local_machine = crate::accounts_connect::local_machine_name();
-        let mut args = vec!["vault-switch".to_string(), "--email".to_string(), email];
-        if req.force {
-            args.push("--force".to_string());
-        }
-        run_bridget_accounts_on_host(&host, &local_machine, &args).map_err(|e| {
-            if e.contains("macos_vault_busy") {
-                (StatusCode::CONFLICT, "macos_vault_busy", e)
-            } else {
-                (StatusCode::BAD_REQUEST, "macos_vault_switch_failed", e)
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<Value, (StatusCode, &'static str, String)> {
+            let host = req.machine_id.trim().to_string();
+            if !valid_machine_id(&host) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_machine_id",
+                    format!("Identifiant machine invalide : {host}"),
+                ));
             }
-        })
-    })
+            let email = crate::macos_agy_vault::validate_email(&req.email)
+                .map_err(|e| (StatusCode::BAD_REQUEST, "invalid_email", e))?;
+            if !req.force
+                && let Some(reason) = active_master_antigravity_task_on_machine(&host)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "macos_vault_busy",
+                    format!("Bascule refusee : {reason}"),
+                ));
+            }
+            let local_machine = crate::accounts_connect::local_machine_name();
+            let mut args = vec!["vault-switch".to_string(), "--email".to_string(), email];
+            if req.force {
+                args.push("--force".to_string());
+            }
+            run_bridget_accounts_on_host(&host, &local_machine, &args).map_err(|e| {
+                if e.contains("macos_vault_busy") {
+                    (StatusCode::CONFLICT, "macos_vault_busy", e)
+                } else {
+                    (StatusCode::BAD_REQUEST, "macos_vault_switch_failed", e)
+                }
+            })
+        },
+    )
     .await;
     match res {
         Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
@@ -3999,7 +4039,12 @@ pub(crate) async fn route_api_accounts_macos_vault_save(
             return Err(format!("Identifiant machine invalide : {host}"));
         }
         let mut args = vec!["vault-save".to_string()];
-        if let Some(raw_email) = req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(raw_email) = req
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let valid = crate::macos_agy_vault::validate_email(raw_email)?;
             args.push("--email".to_string());
             args.push(valid);
@@ -4048,9 +4093,7 @@ fn run_master_bridget_json(subcmd: &[&str], args: &[String]) -> Result<Value, St
             .collect::<Vec<_>>()
             .join(" ");
         let home_expr = remote_bridget_home_expr(&master);
-        let cmd = format!(
-            "BRIDGET_HOME={home_expr} \"$HOME/.local/bin/bridget\" {sub} {quoted}"
-        );
+        let cmd = format!("BRIDGET_HOME={home_expr} \"$HOME/.local/bin/bridget\" {sub} {quoted}");
         Command::new("ssh")
             .args([
                 "-o",
@@ -4340,16 +4383,36 @@ async fn machines_add(
     if let Some(p) = req.ssh_port.filter(|p| *p > 0) {
         args.extend(["--ssh-port".into(), p.to_string()]);
     }
-    if let Some(os) = req.remote_os.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(os) = req
+        .remote_os
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.extend(["--os".into(), os.to_owned()]);
     }
-    if let Some(u) = req.remote_user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(u) = req
+        .remote_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.extend(["--remote-user".into(), u.to_owned()]);
     }
-    if let Some(h) = req.remote_home.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(h) = req
+        .remote_home
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.extend(["--remote-home".into(), h.to_owned()]);
     }
-    if let Some(name) = req.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(name) = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.extend(["--display-name".into(), name.to_owned()]);
     }
     if !req.engines.is_empty() {
@@ -4449,8 +4512,8 @@ pub(crate) async fn route_api_machines_install_worker(
         let worker_reg = bundle["worker_registry_json"]
             .as_str()
             .ok_or("worker_bundle_missing_registry")?;
-        let dedicated = ded_override
-            .or_else(|| bundle["dedicated_unix_user"].as_str().map(str::to_owned));
+        let dedicated =
+            ded_override.or_else(|| bundle["dedicated_unix_user"].as_str().map(str::to_owned));
 
         // Récupère un binaire Linux x86_64 qualifié depuis le maître de fédération si besoin.
         let mut tmp_linux_bin: Option<PathBuf> = None;
@@ -4701,7 +4764,10 @@ pub(crate) async fn route_api_maintenance_run(
         return error_response(status, code, msg, &format!("Refusé : {msg}"));
     }
     let res = tokio::task::spawn_blocking(|| {
-        run_master_bridget_json(&["maintenance", "run"], &["--vacuum".into(), "--json".into()])
+        run_master_bridget_json(
+            &["maintenance", "run"],
+            &["--vacuum".into(), "--json".into()],
+        )
     })
     .await;
     match res {
@@ -5171,7 +5237,8 @@ fn run_incident_registry_cli(args: &[String]) -> Result<Value, String> {
     let local_db = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".cache/bridget-core/incidents.db"))
         .filter(|p| p.exists());
-    let local_script = PathBuf::from("/home/moi/10.Scripts/64.bridget/scripts/incident-registry.py");
+    let local_script =
+        PathBuf::from("/home/moi/10.Scripts/64.bridget/scripts/incident-registry.py");
     let output = if local_db.is_some() && local_script.is_file() {
         Command::new("python3")
             .arg(&local_script)
@@ -5349,7 +5416,11 @@ pub(crate) async fn route_api_incidents_action(
             if req.build_id.trim().is_empty() {
                 "manual-console".into()
             } else {
-                req.build_id.chars().filter(|c| !c.is_control()).take(64).collect()
+                req.build_id
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect()
             },
             "--note".into(),
             if clean_reason.trim().is_empty() {
@@ -5418,11 +5489,11 @@ fn resolve_console_introspection_db_path(state: &ConsoleState) -> Option<PathBuf
     }
     #[cfg(test)]
     {
-        return state
+        state
             .prefs_path_ref()
             .parent()
             .map(|p| p.join("bridget.db"))
-            .filter(|p| p.exists());
+            .filter(|p| p.exists())
     }
     #[cfg(not(test))]
     {

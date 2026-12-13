@@ -280,7 +280,10 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     drop(file);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        format!("remplacement atomique impossible ({}) : {e}", path.display())
+        format!(
+            "remplacement atomique impossible ({}) : {e}",
+            path.display()
+        )
     })
 }
 
@@ -685,7 +688,11 @@ pub(crate) fn collect_filtered_skills_files(
     })
 }
 
-fn run_ssh_script(ssh_host: &str, script: &str, stdin_payload: Option<&str>) -> Result<String, String> {
+fn run_ssh_script(
+    ssh_host: &str,
+    script: &str,
+    stdin_payload: Option<&str>,
+) -> Result<String, String> {
     let mut cmd = Command::new("ssh");
     cmd.args([
         "-o",
@@ -752,9 +759,7 @@ fn run_ssh_script(ssh_host: &str, script: &str, stdin_payload: Option<&str>) -> 
 
 pub(crate) fn vault_status(namespace_root: &Path, machine_id: &str) -> Result<Value, String> {
     let record = load_vault_record(namespace_root, machine_id)?.ok_or_else(|| {
-        format!(
-            "vault_not_configured : aucun profil de coffre trouvé pour « {machine_id} »."
-        )
+        format!("vault_not_configured : aucun profil de coffre trouvé pour « {machine_id} ».")
     })?;
     if record.mode != DeploymentMode::EphemeralThirdParty {
         return Ok(json!({
@@ -848,11 +853,8 @@ pub(crate) fn vault_sync_skills(
         Some(p) => p.to_path_buf(),
         None => default_local_skills_dir()?,
     };
-    let plan = collect_filtered_skills_files(
-        &source,
-        &record.exclude_dirs,
-        record.max_skill_file_bytes,
-    )?;
+    let plan =
+        collect_filtered_skills_files(&source, &record.exclude_dirs, record.max_skill_file_bytes)?;
     if plan.relative_files.is_empty() {
         return Err(format!(
             "skills_empty : aucun fichier de skill retenu dans {}",
@@ -862,8 +864,10 @@ pub(crate) fn vault_sync_skills(
 
     // Crée une liste temporaire de chemins pour `tar -T` (évite toute limite ARG_MAX)
     // et streame directement vers `ssh ... tar -xf -` dans le dossier RAM 0700.
-    let list_path =
-        std::env::temp_dir().join(format!("bridget-skills-{}.list", uuid::Uuid::new_v4().simple()));
+    let list_path = std::env::temp_dir().join(format!(
+        "bridget-skills-{}.list",
+        uuid::Uuid::new_v4().simple()
+    ));
     let mut list_body = String::new();
     for rel in &plan.relative_files {
         list_body.push_str(&rel.to_string_lossy());

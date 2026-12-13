@@ -773,7 +773,8 @@ fn file_image_stamp(m: &std::fs::Metadata) -> FileImageStamp {
     }
 }
 
-type LargeFileRevisionCache = std::collections::VecDeque<(std::path::PathBuf, FileImageStamp, String)>;
+type LargeFileRevisionCache =
+    std::collections::VecDeque<(std::path::PathBuf, FileImageStamp, String)>;
 static LARGE_FILE_REVISIONS: std::sync::OnceLock<std::sync::Mutex<LargeFileRevisionCache>> =
     std::sync::OnceLock::new();
 
@@ -992,7 +993,8 @@ pub fn permission_source_revision_v2(
         return Err(unavailable());
     }
     let canonical = std::fs::canonicalize(path).map_err(|_| unavailable())?;
-    let revision = hash_regular_file_revision(path, &metadata, max_bytes, "settings_revision_changed")?;
+    let revision =
+        hash_regular_file_revision(path, &metadata, max_bytes, "settings_revision_changed")?;
     use std::os::unix::fs::MetadataExt;
     let after = std::fs::symlink_metadata(path).map_err(|_| unavailable())?;
     if !after.is_file()

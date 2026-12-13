@@ -360,8 +360,9 @@ fn tracking230_reply_true_depuis_expediteur_dormant_est_refuse_explicitement() {
     }
     let mut with_reply = BridgetMessage::new(SENDER, TARGET, "question avec réponse attendue");
     with_reply.reply = true;
-    let legacy = handle_wrapper_message("sender", WrapperToDaemon::Send(with_reply.clone()), &state)
-        .unwrap();
+    let legacy =
+        handle_wrapper_message("sender", WrapperToDaemon::Send(with_reply.clone()), &state)
+            .unwrap();
     assert!(
         matches!(legacy, DaemonToWrapper::Nack { ref reason, .. } if reason.contains("Expéditeur dormant") && reason.contains("bridget agents wake") && reason.contains(SENDER)),
         "{legacy:?}"
@@ -414,7 +415,10 @@ fn tracking230_reply_true_depuis_expediteur_dormant_est_refuse_explicitement() {
         matches!(
             ok,
             DaemonToWrapper::IdempotencyResult {
-                issue: IdempotencyIssue::OutcomeUnknown { delivery_id: Some(_), .. },
+                issue: IdempotencyIssue::OutcomeUnknown {
+                    delivery_id: Some(_),
+                    ..
+                },
                 ..
             }
         ),
@@ -463,7 +467,10 @@ fn tracking230_reponse_idempotente_vers_dormant_retourne_retained_without_wakeup
         assert!(matches!(
             admitted,
             DaemonToWrapper::IdempotencyResult {
-                issue: IdempotencyIssue::OutcomeUnknown { delivery_id: Some(_), .. },
+                issue: IdempotencyIssue::OutcomeUnknown {
+                    delivery_id: Some(_),
+                    ..
+                },
                 ..
             }
         ));

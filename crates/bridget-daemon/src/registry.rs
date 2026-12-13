@@ -612,8 +612,7 @@ fn requested_or_fixed(
 }
 
 fn is_antigravity_claude_model(candidate: &RoutingCandidate) -> bool {
-    candidate.engine == "antigravity"
-        && candidate.model.to_ascii_lowercase().starts_with("claude-")
+    candidate.engine == "antigravity" && candidate.model.to_ascii_lowercase().starts_with("claude-")
 }
 
 /// Un modèle natif Cursor (`auto`, `composer*`, `cursor-*`) reste admissible en
@@ -770,9 +769,7 @@ impl AgentRegistry {
                 if result["reloaded"].as_bool() == Some(true) {
                     Ok(result)
                 } else {
-                    let code = result["code"]
-                        .as_str()
-                        .unwrap_or("registry_reload_refused");
+                    let code = result["code"].as_str().unwrap_or("registry_reload_refused");
                     let err = result["error"]
                         .as_str()
                         .unwrap_or("rechargement à chaud refusé par le daemon");
@@ -2560,7 +2557,9 @@ fn validate_routing_policy(
             } else {
                 "?"
             };
-            return Err(format!("routing_connection_invalid: connexion {id} : {cause}"));
+            return Err(format!(
+                "routing_connection_invalid: connexion {id} : {cause}"
+            ));
         }
         let Some(models) = policy.model_catalog.get(&connection.connection_id) else {
             return Err("routing_catalogue_connection_missing".into());
@@ -3331,10 +3330,7 @@ fn strip_claude_discovery_unsafe_arguments(args: &mut Vec<String>) {
             index += if arg.contains('=') { 1 } else { 2 };
             continue;
         }
-        if matches!(
-            flag,
-            "--tools" | "--disallowedTools" | "--disallowed-tools"
-        ) {
+        if matches!(flag, "--tools" | "--disallowedTools" | "--disallowed-tools") {
             index += 1;
             if !arg.contains('=') {
                 while index < args.len() && !args[index].starts_with('-') {

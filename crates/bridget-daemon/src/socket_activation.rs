@@ -11,12 +11,14 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
 const SD_LISTEN_FDS_START: RawFd = 3;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const DEFAULT_LAUNCHD_SOCKET_NAME: &str = "BridgetSocket";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DaemonSocketSource {
     BoundPath,
     SystemdSocketActivation,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     LaunchdSocketActivation,
 }
 
@@ -57,6 +59,7 @@ fn validate_and_prepare_unix_fd(fd: RawFd) -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: `libc::sockaddr_storage` est une structure C POD dont la mise a zero est valide.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len: libc::socklen_t = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     // SAFETY: `storage` est initialise et `len` indique sa taille exacte.
@@ -221,8 +224,12 @@ pub(crate) fn acquire_daemon_listener(socket_path: &Path) -> Result<AcquiredList
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creation dossier socket impossible : {e}"))?;
     }
-    let listener = UnixListener::bind(socket_path)
-        .map_err(|e| format!("ouverture socket {} impossible : {e}", socket_path.display()))?;
+    let listener = UnixListener::bind(socket_path).map_err(|e| {
+        format!(
+            "ouverture socket {} impossible : {e}",
+            socket_path.display()
+        )
+    })?;
     Ok(AcquiredListener {
         listener,
         source: DaemonSocketSource::BoundPath,

@@ -77,7 +77,13 @@ pub(crate) fn take(
 
 /// Dépose un avis système (sans réveil) pour un agent ; montré une fois à sa
 /// prochaine réponse d'outil. Un même id n'est déposé qu'une fois.
-pub(crate) fn post(conn: &Connection, target: &str, id: &str, body: &str, now: i64) -> rusqlite::Result<()> {
+pub(crate) fn post(
+    conn: &Connection,
+    target: &str,
+    id: &str,
+    body: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
     conn.execute(
         "INSERT OR IGNORE INTO information_notices(target,id,sender,ts,body,shown_at) VALUES(?1,?2,'bridget',?3,?4,NULL)",
@@ -109,12 +115,18 @@ mod tests {
         insert(&conn, "b", "9", now - 10, "pas pour a");
         insert(&conn, "a", "0", now - 8 * 86400, "trop ancien");
         let (first, remaining) = take(&conn, "a", 2, 500, now).unwrap();
-        assert_eq!(first.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+        assert_eq!(
+            first.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["1", "2"]
+        );
         assert!(!first[0].truncated && first[1].truncated);
         assert!(first.iter().map(|n| n.body.len()).sum::<usize>() <= 500);
         assert_eq!(remaining, 1);
         let (second, remaining) = take(&conn, "a", 2, 500, now).unwrap();
-        assert_eq!(second.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["3"]);
+        assert_eq!(
+            second.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["3"]
+        );
         assert_eq!(remaining, 0);
         assert!(take(&conn, "a", 2, 500, now).unwrap().0.is_empty());
         assert_eq!(take(&conn, "b", 2, 500, now).unwrap().0.len(), 1);

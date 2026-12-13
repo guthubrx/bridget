@@ -2428,11 +2428,17 @@ impl DelegationPin {
         }
         let has_axis = self.model.as_deref().is_some_and(|s| !s.trim().is_empty())
             || self.engine.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || self.machine_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+            || self
+                .machine_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
         if !has_axis {
             return Err("pin exige au moins un axe non vide parmi model, engine ou machine_id");
         }
-        for val in [&self.model, &self.engine, &self.machine_id].into_iter().flatten() {
+        for val in [&self.model, &self.engine, &self.machine_id]
+            .into_iter()
+            .flatten()
+        {
             if val.trim().is_empty() || val.len() > 256 || val.chars().any(char::is_control) {
                 return Err("pin contient une valeur vide ou invalide (> 256 car. ou controle)");
             }
@@ -2597,36 +2603,39 @@ impl RoadmapRef {
             return Err("roadmap_ref.item_id invalide (1..=128 ASCII [A-Za-z0-9._-])");
         }
         if let Some(url) = self.url.as_deref() {
-            if url.is_empty()
-                || url.len() > 512
-                || !url.bytes().all(|b| b > 0x20 && b != 0x7f)
-            {
-                return Err("roadmap_ref.url invalide (https:// ou http://127.0.0.1 requis, <= 512 car.)");
+            if url.is_empty() || url.len() > 512 || !url.bytes().all(|b| b > 0x20 && b != 0x7f) {
+                return Err(
+                    "roadmap_ref.url invalide (https:// ou http://127.0.0.1 requis, <= 512 car.)",
+                );
             }
             let (is_https, after_scheme) = if let Some(rest) = url.strip_prefix("https://") {
                 (true, rest)
             } else if let Some(rest) = url.strip_prefix("http://") {
                 (false, rest)
             } else {
-                return Err("roadmap_ref.url invalide (https:// ou http://127.0.0.1 requis, <= 512 car.)");
+                return Err(
+                    "roadmap_ref.url invalide (https:// ou http://127.0.0.1 requis, <= 512 car.)",
+                );
             };
             let authority_end = after_scheme
                 .find(['/', '?', '#'])
                 .unwrap_or(after_scheme.len());
             let authority = &after_scheme[..authority_end];
-            if authority.is_empty()
-                || authority.contains('@')
-                || authority.contains('\\')
-            {
+            if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
                 return Err("roadmap_ref.url invalide (autorite interdite)");
             }
             if !is_https {
                 let (host, port_ok) = match authority.split_once(':') {
-                    Some((h, port)) => (h, !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
+                    Some((h, port)) => (
+                        h,
+                        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+                    ),
                     None => (authority, true),
                 };
                 if !port_ok || !matches!(host, "127.0.0.1" | "localhost") {
-                    return Err("roadmap_ref.url invalide (https:// ou http://127.0.0.1 requis, <= 512 car.)");
+                    return Err(
+                        "roadmap_ref.url invalide (https:// ou http://127.0.0.1 requis, <= 512 car.)",
+                    );
                 }
             }
         }
@@ -3645,9 +3654,7 @@ pub enum OriginProofOperation {
         return_context: bool,
     },
     /// Lecture métadonnées (stat / mtime / taille / nb entrées) de chemins absolus, sans shell.
-    StatPaths {
-        paths: Vec<String>,
-    },
+    StatPaths { paths: Vec<String> },
 }
 
 /// Empreinte lecture seule d'un fichier ou dossier surveillé par une sonde `watch.paths`.

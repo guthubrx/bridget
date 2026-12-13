@@ -1,7 +1,5 @@
 package app.cartae.bridget
 
-import org.json.JSONArray
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -18,19 +16,17 @@ class MobileModelsAndFiltersTest {
         assertFalse(NotificationFilterController.shouldNotify(prefs, "bridget", "normal"))
         assertFalse(NotificationFilterController.shouldNotify(prefs, "autre", "high"))
 
-        val roundtrip = NotificationFilterPreferences.fromJson(prefs.toJson())
+        val roundtrip = NotificationFilterPreferences.fromMap(prefs.toMap())
         assertEquals(prefs, roundtrip)
     }
 
     @Test
     fun ledgerSearchFiltersByTermAndProject() {
-        val payload = JSONObject().put(
-            "items",
-            JSONArray()
-                .put(JSONObject().put("id", "1").put("agent_id", "a1").put("project", "bridget").put("from", "codex").put("body", "Audit sécurité terminé").put("ts", 100L))
-                .put(JSONObject().put("id", "2").put("agent_id", "a2").put("project", "parix").put("from", "claude").put("body", "Autre sujet").put("ts", 200L)),
+        val items = listOf(
+            mapOf("id" to "1", "agent_id" to "a1", "project" to "bridget", "from" to "codex", "body" to "Audit sécurité terminé", "ts" to 100L),
+            mapOf("id" to "2", "agent_id" to "a2", "project" to "parix", "from" to "claude", "body" to "Autre sujet", "ts" to 200L),
         )
-        val parsed = LedgerSearchController.parseSearchResponse(payload)
+        val parsed = LedgerSearchController.parseSearchEntries(items)
         assertEquals(2, parsed.size)
         val matches = LedgerSearchController.filterLocal(parsed, "sécurité", "bridget")
         assertEquals(1, matches.size)
@@ -39,13 +35,11 @@ class MobileModelsAndFiltersTest {
 
     @Test
     fun agentSummaryMarksStoppedAgentRelaunchable() {
-        val payload = JSONObject().put(
-            "items",
-            JSONArray()
-                .put(JSONObject().put("agent_id", "u1").put("display_name", "Worker").put("state", "stopped").put("host", "mac").put("project", "bridget"))
-                .put(JSONObject().put("agent_id", "u2").put("display_name", "Live").put("state", "connected").put("host", "mac").put("project", "bridget")),
+        val items = listOf(
+            mapOf("agent_id" to "u1", "display_name" to "Worker", "state" to "stopped", "host" to "mac", "project" to "bridget"),
+            mapOf("agent_id" to "u2", "display_name" to "Live", "state" to "connected", "host" to "mac", "project" to "bridget"),
         )
-        val agents = OptInAgentActionController.parseAgentDirectory(payload)
+        val agents = OptInAgentActionController.parseAgentSummaries(items)
         assertTrue(agents[0].canRelaunch)
         assertFalse(agents[1].canRelaunch)
     }

@@ -100,7 +100,10 @@ impl ProviderLimits {
                 .map(|c| c > 0)
             };
             if has_table("provider_rejected_models")? {
-                db.execute("DELETE FROM provider_rejected_models WHERE expires_at <= ?1", [now])?;
+                db.execute(
+                    "DELETE FROM provider_rejected_models WHERE expires_at <= ?1",
+                    [now],
+                )?;
                 let mut stmt_rm = db.prepare(
                     "SELECT machine_id, agent_type, model, expires_at FROM provider_rejected_models WHERE expires_at > ?1 ORDER BY expires_at DESC LIMIT ?2",
                 )?;
@@ -121,7 +124,10 @@ impl ProviderLimits {
                 }
             }
             if has_table("provider_agent_refusals")? {
-                db.execute("DELETE FROM provider_agent_refusals WHERE expires_at <= ?1", [now])?;
+                db.execute(
+                    "DELETE FROM provider_agent_refusals WHERE expires_at <= ?1",
+                    [now],
+                )?;
                 let mut stmt_ar = db.prepare(
                     "SELECT agent_type, fact FROM provider_agent_refusals WHERE expires_at > ?1",
                 )?;
@@ -558,7 +564,8 @@ impl ProviderLimits {
         if !instance_live && !claude_rejected && !codex_rejected {
             return None;
         }
-        let mut quota = filtered.quota_with_credits_for_model(&binding.agent_type, model, now, true)?;
+        let mut quota =
+            filtered.quota_with_credits_for_model(&binding.agent_type, model, now, true)?;
         quota.limit_reached |= claude_rejected || codex_rejected;
         quota.launch_blocked |= claude_rejected || codex_rejected;
         Some(quota)

@@ -32,7 +32,7 @@ class PostDeploySmokeTests(unittest.TestCase):
             root = Path(tmp)
             fake_bin = root / "bridget-old"
             fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            os.chmod(fake_bin, 0o755)
+            os.chmod(fake_bin, 0o700)
 
             state = root / "update-host-state.json"
             state.write_text(json.dumps({"rollback": str(fake_bin)}), encoding="utf-8")

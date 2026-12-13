@@ -443,9 +443,23 @@ fn refus_plafond_enfants_distant_se_termine_sans_mission() {
         remote_admission_outcome(&state, &task.task_id, Err(REMOTE_SPAWN_CHILD_LIMIT.into()))
             .unwrap();
     assert_eq!(result["status"], "failed");
-    assert_eq!(result["error"], format!("remote_start_failed:{REMOTE_SPAWN_CHILD_LIMIT}"));
-    assert!(result["error_message"].as_str().unwrap().contains("plafond d’enfants"));
-    let saved = state.lock().unwrap().delegation_store.get(&task.task_id).unwrap().unwrap();
+    assert_eq!(
+        result["error"],
+        format!("remote_start_failed:{REMOTE_SPAWN_CHILD_LIMIT}")
+    );
+    assert!(
+        result["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("plafond d’enfants")
+    );
+    let saved = state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .get(&task.task_id)
+        .unwrap()
+        .unwrap();
     assert!(saved.child_instance.is_none() && saved.mission_issued_at.is_none());
     drop(state);
     cleanup(&config);
@@ -3686,7 +3700,9 @@ fn decision_brief_long_coupe_sous_la_borne_du_service() {
     let long = "é".repeat(5000);
     let cut = decision_brief_excerpt(long, 4000);
     assert!(cut.len() <= 4000 && cut.ends_with("[…]"));
-    assert!(crate::decision_service::printable_multiline_for_test(&cut, 4096));
+    assert!(crate::decision_service::printable_multiline_for_test(
+        &cut, 4096
+    ));
 }
 
 #[test]
@@ -3706,8 +3722,12 @@ fn sante_machines_rafale_et_compilation_evitent_la_machine_deja_chargee() {
         normalized_load_saturation_percent: 100,
         weights: Default::default(),
     });
-    plan.policy.machine_policies.insert("local".into(), machine.clone());
-    plan.policy.machine_policies.insert("cartae".into(), machine);
+    plan.policy
+        .machine_policies
+        .insert("local".into(), machine.clone());
+    plan.policy
+        .machine_policies
+        .insert("cartae".into(), machine);
     let idle = bridget_transport::protocol::HostResourceSnapshotV1 {
         source_observed_at: 100,
         received_at: 100,
@@ -3719,7 +3739,10 @@ fn sante_machines_rafale_et_compilation_evitent_la_machine_deja_chargee() {
     for m in ["local", "cartae"] {
         plan.machines.insert(
             m.into(),
-            RoutingMachineObservation { epoch: "e".into(), resources: idle.clone() },
+            RoutingMachineObservation {
+                epoch: "e".into(),
+                resources: idle.clone(),
+            },
         );
     }
     let original = plan.clone();
@@ -3736,7 +3759,8 @@ fn sante_machines_rafale_et_compilation_evitent_la_machine_deja_chargee() {
     score_routing_candidates(&request, &mut plan, "host", 100).unwrap();
     assert_eq!(plan.candidates.len(), 2);
     assert!(
-        plan.machine_score_facts["local"].terms.load < plan.machine_score_facts["cartae"].terms.load
+        plan.machine_score_facts["local"].terms.load
+            < plan.machine_score_facts["cartae"].terms.load
     );
     // Compilation déclarée : une compilation active suffit à écarter la machine.
     request.workload = bridget_transport::protocol::AutoDelegateWorkload::Compilation;
@@ -5068,10 +5092,21 @@ fn spec168_service_post_reel_concurrence_enveloppe_retour_tardif_reprise_et_reou
     assert!(posts[0].contains("effort=low"));
     let post: Value = serde_json::from_str(posts[0].split_once("\r\n\r\n").unwrap().1).unwrap();
     // État en texte court et une phrase par candidat : laya ne lit pas de JSON brut.
-    assert!(post["state"].as_str().unwrap().contains("Véritable objectif utilisateur168"));
-    let criteria = post["questions"]["candidate"]["criteria"].as_object().unwrap();
+    assert!(
+        post["state"]
+            .as_str()
+            .unwrap()
+            .contains("Véritable objectif utilisateur168")
+    );
+    let criteria = post["questions"]["candidate"]["criteria"]
+        .as_object()
+        .unwrap();
     assert_eq!(criteria.len(), 2, "ensemble entier réellement envoyé");
-    assert!(criteria.values().all(|text| text.as_str().unwrap().contains("effort low")));
+    assert!(
+        criteria
+            .values()
+            .all(|text| text.as_str().unwrap().contains("effort low"))
+    );
     let reopened = crate::delegation::DelegationStore::open(&config.db_path).unwrap();
     assert_eq!(
         reopened
@@ -5172,11 +5207,24 @@ fn spec168_service_valide_choisit_la_combinaison_complete() {
     let posted: Value =
         serde_json::from_str(observed[1].split_once("\r\n\r\n").unwrap().1).unwrap();
     // Une phrase par candidat, avec le quota utilisé lu dans les faits de connexion.
-    let criteria = posted["questions"]["candidate"]["criteria"].as_object().unwrap();
+    let criteria = posted["questions"]["candidate"]["criteria"]
+        .as_object()
+        .unwrap();
     assert_eq!(criteria.len(), 2);
-    let texts = criteria.values().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
-    assert!(texts[0].starts_with("m000 ") && texts[1].starts_with("m001 "), "{texts:?}");
-    assert!(texts.iter().all(|text| text.contains("quota utilisé 100 %")), "{texts:?}");
+    let texts = criteria
+        .values()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        texts[0].starts_with("m000 ") && texts[1].starts_with("m001 "),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .all(|text| text.contains("quota utilisé 100 %")),
+        "{texts:?}"
+    );
     // Le fait actuel devient inconnu et bloquant ; le reçu historique et
     // son POST restent pourtant ceux du choix initial.
     state.lock().unwrap().provider_limits.record_scoped(
@@ -5767,7 +5815,9 @@ fn spec168_service_valide_choisit_la_combinaison_complete() {
     let posted: Value =
         serde_json::from_str(observed[1].split_once("\r\n\r\n").unwrap().1).unwrap();
     // La machine saturée n'est pas proposée : deux phrases, toutes sur « local ».
-    let criteria = posted["questions"]["candidate"]["criteria"].as_object().unwrap();
+    let criteria = posted["questions"]["candidate"]["criteria"]
+        .as_object()
+        .unwrap();
     assert_eq!(criteria.len(), 2);
     assert!(!criteria.contains_key("c003"));
     assert!(criteria.values().all(|text| {
@@ -5884,9 +5934,14 @@ fn spec168_capacite12_secours_natif_deux_connexions_env_distincts_et_effort_impo
         // 12 candidats : Laya reçoit les 8 meilleurs au lieu d'un refus de capacité ;
         // son service injoignable laisse une note, puis le secours natif décide.
         let notes = metadata["decision_notes"].as_array().unwrap();
-        assert!(!notes.contains(&json!("decision_capacity_unavailable")), "{notes:?}");
         assert!(
-            notes.iter().any(|note| note.as_str().unwrap().starts_with("decision_service")),
+            !notes.contains(&json!("decision_capacity_unavailable")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.as_str().unwrap().starts_with("decision_service")),
             "{notes:?}"
         );
     }
@@ -14677,11 +14732,20 @@ fn native151_sc008_task_wait_select_calme_cinq_secondes() {
 
 #[test]
 fn inc_synthese_compacte_annonce_la_tete_et_pas_le_premier_commit() {
-    let c = |sha: &str| crate::delegation::WorkspaceCommit { sha: sha.into(), subject: "s".into() };
+    let c = |sha: &str| crate::delegation::WorkspaceCommit {
+        sha: sha.into(),
+        subject: "s".into(),
+    };
     // git log : plus récent d'abord ; l'ancien code prenait le dernier (le plus ancien).
     let commits = vec![c("tete"), c("milieu"), c("ancien")];
-    assert_eq!(notice_head_commit(Some("tete"), Some("tete"), &commits), Some("tete"));
-    assert_eq!(notice_head_commit(None, Some("branche"), &commits), Some("branche"));
+    assert_eq!(
+        notice_head_commit(Some("tete"), Some("tete"), &commits),
+        Some("tete")
+    );
+    assert_eq!(
+        notice_head_commit(None, Some("branche"), &commits),
+        Some("branche")
+    );
     assert_eq!(notice_head_commit(None, None, &commits), Some("tete"));
     assert_eq!(notice_head_commit(None, None, &[]), None);
 }
@@ -18030,10 +18094,8 @@ fn lot506_t3_communication_project_and_thread_binding_recover_after_worker_resta
     let t3_host = "monordinateur";
     let root = "/Users/moi/Nextcloud/10.Scripts/73.parix";
     let (primary, _primary_peer) = UnixStream::pair().unwrap();
-    st.connections.insert(
-        conn.into(),
-        Arc::new(Mutex::new(BufWriter::new(primary))),
-    );
+    st.connections
+        .insert(conn.into(), Arc::new(Mutex::new(BufWriter::new(primary))));
     assert!(matches!(
         handle_register_with_channel(
             conn,
@@ -18081,7 +18143,13 @@ fn lot506_t3_communication_project_and_thread_binding_recover_after_worker_resta
         ),
         DaemonToWrapper::ProjectContextResult { project: None, .. }
     ));
-    assert!(shared.lock().unwrap().native_project_retries.contains_key(conn));
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .native_project_retries
+            .contains_key(conn)
+    );
     assert!(!shared.lock().unwrap().t3_project_connections.contains(conn));
 
     // 2) BindT3Thread arrive avant le retour du worker : reste fail-closed (Nack), mais memorise le fil.
@@ -18139,8 +18207,7 @@ fn lot506_t3_communication_project_and_thread_binding_recover_after_worker_resta
         let mut reader = std::io::BufReader::new(peer);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        let DaemonToWrapper::OriginProofRequest { request } =
-            serde_json::from_str(&line).unwrap()
+        let DaemonToWrapper::OriginProofRequest { request } = serde_json::from_str(&line).unwrap()
         else {
             panic!("expected OriginProofRequest for T3 project retry")
         };
@@ -18223,10 +18290,8 @@ fn lot514_hot_reload_grace_project_still_arms_t3_retry_and_restores_thread_bindi
     let t3_host = "monordinateur";
     let root = "/Users/moi/Nextcloud/10.Scripts/73.parix";
     let (primary, _primary_peer) = UnixStream::pair().unwrap();
-    st.connections.insert(
-        conn.into(),
-        Arc::new(Mutex::new(BufWriter::new(primary))),
-    );
+    st.connections
+        .insert(conn.into(), Arc::new(Mutex::new(BufWriter::new(primary))));
     assert!(matches!(
         handle_register_with_channel(
             conn,
@@ -18256,7 +18321,11 @@ fn lot514_hot_reload_grace_project_still_arms_t3_retry_and_restores_thread_bindi
     };
     st.communication_projects.insert(
         conn.into(),
-        (Some(grace_project.clone()), Some(grace_project.clone()), false),
+        (
+            Some(grace_project.clone()),
+            Some(grace_project.clone()),
+            false,
+        ),
     );
     let machine = json!({
         "enabled": true,
@@ -18289,7 +18358,13 @@ fn lot514_hot_reload_grace_project_still_arms_t3_retry_and_restores_thread_bindi
             ref project_warnings,
         } if p == &grace_project && project_warnings.is_empty()
     ));
-    assert!(shared.lock().unwrap().native_project_retries.contains_key(conn));
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .native_project_retries
+            .contains_key(conn)
+    );
     assert!(!shared.lock().unwrap().t3_project_connections.contains(conn));
 
     // 2) T3ThreadBindingFact arrive avant le retour du worker : fail-closed (Nack) mais memorise.
@@ -18303,7 +18378,13 @@ fn lot514_hot_reload_grace_project_still_arms_t3_retry_and_restores_thread_bindi
     );
     assert!(matches!(bind_resp, Some(DaemonToWrapper::Nack { .. })));
     assert!(!shared.lock().unwrap().t3_thread_bindings.contains_key(conn));
-    assert!(shared.lock().unwrap().pending_t3_thread_bindings.contains_key(conn));
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .pending_t3_thread_bindings
+            .contains_key(conn)
+    );
 
     // 3) Le worker monordinateur revient et envoie son Heartbeat : le projet est re-verifie
     //    et `t3_project_connections` + `t3_thread_bindings` sont retablis automatiquement.
@@ -18341,8 +18422,7 @@ fn lot514_hot_reload_grace_project_still_arms_t3_retry_and_restores_thread_bindi
         let mut reader = std::io::BufReader::new(peer);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        let DaemonToWrapper::OriginProofRequest { request } =
-            serde_json::from_str(&line).unwrap()
+        let DaemonToWrapper::OriginProofRequest { request } = serde_json::from_str(&line).unwrap()
         else {
             panic!("expected OriginProofRequest for T3 hot-reload project retry")
         };
@@ -30291,7 +30371,10 @@ fn spec407_expired_unstarted_remote_starting_fences_and_fails_cleanly() {
     else {
         panic!("Reconcile attendu");
     };
-    assert!(matches!(first.request, WorkerRequestOperation::Reconcile {}));
+    assert!(matches!(
+        first.request,
+        WorkerRequestOperation::Reconcile {}
+    ));
 
     // Le worker répond UnknownExecution (il n'a jamais reçu Start).
     assert!(
@@ -30478,7 +30561,11 @@ fn cross_host_brief_file_warnings_flags_out_of_repo_file_and_skips_in_repo_or_lo
         permission_digest: "perm".into(),
     };
     let warnings = cross_host_brief_file_warnings(Some(&brief), Some(&placement));
-    assert_eq!(warnings.len(), 1, "seul le fichier hors depot sur un autre hote doit alerter: {warnings:?}");
+    assert_eq!(
+        warnings.len(),
+        1,
+        "seul le fichier hors depot sur un autre hote doit alerter: {warnings:?}"
+    );
     assert_eq!(warnings[0]["code"], "brief_ref_cross_host_not_copied");
     assert_eq!(warnings[0]["label"], "diff-tmp");
     assert_eq!(warnings[0]["ref_host"], "monordinateur");
@@ -30498,7 +30585,11 @@ fn provider_quota_exhausted_refusal_signale_desync_registre_worker() {
     let plain_payload: Value =
         serde_json::from_str(plain.strip_prefix("provider_quota_exhausted:").unwrap()).unwrap();
     assert_eq!(plain_payload["detail"]["resets_at"], 1_796_709_998_i64);
-    assert!(plain_payload["detail"].get("worker_rejected_candidates").is_none());
+    assert!(
+        plain_payload["detail"]
+            .get("worker_rejected_candidates")
+            .is_none()
+    );
 
     let notes = vec![
         json!({
@@ -30511,9 +30602,12 @@ fn provider_quota_exhausted_refusal_signale_desync_registre_worker() {
         .to_string(),
     ];
     let with_desync = provider_quota_exhausted_refusal(&quota, &notes);
-    let desync_payload: Value =
-        serde_json::from_str(with_desync.strip_prefix("provider_quota_exhausted:").unwrap())
-            .unwrap();
+    let desync_payload: Value = serde_json::from_str(
+        with_desync
+            .strip_prefix("provider_quota_exhausted:")
+            .unwrap(),
+    )
+    .unwrap();
     assert!(
         desync_payload["message"]
             .as_str()
@@ -30566,19 +30660,32 @@ fn spec321_quota_exhausted_refuses_honestly_and_proposes_zero_gachis_alternative
     let payload: Value =
         serde_json::from_str(raw.strip_prefix("provider_quota_exhausted:").unwrap()).unwrap();
     let msg = payload["message"].as_str().unwrap();
-    assert!(msg.contains("Plus de tokens disponibles sur claude/claude-opus-5-5"), "{msg}");
+    assert!(
+        msg.contains("Plus de tokens disponibles sur claude/claude-opus-5-5"),
+        "{msg}"
+    );
     // Libellé depuis b70093ca : le refus annonce la Classe et l'absence de substitution implicite.
-    assert!(msg.contains("aucune pause ni substitution implicite, Classe A"), "{msg}");
+    assert!(
+        msg.contains("aucune pause ni substitution implicite, Classe A"),
+        "{msg}"
+    );
     assert!(msg.contains("1) codex/gpt-6.2-sol"), "{msg}");
     assert!(msg.contains("2) antigravity/gemini-4-neon-high"), "{msg}");
     assert_eq!(payload["detail"]["resets_at"], 1_796_709_998_i64);
     assert_eq!(payload["detail"]["exhausted_target"]["engine"], "claude");
-    assert_eq!(payload["detail"]["exhausted_target"]["model"], "claude-opus-5-5");
-    assert_eq!(payload["detail"]["alternatives"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        payload["detail"]["exhausted_target"]["model"],
+        "claude-opus-5-5"
+    );
+    assert_eq!(
+        payload["detail"]["alternatives"].as_array().unwrap().len(),
+        2
+    );
 }
 
 #[test]
-fn incident459_remote_worker_reboot_terminal_observation_fails_working_task_and_harvests_git_report() {
+fn incident459_remote_worker_reboot_terminal_observation_fails_working_task_and_harvests_git_report()
+ {
     use bridget_transport::protocol::*;
     let (mut st, config, mut task, _) = remote162_capture_fixture();
     let registry = st
@@ -30764,8 +30871,14 @@ fn incident459_remote_worker_reboot_terminal_observation_fails_working_task_and_
     let after = st.delegation_store.get(&task.task_id).unwrap().unwrap();
     assert_eq!(after.state, "failed");
     assert_eq!(after.error.as_deref(), Some("remote_execution_ended"));
-    assert!(after.cleanup_done, "cleanup_done doit etre vrai apres recolte du rapport Git");
-    assert!(workspace_report_ready(&after), "le rapport Git doit etre pret");
+    assert!(
+        after.cleanup_done,
+        "cleanup_done doit etre vrai apres recolte du rapport Git"
+    );
+    assert!(
+        workspace_report_ready(&after),
+        "le rapport Git doit etre pret"
+    );
     let ws = after.workspace.as_ref().unwrap();
     assert_eq!(ws.head_commit.as_deref(), Some(head_sha));
     assert_eq!(ws.commit_count, Some(2));
@@ -30776,7 +30889,10 @@ fn incident459_remote_worker_reboot_terminal_observation_fails_working_task_and_
         .unwrap()
         .unwrap();
     assert_eq!(exec.state, "unreachable");
-    assert!(after.failure_sent, "le parent connecte doit etre reveille par l'avis d'echec");
+    assert!(
+        after.failure_sent,
+        "le parent connecte doit etre reveille par l'avis d'echec"
+    );
     let rec_msg = provider_error_recovery("remote_execution_ended").unwrap();
     assert!(
         rec_msg.contains("head_commit")
@@ -30836,7 +30952,8 @@ fn spec503_continue_remote_cancelled_task_returns_keep_alive_ended_with_worktree
     payload["keep_alive_secs"] = json!(600);
     let (shared, config, id, _, _) =
         parent_en_cours_150(serde_json::from_value(payload).unwrap(), 0);
-    let worktree_cwd = "/home/moi/.local/share/bridget-projects/auto-parix/repository/.worktrees/8469c103";
+    let worktree_cwd =
+        "/home/moi/.local/share/bridget-projects/auto-parix/repository/.worktrees/8469c103";
     {
         let st = shared.lock().unwrap();
         let mut task = st.delegation_store.get(&id).unwrap().unwrap();
@@ -30860,9 +30977,9 @@ fn spec503_continue_remote_cancelled_task_returns_keep_alive_ended_with_worktree
             permission_digest: "1".repeat(64),
         });
         st.delegation_store.save(&task).unwrap();
-        let _ = st
-            .delegation_store
-            .human_cancel(OWNER, &id, "ae74e9ab-4517-4f9c-a9b4-f27e57500be4");
+        let _ =
+            st.delegation_store
+                .human_cancel(OWNER, &id, "ae74e9ab-4517-4f9c-a9b4-f27e57500be4");
     }
     let DaemonToWrapper::NativeDelegationResult { result } = handle(
         "conn-1",
@@ -30919,7 +31036,12 @@ fn quality_note_is_optional_validated_recorded_and_replaceable_after_ack() {
 
     let current = st.delegation_store.get(&id).unwrap().unwrap();
     let shown = task_view(&current, None, true);
-    assert!(shown["quality_invitation"].as_str().unwrap().contains("bridget_task_ack"));
+    assert!(
+        shown["quality_invitation"]
+            .as_str()
+            .unwrap()
+            .contains("bridget_task_ack")
+    );
 
     let ack = |quality: Option<&str>, reason: Option<&str>| NativeDelegationRequest::Ack {
         task_ids: vec![id.clone()],
@@ -30930,7 +31052,8 @@ fn quality_note_is_optional_validated_recorded_and_replaceable_after_ack() {
     assert!(handle_locked("conn-1", ack(None, Some("sans note")), &mut st).is_err());
     assert!(st.delegation_store.quality_note(&id).unwrap().is_none());
 
-    let first = handle_locked("conn-1", ack(Some("moyen"), Some("tests absents")), &mut st).unwrap();
+    let first =
+        handle_locked("conn-1", ack(Some("moyen"), Some("tests absents")), &mut st).unwrap();
     assert_eq!(first["acknowledged"][0], id.as_str());
     assert_eq!(first["quality_recorded"], 1);
     // Une tâche déjà acquittée peut encore être notée ; la dernière note gagne.
@@ -30943,7 +31066,11 @@ fn quality_note_is_optional_validated_recorded_and_replaceable_after_ack() {
     let plain = handle_locked("conn-1", ack(None, None), &mut st).unwrap();
     assert!(plain.get("quality_recorded").is_none());
     let acked = st.delegation_store.get(&id).unwrap().unwrap();
-    assert!(task_view(&acked, None, true).get("quality_invitation").is_none());
+    assert!(
+        task_view(&acked, None, true)
+            .get("quality_invitation")
+            .is_none()
+    );
 }
 
 #[test]
@@ -30962,12 +31089,22 @@ fn suggestion_de_bascule_absente_si_deja_tentee_ou_inutile() {
         strict: false,
     });
     let mut view = refused(&["workspace_unavailable"]);
-    attach_mapped_alternative_machines_guidance(&state.lock().unwrap(), "conn-1", &request, &mut view);
+    attach_mapped_alternative_machines_guidance(
+        &state.lock().unwrap(),
+        "conn-1",
+        &request,
+        &mut view,
+    );
     assert_eq!(view["message"], "Refus.");
     // Profil sans commandes : changer de machine n'aide pas, même épinglage strict.
     request.pin.as_mut().unwrap().strict = true;
     let mut view = refused(&["command_execution_unavailable"]);
-    attach_mapped_alternative_machines_guidance(&state.lock().unwrap(), "conn-1", &request, &mut view);
+    attach_mapped_alternative_machines_guidance(
+        &state.lock().unwrap(),
+        "conn-1",
+        &request,
+        &mut view,
+    );
     assert_eq!(view["message"], "Refus.");
     assert!(view["detail"].get("mapped_alternative_machines").is_none());
     drop(state);
@@ -30993,26 +31130,47 @@ fn incident_verify_follows_strict_producer_machine_and_is_refused_before_launch(
     });
     let st = state.lock().unwrap();
     let mut step = request.clone();
-    step.pin = Some(serde_json::from_value(json!({
-        "machine_id":"worker-m1","strict":true,"reason":"captures sur cette machine"})).unwrap());
+    step.pin = Some(
+        serde_json::from_value(json!({
+        "machine_id":"worker-m1","strict":true,"reason":"captures sur cette machine"}))
+        .unwrap(),
+    );
     // Vérificateur sur un modèle absent de worker-m1 : refusé avant tout lancement.
     let mut verify = request.clone();
     verify.model = Some("m000".into());
     let refused = super::super::native_graphs::verify_machine_precheck(
-        &st.registry, &st.host, &step, &verify,
+        &st.registry,
+        &st.host,
+        &step,
+        &verify,
     )
     .unwrap_err();
-    assert!(refused.contains("worker-m1") && refused.contains("Moteurs déclarés sur worker-m1 : codex"), "{refused}");
+    assert!(
+        refused.contains("worker-m1") && refused.contains("Moteurs déclarés sur worker-m1 : codex"),
+        "{refused}"
+    );
     // Vérificateur automatique : un candidat existe sur worker-m1.
-    assert!(super::super::native_graphs::verify_machine_precheck(
-        &st.registry, &st.host, &step, &request,
-    ).is_ok());
+    assert!(
+        super::super::native_graphs::verify_machine_precheck(
+            &st.registry,
+            &st.host,
+            &step,
+            &request,
+        )
+        .is_ok()
+    );
     // Producteur sans machine imposée strictement : pas de contrainte ajoutée.
     let mut soft = step.clone();
     soft.pin.as_mut().unwrap().strict = false;
-    assert!(super::super::native_graphs::verify_machine_precheck(
-        &st.registry, &st.host, &soft, &verify,
-    ).is_ok());
+    assert!(
+        super::super::native_graphs::verify_machine_precheck(
+            &st.registry,
+            &st.host,
+            &soft,
+            &verify,
+        )
+        .is_ok()
+    );
     drop(st);
     drop(state);
     cleanup(&config);

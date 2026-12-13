@@ -12888,11 +12888,7 @@ fn spec423_collect_skips_missing_closed_view_dir_and_cooldowns_corrupted_card() 
         &runtime_missing.store.view_root().canonicalize().unwrap(),
     )
     .unwrap();
-    assert!(
-        proofs_missing
-            .compact_closed_by_key(&key_missing)
-            .is_err()
-    );
+    assert!(proofs_missing.compact_closed_by_key(&key_missing).is_err());
 
     runtime_missing
         .store

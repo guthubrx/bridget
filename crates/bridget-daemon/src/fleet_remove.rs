@@ -317,8 +317,7 @@ pub(crate) fn run_cli(args: &[String]) -> Result<Value, String> {
     let registry_path = namespace_root.join("agents.json");
     let raw = crate::registry::read_private_registry(&registry_path)?;
     let sha = sha256_hex(raw.as_bytes());
-    let value: Value =
-        serde_json::from_str(&raw).map_err(|e| format!("registry_invalid : {e}"))?;
+    let value: Value = serde_json::from_str(&raw).map_err(|e| format!("registry_invalid : {e}"))?;
     let in_registry = value["machines"]
         .as_object()
         .is_some_and(|m| m.contains_key(&machine));
@@ -338,8 +337,7 @@ pub(crate) fn run_cli(args: &[String]) -> Result<Value, String> {
         };
         let hw = heavy_work_step(&namespace_root, &machine, false);
         let fed = federation_step(&machine, false, local_only);
-        let nothing_on_master =
-            !in_registry && hw["state"] == "absent" && fed["state"] == "absent";
+        let nothing_on_master = !in_registry && hw["state"] == "absent" && fed["state"] == "absent";
         reg_summary["in_registry"] = json!(in_registry);
         return Ok(json!({
             "applied": false,

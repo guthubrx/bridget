@@ -1117,6 +1117,7 @@ fn fs_supports_exec_bit(file: &fs::File) -> bool {
         }
         // SAFETY: `fstatfs` a retourné 0 et initialisé la structure `libc::statfs` (chaîne C terminée par NUL).
         let stat = unsafe { stat.assume_init() };
+        // SAFETY: `f_fstypename` est un tableau C terminé par NUL initialisé par `fstatfs`.
         let fstype = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
         fstype_name_supports_exec_bit(&fstype.to_string_lossy())
     }
@@ -1380,7 +1381,13 @@ pub(super) fn materialize(
     parent.0.sync_all().map_err(compact::io_failure)?;
     objects.stop()?;
     let check_exec_bit = fs_supports_exec_bit(&root.0);
-    check_file(entry, &parent, &name, check_exec_bit, Instant::now() + DEADLINE)?;
+    check_file(
+        entry,
+        &parent,
+        &name,
+        check_exec_bit,
+        Instant::now() + DEADLINE,
+    )?;
     Ok(true)
 }
 
@@ -2197,7 +2204,9 @@ impl ViewProofs {
         if !digest_valid(key) {
             return None;
         }
-        let bytes = self.read(&format!("{key}.intent.json"), MAX_INTENT).ok()??;
+        let bytes = self
+            .read(&format!("{key}.intent.json"), MAX_INTENT)
+            .ok()??;
         if let Ok(closed) = serde_json::from_slice::<ClosedViewIntent>(&bytes)
             && closed.format == "closed_ref_v1"
             && closed.binding.key().ok().as_deref() == Some(key)

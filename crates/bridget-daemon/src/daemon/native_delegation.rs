@@ -84,7 +84,11 @@ fn routing_is_local(machine: &str, host: &str) -> bool {
 }
 
 /// Vrai si `machine` est un worker distant du coordinateur de routage de cet hôte.
-pub(super) fn routing_machine_is_remote(registry: &AgentRegistry, host: &str, machine: &str) -> bool {
+pub(super) fn routing_machine_is_remote(
+    registry: &AgentRegistry,
+    host: &str,
+    machine: &str,
+) -> bool {
     !routing_is_local(machine, host) && machine != routing_coordinator(registry, host)
 }
 
@@ -371,10 +375,22 @@ fn routing_admission_plan(
         }
         if filters.service_tier.is_none() {
             for (axis, code) in [
-                ("machine_id", "routing_candidate_unavailable:catalogue_axis_machine_id"),
-                ("engine", "routing_candidate_unavailable:catalogue_axis_engine"),
-                ("connection_id", "routing_candidate_unavailable:catalogue_axis_connection_id"),
-                ("model", "routing_candidate_unavailable:catalogue_axis_model"),
+                (
+                    "machine_id",
+                    "routing_candidate_unavailable:catalogue_axis_machine_id",
+                ),
+                (
+                    "engine",
+                    "routing_candidate_unavailable:catalogue_axis_engine",
+                ),
+                (
+                    "connection_id",
+                    "routing_candidate_unavailable:catalogue_axis_connection_id",
+                ),
+                (
+                    "model",
+                    "routing_candidate_unavailable:catalogue_axis_model",
+                ),
             ] {
                 let mut relaxed = filters.clone();
                 let was_set = match axis {
@@ -791,19 +807,18 @@ fn merge_routing_quota(
             };
 
             let any_window_exhausted = windows.iter().any(quota_window_is_exhausted);
-            let windowless_exhausted = (!l_had_windows && l.exhausted && l.observed_at >= c.observed_at)
-                || (!c_had_windows && c.exhausted && c.observed_at >= l.observed_at);
+            let windowless_exhausted =
+                (!l_had_windows && l.exhausted && l.observed_at >= c.observed_at)
+                    || (!c_had_windows && c.exhausted && c.observed_at >= l.observed_at);
             let exhausted = any_window_exhausted || windowless_exhausted;
 
-            let credits_spend_reached = credits
-                .as_ref()
-                .is_some_and(|cr| cr.spend_control_reached);
+            let credits_spend_reached = credits.as_ref().is_some_and(|cr| cr.spend_control_reached);
             let credits_usable = credits.as_ref().is_some_and(|cr| cr.usable());
-            let windowless_blocked = (!l_had_windows && l.launch_blocked && l.observed_at >= c.observed_at)
-                || (!c_had_windows && c.launch_blocked && c.observed_at >= l.observed_at);
-            let launch_blocked = credits_spend_reached
-                || (exhausted && !credits_usable)
-                || windowless_blocked;
+            let windowless_blocked =
+                (!l_had_windows && l.launch_blocked && l.observed_at >= c.observed_at)
+                    || (!c_had_windows && c.launch_blocked && c.observed_at >= l.observed_at);
+            let launch_blocked =
+                credits_spend_reached || (exhausted && !credits_usable) || windowless_blocked;
 
             let limit_reached = exhausted
                 || launch_blocked
@@ -951,9 +966,7 @@ pub(super) fn routing_source_base_for_validation(
     {
         return Some(source);
     }
-    let Some(origin_commit) = ps.origin_base_commit.as_ref() else {
-        return None;
-    };
+    let origin_commit = ps.origin_base_commit.as_ref()?;
     source.expected_base_commit = Some(origin_commit.clone());
     if let Some(WorkspaceRequest::Worktree { base_ref, .. }) = &mut source.workspace {
         *base_ref = Some(origin_commit.clone());
@@ -2225,7 +2238,8 @@ fn identified_workload_requirements(
             continue;
         }
         if fence_is_shell.is_none() && trimmed.starts_with("## ") {
-            let is_context_section = trimmed.starts_with("## Preuve Git et diff attestés par Bridget")
+            let is_context_section = trimmed
+                .starts_with("## Preuve Git et diff attestés par Bridget")
                 || trimmed.starts_with("## Contexte de l'itération courante")
                 || trimmed.starts_with("## Contexte du candidat parallèle d'escalade")
                 || trimmed.starts_with("## Résultats des étapes précédentes")
@@ -2498,10 +2512,9 @@ fn observe_routing_candidates_for_project(
         // On l'écarte tant qu'un autre candidat non marqué absent reste ; une
         // connexion imposée garde le parcours d'admission habituel.
         let sign_in_required = if request.connection_id.is_none() {
-            let set = super::native_provider_catalogue::sign_in_required_connections(&st, &registry);
-            let skipped = |c: &crate::registry::RoutingCandidate| {
-                set.contains(&c.connection_id)
-            };
+            let set =
+                super::native_provider_catalogue::sign_in_required_connections(&st, &registry);
+            let skipped = |c: &crate::registry::RoutingCandidate| set.contains(&c.connection_id);
             if plan.candidates.iter().all(skipped) {
                 HashSet::new()
             } else {
@@ -3063,12 +3076,11 @@ fn observe_routing_candidates_for_project(
                 let auto_model_selection = request.model.is_none()
                     && request.pin.as_ref().is_none_or(|p| p.model.is_none());
                 if auto_model_selection
-                    && state.lock().recover_poison().provider_limits.is_model_rejected(
-                        &machine,
-                        agent_type,
-                        model,
-                        received_at,
-                    )
+                    && state
+                        .lock()
+                        .recover_poison()
+                        .provider_limits
+                        .is_model_rejected(&machine, agent_type, model, received_at)
                 {
                     continue;
                 }
@@ -3077,7 +3089,11 @@ fn observe_routing_candidates_for_project(
                     Some(model.as_str()),
                 );
                 let blocked = *quota_seen
-                    .entry((connection.clone(), definition_digest.clone(), candidate_pool))
+                    .entry((
+                        connection.clone(),
+                        definition_digest.clone(),
+                        candidate_pool,
+                    ))
                     .or_insert_with(|| {
                         let st = state.lock().recover_poison();
                         let live = st.conn_instances.values().cloned().collect();
@@ -3206,7 +3222,8 @@ fn observe_routing_candidates_for_project(
             .find(|quota| quota["launch_blocked"] == true)
         {
             let now_ref = unix_timestamp();
-            let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+            let (settings, from_file, _) =
+                crate::instance_settings::settings_snapshot_nonblocking();
             let resolved = settings.resolve_for_project(request.project_id.as_deref());
             let role = AffinityRole::for_request(request);
             let policy = effective_quota_exhaustion_policy(request, &resolved.effective, role);
@@ -3319,9 +3336,8 @@ fn suggest_available_quota_alternatives(
     now: i64,
 ) -> Vec<Value> {
     let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
-    let required_class = excluded_model.map(|m| {
-        effective_capability_class_for_model(&settings, from_file, m).0
-    });
+    let required_class =
+        excluded_model.map(|m| effective_capability_class_for_model(&settings, from_file, m).0);
     suggest_available_quota_alternatives_for_class(
         registry,
         limits,
@@ -3363,10 +3379,7 @@ fn suggest_available_quota_alternatives_for_class(
     // strictement sur la meme classe de capacite (`S -> S`, `A -> A`, `B -> B`, `C -> C`).
     let mut by_eng_pool: BTreeMap<
         (String, &'static str),
-        (
-            Vec<(String, String, Option<String>)>,
-            Vec<String>,
-        ),
+        (Vec<(String, String, Option<String>)>, Vec<String>),
     > = BTreeMap::new();
 
     let all_catalog_models: Vec<String> = policy
@@ -3540,6 +3553,7 @@ fn format_alternatives_summary(alternatives: &[Value]) -> String {
         .join(" ; ")
 }
 
+#[cfg(test)]
 fn provider_quota_exhausted_refusal(quota: &Value, decision_notes: &[String]) -> String {
     provider_quota_exhausted_refusal_with_alternatives(quota, decision_notes, None, None, &[])
 }
@@ -3587,8 +3601,8 @@ fn collect_exhausted_connections(
                 None => ts,
             });
         }
-        let conn_meta = policy
-            .and_then(|p| p.connections.iter().find(|c| c.connection_id == fact.id));
+        let conn_meta =
+            policy.and_then(|p| p.connections.iter().find(|c| c.connection_id == fact.id));
         out.push(json!({
             "connection_id": fact.id,
             "engine": conn_meta.map(|c| c.engine.as_str()),
@@ -3854,7 +3868,11 @@ struct RoutingYieldContext {
     /// Couple `(connection_id, model)` chaud en affinité de cache KV (< 5 min, forfait >= seuil, Spec 326).
     affinity_hit_pair: Option<(String, String)>,
     /// Cle d'enregistrement d'affinite `(project_key, class, role)` si eligible.
-    affinity_record_key: Option<(String, bridget_transport::protocol::CapabilityClass, AffinityRole)>,
+    affinity_record_key: Option<(
+        String,
+        bridget_transport::protocol::CapabilityClass,
+        AffinityRole,
+    )>,
     /// Rang de preference utilisateur des modeles au sein de leur classe `S/A/B/C`.
     user_class_ranks: HashMap<String, usize>,
     /// Derniers choix calculés par `(engine, pool)` pour persistance throttlée de l'hystérésis.
@@ -3935,12 +3953,7 @@ fn build_routing_yield_context(
                 continue;
             }
             let res = crate::account_yield::routing_yield_for_connections(
-                cache_path,
-                &arb_path,
-                &eng,
-                pools,
-                &conns,
-                now,
+                cache_path, &arb_path, &eng, pools, &conns, now,
             );
             for ((pool, cid), rank) in res.intra_ranks {
                 intra_ranks.insert((eng.clone(), pool, cid), rank);
@@ -3969,10 +3982,7 @@ fn build_routing_yield_context(
             }
         }
         let stats = crate::account_yield::collect_model_empirical_stats_cached(
-            &db_path,
-            &arb_file,
-            &declared,
-            now,
+            &db_path, &arb_file, &declared, now,
         );
         for st in stats {
             let rank = if crate::account_yield::model_allows_quota_drain(
@@ -4088,7 +4098,8 @@ const ROUTING_RECENT_ADMISSIONS_SATURATION: u16 = 4;
 
 /// Charge mesurée + charge attendue des missions lancées depuis la mesure, bornée à 100.
 fn expected_load_percent(measured: u8, recent: u16) -> u8 {
-    (u16::from(measured) + recent.saturating_mul(ROUTING_RECENT_ADMISSION_LOAD_PERCENT)).min(100) as u8
+    (u16::from(measured) + recent.saturating_mul(ROUTING_RECENT_ADMISSION_LOAD_PERCENT)).min(100)
+        as u8
 }
 
 fn score_routing_candidates_with_yield(
@@ -4140,7 +4151,11 @@ fn score_routing_candidates_with_yield(
         };
         // Une mesure ne voit pas les missions admises juste avant : chaque mission
         // lancée récemment sur la machine compte pour une part de charge attendue.
-        let (recent, compiling) = plan.machine_pressure.get(machine).copied().unwrap_or((0, 0));
+        let (recent, compiling) = plan
+            .machine_pressure
+            .get(machine)
+            .copied()
+            .unwrap_or((0, 0));
         let pressured_load = fresh_resource
             .and_then(|r| r.normalized_load_percent.filter(|v| *v <= 100))
             .map(|v| expected_load_percent(v, recent));
@@ -4392,11 +4407,16 @@ fn score_routing_candidates_with_yield(
         //    (0 = compte optimal sur ce pool, pénalité 2000/rang) + bonus inter-fournisseurs borné
         //    (`0..3000`, soit 0..30 pts machine) lorsque le moteur est libre.
         let eng_lower = cand.engine.to_ascii_lowercase();
-        let pool_key = crate::account_yield::pool_for_model(&eng_lower, Some(cand.model.as_str())).to_string();
+        let pool_key =
+            crate::account_yield::pool_for_model(&eng_lower, Some(cand.model.as_str())).to_string();
         let intra_rank = yield_ctx
             .and_then(|ctx| {
                 ctx.intra_ranks
-                    .get(&(eng_lower.clone(), pool_key.clone(), cand.connection_id.clone()))
+                    .get(&(
+                        eng_lower.clone(),
+                        pool_key.clone(),
+                        cand.connection_id.clone(),
+                    ))
                     .copied()
             })
             .unwrap_or(0);
@@ -4413,13 +4433,15 @@ fn score_routing_candidates_with_yield(
             .saturating_mul(100)
             .saturating_add(cross_provider_bonus)
             .saturating_sub((intra_rank as i32).saturating_mul(2000));
-        let affinity_rank: u8 = yield_ctx
+        let affinity_rank: u8 = if yield_ctx
             .and_then(|ctx| ctx.affinity_hit_pair.as_ref())
             .is_some_and(|(cid, mdl)| {
                 cand.connection_id == *cid && cand.model.eq_ignore_ascii_case(mdl)
-            })
-            .then_some(0)
-            .unwrap_or(1);
+            }) {
+            0
+        } else {
+            1
+        };
         let user_model_rank: usize = yield_ctx
             .and_then(|ctx| ctx.user_class_ranks.get(&cand.model).copied())
             .unwrap_or(usize::MAX);
@@ -4444,11 +4466,9 @@ fn score_routing_candidates_with_yield(
     {
         let win_eng = winner.engine.to_ascii_lowercase();
         let win_pool = crate::account_yield::pool_for_model(&win_eng, Some(winner.model.as_str()));
-        if let Some((eng, pool, choice)) = ctx
-            .top_choices
-            .iter()
-            .find(|(e, p, ch)| *e == win_eng && p == win_pool && ch.connection_id == winner.connection_id)
-        {
+        if let Some((eng, pool, choice)) = ctx.top_choices.iter().find(|(e, p, ch)| {
+            *e == win_eng && p == win_pool && ch.connection_id == winner.connection_id
+        }) {
             crate::account_yield::record_routing_choice_throttled(
                 arb_path,
                 eng,
@@ -4634,8 +4654,7 @@ fn routing_delegate(
             let proj_key = mapped_project
                 .or(request.project_id.as_deref())
                 .or(Some(request.cwd.as_str()));
-            let (active_settings, _, _) =
-                crate::instance_settings::settings_snapshot_nonblocking();
+            let (active_settings, _, _) = crate::instance_settings::settings_snapshot_nonblocking();
             active_settings
                 .resolve_for_project(proj_key)
                 .effective
@@ -5557,7 +5576,8 @@ fn admit_auto_routing_with_producer(
             && !is_strict_pin
             && (has_model_or_engine_target || has_soft_pin)
         {
-            let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
+            let (settings, from_file, _) =
+                crate::instance_settings::settings_snapshot_nonblocking();
             let resolved = settings.resolve_for_project(request.project_id.as_deref());
             let role = AffinityRole::for_request(request);
             let policy = effective_quota_exhaustion_policy(request, &resolved.effective, role);
@@ -5615,10 +5635,7 @@ fn admit_auto_routing_with_producer(
             // Passe 2 : meme modele et meme moteur, autre machine saine de la flotte.
             // Interdite si un `producer_source` impose la machine qui detient le commit amont.
             let has_machine_target = request.machine_id.is_some()
-                || request
-                    .pin
-                    .as_ref()
-                    .is_some_and(|p| p.machine_id.is_some());
+                || request.pin.as_ref().is_some_and(|p| p.machine_id.is_some());
             if !recovered_via_same_class_switch
                 && producer_source.is_none()
                 && has_model_or_engine_target
@@ -5837,7 +5854,8 @@ fn admit_auto_routing_with_producer(
         .filter(|_| payload_available)
         .and_then(|(service_id, service)| {
             let until = global_deadline.min(
-                Instant::now() + Duration::from_millis(machine_policy.service_timeout_ms.min(30000)),
+                Instant::now()
+                    + Duration::from_millis(machine_policy.service_timeout_ms.min(30000)),
             );
             let (tx, rx) = mpsc::sync_channel(1);
             let (client, payload) = (client.clone(), payload.clone());
@@ -5906,8 +5924,9 @@ fn admit_auto_routing_with_producer(
                             let _ = tx.send(result);
                         });
                     if spawned.is_ok() {
-                        let received = rx
-                            .recv_timeout(global_deadline.saturating_duration_since(Instant::now()));
+                        let received = rx.recv_timeout(
+                            global_deadline.saturating_duration_since(Instant::now()),
+                        );
                         if let Ok(Err(error)) = &received {
                             plan.decision_notes.push(format!(
                                 "lightweight_decision_failed:{}",
@@ -5920,10 +5939,10 @@ fn admit_auto_routing_with_producer(
                                 }
                             ));
                         } else if received.is_err() {
-                            plan.decision_notes.push("lightweight_decision_failed:deadline".into());
+                            plan.decision_notes
+                                .push("lightweight_decision_failed:deadline".into());
                         }
-                        if let Ok(Ok(result)) = received
-                        {
+                        if let Ok(Ok(result)) = received {
                             if let Ok(result) = validate_routing_choice(
                                 &result.candidate_id,
                                 result.effort.as_deref(),
@@ -8801,9 +8820,15 @@ fn project_sender_and_prepare_refusals(task: &Task, view: &mut Value) {
 /// No raw provider text, account identifier or credential is copied into a notice.
 pub(super) fn provider_error_recovery(error: &str) -> Option<&'static str> {
     match error {
-        "api_error:oauth_session_expired" => Some("Reconnectez la session Claude sur la machine de cette tâche, avec le compte existant : sa session OAuth a expiré et son renouvellement a échoué. Le code fournisseur api_error est conservé. Cette connexion doit être réauthentifiée ; ce constat ne prouve aucun arrêt global. Aucun fallback automatique ne relance un tour déjà démarré. Conservez la tâche, sa clé et ses fichiers. Ne rejouez pas une tâche failed et ne créez pas de remplacement avant la reconnexion, la confirmation de son arrêt natif et la vérification du dossier. Une suite distincte sur un autre moteur sain reste possible si elle est autorisée. Les autres travaux autorisés suivent leur propre état."),
-        "api_error:server_error" => Some("Le fournisseur d'inférence a renvoyé une erreur serveur temporaire (HTTP 5xx, code api_error:server_error) après ses tentatives internes. Le compte, les droits et les quotas ne sont pas en cause. Cette erreur ne prouve aucun arrêt global. Conservez la tâche et vérifiez l'état du dossier de travail, puis relancez une nouvelle tâche sous une nouvelle clé request_id ou basculez vers un autre moteur sain si autorisé. Les autres travaux autorisés suivent leur propre état."),
-        "remote_execution_ended" => Some("Le processus enfant distant s'est arrêté avant de remettre sa réponse (par exemple après un redémarrage de la machine worker ou un arrêt brutal du processus). Le dossier de travail (worktree), les commits déjà enregistrés et les modifications non commitées sont conservés et décrits dans le rapport workspace de cette tâche. Inspectez ce dossier ou reprenez depuis son head_commit sous une nouvelle clé request_id. Les autres travaux autorisés suivent leur propre état."),
+        "api_error:oauth_session_expired" => Some(
+            "Reconnectez la session Claude sur la machine de cette tâche, avec le compte existant : sa session OAuth a expiré et son renouvellement a échoué. Le code fournisseur api_error est conservé. Cette connexion doit être réauthentifiée ; ce constat ne prouve aucun arrêt global. Aucun fallback automatique ne relance un tour déjà démarré. Conservez la tâche, sa clé et ses fichiers. Ne rejouez pas une tâche failed et ne créez pas de remplacement avant la reconnexion, la confirmation de son arrêt natif et la vérification du dossier. Une suite distincte sur un autre moteur sain reste possible si elle est autorisée. Les autres travaux autorisés suivent leur propre état.",
+        ),
+        "api_error:server_error" => Some(
+            "Le fournisseur d'inférence a renvoyé une erreur serveur temporaire (HTTP 5xx, code api_error:server_error) après ses tentatives internes. Le compte, les droits et les quotas ne sont pas en cause. Cette erreur ne prouve aucun arrêt global. Conservez la tâche et vérifiez l'état du dossier de travail, puis relancez une nouvelle tâche sous une nouvelle clé request_id ou basculez vers un autre moteur sain si autorisé. Les autres travaux autorisés suivent leur propre état.",
+        ),
+        "remote_execution_ended" => Some(
+            "Le processus enfant distant s'est arrêté avant de remettre sa réponse (par exemple après un redémarrage de la machine worker ou un arrêt brutal du processus). Le dossier de travail (worktree), les commits déjà enregistrés et les modifications non commitées sont conservés et décrits dans le rapport workspace de cette tâche. Inspectez ce dossier ou reprenez depuis son head_commit sous une nouvelle clé request_id. Les autres travaux autorisés suivent leur propre état.",
+        ),
         _ => None,
     }
 }
@@ -9253,8 +9278,7 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
     if let Some(ref rref) = task.roadmap_ref {
         view["roadmap_ref"] = json!(rref);
     }
-    let brief_ref_warnings =
-        cross_host_brief_file_warnings(brief, task.remote_placement.as_ref());
+    let brief_ref_warnings = cross_host_brief_file_warnings(brief, task.remote_placement.as_ref());
     if !brief_ref_warnings.is_empty() {
         view["brief_reference_warnings"] = Value::Array(brief_ref_warnings);
     }
@@ -10038,8 +10062,7 @@ pub(super) fn task_remote_start_stalled(task: &Task) -> bool {
         return false;
     }
     if task.start_recovery.as_ref().is_some_and(|plan| {
-        plan.in_progress()
-            || plan.phase == crate::delegation::StartRecoveryPhase::Relaunched
+        plan.in_progress() || plan.phase == crate::delegation::StartRecoveryPhase::Relaunched
     }) {
         return false;
     }
@@ -10445,7 +10468,10 @@ fn wait_binding_lost_code(st: &DaemonState, owner: &str) -> String {
 
 /// Refus d'attente : une coupure de liaison garde la forme reprise par le client.
 fn wait_failure(code: &str) -> Value {
-    if matches!(code, "origin_worker_unavailable" | "origin_binding_unavailable") {
+    if matches!(
+        code,
+        "origin_worker_unavailable" | "origin_binding_unavailable"
+    ) {
         return origin_attestation_refusal(code);
     }
     failure(code)
@@ -11183,8 +11209,9 @@ fn handle_with_fact(
     {
         let st = state.lock().recover_poison();
         if let Some((owner, _)) = live_connection_identity(&st, conn)
-            && let Some(hint) =
-                super::native_graphs::build_standalone_burst_orchestration_hint(&st, &owner, &new_tid)
+            && let Some(hint) = super::native_graphs::build_standalone_burst_orchestration_hint(
+                &st, &owner, &new_tid,
+            )
         {
             result["orchestration_hint"] = hint;
         }
@@ -11334,15 +11361,15 @@ fn handle_with_fact_inner(
                 state,
                 peer,
             );
-            return DaemonToWrapper::NativeDelegationResult { result };
+            DaemonToWrapper::NativeDelegationResult { result }
         }
         NativeDelegationRequest::GraphStatus { graph_id } => {
             let result = super::native_graphs::handle_status(conn, &graph_id, thread, state);
-            return DaemonToWrapper::NativeDelegationResult { result };
+            DaemonToWrapper::NativeDelegationResult { result }
         }
         NativeDelegationRequest::GraphCancel { graph_id } => {
             let result = super::native_graphs::handle_cancel(conn, &graph_id, thread, state);
-            return DaemonToWrapper::NativeDelegationResult { result };
+            DaemonToWrapper::NativeDelegationResult { result }
         }
         NativeDelegationRequest::GraphMetrics {
             project,
@@ -11401,7 +11428,7 @@ fn handle_with_fact_inner(
         }
         other => {
             let request = other;
-            return handle_with_fact_inner_core(
+            handle_with_fact_inner_core(
                 conn,
                 request,
                 fact,
@@ -11410,7 +11437,7 @@ fn handle_with_fact_inner(
                 state,
                 peer,
                 producer_source,
-            );
+            )
         }
     }
 }
@@ -13968,8 +13995,12 @@ fn wait_tasks(
                 return Err("task_unavailable".into());
             }
             if let Some(thread) = thread
-                && human_authority_guard(&st, thread, &agent_communication_project(&st, &identity.0))
-                    .is_err()
+                && human_authority_guard(
+                    &st,
+                    thread,
+                    &agent_communication_project(&st, &identity.0),
+                )
+                .is_err()
             {
                 // Le fil était attesté à l'entrée : une perte en cours d'attente est une
                 // coupure de liaison (relance du pont T3, worker source), jamais un
@@ -14577,13 +14608,8 @@ fn target_resolver_in_catalogue171<'a>(
                 "acp" => Some("antigravity"),
                 _ => None,
             };
-            let alternatives = suggest_available_quota_alternatives(
-                registry,
-                limits,
-                eng_opt,
-                Some(model),
-                now_q,
-            );
+            let alternatives =
+                suggest_available_quota_alternatives(registry, limits, eng_opt, Some(model), now_q);
             let quota_json = json!({"launch_blocked": true, "resets_at": quota.resets_at});
             return Err(provider_quota_exhausted_refusal_with_alternatives(
                 &quota_json,
@@ -16003,10 +16029,16 @@ fn handle_locked_with_remote_proof(
             ) {
                 warn!("retrait des avis de rondes reprises impossible : {error}");
             }
-            if let Some(parent_conn) = st.router.get_agent(&owner).map(|route| route.connection_id.clone())
+            if let Some(parent_conn) = st
+                .router
+                .get_agent(&owner)
+                .map(|route| route.connection_id.clone())
                 && let Some(writer) = st.connections.get(&parent_conn).cloned()
             {
-                let controls = st.pending_post_response_controls.entry(parent_conn).or_default();
+                let controls = st
+                    .pending_post_response_controls
+                    .entry(parent_conn)
+                    .or_default();
                 for id in superseded {
                     controls.push(DeferredControl {
                         writer: writer.clone(),
@@ -17455,12 +17487,7 @@ fn reconcile_quota_relaunch(
     Ok(())
 }
 
-fn persist_usage_limit_exhaustion(
-    st: &DaemonState,
-    task: &Task,
-    error: &str,
-    now: i64,
-) {
+fn persist_usage_limit_exhaustion(st: &DaemonState, task: &Task, error: &str, now: i64) {
     // Persister l'epuisement de quota constate dans usage-quotas.json afin qu'il survive
     // aux redemarrages du maitre et evite les re-routages en boucle vers un compte ou pool a 0 %.
     let parsed_reset_at = serde_json::from_str::<Value>(error)
@@ -19349,11 +19376,17 @@ fn fence_expired_unstarted_remote_start(
         let Some(placement) = task.remote_placement.clone() else {
             return;
         };
-        if !st.remote_workers.get(&worker.machine_id).is_some_and(|peer| {
-            peer.identity == *worker
-                && peer.contact == WorkerContactState::Connected
-                && peer.capabilities.contains(&WorkerCapability::StartRecoveryV1)
-        }) {
+        if !st
+            .remote_workers
+            .get(&worker.machine_id)
+            .is_some_and(|peer| {
+                peer.identity == *worker
+                    && peer.contact == WorkerContactState::Connected
+                    && peer
+                        .capabilities
+                        .contains(&WorkerCapability::StartRecoveryV1)
+            })
+        {
             return;
         }
         let Ok(commands) = st.idempotency.spawn_commands(&st.fleet.supervisor_scope()) else {
@@ -19473,7 +19506,9 @@ fn mark_unknown_working_remote_ended(
     if !st
         .remote_workers
         .get(&worker.machine_id)
-        .is_some_and(|peer| peer.identity == *worker && peer.contact == WorkerContactState::Connected)
+        .is_some_and(|peer| {
+            peer.identity == *worker && peer.contact == WorkerContactState::Connected
+        })
     {
         return;
     }
@@ -19750,7 +19785,11 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 {
                     tracked.insert(
                         tid.clone(),
-                        (ev.project_id.clone(), ev.item_id.clone(), ev.agent_id.clone()),
+                        (
+                            ev.project_id.clone(),
+                            ev.item_id.clone(),
+                            ev.agent_id.clone(),
+                        ),
                     );
                 }
             }
@@ -19943,23 +19982,27 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                     )
                             });
                         let remote_ended = !has_deferred_remote_result
-                            && remote_command_identity(&st, &task).ok().is_some_and(|command| {
-                                !st.managed_spawns.contains_key(&command.command_id)
-                                    && (st.managed_terminal_instances.contains(&command.instance_id)
-                                        || st
-                                            .fleet
-                                            .desired_entry(&task.child)
-                                            .ok()
-                                            .flatten()
-                                            .is_some_and(|entry| {
-                                                entry.command_id == command.command_id
-                                                    && entry.generation == command.generation
-                                                    && entry.remote_placement
-                                                        == task.remote_placement
-                                                    && entry.lifecycle_state
-                                                        == DesiredLifecycleState::Stopped
-                                            }))
-                            });
+                            && remote_command_identity(&st, &task)
+                                .ok()
+                                .is_some_and(|command| {
+                                    !st.managed_spawns.contains_key(&command.command_id)
+                                        && (st
+                                            .managed_terminal_instances
+                                            .contains(&command.instance_id)
+                                            || st
+                                                .fleet
+                                                .desired_entry(&task.child)
+                                                .ok()
+                                                .flatten()
+                                                .is_some_and(|entry| {
+                                                    entry.command_id == command.command_id
+                                                        && entry.generation == command.generation
+                                                        && entry.remote_placement
+                                                            == task.remote_placement
+                                                        && entry.lifecycle_state
+                                                            == DesiredLifecycleState::Stopped
+                                                }))
+                                });
                         if remote_ended {
                             let now_ts = unix_timestamp();
                             if quota_enabled(&task) {
@@ -20019,12 +20062,13 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 if let Err(error) =
                                     fail_quota_task(&mut st, &mut task, "unreachable", now_ts)
                                 {
-                                    warn!("clôture quota sortie enfant local non persistée: {error}");
+                                    warn!(
+                                        "clôture quota sortie enfant local non persistée: {error}"
+                                    );
                                     continue;
                                 }
                             } else {
-                                if let Err(error) =
-                                    close_lost_execution(&st, &task, "unreachable")
+                                if let Err(error) = close_lost_execution(&st, &task, "unreachable")
                                 {
                                     warn!("clôture sortie enfant local différée: {error}");
                                     continue;
@@ -20204,18 +20248,18 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         continue;
                     }
                 }
-            } else if task.state == "working" {
-                if let Err(error) = maybe_send_pre_timeout_warning(
+            } else if task.state == "working"
+                && let Err(error) = maybe_send_pre_timeout_warning(
                     &mut st,
                     &mut task,
                     unix_timestamp(),
                     &mut controls,
-                ) {
-                    warn!(
-                        "pré-alerte d'échéance native ignorée pour {}: {error}",
-                        task.task_id
-                    );
-                }
+                )
+            {
+                warn!(
+                    "pré-alerte d'échéance native ignorée pour {}: {error}",
+                    task.task_id
+                );
             }
             if quota_enabled(&task)
                 && task.state == "working"
@@ -21733,7 +21777,8 @@ fn notice_head_commit<'a>(
     branch: Option<&'a str>,
     commits: &'a [crate::delegation::WorkspaceCommit],
 ) -> Option<&'a str> {
-    head.or(branch).or_else(|| commits.first().map(|c| c.sha.as_str()))
+    head.or(branch)
+        .or_else(|| commits.first().map(|c| c.sha.as_str()))
 }
 
 fn parent_result_notice_parts(
@@ -21742,7 +21787,11 @@ fn parent_result_notice_parts(
     raw_body: &str,
 ) -> (String, String, String) {
     let commit = task.workspace.as_ref().and_then(|w| {
-        notice_head_commit(w.head_commit.as_deref(), w.branch_commit.as_deref(), &w.commits)
+        notice_head_commit(
+            w.head_commit.as_deref(),
+            w.branch_commit.as_deref(),
+            &w.commits,
+        )
     });
     let machine = task
         .remote_placement
@@ -22144,7 +22193,9 @@ pub(super) fn copy_delivery_acks(st: &DaemonState) -> Result<usize, String> {
             } else {
                 let message_id = match task.state.as_str() {
                     "result_available" if task.result_sent => Some(task.result_message_id()),
-                    "failed" if task.failure_sent => Some(format!("native-failure-{}", task.task_id)),
+                    "failed" if task.failure_sent => {
+                        Some(format!("native-failure-{}", task.task_id))
+                    }
                     _ => None,
                 };
                 if let Some(message_id) = message_id {
@@ -22244,7 +22295,9 @@ pub(super) fn maintain_retention(st: &mut DaemonState, now: i64) {
         .purge_tombstoned_orphan_auto_admitted(now, 512)
     {
         Ok(0) => {}
-        Ok(count) => info!("entretien: {count} reçu(s) auto admitted orphelin(s) (tâche déjà purgée) purgé(s)"),
+        Ok(count) => info!(
+            "entretien: {count} reçu(s) auto admitted orphelin(s) (tâche déjà purgée) purgé(s)"
+        ),
         Err(error) => warn!("entretien: reçus auto admitted orphelins : {error}"),
     }
     match st
@@ -22324,10 +22377,7 @@ pub(super) fn normalize_engine_family(raw: &str) -> &'static str {
 /// Famille fournisseur effective en croisant moteur CLI et modele explicite.
 /// Permet par exemple de reconnaitre `engine="claude", model="glm-5.4"` comme famille `"glm"`
 /// (Zhipu, orthogonale a Anthropic `"claude"`) au lieu de la confondre avec le protocole CLI.
-pub(super) fn effective_engine_family(
-    engine: Option<&str>,
-    model: Option<&str>,
-) -> &'static str {
+pub(super) fn effective_engine_family(engine: Option<&str>, model: Option<&str>) -> &'static str {
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = m.to_ascii_lowercase();
         let tokens: Vec<&str> = lower
@@ -22468,7 +22518,11 @@ fn healthy_family_picks_for_routing(
                     .as_ref()
                     .is_some_and(|q| q.launch_blocked || q.exhausted || q.limit_reached);
             if quota_blocked {
-                blocked_profiles.insert((cand.machine_id.clone(), base_eng.clone(), profile_key.clone()));
+                blocked_profiles.insert((
+                    cand.machine_id.clone(),
+                    base_eng.clone(),
+                    profile_key.clone(),
+                ));
             }
             evaluated.push((cand, fam, base_eng, profile_key, merged, quota_blocked));
         }
@@ -22479,7 +22533,11 @@ fn healthy_family_picks_for_routing(
                 continue;
             }
             if quota_blocked
-                || blocked_profiles.contains(&(cand.machine_id.clone(), base_eng.clone(), profile_key))
+                || blocked_profiles.contains(&(
+                    cand.machine_id.clone(),
+                    base_eng.clone(),
+                    profile_key,
+                ))
             {
                 continue;
             }
@@ -22671,8 +22729,9 @@ fn neutral_factory_model_class(model: &str) -> bridget_transport::protocol::Capa
         bridget_transport::protocol::CapabilityClass::C
     } else if has_tok(&["flash", "mini", "spark", "glm", "auto"]) {
         bridget_transport::protocol::CapabilityClass::B
-    } else if has_tok(&["opus", "fable", "astra", "pro", "o3", "max", "ultra", "xhigh"])
-        || lower.ends_with("-high")
+    } else if has_tok(&[
+        "opus", "fable", "astra", "pro", "o3", "max", "ultra", "xhigh",
+    ]) || lower.ends_with("-high")
     {
         bridget_transport::protocol::CapabilityClass::S
     } else {
@@ -22716,6 +22775,7 @@ pub(super) fn effective_routable_class_for_model(
     }
 }
 
+#[cfg(test)]
 pub(super) fn classify_catalog_model_tier(
     model: &str,
 ) -> bridget_transport::protocol::GraphModelTier {
@@ -22875,8 +22935,7 @@ pub(super) fn resolve_capability_class_excluding_pub(
             .collect();
         let sign_in_req =
             super::native_provider_catalogue::sign_in_required_connections(st, &st.registry);
-        let unannounced =
-            super::native_provider_catalogue::unannounced_models(st, &st.registry);
+        let unannounced = super::native_provider_catalogue::unannounced_models(st, &st.registry);
 
         // Passe 1 : croiser les quotas temps reel (`provider_limits`) et le cache persistant
         // (`usage-quotas.json`) par (machine, moteur, profil, pool) afin d'ecarter tout
@@ -22985,7 +23044,15 @@ pub(super) fn resolve_capability_class_excluding_pub(
             {
                 continue;
             }
-            evaluated.push((rc, engine_norm, eff_fam, base_eng, profile_key, pool, merged));
+            evaluated.push((
+                rc,
+                engine_norm,
+                eff_fam,
+                base_eng,
+                profile_key,
+                pool,
+                merged,
+            ));
         }
 
         // Passe 2 : ne conserver que les candidats dont le profil/pool n'est pas epuise.
@@ -22997,7 +23064,10 @@ pub(super) fn resolve_capability_class_excluding_pub(
             // modèle sans axe effort (gemini-4-carbon-high) et l'admission refusait
             // « effort_not_exposed » au lieu de prendre Claude Sonnet (Parix, 11/12/2026).
             if let Some(effort) = delegation.effort.as_deref()
-                && !rc.supported_efforts.iter().any(|supported| supported == effort)
+                && !rc
+                    .supported_efforts
+                    .iter()
+                    .any(|supported| supported == effort)
             {
                 continue;
             }
@@ -23322,12 +23392,13 @@ pub(super) fn run_deterministic_gate_for_task_pub(
                                 | WorkerRefusal::ProbeExpired
                         );
                         last_err = Some(reason);
-                        if !is_transient || attempt >= GATE_TRANSIENT_BACKOFF_SECS.len() {
+                        let Some(&backoff_secs) = GATE_TRANSIENT_BACKOFF_SECS.get(attempt) else {
+                            break;
+                        };
+                        if !is_transient {
                             break;
                         }
-                        std::thread::sleep(Duration::from_secs(
-                            GATE_TRANSIENT_BACKOFF_SECS[attempt],
-                        ));
+                        std::thread::sleep(Duration::from_secs(backoff_secs));
                     }
                 }
             }
@@ -23453,6 +23524,7 @@ pub(super) fn prune_decommissioned_fleet_children(st: &DaemonState) -> usize {
 /// Retire de `fleet.json` les sous-agents UUID déjà `stopped` qui n'ont plus aucune activité :
 /// - soit liés à une tâche terminale nettoyée et sans garde `keep_alive` active (le résultat reste en SQLite),
 /// - soit orphelins sans tâche dans `delegation_store` et créés depuis plus de 24 h.
+///
 /// Les agents nommés (non-UUID), les tâches actives/gardées et les présences vivantes restent toujours protégés.
 pub(super) fn prune_stopped_fleet_children(st: &DaemonState, now: i64) -> usize {
     let (tasks, launching) = match (
@@ -23654,7 +23726,10 @@ Vérifier les 4 bugs métro.\n\
     // Un bloc ```diff ou ```markdown hors section Bridget ne doit pas etre traite comme du shell,
     // tandis qu'un bloc ```sh reste reconnu.
     let fenced_diff = "Observe cet extrait :\n```diff\n+- **Tests** : `cargo test --lib`\n```\n";
-    assert_eq!(identified_workload_requirements(fenced_diff), (vec![], false));
+    assert_eq!(
+        identified_workload_requirements(fenced_diff),
+        (vec![], false)
+    );
     let fenced_shell = "Exécute :\n```sh\ncargo test --lib\n```\n";
     assert_eq!(
         identified_workload_requirements(fenced_shell),
@@ -23693,7 +23768,10 @@ cargo test --lib\n\
 Vérifie en lecture seule.\n\
 ## Contexte du candidat parallèle d'escalade (1/2)\n\
 - Extrait candidat : Exécute `cargo test`.\n";
-    assert_eq!(identified_workload_requirements(candidate_verifier), (vec![], false));
+    assert_eq!(
+        identified_workload_requirements(candidate_verifier),
+        (vec![], false)
+    );
 }
 
 #[cfg(test)]
@@ -23707,7 +23785,9 @@ fn spec454_non_quota_rejection_is_never_classified_as_quota_exhausted() {
     assert!(!is_quota_exhaustion_error(
         "acp_permission_denied : réponse vide après refus de permission ACP (File ../9f0fc1fb/docs/etat.md)"
     ));
-    assert!(!is_quota_exhaustion_error("api_error:oauth_session_expired"));
+    assert!(!is_quota_exhaustion_error(
+        "api_error:oauth_session_expired"
+    ));
     assert!(!is_quota_exhaustion_error("native_refusal_uncorrelated"));
     assert!(!is_quota_exhaustion_error("native_relaunch_failed"));
 }
@@ -24103,15 +24183,15 @@ impl ProjectCacheAffinity {
         self.entries
             .retain(|_, v| now.saturating_sub(v.last_used_at) <= 3600);
         let key = (project_key, class, role);
-        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_CACHE_AFFINITY_ENTRIES {
-            if let Some(oldest_key) = self
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_CACHE_AFFINITY_ENTRIES
+            && let Some(oldest_key) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, v)| v.last_used_at)
                 .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest_key);
-            }
+        {
+            self.entries.remove(&oldest_key);
         }
         self.entries.insert(
             key,
@@ -24218,9 +24298,7 @@ fn candidate_has_attested_min_quota(
             connection_id,
             engine,
             machine_id,
-            profile_dirs
-                .get(connection_id)
-                .and_then(|p| p.as_deref()),
+            profile_dirs.get(connection_id).and_then(|p| p.as_deref()),
             Some(model),
             now,
         )
@@ -24299,11 +24377,7 @@ fn is_model_not_accepted_error(error: &str) -> bool {
         || error.starts_with("remote_start_failed:model_not_accepted:")
 }
 
-fn record_rejected_model_from_task(
-    st: &mut DaemonState,
-    task: &Task,
-    now: i64,
-) {
+fn record_rejected_model_from_task(st: &mut DaemonState, task: &Task, now: i64) {
     let Some(error) = task.error.as_deref() else {
         return;
     };
@@ -24325,8 +24399,13 @@ fn record_rejected_model_from_task(
         .map(|p| p.machine_id.as_str())
         .or(machine_id.as_deref())
         .unwrap_or("local");
-    st.provider_limits
-        .record_model_not_accepted_persisted(st.store.connection(), machine, agent_type, model, now);
+    st.provider_limits.record_model_not_accepted_persisted(
+        st.store.connection(),
+        machine,
+        agent_type,
+        model,
+        now,
+    );
 }
 
 fn build_quota_switch_substitution(
@@ -24449,7 +24528,10 @@ fn attach_quota_switch_report(
             "executed_agent_type": exec_agent_type,
         });
         view["substitution"] = json!(&sub);
-        if let Some(fs) = view.get_mut("factual_summary").and_then(Value::as_object_mut) {
+        if let Some(fs) = view
+            .get_mut("factual_summary")
+            .and_then(Value::as_object_mut)
+        {
             fs.insert(
                 "fallback".into(),
                 json!({
@@ -24582,27 +24664,51 @@ mod spec326_lot1_tests {
 
         // 1) Meme projet + meme classe S + role Producer a t0 + 120 s (<= 300 s) -> HIT !
         let hit = aff
-            .lookup("parix", CapabilityClass::S, AffinityRole::Producer, 300, t0 + 120)
+            .lookup(
+                "parix",
+                CapabilityClass::S,
+                AffinityRole::Producer,
+                300,
+                t0 + 120,
+            )
             .expect("affinite chaude attendue");
         assert_eq!(hit.connection_id, "claude-cartae");
         assert_eq!(hit.model, "claude-fable-5-2");
 
         // 2) Role Verifier sur le meme projet et la meme classe -> MISS (ne pollue jamais different_provider !).
         assert!(
-            aff.lookup("parix", CapabilityClass::S, AffinityRole::Verifier, 300, t0 + 120)
-                .is_none()
+            aff.lookup(
+                "parix",
+                CapabilityClass::S,
+                AffinityRole::Verifier,
+                300,
+                t0 + 120
+            )
+            .is_none()
         );
 
         // 3) Autre classe (B) sur le meme projet -> MISS.
         assert!(
-            aff.lookup("parix", CapabilityClass::B, AffinityRole::Producer, 300, t0 + 120)
-                .is_none()
+            aff.lookup(
+                "parix",
+                CapabilityClass::B,
+                AffinityRole::Producer,
+                300,
+                t0 + 120
+            )
+            .is_none()
         );
 
         // 4) Apres > 300 s (cache KV fournisseur refroidi) -> MISS, reequilibrage Zero gachis libre.
         assert!(
-            aff.lookup("parix", CapabilityClass::S, AffinityRole::Producer, 300, t0 + 301)
-                .is_none()
+            aff.lookup(
+                "parix",
+                CapabilityClass::S,
+                AffinityRole::Producer,
+                300,
+                t0 + 301
+            )
+            .is_none()
         );
     }
 
@@ -25062,7 +25168,10 @@ mod spec326_lot1_tests {
         )
         .unwrap();
         assert_eq!(view["factual_summary"]["fallback"]["used"], true);
-        assert_eq!(view["substitution"]["requested"]["agent_type"], "codex@monordinateur");
+        assert_eq!(
+            view["substitution"]["requested"]["agent_type"],
+            "codex@monordinateur"
+        );
         assert_eq!(view["substitution"]["requested"]["model"], "gpt-6.2-astra");
         assert_eq!(
             view["substitution"]["selected"]["agent_type"],
@@ -25100,7 +25209,10 @@ mod spec326_lot1_tests {
         let msg = view["message"].as_str().expect("message non vide attendu");
         assert!(msg.contains("cursor (cursor-ksstore)"), "{msg}");
         assert!(msg.contains("2026-12-14 06:00 UTC"), "{msg}");
-        assert!(msg.contains("Classes encore disponibles sur ksstore : A"), "{msg}");
+        assert!(
+            msg.contains("Classes encore disponibles sur ksstore : A"),
+            "{msg}"
+        );
         assert!(msg.contains("tier=\"A\""), "{msg}");
         assert_eq!(view["detail"]["resets_at"], 1_797_228_000_i64);
         assert_eq!(view["detail"]["tier"], "B");

@@ -2007,8 +2007,10 @@ fn sign_in_required_connection_excluded_from_auto_routing_when_healthy_candidate
     };
     assert_eq!(plan.candidates.len(), 2);
     assert_eq!(plan.candidates[0].connection_id, "conn-absent");
-    observe_routing_candidates_for_project("conn-1", &request, &mut plan, None, &shared, None, None)
-        .unwrap();
+    observe_routing_candidates_for_project(
+        "conn-1", &request, &mut plan, None, &shared, None, None,
+    )
+    .unwrap();
     assert_eq!(plan.candidates.len(), 1, "{:?}", plan.candidates);
     assert_eq!(plan.candidates[0].connection_id, "main");
 

@@ -269,8 +269,10 @@ impl Store {
         &self,
         task_agents: &[(String, Option<String>)],
         since_ts: i64,
-    ) -> Result<std::collections::HashMap<String, bridget_transport::protocol::UsageTokens>, StoreError>
-    {
+    ) -> Result<
+        std::collections::HashMap<String, bridget_transport::protocol::UsageTokens>,
+        StoreError,
+    > {
         let mut per_agent: std::collections::HashMap<
             String,
             bridget_transport::protocol::UsageTokens,
@@ -410,7 +412,8 @@ impl Store {
         task_agents: &[(String, Option<String>)],
         since_ts: i64,
     ) -> Result<bridget_transport::protocol::UsageTokens, StoreError> {
-        self.task_usage_coverage(task_agents, since_ts).map(|(tokens, _)| tokens)
+        self.task_usage_coverage(task_agents, since_ts)
+            .map(|(tokens, _)| tokens)
     }
 
     pub fn task_usage_coverage(

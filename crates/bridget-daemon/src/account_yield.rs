@@ -126,14 +126,6 @@ impl ModelTier {
             | bridget_transport::protocol::CapabilityClass::C => Self::Tier3,
         }
     }
-
-    pub(crate) fn to_capability_class(self) -> bridget_transport::protocol::CapabilityClass {
-        match self {
-            Self::Tier1 => bridget_transport::protocol::CapabilityClass::S,
-            Self::Tier2 => bridget_transport::protocol::CapabilityClass::A,
-            Self::Tier3 => bridget_transport::protocol::CapabilityClass::B,
-        }
-    }
 }
 
 fn default_guard_window_days() -> u32 {
@@ -243,7 +235,11 @@ impl Default for AccountArbitrageFile {
 }
 
 impl AccountArbitrageFile {
-    pub(crate) fn policy_for(&self, engine: &str, machine_id: Option<&str>) -> EngineArbitragePolicy {
+    pub(crate) fn policy_for(
+        &self,
+        engine: &str,
+        machine_id: Option<&str>,
+    ) -> EngineArbitragePolicy {
         let eng = engine.to_ascii_lowercase();
         if let Some(m) = machine_id {
             let scoped = format!("{eng}@{m}");
@@ -265,15 +261,25 @@ impl AccountArbitrageFile {
         self.last_chosen.insert(key, choice);
     }
 
-    pub(crate) fn profile_for(&self, engine: &str, account_key: &str) -> Option<&SubscriptionProfileMeta> {
-        let scoped = format!("{}:{}", engine.to_ascii_lowercase(), account_key.to_ascii_lowercase());
+    pub(crate) fn profile_for(
+        &self,
+        engine: &str,
+        account_key: &str,
+    ) -> Option<&SubscriptionProfileMeta> {
+        let scoped = format!(
+            "{}:{}",
+            engine.to_ascii_lowercase(),
+            account_key.to_ascii_lowercase()
+        );
         self.subscription_profiles
             .get(&scoped)
             .or_else(|| self.subscription_profiles.get(account_key))
             .or_else(|| {
                 self.subscription_profiles
                     .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&scoped) || k.eq_ignore_ascii_case(account_key))
+                    .find(|(k, _)| {
+                        k.eq_ignore_ascii_case(&scoped) || k.eq_ignore_ascii_case(account_key)
+                    })
                     .map(|(_, v)| v)
             })
     }
@@ -348,7 +354,8 @@ pub(crate) fn evaluate_model_guard(
     total_iterations: u32,
     cfg: &EmpiricalGuardConfig,
 ) -> ModelEmpiricalStats {
-    let first_pass_rate_pct = (samples > 0).then(|| ((first_pass_ok * 100) / samples).min(100) as u8);
+    let first_pass_rate_pct =
+        (samples > 0).then(|| ((first_pass_ok * 100) / samples).min(100) as u8);
     let avg_iterations_tenths =
         (samples > 0).then(|| ((total_iterations * 10) / samples).min(999) as u16);
 
@@ -409,7 +416,8 @@ pub(crate) fn collect_model_empirical_stats(
     // (samples, completed, first_pass_ok, total_iterations)
     let mut agg: BTreeMap<(String, String), (u32, u32, u32, u32)> = BTreeMap::new();
     for (eng, model) in declared_models {
-        agg.entry((eng.to_ascii_lowercase(), model.clone())).or_default();
+        agg.entry((eng.to_ascii_lowercase(), model.clone()))
+            .or_default();
     }
 
     if let Ok(conn) = rusqlite::Connection::open_with_flags(
@@ -450,20 +458,22 @@ pub(crate) fn collect_model_empirical_stats(
     }
 
     agg.into_iter()
-        .map(|((eng, model), (samples, completed, first_pass, total_iters))| {
-            let (tier, tier_override) = arbitrage.effective_tier(&model);
-            evaluate_model_guard(
-                &model,
-                &eng,
-                tier,
-                tier_override,
-                samples,
-                completed,
-                first_pass,
-                total_iters,
-                &arbitrage.empirical_guard,
-            )
-        })
+        .map(
+            |((eng, model), (samples, completed, first_pass, total_iters))| {
+                let (tier, tier_override) = arbitrage.effective_tier(&model);
+                evaluate_model_guard(
+                    &model,
+                    &eng,
+                    tier,
+                    tier_override,
+                    samples,
+                    completed,
+                    first_pass,
+                    total_iters,
+                    &arbitrage.empirical_guard,
+                )
+            },
+        )
         .collect()
 }
 
@@ -568,44 +578,159 @@ pub(crate) fn provider_plan_presets() -> BTreeMap<&'static str, Vec<ProviderPlan
     map.insert(
         "codex",
         vec![
-            ProviderPlanPreset { label: "Free", monthly_price: 0, currency: "$", note: "Accès de base" },
-            ProviderPlanPreset { label: "Go", monthly_price: 8, currency: "$", note: "Entrée de gamme" },
-            ProviderPlanPreset { label: "Plus", monthly_price: 20, currency: "$", note: "Fenêtres 5h + 7j" },
-            ProviderPlanPreset { label: "Team", monthly_price: 30, currency: "$", note: "Équipe / siège" },
-            ProviderPlanPreset { label: "Pro 100", monthly_price: 100, currency: "$", note: "Pro intermédiaire" },
-            ProviderPlanPreset { label: "Pro 200", monthly_price: 200, currency: "$", note: "Pro intensif" },
-            ProviderPlanPreset { label: "Pro 500", monthly_price: 500, currency: "$", note: "Capacité maximale" },
+            ProviderPlanPreset {
+                label: "Free",
+                monthly_price: 0,
+                currency: "$",
+                note: "Accès de base",
+            },
+            ProviderPlanPreset {
+                label: "Go",
+                monthly_price: 8,
+                currency: "$",
+                note: "Entrée de gamme",
+            },
+            ProviderPlanPreset {
+                label: "Plus",
+                monthly_price: 20,
+                currency: "$",
+                note: "Fenêtres 5h + 7j",
+            },
+            ProviderPlanPreset {
+                label: "Team",
+                monthly_price: 30,
+                currency: "$",
+                note: "Équipe / siège",
+            },
+            ProviderPlanPreset {
+                label: "Pro 100",
+                monthly_price: 100,
+                currency: "$",
+                note: "Pro intermédiaire",
+            },
+            ProviderPlanPreset {
+                label: "Pro 200",
+                monthly_price: 200,
+                currency: "$",
+                note: "Pro intensif",
+            },
+            ProviderPlanPreset {
+                label: "Pro 500",
+                monthly_price: 500,
+                currency: "$",
+                note: "Capacité maximale",
+            },
         ],
     );
     map.insert(
         "claude",
         vec![
-            ProviderPlanPreset { label: "Pro", monthly_price: 20, currency: "$", note: "Référence 1x" },
-            ProviderPlanPreset { label: "Team", monthly_price: 30, currency: "$", note: "Équipe / siège" },
-            ProviderPlanPreset { label: "Max 5x", monthly_price: 100, currency: "$", note: "5x Pro (5h + 7j)" },
-            ProviderPlanPreset { label: "Ultra", monthly_price: 200, currency: "$", note: "ex-Max 20x · 10x hebdo" },
+            ProviderPlanPreset {
+                label: "Pro",
+                monthly_price: 20,
+                currency: "$",
+                note: "Référence 1x",
+            },
+            ProviderPlanPreset {
+                label: "Team",
+                monthly_price: 30,
+                currency: "$",
+                note: "Équipe / siège",
+            },
+            ProviderPlanPreset {
+                label: "Max 5x",
+                monthly_price: 100,
+                currency: "$",
+                note: "5x Pro (5h + 7j)",
+            },
+            ProviderPlanPreset {
+                label: "Ultra",
+                monthly_price: 200,
+                currency: "$",
+                note: "ex-Max 20x · 10x hebdo",
+            },
         ],
     );
     map.insert(
         "antigravity",
         vec![
-            ProviderPlanPreset { label: "Gratuit", monthly_price: 0, currency: "$", note: "Quotas de base" },
-            ProviderPlanPreset { label: "AI Plus", monthly_price: 8, currency: "$", note: "Google AI Plus" },
-            ProviderPlanPreset { label: "AI Pro", monthly_price: 20, currency: "$", note: "Google AI Pro" },
-            ProviderPlanPreset { label: "AI Ultra 100", monthly_price: 100, currency: "$", note: "5x AI Pro" },
-            ProviderPlanPreset { label: "AI Ultra 200", monthly_price: 200, currency: "$", note: "20x AI Pro" },
+            ProviderPlanPreset {
+                label: "Gratuit",
+                monthly_price: 0,
+                currency: "$",
+                note: "Quotas de base",
+            },
+            ProviderPlanPreset {
+                label: "AI Plus",
+                monthly_price: 8,
+                currency: "$",
+                note: "Google AI Plus",
+            },
+            ProviderPlanPreset {
+                label: "AI Pro",
+                monthly_price: 20,
+                currency: "$",
+                note: "Google AI Pro",
+            },
+            ProviderPlanPreset {
+                label: "AI Ultra 100",
+                monthly_price: 100,
+                currency: "$",
+                note: "5x AI Pro",
+            },
+            ProviderPlanPreset {
+                label: "AI Ultra 200",
+                monthly_price: 200,
+                currency: "$",
+                note: "20x AI Pro",
+            },
         ],
     );
     map.insert(
         "cursor",
         vec![
-            ProviderPlanPreset { label: "Free", monthly_price: 0, currency: "$", note: "Accès limité" },
-            ProviderPlanPreset { label: "Plus", monthly_price: 8, currency: "$", note: "Modèles natifs" },
-            ProviderPlanPreset { label: "Pro (legacy)", monthly_price: 20, currency: "$", note: "Ancien forfait Pro" },
-            ProviderPlanPreset { label: "Premium", monthly_price: 30, currency: "$", note: "Claude + GPT inclus" },
-            ProviderPlanPreset { label: "Pro+", monthly_price: 60, currency: "$", note: "Pool étendu" },
-            ProviderPlanPreset { label: "Super", monthly_price: 100, currency: "$", note: "4x usage intensif" },
-            ProviderPlanPreset { label: "Ultra", monthly_price: 200, currency: "$", note: "20x agents lourds" },
+            ProviderPlanPreset {
+                label: "Free",
+                monthly_price: 0,
+                currency: "$",
+                note: "Accès limité",
+            },
+            ProviderPlanPreset {
+                label: "Plus",
+                monthly_price: 8,
+                currency: "$",
+                note: "Modèles natifs",
+            },
+            ProviderPlanPreset {
+                label: "Pro (legacy)",
+                monthly_price: 20,
+                currency: "$",
+                note: "Ancien forfait Pro",
+            },
+            ProviderPlanPreset {
+                label: "Premium",
+                monthly_price: 30,
+                currency: "$",
+                note: "Claude + GPT inclus",
+            },
+            ProviderPlanPreset {
+                label: "Pro+",
+                monthly_price: 60,
+                currency: "$",
+                note: "Pool étendu",
+            },
+            ProviderPlanPreset {
+                label: "Super",
+                monthly_price: 100,
+                currency: "$",
+                note: "4x usage intensif",
+            },
+            ProviderPlanPreset {
+                label: "Ultra",
+                monthly_price: 200,
+                currency: "$",
+                note: "20x agents lourds",
+            },
         ],
     );
     map
@@ -621,105 +746,114 @@ pub(crate) fn infer_subscription_meta(
     let raw_plan = plan_type.map(str::trim).filter(|s| !s.is_empty());
     let lower = raw_plan.unwrap_or("").to_ascii_lowercase();
 
-    let (def_label, def_price, def_cur, def_url): (Option<String>, Option<u32>, Option<String>, Option<String>) =
-        match eng.as_str() {
-            "claude" => {
-                // « Max 20x » est l'ancien nom du forfait Claude « Ultra ».
-                let (lbl, price) = if lower.contains("20x") || lower.contains("ultra") {
-                    (Some("Ultra".to_string()), Some(200))
-                } else if lower.contains("5x") || lower == "max" {
-                    (Some("Max 5x".to_string()), Some(100))
-                } else if lower.contains("team") {
-                    (Some("Team".to_string()), Some(30))
-                } else if lower.contains("pro") {
-                    (Some("Pro".to_string()), Some(20))
-                } else if lower.contains("free") || lower.contains("gratuit") {
-                    (Some("Free".to_string()), Some(0))
-                } else {
-                    (raw_plan.map(str::to_string), None)
-                };
-                (
-                    lbl,
-                    price,
-                    Some("$".to_string()),
-                    Some("https://claude.ai/settings/usage".to_string()),
-                )
-            }
-            "codex" => {
-                let (lbl, price) = if lower.contains("500") {
-                    (Some("Pro 500".to_string()), Some(500))
-                } else if lower.contains("100") && lower.contains("pro") {
-                    (Some("Pro 100".to_string()), Some(100))
-                } else if lower.contains("200") && lower.contains("pro") {
-                    (Some("Pro 200".to_string()), Some(200))
-                } else if lower.contains("pro") {
-                    (Some("Pro".to_string()), Some(200))
-                } else if lower.contains("team") || lower.contains("business") {
-                    (Some("Team".to_string()), Some(30))
-                } else if lower.contains("plus") {
-                    (Some("Plus".to_string()), Some(20))
-                } else if lower == "go" || lower.contains("chatgpt go") {
-                    (Some("Go".to_string()), Some(8))
-                } else if lower.contains("free") || lower.contains("gratuit") {
-                    (Some("Free".to_string()), Some(0))
-                } else {
-                    (raw_plan.map(str::to_string), None)
-                };
-                (
-                    lbl,
-                    price,
-                    Some("$".to_string()),
-                    Some("https://chatgpt.com/codex/settings/usage".to_string()),
-                )
-            }
-            "antigravity" => {
-                let (lbl, price) = if lower.contains("ultra") && lower.contains("100") {
-                    (Some("AI Ultra 100".to_string()), Some(100))
-                } else if lower.contains("ultra") && lower.contains("250") {
-                    (Some("AI Ultra".to_string()), Some(250))
-                } else if lower.contains("ultra") {
-                    (Some("AI Ultra 200".to_string()), Some(200))
-                } else if lower.contains("pro") {
-                    (Some("AI Pro".to_string()), Some(20))
-                } else if lower.contains("plus") {
-                    (Some("AI Plus".to_string()), Some(8))
-                } else if lower.contains("free") || lower.contains("gratuit") {
-                    (Some("Gratuit".to_string()), Some(0))
-                } else {
-                    (raw_plan.map(str::to_string), None)
-                };
-                (
-                    lbl,
-                    price,
-                    Some("$".to_string()),
-                    Some("https://one.google.com/plans".to_string()),
-                )
-            }
-            "cursor" => {
-                let (lbl, price) = if lower.contains("ultra") {
-                    (Some("Ultra".to_string()), Some(200))
-                } else if lower.contains("super") {
-                    (Some("Super".to_string()), Some(100))
-                } else if lower.contains("pro+") || lower.contains("pro plus") {
-                    (Some("Pro+".to_string()), Some(60))
-                } else if lower.contains("premium") || lower.contains("team") {
-                    (Some("Premium".to_string()), Some(30))
-                } else if lower.contains("plus") {
-                    (Some("Plus".to_string()), Some(8))
-                } else if lower.contains("free") || lower.contains("gratuit") {
-                    (Some("Free".to_string()), Some(0))
-                } else {
-                    (Some(raw_plan.unwrap_or("Pro").to_string()), Some(20))
-                };
-                (
-                    lbl,
-                    price,
-                    Some("$".to_string()),
-                    Some("https://www.cursor.com/settings".to_string()),
-                )
-            }
-            _ => (raw_plan.map(str::to_string), None, Some("€".to_string()), None),
-        };
+    let (def_label, def_price, def_cur, def_url): (
+        Option<String>,
+        Option<u32>,
+        Option<String>,
+        Option<String>,
+    ) = match eng.as_str() {
+        "claude" => {
+            // « Max 20x » est l'ancien nom du forfait Claude « Ultra ».
+            let (lbl, price) = if lower.contains("20x") || lower.contains("ultra") {
+                (Some("Ultra".to_string()), Some(200))
+            } else if lower.contains("5x") || lower == "max" {
+                (Some("Max 5x".to_string()), Some(100))
+            } else if lower.contains("team") {
+                (Some("Team".to_string()), Some(30))
+            } else if lower.contains("pro") {
+                (Some("Pro".to_string()), Some(20))
+            } else if lower.contains("free") || lower.contains("gratuit") {
+                (Some("Free".to_string()), Some(0))
+            } else {
+                (raw_plan.map(str::to_string), None)
+            };
+            (
+                lbl,
+                price,
+                Some("$".to_string()),
+                Some("https://claude.ai/settings/usage".to_string()),
+            )
+        }
+        "codex" => {
+            let (lbl, price) = if lower.contains("500") {
+                (Some("Pro 500".to_string()), Some(500))
+            } else if lower.contains("100") && lower.contains("pro") {
+                (Some("Pro 100".to_string()), Some(100))
+            } else if lower.contains("200") && lower.contains("pro") {
+                (Some("Pro 200".to_string()), Some(200))
+            } else if lower.contains("pro") {
+                (Some("Pro".to_string()), Some(200))
+            } else if lower.contains("team") || lower.contains("business") {
+                (Some("Team".to_string()), Some(30))
+            } else if lower.contains("plus") {
+                (Some("Plus".to_string()), Some(20))
+            } else if lower == "go" || lower.contains("chatgpt go") {
+                (Some("Go".to_string()), Some(8))
+            } else if lower.contains("free") || lower.contains("gratuit") {
+                (Some("Free".to_string()), Some(0))
+            } else {
+                (raw_plan.map(str::to_string), None)
+            };
+            (
+                lbl,
+                price,
+                Some("$".to_string()),
+                Some("https://chatgpt.com/codex/settings/usage".to_string()),
+            )
+        }
+        "antigravity" => {
+            let (lbl, price) = if lower.contains("ultra") && lower.contains("100") {
+                (Some("AI Ultra 100".to_string()), Some(100))
+            } else if lower.contains("ultra") && lower.contains("250") {
+                (Some("AI Ultra".to_string()), Some(250))
+            } else if lower.contains("ultra") {
+                (Some("AI Ultra 200".to_string()), Some(200))
+            } else if lower.contains("pro") {
+                (Some("AI Pro".to_string()), Some(20))
+            } else if lower.contains("plus") {
+                (Some("AI Plus".to_string()), Some(8))
+            } else if lower.contains("free") || lower.contains("gratuit") {
+                (Some("Gratuit".to_string()), Some(0))
+            } else {
+                (raw_plan.map(str::to_string), None)
+            };
+            (
+                lbl,
+                price,
+                Some("$".to_string()),
+                Some("https://one.google.com/plans".to_string()),
+            )
+        }
+        "cursor" => {
+            let (lbl, price) = if lower.contains("ultra") {
+                (Some("Ultra".to_string()), Some(200))
+            } else if lower.contains("super") {
+                (Some("Super".to_string()), Some(100))
+            } else if lower.contains("pro+") || lower.contains("pro plus") {
+                (Some("Pro+".to_string()), Some(60))
+            } else if lower.contains("premium") || lower.contains("team") {
+                (Some("Premium".to_string()), Some(30))
+            } else if lower.contains("plus") {
+                (Some("Plus".to_string()), Some(8))
+            } else if lower.contains("free") || lower.contains("gratuit") {
+                (Some("Free".to_string()), Some(0))
+            } else {
+                (Some(raw_plan.unwrap_or("Pro").to_string()), Some(20))
+            };
+            (
+                lbl,
+                price,
+                Some("$".to_string()),
+                Some("https://www.cursor.com/settings".to_string()),
+            )
+        }
+        _ => (
+            raw_plan.map(str::to_string),
+            None,
+            Some("€".to_string()),
+            None,
+        ),
+    };
 
     let plan_label = override_meta
         .and_then(|m| m.plan_label.clone())
@@ -733,9 +867,7 @@ pub(crate) fn infer_subscription_meta(
             }
         })
         .or(def_label);
-    let monthly_price = override_meta
-        .and_then(|m| m.monthly_price)
-        .or(def_price);
+    let monthly_price = override_meta.and_then(|m| m.monthly_price).or(def_price);
     let currency = override_meta
         .and_then(|m| m.currency.clone())
         .filter(|s| !s.trim().is_empty())
@@ -838,7 +970,8 @@ pub(crate) fn pool_display_label(engine: &str, pool: &str) -> String {
 /// forfait Pro 200 $ ou AI Ultra 200 $ pèse réellement face à un forfait 20 $ sans écraser une
 /// échéance imminente.
 fn plan_value_weight(engine: &str, plan_type: Option<&str>, monthly_price: Option<u32>) -> f64 {
-    let effective_price = monthly_price.or_else(|| infer_subscription_meta(engine, plan_type, None).1);
+    let effective_price =
+        monthly_price.or_else(|| infer_subscription_meta(engine, plan_type, None).1);
     if let Some(price) = effective_price {
         if price == 0 {
             return 0.65;
@@ -853,7 +986,11 @@ fn plan_value_weight(engine: &str, plan_type: Option<&str>, monthly_price: Optio
         1.97
     } else if lower.contains("ultra") || lower.contains("20x") || lower.contains("enterprise") {
         1.69
-    } else if lower.contains("5x") || lower.contains("100") || lower.contains("super") || lower.contains("max") {
+    } else if lower.contains("5x")
+        || lower.contains("100")
+        || lower.contains("super")
+        || lower.contains("max")
+    {
         1.48
     } else if lower.contains("pro+") || lower.contains("pro plus") {
         1.33
@@ -868,11 +1005,7 @@ fn plan_value_weight(engine: &str, plan_type: Option<&str>, monthly_price: Optio
 
 fn is_claude_fable_yield_window(win: &YieldWindowSample) -> bool {
     let w = win.window.to_ascii_lowercase();
-    let p = win
-        .pool
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let p = win.pool.as_deref().unwrap_or("").to_ascii_lowercase();
     w == "seven_day_fable"
         || w == "seven_day_overage_included"
         || w.contains("fable")
@@ -882,11 +1015,7 @@ fn is_claude_fable_yield_window(win: &YieldWindowSample) -> bool {
 fn window_matches_pool(engine: &str, pool: &str, win: &YieldWindowSample) -> bool {
     if engine.eq_ignore_ascii_case("claude") {
         let w = win.window.to_ascii_lowercase();
-        let p = win
-            .pool
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let p = win.pool.as_deref().unwrap_or("").to_ascii_lowercase();
         let is_fable = is_claude_fable_yield_window(win);
         let is_other_scoped = matches!(w.as_str(), "seven_day_opus" | "seven_day_sonnet")
             || matches!(p.as_str(), "opus" | "sonnet");
@@ -899,11 +1028,7 @@ fn window_matches_pool(engine: &str, pool: &str, win: &YieldWindowSample) -> boo
         return true;
     }
     let w = win.window.to_ascii_lowercase();
-    let p = win
-        .pool
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let p = win.pool.as_deref().unwrap_or("").to_ascii_lowercase();
     match pool {
         "3p" => w.starts_with("3p") || p.contains("claude") || p.contains("gpt"),
         _ => w.starts_with("gemini") || p.contains("gemini"),
@@ -1046,8 +1171,7 @@ pub(crate) fn score_account_snapshots(
             .copied()
             .filter(|exp| *exp > now)
             .min();
-        let banked_ready = input.manual_resets_available > 0
-            && rem_7d.is_some_and(|r| r <= 15);
+        let banked_ready = input.manual_resets_available > 0 && rem_7d.is_some_and(|r| r <= 15);
         let relay_idx = policy
             .relay_order
             .iter()
@@ -1079,7 +1203,10 @@ pub(crate) fn score_account_snapshots(
             (0_u16, "Hors session active (non connecté)".to_string())
         } else if !ex.eligible {
             let r = match ex.reset_7d {
-                Some(at) => format!("Quota 7j épuisé (reset dans {})", format_duration_compact(at - now)),
+                Some(at) => format!(
+                    "Quota 7j épuisé (reset dans {})",
+                    format_duration_compact(at - now)
+                ),
                 None => "Quota 7j épuisé".to_string(),
             };
             (0_u16, r)
@@ -1133,23 +1260,24 @@ pub(crate) fn score_account_snapshots(
                     //    - lag_pct > 0 : compte EN RETARD (zone bleue hachurée) -> risque de gâchis, à accélérer.
                     //    - lag_pct < 0 : compte DÉJÀ EN AVANCE (zone jaune « à sec avant ») -> freiné pour laisser
                     //      travailler les comptes en retard ou neufs.
-                    let (pacing_pts, burn_rate_score, burn_rate_pct_h, lag_pct_opt) = match ex.reset_7d {
-                        Some(at) if at > now => {
-                            let hours_left = ((at - now).max(3600) as f64) / 3600.0;
-                            let time_left_pct = (hours_left / 168.0).min(1.0) * 100.0;
-                            let lag_pct = rem7 - time_left_pct;
-                            let nearness = 1.0 + (1.0 - (hours_left / 168.0).min(1.0));
-                            let pacing = if lag_pct >= 0.0 {
-                                (lag_pct * 3.2 * nearness).min(240.0) * plan_boost
-                            } else {
-                                (lag_pct * 2.5).max(-140.0)
-                            };
-                            let rate = rem7 / hours_left;
-                            let rate_pts = (rate / 2.2).min(1.0) * 240.0 * plan_boost;
-                            (pacing, rate_pts, Some(rate), Some(lag_pct))
-                        }
-                        _ => (0.0, 0.0, None, None),
-                    };
+                    let (pacing_pts, burn_rate_score, burn_rate_pct_h, lag_pct_opt) =
+                        match ex.reset_7d {
+                            Some(at) if at > now => {
+                                let hours_left = ((at - now).max(3600) as f64) / 3600.0;
+                                let time_left_pct = (hours_left / 168.0).min(1.0) * 100.0;
+                                let lag_pct = rem7 - time_left_pct;
+                                let nearness = 1.0 + (1.0 - (hours_left / 168.0).min(1.0));
+                                let pacing = if lag_pct >= 0.0 {
+                                    (lag_pct * 3.2 * nearness).min(240.0) * plan_boost
+                                } else {
+                                    (lag_pct * 2.5).max(-140.0)
+                                };
+                                let rate = rem7 / hours_left;
+                                let rate_pts = (rate / 2.2).min(1.0) * 240.0 * plan_boost;
+                                (pacing, rate_pts, Some(rate), Some(lag_pct))
+                            }
+                            _ => (0.0, 0.0, None, None),
+                        };
 
                     // 2. Marge disponible pondérée par la valeur réelle du forfait.
                     let headroom = (rem7 / 100.0) * 110.0 * plan_w;
@@ -1161,7 +1289,8 @@ pub(crate) fn score_account_snapshots(
                         && at5 > now
                     {
                         let secs_left_5h = (at5 - now).min(5 * 3600) as f64;
-                        let elapsed_5h_pct = (1.0 - (secs_left_5h / 18_000.0).clamp(0.0, 1.0)) * 100.0;
+                        let elapsed_5h_pct =
+                            (1.0 - (secs_left_5h / 18_000.0).clamp(0.0, 1.0)) * 100.0;
                         let lag_5h = f64::from(r5) - (100.0 - elapsed_5h_pct);
                         if lag_5h > 10.0 {
                             ((lag_5h - 10.0) * 0.9).min(65.0)
@@ -1190,7 +1319,9 @@ pub(crate) fn score_account_snapshots(
                         }
                     }
 
-                    let mut total = (pacing_pts + burn_rate_score + headroom + five_hour_bonus + banked_pts).round() as i32;
+                    let mut total =
+                        (pacing_pts + burn_rate_score + headroom + five_hour_bonus + banked_pts)
+                            .round() as i32;
                     if apply_5h_penalty {
                         total -= 420;
                     } else if is_last {
@@ -1232,7 +1363,8 @@ pub(crate) fn score_account_snapshots(
                         if let Some(at) = ex.reset_7d {
                             let dur = format_duration_compact(at - now);
                             if let Some(rate) = burn_rate_pct_h {
-                                parts.push(format!("{r7} % avant reset dans {dur} ({rate:.2} %/h)"));
+                                parts
+                                    .push(format!("{r7} % avant reset dans {dur} ({rate:.2} %/h)"));
                             } else {
                                 parts.push(format!("{r7} % avant reset dans {dur}"));
                             }
@@ -1305,8 +1437,7 @@ pub(crate) fn score_account_snapshots(
             .then_with(|| a.account_label.cmp(&b.account_label))
     });
 
-    let mut ranking: Vec<AccountYieldScore> =
-        raw_rows.into_iter().map(|(row, _, _)| row).collect();
+    let mut ranking: Vec<AccountYieldScore> = raw_rows.into_iter().map(|(row, _, _)| row).collect();
     let eligible_count = ranking.iter().filter(|r| r.eligible).count();
     let banked_reset_ready_accounts: Vec<String> = ranking
         .iter()
@@ -1410,9 +1541,9 @@ pub(crate) fn recommendations_from_subscriptions(
                     .map(|w| YieldWindowSample {
                         window: w.window.clone(),
                         pool: w.pool.clone(),
-                        remaining_percent: w.remaining_percent.unwrap_or_else(|| {
-                            if w.status == "rejected" { 0 } else { 100 }
-                        }),
+                        remaining_percent: w
+                            .remaining_percent
+                            .unwrap_or_else(|| if w.status == "rejected" { 0 } else { 100 }),
                         resets_at: w.resets_at,
                         status: w.status.clone(),
                     })
@@ -1423,8 +1554,11 @@ pub(crate) fn recommendations_from_subscriptions(
                     account_email: s.account_email.clone(),
                     connection_ids: s.connection_ids.clone(),
                     machines: s.machines.clone(),
-                    logged_in: s.logged_in.unwrap_or(s.source_state != "disconnected" && s.source_state != "inactive_cached"),
-                    enabled: s.source_state != "inactive_cached" && s.source_state != "disconnected",
+                    logged_in: s.logged_in.unwrap_or(
+                        s.source_state != "disconnected" && s.source_state != "inactive_cached",
+                    ),
+                    enabled: s.source_state != "inactive_cached"
+                        && s.source_state != "disconnected",
                     plan_type: eff_plan.or_else(|| s.plan_type.clone()),
                     monthly_price: eff_price,
                     credits_unlimited: s.credits_unlimited,
@@ -1685,8 +1819,26 @@ mod tests {
     #[test]
     fn spec321_prioritizes_account_with_expiring_banked_reset() {
         let now = 1_800_000_000;
-        let acc_a = mk_account("no-banked@ex.com", 75, 100, 100, 0, None, Some("Max 20x"), now);
-        let acc_b = mk_account("with-banked@ex.com", 75, 100, 100, 1, Some(7), Some("Max 20x"), now);
+        let acc_a = mk_account(
+            "no-banked@ex.com",
+            75,
+            100,
+            100,
+            0,
+            None,
+            Some("Max 20x"),
+            now,
+        );
+        let acc_b = mk_account(
+            "with-banked@ex.com",
+            75,
+            100,
+            100,
+            1,
+            Some(7),
+            Some("Max 20x"),
+            now,
+        );
         let rec = score_account_snapshots(
             "claude",
             "default",
@@ -1705,7 +1857,16 @@ mod tests {
     #[test]
     fn spec321_flags_banked_reset_ready_when_window_almost_empty() {
         let now = 1_800_000_000;
-        let acc = mk_account("ready@ex.com", 8, 96, 100, 1, Some(10), Some("Max 20x"), now);
+        let acc = mk_account(
+            "ready@ex.com",
+            8,
+            96,
+            100,
+            1,
+            Some(10),
+            Some("Max 20x"),
+            now,
+        );
         let rec = score_account_snapshots(
             "claude",
             "default",
@@ -1736,7 +1897,13 @@ mod tests {
             rec.recommended_account_key.as_deref(),
             Some("healthy@ex.com")
         );
-        assert!(!rec.ranking.iter().find(|r| r.account_key == "empty@ex.com").unwrap().eligible);
+        assert!(
+            !rec.ranking
+                .iter()
+                .find(|r| r.account_key == "empty@ex.com")
+                .unwrap()
+                .eligible
+        );
     }
 
     #[test]
@@ -1802,8 +1969,14 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(pool_for_model("antigravity", Some("gemini-3.1-pro")), "gemini");
-        assert_eq!(pool_for_model("antigravity", Some("claude-sonnet-5-5")), "3p");
+        assert_eq!(
+            pool_for_model("antigravity", Some("gemini-3.1-pro")),
+            "gemini"
+        );
+        assert_eq!(
+            pool_for_model("antigravity", Some("claude-sonnet-5-5")),
+            "3p"
+        );
 
         let rec_gem = score_account_snapshots(
             "antigravity",
@@ -1821,8 +1994,14 @@ mod tests {
             None,
             now,
         );
-        assert_eq!(rec_gem.recommended_account_key.as_deref(), Some("a@example.com"));
-        assert_eq!(rec_3p.recommended_account_key.as_deref(), Some("b@example.com"));
+        assert_eq!(
+            rec_gem.recommended_account_key.as_deref(),
+            Some("a@example.com")
+        );
+        assert_eq!(
+            rec_3p.recommended_account_key.as_deref(),
+            Some("b@example.com")
+        );
     }
 
     #[test]
@@ -1845,7 +2024,10 @@ mod tests {
             Some(&last),
             now,
         );
-        assert_eq!(rec_hyst.recommended_account_key.as_deref(), Some("a@ex.com"));
+        assert_eq!(
+            rec_hyst.recommended_account_key.as_deref(),
+            Some("a@ex.com")
+        );
         assert!(rec_hyst.ranking[0].hysteresis_applied);
 
         let manual = EngineArbitragePolicy {
@@ -1868,14 +2050,8 @@ mod tests {
             relay_order: vec!["a@ex.com".into(), "b@ex.com".into()],
             ..Default::default()
         };
-        let rec_rel = score_account_snapshots(
-            "claude",
-            "default",
-            &[acc_a, acc_b],
-            &relay,
-            None,
-            now,
-        );
+        let rec_rel =
+            score_account_snapshots("claude", "default", &[acc_a, acc_b], &relay, None, now);
         assert_eq!(rec_rel.recommended_account_key.as_deref(), Some("a@ex.com"));
     }
 
@@ -1991,7 +2167,10 @@ mod tests {
             None,
             now,
         );
-        assert_eq!(rec.recommended_account_key.as_deref(), Some("runbox@ex.com"));
+        assert_eq!(
+            rec.recommended_account_key.as_deref(),
+            Some("runbox@ex.com")
+        );
         assert!(rec.ranking[0].is_recommended);
         assert!(!rec.ranking[1].logged_in);
         let note = rec.disconnected_note.as_deref().unwrap();
@@ -2143,12 +2322,23 @@ mod tests {
             },
         );
         let recs = recommendations_from_subscriptions(&[sub_pro, sub_ultra], &arb, now);
-        let gem = recs.iter().find(|r| r.engine == "antigravity" && r.pool == "gemini").unwrap();
+        let gem = recs
+            .iter()
+            .find(|r| r.engine == "antigravity" && r.pool == "gemini")
+            .unwrap();
         // L'échéance et la résiliation saisies remontent jusqu'à la console.
-        let ultra = gem.ranking.iter().find(|r| r.account_key == "b@example.com").unwrap();
+        let ultra = gem
+            .ranking
+            .iter()
+            .find(|r| r.account_key == "b@example.com")
+            .unwrap();
         assert_eq!(ultra.renewal_at, Some(now + 3 * 86_400));
         assert!(ultra.subscription_cancelled);
-        let pro = gem.ranking.iter().find(|r| r.account_key == "a@example.com").unwrap();
+        let pro = gem
+            .ranking
+            .iter()
+            .find(|r| r.account_key == "a@example.com")
+            .unwrap();
         assert_eq!(pro.renewal_at, None);
         assert!(!pro.subscription_cancelled);
         assert_eq!(gem.recommended_account_key.as_deref(), Some("b@example.com"));
@@ -2172,24 +2362,49 @@ mod tests {
             Some(&last_cid),
             now,
         );
-        assert_eq!(rec_hyst.recommended_account_key.as_deref(), Some("a@ex.com"));
+        assert_eq!(
+            rec_hyst.recommended_account_key.as_deref(),
+            Some("a@ex.com")
+        );
         assert!(rec_hyst.ranking[0].hysteresis_applied);
     }
 
     #[test]
     fn spec321_2026_plan_presets_and_model_tiers_cover_active_catalog() {
         let presets = provider_plan_presets();
-        assert!(presets["codex"].iter().any(|p| p.label == "Pro 500" && p.monthly_price == 500));
-        assert!(presets["claude"].iter().any(|p| p.label == "Ultra" && p.monthly_price == 200));
-        assert!(presets["antigravity"].iter().any(|p| p.label == "AI Ultra 200" && p.monthly_price == 200));
-        assert!(presets["cursor"].iter().any(|p| p.label == "Super" && p.monthly_price == 100));
+        assert!(
+            presets["codex"]
+                .iter()
+                .any(|p| p.label == "Pro 500" && p.monthly_price == 500)
+        );
+        assert!(
+            presets["claude"]
+                .iter()
+                .any(|p| p.label == "Ultra" && p.monthly_price == 200)
+        );
+        assert!(
+            presets["antigravity"]
+                .iter()
+                .any(|p| p.label == "AI Ultra 200" && p.monthly_price == 200)
+        );
+        assert!(
+            presets["cursor"]
+                .iter()
+                .any(|p| p.label == "Super" && p.monthly_price == 100)
+        );
 
         assert_eq!(default_model_tier("gemini-4-neon-high"), ModelTier::Tier1);
-        assert_eq!(default_model_tier("gemini-4-hydrogen-xhigh"), ModelTier::Tier1);
+        assert_eq!(
+            default_model_tier("gemini-4-hydrogen-xhigh"),
+            ModelTier::Tier1
+        );
         assert_eq!(default_model_tier("gemini-4-neon-low"), ModelTier::Tier2);
         assert_eq!(default_model_tier("gpt-6.2-astra"), ModelTier::Tier1);
         assert_eq!(default_model_tier("gpt-6.2-sol"), ModelTier::Tier2);
-        assert_eq!(default_model_tier("gemini-3.8-flash-high"), ModelTier::Tier3);
+        assert_eq!(
+            default_model_tier("gemini-3.8-flash-high"),
+            ModelTier::Tier3
+        );
         assert_eq!(default_model_tier("gpt-6-luna"), ModelTier::Tier3);
         assert_eq!(default_model_tier("composer-2.5"), ModelTier::Tier2);
         assert_eq!(default_model_tier("composer-1"), ModelTier::Tier3);
@@ -2200,8 +2415,14 @@ mod tests {
         use crate::usage_quotas::{QuotaWindow, SubscriptionQuota};
         assert_eq!(pool_for_model("claude", Some("claude-fable-5-2")), "fable");
         assert_eq!(pool_for_model("claude", Some("claude-opus-5-5")), "default");
-        assert_eq!(pool_for_model("claude", Some("claude-sonnet-5-5")), "default");
-        assert_eq!(pool_for_model("claude", Some("claude-haiku-5-5")), "default");
+        assert_eq!(
+            pool_for_model("claude", Some("claude-sonnet-5-5")),
+            "default"
+        );
+        assert_eq!(
+            pool_for_model("claude", Some("claude-haiku-5-5")),
+            "default"
+        );
 
         let now = 1_796_734_000_i64;
         let sub = SubscriptionQuota {
@@ -2260,7 +2481,8 @@ mod tests {
             observed_at: Some(now),
             detail: None,
         };
-        let recs = recommendations_from_subscriptions(&[sub], &AccountArbitrageFile::default(), now);
+        let recs =
+            recommendations_from_subscriptions(&[sub], &AccountArbitrageFile::default(), now);
         let rec_default = recs
             .iter()
             .find(|r| r.engine == "claude" && r.pool == "default")
@@ -2269,9 +2491,15 @@ mod tests {
             .iter()
             .find(|r| r.engine == "claude" && r.pool == "fable")
             .expect("arbitrage Claude Fable");
-        assert!(rec_default.ranking[0].eligible, "Claude global doit rester éligible (26 %)");
+        assert!(
+            rec_default.ranking[0].eligible,
+            "Claude global doit rester éligible (26 %)"
+        );
         assert_eq!(rec_default.ranking[0].remaining_7d_percent, Some(26));
-        assert!(!rec_fable.ranking[0].eligible, "Claude Fable doit être épuisé (0 %)");
+        assert!(
+            !rec_fable.ranking[0].eligible,
+            "Claude Fable doit être épuisé (0 %)"
+        );
         assert_eq!(rec_fable.ranking[0].remaining_7d_percent, Some(0));
     }
 }
