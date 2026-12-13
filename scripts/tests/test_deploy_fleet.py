@@ -230,7 +230,7 @@ exit 0
 
             probed: list[str] = []
 
-            def fake_probe(runner):
+            def fake_probe(runner, is_master=False):
                 probed.append(runner.machine_id)
                 if runner.machine_id == "macbook-m1":
                     return {"reachable": False, "error": "ssh_timeout"}
@@ -306,6 +306,20 @@ exit 0
                 "605-test",
             )
         )
+        self.assertTrue(
+            deploy_fleet.host_already_up_to_date(
+                {
+                    "os": "Darwin",
+                    "active_binary_sha256": "b" * 64,
+                    "app_source_sha256": sha,
+                    "services_active": True,
+                    "app_build_name": "605-test",
+                },
+                "c" * 64,
+                "605-test",
+                source_sha=sha,
+            )
+        )
 
     def test_already_up_to_date_skips_restart_and_only_targets_subset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -329,7 +343,7 @@ exit 0
 
             deployed: list[str] = []
 
-            def fake_probe(runner):
+            def fake_probe(runner, is_master=False):
                 return {
                     "reachable": True,
                     "os": "Linux",

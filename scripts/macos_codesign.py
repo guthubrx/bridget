@@ -237,9 +237,10 @@ def render_app_info_plist(
     build_name: str,
     short_version: str = "0.1.0",
     identifier: str = BRIDGET_CODESIGN_IDENTIFIER,
+    source_sha256: str | None = None,
 ) -> bytes:
     """Genere un Info.plist XML valide pour Bridget.app (bundle sans icone Dock)."""
-    payload = {
+    payload: dict[str, object] = {
         "CFBundleExecutable": "bridget",
         "CFBundleIdentifier": identifier,
         "CFBundleName": "Bridget",
@@ -251,6 +252,8 @@ def render_app_info_plist(
         "LSUIElement": True,
         "BridgetBuildName": build_name,
     }
+    if source_sha256:
+        payload["BridgetSourceSha256"] = source_sha256
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
@@ -261,6 +264,7 @@ def build_and_sign_macos_app_bundle(
     build_name: str,
     short_version: str = "0.1.0",
     identifier: str = BRIDGET_CODESIGN_IDENTIFIER,
+    source_sha256: str | None = None,
     installed_link: Path = DEFAULT_INSTALLED_LINK,
     installed_app: Path = DEFAULT_INSTALLED_APP,
     quiet: bool = False,
@@ -301,6 +305,7 @@ def build_and_sign_macos_app_bundle(
             build_name=build_name,
             short_version=short_version,
             identifier=identifier,
+            source_sha256=source_sha256,
         )
     )
     os.chmod(info_plist_path, 0o644)
