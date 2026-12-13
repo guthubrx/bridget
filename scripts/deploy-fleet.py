@@ -243,13 +243,14 @@ class HostRunner:
             )
 
 
-def probe_host(runner: HostRunner) -> dict[str, Any]:
+def probe_host(runner: HostRunner, is_master: bool = False) -> dict[str, Any]:
     probe_script = f"""
 set -e
 OS=$(uname -s)
 ARCH=$(uname -m)
 HOME_DIR="$HOME"
 MACHINE_ID={shlex.quote(runner.machine_id)}
+IS_MASTER={"1" if is_master else "0"}
 ACTIVE=$(readlink "$HOME/.local/bin/bridget" 2>/dev/null || true)
 if [ -n "$ACTIVE" ] && [ "${{ACTIVE#/}}" = "$ACTIVE" ]; then
   ACTIVE=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$HOME/.local/bin/bridget" 2>/dev/null || echo "$ACTIVE")
@@ -258,9 +259,10 @@ HOST_CFG=""
 if [ -f "$HOME/.cache/bridget-core/update-host.json" ]; then
   HOST_CFG=$(cat "$HOME/.cache/bridget-core/update-host.json")
 fi
-python3 - "$OS" "$ARCH" "$HOME_DIR" "$ACTIVE" "$HOST_CFG" "$MACHINE_ID" <<'PY'
+python3 - "$OS" "$ARCH" "$HOME_DIR" "$ACTIVE" "$HOST_CFG" "$MACHINE_ID" "$IS_MASTER" <<'PY'
 import hashlib, json, os, plistlib, subprocess, sys
-os_name, arch, home_dir, active, cfg_raw, machine_id = sys.argv[1:7]
+os_name, arch, home_dir, active, cfg_raw, machine_id, is_master_raw = sys.argv[1:8]
+is_master = (is_master_raw == "1")
 cfg = {{}}
 if cfg_raw.strip():
     try:
@@ -268,6 +270,7 @@ if cfg_raw.strip():
     except Exception:
         cfg = {{}}
 app_build_name = None
+app_source_sha = None
 if os_name == "Darwin":
     plist_path = os.path.join(home_dir, "Applications", "Bridget.app", "Contents", "Info.plist")
     if os.path.isfile(plist_path):
@@ -277,8 +280,12 @@ if os_name == "Darwin":
             raw_bn = plist_data.get("BridgetBuildName")
             if isinstance(raw_bn, str) and raw_bn.strip():
                 app_build_name = raw_bn.strip()
+            raw_ss = plist_data.get("BridgetSourceSha256")
+            if isinstance(raw_ss, str) and raw_ss.strip():
+                app_source_sha = raw_ss.strip()
         except Exception:
             app_build_name = None
+            app_source_sha = None
 prev_archive = active or None
 if os_name == "Darwin" and app_build_name and (not prev_archive or "/bridget-communication/" not in prev_archive):
     cand = os.path.join(home_dir, ".local", "lib", "bridget-communication", app_build_name, "bin", "bridget")
@@ -295,6 +302,11 @@ if active and os.path.isfile(active):
     except Exception:
         active_sha = None
 raw_services = [s for s in (cfg.get("services") or []) if isinstance(s, str) and "t3" not in s.lower()]
+if not raw_services:
+    if os_name == "Linux":
+        raw_services = ["core", "worker", "mobile"] if is_master else ["worker"]
+    elif os_name == "Darwin":
+        raw_services = [f"com.bridget.worker.{{machine_id}}"]
 services_active = False
 if raw_services:
     if os_name == "Linux":
@@ -332,6 +344,7 @@ print(json.dumps({{
     "active_binary_sha256": active_sha,
     "services_active": services_active,
     "app_build_name": app_build_name,
+    "app_source_sha256": app_source_sha,
     "previous_archive_binary": prev_archive,
     "update_host": cfg,
 }}))
@@ -817,10 +830,12 @@ def prepare_macos_app_bundle_tar(
     spec.loader.exec_module(cs_mod)
 
     staged_app = work_dir / MACOS_APP_NAME
+    source_sha = sha256_file(macos_bin)
     cs_mod.build_and_sign_macos_app_bundle(
         macos_bin,
         staged_app,
         build_name=build_name,
+        source_sha256=source_sha,
         require_stable_identity=True,
     )
     signed_exec = staged_app / "Contents" / "MacOS" / "bridget"
@@ -1142,14 +1157,21 @@ def parse_ssh_map(entries: list[str]) -> dict[str, str]:
     return mapping
 
 
-def host_already_up_to_date(info: dict[str, Any], expected_sha: str, build_name: str) -> bool:
-    if not expected_sha or info.get("active_binary_sha256") != expected_sha:
-        return False
+def host_already_up_to_date(
+    info: dict[str, Any],
+    expected_sha: str,
+    build_name: str,
+    source_sha: str | None = None,
+) -> bool:
     if info.get("services_active") is not True:
         return False
-    if info.get("os") == "Darwin" and info.get("app_build_name") != build_name:
-        return False
-    return True
+    if info.get("os") == "Darwin":
+        if info.get("app_build_name") != build_name:
+            return False
+        if source_sha and info.get("app_source_sha256") == source_sha:
+            return True
+        return bool(expected_sha and info.get("active_binary_sha256") == expected_sha)
+    return bool(expected_sha and info.get("active_binary_sha256") == expected_sha)
 
 
 def parse_only_machines(raw_only: list[str], discovered: list[str]) -> set[str] | None:
@@ -1263,7 +1285,7 @@ def main(argv: list[str] | None = None) -> int:
                 ssh_alias=ssh_map.get(mid, mid),
                 is_local=(mid == local_machine),
             )
-            info = probe_host(runner)
+            info = probe_host(runner, is_master=(mid == args.master))
             if not info.get("reachable"):
                 report["unreachable"].append({"machine_id": mid, "phase": phase, "error": info.get("error")})
                 if mid == args.master:
@@ -1275,24 +1297,35 @@ def main(argv: list[str] | None = None) -> int:
                     {"machine_id": mid, "os": info.get("os"), "arch": info.get("arch")}
                 )
                 continue
-            macos_app_tar: Path | None = None
-            if src == args.linux_bin:
-                expected_sha = linux_sha
-            else:
-                macos_app_tar, src, expected_sha = ensure_macos_app_bundle(stage_root)
-            assert expected_sha is not None
-            if not args.force_restart and not args.dry_run and host_already_up_to_date(info, expected_sha, args.build_name):
+            pre_sha = linux_sha if src == args.linux_bin else macos_sha
+            if (
+                not args.force_restart
+                and not args.dry_run
+                and pre_sha is not None
+                and host_already_up_to_date(
+                    info,
+                    pre_sha,
+                    args.build_name,
+                    source_sha=(macos_sha if src == args.macos_bin else None),
+                )
+            ):
                 report["already_up_to_date"].append(
                     {
                         "machine_id": mid,
                         "phase": phase,
                         "os": info.get("os"),
                         "arch": info.get("arch"),
-                        "sha256": expected_sha,
+                        "sha256": pre_sha,
                         "status": "already_up_to_date",
                     }
                 )
                 continue
+            macos_app_tar: Path | None = None
+            if src == args.linux_bin:
+                expected_sha = linux_sha
+            else:
+                macos_app_tar, src, expected_sha = ensure_macos_app_bundle(stage_root)
+            assert expected_sha is not None
             try:
                 deploy_kwargs: dict[str, Any] = {
                     "runner": runner,
