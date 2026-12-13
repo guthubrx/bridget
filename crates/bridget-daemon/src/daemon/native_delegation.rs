@@ -13135,8 +13135,24 @@ fn reserve_remote_result_slot(
     } else {
         WorkerRequestOperation::ReserveResultSlot { slot: slot.clone() }
     };
+    let started = Instant::now();
     let response_result = remote_worker_roundtrip(state, &worker, &command, operation, deadline)
         .map_err(|e| format!("remote_result_slot:{e:?}"));
+    if let Err(error) = &response_result {
+        // Trace du maître : sans elle, un silence du worker à cette étape restait sans
+        // cause observable (inc. Parix 13/12/2026, tâche 9431cb96).
+        warn!(
+            "bridget_result_slot_failed {}",
+            serde_json::json!({
+                "task_id": original.task_id,
+                "machine_id": worker.machine_id,
+                "error": error,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "timeout_ms": REMOTE_RESULT_SLOT_TIMEOUT.as_millis() as u64,
+                "deadline_supported": deadline_supported,
+            })
+        );
+    }
     let response = super::dispatch_diagnostics::observe(
         state,
         &original,
