@@ -2904,3 +2904,184 @@ fn claude_discovery_uses_dontask_with_read_allowed_tools_and_blocks_escalation()
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn spec603_t3_codex_full_access_granular_mcp_only_normalizes_to_never_without_widening() {
+    let (root, env, mapping, protected) = remote162_fixture("granular-never");
+    let cwd = mapping.remote_root.clone();
+    let codex_def = codex_definition();
+    let claude_def = claude_definition(&root, &["--dangerously-skip-permissions"]);
+    let mut acp_def = codex_definition();
+    acp_def.command = "/usr/local/bin/agy".into();
+    acp_def.protocol = "acp".into();
+    acp_def.args = vec!["acp".into()];
+    acp_def.mcp.interactive = "none".into();
+    acp_def.mcp.acp_session = true;
+
+    let mut parent = codex_fact(
+        "/origin162/project",
+        json!({"type": "dangerFullAccess"}),
+        "never",
+    );
+    parent.source = "provider_turn".into();
+    parent.runtime_mode = "full-access".into();
+    parent.provider_policy["approval_policy"] = json!({
+        "granular": {
+            "mcp_elicitations": true,
+            "request_permissions": false,
+            "rules": false,
+            "sandbox_approval": false,
+            "skill_approval": false
+        }
+    });
+
+    // Codex -> Codex development : normalise granular (mcp_elicitations seul) en never.
+    let (codex_dev, dev_posture) = project_remote_permissions(
+        &parent,
+        &codex_def,
+        &mapping,
+        &cwd,
+        &env,
+        Some(SpawnPosture::Development),
+        &protected,
+    )
+    .unwrap();
+    assert_eq!(dev_posture, SpawnPosture::Development);
+    assert_eq!(codex_dev["approval_policy"], "never");
+    assert_eq!(codex_dev["sandbox_policy"], json!({"type": "dangerFullAccess"}));
+    assert_eq!(runtime_mode(&codex_dev), "full-access");
+
+    // Codex -> Codex discovery : normalise en never tout en gardant readOnly sans réseau.
+    let (codex_disc, disc_posture) = project_remote_permissions(
+        &parent,
+        &codex_def,
+        &mapping,
+        &cwd,
+        &env,
+        Some(SpawnPosture::Discovery),
+        &protected,
+    )
+    .unwrap();
+    assert_eq!(disc_posture, SpawnPosture::Discovery);
+    assert_eq!(codex_disc["approval_policy"], "never");
+    assert_eq!(
+        codex_disc["sandbox_policy"],
+        json!({"type": "readOnly", "networkAccess": false})
+    );
+
+    // Coup d'après multi-moteurs : Codex T3 full-access -> Claude et ACP en development.
+    let (to_claude, claude_posture) = project_remote_permissions(
+        &parent,
+        &claude_def,
+        &mapping,
+        &cwd,
+        &env,
+        Some(SpawnPosture::Development),
+        &protected,
+    )
+    .unwrap();
+    assert_eq!(claude_posture, SpawnPosture::Development);
+    assert_eq!(to_claude["permission_mode"], "bypassPermissions");
+
+    let (to_acp, acp_posture) = project_remote_permissions(
+        &parent,
+        &acp_def,
+        &mapping,
+        &cwd,
+        &env,
+        Some(SpawnPosture::Development),
+        &protected,
+    )
+    .unwrap();
+    assert_eq!(acp_posture, SpawnPosture::Development);
+    assert_eq!(to_acp["permission_mode"], "full-access");
+
+    // Garde-fous anti-escalade : tout verrou actif, mode non full-access ou sandbox réduite
+    // conserve granular sur Codex et refuse le mapping development vers Claude et ACP.
+    for (label, mutate) in [
+        (
+            "rules_true",
+            Box::new(|p: &mut ProviderPermissions| {
+                p.provider_policy["approval_policy"]["granular"]["rules"] = json!(true);
+            }) as Box<dyn Fn(&mut ProviderPermissions)>,
+        ),
+        (
+            "sandbox_approval_true",
+            Box::new(|p: &mut ProviderPermissions| {
+                p.provider_policy["approval_policy"]["granular"]["sandbox_approval"] = json!(true);
+            }),
+        ),
+        (
+            "request_permissions_true",
+            Box::new(|p: &mut ProviderPermissions| {
+                p.provider_policy["approval_policy"]["granular"]["request_permissions"] = json!(true);
+            }),
+        ),
+        (
+            "skill_approval_true",
+            Box::new(|p: &mut ProviderPermissions| {
+                p.provider_policy["approval_policy"]["granular"]["skill_approval"] = json!(true);
+            }),
+        ),
+        (
+            "runtime_mode_approval_required",
+            Box::new(|p: &mut ProviderPermissions| {
+                p.runtime_mode = "approval-required".into();
+            }),
+        ),
+        (
+            "source_native_wrapper",
+            Box::new(|p: &mut ProviderPermissions| {
+                p.source = "native_wrapper".into();
+            }),
+        ),
+    ] {
+        let mut restricted = parent.clone();
+        mutate(&mut restricted);
+        let (kept_codex, _) = project_remote_permissions(
+            &restricted,
+            &codex_def,
+            &mapping,
+            &cwd,
+            &env,
+            Some(SpawnPosture::Development),
+            &protected,
+        )
+        .unwrap();
+        assert_eq!(
+            kept_codex["approval_policy"],
+            restricted.provider_policy["approval_policy"],
+            "cas {label}: granular ne doit pas devenir never"
+        );
+        assert_eq!(
+            project_remote_permissions(
+                &restricted,
+                &claude_def,
+                &mapping,
+                &cwd,
+                &env,
+                Some(SpawnPosture::Development),
+                &protected,
+            )
+            .unwrap_err(),
+            "permission_mapping_unavailable",
+            "cas {label}: claude doit refuser"
+        );
+        assert_eq!(
+            project_remote_permissions(
+                &restricted,
+                &acp_def,
+                &mapping,
+                &cwd,
+                &env,
+                Some(SpawnPosture::Development),
+                &protected,
+            )
+            .unwrap_err(),
+            "permission_mapping_unavailable",
+            "cas {label}: acp doit refuser"
+        );
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
