@@ -1418,6 +1418,9 @@ libre au passage d'entretien qui suit ces 30 jours (1 h au plus de décalage).
 Pour `bridget_auto_delegate`, `project_id` est facultatif. Quand il manque,
 le maître retrouve une correspondance unique pour la machine, l'hôte d'origine
 attesté et le dossier source. Il conserve l'identifiant résolu dans le reçu.
+Le champ `project_id` désigne la clé de correspondance de Bridget. Pour lier la
+mission à un lot Kairn, renseigner l’identifiant Kairn dans `roadmap_ref.project_id`
+et l’identifiant du lot dans `roadmap_ref.item_id`.
 Un identifiant explicite reste strict. Les refus `project_mapping_unknown`,
 `project_mapping_ambiguous` et `project_mapping_mismatch` signalent une préparation
 absente, ambiguë ou incohérente. Aucun projet distant nouveau n'est créé par cette
