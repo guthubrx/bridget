@@ -896,7 +896,7 @@ pub(super) fn on_register(
         ..
     } = &response
     {
-        if let Some(grace) = st.hot_reload_grace_sessions.remove(final_agent_id) {
+        if let Some(grace) = st.hot_reload_grace_sessions.get(final_agent_id).cloned() {
             let now = unix_timestamp();
             let grace_fresh = grace.saved_at <= now + 5
                 && now.saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS;
@@ -906,6 +906,16 @@ pub(super) fn on_register(
                 st.communication_projects
                     .entry(conn_id.to_string())
                     .or_insert((Some(proj.clone()), Some(proj), false));
+            }
+            let keep_for_t3_binding = grace_fresh
+                && grace.t3_thread_binding.is_some()
+                && st
+                    .t3_thread_bindings
+                    .get(conn_id)
+                    .and_then(|t| t.as_ref())
+                    .is_none();
+            if !keep_for_t3_binding {
+                st.hot_reload_grace_sessions.remove(final_agent_id);
             }
         }
     }
@@ -1320,7 +1330,7 @@ pub(super) fn on_t3_thread_binding_fact(
             .router
             .get_agent(&agent)
             .is_some_and(|route| route.connection_id == conn_id)
-        && live_connection_identity(&st, conn_id) == Some((agent, instance.clone()))
+        && live_connection_identity(&st, conn_id) == Some((agent.clone(), instance.clone()))
         && st
             .presences
             .get(&instance)
@@ -1343,6 +1353,7 @@ pub(super) fn on_t3_thread_binding_fact(
         }
         st.t3_thread_bindings
             .insert(conn_id.into(), Some(t3_thread_id));
+        st.hot_reload_grace_sessions.remove(&agent);
         None
     } else {
         // Si l'attestation projet T3 est simplement en attente de reconnexion du worker

@@ -2175,13 +2175,22 @@ fn handle_wake_request(
                 cadence,
                 label,
                 probe,
+                watch,
             } => {
                 let label = label.unwrap_or_default();
                 if label.len() > 2048 {
                     return Err("invalid_request");
                 }
+                if probe.is_some() && watch.is_some() {
+                    return Err("invalid_request");
+                }
                 if let Some(spec) = probe.as_ref()
                     && crate::deterministic_gate::validate_wake_probe(spec).is_err()
+                {
+                    return Err("invalid_request");
+                }
+                if let Some(spec) = watch.as_ref()
+                    && crate::wake_schedules::validate_wake_watch(spec).is_err()
                 {
                     return Err("invalid_request");
                 }
@@ -2214,9 +2223,13 @@ fn handle_wake_request(
                     occurrence: None,
                     cancelled_at: None,
                     probe,
+                    watch,
                     last_probe_digest: None,
                     last_probe_exit: None,
                     last_probe_at: None,
+                    last_wake_at: None,
+                    last_activity_at: Some(now),
+                    last_path_digest: None,
                     probe_suppressed_count: 0,
                 };
                 // La première échéance d'un intervalle est now+seconds, jamais now.
@@ -2257,6 +2270,17 @@ fn handle_wake_request(
                 if schedule.owner_native.is_some() {
                     // Cycle de vie souvent mal compris (inc-20261211-7319c06d).
                     scheduled["lifecycle"] = serde_json::json!("Ce rappel est rattaché à votre mission en cours : Bridget l'annule automatiquement à la fin de cette mission ou de sa ronde. Pour un rappel qui doit survivre à la mission, demandez à votre parent de le programmer.");
+                }
+                if schedule.probe.is_none()
+                    && schedule.watch.is_none()
+                    && matches!(
+                        schedule.cadence,
+                        bridget_transport::protocol::WakeCadence::Interval { seconds } if seconds < 600
+                    )
+                {
+                    scheduled["token_saving_tip"] = serde_json::json!(
+                        "Ce réveil aveugle à cadence courte rejoue votre contexte LLM à chaque échéance. Pour économiser les jetons, préférez watch={\"missions\":true,\"stale_after_secs\":600,\"fallback_after_secs\":1800,\"auto_cancel_when_idle\":true} (contrôle mécanique à 0 jeton + double détente)."
+                    );
                 }
                 Ok(scheduled)
             }
@@ -2951,7 +2975,7 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
             Ok(t) => t,
             Err(_) => continue,
         };
-        // Exécuter l'éventuelle sonde déterministe 0 jeton HORS verrou DaemonState.
+        // Exécuter l'éventuelle sonde déterministe 0 jeton (`probe` ou `watch`) HORS verrou DaemonState.
         let probe_eval = if frozen.is_none()
             && schedule.cancelled_at.is_none()
             && !owner_closed
@@ -2969,7 +2993,7 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                 None
             } else {
                 let exec = crate::deterministic_gate::execute_wake_probe(probe_spec);
-                let should_wake = crate::wake_schedules::probe_should_wake(
+                let trigger_hit = crate::wake_schedules::probe_should_wake(
                     probe_spec.trigger_on,
                     schedule.last_probe_digest.as_deref(),
                     exec.exit_code,
@@ -2977,7 +3001,171 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                     exec.spawn_error.as_deref(),
                     &exec.digest,
                 );
-                Some((exec, should_wake))
+                let fallback_hit = !trigger_hit
+                    && crate::wake_schedules::fallback_wake_due(
+                        probe_spec.fallback_after_secs,
+                        schedule.anchor_at,
+                        schedule.last_wake_at,
+                        now,
+                    );
+                Some((exec, trigger_hit || fallback_hit, fallback_hit))
+            }
+        } else {
+            None
+        };
+        let watch_eval = if frozen.is_none()
+            && schedule.cancelled_at.is_none()
+            && !owner_closed
+            && cancellation_phase.is_none()
+            && calendar.due_at.is_some()
+            && probe_eval.is_none()
+            && let Some(watch_spec) = schedule.watch.as_ref()
+        {
+            let (paused, watched_tasks, watched_graphs, resolved_host) = {
+                let st = state.lock().recover_poison();
+                let paused = crate::referent_control::read(st.store.connection())
+                    .map(|c| c.paused)
+                    .unwrap_or(true);
+                if paused {
+                    (true, Vec::new(), Vec::new(), None)
+                } else {
+                    let mut tasks_out = Vec::new();
+                    let watch_all_missions = watch_spec.missions
+                        && watch_spec.task_ids.is_empty()
+                        && watch_spec.graph_ids.is_empty();
+                    if watch_all_missions || !watch_spec.task_ids.is_empty() {
+                        if let Ok(all_tasks) = st.delegation_store.tasks() {
+                            for t in all_tasks {
+                                if t.owner != schedule.owner {
+                                    continue;
+                                }
+                                let explicit = watch_spec.task_ids.contains(&t.task_id);
+                                if !explicit && !watch_all_missions {
+                                    continue;
+                                }
+                                // Pour `missions: true` global, ignorer les vieilles tâches déjà terminales et acquittées.
+                                if watch_all_missions
+                                    && t.terminal()
+                                    && t.acknowledged_at.is_some()
+                                {
+                                    continue;
+                                }
+                                let waiting_input = matches!(
+                                    t.state.as_str(),
+                                    "waiting_approval" | "waiting_user_input"
+                                );
+                                tasks_out.push(crate::wake_schedules::WatchedTaskSummary {
+                                    task_id: t.task_id.clone(),
+                                    state: t.state.clone(),
+                                    updated_at: t.updated_at,
+                                    started_at: t.started_at,
+                                    acknowledged: t.acknowledged_at.is_some(),
+                                    waiting_input,
+                                    quota_hold: t.quota_hold.is_some(),
+                                    restart_resumes: t.restart_resumes,
+                                    error: t.projected_error().map(str::to_owned),
+                                    request_id: t.task_id.clone(),
+                                });
+                            }
+                        }
+                    }
+                    let mut graphs_out = Vec::new();
+                    let mut seen_graphs = std::collections::HashSet::new();
+                    if watch_all_missions {
+                        if let Ok(active_g) = st.delegation_store.active_graphs() {
+                            for g in active_g {
+                                if g.owner != schedule.owner {
+                                    continue;
+                                }
+                                seen_graphs.insert(g.graph_id.clone());
+                                let total_steps = g.steps.len();
+                                let running_steps =
+                                    g.steps.iter().filter(|s| s.state == "running").count();
+                                let done_steps = g
+                                    .steps
+                                    .iter()
+                                    .filter(|s| matches!(s.state.as_str(), "completed" | "approved"))
+                                    .count();
+                                let failed_steps = g
+                                    .steps
+                                    .iter()
+                                    .filter(|s| matches!(s.state.as_str(), "failed" | "cancelled"))
+                                    .count();
+                                graphs_out.push(crate::wake_schedules::WatchedGraphSummary {
+                                    graph_id: g.graph_id,
+                                    state: g.state,
+                                    updated_at: g.updated_at,
+                                    notice_sent: g.notice_sent,
+                                    running_steps,
+                                    done_steps,
+                                    failed_steps,
+                                    total_steps,
+                                });
+                            }
+                        }
+                    }
+                    for gid in &watch_spec.graph_ids {
+                        if seen_graphs.contains(gid) {
+                            continue;
+                        }
+                        if let Ok(Some(g)) = st.delegation_store.get_graph(gid)
+                            && g.owner == schedule.owner
+                        {
+                            let total_steps = g.steps.len();
+                            let running_steps =
+                                g.steps.iter().filter(|s| s.state == "running").count();
+                            let done_steps = g
+                                .steps
+                                .iter()
+                                .filter(|s| matches!(s.state.as_str(), "completed" | "approved"))
+                                .count();
+                            let failed_steps = g
+                                .steps
+                                .iter()
+                                .filter(|s| matches!(s.state.as_str(), "failed" | "cancelled"))
+                                .count();
+                            graphs_out.push(crate::wake_schedules::WatchedGraphSummary {
+                                graph_id: g.graph_id,
+                                state: g.state,
+                                updated_at: g.updated_at,
+                                notice_sent: g.notice_sent,
+                                running_steps,
+                                done_steps,
+                                failed_steps,
+                                total_steps,
+                            });
+                        }
+                    }
+                    let host = if watch_spec.paths.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            watch_spec
+                                .host
+                                .clone()
+                                .or_else(|| schedule.owner_project.as_ref().map(|p| p.host.clone()))
+                                .or_else(|| origin_proof::host_for_owner(&st, &schedule.owner).ok())
+                                .unwrap_or_else(|| st.host.clone()),
+                        )
+                    };
+                    (false, tasks_out, graphs_out, host)
+                }
+            };
+            if paused {
+                None
+            } else {
+                let path_stats = resolved_host
+                    .as_deref()
+                    .map(|h| origin_proof::stat_paths(state, h, watch_spec.paths.clone()));
+                Some(crate::wake_schedules::evaluate_wake_watch(
+                    &schedule,
+                    watch_spec,
+                    &watched_tasks,
+                    &watched_graphs,
+                    path_stats.as_ref(),
+                    resolved_host.as_deref(),
+                    now,
+                ))
             }
         } else {
             None
@@ -3020,7 +3208,7 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                     continue;
                 }
                 if let Some(due) = calendar.due_at {
-                    if let Some((ref exec, false)) = probe_eval {
+                    if let Some((ref exec, false, _)) = probe_eval {
                         let _ = st.store.record_wake_probe_suppressed(
                             &schedule.schedule_id,
                             schedule.next_at,
@@ -3035,16 +3223,55 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                         );
                         continue;
                     }
+                    if let Some(crate::wake_schedules::WatchDecision::Suppress {
+                        ref digest,
+                        ref path_digest,
+                        activity_at,
+                    }) = watch_eval
+                    {
+                        let _ = st.store.record_wake_watch_suppressed(
+                            &schedule.schedule_id,
+                            schedule.next_at,
+                            &calendar.fingerprint,
+                            &current_tz,
+                            calendar.next_at,
+                            calendar.calendar_date.as_deref(),
+                            calendar.next_calendar_date.as_deref(),
+                            digest,
+                            path_digest.as_deref(),
+                            activity_at,
+                            now,
+                        );
+                        continue;
+                    }
+                    if let Some(crate::wake_schedules::WatchDecision::AutoCancel { .. }) =
+                        watch_eval
+                    {
+                        let _ = st.store.cancel_wake_schedule(
+                            Some(&schedule.owner),
+                            &schedule.schedule_id,
+                            now,
+                        );
+                        continue;
+                    }
                     let target_guard = wake_target_guard(&st, &schedule.owner, &schedule.target);
                     let dormant = target_guard == Err("agent_dormant");
                     if target_guard.is_err() && !dormant {
                         continue;
                     }
-                    let body = if let Some((ref exec, true)) = probe_eval {
-                        let mut detail = format!(
-                            "Réveil programmé par {} (sonde déterministe déclenchée)\n{}",
-                            schedule.owner, schedule.label
-                        );
+                    let body = if let Some((ref exec, true, fallback_hit)) = probe_eval {
+                        let heading = if fallback_hit {
+                            format!(
+                                "Réveil programmé par {} (réveil de secours après {} contrôle(s) muet(s) à 0 jeton)",
+                                schedule.owner, schedule.probe_suppressed_count
+                            )
+                        } else {
+                            format!(
+                                "Réveil programmé par {} (sonde déterministe déclenchée)",
+                                schedule.owner
+                            )
+                        };
+                        let mut detail = format!("{heading}\n{}", schedule.label);
                         let code_str = if exec.timed_out {
                             "timeout".to_string()
                         } else if let Some(ref err) = exec.spawn_error {
@@ -3065,6 +3292,21 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                             }
                             detail.push_str("\nSortie :\n");
                             detail.push_str(&exec.output_excerpt[..end]);
+                        }
+                        detail
+                    } else if let Some(crate::wake_schedules::WatchDecision::Wake {
+                        ref trigger_reason,
+                        ref summary,
+                        ..
+                    }) = watch_eval
+                    {
+                        let mut detail = format!(
+                            "Réveil programmé par {} (surveillance Bridget : {trigger_reason})\n{}",
+                            schedule.owner, schedule.label
+                        );
+                        if !summary.is_empty() {
+                            detail.push_str("\n[état mécanique observé à 0 jeton]\n");
+                            detail.push_str(summary);
                         }
                         detail
                     } else {
@@ -3111,11 +3353,25 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                         ),
                         Ok(true)
                     ) {
-                        if let Some((ref exec, true)) = probe_eval {
+                        if let Some((ref exec, true, _)) = probe_eval {
                             let _ = st.store.update_wake_probe_observation(
                                 &schedule.schedule_id,
                                 &exec.digest,
                                 exec.exit_code,
+                                now,
+                            );
+                        } else if let Some(crate::wake_schedules::WatchDecision::Wake {
+                            ref digest,
+                            ref path_digest,
+                            activity_at,
+                            ..
+                        }) = watch_eval
+                        {
+                            let _ = st.store.update_wake_watch_observation(
+                                &schedule.schedule_id,
+                                digest,
+                                path_digest.as_deref(),
+                                activity_at,
                                 now,
                             );
                         }
@@ -11820,6 +12076,7 @@ fn announce_communication_project_inner(
                 }
                 st.t3_thread_bindings
                     .insert(conn_id.into(), Some(t3_thread_id));
+                st.hot_reload_grace_sessions.remove(&agent);
             }
         }
     } else {

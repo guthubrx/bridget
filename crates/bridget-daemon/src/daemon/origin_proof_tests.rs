@@ -893,3 +893,106 @@ fn mobile177_origin_live_two_hosts_no_task_or_provider_launch() {
     drop(shared);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn spec606_hot_reload_grace_authority_allows_reconnected_t3_until_binding_returns_and_stays_fail_closed() {
+    let (shared, root, _identity) = fixture();
+    let thread = "thread-606-grace";
+    let owner = crate::t3code::stable_uuid(thread);
+    let instance = crate::t3code::stable_uuid(&format!("instance:{thread}"));
+    let project = CommunicationProject {
+        host: "origin177".into(),
+        root: root.join(".git").to_string_lossy().into_owned(),
+    };
+    let (primary, _primary_peer) = UnixStream::pair().unwrap();
+    {
+        let mut st = shared.lock().unwrap();
+        st.connections.insert(
+            "primary606".into(),
+            Arc::new(Mutex::new(BufWriter::new(primary))),
+        );
+        st.hot_reload_grace_sessions.insert(
+            owner.clone(),
+            HotReloadGraceSession {
+                agent_id: owner.clone(),
+                instance_id: instance.clone(),
+                credential: bridget_transport::protocol::IdentityCredential::new(
+                    "a".repeat(64),
+                ),
+                host: Some("origin177".into()),
+                t3_thread_binding: Some(thread.into()),
+                communication_project: Some(project.clone()),
+                saved_at: unix_timestamp(),
+            },
+        );
+    }
+    // 1) Reconnexion primaire T3 via Register : doit preserver grace pour t3_thread_binding
+    //    et restaurer communication_project, tant que T3ThreadBindingFact n'est pas re-atteste.
+    let reg = handle_wrapper_message(
+        "primary606",
+        WrapperToDaemon::Register {
+            identity_version: 2,
+            agent_type: "fixture".into(),
+            agent_id: owner.clone(),
+            host: Some("origin177".into()),
+            transport: Some("t3code".into()),
+            channel: ChannelReport::Known("ssh-unix".into()),
+            mode: Some(PresenceMode::Cli),
+            os: None,
+            domain: Some("fixture".into()),
+            instance_id: Some(instance.clone()),
+            location: None,
+            turn_in_progress: false,
+            journal_available: Some(false),
+            turn_attest: false,
+            queue_fallback: false,
+        },
+        &shared,
+    );
+    assert!(matches!(reg, Some(DaemonToWrapper::Registered { .. })));
+    {
+        let mut st = shared.lock().unwrap();
+        assert!(
+            st.hot_reload_grace_sessions.contains_key(&owner),
+            "grace doit etre conservee apres Register tant que t3_thread_bindings n'est pas revenu"
+        );
+        assert!(
+            verify_hot_reload_grace_authority(
+                &st,
+                &owner,
+                &instance,
+                thread,
+                &Some("origin177".into()),
+            )
+            .is_ok()
+        );
+        // Mauvais hote : fail-closed.
+        assert!(
+            verify_hot_reload_grace_authority(
+                &st,
+                &owner,
+                &instance,
+                thread,
+                &Some("other-host".into()),
+            )
+            .is_err()
+        );
+        // Grace expiree : fail-closed.
+        st.hot_reload_grace_sessions
+            .get_mut(&owner)
+            .unwrap()
+            .saved_at = unix_timestamp() - HOT_RELOAD_SESSION_GRACE_SECS - 10;
+        assert!(
+            verify_hot_reload_grace_authority(
+                &st,
+                &owner,
+                &instance,
+                thread,
+                &Some("origin177".into()),
+            )
+            .is_err()
+        );
+    }
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
+}

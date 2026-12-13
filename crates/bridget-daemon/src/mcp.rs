@@ -1254,14 +1254,25 @@ fn execute_tool_at_with_identity_once(
                     cadence,
                     label,
                     probe,
+                    watch,
                 } => {
                     if label.as_ref().is_some_and(|value| value.len() > 2048) {
                         return Err(ToolError::InvalidParams(
                             "wake : label limité à 2048 octets UTF-8".into(),
                         ));
                     }
+                    if probe.is_some() && watch.is_some() {
+                        return Err(ToolError::InvalidParams(
+                            "wake : utiliser soit probe soit watch, pas les deux ensemble".into(),
+                        ));
+                    }
                     if let Some(spec) = probe.as_ref()
                         && let Err(reason) = crate::deterministic_gate::validate_wake_probe(spec)
+                    {
+                        return Err(ToolError::InvalidParams(format!("wake : {reason}")));
+                    }
+                    if let Some(spec) = watch.as_ref()
+                        && let Err(reason) = crate::wake_schedules::validate_wake_watch(spec)
                     {
                         return Err(ToolError::InvalidParams(format!("wake : {reason}")));
                     }
@@ -3886,7 +3897,7 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_wake",
-            "description": "Programmer un réveil, lister ou annuler ses propres programmations. list accepte uniquement action et affiche vos programmations. target et cadence sont obligatoires pour schedule seulement. cancel attend action et schedule_id. Option probe avec schedule. Le maître Bridget exécute la sonde sans shell. Le programme, son dossier de travail et les fichiers ouverts localement doivent être accessibles depuis le maître. target désigne le destinataire du réveil. self est résolu par le démon. Agent ou fil : droits de projet et de membre vérifiés. Intervalle minimum de 60 secondes, libellé entier de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list. Aucune relance d'un agent hors ligne. Une remise différée ou inconnue ne prouve pas l'exécution.",
+            "description": "Programmer un réveil, lister ou annuler ses propres programmations. list accepte uniquement action. target et cadence sont obligatoires pour schedule. Préférer watch (surveillance mécanique native à 0 jeton : missions/graphes Bridget sur le maître et/ou stat lecture seule de fichiers/dossiers sur votre machine, avec double détente fallback_after_secs et détection d'inactivité stale_after_secs) à un réveil aveugle. Option probe : script sans shell exécuté sur le maître Bridget. Intervalle minimum de 60 secondes, libellé de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list.",
             "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true},
             "inputSchema": {"type":"object","properties":{
                 "action":{"enum":["schedule","list","cancel"]},
@@ -3900,17 +3911,30 @@ pub(crate) fn tools() -> Vec<Value> {
                     {"type":"object","properties":{"kind":{"const":"at"},"time":{"type":"string","pattern":"^([01][0-9]|2[0-3]):[0-5][0-9]$"},"weekdays":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7},"minItems":1,"maxItems":7,"uniqueItems":true}},"required":["kind","time","weekdays"],"additionalProperties":false}
                 ]},
                 "label":{"type":"string","maxLength":2048,"description":"Maximum 2048 octets UTF-8, sans troncature"},
-                "probe":{"type":"object","description":"Sonde exécutée sur le maître Bridget. Le déclencheur trigger_on décide du réveil (nonzero par défaut, change ou always). La sonde consomme zéro jeton tant qu'elle ne réveille pas la cible.","properties":{
-                    "argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Programme lancé sans shell sur le maître Bridget, suivi de ses arguments. Le programme et les chemins qu'il ouvre localement doivent être accessibles depuis le maître."},
-                    "cwd":{"type":"string","minLength":1,"maxLength":4096,"description":"Dossier de travail absolu, visible depuis le maître Bridget. Par défaut, la sonde hérite du dossier courant du démon."},
+                "probe":{"type":"object","description":"Sonde script exécutée sur le maître Bridget (0 jeton tant qu'elle ne réveille pas). Incompatible avec watch.","properties":{
+                    "argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Programme lancé sans shell sur le maître Bridget, suivi de ses arguments."},
+                    "cwd":{"type":"string","minLength":1,"maxLength":4096,"description":"Dossier de travail absolu, visible depuis le maître Bridget."},
                     "timeout_secs":{"type":"integer","minimum":1,"maximum":60,"default":15},
-                    "trigger_on":{"enum":["nonzero","change","always"],"default":"nonzero"}
+                    "trigger_on":{"enum":["nonzero","change","always"],"default":"nonzero"},
+                    "fallback_after_secs":{"type":"integer","minimum":300,"maximum":86400,"description":"Double détente : réveil de secours si aucun réveil depuis ce délai (s)."}
                 },"required":["argv"],"additionalProperties":false},
+                "watch":{"type":"object","description":"Surveillance mécanique native à 0 jeton (sans script ni shell, recommandée). Réveille immédiatement sur résultat, échec, attente validation ou inactivité dépassée ; reste muette tant que le travail progresse. Double détente optionnelle via fallback_after_secs.","properties":{
+                    "missions":{"type":"boolean","default":false,"description":"Surveiller toutes vos missions et graphes Bridget actifs."},
+                    "task_ids":{"type":"array","maxItems":32,"items":{"type":"string","minLength":36,"maxLength":36},"description":"UUID de tâches précises à surveiller."},
+                    "graph_ids":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":128},"description":"Identifiants de graphes précis à surveiller."},
+                    "paths":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Chemins absolus (fichiers/dossiers) observés en lecture seule (stat/mtime/taille) sur host (défaut : votre machine)."},
+                    "host":{"type":"string","minLength":1,"maxLength":128,"description":"Machine où lire paths (défaut : votre machine d'origine, ex. monordinateur)."},
+                    "stale_after_secs":{"type":"integer","minimum":60,"maximum":86400,"default":600,"description":"Durée maximale (s) sans progression mission ni changement fichier avant réveil pour inactivité."},
+                    "fallback_after_secs":{"type":"integer","minimum":300,"maximum":86400,"description":"Double détente : réveil de secours périodique si aucun réveil depuis ce délai (s), même si tout progresse."},
+                    "wake_on_path_change":{"type":"boolean","default":false,"description":"false (défaut) : un fichier qui bouge prouve le progrès (0 jeton). true : réveille dès qu'un chemin change (marqueur/jalon)."},
+                    "auto_cancel_when_idle":{"type":"boolean","default":false,"description":"Annule automatiquement ce réveil à 0 jeton une fois toutes les missions/graphes clos et acquittés."},
+                    "auto_recover_technical":{"type":"boolean","default":false,"description":"Tolère les attentes quota automatiques sans fausse alerte d'inactivité et qualifie les pannes techniques avant démarrage."}
+                },"additionalProperties":false},
                 "schedule_id":{"type":"string","minLength":36,"maxLength":36}
             },"required":["action"],"additionalProperties":false,"oneOf":[
                 {"properties":{"action":{"const":"schedule"}},"required":["target","cadence"],"not":{"required":["schedule_id"]}},
-                {"properties":{"action":{"const":"list"}},"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]},{"required":["probe"]},{"required":["schedule_id"]}]}},
-                {"properties":{"action":{"const":"cancel"}},"required":["schedule_id"],"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]},{"required":["probe"]}]}}
+                {"properties":{"action":{"const":"list"}},"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]},{"required":["probe"]},{"required":["watch"]},{"required":["schedule_id"]}]}},
+                {"properties":{"action":{"const":"cancel"}},"required":["schedule_id"],"not":{"anyOf":[{"required":["target"]},{"required":["cadence"]},{"required":["label"]},{"required":["probe"]},{"required":["watch"]}]}}
             ]}
         }),
         json!({

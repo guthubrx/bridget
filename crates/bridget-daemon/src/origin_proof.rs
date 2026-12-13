@@ -8,6 +8,92 @@ pub(crate) const MAX_ORIGIN_PROOFS: usize = 32;
 /// L'échéance de la requête couvre aussi l'attente ; aucune remise métier.
 pub(crate) const MAX_ORIGIN_PROJECT_PREPARATIONS: usize = 16;
 
+pub(crate) fn validate_watched_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty()
+        || path.len() > 1024
+        || !path.starts_with('/')
+        || path.contains('\0')
+        || path.chars().any(bridget_core::is_disallowed_control)
+    {
+        return Err("invalid_watch_path");
+    }
+    if std::path::Path::new(path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("invalid_watch_path");
+    }
+    Ok(())
+}
+
+fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
+}
+
+/// Lecture bornée des métadonnées fichiers/dossiers (aucun shell, aucun contenu lu).
+/// Max 16 chemins, 1 niveau de dossier plafonné à 256 entrées.
+pub(crate) fn stat_watched_paths(paths: &[String]) -> Result<Vec<WatchedPathStat>, WorkerRefusal> {
+    if paths.is_empty() || paths.len() > MAX_WAKE_WATCH_PATHS {
+        return Err(WorkerRefusal::InvalidEnvelope);
+    }
+    let mut entries = Vec::with_capacity(paths.len());
+    for raw in paths {
+        if validate_watched_path(raw).is_err() {
+            return Err(WorkerRefusal::InvalidEnvelope);
+        }
+        let path = std::path::Path::new(raw);
+        let Ok(meta) = std::fs::metadata(path) else {
+            entries.push(WatchedPathStat {
+                path: raw.clone(),
+                exists: false,
+                is_dir: false,
+                entry_count: 0,
+                total_bytes: 0,
+                max_mtime_secs: 0,
+            });
+            continue;
+        };
+        if meta.is_dir() {
+            let mut max_mtime = mtime_secs(&meta);
+            let mut total_bytes: u64 = 0;
+            let mut count: u32 = 0;
+            if let Ok(read_dir) = std::fs::read_dir(path) {
+                for item in read_dir.take(256).flatten() {
+                    count = count.saturating_add(1);
+                    if let Ok(child_meta) = item.metadata() {
+                        max_mtime = max_mtime.max(mtime_secs(&child_meta));
+                        if child_meta.is_file() {
+                            total_bytes = total_bytes.saturating_add(child_meta.len());
+                        }
+                    }
+                }
+            }
+            entries.push(WatchedPathStat {
+                path: raw.clone(),
+                exists: true,
+                is_dir: true,
+                entry_count: count,
+                total_bytes,
+                max_mtime_secs: max_mtime,
+            });
+        } else {
+            entries.push(WatchedPathStat {
+                path: raw.clone(),
+                exists: true,
+                is_dir: false,
+                entry_count: 1,
+                total_bytes: meta.len(),
+                max_mtime_secs: mtime_secs(&meta),
+            });
+        }
+    }
+    Ok(entries)
+}
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -156,6 +242,10 @@ fn execute_with_context(
                     worktree.as_deref(),
                 );
                 OriginProofResult::CommunicationProject { project }
+            }
+            OriginProofOperation::StatPaths { paths } => {
+                let entries = stat_watched_paths(paths)?;
+                OriginProofResult::PathsStatted { entries }
             }
             OriginProofOperation::Attest {
                 expected_thread,
