@@ -18,9 +18,13 @@ fn wake158B_groupe1_domaine_ferme_et_bornes() {
         occurrence: None,
         cancelled_at: None,
         probe: None,
+        watch: None,
         last_probe_digest: None,
         last_probe_exit: None,
         last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: None,
+        last_path_digest: None,
         probe_suppressed_count: 0,
     };
     assert!(validate_schedule(&s).is_ok());
@@ -137,9 +141,13 @@ fn wake158B_groupe2_calendrier_trou_fold_tz_et_date() {
                 occurrence: None,
                 cancelled_at: None,
                 probe: None,
+                watch: None,
                 last_probe_digest: None,
                 last_probe_exit: None,
                 last_probe_at: None,
+                last_wake_at: None,
+                last_activity_at: None,
+                last_path_digest: None,
                 probe_suppressed_count: 0,
             };
             let first = calculate_cadence(&s, now).unwrap();
@@ -327,6 +335,7 @@ fn wake_probe_decision_and_backward_compat_deserialization() {
         cwd: None,
         timeout_secs: 10,
         trigger_on: WakeProbeTrigger::Nonzero,
+        fallback_after_secs: None,
     });
     assert!(validate_schedule(&with_shell).is_err());
 
@@ -336,6 +345,214 @@ fn wake_probe_decision_and_backward_compat_deserialization() {
         cwd: None,
         timeout_secs: 10,
         trigger_on: WakeProbeTrigger::Nonzero,
+        fallback_after_secs: Some(900),
     });
     assert!(validate_schedule(&valid_probe).is_ok());
+}
+
+#[test]
+fn spec607_watch_missions_double_detente_stale_autocancel_and_paths() {
+    let base_schedule = |watch: WakeWatchSpec| WakeSchedule {
+        schedule_id: uuid::Uuid::new_v4().to_string(),
+        owner: "0caf843a-96fa-49b3-9bac-d4af07097d19".into(),
+        owner_project: None,
+        owner_native: None,
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Interval { seconds: 120 },
+        label: "suivi test 607".into(),
+        anchor_at: 1_000,
+        next_at: 1_120,
+        timezone: "UTC:0".into(),
+        next_calendar_date: None,
+        previous_calendar_date: None,
+        occurrence: None,
+        cancelled_at: None,
+        probe: None,
+        watch: Some(watch),
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: Some(1_000),
+        last_path_digest: None,
+        probe_suppressed_count: 0,
+    };
+
+    // Validation : watch vide refuse ; watch + probe ensemble refuse ; path avec '..' refuse.
+    assert!(validate_wake_watch(&WakeWatchSpec::default()).is_err());
+    let mut bad_path = WakeWatchSpec::default();
+    bad_path.paths = vec!["/tmp/../etc/passwd".into()];
+    assert!(validate_wake_watch(&bad_path).is_err());
+
+    let watch = WakeWatchSpec {
+        missions: true,
+        paths: vec!["/tmp/rendu".into()],
+        stale_after_secs: Some(300),
+        fallback_after_secs: Some(900),
+        wake_on_path_change: false,
+        auto_cancel_when_idle: true,
+        auto_recover_technical: true,
+        ..Default::default()
+    };
+    let mut sched = base_schedule(watch.clone());
+    assert!(validate_schedule(&sched).is_ok());
+
+    let running_task = WatchedTaskSummary {
+        task_id: "11111111-1111-4111-8111-111111111111".into(),
+        state: "working".into(),
+        updated_at: 1_100,
+        started_at: Some(1_010),
+        acknowledged: false,
+        waiting_input: false,
+        quota_hold: false,
+        restart_resumes: 0,
+        error: None,
+        request_id: "req-1".into(),
+    };
+    let path_v1 = Ok(vec![WatchedPathStat {
+        path: "/tmp/rendu".into(),
+        exists: true,
+        is_dir: true,
+        entry_count: 3,
+        total_bytes: 1024,
+        max_mtime_secs: 1_110,
+    }]);
+
+    // 1) Travail actif en cours : silence a 0 jeton.
+    let d1 = evaluate_wake_watch(
+        &sched,
+        &watch,
+        std::slice::from_ref(&running_task),
+        &[],
+        Some(&path_v1),
+        Some("monordinateur"),
+        1_120,
+    );
+    match d1 {
+        WatchDecision::Suppress {
+            digest,
+            path_digest,
+            activity_at,
+        } => {
+            sched.last_probe_digest = Some(digest);
+            sched.last_path_digest = path_digest;
+            sched.last_activity_at = Some(activity_at);
+            sched.last_probe_at = Some(1_120);
+            sched.probe_suppressed_count += 1;
+        }
+        other => panic!("Suppress attendu, recu {other:?}"),
+    }
+
+    // 2) Fichier modifie dans Edition-13/ (wake_on_path_change=false) : prouve le progres, 0 jeton !
+    let path_v2 = Ok(vec![WatchedPathStat {
+        path: "/tmp/rendu".into(),
+        exists: true,
+        is_dir: true,
+        entry_count: 4,
+        total_bytes: 4096,
+        max_mtime_secs: 1_400,
+    }]);
+    let d2 = evaluate_wake_watch(
+        &sched,
+        &watch,
+        std::slice::from_ref(&running_task),
+        &[],
+        Some(&path_v2),
+        Some("monordinateur"),
+        1_420,
+    );
+    match d2 {
+        WatchDecision::Suppress {
+            digest,
+            path_digest,
+            activity_at,
+        } => {
+            assert!(activity_at >= 1_400);
+            sched.last_probe_digest = Some(digest);
+            sched.last_path_digest = path_digest;
+            sched.last_activity_at = Some(activity_at);
+            sched.probe_suppressed_count += 1;
+        }
+        other => panic!("Suppress attendu pendant progres fichier, recu {other:?}"),
+    }
+
+    // 3) Inactivite depassee (>= 300s sans nouveau mouvement) : reveil immediat !
+    let d_stale = evaluate_wake_watch(
+        &sched,
+        &watch,
+        std::slice::from_ref(&running_task),
+        &[],
+        Some(&path_v2),
+        Some("monordinateur"),
+        1_750,
+    );
+    assert!(
+        matches!(d_stale, WatchDecision::Wake { ref trigger_reason, .. } if trigger_reason.contains("inactivité dépassée")),
+        "Wake inactivite attendu, recu {d_stale:?}"
+    );
+
+    // 4) Double detente : si l'activite reste fraiche mais fallback_after_secs (900s) est atteint -> reveil de secours.
+    let mut fresh_task = running_task.clone();
+    fresh_task.updated_at = 1_900;
+    let d_fallback = evaluate_wake_watch(
+        &sched,
+        &watch,
+        std::slice::from_ref(&fresh_task),
+        &[],
+        Some(&path_v2),
+        Some("monordinateur"),
+        1_910,
+    );
+    assert!(
+        matches!(d_fallback, WatchDecision::Wake { ref trigger_reason, .. } if trigger_reason.contains("réveil de secours")),
+        "Wake secours attendu, recu {d_fallback:?}"
+    );
+
+    // 5) Resultat disponible non acquitte : reveil immediat.
+    let mut done_task = running_task.clone();
+    done_task.state = "result_available".into();
+    done_task.updated_at = 1_450;
+    let d_done = evaluate_wake_watch(
+        &sched,
+        &watch,
+        std::slice::from_ref(&done_task),
+        &[],
+        Some(&path_v2),
+        Some("monordinateur"),
+        1_460,
+    );
+    assert!(
+        matches!(d_done, WatchDecision::Wake { ref trigger_reason, .. } if trigger_reason.contains("résultat disponible")),
+        "Wake resultat attendu, recu {d_done:?}"
+    );
+
+    // 6) Toutes les missions closes et acquittees + auto_cancel_when_idle=true -> AutoCancel a 0 jeton.
+    done_task.acknowledged = true;
+    let d_cancel = evaluate_wake_watch(
+        &sched,
+        &watch,
+        std::slice::from_ref(&done_task),
+        &[],
+        None,
+        None,
+        1_480,
+    );
+    assert!(matches!(d_cancel, WatchDecision::AutoCancel { .. }));
+
+    // 7) Stat chemins reels sans shell.
+    let tmp_dir = std::env::temp_dir().join(format!("bridget-stat607-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let f1 = tmp_dir.join("clip.mp4");
+    std::fs::write(&f1, b"hello-video").unwrap();
+    let stats = crate::origin_proof::stat_watched_paths(&[
+        tmp_dir.to_string_lossy().into_owned(),
+        f1.to_string_lossy().into_owned(),
+        tmp_dir.join("absent.txt").to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    assert_eq!(stats.len(), 3);
+    assert!(stats[0].exists && stats[0].is_dir && stats[0].entry_count == 1 && stats[0].total_bytes == 11);
+    assert!(stats[1].exists && !stats[1].is_dir && stats[1].total_bytes == 11);
+    assert!(!stats[2].exists);
+    std::fs::remove_dir_all(tmp_dir).unwrap();
 }

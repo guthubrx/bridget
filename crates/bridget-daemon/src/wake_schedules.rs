@@ -1,6 +1,9 @@
 //! Domaine des réveils : occurrence figée et calendrier civil borné.
 use bridget_transport::protocol::{
-    CommunicationProject, WakeCadence, WakeProbeSpec, WakeProbeTrigger, WakeTarget,
+    CommunicationProject, DEFAULT_WAKE_WATCH_STALE_SECS, MAX_WAKE_FALLBACK_SECS,
+    MAX_WAKE_WATCH_IDS, MAX_WAKE_WATCH_PATHS, MAX_WAKE_WATCH_STALE_SECS, MIN_WAKE_FALLBACK_SECS,
+    MIN_WAKE_WATCH_STALE_SECS, WakeCadence, WakeProbeSpec, WakeProbeTrigger, WakeTarget,
+    WakeWatchSpec, WatchedPathStat,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -109,13 +112,433 @@ pub(crate) struct WakeSchedule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<WakeProbeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<WakeWatchSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_probe_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_probe_exit: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_probe_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_wake_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_path_digest: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub probe_suppressed_count: u64,
+}
+
+/// Indique si le réveil de secours (double détente) est arrivé à échéance.
+pub(crate) fn fallback_wake_due(
+    fallback_after_secs: Option<u64>,
+    anchor_at: i64,
+    last_wake_at: Option<i64>,
+    now: i64,
+) -> bool {
+    let Some(limit) = fallback_after_secs else {
+        return false;
+    };
+    let since = last_wake_at.unwrap_or(anchor_at);
+    now.saturating_sub(since) >= limit.min(i64::MAX as u64) as i64
+}
+
+pub(crate) fn validate_wake_watch(watch: &WakeWatchSpec) -> Result<(), String> {
+    let has_signal = watch.missions
+        || !watch.task_ids.is_empty()
+        || !watch.graph_ids.is_empty()
+        || !watch.paths.is_empty();
+    if !has_signal {
+        return Err(
+            "watch doit surveiller au moins une source : missions=true, task_ids, graph_ids ou paths."
+                .into(),
+        );
+    }
+    if watch.task_ids.len() > MAX_WAKE_WATCH_IDS {
+        return Err(format!(
+            "watch.task_ids limité à {MAX_WAKE_WATCH_IDS} tâches."
+        ));
+    }
+    for tid in &watch.task_ids {
+        if crate::threads::canonical_uuid(tid).as_deref() != Some(tid.as_str()) {
+            return Err(format!("watch.task_ids contient un UUID invalide : {tid}"));
+        }
+    }
+    if watch.graph_ids.len() > MAX_WAKE_WATCH_IDS {
+        return Err(format!(
+            "watch.graph_ids limité à {MAX_WAKE_WATCH_IDS} graphes."
+        ));
+    }
+    for gid in &watch.graph_ids {
+        if gid.is_empty()
+            || gid.len() > 128
+            || gid.chars().any(bridget_core::is_disallowed_control)
+        {
+            return Err(format!("watch.graph_ids invalide : {gid}"));
+        }
+    }
+    if watch.paths.len() > MAX_WAKE_WATCH_PATHS {
+        return Err(format!(
+            "watch.paths limité à {MAX_WAKE_WATCH_PATHS} chemins."
+        ));
+    }
+    for p in &watch.paths {
+        if crate::origin_proof::validate_watched_path(p).is_err() {
+            return Err(format!(
+                "watch.paths doit contenir uniquement des chemins absolus valides sans '..' : {p}"
+            ));
+        }
+    }
+    if let Some(host) = watch.host.as_deref() {
+        let trimmed = host.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed.chars().any(bridget_core::is_disallowed_control)
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err("watch.host invalide.".into());
+        }
+    }
+    if let Some(stale) = watch.stale_after_secs
+        && !(MIN_WAKE_WATCH_STALE_SECS..=MAX_WAKE_WATCH_STALE_SECS).contains(&stale)
+    {
+        return Err(format!(
+            "watch.stale_after_secs doit être compris entre {MIN_WAKE_WATCH_STALE_SECS} et {MAX_WAKE_WATCH_STALE_SECS} secondes."
+        ));
+    }
+    if let Some(fallback) = watch.fallback_after_secs
+        && !(MIN_WAKE_FALLBACK_SECS..=MAX_WAKE_FALLBACK_SECS).contains(&fallback)
+    {
+        return Err(format!(
+            "watch.fallback_after_secs doit être compris entre {MIN_WAKE_FALLBACK_SECS} et {MAX_WAKE_FALLBACK_SECS} secondes."
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WatchedTaskSummary {
+    pub task_id: String,
+    pub state: String,
+    pub updated_at: i64,
+    pub started_at: Option<i64>,
+    pub acknowledged: bool,
+    pub waiting_input: bool,
+    pub quota_hold: bool,
+    pub restart_resumes: u8,
+    pub error: Option<String>,
+    pub request_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WatchedGraphSummary {
+    pub graph_id: String,
+    pub state: String,
+    pub updated_at: i64,
+    pub notice_sent: bool,
+    pub running_steps: usize,
+    pub done_steps: usize,
+    pub failed_steps: usize,
+    pub total_steps: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WatchDecision {
+    Suppress {
+        digest: String,
+        path_digest: Option<String>,
+        activity_at: i64,
+    },
+    AutoCancel {
+        reason: String,
+    },
+    Wake {
+        trigger_reason: String,
+        summary: String,
+        digest: String,
+        path_digest: Option<String>,
+        activity_at: i64,
+    },
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn is_pre_start_technical_error(error: Option<&str>) -> bool {
+    let Some(err) = error else {
+        return false;
+    };
+    err.starts_with("remote_start_failed:remote_start:WorkerUnavailable")
+        || err.starts_with("remote_start_failed:remote_start:StaleConnection")
+        || err.starts_with("remote_start_failed:remote_prepare:")
+        || err == "remote_start_failed:start_recovery_reservation_expired"
+}
+
+/// Évalue mécaniquement (0 jeton LLM) l'état des missions, graphes et fichiers surveillés.
+pub(crate) fn evaluate_wake_watch(
+    schedule: &WakeSchedule,
+    watch: &WakeWatchSpec,
+    tasks: &[WatchedTaskSummary],
+    graphs: &[WatchedGraphSummary],
+    paths: Option<&Result<Vec<WatchedPathStat>, String>>,
+    path_host: Option<&str>,
+    now: i64,
+) -> WatchDecision {
+    let mut mission_canon = String::new();
+    let mut active_tasks = 0usize;
+    let mut quota_held_tasks = 0usize;
+    let mut urgent_reasons: Vec<String> = Vec::new();
+    let mut summary_lines: Vec<String> = Vec::new();
+
+    let mut sorted_tasks = tasks.to_vec();
+    sorted_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    let mut latest_activity = schedule.last_activity_at.unwrap_or(schedule.anchor_at);
+
+    for t in &sorted_tasks {
+        latest_activity = latest_activity.max(t.updated_at.min(now));
+        let err_str = t.error.as_deref().unwrap_or("");
+        mission_canon.push_str(&format!(
+            "T:{}:{}:{}:{}:{}:{};",
+            t.task_id, t.state, t.acknowledged, t.waiting_input, t.quota_hold, err_str
+        ));
+        let short_id = &t.task_id[..t.task_id.len().min(8)];
+        let is_terminal = matches!(t.state.as_str(), "result_available" | "failed" | "cancelled");
+        if !is_terminal {
+            active_tasks += 1;
+            if t.quota_hold {
+                quota_held_tasks += 1;
+            }
+            if t.waiting_input {
+                urgent_reasons.push(format!("mission {short_id} en attente de validation/réponse"));
+            }
+            summary_lines.push(format!(
+                "- mission {short_id} : {} (maj il y a {} s{})",
+                t.state,
+                now.saturating_sub(t.updated_at).max(0),
+                if t.quota_hold { ", attente quota" } else { "" }
+            ));
+        } else {
+            if t.state == "result_available" && !t.acknowledged {
+                urgent_reasons.push(format!("résultat disponible sur {short_id} (non acquitté)"));
+            } else if t.state == "failed" && !t.acknowledged {
+                if watch.auto_recover_technical
+                    && t.started_at.is_none()
+                    && t.restart_resumes == 0
+                    && is_pre_start_technical_error(t.error.as_deref())
+                {
+                    urgent_reasons.push(format!(
+                        "panne technique avant démarrage sur {short_id} ({err_str}, rejeu sûr possible avec request_id={})",
+                        t.request_id
+                    ));
+                } else {
+                    urgent_reasons.push(format!("échec mission {short_id} ({err_str})"));
+                }
+            }
+            summary_lines.push(format!(
+                "- mission {short_id} : {}{}{}",
+                t.state,
+                if t.acknowledged { " (acquittée)" } else { "" },
+                if err_str.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{err_str}]")
+                }
+            ));
+        }
+    }
+
+    let mut sorted_graphs = graphs.to_vec();
+    sorted_graphs.sort_by(|a, b| a.graph_id.cmp(&b.graph_id));
+    let mut active_graphs = 0usize;
+    for g in &sorted_graphs {
+        latest_activity = latest_activity.max(g.updated_at.min(now));
+        mission_canon.push_str(&format!(
+            "G:{}:{}:{}/{}/{}:{};",
+            g.graph_id, g.state, g.done_steps, g.failed_steps, g.total_steps, g.notice_sent
+        ));
+        let short_id = &g.graph_id[..g.graph_id.len().min(14)];
+        if g.state == "running" {
+            active_graphs += 1;
+        } else if !g.notice_sent {
+            urgent_reasons.push(format!("graphe {short_id} terminé ({})", g.state));
+        }
+        summary_lines.push(format!(
+            "- graphe {short_id} : {} ({}/{} étapes terminées, {} en cours, {} en échec)",
+            g.state, g.done_steps, g.total_steps, g.running_steps, g.failed_steps
+        ));
+    }
+
+    let (path_digest, path_error, path_changed) = match paths {
+        None => (None, None, false),
+        Some(Ok(entries)) => {
+            let mut pcanon = String::new();
+            for e in entries {
+                pcanon.push_str(&format!(
+                    "P:{}:{}:{}:{}:{}:{};",
+                    e.path, e.exists, e.is_dir, e.entry_count, e.total_bytes, e.max_mtime_secs
+                ));
+                if e.exists && e.max_mtime_secs > 0 {
+                    latest_activity = latest_activity.max(e.max_mtime_secs.min(now));
+                }
+                summary_lines.push(format!(
+                    "- chemin {} ({}) : {}",
+                    e.path,
+                    path_host.unwrap_or("local"),
+                    if e.exists {
+                        format!(
+                            "{} entrée(s), {} octets, maj il y a {} s",
+                            e.entry_count,
+                            e.total_bytes,
+                            now.saturating_sub(e.max_mtime_secs).max(0)
+                        )
+                    } else {
+                        "absent".into()
+                    }
+                ));
+            }
+            let pd = sha256_hex(&pcanon);
+            let changed = schedule
+                .last_path_digest
+                .as_deref()
+                .is_some_and(|prev| prev != pd);
+            if changed {
+                latest_activity = latest_activity.max(now);
+            }
+            (Some(pd), None, changed)
+        }
+        Some(Err(err)) => {
+            let pd = sha256_hex(&format!("ERR:{err}"));
+            let changed = schedule.last_path_digest.as_deref() != Some(pd.as_str());
+            summary_lines.push(format!(
+                "- sonde fichiers ({}) indisponible : {err}",
+                path_host.unwrap_or("local")
+            ));
+            (Some(pd), Some((err.clone(), changed)), false)
+        }
+    };
+
+    let full_digest = sha256_hex(&format!(
+        "{mission_canon}|{}",
+        path_digest.as_deref().unwrap_or("")
+    ));
+    let state_changed = schedule
+        .last_probe_digest
+        .as_deref()
+        .is_some_and(|prev| prev != full_digest);
+    if state_changed {
+        latest_activity = latest_activity.max(now);
+    }
+
+    let watches_missions =
+        watch.missions || !watch.task_ids.is_empty() || !watch.graph_ids.is_empty();
+    let stale_limit = watch
+        .stale_after_secs
+        .unwrap_or(DEFAULT_WAKE_WATCH_STALE_SECS) as i64;
+    let since_last_wake = now.saturating_sub(schedule.last_wake_at.unwrap_or(schedule.anchor_at));
+
+    // 1) Événement immédiat sur missions/graphes (nouveau changement ou résultat/échec non acquitté
+    //    sans spammer deux fois sur le même état figé avant le délai de secours/inactivité).
+    if !urgent_reasons.is_empty()
+        && (schedule.last_probe_digest.is_none() || state_changed || since_last_wake >= stale_limit)
+    {
+        return WatchDecision::Wake {
+            trigger_reason: urgent_reasons.join(" ; "),
+            summary: summary_lines.join("\n"),
+            digest: full_digest,
+            path_digest,
+            activity_at: latest_activity,
+        };
+    }
+
+    // 2) Changement de fichier/dossier quand l'agent a explicitement demandé `wake_on_path_change`.
+    if watch.wake_on_path_change && path_changed {
+        return WatchDecision::Wake {
+            trigger_reason: "modification détectée sur un chemin surveillé".into(),
+            summary: summary_lines.join("\n"),
+            digest: full_digest,
+            path_digest,
+            activity_at: latest_activity,
+        };
+    }
+
+    // 3) Erreur sonde fichiers sur machine distante (réveil au passage OK -> erreur).
+    if let Some((err, true)) = path_error {
+        return WatchDecision::Wake {
+            trigger_reason: format!(
+                "sonde fichiers indisponible sur {} ({err})",
+                path_host.unwrap_or("local")
+            ),
+            summary: summary_lines.join("\n"),
+            digest: full_digest,
+            path_digest,
+            activity_at: latest_activity,
+        };
+    }
+
+    // 4) Auto-annulation à 0 jeton quand toutes les missions/graphes surveillés sont clos.
+    if watch.auto_cancel_when_idle
+        && watches_missions
+        && active_tasks == 0
+        && active_graphs == 0
+        && urgent_reasons.is_empty()
+        && (!sorted_tasks.is_empty() || !sorted_graphs.is_empty() || schedule.last_probe_at.is_some())
+    {
+        return WatchDecision::AutoCancel {
+            reason: "toutes les missions et graphes surveillés sont terminés et acquittés".into(),
+        };
+    }
+
+    // 5) Inactivité anormale dépassée (`stale_after_secs`).
+    let has_running_work = active_tasks > 0 || active_graphs > 0 || !watch.paths.is_empty();
+    let all_in_quota_hold =
+        watch.auto_recover_technical && active_tasks > 0 && active_tasks == quota_held_tasks && active_graphs == 0;
+    let idle_secs = now.saturating_sub(latest_activity);
+    if has_running_work
+        && !all_in_quota_hold
+        && idle_secs >= stale_limit
+        && since_last_wake >= stale_limit
+    {
+        return WatchDecision::Wake {
+            trigger_reason: format!(
+                "inactivité dépassée ({} s sans mouvement ; seuil {} s)",
+                idle_secs, stale_limit
+            ),
+            summary: summary_lines.join("\n"),
+            digest: full_digest,
+            path_digest,
+            activity_at: latest_activity,
+        };
+    }
+
+    // 6) Double détente : réveil de secours périodique si aucun réveil depuis `fallback_after_secs`.
+    if fallback_wake_due(
+        watch.fallback_after_secs,
+        schedule.anchor_at,
+        schedule.last_wake_at,
+        now,
+    ) {
+        return WatchDecision::Wake {
+            trigger_reason: format!(
+                "réveil de secours (double détente après {} contrôle(s) muet(s) à 0 jeton)",
+                schedule.probe_suppressed_count
+            ),
+            summary: summary_lines.join("\n"),
+            digest: full_digest,
+            path_digest,
+            activity_at: latest_activity,
+        };
+    }
+
+    WatchDecision::Suppress {
+        digest: full_digest,
+        path_digest,
+        activity_at: latest_activity,
+    }
 }
 
 /// Décide si une sonde déterministe doit réveiller l'agent cible (ou rester muette à 0 jeton).
@@ -153,8 +576,16 @@ pub(crate) fn validate_schedule(schedule: &WakeSchedule) -> Result<(), &'static 
     {
         return Err("invalid_request");
     }
+    if schedule.probe.is_some() && schedule.watch.is_some() {
+        return Err("invalid_request");
+    }
     if let Some(probe) = schedule.probe.as_ref()
         && crate::deterministic_gate::validate_wake_probe(probe).is_err()
+    {
+        return Err("invalid_request");
+    }
+    if let Some(watch) = schedule.watch.as_ref()
+        && validate_wake_watch(watch).is_err()
     {
         return Err("invalid_request");
     }

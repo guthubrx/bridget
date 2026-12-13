@@ -3644,6 +3644,22 @@ pub enum OriginProofOperation {
         #[serde(default, skip_serializing_if = "worker_is_false")]
         return_context: bool,
     },
+    /// Lecture métadonnées (stat / mtime / taille / nb entrées) de chemins absolus, sans shell.
+    StatPaths {
+        paths: Vec<String>,
+    },
+}
+
+/// Empreinte lecture seule d'un fichier ou dossier surveillé par une sonde `watch.paths`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchedPathStat {
+    pub path: String,
+    pub exists: bool,
+    pub is_dir: bool,
+    pub entry_count: u32,
+    pub total_bytes: u64,
+    pub max_mtime_secs: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3677,6 +3693,9 @@ pub enum OriginProofResult {
         preparation_error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PreparedOriginProject>,
+    },
+    PathsStatted {
+        entries: Vec<WatchedPathStat>,
     },
     Rejected {
         reason: WorkerRefusal,
@@ -3801,6 +3820,17 @@ impl OriginProofRequest {
                 }
                 Ok(())
             }
+            OriginProofOperation::StatPaths { paths } => {
+                require(
+                    !paths.is_empty()
+                        && paths.len() <= MAX_WAKE_WATCH_PATHS
+                        && paths
+                            .iter()
+                            .all(|p| worker_absolute_path(p) && p.len() <= 1024),
+                    "paths",
+                )?;
+                Ok(())
+            }
         }
     }
 }
@@ -3869,6 +3899,12 @@ impl OriginProofResponse {
                 }
                 Ok(())
             }
+            OriginProofResult::PathsStatted { entries } => worker_require(
+                entries.len() <= MAX_WAKE_WATCH_PATHS
+                    && entries
+                        .iter()
+                        .all(|e| worker_absolute_path(&e.path) && e.path.len() <= 1024),
+            ),
             OriginProofResult::Rejected { .. } => Ok(()),
         }
     }
@@ -5562,9 +5598,20 @@ pub enum WakeProbeTrigger {
 
 pub const DEFAULT_WAKE_PROBE_TIMEOUT_SECS: u64 = 15;
 pub const MAX_WAKE_PROBE_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_WAKE_WATCH_STALE_SECS: u64 = 600;
+pub const MIN_WAKE_WATCH_STALE_SECS: u64 = 60;
+pub const MAX_WAKE_WATCH_STALE_SECS: u64 = 86_400;
+pub const MIN_WAKE_FALLBACK_SECS: u64 = 300;
+pub const MAX_WAKE_FALLBACK_SECS: u64 = 86_400;
+pub const MAX_WAKE_WATCH_IDS: usize = 32;
+pub const MAX_WAKE_WATCH_PATHS: usize = 16;
 
 fn default_wake_probe_timeout_secs() -> u64 {
     DEFAULT_WAKE_PROBE_TIMEOUT_SECS
+}
+
+fn wake_is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Sonde déterministe sans shell exécutée par le daemon avant tout réveil LLM.
@@ -5578,6 +5625,46 @@ pub struct WakeProbeSpec {
     pub timeout_secs: u64,
     #[serde(default)]
     pub trigger_on: WakeProbeTrigger,
+    /// Double détente : délai maximal (s) sans réveil avant un réveil de secours (300..=86400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_after_secs: Option<u64>,
+}
+
+/// Surveillance mécanique native à 0 jeton côté Bridget (missions/graphes SQLite + stat fichiers worker).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct WakeWatchSpec {
+    /// Surveiller les missions et graphes actifs du propriétaire sur le maître Bridget.
+    #[serde(default, skip_serializing_if = "wake_is_false")]
+    pub missions: bool,
+    /// Identifiants de tâches Bridget précis à surveiller (optionnel, max 32).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<String>,
+    /// Identifiants de graphes Bridget précis à surveiller (optionnel, max 32).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graph_ids: Vec<String>,
+    /// Chemins absolus (fichiers ou dossiers) à surveiller en lecture seule (stat/mtime/taille), sans shell (max 16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Machine cible pour `paths` (défaut : hôte d'origine du propriétaire, ex. monordinateur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Seuil d'inactivité (s) sans progression mission/fichier avant réveil pour blocage suspect (défaut 600 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after_secs: Option<u64>,
+    /// Double détente : délai maximal (s) sans réveil avant un point de secours (300..=86400). Omis = pas de réveil de secours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_after_secs: Option<u64>,
+    /// Si true, réveille dès qu'un fichier/dossier dans `paths` change (marqueur/jalon).
+    /// Si false (défaut), les changements de fichiers prouvent que le travail progresse à 0 jeton.
+    #[serde(default, skip_serializing_if = "wake_is_false")]
+    pub wake_on_path_change: bool,
+    /// Annule automatiquement cette programmation à 0 jeton une fois toutes les missions/graphes clos et acquittés.
+    #[serde(default, skip_serializing_if = "wake_is_false")]
+    pub auto_cancel_when_idle: bool,
+    /// Qualifie et tolère les attentes quota automatiques ; distingue les pannes techniques avant effet de bord des échecs métier.
+    #[serde(default, skip_serializing_if = "wake_is_false")]
+    pub auto_recover_technical: bool,
 }
 
 /// Actions fermées : la connexion, jamais un booléen client, donne l'autorité.
@@ -5595,6 +5682,8 @@ pub enum WakeAction {
         label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         probe: Option<WakeProbeSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watch: Option<WakeWatchSpec>,
     },
     List {},
     Cancel {

@@ -753,6 +753,17 @@ pub fn validate_wake_probe(probe: &WakeProbeSpec) -> Result<(), String> {
             return Err("probe.cwd doit être un chemin absolu valide (<= 4096 octets).".into());
         }
     }
+    if let Some(fallback) = probe.fallback_after_secs
+        && !(bridget_transport::protocol::MIN_WAKE_FALLBACK_SECS
+            ..=bridget_transport::protocol::MAX_WAKE_FALLBACK_SECS)
+            .contains(&fallback)
+    {
+        return Err(format!(
+            "probe.fallback_after_secs doit être compris entre {} et {} secondes.",
+            bridget_transport::protocol::MIN_WAKE_FALLBACK_SECS,
+            bridget_transport::protocol::MAX_WAKE_FALLBACK_SECS
+        ));
+    }
     Ok(())
 }
 
@@ -1179,6 +1190,7 @@ mod tests {
             cwd: None,
             timeout_secs: 5,
             trigger_on: WakeProbeTrigger::Nonzero,
+            fallback_after_secs: None,
         };
         assert!(validate_wake_probe(&shell_probe).is_err());
 
@@ -1187,6 +1199,7 @@ mod tests {
             cwd: None,
             timeout_secs: 10,
             trigger_on: WakeProbeTrigger::Change,
+            fallback_after_secs: None,
         };
         let first = execute_wake_probe(&ok_probe);
         let second = execute_wake_probe(&ok_probe);
@@ -1205,6 +1218,7 @@ mod tests {
             cwd: None,
             timeout_secs: 10,
             trigger_on: WakeProbeTrigger::Nonzero,
+            fallback_after_secs: None,
         };
         let failed = execute_wake_probe(&fail_probe);
         assert_eq!(failed.exit_code, Some(2));

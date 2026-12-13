@@ -453,6 +453,34 @@ pub(super) fn communication_project(
         _ => Err("origin_proof_unavailable".into()),
     }
 }
+
+/// Lecture bornée des métadonnées fichiers/dossiers sur le maître ou un worker connecté.
+/// Utilisée par `bridget_wake` (`watch.paths`) à 0 jeton, sans shell.
+pub(super) fn stat_paths(
+    state: &Arc<Mutex<DaemonState>>,
+    host: &str,
+    paths: Vec<String>,
+) -> Result<Vec<bridget_transport::protocol::WatchedPathStat>, String> {
+    let is_local = {
+        let st = state.lock().recover_poison();
+        host == st.host
+    };
+    if is_local {
+        return crate::origin_proof::stat_watched_paths(&paths)
+            .map_err(|_| "invalid_watch_path".into());
+    }
+    let result = exchange(
+        state,
+        host,
+        None,
+        OriginProofOperation::StatPaths { paths },
+        Duration::from_secs(10),
+    )?;
+    match result {
+        OriginProofResult::PathsStatted { entries } => Ok(entries),
+        _ => Err("origin_proof_unavailable".into()),
+    }
+}
 pub(super) fn receive(
     st: &mut DaemonState,
     connection: &str,
@@ -490,6 +518,53 @@ pub(super) fn receive(
     let _ = pending.reply.try_send(response.response);
     None
 }
+/// Autorité de reprise bornée après redémarrage à chaud de `bridget-core` :
+/// utilisée uniquement quand la session T3 a déjà été attestée avant bascule
+/// (`HotReloadGraceSession` fraîche) et que le worker d'origine est vivant pour
+/// exécuter `OriginProofOperation::Attest`. Reste strictement fail-closed sur
+/// identité, instance, hôte, projet et absence de liaison contradictoire.
+fn verify_hot_reload_grace_authority(
+    st: &DaemonState,
+    owner: &str,
+    instance: &str,
+    thread: &str,
+    host: &Option<String>,
+) -> Result<(), String> {
+    if crate::t3code::stable_uuid(thread) != owner
+        || crate::t3code::stable_uuid(&format!("instance:{thread}")) != instance
+    {
+        return Err("origin_binding_unavailable".into());
+    }
+    let Some(grace) = active_hot_reload_grace_session(st, owner) else {
+        return Err("origin_binding_unavailable".into());
+    };
+    if grace.instance_id != instance || grace.t3_thread_binding.as_deref() != Some(thread) {
+        return Err("origin_binding_unavailable".into());
+    }
+    if grace.communication_project.is_none()
+        || agent_communication_project(st, owner) != grace.communication_project
+    {
+        return Err("permission_attestation_unavailable".into());
+    }
+    let host_ok = match host {
+        Some(host_id) => {
+            grace.host.as_deref() == Some(host_id.as_str()) && worker_is_current(st, host_id)
+        }
+        None => grace.host.as_deref().is_none_or(|h| h == st.host),
+    };
+    if !host_ok {
+        return Err("origin_binding_unavailable".into());
+    }
+    if st
+        .t3_thread_bindings
+        .values()
+        .any(|bound| bound.as_deref() == Some(thread))
+    {
+        return Err("origin_binding_unavailable".into());
+    }
+    Ok(())
+}
+
 pub(super) fn reattest(
     connection: &str,
     proof: &bridget_transport::protocol::NativePermissionProof,
@@ -525,14 +600,18 @@ pub(super) fn reattest(
         {
             return Err("origin_worker_unavailable".into());
         }
-        human_authority_guard(&st, &thread, &agent_communication_project(&st, &owner)).map_err(
-            |err| match err {
-                bridget_transport::protocol::HumanThreadViewError::BindingUnavailable => {
-                    "origin_binding_unavailable"
-                }
-                _ => "permission_attestation_unavailable",
-            },
-        )?;
+        if primary_opt.is_some() {
+            human_authority_guard(&st, &thread, &agent_communication_project(&st, &owner)).map_err(
+                |err| match err {
+                    bridget_transport::protocol::HumanThreadViewError::BindingUnavailable => {
+                        "origin_binding_unavailable"
+                    }
+                    _ => "permission_attestation_unavailable",
+                },
+            )?;
+        } else {
+            verify_hot_reload_grace_authority(&st, &owner, &instance, &thread, &host)?;
+        }
         (owner, instance, primary_opt, thread, host)
     };
     let attested = match &binding.4 {
@@ -586,17 +665,25 @@ pub(super) fn reattest(
     {
         return Err("origin_binding_unavailable".into());
     }
-    if let Err(err) = human_authority_guard(
-        &st,
-        &binding.3,
-        &agent_communication_project(&st, &binding.0),
-    ) {
-        return Err(match err {
-            bridget_transport::protocol::HumanThreadViewError::BindingUnavailable => {
-                "origin_binding_unavailable".into()
-            }
-            _ => "permission_attestation_unavailable".into(),
-        });
+    let live_binding_present = st
+        .t3_thread_bindings
+        .values()
+        .any(|bound| bound.as_deref() == Some(binding.3.as_str()));
+    if binding.2.is_some() || live_binding_present {
+        if let Err(err) = human_authority_guard(
+            &st,
+            &binding.3,
+            &agent_communication_project(&st, &binding.0),
+        ) {
+            return Err(match err {
+                bridget_transport::protocol::HumanThreadViewError::BindingUnavailable => {
+                    "origin_binding_unavailable".into()
+                }
+                _ => "permission_attestation_unavailable".into(),
+            });
+        }
+    } else {
+        verify_hot_reload_grace_authority(&st, &binding.0, &binding.1, &binding.3, &binding.4)?;
     }
     Ok(attested)
 }

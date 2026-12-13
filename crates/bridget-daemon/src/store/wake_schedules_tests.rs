@@ -29,9 +29,13 @@ fn wake158B_groupe1_sql_limites_physiques_et_annulees() {
         occurrence: None,
         cancelled_at: None,
         probe: None,
+        watch: None,
         last_probe_digest: None,
         last_probe_exit: None,
         last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: None,
+        last_path_digest: None,
         probe_suppressed_count: 0,
     };
     for owner in 0..8 {
@@ -149,9 +153,13 @@ fn wake158B_groupe3_intervalle_gel_restart_et_frontieres() {
         occurrence: None,
         cancelled_at: None,
         probe: None,
+        watch: None,
         last_probe_digest: None,
         last_probe_exit: None,
         last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: None,
+        last_path_digest: None,
         probe_suppressed_count: 0,
     };
     store.create_wake_schedule(&s).unwrap();
