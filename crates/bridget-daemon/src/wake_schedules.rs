@@ -189,6 +189,12 @@ pub(crate) fn validate_wake_watch(watch: &WakeWatchSpec) -> Result<(), String> {
     }
     if let Some(host) = watch.host.as_deref() {
         let trimmed = host.trim();
+        if trimmed != host {
+            return Err(
+                "watch.host ne doit pas commencer ni finir par un espace (ex. \"monordinateur\")."
+                    .into(),
+            );
+        }
         if trimmed.is_empty()
             || trimmed.len() > 128
             || trimmed.chars().any(bridget_core::is_disallowed_control)
@@ -271,9 +277,9 @@ fn is_pre_start_technical_error(error: Option<&str>) -> bool {
     let Some(err) = error else {
         return false;
     };
-    err.starts_with("remote_start_failed:remote_start:WorkerUnavailable")
-        || err.starts_with("remote_start_failed:remote_start:StaleConnection")
-        || err.starts_with("remote_start_failed:remote_prepare:")
+    // WorkerUnavailable et StaleConnection sont exclus : le worker distant peut déjà
+    // exécuter la mission (issue inconnue), comme dans native_delegation.
+    err.starts_with("remote_start_failed:remote_prepare:")
         || err == "remote_start_failed:start_recovery_reservation_expired"
 }
 
@@ -335,12 +341,14 @@ pub(crate) fn evaluate_wake_watch(
                     && is_pre_start_technical_error(t.error.as_deref())
                 {
                     urgent_reasons.push(format!(
-                        "panne technique avant démarrage sur {short_id} ({err_str}, rejeu sûr possible avec request_id={})",
+                        "panne technique avant démarrage sur {short_id} ({err_str}) : aucune exécution n'a commencé ; si le travail reste utile, relancez-le par une nouvelle demande (nouvelle request_id, la clé {} rend ce même échec)",
                         t.request_id
                     ));
                 } else {
                     urgent_reasons.push(format!("échec mission {short_id} ({err_str})"));
                 }
+            } else if t.state == "cancelled" && !t.acknowledged {
+                urgent_reasons.push(format!("mission {short_id} annulée (non acquittée)"));
             }
             summary_lines.push(format!(
                 "- mission {short_id} : {}{}{}",
@@ -433,6 +441,15 @@ pub(crate) fn evaluate_wake_watch(
         .last_probe_digest
         .as_deref()
         .is_some_and(|prev| prev != full_digest);
+    // Changement des seules missions/graphes : le digest précédent recalculé avec
+    // l'ancien digest de chemins. Un changement de fichier seul ne relance pas
+    // l'alerte urgente (respect de `wake_on_path_change=false`).
+    let missions_changed = schedule.last_probe_digest.as_deref().is_some_and(|prev| {
+        prev != sha256_hex(&format!(
+            "{mission_canon}|{}",
+            schedule.last_path_digest.as_deref().unwrap_or("")
+        ))
+    });
     if state_changed {
         latest_activity = latest_activity.max(now);
     }
@@ -447,7 +464,9 @@ pub(crate) fn evaluate_wake_watch(
     // 1) Événement immédiat sur missions/graphes (nouveau changement ou résultat/échec non acquitté
     //    sans spammer deux fois sur le même état figé avant le délai de secours/inactivité).
     if !urgent_reasons.is_empty()
-        && (schedule.last_probe_digest.is_none() || state_changed || since_last_wake >= stale_limit)
+        && (schedule.last_probe_digest.is_none()
+            || missions_changed
+            || since_last_wake >= stale_limit)
     {
         return WatchDecision::Wake {
             trigger_reason: urgent_reasons.join(" ; "),
@@ -500,10 +519,8 @@ pub(crate) fn evaluate_wake_watch(
 
     // 5) Inactivité anormale dépassée (`stale_after_secs`).
     let has_running_work = active_tasks > 0 || active_graphs > 0 || !watch.paths.is_empty();
-    let all_in_quota_hold = watch.auto_recover_technical
-        && active_tasks > 0
-        && active_tasks == quota_held_tasks
-        && active_graphs == 0;
+    let all_in_quota_hold =
+        watch.auto_recover_technical && active_tasks > 0 && active_tasks == quota_held_tasks;
     let idle_secs = now.saturating_sub(latest_activity);
     if has_running_work
         && !all_in_quota_hold

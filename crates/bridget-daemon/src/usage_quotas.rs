@@ -531,11 +531,13 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
             continue;
         }
         let has_attested_account = normalized_entry_account_id(entry).is_some()
+            // Un épuisement Fable daté (resets_at) d'un compte Claude connu reste valable
+            // quelle que soit la dernière source de l'entrée : la source bascule entre sonde
+            // OAuth et flux stream-json, et l'ancienne règle laissait admettre Fable sur un
+            // compte épuisé (inc. 13/12/2026, mission aa7301c5 arrêtée en 1 s).
             || (target_engine == "claude"
                 && is_fable_win
-                && entry.source == "claude_oauth_usage"
-                && entry.logged_in == Some(true)
-                && entry.auth_checked_at.is_some()
+                && entry.logged_in != Some(false)
                 && normalized_entry_account_email(entry).is_some());
         let fresh_enough = if is_exhausted {
             let not_expired = win.resets_at.map_or_else(
@@ -578,6 +580,7 @@ pub(crate) fn routing_quota_from_cache_for_model_at(
             "used_percent": effective_used_percent,
             "resets_at": win.resets_at,
             "exhausted": is_exhausted,
+            "observed_at": win.observed_at,
         }));
     }
 

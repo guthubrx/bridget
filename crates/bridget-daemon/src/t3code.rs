@@ -4568,6 +4568,7 @@ fn reply_refusal_is_final(reason: &str) -> bool {
     ]
     .iter()
     .any(|code| reason.starts_with(code))
+        || reason.contains(crate::daemon::ENDED_MISSION_RECIPIENT_MARK)
 }
 
 pub(crate) fn reply_id(request_id: &str) -> String {

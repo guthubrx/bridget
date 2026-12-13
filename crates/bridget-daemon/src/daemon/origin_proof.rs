@@ -466,8 +466,12 @@ pub(super) fn stat_paths(
         host == st.host
     };
     if is_local {
-        return crate::origin_proof::stat_watched_paths(&paths)
-            .map_err(|_| "invalid_watch_path".into());
+        return crate::origin_proof::stat_watched_paths(&paths).map_err(|refusal| match refusal {
+            bridget_transport::protocol::WorkerRefusal::FilesystemAccessDenied => {
+                "path_unreadable (droit refusé ou lien invalide)".into()
+            }
+            _ => "invalid_watch_path".into(),
+        });
     }
     let result = exchange(
         state,
@@ -546,10 +550,25 @@ fn verify_hot_reload_grace_authority(
     {
         return Err("permission_attestation_unavailable".into());
     }
+    // Le projet sauvegardé doit appartenir à l'hôte qui réatteste, et ne pas être en conflit.
+    let resolved_host = host.as_deref().unwrap_or(st.host.as_str());
+    if grace
+        .communication_project
+        .as_ref()
+        .is_some_and(|project| project.host != resolved_host)
+        || st
+            .router
+            .get_agent(routing_agent_id(owner))
+            .and_then(|route| st.communication_projects.get(&route.connection_id))
+            .is_some_and(|fact| fact.2)
+    {
+        return Err("permission_attestation_unavailable".into());
+    }
     let host_ok = match host {
         Some(host_id) => {
             grace.host.as_deref() == Some(host_id.as_str()) && worker_is_current(st, host_id)
         }
+        // Sans hôte attesté dans la grâce, seul un projet du maître passe (contrôlé ci-dessus).
         None => grace.host.as_deref().is_none_or(|h| h == st.host),
     };
     if !host_ok {

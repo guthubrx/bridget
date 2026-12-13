@@ -3039,6 +3039,69 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             .map_err(|error| error.to_string())
     }
 
+    /// Tâches surveillées par `bridget_wake` `watch`, sans relire toute la table sous le
+    /// verrou du daemon (inc. 13/12/2026 : 51 Mo désérialisés par passage bloquaient
+    /// les autres clients). `missions=true` couvre les tâches actives du propriétaire et
+    /// celles qui ont changé depuis `since` ; `explicit` ajoute les identifiants donnés.
+    /// Retourne aussi la `request_id` réelle de chaque tâche.
+    pub fn watch_tasks(
+        &self,
+        owner: &str,
+        since: i64,
+        all_active: bool,
+        explicit: &[String],
+    ) -> Result<Vec<(Task, String)>, String> {
+        let mut out: Vec<(Task, String)> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let decode = |payload: String| -> Result<Task, String> {
+            serde_json::from_str(&payload).map_err(|error| error.to_string())
+        };
+        if all_active {
+            let mut statement = self
+                .conn
+                .prepare(
+                    "SELECT payload, request_id FROM native_delegations
+                     WHERE json_extract(payload,'$.owner')=?1
+                       AND (json_extract(payload,'$.state') NOT IN ('result_available','failed','cancelled')
+                            OR json_extract(payload,'$.updated_at')>=?2)",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map(rusqlite::params![owner, since], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| error.to_string())?;
+            for row in rows {
+                let (payload, request_id) = row.map_err(|error| error.to_string())?;
+                let task = decode(payload)?;
+                if seen.insert(task.task_id.clone()) {
+                    out.push((task, request_id));
+                }
+            }
+        }
+        for task_id in explicit {
+            if seen.contains(task_id) {
+                continue;
+            }
+            let row: Option<(String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT payload, request_id FROM native_delegations WHERE task_id=?1",
+                    [task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if let Some((payload, request_id)) = row {
+                let task = decode(payload)?;
+                if task.owner == owner && seen.insert(task.task_id.clone()) {
+                    out.push((task, request_id));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get(&self, task_id: &str) -> Result<Option<Task>, String> {
         let payload: Option<String> = self
             .conn

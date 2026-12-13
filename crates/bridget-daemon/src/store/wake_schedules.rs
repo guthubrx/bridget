@@ -87,6 +87,28 @@ impl Store {
             .map(|p| decode(&p))
             .transpose()
     }
+    /// O(log128+B). Remplace une programmation active de ce propriétaire (action
+    /// `update`) ; renvoie false si elle est annulée ou appartient à un autre agent.
+    pub(crate) fn replace_wake_schedule(
+        &self,
+        owner: &str,
+        schedule: &WakeSchedule,
+    ) -> Result<bool, StoreError> {
+        validate_schedule(schedule).map_err(StoreError::Invariant)?;
+        if schedule.owner != owner || schedule.cancelled_at.is_some() {
+            return Err(StoreError::Invariant("not_owner"));
+        }
+        let payload = serde_json::to_string(schedule)
+            .map_err(|_| StoreError::Invariant("invalid_request"))?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE wake_schedules SET next_at=?1,payload=?2 WHERE schedule_id=?3 AND owner=?4 AND cancelled_at IS NULL",
+                params![schedule.next_at, payload, schedule.schedule_id, owner],
+            )
+            .map_err(StoreError::Sqlite)?;
+        Ok(changed == 1)
+    }
     /// O(log128+B). Annule le futur ; n'invente aucun résultat d'une remise.
     pub(crate) fn cancel_wake_schedule(
         &self,

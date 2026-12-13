@@ -2286,6 +2286,83 @@ fn handle_wake_request(
                 }
                 Ok(scheduled)
             }
+            WakeAction::Update {
+                schedule_id,
+                cadence,
+                label,
+                watch,
+            } => {
+                if crate::threads::canonical_uuid(&schedule_id).as_deref()
+                    != Some(schedule_id.as_str())
+                    || (cadence.is_none() && label.is_none() && watch.is_none())
+                    || label.as_ref().is_some_and(|l| l.len() > 2048)
+                {
+                    return Err("invalid_request");
+                }
+                if let Some(spec) = watch.as_ref()
+                    && crate::wake_schedules::validate_wake_watch(spec).is_err()
+                {
+                    return Err("invalid_request");
+                }
+                let current = {
+                    let st = state.lock().recover_poison();
+                    st.store
+                        .wake_schedule(&schedule_id)
+                        .map_err(|_| "storage_unavailable")?
+                        .ok_or("target_unknown")?
+                };
+                if current.owner != owner {
+                    return Err("not_owner");
+                }
+                if current.cancelled_at.is_some() {
+                    return Err("target_unknown");
+                }
+                if watch.is_some() && current.probe.is_some() {
+                    return Err("invalid_request");
+                }
+                let mut schedule = current.clone();
+                if let Some(label) = label {
+                    schedule.label = label;
+                }
+                if let Some(watch) = watch {
+                    schedule.watch = Some(watch);
+                }
+                if let Some(cadence) = cadence {
+                    schedule.cadence = cadence;
+                    // Nouvelle cadence : prochaine échéance recalculée depuis maintenant.
+                    if let bridget_transport::protocol::WakeCadence::Interval { seconds } =
+                        schedule.cadence
+                    {
+                        if seconds < 60 {
+                            return Err("invalid_request");
+                        }
+                        schedule.next_at = now
+                            .checked_add(seconds.try_into().map_err(|_| "invalid_request")?)
+                            .ok_or("invalid_request")?;
+                    }
+                    let calculated = calculate_cadence(&schedule, now)?;
+                    schedule.next_at = calculated.next_at;
+                    schedule.timezone = calculated.fingerprint;
+                    schedule.next_calendar_date = calculated.next_calendar_date;
+                }
+                let st = state.lock().recover_poison();
+                if live_connection_identity(&st, conn_id)
+                    .is_none_or(|(current, _)| current != owner)
+                {
+                    return Err("identity_unavailable");
+                }
+                let changed =
+                    st.store
+                        .replace_wake_schedule(&owner, &schedule)
+                        .map_err(|e| match e {
+                            crate::store::StoreError::Invariant("not_owner") => "not_owner",
+                            _ => "storage_unavailable",
+                        })?;
+                if !changed {
+                    return Err("target_unknown");
+                }
+                Ok(serde_json::json!({"status":"updated","schedule":schedule}))
+            }
             WakeAction::List {} | WakeAction::AdminList {} => {
                 let st = state.lock().recover_poison();
                 let schedules = st
@@ -3037,22 +3114,22 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                     (true, Vec::new(), Vec::new(), None)
                 } else {
                     let mut tasks_out = Vec::new();
-                    let watch_all_missions = watch_spec.missions
-                        && watch_spec.task_ids.is_empty()
-                        && watch_spec.graph_ids.is_empty();
+                    // `missions: true` s'ajoute aux identifiants explicites (il n'est plus
+                    // ignoré quand task_ids ou graph_ids sont aussi fournis).
+                    let watch_all_missions = watch_spec.missions;
                     if (watch_all_missions || !watch_spec.task_ids.is_empty())
-                        && let Ok(all_tasks) = st.delegation_store.tasks()
+                        && let Ok(watched) = st.delegation_store.watch_tasks(
+                            &schedule.owner,
+                            schedule.anchor_at,
+                            watch_all_missions,
+                            &watch_spec.task_ids,
+                        )
                     {
-                        for t in all_tasks {
-                            if t.owner != schedule.owner {
-                                continue;
-                            }
+                        for (t, request_id) in watched {
                             let explicit = watch_spec.task_ids.contains(&t.task_id);
-                            if !explicit && !watch_all_missions {
-                                continue;
-                            }
-                            // Pour `missions: true` global, ignorer les vieilles tâches déjà terminales et acquittées.
-                            if watch_all_missions && t.terminal() && t.acknowledged_at.is_some() {
+                            // `missions: true` : missions actives et changements depuis la
+                            // création du réveil ; jamais l'historique déjà terminé.
+                            if !explicit && t.terminal() && t.acknowledged_at.is_some() {
                                 continue;
                             }
                             let waiting_input = matches!(
@@ -3069,7 +3146,7 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                                 quota_hold: t.quota_hold.is_some(),
                                 restart_resumes: t.restart_resumes,
                                 error: t.projected_error().map(str::to_owned),
-                                request_id: t.task_id.clone(),
+                                request_id,
                             });
                         }
                     }
@@ -10998,6 +11075,11 @@ fn handle_delivery_ack(
         }),
     }
 }
+
+/// Marque stable du refus « agent de mission terminée » : le pont T3 cesse de
+/// retenter une réponse vers cet agent (boucle de renvois toutes les 5 s, 13/12/2026).
+pub(crate) const ENDED_MISSION_RECIPIENT_MARK: &str =
+    "il n'existe plus et ne recevra plus de message";
 
 /// Refus explicite pour l'agent d'une mission native terminée : il ne reviendra
 /// pas. Le propriétaire de la mission garde le résultat et peut ouvrir une ronde.

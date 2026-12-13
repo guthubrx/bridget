@@ -306,8 +306,12 @@ impl ProviderLimits {
         quota.limit_reached = true;
         quota.observed_at = quota.observed_at.max(seen.observed_at);
         quota.resets_at = quota.resets_at.max(seen.fact.resets_at);
+        // Date d'observation propre au refus : une lecture plus récente de la même fenêtre
+        // (sonde d'usage) l'emporte à la fusion au lieu d'hériter de la date du quota vivant
+        // (inc. 13/12/2026 : refus 7j du 08/12 bloquait Opus avec 67 % disponibles).
         quota.windows.push(serde_json::json!({"window":seen.fact.window,"resets_at":seen.fact.resets_at,
-            "exhausted":true,"scope":"same_claude_account","retry_after":Self::refusal_until244(seen)}));
+            "exhausted":true,"scope":"same_claude_account","retry_after":Self::refusal_until244(seen),
+            "observed_at":seen.observed_at}));
         Some(quota)
     }
 
