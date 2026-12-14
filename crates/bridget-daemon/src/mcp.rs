@@ -3966,7 +3966,7 @@ pub(crate) fn tools() -> Vec<Value> {
                 ]},
                 "label":{"type":"string","maxLength":2048,"description":"Maximum 2048 octets UTF-8, sans troncature"},
                 "probe":{"type":"object","description":"Sonde script exécutée sur le maître Bridget (0 jeton tant qu'elle ne réveille pas). Incompatible avec watch.","properties":{
-                    "argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Programme lancé sans shell, visible depuis le maître Bridget, suivi de ses arguments."},
+                    "argv":{"type":"array","minItems":1,"maxItems":bridget_transport::protocol::MAX_GATE_ARGV,"items":text(bridget_transport::protocol::MAX_GATE_ARG_BYTES),"description":"Programme visible depuis le maître Bridget, lancé sans shell, suivi de ses arguments. Chaque élément exclut les caractères de contrôle et de formatage invisibles, dont les sauts de ligne et les tabulations. Pour un script sur plusieurs lignes, passez le chemin de son fichier accessible depuis le maître."},
                     "cwd":{"type":"string","minLength":1,"maxLength":4096,"description":"Dossier de travail absolu, visible depuis le maître Bridget."},
                     "timeout_secs":{"type":"integer","minimum":1,"maximum":60,"default":15},
                     "trigger_on":{"enum":["nonzero","change","always"],"default":"nonzero"},

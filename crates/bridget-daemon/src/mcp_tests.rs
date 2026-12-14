@@ -121,6 +121,25 @@ use std::thread;
 const FIXTURES: &str = include_str!("../tests/fixtures/mcp/fr009.jsonl");
 
 #[test]
+fn wake_probe_schema_explains_multiline_scripts() {
+    let catalogue = tools();
+    let wake = catalogue
+        .iter()
+        .find(|tool| tool["name"] == "bridget_wake")
+        .expect("bridget_wake doit figurer au catalogue");
+    let argv = &wake["inputSchema"]["properties"]["probe"]["properties"]["argv"];
+    let description = argv["description"]
+        .as_str()
+        .expect("probe.argv doit être documenté");
+    assert!(description.contains("sauts de ligne"));
+    assert!(description.contains("chemin de son fichier"));
+    assert_eq!(
+        argv["items"]["x-maxUtf8Bytes"],
+        bridget_transport::protocol::MAX_GATE_ARG_BYTES
+    );
+}
+
+#[test]
 fn spec228_catalogue_input_schemas_are_objects_before_identity() {
     let input = format!(
         "{}\n{}\n{}\n",

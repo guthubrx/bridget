@@ -621,6 +621,11 @@ visible from that same machine and defaults to the daemon's working directory.
 accessible on a worker, use a remote read check already authorized from the
 coordinator.
 
+Each `probe.argv` entry is limited to 1024 UTF-8 bytes. Bridget rejects control
+and invisible formatting characters, including line breaks and tabs. For a
+multiline script, pass the interpreter the absolute path to the script on the
+coordinator, for example `["/usr/bin/python3", "/absolute/path/check.py"]`.
+
 Schedule creation is not idempotent: if its response is lost, list before
 creating another. Limits are 16 schedules per owner and 128 total, including
 retained cancelled entries. Scheduling self can be own-state work for a
