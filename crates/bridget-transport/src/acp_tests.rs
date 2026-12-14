@@ -790,7 +790,7 @@ fn turn_normal_empty_and_error_have_distinct_events() {
 }
 
 #[test]
-fn verification_required_banner_rejects_successful_acp_turn() {
+fn terminal_banners_reject_successful_acp_turn_when_they_are_the_entire_response() {
     let finish = |response: &str, stop_reason| {
         managed_kind(finish_turn(
             message("verification"),
@@ -799,14 +799,18 @@ fn verification_required_banner_rejects_successful_acp_turn() {
             Ok(json!({ "stopReason": stop_reason })),
         ))
     };
-    for banner in [
-        "\n⚠ Verification Required\n",
-        "⚠\u{fe0f} Verification Required",
+    for (banner, expected) in [
+        ("\n⚠ Verification Required\n", VERIFICATION_REQUIRED),
+        ("⚠\u{fe0f} Verification Required", VERIFICATION_REQUIRED),
+        (
+            "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+            PROVIDER_NOT_FOUND,
+        ),
     ] {
         assert!(matches!(
             finish(banner, "end_turn"),
             ManagedEventKind::DeliveryRejected { message_id, reason }
-                if message_id == "verification" && reason == VERIFICATION_REQUIRED
+                if message_id == "verification" && reason == expected
         ));
     }
     for report in [
@@ -814,6 +818,9 @@ fn verification_required_banner_rejects_successful_acp_turn() {
         "Le message est « ⚠ Verification Required ».",
         "⚠ Verification Required\n\nLa revue est terminée.",
         "```\n⚠ Verification Required\n```",
+        "NOT_FOUND (code 404): Requested entity was not found.",
+        "⚠ NOT_FOUND (code 404): Requested entity was not found.\n\nCe cas est couvert.",
+        "Le message est « ⚠ NOT_FOUND (code 404): Requested entity was not found. ».",
     ] {
         assert!(matches!(
             finish(report, "end_turn"),

@@ -26,6 +26,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MODEL_NOT_ACCEPTED: &str = "acp_model_not_accepted";
 /// Bandeau de vérification du compte reçu à la place du résultat du tour.
 pub const VERIFICATION_REQUIRED: &str = "acp_verification_required";
+/// Bandeau 404 reçu à la place du résultat du tour.
+pub const PROVIDER_NOT_FOUND: &str = "acp_provider_not_found";
 /// Le programme du fournisseur s'est arrêté seul en plein tour.
 pub const PROVIDER_EXITED_REASON: &str = "acp_provider_exited : le programme du fournisseur a fermé sa sortie en plein tour (EOF ACP), sans transmettre de cause. Relancer la mission ou laisser Bridget choisir un autre moteur ; vérifier ce programme s'il récidive.";
 #[cfg(test)]
@@ -1435,14 +1437,11 @@ fn finish_turn(
                 .unwrap_or("inconnu")
                 .to_string();
             if matches!(stop_reason.as_str(), "end_turn" | "completed" | "complete")
-                && matches!(
-                    response.trim(),
-                    "⚠ Verification Required" | "⚠\u{fe0f} Verification Required"
-                )
+                && let Some(reason) = acp_terminal_banner_failure(&response)
             {
                 return AcpEvent::DeliveryRejected {
                     message_id: message.id,
-                    reason: VERIFICATION_REQUIRED.to_string(),
+                    reason: reason.to_string(),
                 };
             }
             if is_acp_quota_exhausted_banner(&response) {
@@ -1486,6 +1485,16 @@ fn finish_turn(
             message_id: message.id,
             reason: error.to_string(),
         },
+    }
+}
+
+/// Reconnaît un bandeau isolé, sans classer une réponse qui le cite.
+fn acp_terminal_banner_failure(response: &str) -> Option<&'static str> {
+    let text = response.trim().strip_prefix('⚠')?;
+    match text.strip_prefix('\u{fe0f}').unwrap_or(text) {
+        " Verification Required" => Some(VERIFICATION_REQUIRED),
+        " NOT_FOUND (code 404): Requested entity was not found." => Some(PROVIDER_NOT_FOUND),
+        _ => None,
     }
 }
 
