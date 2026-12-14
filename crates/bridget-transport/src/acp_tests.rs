@@ -790,6 +790,49 @@ fn turn_normal_empty_and_error_have_distinct_events() {
 }
 
 #[test]
+fn verification_required_banner_rejects_successful_acp_turn() {
+    let finish = |response: &str, stop_reason| {
+        managed_kind(finish_turn(
+            message("verification"),
+            response.to_string(),
+            Vec::new(),
+            Ok(json!({ "stopReason": stop_reason })),
+        ))
+    };
+    for banner in [
+        "\n⚠ Verification Required\n",
+        "⚠\u{fe0f} Verification Required",
+    ] {
+        assert!(matches!(
+            finish(banner, "end_turn"),
+            ManagedEventKind::DeliveryRejected { message_id, reason }
+                if message_id == "verification" && reason == VERIFICATION_REQUIRED
+        ));
+    }
+    for report in [
+        "Verification Required",
+        "Le message est « ⚠ Verification Required ».",
+        "⚠ Verification Required\n\nLa revue est terminée.",
+        "```\n⚠ Verification Required\n```",
+    ] {
+        assert!(matches!(
+            finish(report, "end_turn"),
+            ManagedEventKind::TurnFinished {
+                terminal: ManagedTerminal::Completed,
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        finish("⚠ Verification Required", "cancelled"),
+        ManagedEventKind::TurnFinished {
+            terminal: ManagedTerminal::Cancelled,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn shutdown_is_idempotent_before_a_process_is_spawned() {
     let alive = AtomicBool::new(true);
     assert!(alive.swap(false, Ordering::SeqCst));
