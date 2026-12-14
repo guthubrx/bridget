@@ -507,6 +507,12 @@ l’omet, la sonde hérite du dossier courant du démon. `target` indique qui re
 le réveil. Pour surveiller un dossier accessible uniquement sur un worker,
 utiliser un contrôle de lecture distant déjà autorisé depuis le maître.
 
+Chaque élément de `probe.argv` est limité à 1024 octets UTF-8. Bridget refuse
+les caractères de contrôle et de formatage invisibles, dont les sauts de ligne
+et les tabulations. Pour un script sur plusieurs lignes, passez à l’interpréteur
+le chemin absolu du fichier sur le maître, par exemple
+`["/usr/bin/python3", "/chemin/absolu/controle.py"]`.
+
 Base de l’outil : `sends`, `readOnlyHint:false`. `schedule self` et la gestion
 propre sont `writes_own_state`. Programmer vers agent ou fil reste `sends`,
 même si son UUID est celui de l’appelant. Un enfant discovery peut utiliser
