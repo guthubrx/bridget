@@ -26,7 +26,9 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import subprocess
 import sys
 import time
 from typing import Any
@@ -514,7 +516,7 @@ def mark_fixed_on_main(
             """
             UPDATE incidents
             SET status = 'fixed_on_main', fix_commit = ?, lease_expires_at = NULL,
-                resolution_note = ?, updated_at = ?
+                resolved_build_id = NULL, resolution_note = ?, updated_at = ?
             WHERE incident_id = ?
             """,
             (commit_sha.strip()[:64], note.strip()[:500], ts, incident_id),
@@ -548,6 +550,24 @@ def resolve_incident(
     return _row_to_dict(updated)
 
 
+def build_contains_fix(build_id: str, fix_commit: str) -> bool:
+    if not all(re.fullmatch(r"[0-9a-fA-F]{7,40}", value) for value in (build_id, fix_commit)):
+        return False
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent.parent), "merge-base",
+             "--is-ancestor", fix_commit, build_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
 def resolve_deployed(
     con: sqlite3.Connection,
     resolved_build_id: str,
@@ -563,6 +583,8 @@ def resolve_deployed(
         reporters: list[str] = []
         seen_rep: set[str] = set()
         for row in rows:
+            if not build_contains_fix(resolved_build_id, str(row["fix_commit"] or "")):
+                continue
             inc_id = str(row["incident_id"])
             con.execute(
                 """
