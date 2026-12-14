@@ -7,6 +7,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT_PATH = Path(__file__).resolve().parent.parent / "incident-registry.py"
 SPEC = importlib.util.spec_from_file_location("incident_registry", SCRIPT_PATH)
@@ -126,8 +127,17 @@ class IncidentRegistryTests(unittest.TestCase):
                 self.assertFalse(r_old["should_wake"])
                 self.assertEqual(r_old["reason"], "already_fixed_on_main")
 
-                # Deploiement reussi -> cloture automatique + liste des demandeurs
-                deployed = reg.resolve_deployed(con, "build-2", now=now + 300)
+                # La fumée de l'ancienne version ne suffit pas à clore l'incident.
+                with patch.object(reg, "build_contains_fix", return_value=False) as proof:
+                    old_deployment = reg.resolve_deployed(con, "build-1", now=now + 250)
+                proof.assert_called_once_with("build-1", "c0def528")
+                self.assertEqual(old_deployment["resolved_count"], 0)
+                self.assertEqual(old_deployment["reporters_to_notify"], [])
+                self.assertEqual(reg.get_snapshot(con)["incidents"][0]["status"], "fixed_on_main")
+
+                with patch.object(reg, "build_contains_fix", return_value=True) as proof:
+                    deployed = reg.resolve_deployed(con, "build-2", now=now + 300)
+                proof.assert_called_once_with("build-2", "c0def528")
                 self.assertEqual(deployed["resolved_count"], 1)
                 self.assertEqual(deployed["reporters_to_notify"], ["agent-revue", "agent-2"])
 
