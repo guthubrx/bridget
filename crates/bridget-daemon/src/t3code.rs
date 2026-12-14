@@ -1040,6 +1040,9 @@ impl Session {
     ) -> Result<T, ContractError> {
         let (generation, first) = {
             let inner = self.lock();
+            // Un nouveau serveur peut répondre sur le même port. Une lecture
+            // HTTP réussie ne doit pas masquer la mort du serveur lié.
+            runtime_process_birth(&inner.runtime)?;
             (inner.generation, call(&inner.client))
         };
         match first {
@@ -1047,6 +1050,7 @@ impl Session {
                 self.renew(generation)?;
                 let retried = {
                     let inner = self.lock();
+                    runtime_process_birth(&inner.runtime)?;
                     call(&inner.client)
                 };
                 if matches!(retried, Err(ContractError::Unauthorized)) {
@@ -1074,8 +1078,7 @@ impl Session {
                 inner.client.clone(),
             )
         };
-        let birth = crate::managed_process::process_birth(runtime.pid)
-            .map_err(|_| ContractError::Transport("rpc_runtime_identity_unavailable".into()))?;
+        let birth = runtime_process_birth(&runtime)?;
         let unchanged = || {
             self.lock().runtime == runtime
                 && crate::managed_process::process_birth(runtime.pid).ok() == Some(birth)
@@ -1206,7 +1209,10 @@ fn wait_runtime(paths: &Paths, poll: Duration) -> ServerRuntime {
     };
     let mut announced = String::new();
     loop {
-        match contract::read_runtime(&base) {
+        match contract::read_runtime(&base).and_then(|runtime| {
+            runtime_process_birth(&runtime)?;
+            Ok(runtime)
+        }) {
             Ok(runtime) => return runtime,
             Err(e) => {
                 let detail = e.to_string();
@@ -1219,6 +1225,11 @@ fn wait_runtime(paths: &Paths, poll: Duration) -> ServerRuntime {
             }
         }
     }
+}
+
+fn runtime_process_birth(runtime: &ServerRuntime) -> Result<u64, ContractError> {
+    crate::managed_process::process_birth(runtime.pid)
+        .map_err(|_| ContractError::Transport("rpc_runtime_identity_unavailable".into()))
 }
 
 /// Session 114 : signale une seconde application T3 sur le même dossier

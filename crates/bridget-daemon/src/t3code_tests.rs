@@ -2,6 +2,33 @@ use super::*;
 use crate::t3code_contract::{LatestTurn, Message, SessionSummary};
 use bridget_transport::poison::RecoverPoison;
 
+#[test]
+fn dead_t3_runtime_triggers_reconnection_even_when_its_port_can_answer() {
+    let (mut worker, _peer) = worker099();
+    let listener = waiting_listener282(&worker);
+    let port = listener.local_addr().unwrap().port();
+    let mut previous = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let previous_pid = previous.id();
+    assert!(previous.wait().unwrap().success());
+
+    worker.session.reset_runtime(ServerRuntime {
+        port,
+        pid: previous_pid,
+    });
+    assert!(matches!(
+        worker.session.call::<()>(|_| panic!("lecture adressée au serveur précédent")),
+        Err(ContractError::Transport(detail)) if detail == "rpc_runtime_identity_unavailable"
+    ));
+
+    worker.session.reset_runtime(ServerRuntime {
+        port,
+        pid: std::process::id(),
+    });
+    assert!(worker.session.call(|_| Ok(())).is_ok());
+    assert!(worker.session.call_detached(|_| Ok(())).is_ok());
+    worker.relay.shutdown();
+}
+
 fn waiting_listener282(worker: &LinkWorker) -> std::net::TcpListener {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
