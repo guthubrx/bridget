@@ -9577,6 +9577,17 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "Si la ressource reste inconnue, demandez au responsable de cette connexion d’examiner le diagnostic du fournisseur sur la machine indiquée."
         );
     }
+    if task.projected_error() == Some(bridget_transport::acp::PROVIDER_MODEL_NOT_FOUND) {
+        view["error_message"] = json!(
+            "Faites vérifier le modèle annoncé par le fournisseur pour cette connexion. Pendant ce tour, le fournisseur a refusé la clé du modèle. Ce constat concerne cette tâche et cette connexion. Les autres travaux suivent leur propre état."
+        );
+        view["error_recovery"] = json!(
+            "Conservez la tâche, sa clé et son dossier. Comparez le modèle demandé à la liste annoncée par le client pour ce compte et examinez le journal du tour. Une suite autorisée utilise une nouvelle clé après confirmation de l’arrêt et vérification des fichiers conservés."
+        );
+        view["error_human_action"] = json!(
+            "Si le client annonce encore ce modèle, demandez au responsable de cette connexion de qualifier la correspondance sur cette machine. Demandez l’accord de l’utilisateur si une suite exige un autre compte ou modèle."
+        );
+    }
     if task.projected_error() == Some("terminal Codex: failed") {
         view["error_message"] = json!(
             "Faites vérifier le diagnostic de cette tâche avec les références du statut complet. Le tour Codex a échoué ; ce code seul ne prouve ni quota épuisé, ni disque plein, ni refus du modèle."
@@ -17421,7 +17432,9 @@ pub(super) fn rejected(
     }
     if matches!(
         reason,
-        bridget_transport::acp::VERIFICATION_REQUIRED | bridget_transport::acp::PROVIDER_NOT_FOUND
+        bridget_transport::acp::VERIFICATION_REQUIRED
+            | bridget_transport::acp::PROVIDER_NOT_FOUND
+            | bridget_transport::acp::PROVIDER_MODEL_NOT_FOUND
     ) || reason.starts_with("acp_permission_denied")
         || reason.starts_with("acp_retriable_error")
     {

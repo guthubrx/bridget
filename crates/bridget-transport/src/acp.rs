@@ -28,6 +28,8 @@ pub const MODEL_NOT_ACCEPTED: &str = "acp_model_not_accepted";
 pub const VERIFICATION_REQUIRED: &str = "acp_verification_required";
 /// Bandeau 404 reçu à la place du résultat du tour.
 pub const PROVIDER_NOT_FOUND: &str = "acp_provider_not_found";
+/// Le fournisseur ne reconnaît pas la clé du modèle pendant le tour.
+pub const PROVIDER_MODEL_NOT_FOUND: &str = "acp_provider_model_not_found";
 /// Le programme du fournisseur s'est arrêté seul en plein tour.
 pub const PROVIDER_EXITED_REASON: &str = "acp_provider_exited : le programme du fournisseur a fermé sa sortie en plein tour (EOF ACP), sans transmettre de cause. Relancer la mission ou laisser Bridget choisir un autre moteur ; vérifier ce programme s'il récidive.";
 #[cfg(test)]
@@ -1494,7 +1496,19 @@ fn acp_terminal_banner_failure(response: &str) -> Option<&'static str> {
     match text.strip_prefix('\u{fe0f}').unwrap_or(text) {
         " Verification Required" => Some(VERIFICATION_REQUIRED),
         " NOT_FOUND (code 404): Requested entity was not found." => Some(PROVIDER_NOT_FOUND),
-        _ => None,
+        text => {
+            let key = text
+                .strip_prefix(
+                    " agent executor error: generating and executing: unknown model key ",
+                )?
+                .strip_suffix(": model not found")?;
+            (!key.is_empty()
+                && key.len() <= 128
+                && key
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
+            .then_some(PROVIDER_MODEL_NOT_FOUND)
+        }
     }
 }
 
