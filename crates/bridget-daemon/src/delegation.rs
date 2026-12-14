@@ -4143,6 +4143,13 @@ pub struct NativeGraphBlackboardEntry {
     pub updated_at: i64,
 }
 
+/// Dépôt qui a effectivement reçu le résultat d'une fusion de graphe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeGraphJoinedPlacement {
+    pub machine_id: String,
+    pub project_id: Option<String>,
+}
+
 /// Enregistrement durable d'une étape dans un graphe de missions Bridget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeGraphStepRecord {
@@ -4167,6 +4174,8 @@ pub struct NativeGraphStepRecord {
     pub git_join_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_placement: Option<NativeGraphJoinedPlacement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blackboard_reads: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

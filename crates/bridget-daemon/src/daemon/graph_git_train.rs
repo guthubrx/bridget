@@ -35,7 +35,7 @@ pub(crate) fn is_sha40(raw: &str) -> bool {
     raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn resolve_git_common_dir(repo_cwd: &Path) -> Result<PathBuf, String> {
+pub(super) fn resolve_git_common_dir(repo_cwd: &Path) -> Result<PathBuf, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_cwd)
