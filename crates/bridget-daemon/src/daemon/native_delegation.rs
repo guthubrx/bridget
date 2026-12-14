@@ -9555,6 +9555,17 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "Demandez à l’utilisateur de reconnecter le compte Claude existant sur la machine indiquée. Gardez le même compte et modèle ; n’essayez ni autre connexion ni rejeu de cette tâche failed sans une suite autorisée."
         );
     }
+    if task.projected_error() == Some(bridget_transport::acp::VERIFICATION_REQUIRED) {
+        view["error_message"] = json!(
+            "Faites vérifier le compte de la connexion utilisée sur cette machine. Le fournisseur a demandé une vérification du compte à la place du résultat. Cette demande concerne cette tâche et cette connexion. Les autres travaux suivent leur propre état."
+        );
+        view["error_recovery"] = json!(
+            "Conservez la tâche, sa clé et son dossier. Une fois la vérification terminée, confirmez l’arrêt et examinez le dossier avant toute nouvelle demande autorisée. La clé de cette tâche échouée ne la redémarre pas."
+        );
+        view["error_human_action"] = json!(
+            "Demandez au propriétaire du compte de terminer la vérification dans l’application du fournisseur, sur la connexion indiquée."
+        );
+    }
     if task.projected_error() == Some("terminal Codex: failed") {
         view["error_message"] = json!(
             "Faites vérifier le diagnostic de cette tâche avec les références du statut complet. Le tour Codex a échoué ; ce code seul ne prouve ni quota épuisé, ni disque plein, ni refus du modèle."
@@ -17397,7 +17408,10 @@ pub(super) fn rejected(
         fail_quota_task(st, &mut task, reason, unix_timestamp())?;
         return Ok(NativeRejection::NativeFailed);
     }
-    if reason.starts_with("acp_permission_denied") || reason.starts_with("acp_retriable_error") {
+    if reason == bridget_transport::acp::VERIFICATION_REQUIRED
+        || reason.starts_with("acp_permission_denied")
+        || reason.starts_with("acp_retriable_error")
+    {
         fail_quota_task(st, &mut task, reason, unix_timestamp())?;
         return Ok(NativeRejection::NativeFailed);
     }

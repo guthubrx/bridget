@@ -24,6 +24,8 @@ use std::time::{Duration, SystemTime};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Marqueur fermé : le programme a répondu par une erreur au choix du modèle.
 pub const MODEL_NOT_ACCEPTED: &str = "acp_model_not_accepted";
+/// Bandeau de vérification du compte reçu à la place du résultat du tour.
+pub const VERIFICATION_REQUIRED: &str = "acp_verification_required";
 /// Le programme du fournisseur s'est arrêté seul en plein tour.
 pub const PROVIDER_EXITED_REASON: &str = "acp_provider_exited : le programme du fournisseur a fermé sa sortie en plein tour (EOF ACP), sans transmettre de cause. Relancer la mission ou laisser Bridget choisir un autre moteur ; vérifier ce programme s'il récidive.";
 #[cfg(test)]
@@ -1432,6 +1434,17 @@ fn finish_turn(
                 .and_then(Value::as_str)
                 .unwrap_or("inconnu")
                 .to_string();
+            if matches!(stop_reason.as_str(), "end_turn" | "completed" | "complete")
+                && matches!(
+                    response.trim(),
+                    "⚠ Verification Required" | "⚠\u{fe0f} Verification Required"
+                )
+            {
+                return AcpEvent::DeliveryRejected {
+                    message_id: message.id,
+                    reason: VERIFICATION_REQUIRED.to_string(),
+                };
+            }
             if is_acp_quota_exhausted_banner(&response) {
                 return AcpEvent::DeliveryRejected {
                     message_id: message.id,
