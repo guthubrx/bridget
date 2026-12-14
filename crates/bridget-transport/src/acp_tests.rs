@@ -806,6 +806,14 @@ fn terminal_banners_reject_successful_acp_turn_when_they_are_the_entire_response
             "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
             PROVIDER_NOT_FOUND,
         ),
+        (
+            "⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+            PROVIDER_MODEL_NOT_FOUND,
+        ),
+        (
+            "⚠\u{fe0f} agent executor error: generating and executing: unknown model key provider-model.42: model not found",
+            PROVIDER_MODEL_NOT_FOUND,
+        ),
     ] {
         assert!(matches!(
             finish(banner, "end_turn"),
@@ -821,6 +829,9 @@ fn terminal_banners_reject_successful_acp_turn_when_they_are_the_entire_response
         "NOT_FOUND (code 404): Requested entity was not found.",
         "⚠ NOT_FOUND (code 404): Requested entity was not found.\n\nCe cas est couvert.",
         "Le message est « ⚠ NOT_FOUND (code 404): Requested entity was not found. ».",
+        "⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found\n\nCas couvert.",
+        "⚠ agent executor error: generating and executing: unknown model key : model not found",
+        "⚠ agent executor error: generating and executing: unknown model key clé citée: model not found",
     ] {
         assert!(matches!(
             finish(report, "end_turn"),
