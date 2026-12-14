@@ -11,8 +11,8 @@ use crate::convergence_metrics::ConvergenceMetricRawRow;
 use crate::delegation::{
     NativeGraphBlackboardEntry, NativeGraphBudgetUsage, NativeGraphConvergenceIteration,
     NativeGraphConvergenceState, NativeGraphEscalationCandidate, NativeGraphHandoffReceipt,
-    NativeGraphMapItemRecord, NativeGraphMapState, NativeGraphMapWorkerSlot, NativeGraphRecord,
-    NativeGraphStepRecord,
+    NativeGraphJoinedPlacement, NativeGraphMapItemRecord, NativeGraphMapState,
+    NativeGraphMapWorkerSlot, NativeGraphRecord, NativeGraphStepRecord,
 };
 use bridget_transport::protocol::{
     AutoDelegateV2, ConvergenceMetricsPolicyUpdate, DelegateGraphRequest, GraphBudget,
@@ -1546,12 +1546,8 @@ fn resolve_convergence_producer_commit_source(
     None
 }
 
-/// Résout la source distante (`machine_id`, `project_id`, `origin_base_commit`)
-/// d'un `joined_commit` produit par `execute_git_join` sur une étape ayant
-/// `merge_from_steps`. Contrairement à une étape productrice classique, une
-/// étape `git_join_only: true` (ou avant son premier producteur) n'a pas de
-/// `producer_task_id` propre : son commit fusionné vit dans le dépôt distant
-/// commun aux tâches productrices amont attestées du même `graph_owner`.
+/// Résout la source du commit fusionné à partir du dépôt qui l'a reçu.
+/// Pour les anciens graphes, conserve la résolution depuis les tâches amont.
 fn resolve_joined_commit_source_for_step(
     steps: &[NativeGraphStepRecord],
     store: &crate::delegation::DelegationStore,
@@ -1568,6 +1564,27 @@ fn resolve_joined_commit_source_for_step(
         .filter(|s| is_valid_git_sha40(s))?;
     if sha != joined_sha || step.merge_from_steps.is_empty() {
         return None;
+    }
+
+    let origin_base_commit = origin_base_override
+        .filter(|s| is_valid_git_sha40(s))
+        .map(str::to_owned)
+        .or_else(|| {
+            step.origin_base_commit
+                .as_deref()
+                .filter(|s| is_valid_git_sha40(s))
+                .map(str::to_owned)
+        })
+        .or_else(|| step_origin_base_commit(&step.delegation));
+    if let Some(placement) = &step.joined_placement {
+        let project_id = placement.project_id.clone()?;
+        align_delegation_machine_to_producer(target_delegation, &placement.machine_id).ok()?;
+        return Some(super::native_delegation::GraphProducerCommitSource {
+            machine_id: placement.machine_id.clone(),
+            project_id,
+            origin_base_commit,
+            produced_commit: joined_sha.to_string(),
+        });
     }
 
     let mut stack: Vec<&str> = step.merge_from_steps.iter().map(String::as_str).collect();
@@ -1648,21 +1665,10 @@ fn resolve_joined_commit_source_for_step(
     if align_delegation_machine_to_producer(target_delegation, &machine_id).is_err() {
         return None;
     }
-    let origin_base_commit = origin_base_override
-        .filter(|s| is_valid_git_sha40(s))
-        .map(str::to_owned)
-        .or_else(|| {
-            step.origin_base_commit
-                .as_deref()
-                .filter(|s| is_valid_git_sha40(s))
-                .map(str::to_owned)
-        })
-        .or_else(|| step_origin_base_commit(&step.delegation))
-        .or(placement_base);
     Some(super::native_delegation::GraphProducerCommitSource {
         machine_id,
         project_id,
-        origin_base_commit,
+        origin_base_commit: origin_base_commit.or(placement_base),
         produced_commit: joined_sha.to_string(),
     })
 }
@@ -2101,6 +2107,31 @@ fn prepare_step_git_join_inputs(
     }
     let repo_cwd = registry.resolve_local_repo_path(target.delegation.cwd.trim());
     Ok((repo_cwd, upstream_commits, root_origin))
+}
+
+fn joined_project_at(
+    registry: &crate::registry::AgentRegistry,
+    machine: &str,
+    repo_cwd: &std::path::Path,
+    requested_project: Option<&str>,
+) -> Option<String> {
+    let repo_cwd = repo_cwd.canonicalize().ok()?;
+    let common_dir = super::graph_git_train::resolve_git_common_dir(&repo_cwd)
+        .and_then(|path| path.canonicalize().map_err(|error| error.to_string()))
+        .ok()?;
+    let mut matching = registry
+        .machine(machine)
+        .ok()?
+        .mappings
+        .iter()
+        .filter(|(id, mapping)| {
+            requested_project.is_none_or(|requested| id.as_str() == requested)
+                && mapping.remote_root.canonicalize().is_ok_and(|root| {
+                    root == repo_cwd || root == common_dir || root.join(".git") == common_dir
+                })
+        });
+    let (project_id, _) = matching.next()?;
+    matching.next().is_none().then(|| project_id.clone())
 }
 
 fn prepare_pre_verify_guards_for_step(
@@ -3941,6 +3972,7 @@ pub(super) fn handle_submit(
                     merge_from_steps: s.merge_from_steps.clone(),
                     git_join_only: s.git_join_only,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: s.blackboard_reads.clone(),
                     blackboard_writes: s.blackboard_writes.clone(),
                     blackboard_reads_injected: 0,
@@ -9267,6 +9299,7 @@ enum GraphLaunchJob {
         root_origin: Option<String>,
         remote_sources: Vec<super::graph_git_train::RemoteCommitSource>,
         local_machine: String,
+        requested_project: Option<String>,
     },
     StepStart {
         graph: NativeGraphRecord,
@@ -9792,6 +9825,10 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                             idx,
                                         ),
                                         local_machine: st.host.clone(),
+                                        requested_project: graph.steps[idx]
+                                            .delegation
+                                            .project_id
+                                            .clone(),
                                     });
                                     continue;
                                 }
@@ -11310,6 +11347,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
             root_origin,
             remote_sources,
             local_machine,
+            requested_project,
         } => {
             spawn_graph_launch_thread(
                 state,
@@ -11330,6 +11368,22 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                         &step_id,
                         &upstream_commits,
                     )
+                    .map(|joined_sha| {
+                        let registry = state_bg.lock().recover_poison().registry.clone();
+                        let project_id = joined_project_at(
+                            &registry,
+                            &local_machine,
+                            &repo_cwd,
+                            requested_project.as_deref(),
+                        );
+                        (
+                            joined_sha,
+                            NativeGraphJoinedPlacement {
+                                machine_id: local_machine,
+                                project_id,
+                            },
+                        )
+                    })
                     .map_err(|err| {
                         if fetch_failures.is_empty() {
                             err
@@ -11347,9 +11401,10 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     {
                         let now = unix_timestamp();
                         match join_res {
-                            Ok(joined_sha) => {
+                            Ok((joined_sha, placement)) => {
                                 current.steps[pos].origin_base_commit = root_origin;
                                 current.steps[pos].joined_commit = Some(joined_sha.clone());
+                                current.steps[pos].joined_placement = Some(placement);
                                 apply_commit_to_delegation(
                                     &mut current.steps[pos].delegation,
                                     Some(&joined_sha),
@@ -13031,6 +13086,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -13151,6 +13207,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -13186,6 +13243,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -13221,6 +13279,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -13256,6 +13315,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -13524,6 +13584,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -13874,6 +13935,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -13915,6 +13977,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14016,6 +14079,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -14305,6 +14369,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14375,6 +14440,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14410,6 +14476,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14553,6 +14620,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: vec!["api_contract".into()],
             blackboard_reads_injected: 0,
@@ -14647,6 +14715,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: vec!["api_contract".into()],
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14879,6 +14948,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -14914,6 +14984,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -15069,6 +15140,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -15355,6 +15427,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: vec![],
                     blackboard_writes: vec!["plan_verdict".into()],
                     blackboard_reads_injected: 0,
@@ -15456,6 +15529,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: vec![],
                     blackboard_writes: vec![],
                     blackboard_reads_injected: 0,
@@ -16053,6 +16127,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -16217,6 +16292,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -16575,6 +16651,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -16813,6 +16890,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -17121,6 +17199,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: vec![],
             blackboard_writes: vec![],
             blackboard_reads_injected: 0,
@@ -17454,6 +17533,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -17489,6 +17569,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -17525,6 +17606,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -17561,6 +17643,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -17649,6 +17732,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -17901,6 +17985,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -17989,6 +18074,7 @@ mod tests {
                 merge_from_steps: Vec::new(),
                 git_join_only: false,
                 joined_commit: None,
+                joined_placement: None,
                 blackboard_reads: Vec::new(),
                 blackboard_writes: Vec::new(),
                 blackboard_reads_injected: 0,
@@ -18270,6 +18356,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     base_from_step: None,
                     origin_base_commit: None,
                     blackboard_reads: Vec::new(),
@@ -18374,6 +18461,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     base_from_step: None,
                     origin_base_commit: None,
                     blackboard_reads: Vec::new(),
@@ -18553,6 +18641,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     base_from_step: None,
                     origin_base_commit: None,
                     blackboard_reads: Vec::new(),
@@ -18632,6 +18721,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -18758,6 +18848,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -18828,6 +18919,7 @@ mod tests {
                     merge_from_steps: Vec::new(),
                     git_join_only: false,
                     joined_commit: None,
+                    joined_placement: None,
                     blackboard_reads: Vec::new(),
                     blackboard_writes: Vec::new(),
                     blackboard_reads_injected: 0,
@@ -19043,6 +19135,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -19272,6 +19365,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -19501,6 +19595,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             base_from_step: None,
             origin_base_commit: None,
             blackboard_reads: Vec::new(),
@@ -20155,6 +20250,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             base_from_step: None,
             origin_base_commit: Some(base_sha.into()),
             blackboard_reads: Vec::new(),
@@ -20392,6 +20488,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -20509,6 +20606,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -20754,6 +20852,48 @@ mod tests {
     }
 
     #[test]
+    fn joined_project_uses_the_mapped_git_store_on_the_coordinator() {
+        let dir = std::env::temp_dir().join(format!("bridget-git-join-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let repo = dir.join("mirror.git");
+        let checkout = dir.join("checkout");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet", "--bare"])
+                .arg(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::write(checkout.join(".git"), format!("gitdir: {}\n", repo.display())).unwrap();
+        let registry = crate::registry::AgentRegistry::from_json(
+            &json!({"machines":{"cartae":{
+                "enabled":true,"worker_id":"worker-cartae","provisioning_revision":1,
+                "credential_fingerprint":"0000000000000000000000000000000000000000000000000000000000000001",
+                "mappings":{"auto-parix":{
+                    "source_host":"mac","source_root":"/Users/moi/parix",
+                    "remote_root":repo,"expected_git_identity":repo,"mapping_revision":1
+                }}
+            }}})
+            .to_string(),
+            dir.join("agents.json"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            joined_project_at(&registry, "cartae", &checkout, None).as_deref(),
+            Some("auto-parix")
+        );
+        assert_eq!(
+            joined_project_at(&registry, "cartae", &checkout, Some("other")),
+            None
+        );
+        assert_eq!(joined_project_at(&registry, "other", &checkout, None), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn spec473_git_join_remote_commit_source_covers_produce_verify_and_downstream_base_from_step() {
         let dir = std::env::temp_dir().join(format!(
             "bridget-spec473-git-join-remote-{}",
@@ -20849,6 +20989,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
@@ -21014,6 +21155,29 @@ mod tests {
             )
             .is_none()
         );
+
+        // Une fusion neuve connaît son dépôt, même après relecture du graphe.
+        mixed_steps[2].joined_placement = Some(NativeGraphJoinedPlacement {
+            machine_id: "cartae".into(),
+            project_id: Some(project_id.into()),
+        });
+        let mixed_steps: Vec<NativeGraphStepRecord> =
+            serde_json::from_slice(&serde_json::to_vec(&mixed_steps).unwrap()).unwrap();
+        let source = resolve_joined_commit_source_for_step(
+            &mixed_steps,
+            &store,
+            owner,
+            &mixed_steps[2],
+            None,
+            Some(sha_joined),
+            &mut mixed_del,
+        )
+        .expect("le dépôt de la fusion reste la source après une fusion multi-hôte");
+        assert_eq!(source.machine_id, "cartae");
+        assert_eq!(source.project_id, project_id);
+        assert_eq!(source.origin_base_commit.as_deref(), Some(sha_origin));
+        assert_eq!(source.produced_commit, sha_joined);
+        assert_eq!(mixed_del.machine_id.as_deref(), Some("cartae"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -21292,6 +21456,7 @@ mod tests {
             merge_from_steps: Vec::new(),
             git_join_only: false,
             joined_commit: None,
+            joined_placement: None,
             blackboard_reads: Vec::new(),
             blackboard_writes: Vec::new(),
             blackboard_reads_injected: 0,
