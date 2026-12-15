@@ -701,12 +701,26 @@ def format_wake_message(
         f"- Heure UTC : {ts}",
         f"- Incidents a prendre en charge : {len(to_wake)}",
     ]
+    # Une mention libre aide le mainteneur mais ne change jamais le réveil.
+    try:
+        catalog = _load_sibling("incident-rules.py", "bridget_incident_rules")
+        rules = catalog.load()
+    except (OSError, ValueError, ImportError, SyntaxError):
+        rules = {}
     for item in to_wake:
         inc = item["incident"]
         reg_tag = " [REGRESSION]" if inc.get("is_regression") else ""
         lines.append(
             f"- [{inc['incident_id']}] [{inc['severity']}]{reg_tag} {inc['summary']}"
         )
+        if rules and inc.get("signature", "").startswith("silent_report:"):
+            codes = catalog.mentions(rules, inc["summary"])
+            if codes:
+                lines.append("Pistes du catalogue à vérifier • " + ", ".join(codes[:4]))
+                if len(codes) == 1:
+                    advice = [r for (code, _), r in rules.items() if code == codes[0]]
+                    if len(advice) == 1:
+                        lines.append("Conseil à confirmer selon le contexte. " + advice[0]["message"])
     ids_hint = " ".join(item["incident"]["incident_id"] for item in to_wake)
     lines.append(
         "Prise en charge anti-spam : declarer le debut d'intervention avec "

@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -163,6 +164,7 @@ def _consult_shared_registry(
             "ssh",
             "-o",
             "ConnectTimeout=4",
+            "--",
             master_ssh,
             "python3",
             "/home/moi/10.Scripts/64.bridget/scripts/incident-registry.py",
@@ -183,12 +185,32 @@ def _consult_shared_registry(
         for ref in references[:5]:
             cmd.extend(["--ref", ref])
         try:
+            # SSH transmet une commande texte au shell distant. Conserver les limites
+            # des champs, notamment les espaces, apostrophes et parenthèses.
+            cmd = cmd[:5] + [shlex.join(cmd[5:])]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8, check=False)
             if proc.returncode == 0 and proc.stdout.strip():
                 return json.loads(proc.stdout)
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
             return None
     return None
+
+
+def catalog_advice(code, action, facts):
+    path = Path(__file__).resolve().with_name("incident-rules.py")
+    try:
+        spec = importlib.util.spec_from_file_location("bridget_incident_rules", path)
+        rules = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rules)
+        entry = rules.lookup(rules.load(), code, action.strip().lower())
+    except (OSError, ValueError, ImportError, SyntaxError):
+        return {"catalog_unavailable": True}
+    if not entry:
+        return {}
+    missing = sorted(set(entry["requires"]) - set(facts))
+    return {"category": entry["category"], "guidance": entry["message"],
+            "missing_facts": missing, "confirmed": bool(entry["requires"])
+            and not missing and set(facts).issubset(rules.FACTS)}
 
 
 def evaluate_incident(
@@ -200,6 +222,8 @@ def evaluate_incident(
     build_id: str,
     blocking: bool = False,
     recovered: bool = False,
+    facts: tuple[str, ...] = (),
+    unexpected: bool = False,
     reporter: str | None = None,
     task_id: str | None = None,
     graph_id: str | None = None,
@@ -207,7 +231,7 @@ def evaluate_incident(
     recipient_state: str | None = None,
     in_flight_secs: int | None = None,
     caller_kind: str | None = None,
-    cache_path: Path = DEFAULT_CACHE,
+    cache_path: Path | None = DEFAULT_CACHE,
     dedup_secs: int = DEFAULT_DEDUP_SECS,
     record: bool = False,
     incidents_db: Path | None = None,
@@ -219,8 +243,15 @@ def evaluate_incident(
     rec_state = str(recipient_state or "").strip().lower()
     caller = str(caller_kind or "").strip().lower()
 
+    advice = catalog_advice(norm_code, action, facts)
+    allow_filter = not blocking and not unexpected
+    if advice.pop("confirmed", False) and allow_filter:
+        return {**advice, "verdict": "expected", "reason": "verified_context",
+                "explanation": "Le code, l’outil et les faits fournis correspondent à une règle.",
+                "next_action": advice["guidance"], "dedup_key": f"{norm_code}@{build_id}"}
+
     # 1. Faux positif : message in_flight vers un agent occupe en tour continu.
-    if any(tok in norm_code for tok in IN_FLIGHT_TOKENS):
+    if allow_filter and action == "bridget_send" and norm_code in (*IN_FLIGHT_TOKENS, "delivery_in_flight"):
         if rec_state in ACTIVE_BUSY_STATES:
             return {
                 "verdict": "false_positive",
@@ -233,20 +264,11 @@ def evaluate_incident(
                 "next_action": "Attendre la fin du tour du destinataire puis relire le recu avant tout signalement.",
                 "dedup_key": f"{norm_code}@{build_id}",
             }
-        if in_flight_secs is not None and in_flight_secs < DEFAULT_BUSY_WAIT_SECS and rec_state not in {"idle", "connected", "disconnected", "offline"}:
-            return {
-                "verdict": "false_positive",
-                "reason": "in_flight_too_early_without_recipient_state",
-                "explanation": (
-                    f"Attente de {in_flight_secs} s sans preuve que le destinataire est inactif. "
-                    "Un tour long (ex. Antigravity ou Codex) peut durer plus de 30 min."
-                ),
-                "next_action": "Verifier l'etat reel du destinataire (bridget_who) avant d'ouvrir un signalement.",
-                "dedup_key": f"{norm_code}@{build_id}",
-            }
+        if in_flight_secs is not None and 0 <= in_flight_secs < DEFAULT_BUSY_WAIT_SECS:
+            advice["guidance"] = "Vérifiez la présence du destinataire et relisez le reçu. La durée seule ne prouve pas une attente normale."
 
     # 2. Faux positif : file bridget queue vide depuis un BareClient (filtre R5 normal).
-    if any(tok in norm_code for tok in QUEUE_EMPTY_TOKENS) and caller == "bare_client":
+    if allow_filter and action in ("bridget_queue", "bridget queue") and norm_code in QUEUE_EMPTY_TOKENS and caller == "bare_client":
         return {
             "verdict": "false_positive",
             "reason": "bare_client_r5_filter",
@@ -259,7 +281,7 @@ def evaluate_incident(
         }
 
     # 2b. Faux positif : refus transitoire d'attestation pendant un redemarrage/reconnexion deja recupere.
-    if recovered and any(tok in norm_code for tok in TRANSIENT_RECONNECT_TOKENS):
+    if allow_filter and recovered and set(norm_code.split(":")).issubset(TRANSIENT_RECONNECT_TOKENS):
         return {
             "verdict": "false_positive",
             "reason": "transient_reconnect_recovered",
@@ -272,7 +294,7 @@ def evaluate_incident(
         }
 
     # 2c. Faux positif : cloture asynchrone de vue/arret enfant verifiee trop tot apres ack.
-    if recovered and any(tok in norm_code for tok in ASYNC_CLOSURE_TOKENS):
+    if allow_filter and recovered and norm_code in ASYNC_CLOSURE_TOKENS:
         return {
             "verdict": "false_positive",
             "reason": "async_closure_completed",
@@ -291,10 +313,15 @@ def evaluate_incident(
     refs_plain = [redact_secrets(x) for x in (request_id, task_id, graph_id) if x]
     severity = "blocking" if blocking else "info"
 
+    # Un ancien signalement bénin ne doit pas masquer une aggravation.
+    suffix = (":blocking" if blocking else "") + (":unexpected" if unexpected else "")
+    norm_code = redact_secrets(norm_code)
+    dedup_key = f"{norm_code}{suffix}@{build_id}"
+
     # 3. Consultation du registre partage cote serveur maitre (boucle anti-spam globale)
     incident_id: str | None = None
     reg_outcome = _consult_shared_registry(
-        signature=f"agent:{norm_code}",
+        signature=f"agent:{norm_code}{suffix}",
         build_id=build_id,
         title=f"{safe_code} ({safe_action})",
         summary=safe_summary,
@@ -310,6 +337,7 @@ def evaluate_incident(
         incident_id = inc.get("incident_id")
         if not reg_outcome.get("should_wake"):
             return {
+                **advice,
                 "verdict": "already_handled",
                 "reason": reg_outcome.get("reason") or inc.get("status") or "already_handled",
                 "incident_id": incident_id,
@@ -323,17 +351,17 @@ def evaluate_incident(
                     "Ton occurrence a ete comptabilisee sans reveiller le mainteneur en double."
                 ),
                 "next_action": "Poursuivre les travaux independants ; tu seras informe a la cloture si necessaire.",
-                "dedup_key": f"{norm_code}@{build_id}",
+                "dedup_key": dedup_key,
             }
 
     # 4. Repli local de deduplication par (code, build_id) si le registre distant est injoignable
-    dedup_key = f"{norm_code}@{build_id}"
-    if reg_outcome is None:
+    if reg_outcome is None and cache_path is not None:
         cache = load_cache(cache_path)
         last_reported = (cache.get("reported") or {}).get(dedup_key)
         if isinstance(last_reported, (int, float)) and (now_ts - int(last_reported)) < dedup_secs:
             age_min = (now_ts - int(last_reported)) // 60
             return {
+                **advice,
                 "verdict": "duplicate",
                 "reason": "already_reported_on_build",
                 "explanation": (
@@ -371,12 +399,13 @@ def evaluate_incident(
     ]
     report_body = "\n".join(report_lines)
 
-    if record and reg_outcome is None:
+    if record and reg_outcome is None and cache_path is not None:
         cache = load_cache(cache_path)
         cache.setdefault("reported", {})[dedup_key] = now_ts
         save_cache_atomic(cache_path, cache, now_ts)
 
     return {
+        **advice,
         "verdict": "send",
         "recommended_intent": "queue",
         "reply": False,
@@ -389,6 +418,7 @@ def evaluate_incident(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preview", action="store_true", help="Simulation isolée, sans réseau ni écriture")
     parser.add_argument("--project", required=True, help="Nom ou chemin absolu du projet appelant")
     parser.add_argument("--code", required=True, help="Code d'erreur ou symptome constate")
     parser.add_argument("--action", required=True, help="Action ou outil MCP tente")
@@ -402,6 +432,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--in-flight-secs", type=int, default=None, help="Duree d'attente en secondes")
     parser.add_argument("--caller-kind", default=None, help="Type d'appelant (ex. bare_client, agent)")
     parser.add_argument("--blocking", action="store_true", help="Indique un blocage actif du travail en cours")
+    parser.add_argument("--fact", action="append", default=[], help="Fait observé, répétable. Ne pas déduire du code seul.")
+    parser.add_argument("--unexpected", action="store_true", help="Contradiction, récidive ou autre anomalie à signaler malgré la règle")
     parser.add_argument("--recovered", action="store_true", help="Indique qu'un rejeu strict a deja reussi juste apres")
     parser.add_argument("--incidents-db", type=Path, default=None, help="Base locale incidents.db (prioritaire)")
     parser.add_argument("--master", default="cartae", help="Alias SSH du maitre pour consulter incidents.db (vide pour local seul)")
@@ -414,8 +446,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    build_id = args.build_id or detect_local_build_id(args.bridget_bin)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.preview and (args.record or args.incidents_db):
+        parser.error("--preview est incompatible avec --record et --incidents-db")
+    build_id = args.build_id or ("preview" if args.preview else detect_local_build_id(args.bridget_bin))
     master = args.master.strip() if args.master else None
     result = evaluate_incident(
         project=args.project,
@@ -425,6 +460,8 @@ def main(argv: list[str] | None = None) -> int:
         build_id=build_id,
         blocking=args.blocking,
         recovered=args.recovered,
+        facts=tuple(args.fact),
+        unexpected=args.unexpected,
         reporter=args.reporter,
         task_id=args.task_id,
         graph_id=args.graph_id,
@@ -432,17 +469,29 @@ def main(argv: list[str] | None = None) -> int:
         recipient_state=args.recipient_state,
         in_flight_secs=args.in_flight_secs,
         caller_kind=args.caller_kind,
-        cache_path=args.cache,
+        cache_path=None if args.preview else args.cache,
         dedup_secs=args.dedup_secs,
         record=args.record,
         incidents_db=args.incidents_db,
-        master_ssh=None if args.incidents_db else master,
+        master_ssh=None if args.preview or args.incidents_db else master,
     )
+    if args.preview:
+        result["preview"] = True
+        result.pop("report_body", None)
+        result.pop("recommended_intent", None)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(f"[incident-preflight] verdict={result['verdict']} dedup_key={result['dedup_key']}")
-        if result["verdict"] == "send":
+        if result.get("catalog_unavailable"):
+            print("Catalogue indisponible. Le traitement habituel reste actif.")
+        if result.get("guidance") and result["verdict"] != "expected":
+            print(f"conseil={result['guidance']}")
+            if result.get("missing_facts"):
+                print("Faits non confirmés : " + ", ".join(result["missing_facts"]))
+        if args.preview and result["verdict"] == "send":
+            print("Simulation uniquement. Le signalement resterait nécessaire.")
+        elif result["verdict"] == "send":
             print(f"intent_recommande={result['recommended_intent']} incident_id={result.get('incident_id')} reply=false")
             print("--- MESSAGE ---")
             print(result["report_body"])
