@@ -3429,7 +3429,21 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
 }
 
 fn graph_failure(code: &str, message: &str) -> Value {
-    let next_action = "Appliquez l'action indiquée dans message (déclaration des étapes, dépendances, catalogue ou placement), puis soumettez de nouveau le graphe. Rien n'a été lancé ; les autres travaux autorisés suivent leur propre état.";
+    let next_action = match code {
+        "graph_not_found" => {
+            "Vérifiez l’identifiant du graphe. Pour une consultation par MCP, utilisez le fil propriétaire ou demandez-lui le statut du graphe existant."
+        }
+        "task_not_found" | "not_found" => {
+            "Vérifiez l’identifiant et le type de l’élément recherché dans Activité & Graphes."
+        }
+        _ => {
+            "Appliquez l'action indiquée dans message (déclaration des étapes, dépendances, catalogue ou placement), puis soumettez de nouveau le graphe. Rien n'a été lancé ; les autres travaux autorisés suivent leur propre état."
+        }
+    };
+    graph_failure_with_action(code, message, next_action)
+}
+
+fn graph_failure_with_action(code: &str, message: &str, next_action: &str) -> Value {
     json!({
         "version": 1,
         "status": "refused",
@@ -3444,6 +3458,8 @@ fn graph_failure(code: &str, message: &str) -> Value {
         },
     })
 }
+
+const GRAPH_OWNER_ACCESS_NEXT_ACTION: &str = "Rétablissez le rattachement du fil propriétaire, puis reprenez avec le même identifiant de graphe.";
 
 fn graph_terminal_notice_intent(state: &str) -> Option<bridget_core::MessageIntent> {
     if state == "cancelled" {
@@ -4773,17 +4789,28 @@ pub(super) fn handle_status(
 ) -> Value {
     let st = state.lock().recover_poison();
     if let Err(code) = super::native_delegation::recheck_attested_thread_pub(&st, conn, thread) {
-        return graph_failure(&code, "Attestation du fil parent indisponible.");
+        return graph_failure_with_action(
+            &code,
+            "Attestation du fil parent indisponible.",
+            GRAPH_OWNER_ACCESS_NEXT_ACTION,
+        );
     }
     let Some((owner, _)) = live_connection_identity(&st, conn) else {
-        return graph_failure("identity_unavailable", "Identité parent indisponible.");
+        return graph_failure_with_action(
+            "identity_unavailable",
+            "Identité parent indisponible.",
+            GRAPH_OWNER_ACCESS_NEXT_ACTION,
+        );
     };
-    let Ok(Some(mut graph)) = st.delegation_store.get_graph(graph_id) else {
-        return graph_failure("graph_not_found", "Graphe introuvable.");
+    let mut graph = match st.delegation_store.get_graph(graph_id) {
+        Ok(Some(graph)) if graph.owner == owner => graph,
+        _ => {
+            return graph_failure(
+                "graph_not_found",
+                "Graphe introuvable dans votre périmètre de consultation. Le statut par MCP est réservé au fil propriétaire.",
+            );
+        }
     };
-    if graph.owner != owner {
-        return graph_failure("graph_not_found", "Graphe introuvable.");
-    }
     let now = unix_timestamp();
     let _ = sync_steps_from_tasks(&st, &mut graph, now);
     let _ = propagate_graph_state(&mut graph, now);
@@ -5341,10 +5368,18 @@ pub(super) fn handle_cancel(
         let st = state.lock().recover_poison();
         if let Err(code) = super::native_delegation::recheck_attested_thread_pub(&st, conn, thread)
         {
-            return graph_failure(&code, "Attestation du fil parent indisponible.");
+            return graph_failure_with_action(
+                &code,
+                "Attestation du fil parent indisponible.",
+                GRAPH_OWNER_ACCESS_NEXT_ACTION,
+            );
         }
         let Some((owner, _)) = live_connection_identity(&st, conn) else {
-            return graph_failure("identity_unavailable", "Identité parent indisponible.");
+            return graph_failure_with_action(
+                "identity_unavailable",
+                "Identité parent indisponible.",
+                GRAPH_OWNER_ACCESS_NEXT_ACTION,
+            );
         };
         let Ok(Some(mut graph)) = st.delegation_store.get_graph(graph_id) else {
             return graph_failure("graph_not_found", "Graphe introuvable.");
@@ -12972,6 +13007,73 @@ mod tests {
     use crate::delegation::DelegationStore;
     use bridget_transport::protocol::GraphConvergenceLoop;
     use bridget_transport::protocol::{AutoDelegateWorkload, DelegateGraphStep};
+
+    #[test]
+    fn existing_graph_access_refusals_keep_the_owner_boundary_and_never_request_submission() {
+        let (mut st, config) =
+            super::super::presence_tests::state_with_registered_agent("graph-access-guidance");
+        let project = bridget_transport::protocol::CommunicationProject {
+            host: "test".into(),
+            root: "/tmp/graph-access".into(),
+        };
+        for owner in ["owner", "peer"] {
+            st.graph_exec_identities.insert(
+                owner.into(),
+                (
+                    owner.into(),
+                    format!("{owner}-instance"),
+                    Some(project.clone()),
+                ),
+            );
+        }
+        let graph: NativeGraphRecord = serde_json::from_value(json!({
+            "graph_id": "graph-existing",
+            "owner": "owner",
+            "owner_instance": "owner-instance",
+            "request_id": "graph-access",
+            "on_failure": GraphFailurePolicy::StopDependents,
+            "notify_policy": GraphNotifyPolicy::OnGraphDoneOrFailure,
+            "communication_project": project,
+            "state": "running",
+            "topological_order": [],
+            "steps": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        st.delegation_store.save_graph(&graph).unwrap();
+        let state = Arc::new(Mutex::new(st));
+        assert_eq!(
+            handle_status("owner", &graph.graph_id, None, &state)["graph_id"],
+            graph.graph_id
+        );
+        for operation in [handle_status, handle_cancel] {
+            let peer = operation("peer", &graph.graph_id, None, &state);
+            assert_eq!(peer, operation("peer", "graph-missing", None, &state));
+            assert_eq!(peer["code"], "graph_not_found");
+            let action = peer["next_action"].as_str().unwrap();
+            assert!(action.contains("fil propriétaire"));
+            assert!(!action.contains("soumettez"));
+            assert_eq!(peer["detail"]["next_action"], action);
+            let unauthenticated = operation("unknown", &graph.graph_id, None, &state);
+            assert_eq!(unauthenticated["code"], "identity_unavailable");
+            assert_eq!(
+                unauthenticated["next_action"],
+                GRAPH_OWNER_ACCESS_NEXT_ACTION
+            );
+        }
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .delegation_store
+                .get_graph(&graph.graph_id)
+                .unwrap(),
+            Some(graph)
+        );
+        drop(state);
+        let _ = std::fs::remove_file(config.db_path);
+    }
 
     fn sample_auto(task: &str) -> AutoDelegateV2 {
         AutoDelegateV2 {
