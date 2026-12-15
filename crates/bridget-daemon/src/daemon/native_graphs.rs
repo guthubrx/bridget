@@ -3354,7 +3354,7 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
                 "state": s.state,
                 "task_id": s.task_id,
                 "error": projected_graph_step_error(s),
-                "error_detail": s.error_detail,
+                "error_detail": projected_graph_step_detail(s),
                 "factual_summary": s.factual_summary,
                 "result_excerpt": s.result_excerpt.as_deref().map(|r| truncate_chars(r, STATUS_EXCERPT_CHARS)),
                 "convergence": s.convergence_state,
@@ -6591,7 +6591,7 @@ pub(super) fn handle_activity_detail(
                     "cwd": step.delegation.cwd,
                     "task_prompt_excerpt": truncate_chars(&step.delegation.task, 4000),
                     "error": projected_graph_step_error(step),
-                    "error_detail": step.error_detail,
+                    "error_detail": projected_graph_step_detail(step),
                     "factual_summary": step.factual_summary,
                     "result_excerpt": step.result_excerpt.as_deref().map(|r| truncate_chars(r, 4000)),
                     "convergence": step.convergence_state,
@@ -6760,6 +6760,21 @@ fn map_items_failure_summary(items: &[NativeGraphMapItemRecord]) -> String {
     }
 }
 
+fn projected_graph_step_detail(step: &NativeGraphStepRecord) -> Option<Value> {
+    if step
+        .error
+        .as_deref()
+        .is_some_and(super::native_delegation::workspace_trust_failure)
+    {
+        return Some(json!({
+            "scope": "this_step",
+            "code": bridget_transport::acp::WORKSPACE_TRUST_REQUIRED,
+            "next_action": super::native_delegation::WORKSPACE_TRUST_GUIDANCE,
+        }));
+    }
+    step.error_detail.clone()
+}
+
 fn projected_graph_step_error(step: &NativeGraphStepRecord) -> Option<std::borrow::Cow<'_, str>> {
     let error = step.error.as_deref()?;
     // Les graphes terminés avant la correction gardent leur reçu d’origine.
@@ -6882,7 +6897,8 @@ fn requeue_map_item_after_start_failure(
     let start_failed = task
         .error
         .as_deref()
-        .is_some_and(|e| e.starts_with("remote_start_failed"));
+        .is_some_and(|e| e.starts_with("remote_start_failed")
+            && !super::native_delegation::workspace_trust_failure(e));
     let produced = task.mission_issued_at.is_some()
         || task
             .workspace
@@ -7807,6 +7823,48 @@ fn is_deterministic_verifier_engine_failure(err: Option<&str>) -> bool {
     };
     code.starts_with("remote_start_failed:model_not_accepted")
         || code.starts_with("remote_start_failed:command_missing")
+        || super::native_delegation::workspace_trust_failure(code)
+}
+
+fn verifier_choice_is_free(verify: &AutoDelegateV2) -> bool {
+    verify.engine.is_none()
+        && verify.model.is_none()
+        && verify.connection_id.is_none()
+        && verify.agent_type.is_none()
+        && verify
+            .pin
+            .as_ref()
+            .is_none_or(|pin| pin.engine.is_none() && pin.model.is_none())
+}
+
+/// Le refus porte sur un couple moteur/dossier. Aucun ajout de droit et
+/// aucune modification du choix explicite de la personne qui a créé le graphe.
+fn select_verifier_after_trust_refusal(
+    st: &DaemonState,
+    verify: &mut AutoDelegateV2,
+    excluded: &[&str],
+) -> Option<&'static str> {
+    use super::native_delegation as routing;
+    if !verifier_choice_is_free(verify) {
+        return None;
+    }
+    if let Some(tier) = verify.tier {
+        if !routing::resolve_capability_class_excluding_pub(st, verify, tier, excluded) {
+            return None;
+        }
+        verify.tier = None;
+    } else {
+        let pick = routing::pick_diverse_healthy_engine_pick_for_machine_pub(
+            st,
+            excluded,
+            verify.machine_id.as_deref(),
+        )?;
+        verify.engine = Some(pick.engine);
+        verify.model = pick.model;
+    }
+    let family =
+        routing::effective_engine_family(verify.engine.as_deref(), verify.model.as_deref());
+    (!family.is_empty() && !excluded.contains(&family)).then_some(family)
 }
 
 /// Détermine si l'échec d'un vérificateur en lecture seule provient d'un incident
@@ -8165,6 +8223,21 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     "failed" | "cancelled" => {
                         // Fail-open : un échec technique/quota du pré-vérificateur Classe B ne jette
                         // jamais le commit du producteur et passe la main au vérificateur principal.
+                        if task
+                            .error
+                            .as_deref()
+                            .is_some_and(super::native_delegation::workspace_trust_failure)
+                            && step
+                                .convergence
+                                .as_ref()
+                                .is_some_and(|c| verifier_choice_is_free(&c.verify))
+                        {
+                            let family = infer_engine_from_task(&task);
+                            if family != "auto" && !cs.verifier_exhausted_families.contains(&family)
+                            {
+                                cs.verifier_exhausted_families.push(family);
+                            }
+                        }
                         cs.pre_verify_active = false;
                         cs.pre_verify_completed_iteration = cs.current_iteration;
                         cs.verifier_task_id = None;
@@ -8245,7 +8318,7 @@ pub(crate) fn sync_convergence_step_from_tasks(
                                 task.error.as_deref(),
                             ))
                             && step.convergence.as_ref().is_some_and(|c| {
-                                c.verify.engine.is_none() && c.verify.model.is_none()
+                                verifier_choice_is_free(&c.verify)
                             })))
                         && cs.verifier_start_retries < MAX_VERIFIER_QUOTA_FAILOVERS =>
                 {
@@ -8306,7 +8379,12 @@ pub(crate) fn sync_convergence_step_from_tasks(
                     if !prod_fam.is_empty() && !next_excluded.contains(&prod_fam) {
                         next_excluded.push(prod_fam);
                     }
-                    let has_fallback =
+                    let can_exclude = !failed_fam.is_empty()
+                        || !task
+                            .error
+                            .as_deref()
+                            .is_some_and(super::native_delegation::workspace_trust_failure);
+                    let has_fallback = can_exclude &&
                         super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
                             st,
                             &next_excluded,
@@ -10481,7 +10559,6 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             dirty = true;
                             continue;
                         }
-                        consume_graph_budget(&mut graph, verify_is_frontier);
                         prepare_convergence_verify_delegation(
                             &graph.steps[idx].delegation,
                             graph.steps[idx].origin_base_commit.as_deref(),
@@ -10542,6 +10619,40 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             {
                                 orthogonal_flag =
                                     Some(!prod_fam.is_empty() && verify_fam != prod_fam);
+                            } else if !cs.verifier_exhausted_families.is_empty()
+                                && let Some(refusal) = graph.steps[idx]
+                                    .task_id
+                                    .as_deref()
+                                    .and_then(|id| st.delegation_store.get(id).ok().flatten())
+                                    .and_then(|t| t.error)
+                                    .filter(|e| {
+                                        super::native_delegation::workspace_trust_failure(e)
+                                    })
+                            {
+                                // La vue est déjà alignée sur la machine du commit. Ne jamais
+                                // revenir au moteur écarté par le repli sans contraintes.
+                                let Some(family) = select_verifier_after_trust_refusal(
+                                    &st,
+                                    &mut verify_del,
+                                    &excluded,
+                                ) else {
+                                    st.graph_launching_steps.remove(&launch_key);
+                                    let step = &mut graph.steps[idx];
+                                    step.state = "failed".into();
+                                    step.finished_at = Some(now);
+                                    step.error = Some(refusal);
+                                    if let Some(state) = step.convergence_state.as_mut() {
+                                        state.phase = "done".into();
+                                        state.outcome = Some("failed".into());
+                                        if let Some(iter) = state.iterations.last_mut() {
+                                            iter.finished_at = Some(now);
+                                        }
+                                    }
+                                    dirty = true;
+                                    continue;
+                                };
+                                orthogonal_flag = Some(!prod_fam.is_empty() && family != prod_fam);
+                                auto_orthogonal = false;
                             } else if !excluded.is_empty() {
                                 // Choix automatique : écarter aussi les familles dont la relecture
                                 // mesurée est aberrante (presque tout refusé au premier passage).
@@ -10579,6 +10690,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 orthogonal_flag = Some(false);
                             }
                         }
+                        consume_graph_budget(&mut graph, verify_is_frontier);
                         let mut verify_base_template = verify_del.clone();
                         if let Some(ref pv) = pre_verify_opt {
                             verify_base_template.task = format!(
@@ -11945,7 +12057,10 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                             | "origin_proof_busy"
                                             | "permission_attestation_unavailable"
                                     )
-                                    || code.starts_with("remote_start_failed"))
+                                    || (code.starts_with("remote_start_failed")
+                                        && !super::native_delegation::workspace_trust_failure(
+                                            code,
+                                        )))
                                     && current.steps[pos].convergence_state.as_ref().is_some_and(
                                         |cs| cs.verifier_start_retries < MAX_VERIFIER_START_RETRIES,
                                     )
@@ -19331,6 +19446,68 @@ mod tests {
         assert_eq!(pick.family, "antigravity");
         assert_eq!(pick.engine, "antigravity");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incident620_workspace_trust_is_not_transient_or_a_verdict() {
+        let code = "remote_start_failed:workspace_trust_required:exit=78";
+        assert!(is_deterministic_verifier_engine_failure(Some(code)));
+        assert!(!is_transient_verifier_start_failure(Some(code)));
+        assert!(!is_quota_exhausted_verifier_failure(Some(code)));
+        let label = format!("trust-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let (st, config) = super::super::presence_tests::state_with_registered_agent(&label);
+        let now = unix_timestamp();
+        let mut task = crate::delegation::lineage_test_task(
+            "ver-1",
+            "owner",
+            "inst",
+            "inst",
+            "child",
+            None,
+            "failed",
+            now - 10,
+        );
+        task.definition.command = "cursor-agent".into();
+        task.error = Some(code.into());
+        st.delegation_store
+            .insert(&task, "req-620", b"v620")
+            .unwrap();
+        let mut step = review_step(3, true);
+        let verify = &mut step.convergence.as_mut().unwrap().verify;
+        verify.engine = None;
+        assert!(verifier_choice_is_free(verify));
+        let mut alternative = verify.clone();
+        let other = select_verifier_after_trust_refusal(&st, &mut alternative, &["cursor"])
+            .expect("autre famille disponible");
+        assert_ne!(other, "cursor");
+        let all = ["cursor", "claude", "codex", "antigravity", "glm"];
+        assert!(select_verifier_after_trust_refusal(&st, &mut verify.clone(), &all).is_none());
+        let mut limited = verify.clone();
+        limited.tier = Some(bridget_transport::protocol::CapabilityClass::A);
+        assert!(select_verifier_after_trust_refusal(&st, &mut limited, &all).is_none());
+        verify.connection_id = Some("cursor-test".into());
+        assert!(!verifier_choice_is_free(verify));
+        let mut automatic = step.clone();
+        automatic.convergence.as_mut().unwrap().verify.connection_id = None;
+        let (changed, cancellations) = sync_convergence_step_from_tasks(&st, &mut automatic, now);
+        assert!(changed && cancellations.is_empty());
+        let next = automatic.convergence_state.unwrap();
+        assert_eq!(next.phase, "pending_verify");
+        assert_eq!(next.verifier_exhausted_families, vec!["cursor"]);
+        assert_eq!(next.last_producer_commit, Some("a".repeat(40)));
+        let (changed, cancellations) = sync_convergence_step_from_tasks(&st, &mut step, now);
+        assert!(changed && cancellations.is_empty());
+        assert_eq!(step.state, "failed");
+        assert_eq!(step.error.as_deref(), Some(code));
+        let state = step.convergence_state.as_ref().unwrap();
+        assert_eq!(state.verifier_start_retries, 0);
+        assert_eq!(state.last_producer_commit, Some("a".repeat(40)));
+        assert_eq!(
+            projected_graph_step_detail(&step).unwrap()["code"],
+            "workspace_trust_required"
+        );
+        drop(st);
+        let _ = std::fs::remove_file(&config.db_path);
     }
 
     #[test]

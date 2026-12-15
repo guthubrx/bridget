@@ -3341,3 +3341,43 @@ while read request; do :; done
     }
     panic!("le tour avec plan Cursor n'a pas abouti");
 }
+
+#[test]
+fn incident620_session_new_workspace_trust_is_a_closed_error() {
+    for raw in [
+        r#"{"code":-32600,"message":"Invalid request","data":"Workspace Trust Required:"}"#,
+        r#"{"code":-32602,"message":"Invalid request: Workspace Trust Required: test"}"#,
+        "timeout ACP pour session/new",
+    ] {
+        assert!(matches!(
+            classify_session_open_error(TransportError::DeliveryFailed(raw.into())),
+            TransportError::DeliveryFailed(reason) if reason == raw
+        ));
+    }
+    let script = r#"
+read initialize
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read session
+echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"data":{"workspacePath":"/private/test620"},"message":"Invalid request: Workspace Trust Required: /private/test620 is not trusted. Run agent with --trust"} }'
+while read remaining; do :; done
+"#;
+    let err = AcpTransport::spawn_with_session_config(
+        AcpOptions {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            queue_capacity: 2,
+            permissions: "deny".into(),
+            notify_timeout_secs: 2,
+            provider_observation: None,
+        },
+        false,
+        &[],
+        Vec::new(),
+        AcpSessionConfig::default(),
+    )
+    .err()
+    .expect("le fournisseur a refusé le dossier");
+    assert!(
+        matches!(err, TransportError::DeliveryFailed(ref reason) if reason == "workspace_trust_required")
+    );
+}

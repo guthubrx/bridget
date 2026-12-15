@@ -1120,6 +1120,9 @@ fn cmd_managed_wrapper(args: &[String]) {
     };
     if let Err(error) = crate::wrapper::launch_managed_acp(&args[0], &args[1], &definition) {
         eprintln!("bridget managed-wrapper: {error}");
+        if crate::wrapper::workspace_trust_refused(error.as_ref()) {
+            crate::cli_table::exit(crate::wrapper::WORKSPACE_TRUST_EXIT);
+        }
         crate::cli_table::exit(1);
     }
 }
