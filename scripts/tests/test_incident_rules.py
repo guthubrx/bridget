@@ -1,0 +1,218 @@
+"""Contrôles hors réseau des conseils et des conditions de filtrage."""
+
+import importlib.util
+import json
+from pathlib import Path
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def script(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / (name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+catalog = script("incident-rules")
+pre = script("incident-preflight")
+sentinel = script("incident-sentinel")
+
+
+def evaluate(code, action, **opts):
+    return pre.evaluate_incident(
+        code=code,
+        action=action,
+        project="test",
+        build_id="unit",
+        summary="Exemple",
+        cache_path=None,
+        **opts,
+    )
+
+
+class RulesTests(unittest.TestCase):
+    def test_exact_conditions_and_override_for_every_rule(self):
+        for (code, action), rule in catalog.load().items():
+            facts = tuple(rule["requires"])
+            with self.subTest(code=code, action=action):
+                res = evaluate(code, action)
+                self.assertEqual(res["guidance"], rule["message"])
+                self.assertEqual(res["verdict"], "send")
+                if not facts:
+                    continue
+                with patch.object(pre, "_consult_shared_registry") as remote:
+                    res = evaluate(code.upper(), action, facts=facts)
+                    self.assertEqual(res["verdict"], "expected")
+                    remote.assert_not_called()
+                for fact in facts:
+                    partial = tuple(f for f in facts if f != fact)
+                    self.assertEqual(
+                        evaluate(code, action, facts=partial)["verdict"], "send"
+                    )
+                for override in (dict(blocking=True), dict(unexpected=True)):
+                    self.assertEqual(
+                        evaluate(code, action, facts=facts, **override)["verdict"],
+                        "send",
+                    )
+                for c, a in [(code, "other"), ("prefix_" + code, action)]:
+                    self.assertEqual(evaluate(c, a, facts=facts)["verdict"], "send")
+
+    def test_mixed_or_repeated_incident_stays_visible(self):
+        unknown = evaluate("in_flight", "bridget_send", in_flight_secs=90)
+        self.assertEqual(unknown["verdict"], "send")
+        self.assertIn("présence", unknown["guidance"])
+        other = evaluate("in_flight", "another_tool", recipient_state="busy")
+        self.assertEqual(other["verdict"], "send")
+        for kw in [dict(blocking=True), dict(unexpected=True)]:
+            self.assertEqual(
+                evaluate("in_flight", "bridget_send", recipient_state="busy", **kw)[
+                    "verdict"
+                ],
+                "send",
+            )
+        for code in ("error_in_flight", "origin_binding_unavailable:unknown"):
+            self.assertEqual(
+                evaluate(code, "bridget_send", recipient_state="busy", recovered=True)[
+                    "verdict"
+                ],
+                "send",
+            )
+        self.assertEqual(
+            evaluate(
+                "agentstopped",
+                "bridget_journal",
+                facts=("task_closed", "result_readable"),
+            )["verdict"],
+            "send",
+        )
+
+    def test_bad_catalog_and_duplicate(self):
+        with patch.object(pre, "__file__", "/absent-test-331/pre.py"):
+            res = evaluate(
+                "role_scope_denied",
+                "bridget_specialists",
+                facts=("wrong_project_id", "corrected"),
+            )
+            self.assertTrue(res["catalog_unavailable"])
+            self.assertEqual(res["verdict"], "send")
+        sample = next(iter(catalog.load().values()))
+        for entries in [
+            [sample, sample],
+            [dict(sample, action="*")],
+            [dict(sample, category="defaut")],
+            [dict(sample, requires=["wrong"])],
+            [dict(sample, message="Bearer abcdef123456")],
+        ]:
+            with self.assertRaises(ValueError):
+                catalog.validate(entries)
+
+    def test_add_and_preview_portable_without_registration(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in (
+                "incident-rules.py",
+                "incident-rules.json",
+                "incident-preflight.py",
+            ):
+                shutil.copy(ROOT / name, d)
+            add = [
+                sys.executable,
+                "incident-rules.py",
+                "add",
+                "new_error",
+                "Contrôlez la version active du service.",
+            ]
+            subprocess.run(add, cwd=d, capture_output=True, check=True)
+            data = (Path(d) / "incident-rules.json").read_bytes()
+            self.assertNotEqual(
+                subprocess.run(add, cwd=d, capture_output=True).returncode, 0
+            )
+            self.assertEqual(data, (Path(d) / "incident-rules.json").read_bytes())
+            cmd = [
+                sys.executable,
+                "incident-preflight.py",
+                "--preview",
+                "--json",
+                "--code",
+                "new_error",
+                "--project",
+                "test",
+                "--action",
+                "bridget_send",
+                "--summary",
+                "aucun",
+                "--master",
+                "injoignable",
+            ]
+            result = json.loads(subprocess.check_output(cmd, cwd=d))
+            self.assertEqual(result["verdict"], "send")
+            self.assertEqual(result["guidance"], add[-1])
+            self.assertNotIn("report_body", result)
+            self.assertFalse(result["recorded"])
+            conflict = subprocess.run(cmd + ["--record"], cwd=d, capture_output=True)
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn(b"incompatible", conflict.stderr)
+
+    def test_review_and_sentinel_do_not_close_by_text(self):
+        self.assertEqual(
+            catalog.suggested_codes(
+                "wait_timeout=180 reply_timeout: 60 other_timeout=1"
+            ),
+            set(),
+        )
+        item = {
+            "incident_id": "abc",
+            "signature": "silent_report:xyz",
+            "severity": "blocking",
+            "summary": "AgentStopped proof_complete task_closed result_readable autre_refused",
+        }
+        alert = sentinel.format_wake_message(
+            [{"incident": item}], "build", "test", 1800000000
+        )
+        self.assertIn("[blocking]", alert)
+        self.assertIn("Pistes du catalogue", alert)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "incidents.db"
+            with sqlite3.connect(path) as con:
+                con.execute(
+                    "create table incidents(signature,title,summary,created_at)"
+                )
+                con.executemany(
+                    "insert into incidents values (?,?,?,?)",
+                    [
+                        (item["signature"], "test", item["summary"], 99999),
+                        ("agent:foo:unexpected", "foo (bridget_send)", "secret", 99998),
+                        ("agent:bar", "test", "secret", 1),
+                    ],
+                )
+            result = catalog.review(path, catalog.load(), 1, 100000)
+            self.assertEqual(result["tickets"], 2)
+            self.assertEqual(dict(result["candidates"]), {"foo": 1, "autre_refused": 1})
+            self.assertEqual(dict(result["mentions"]), {"agentstopped": 1})
+            self.assertNotIn("secret", str(result))
+
+    def test_remote_arguments_keep_boundaries(self):
+        with patch.object(pre.subprocess, "run") as call:
+            call.return_value = subprocess.CompletedProcess(
+                [], 0, '{"should_wake":true,"incident":{}}'
+            )
+            pre.evaluate_incident(
+                project="projet",
+                code="test",
+                action="lecture",
+                build_id="id",
+                summary="l'état (deux mots) et $HOME",
+                master_ssh="cartae",
+            )
+            argv = call.call_args.args[0]
+            self.assertEqual(argv[3:5], ["--", "cartae"])
+            self.assertEqual(len(argv), 6)
+            self.assertIn("l'état (deux mots) et $HOME", shlex.split(argv[-1]))
