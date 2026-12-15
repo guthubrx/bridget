@@ -24,6 +24,8 @@ use std::time::{Duration, SystemTime};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Marqueur fermé : le programme a répondu par une erreur au choix du modèle.
 pub const MODEL_NOT_ACCEPTED: &str = "acp_model_not_accepted";
+/// Refus explicite du dossier à l'ouverture, sans chemin ni options du fournisseur.
+pub const WORKSPACE_TRUST_REQUIRED: &str = "workspace_trust_required";
 /// Bandeau de vérification du compte reçu à la place du résultat du tour.
 pub const VERIFICATION_REQUIRED: &str = "acp_verification_required";
 /// Bandeau 404 reçu à la place du résultat du tour.
@@ -535,7 +537,8 @@ impl AcpTransport {
                     "cwd": std::env::current_dir().map_err(|err| TransportError::Io(err.to_string()))?,
                     "mcpServers": context.mcp_servers
                 }),
-            )?;
+            )
+            .map_err(classify_session_open_error)?;
             let session_id = session
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -2128,6 +2131,20 @@ fn force_stop_transport(
     let _ = child.wait();
     fail_waiters(waiters, reason);
     completions.lock().recover_poison().clear();
+}
+
+fn classify_session_open_error(error: TransportError) -> TransportError {
+    if let TransportError::DeliveryFailed(raw) = &error
+        && let Ok(response) = serde_json::from_str::<Value>(raw)
+        && response["code"].as_i64() == Some(-32600)
+        && response["message"].as_str().is_some_and(|message| {
+            message.starts_with("Invalid request: Workspace Trust Required:")
+                || message.starts_with("Workspace Trust Required:")
+        })
+    {
+        return TransportError::DeliveryFailed(WORKSPACE_TRUST_REQUIRED.into());
+    }
+    error
 }
 
 fn request(

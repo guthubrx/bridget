@@ -5082,6 +5082,18 @@ fn spawn_managed_session_transport(
     }
 }
 
+// Le code de sortie est celui du wrapper supervisé, jamais celui du fournisseur.
+// Les anciens workers gardent leur reçu negotiation_failed et le format de retour.
+pub(crate) const WORKSPACE_TRUST_EXIT: i32 = 78;
+
+pub(crate) fn workspace_trust_refused(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<bridget_transport::TransportError>(),
+        Some(bridget_transport::TransportError::DeliveryFailed(reason))
+            if reason == bridget_transport::acp::WORKSPACE_TRUST_REQUIRED
+    )
+}
+
 pub fn launch_managed_acp(
     agent_type: &str,
     explicit_name: &str,
@@ -5115,6 +5127,8 @@ pub fn launch_managed_acp(
             && (detail.contains("os error 2") || detail.contains("No such file"))
         {
             "command_missing"
+        } else if workspace_trust_refused(error.as_ref()) {
+            bridget_transport::acp::WORKSPACE_TRUST_REQUIRED
         } else if detail.contains(bridget_transport::acp::MODEL_NOT_ACCEPTED) {
             "model_not_accepted"
         } else {

@@ -16973,10 +16973,11 @@ fn handle_worker_message(
                             && task.error.as_deref() == Some("remote_start_failed")))
                     && task.mission_issued_at.is_none()
                 {
-                    let detail = match observation.exit_code {
-                        Some(code) => format!("remote_start_failed:{}:exit={code}", failure.code()),
-                        None => format!("remote_start_failed:{}", failure.code()),
-                    };
+                    let detail = native_delegation::startup_failure_detail(
+                        failure,
+                        observation.exit_code,
+                        &task.definition.protocol,
+                    );
                     task.error = Some(detail);
                     if st.delegation_store.save(&task).is_err() {
                         return refused(WorkerRefusal::StoreUnavailable);

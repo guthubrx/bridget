@@ -31267,3 +31267,31 @@ fn refus_compte_ancien_cede_a_une_lecture_d_usage_plus_recente() {
             .launch_blocked
     );
 }
+
+#[test]
+fn incident620_workspace_trust_requires_correlated_acp_negotiation() {
+    use bridget_transport::protocol::WorkerStartupFailure as Failure;
+    let err = bridget_transport::TransportError::DeliveryFailed(
+        bridget_transport::acp::WORKSPACE_TRUST_REQUIRED.into(),
+    );
+    assert!(crate::wrapper::workspace_trust_refused(&err));
+    assert!(!crate::wrapper::workspace_trust_refused(
+        &bridget_transport::TransportError::Io(
+            bridget_transport::acp::WORKSPACE_TRUST_REQUIRED.into()
+        )
+    ));
+    let exit = Some(crate::wrapper::WORKSPACE_TRUST_EXIT);
+    let code = startup_failure_detail(Failure::NegotiationFailed, exit, "acp");
+    assert!(workspace_trust_failure(&code));
+    let msg = remote_start_error_message(&code).unwrap();
+    assert!(msg.contains("dossier") && msg.contains("propriétaire"));
+    for other in [
+        startup_failure_detail(Failure::NegotiationFailed, Some(1), "acp"),
+        startup_failure_detail(Failure::NegotiationFailed, None, "acp"),
+        startup_failure_detail(Failure::NegotiationFailed, exit, "codex_app_server"),
+        startup_failure_detail(Failure::ExitedBeforeReady, exit, "acp"),
+        startup_failure_detail(Failure::InvalidStatus, exit, "acp"),
+    ] {
+        assert!(!workspace_trust_failure(&other));
+    }
+}

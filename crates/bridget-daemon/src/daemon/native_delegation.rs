@@ -8658,7 +8658,41 @@ fn remote_spawn_quota_limit(error: &str) -> Option<usize> {
         .filter(|limit| *limit > 0)
 }
 
+pub(super) fn startup_failure_detail(
+    failure: bridget_transport::protocol::WorkerStartupFailure,
+    exit: Option<i32>,
+    protocol: &str,
+) -> String {
+    use bridget_transport::protocol::WorkerStartupFailure;
+    let code = match (protocol, failure, exit) {
+        (
+            "acp",
+            WorkerStartupFailure::NegotiationFailed,
+            Some(crate::wrapper::WORKSPACE_TRUST_EXIT),
+        ) => bridget_transport::acp::WORKSPACE_TRUST_REQUIRED,
+        _ => failure.code(),
+    };
+    match exit {
+        Some(exit) => format!("remote_start_failed:{code}:exit={exit}"),
+        None => format!("remote_start_failed:{code}"),
+    }
+}
+
+pub(super) const WORKSPACE_TRUST_GUIDANCE: &str = "Conservez la tâche, sa clé et les fichiers. Le fournisseur refuse d’ouvrir ce dossier sans approbation. Vérifiez le statut du graphe avant toute suite. Si ce fournisseur est imposé, demandez au propriétaire d’examiner le dossier exact sur la machine cible. Aucune approbation automatique. Les autres travaux autorisés peuvent continuer.";
+
+pub(super) fn workspace_trust_failure(error: &str) -> bool {
+    matches!(
+        error,
+        "workspace_trust_required"
+            | "remote_start_failed:workspace_trust_required"
+            | "remote_start_failed:workspace_trust_required:exit=78"
+    )
+}
+
 fn remote_start_error_message(error: &str) -> Option<&'static str> {
+    if workspace_trust_failure(error) {
+        return Some(WORKSPACE_TRUST_GUIDANCE);
+    }
     if error == "remote_start_failed" {
         return Some(
             "Relisez le statut de cette même tâche pour obtenir startup_check. La commande a échoué avant la remise de mission ; son diagnostic worker n’a pas encore été confirmé. Conservez tâche, clé et fichiers. Cette lecture ne relance rien ; les autres travaux autorisés suivent leur propre état.",
