@@ -6,6 +6,8 @@
 //! suivantes en parallèle dès que leurs dépendances sont terminées, propage les échecs selon
 //! `on_failure`, et réveille le parent une seule fois avec le bilan consolidé.
 
+mod map_hint;
+
 use super::*;
 use crate::convergence_metrics::ConvergenceMetricRawRow;
 use crate::delegation::{
@@ -351,6 +353,19 @@ pub(crate) fn validate_and_order_graph(
             }
         }
         if let Some(parent_id) = step.base_from_step.as_deref() {
+            if request
+                .steps
+                .iter()
+                .any(|p| p.step_id == parent_id && p.map.is_some())
+            {
+                return Err((
+                    "graph_invalid".into(),
+                    format!(
+                        "Pour réunir les résultats de la map '{parent_id}', utilisez depends_on et merge_from_steps dans '{}'. base_from_step attend un seul commit.",
+                        step.step_id
+                    ),
+                ));
+            }
             if !valid_step_id(parent_id) {
                 return Err((
                     "graph_invalid".into(),
@@ -1719,40 +1734,14 @@ fn resolve_step_base_from_parent(
                 "base_from_step_missing: étape parente '{parent_step_id}' introuvable pour '{step_id}'."
             )
         })?;
-    let parent_task_id = parent
-        .convergence_state
-        .as_ref()
-        .and_then(|cs| cs.producer_task_id.as_deref())
-        .or(parent.task_id.as_deref());
+    if parent.map.is_some() || parent.map_state.is_some() {
+        return Err(format!(
+            "base_from_step_map: utilisez merge_from_steps pour réunir les résultats de la map '{parent_step_id}'."
+        ));
+    }
+    let parent_task_id = output_task_id(parent);
     let parent_task = parent_task_id.and_then(|tid| store.get(tid).ok().flatten());
-    let parent_commit = parent
-        .joined_commit
-        .as_deref()
-        .filter(|s| is_valid_git_sha40(s))
-        .or_else(|| {
-            parent
-                .convergence_state
-                .as_ref()
-                .and_then(|cs| cs.last_producer_commit.as_deref())
-                .filter(|s| is_valid_git_sha40(s))
-        })
-        .or_else(|| {
-            parent
-                .factual_summary
-                .as_ref()
-                .and_then(extract_commit_from_factual_summary)
-        })
-        .or_else(|| {
-            parent_task
-                .as_ref()
-                .and_then(|t| t.workspace.as_ref())
-                .and_then(|ws| {
-                    ws.head_commit
-                        .as_deref()
-                        .or(ws.branch_commit.as_deref())
-                        .filter(|s| is_valid_git_sha40(s))
-                })
-        })
+    let parent_commit = output_commit(parent, parent_task.as_ref())
         .map(str::to_owned)
         .ok_or_else(|| {
             format!(
@@ -1948,59 +1937,97 @@ fn resolve_graph_step_tier_or_pin(
     }
 }
 
-fn collect_step_output_commits(
-    step: &NativeGraphStepRecord,
-    store: &crate::delegation::DelegationStore,
-) -> Vec<String> {
-    if let Some(ref joined) = step.joined_commit
-        && is_valid_git_sha40(joined)
-    {
-        return vec![joined.clone()];
-    }
-    if let Some(ref ms) = step.map_state {
-        let mut out = Vec::new();
-        for item in &ms.items {
-            if let Some(ref tid) = item.task_id
-                && let Ok(Some(t)) = store.get(tid)
-                && let Some(sha) = t
-                    .workspace
-                    .as_ref()
-                    .and_then(|ws| ws.head_commit.as_deref().or(ws.branch_commit.as_deref()))
-                    .filter(|s| is_valid_git_sha40(s))
-            {
-                out.push(sha.to_string());
-            }
-        }
-        return out;
-    }
-    let tid = step
-        .convergence_state
+fn output_task_id(step: &NativeGraphStepRecord) -> Option<&str> {
+    step.convergence_state
         .as_ref()
         .and_then(|cs| cs.producer_task_id.as_deref())
-        .or(step.task_id.as_deref());
-    let single = step
-        .convergence_state
+        .or(step.task_id.as_deref())
+}
+
+fn workspace_head(task: &crate::delegation::Task) -> Option<&str> {
+    let ws = task.workspace.as_ref()?;
+    ws.head_commit
+        .as_deref()
+        .or(ws.branch_commit.as_deref())
+        .filter(|s| is_valid_git_sha40(s))
+}
+
+// La fusion est la base de départ. Après réparation, le dernier commit
+// contrôlé fait foi pour la suite, les fusions et l'intégration finale.
+fn output_commit<'a>(
+    step: &'a NativeGraphStepRecord,
+    task: Option<&'a crate::delegation::Task>,
+) -> Option<&'a str> {
+    step.convergence_state
         .as_ref()
         .and_then(|cs| cs.last_producer_commit.as_deref())
         .filter(|s| is_valid_git_sha40(s))
-        .map(str::to_owned)
         .or_else(|| {
             step.factual_summary
                 .as_ref()
                 .and_then(extract_commit_from_factual_summary)
-                .map(str::to_owned)
         })
+        .or_else(|| task.and_then(workspace_head))
         .or_else(|| {
-            tid.and_then(|id| store.get(id).ok().flatten())
-                .and_then(|t| {
-                    t.workspace.and_then(|ws| {
-                        ws.head_commit
-                            .or(ws.branch_commit)
-                            .filter(|s| is_valid_git_sha40(s))
-                    })
-                })
-        });
-    single.into_iter().collect()
+            step.joined_commit
+                .as_deref()
+                .filter(|s| is_valid_git_sha40(s))
+        })
+}
+
+fn collect_step_output_commits(
+    step: &NativeGraphStepRecord,
+    store: &crate::delegation::DelegationStore,
+) -> Result<Vec<String>, String> {
+    if step.map.is_some() || step.map_state.is_some() {
+        let missing = |index: usize| {
+            format!(
+                "git_join_map_incomplete: vérifiez la tâche et le commit de l’élément {} de la map '{}'. Fusion suspendue pour éviter une intégration partielle. Conservez les résultats existants.",
+                index + 1,
+                step.step_id
+            )
+        };
+        let ms = step.map_state.as_ref().ok_or_else(|| missing(0))?;
+        let expected = step
+            .map
+            .as_ref()
+            .map_or(ms.items.len(), |spec| spec.items.len());
+        if ms.items.len() != expected || ms.items.is_empty() {
+            return Err(format!(
+                "git_join_map_incomplete: vérifiez la liste de la map '{}' avant fusion. {} éléments retrouvés pour {expected} attendus.",
+                step.step_id,
+                ms.items.len()
+            ));
+        }
+        let mut commits = Vec::with_capacity(expected);
+        for (index, item) in ms.items.iter().enumerate() {
+            if item.state != "completed"
+                || item.index != index
+                || step
+                    .map
+                    .as_ref()
+                    .is_some_and(|spec| spec.items[index] != item.item)
+            {
+                return Err(missing(index));
+            }
+            let task = item
+                .task_id
+                .as_deref()
+                .and_then(|tid| store.get(tid).ok().flatten())
+                .ok_or_else(|| missing(index))?;
+            commits.push(
+                workspace_head(&task)
+                    .ok_or_else(|| missing(index))?
+                    .to_owned(),
+            );
+        }
+        return Ok(commits);
+    }
+    let task = output_task_id(step).and_then(|tid| store.get(tid).ok().flatten());
+    Ok(output_commit(step, task.as_ref())
+        .map(str::to_owned)
+        .into_iter()
+        .collect())
 }
 
 struct PreparedPreVerifyGuards {
@@ -2016,6 +2043,7 @@ struct PreparedGraphLand {
     repo_cwd_opt: Option<std::path::PathBuf>,
     origin_base: Option<String>,
     leaf_commits: Vec<String>,
+    input_error: Option<String>,
     leaf_gate: Option<(Vec<String>, u64)>,
 }
 
@@ -2096,7 +2124,7 @@ fn prepare_step_git_join_inputs(
                 .clone()
                 .or_else(|| step_origin_base_commit(&src.delegation));
         }
-        let commits = collect_step_output_commits(src, store);
+        let commits = collect_step_output_commits(src, store)?;
         if commits.is_empty() {
             return Err(format!(
                 "git_join_commit_missing: l'étape amont '{src_id}' n'a produit aucun commit Git attesté pour '{}'.",
@@ -2241,6 +2269,7 @@ fn prepare_graph_land_train_inputs(
         .flat_map(|s| s.depends_on.iter().map(String::as_str))
         .collect();
     let mut leaf_commits: Vec<String> = Vec::new();
+    let mut input_error = None;
     let mut origin_base: Option<String> = None;
     let mut leaf_gate: Option<(Vec<String>, u64)> = None;
     let mut repo_cwd_opt: Option<std::path::PathBuf> = None;
@@ -2265,13 +2294,20 @@ fn prepare_graph_land_train_inputs(
         {
             leaf_gate = Some((gate.argv.clone(), gate.timeout_secs));
         }
-        leaf_commits.extend(collect_step_output_commits(step, store));
+        match collect_step_output_commits(step, store) {
+            Ok(commits) => leaf_commits.extend(commits),
+            Err(error) => {
+                input_error = Some(error);
+                break;
+            }
+        }
     }
     Some(PreparedGraphLand {
         policy,
         repo_cwd_opt,
         origin_base,
         leaf_commits,
+        input_error,
         leaf_gate,
     })
 }
@@ -3815,7 +3851,7 @@ pub(super) fn handle_submit(
                     "Cette request_id appartient déjà à un graphe de paramètres différents.",
                 );
             }
-            return graph_view(&existing);
+            return submission_view(&existing, None);
         }
 
         // Pré-contrôle statique du catalogue et de allowed_agent_types sur les producteurs
@@ -4215,9 +4251,14 @@ pub(super) fn handle_submit(
         let hint = build_graph_orchestration_hint(&st, &fg);
         (fg, hint)
     };
-    let mut view = graph_view(&final_graph);
-    if let Some(h) = hint {
-        view["orchestration_hint"] = h;
+    submission_view(&final_graph, hint)
+}
+
+// Le rapprochement des consignes ne doit pas alourdir chaque lecture du statut.
+fn submission_view(graph: &NativeGraphRecord, fallback: Option<Value>) -> Value {
+    let mut view = graph_view(graph);
+    if let Some(hint) = map_hint::within(graph).or(fallback) {
+        view["orchestration_hint"] = hint;
     }
     view
 }
@@ -4227,10 +4268,11 @@ pub(crate) fn build_graph_orchestration_hint(
     graph: &NativeGraphRecord,
 ) -> Option<Value> {
     if graph.steps.len() == 1 {
-        let other_single_active = st
-            .delegation_store
-            .active_graphs()
-            .unwrap_or_default()
+        let active = st.delegation_store.active_graphs().unwrap_or_default();
+        if let Some(hint) = map_hint::across(graph, &active) {
+            return Some(hint);
+        }
+        let other_single_active = active
             .into_iter()
             .filter(|g| {
                 g.state == "running"
@@ -4245,7 +4287,7 @@ pub(crate) fn build_graph_orchestration_hint(
                 "kind": "bundle_parallel_single_step_graphs",
                 "active_single_step_graphs": total,
                 "advice": format!(
-                    "Vous avez {total} graphes a 1 etape actifs en parallele : regroupez vos lots paralleles dans un seul bridget_delegate_graph (plusieurs steps racines avec tier: 'S'|'A'|'B' et owned_paths disjoints, ou une etape map: {{'items': [...], 'max_concurrency': 3}}), suivis d'une etape d'assemblage 0 jeton depends_on: [...], merge_from_steps: [...], git_join_only: true avec convergence (gate + verify) : un seul reveil parent et fusion Git verifiee."
+                    "Vous avez {total} graphes à une étape en parallèle. Pour le prochain lot indépendant, utilisez un seul bridget_delegate_graph avec plusieurs étapes racines et des périmètres distincts. Pour réunir leurs commits, ajoutez une étape avec depends_on, merge_from_steps et git_join_only. Ne relancez pas les travaux en cours."
                 ),
             }));
         }
@@ -4278,11 +4320,15 @@ pub(crate) fn build_standalone_burst_orchestration_hint(
     if owner.is_empty() || new_task_id.is_empty() {
         return None;
     }
-    let other_active = st
+    let active = st
         .delegation_store
         .list_standalone_tasks("active", 32)
-        .unwrap_or_default()
-        .into_iter()
+        .unwrap_or_default();
+    if let Some(hint) = map_hint::standalone(&active, owner, new_task_id) {
+        return Some(hint);
+    }
+    let other_active = active
+        .iter()
         .filter(|t| t.owner == owner && t.task_id != new_task_id)
         .count();
     if other_active >= 1 {
@@ -4291,7 +4337,7 @@ pub(crate) fn build_standalone_burst_orchestration_hint(
             "kind": "bundle_parallel_delegations_into_graph",
             "active_standalone_tasks": total,
             "advice": format!(
-                "Vous avez {total} missions bridget_auto_delegate isolees actives en parallele : regroupez-les dans un seul appel bridget_delegate_graph (plusieurs steps racines sans depends_on ou steps[0].map, avec merge_from_steps + git_join_only: true si code Git) pour un seul reveil en fin de lot et 0 boucle d'attente."
+                    "Vous avez {total} missions isolées en parallèle. Pour le prochain lot indépendant, utilisez un seul bridget_delegate_graph avec plusieurs étapes racines et des périmètres distincts. Ne relancez pas les travaux en cours."
             ),
         }));
     }
@@ -11408,7 +11454,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 && let Some(prepared) =
                     prepare_graph_land_train_inputs(&st.delegation_store, &st.registry, &graph)
             {
-                if prepared.repo_cwd_opt.is_none() {
+                if let Some(error) = &prepared.input_error {
+                    graph.land_receipt = Some(json!({
+                        "status": "skipped_incomplete_map",
+                        "error": error,
+                        "recorded_at": now,
+                    }));
+                    dirty = true;
+                } else if prepared.repo_cwd_opt.is_none() {
                     graph.land_receipt = Some(json!({
                         "status": "skipped_remote_or_missing_cwd",
                         "recorded_at": now,
@@ -13242,6 +13295,246 @@ mod tests {
             convergence: None,
             map: None,
         }
+    }
+
+    fn graph332(steps: Vec<NativeGraphStepRecord>) -> NativeGraphRecord {
+        serde_json::from_value(json!({
+            "graph_id":"graph-332", "owner":"owner", "owner_instance":"inst",
+            "request_id":"request-332", "on_failure":GraphFailurePolicy::StopDependents,
+            "notify_policy":GraphNotifyPolicy::OnGraphDoneOrFailure,
+            "state":"running", "topological_order":[], "steps":steps, "created_at":1,"updated_at":1
+        }))
+        .unwrap()
+    }
+
+    fn item332(id: &str) -> NativeGraphStepRecord {
+        let mut step = review_step(2, false);
+        step.step_id = id.into();
+        step.delegation = sample_auto(&format!(
+            "Relire le fichier prive-{id} et vérifier toutes les références"
+        ));
+        step.delegation.request_id = format!("req-{id}");
+        step.delegation.posture = Some(SpawnPosture::Discovery);
+        step.convergence = None;
+        step.convergence_state = None;
+        step
+    }
+
+    #[test]
+    fn incident332_map_hint_is_specific_private_and_read_only() {
+        let mut graph = graph332(vec![item332("a"), item332("b"), item332("c")]);
+        let before = graph.clone();
+        let hint = submission_view(&graph, None)["orchestration_hint"].clone();
+        assert_eq!(hint["kind"], "map_candidate");
+        assert_eq!(hint["step_ids"], json!(["a", "b", "c"]));
+        assert_eq!(hint["max_concurrency"], 3);
+        assert!(!hint.to_string().contains("prive-"));
+        assert_eq!(graph, before);
+        graph.steps[2].delegation.cwd = "/different".into();
+        assert_eq!(
+            submission_view(&graph, None)["orchestration_hint"]["step_ids"],
+            json!(["a", "b"])
+        );
+        graph.steps[1].delegation.task = graph.steps[0].delegation.task.clone();
+        assert!(
+            submission_view(&graph, None)
+                .get("orchestration_hint")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn incident332_repaired_join_feeds_next_step_and_next_merge() {
+        let store = DelegationStore::open(std::path::Path::new(":memory:")).unwrap();
+        let mut parent = review_step(3, false);
+        parent.step_id = "join".into();
+        parent.state = "completed".into();
+        parent.joined_commit = Some("b".repeat(40));
+        parent.git_join_only = true;
+        let mut next = sample_auto("suite");
+        next.workspace = Some(WorkspaceRequest::CommitView {});
+        let (sha, _, _) = resolve_step_base_from_parent(
+            std::slice::from_ref(&parent),
+            &store,
+            "owner",
+            "next",
+            "join",
+            &mut next,
+        )
+        .unwrap();
+        assert_eq!(sha, "a".repeat(40));
+        assert_eq!(next.expected_base_commit, Some(sha.clone()));
+        assert_eq!(
+            collect_step_output_commits(&parent, &store).unwrap(),
+            vec![sha]
+        );
+    }
+
+    #[test]
+    fn incident332_repeated_target_and_distinct_constraints() {
+        let mut a = item332("a");
+        let mut b = item332("b");
+        for s in [&mut a, &mut b] {
+            s.delegation.task = format!(
+                "Fichier {}. Relire le texte avec attention et relever les citations qui ont perdu leur source. Examiner chaque entrée complète et indiquer son origine dans le rapport. Vérifier les dates et donner les preuves dans un tableau pour le fichier {}.",
+                s.step_id, s.step_id
+            );
+        }
+        let mut g = graph332(vec![a, b]);
+        assert!(map_hint::within(&g).is_some());
+        g.steps[1].owned_paths = vec!["src/b".into()];
+        assert!(map_hint::within(&g).is_none());
+        g.steps[1].owned_paths.clear();
+        g.steps[1].delegation.task = "Réaliser une autre mission avec un résultat différent".into();
+        assert!(map_hint::within(&g).is_none());
+    }
+
+    #[test]
+    fn incident332_advice_respects_dependencies_scope_and_isolation() {
+        let mut g = graph332(vec![item332("a"), item332("b")]);
+        for s in &mut g.steps {
+            s.delegation.workspace = Some(WorkspaceRequest::Shared {});
+            s.delegation.posture = Some(SpawnPosture::Development);
+        }
+        assert_eq!(map_hint::within(&g).unwrap()["max_concurrency"], 1);
+        let mut child = item332("child");
+        child.depends_on = vec!["a".into()];
+        g.steps.push(child);
+        assert!(map_hint::within(&g).is_none());
+        g.steps.pop();
+        let other = g.steps.pop().unwrap();
+        let mut peer = graph332(vec![other]);
+        peer.graph_id = "other".into();
+        assert!(map_hint::across(&g, std::slice::from_ref(&peer)).is_some());
+        peer.owner = "elsewhere".into();
+        assert!(map_hint::across(&g, &[peer]).is_none());
+        let make = |id: &str| {
+            let mut t = crate::delegation::lineage_test_task(
+                id, "owner", "inst", "inst", "child", None, "working", 1,
+            );
+            let NativeDelegationRequest::Delegate { task, .. } = &mut t.request else {
+                panic!()
+            };
+            *task = item332(id).delegation.task;
+            t
+        };
+        let mut tasks = [make("a"), make("b")];
+        let hint = map_hint::standalone(&tasks, "owner", "a").unwrap();
+        assert_eq!(hint["kind"], "map_candidate");
+        assert!(!hint.to_string().contains("prive-"));
+        tasks[0].owner_instance = "elsewhere".into();
+        assert!(map_hint::standalone(&tasks, "owner", "a").is_none());
+    }
+
+    #[test]
+    fn incident332_map_has_no_unique_base_even_before_admission() {
+        let mut lot = sample_step("lot", &[], "Traiter les modules");
+        lot.map = Some(GraphMapSpec {
+            items: vec!["a".into(), "b".into()],
+            max_concurrency: 1,
+            reuse_workers: false,
+            fail_fast: false,
+        });
+        let mut next = sample_step("suite", &["lot"], "Examiner le résultat");
+        next.delegation.posture = Some(SpawnPosture::Discovery);
+        next.delegation.workspace = Some(WorkspaceRequest::CommitView {});
+        next.base_from_step = Some("lot".into());
+        let (code, msg) = validate_and_order_graph(&DelegateGraphRequest {
+            request_id: "lot-332".into(),
+            title: None,
+            roadmap_ref: None,
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            on_complete_handoff: None,
+            steps: vec![lot, next],
+            on_approve_land: None,
+        })
+        .unwrap_err();
+        assert_eq!(code, "graph_invalid");
+        assert!(msg.contains("merge_from_steps"), "{msg}");
+    }
+
+    #[test]
+    fn incident332_incomplete_map_blocks_join_and_land_without_losing_other_outputs() {
+        let (st, _config) = super::super::presence_tests::state_with_registered_agent("map-332");
+        let store = &st.delegation_store;
+        let mut map = item332("lot");
+        map.state = "completed".into();
+        let spec = GraphMapSpec {
+            items: vec!["x".into(), "y".into()],
+            max_concurrency: 2,
+            reuse_workers: false,
+            fail_fast: false,
+        };
+        let mut ms = init_map_state(&spec);
+        for (item, id) in ms.items.iter_mut().zip(["a", "b"]) {
+            let mut task = crate::delegation::lineage_test_task(
+                id,
+                "owner",
+                "inst",
+                "inst",
+                id,
+                None,
+                "result_available",
+                1,
+            );
+            task.workspace = Some(crate::delegation::WorkspaceRecord {
+                strategy: crate::delegation::WorkspaceStrategy::Worktree,
+                commit_view: None,
+                state: crate::delegation::WorkspaceState::Kept,
+                toplevel: "/tmp".into(),
+                path: "/tmp".into(),
+                branch: id.into(),
+                base_commit: "0".repeat(40),
+                head_commit: Some(id.repeat(40)),
+                branch_commit: None,
+                head_on_branch: Some(true),
+                commit_count: Some(1),
+                commits: vec![],
+                truncated: false,
+                dirty: Some(false),
+            });
+            store
+                .insert(&task, &format!("req-{id}"), id.as_bytes())
+                .unwrap();
+            item.state = "completed".into();
+            item.task_id = Some(id.into());
+        }
+        map.map = Some(spec);
+        map.map_state = Some(ms);
+        assert_eq!(
+            collect_step_output_commits(&map, store).unwrap(),
+            vec!["a".repeat(40), "b".repeat(40)]
+        );
+        let err = resolve_step_base_from_parent(
+            std::slice::from_ref(&map),
+            store,
+            "owner",
+            "next",
+            "lot",
+            &mut sample_auto("suite"),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("merge_from_steps"));
+        map.map_state.as_mut().unwrap().items[1].task_id = None;
+        let mut next = item332("next");
+        next.merge_from_steps = vec!["lot".into()];
+        let err =
+            prepare_step_git_join_inputs(&[map.clone(), next], store, &st.registry, 1).unwrap_err();
+        assert!(err.contains("git_join_map_incomplete") && err.contains("élément 2"));
+        let mut graph = graph332(vec![map]);
+        graph.state = "completed".into();
+        graph.on_approve_land = Some(bridget_transport::protocol::GraphLandPolicy {
+            enabled: true,
+            target_branch: "main".into(),
+            run_gate_on_batch: true,
+        });
+        let prepared = prepare_graph_land_train_inputs(store, &st.registry, &graph).unwrap();
+        assert_eq!(prepared.input_error, Some(err));
+        assert!(prepared.leaf_commits.is_empty());
+        assert!(store.get("a").unwrap().is_some());
     }
 
     #[test]
