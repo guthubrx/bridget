@@ -39,6 +39,13 @@ FACTS = (
     "not_recorded",
     "envelope_changed",
     "dirty_confirmed",
+    "provider_refusal_confirmed",
+    "engine_not_declared",
+    "separate_repo_missing_commit",
+    "schema_confirmed",
+    "deadline_confirmed",
+    "journal_recovered",
+    "own_child",
 )
 PRIVATE = re.compile(
     r"(?i)(?:https?://|/Users/|/home/|[\w.+-]+@[\w.-]+\.|bearer\s|sk-|gh[pousr]_|glpat-|rdm_|private key|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{32})"
@@ -117,6 +124,39 @@ def lookup(rules, code, action):
     return rules.get(("remote_start_failed", "*"))
 
 
+def placement_rules(rules, code, action):
+    # Le refus général recouvre plusieurs causes. Garder l'identité de la
+    # demande initiale et exiger une preuve distincte pour chaque branche.
+    if (code, action) != ("routing_candidate_unavailable", "bridget_auto_delegate"):
+        return []
+    return [rules[key, action] for key in
+            ("axis_value_not_declared", "mapping_unavailable", "workspace_dirty")
+            if (key, action) in rules and rules[key, action]["requires"]]
+
+
+def dismissal_review(rules, signature, title):
+    """Le texte libre ne devient jamais une règle de filtrage."""
+    manual = {"status": "manual_review", "next_action": "Vérifiez le code et l’outil d’origine avant de proposer une règle."}
+    if not signature.startswith("agent:"):
+        return manual
+    code = signature[6:].lower().removesuffix(":unexpected").removesuffix(":blocking")
+    match = re.fullmatch(r"(.+) \((bridget_[a-z0-9_]+)\)", title.lower())
+    if (not match or not KEY.fullmatch(code) or PRIVATE.search(code)
+            or re.sub(r"\s+", "_", match[1].strip()) != code):
+        return manual
+    action = match[2]
+    entry = lookup(rules, code, action)
+    result = {"code": code, "action": action}
+    conditions = placement_rules(rules, code, action)
+    if entry and entry["requires"]:
+        conditions.append(entry)
+    if conditions:
+        return dict(result, status="verify_facts", evidence_options=[r["requires"] for r in conditions],
+                    next_action="Vérifiez les faits du cas et simulez le pré-tri avec et sans preuve. Maintenez les alertes bloquantes ou inattendues.")
+    return dict(result, status="advice_only" if entry else "missing_rule",
+                next_action="Si le refus est légitime et vérifiable, ajoutez une règle ciblée avec ses preuves et testez-la. Sinon documentez le risque qui impose de signaler.")
+
+
 def mentions(rules, body):
     # Le texte libre permet de suggérer une piste, jamais de décider du verdict.
     tokens = set(re.findall(r"-[0-9]+|[a-z0-9_]+", body.lower()))
@@ -170,14 +210,28 @@ def review(path, rules, days, now):
     """Un ticket est compté une seule fois par code, indépendamment des sondes."""
     counts = Counter()
     unknown = Counter()
+    dismissed = Counter()
+    gaps = Counter()
     unclassified = total = 0
     con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
     try:
-        for signature, title, summary in con.execute(
-            "SELECT signature,title,summary FROM incidents WHERE created_at>=? AND created_at<?",
+        # Accepter aussi les anciennes extractions sans état de clôture.
+        has_status = any(col[1] == "status" for col in con.execute("PRAGMA table_info(incidents)"))
+        query = (
+            "SELECT signature,title,summary,status FROM incidents WHERE created_at>=? AND created_at<?"
+            if has_status else
+            "SELECT signature,title,summary,NULL FROM incidents WHERE created_at>=? AND created_at<?"
+        )
+        for signature, title, summary, status in con.execute(
+            query,
             (now - days * 86400, now),
         ):
             total += 1
+            if status == "dismissed":
+                check = dismissal_review(rules, signature, title)
+                dismissed[check["status"]] += 1
+                if check["status"] in ("missing_rule", "advice_only"):
+                    gaps[check["code"] + " (" + check["action"] + ")"] += 1
             if signature.startswith("agent:"):
                 code = (
                     signature[6:]
@@ -206,6 +260,8 @@ def review(path, rules, days, now):
     return dict(
         days=days,
         tickets=total,
+        dismissed_review=dict(dismissed),
+        dismissed_gaps=gaps.most_common(),
         mentions=counts.most_common(),
         candidates=unknown.most_common(),
         without_code=unclassified,

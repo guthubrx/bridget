@@ -40,6 +40,64 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_recent_refusals_stay_local_only_with_evidence(self):
+        for code, facts in [
+            ("invalid_prompt", ("provider_refusal_confirmed",)),
+            ("routing_candidate_unavailable", ("not_recorded", "engine_not_declared")),
+            ("routing_candidate_unavailable", ("not_recorded", "separate_repo_missing_commit")),
+            ("routing_candidate_unavailable", ("not_recorded", "dirty_confirmed")),
+        ]:
+            with self.subTest(code=code, facts=facts):
+                with patch.object(pre, "_consult_shared_registry") as registry:
+                    result = evaluate(code, "bridget_auto_delegate", facts=facts, record=True)
+                    self.assertEqual(result["verdict"], "expected")
+                    self.assertEqual(result["next_action"], result["guidance"])
+                    self.assertNotIn("report_body", result)
+                    registry.assert_not_called()
+                for missing in facts:
+                    partial = tuple(f for f in facts if f != missing)
+                    self.assertEqual(evaluate(code, "bridget_auto_delegate", facts=partial)["verdict"], "send")
+                for extra in ({"blocking": True}, {"unexpected": True}):
+                    self.assertEqual(evaluate(code, "bridget_auto_delegate", facts=facts, **extra)["verdict"], "send")
+        for extra in ("engine_not_declared", "unknown_fact"):
+            facts = ("not_recorded", "separate_repo_missing_commit", extra)
+            self.assertEqual(evaluate("routing_candidate_unavailable", "bridget_auto_delegate", facts=facts)["verdict"], "send")
+
+    def test_exact_native_refusal_only(self):
+        terminal = "terminal Codex: failed:cause=invalid_prompt"
+        for action in ("bridget_task_status", "bridget_auto_delegate"):
+            self.assertEqual(evaluate(terminal, action)["verdict"], "expected")
+            for code in ("invalid_prompt", "terminal Codex: failed", terminal + ":unknown", "note " + terminal):
+                self.assertEqual(evaluate(code, action)["verdict"], "send")
+            self.assertEqual(evaluate(terminal, action, blocking=True)["verdict"], "send")
+        self.assertEqual(evaluate(terminal, "bridget_send")["verdict"], "send")
+
+    def test_dismissal_checks_the_action_and_evidence(self):
+        reg = script("incident-registry")
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "incidents.db"
+            con = reg.connect_db(db)
+            try:
+                for code, action, expected in [
+                    ("invalid_prompt", "bridget_task_status", "verify_facts"),
+                    ("invalid_prompt", "bridget_send", "advice_only"),
+                    ("other_error", "bridget_send", "missing_rule"),
+                ]:
+                    item = reg.report_incident(
+                        con, signature="agent:" + code, build_id=action,
+                        title=f"{code} ({action})", summary="private text",
+                        severity="info", reporter="test", references=[], now=90000
+                    )["incident"]
+                    out = reg.dismiss_incident(con, item["incident_id"], "private note", now=90001)
+                    check = out["preflight_review"]
+                    self.assertEqual(check["status"], expected)
+                    self.assertNotIn("private", str(check))
+                review = catalog.review(db, catalog.load(), 1, 100000)
+                self.assertEqual(review["dismissed_review"], {"verify_facts": 1, "advice_only": 1, "missing_rule": 1})
+                self.assertNotIn("private", str(review))
+            finally:
+                con.close()
+
     def test_remote_start_preserves_evidence_and_never_filters(self):
         prefix = "remote_start_failed:"
         for reason, category in [

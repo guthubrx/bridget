@@ -202,15 +202,26 @@ def catalog_advice(code, action, facts):
         spec = importlib.util.spec_from_file_location("bridget_incident_rules", path)
         rules = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rules)
-        entry = rules.lookup(rules.load(), code, action.strip().lower())
-    except (OSError, ValueError, ImportError, SyntaxError):
+        catalog = rules.load()
+        action = action.strip().lower()
+        entry = rules.lookup(catalog, code, action)
+        options = rules.placement_rules(catalog, code, action)
+        if options:
+            # Une seule cause entièrement attestée, jamais un mélange de candidats.
+            matches = [r for r in options if set(r["requires"]) == set(facts)]
+            if len(matches) == 1:
+                entry = matches[0]
+            else:
+                return {"category": entry["category"], "guidance": entry["message"],
+                        "evidence_options": [r["requires"] for r in options], "confirmed": False}
+    except (OSError, ValueError, ImportError, SyntaxError, TypeError, AttributeError):
         return {"catalog_unavailable": True}
     if not entry:
         return {}
     missing = sorted(set(entry["requires"]) - set(facts))
     return {"category": entry["category"], "guidance": entry["message"],
             "missing_facts": missing, "confirmed": bool(entry["requires"])
-            and not missing and set(facts).issubset(rules.FACTS)}
+            and set(facts) == set(entry["requires"])}
 
 
 def evaluate_incident(
@@ -243,6 +254,10 @@ def evaluate_incident(
     rec_state = str(recipient_state or "").strip().lower()
     caller = str(caller_kind or "").strip().lower()
 
+    # Seul le champ terminal exact identifie ce refus. Ne jamais analyser le récit.
+    if code == "terminal Codex: failed:cause=invalid_prompt":
+        norm_code = "invalid_prompt"
+        facts = (*facts, "provider_refusal_confirmed")
     advice = catalog_advice(norm_code, action, facts)
     allow_filter = not blocking and not unexpected
     if advice.pop("confirmed", False) and allow_filter:
@@ -489,6 +504,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"conseil={result['guidance']}")
             if result.get("missing_facts"):
                 print("Faits non confirmés : " + ", ".join(result["missing_facts"]))
+            if result.get("evidence_options"):
+                print("Vérifiez un seul cas parmi " + " ou ".join(
+                    " + ".join(option) for option in result["evidence_options"]))
         if args.preview and result["verdict"] == "send":
             print("Simulation uniquement. Le signalement resterait nécessaire.")
         elif result["verdict"] == "send":
