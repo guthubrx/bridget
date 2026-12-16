@@ -793,7 +793,7 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(alerts(), [])
             self.assertEqual(len(alerts(None)), 1 - n)
 
-    def test_progress_echo_checks_each_identity_and_rechecks_after_timer_jitter(self):
+    def progress_fixture(self):
         con = create_fixture_db(":memory:")
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row
@@ -824,6 +824,40 @@ class IncidentSentinelTests(unittest.TestCase):
                 con, "maint", now, live_agents={parent: {"state": state}},
             )
 
+        return con, alerts, body, sender, parent, did, other, mid
+
+    def test_progress_with_issued_at_requires_the_actual_send_time(self):
+        con, alerts, _, sender, parent, did, other, mid = self.progress_fixture()
+        note = (
+            f"L’avancement {mid} de {sender} vers le coordinateur {parent} reste en_vol dans le journal. "
+            f"Rejeu strict de bridget_send avec le même identifiant et issued_at 100 toujours in_flight, "
+            f"delivery_id {did}. Le destinataire apparaît connecté et occupé. "
+            "Aucune perte établie, délai d’accusé supérieur à deux minutes."
+        )
+        for duration in ("deux minutes", "120 secondes", "2 min", "une minute"):
+            self.assertFalse(alerts(note.replace("deux minutes", duration)))
+        self.assertTrue(alerts(note, now=1000))
+        self.assertTrue(alerts(note, state="idle"))
+        for changed in (
+            note.replace("100", "101"), note.replace("100", "100.5"),
+            note.replace("100", "inconnu"), note.replace("100", "100, issued_at 101"),
+            note.replace(sender, other), note.replace(parent, other), note.replace(did, other),
+            note.replace("dans le journal", "pour un autre message"),
+            note.replace("occupé", "occupé après la fin du tour"),
+            note.replace("connecté et occupé", "connecté mais pas occupé"),
+            note.replace("Le destinataire", "Le demandeur"),
+            note.replace("Rejeu", "Réponse attendue. Rejeu"),
+            note.replace("deux minutes", "deux minutes, réponse attendue"),
+            note + " Le travail est arrêté.",
+        ):
+            self.assertTrue(alerts(changed), changed)
+        # Le journal peut être écrit après la création du reçu.
+        con.execute("UPDATE ledger SET ts=101 WHERE id=?", (mid,))
+        self.assertFalse(alerts(note))
+        self.assertTrue(alerts(note.replace("100", "101")))
+
+    def test_progress_echo_checks_each_identity_and_rechecks_after_timer_jitter(self):
+        con, alerts, body, sender, parent, did, other, mid = self.progress_fixture()
         self.assertFalse(alerts())
         self.assertFalse(alerts(body.replace("Livraison", "delivery_id")))
         self.assertTrue(alerts(state="idle"))

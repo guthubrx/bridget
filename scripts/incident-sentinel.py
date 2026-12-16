@@ -613,8 +613,12 @@ def detect_disk_pressure(
 _IN_FLIGHT_RE = re.compile(r"\b(?:in_flight|en[ _]vol|dispatching)\b", re.I)
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 _WAIT_REF_RE = re.compile(
-    rf"\b(par|parent|destinataire|coordinateur|delivery_id|livraison)\s*[:=]?\s*({_UUID_RE.pattern})",
+    rf"\b(par|de|parent|destinataire|coordinateur|delivery_id|livraison)\s*[:=]?\s*({_UUID_RE.pattern})",
     re.I,
+)
+_WAIT_DURATION = (
+    r"(?:\d+|une?|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|quatorze)"
+    r" (?:s|secondes?|min|minutes?)"
 )
 # Un passage supplémentaire du minuteur (5 min, avec décalage et tolérance).
 _WAIT_RECHECK_SECS = 6 * 60
@@ -639,15 +643,16 @@ def _short_wait_verified(
         len(states) == 2 and set(states) == {"in_flight", "en_vol"}
         and len(ids) == len(deliveries) == 1
         and len(re.findall(r"\b(?:delivery_id|livraison)\b", note)) == 1
-        and re.search(r"\b(?:bridget_ledger|journal) (?:récent )?indique (?:(?:toujours|encore) )?en[ _]vol\b", note)
+        and any(re.search(r"\b(?:bridget_ledger|journal)\b", clause)
+                and re.search(r"\ben[ _]vol\b", clause) for clause in re.split(r"[.!?;]", note))
         and not re.search(r"\b(?:autre|second|deuxième) (?:envoi|avis|message)\b", note)
     )
     if not (
         (len(states) == 1 or ledger_echo)
-        and ("sans réponse attendue" in note or re.search(
-            r"\b(?:messages?|avis) (?:d[’']avancement|de progression)\b", note
-        ))
-        and re.search(r"\b(?:parent|destinataire|coordinateur) (?:est )?(?:occupé|connecté)\b", note)
+        and re.search(r"\b(?:sans réponse attendue|(?:messages?|avis) (?:d[’']avancement|de progression)"
+                      r"|(?:avancement|progression) mcp-)", note)
+        and re.search(r"\b(?:parent|destinataire|coordinateur) (?:(?:est|apparaît|semble) )?"
+                      r"(?:occupé|connecté)\b", note)
         and not set(re.findall(r"\bbridget_\w+", note)) - {"bridget_send", "bridget_ledger"}
     ):
         return False
@@ -656,7 +661,7 @@ def _short_wait_verified(
         r"sans refus explicite ni preuve de perte|sans preuve de perte ni de panne)\b", note,
     )
     if len(parts) != 2 or not re.fullmatch(
-        r"(?:, délai d[’']accusé (?:supérieur à |de )?\d+ secondes?"
+        rf"(?:, délai d[’']accusé (?:supérieur à |de )?{_WAIT_DURATION}"
         r"(?: pour un avis demandé immédiatement)?)?\.?"
         r"(?: aucun nouvel envoi(?: de cet avis)?\.?| signalement du délai de confirmation uniquement\.?)?",
         parts[1],
@@ -666,7 +671,10 @@ def _short_wait_verified(
         r"bloqu|blocage|perte|perdu|expir|dépass|manqu|urgent|refus|régression|"
         r"non (?:reçu|livré|remis)|pas reçu|unknown|ind.termin|orphelin|contradiction|"
         r"disparu|doublon|interrompu|répét|récidive|fin (?:du|de|de son) tour|"
-        r"tour (?:suivant|terminé)|nouveau tour|\breply\s*[:=]\s*true\b|[?]|[a-z]+_failed",
+        r"tour (?:suivant|terminé)|nouveau tour|\breply\s*[:=]\s*true\b|[?]|[a-z]+_failed|"
+        r"disponible|déconnecté|hors ligne|(?:pas|plus|non) (?:occupé|connecté)|"
+        r"(?<!sans )réponse attendue|(?:travail|tour) arrêté|"
+        r"aucun (?:avancement|progrès)|sans (?:avancement|progression)|à l[’']arrêt",
         parts[0],
     ):
         return False
@@ -696,7 +704,7 @@ def _short_wait_verified(
     try:
         rows = con.execute(
             f"""
-            SELECT d.idempotency_key, d.delivery_id, d.message_bytes, d.recipient_agent,
+            SELECT d.idempotency_key, d.delivery_id, d.message_bytes, d.recipient_agent, i.issued_at,
                    (l.sender = :sender AND i.issued_at <= l.ts AND l.ts <= :reported) AS linked,
                    (d.phase = 'acked'
                     AND i.state = 'terminal' AND i.public_result_kind = 'accepted'
@@ -716,6 +724,12 @@ def _short_wait_verified(
         ).fetchall()
         if len(rows) != len(ids) or {row[column] for row in rows} != set(ids):
             return False
+        # L'heure d'émission appartient au reçu, pas à l'écriture du journal.
+        # Une date citée pour plusieurs envois reste ambiguë.
+        if "issued_at" in note:
+            dates = re.findall(r"\bissued_at\s*[:=]?\s*(\d+)\b(?![.,]\d)", note)
+            if len(rows) != 1 or note.count("issued_at") != 1 or dates != [str(rows[0]["issued_at"])]:
+                return False
         parent = rows[0]["recipient_agent"]
         busy = (live_agents or {}).get(parent, {}).get("state") in ACTIVE_BUSY_STATES
         for row in rows:
@@ -737,12 +751,12 @@ def _short_wait_verified(
     if [ref for _, ref in labels] != references:
         return False
     for label, ref in labels:
-        if label == "par" and ref != report["sender"]:
+        if label in ("par", "de") and ref != report["sender"]:
             return False
         if label in ("parent", "destinataire", "coordinateur") and ref != parent:
             return False
     if not deliveries:
-        return (references == [parent] and labels[0][0] != "par"
+        return (references == [parent] and labels[0][0] in ("parent", "destinataire", "coordinateur")
                 and not re.search(r"\b(?:delivery_id|livraison)\b", note))
     return set(deliveries) == {row["delivery_id"] for row in rows}
 
