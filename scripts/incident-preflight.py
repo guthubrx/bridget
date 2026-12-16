@@ -33,9 +33,9 @@ from typing import Any
 
 DEFAULT_CACHE = Path.home() / ".cache" / "bridget-core" / "incident-preflight-sent.json"
 DEFAULT_DEDUP_SECS = 6 * 3600
-DEFAULT_BUSY_WAIT_SECS = 1800
 ACTIVE_BUSY_STATES = {"busy", "working", "running", "in_turn", "streaming"}
-IN_FLIGHT_TOKENS = ("in_flight", "dispatching", "delivery_delay", "message_lent", "pending_delivery")
+IN_FLIGHT_TOKENS = ("in_flight", "en_vol", "dispatching", "delivery_delay", "message_lent", "pending_delivery")
+SHORT_ACK_SECS = 15 * 60  # Seuil par défaut de la sentinelle sur le coordinateur.
 QUEUE_EMPTY_TOKENS = ("queue_empty", "entries_empty", "bare_client", "file_vide")
 TRANSIENT_RECONNECT_TOKENS = (
     "origin_binding_unavailable",
@@ -265,9 +265,18 @@ def evaluate_incident(
                 "explanation": "Le code, l’outil et les faits fournis correspondent à une règle.",
                 "next_action": advice["guidance"], "dedup_key": f"{norm_code}@{build_id}"}
 
-    # 1. Faux positif : message in_flight vers un agent occupe en tour continu.
-    if allow_filter and action == "bridget_send" and norm_code in (*IN_FLIGHT_TOKENS, "delivery_in_flight"):
-        if rec_state in ACTIVE_BUSY_STATES:
+    # 1. Le journal et le reçu d'envoi nomment différemment la même attente.
+    if allow_filter and action in ("bridget_send", "bridget_ledger") and norm_code in (*IN_FLIGHT_TOKENS, "delivery_in_flight"):
+        if (set(facts) == {"all_deliveries_acked", "no_reply_expected"}
+                and in_flight_secs is not None and 0 <= in_flight_secs < SHORT_ACK_SECS):
+            return {
+                "verdict": "expected",
+                "reason": "all_progress_deliveries_acked",
+                "explanation": "Chaque avis sans réponse attendue a été acquitté. La lecture reste inconnue.",
+                "next_action": "Conservez les reçus et poursuivez le travail sans renvoyer les avis.",
+                "dedup_key": f"{norm_code}@{build_id}",
+            }
+        if not facts and rec_state in ACTIVE_BUSY_STATES:
             return {
                 "verdict": "false_positive",
                 "reason": "recipient_busy_in_turn",
@@ -279,8 +288,13 @@ def evaluate_incident(
                 "next_action": "Attendre la fin du tour du destinataire puis relire le recu avant tout signalement.",
                 "dedup_key": f"{norm_code}@{build_id}",
             }
-        if in_flight_secs is not None and 0 <= in_flight_secs < DEFAULT_BUSY_WAIT_SECS:
-            advice["guidance"] = "Vérifiez la présence du destinataire et relisez le reçu. La durée seule ne prouve pas une attente normale."
+        advice["guidance"] = (
+            "Vérifiez la présence du destinataire. Une connexion seule ne confirme aucune remise. "
+            "Relisez chaque identifiant dans bridget_ledger sans nouvel envoi. "
+            "Si tous les avis sans réponse attendue sont passés à recu en moins de 15 minutes, "
+            "refaites le pré-tri avec --fact all_deliveries_acked --fact no_reply_expected "
+            "et --in-flight-secs pour le délai maximal. Sinon signalez toute incertitude persistante."
+        )
 
     # 2. Faux positif : file bridget queue vide depuis un BareClient (filtre R5 normal).
     if allow_filter and action in ("bridget_queue", "bridget queue") and norm_code in QUEUE_EMPTY_TOKENS and caller == "bare_client":

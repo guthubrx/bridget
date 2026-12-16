@@ -631,6 +631,79 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(anomalies[0]["references"], ["t-link-queued"])
             con.close()
 
+    def test_grouped_progress_needs_every_receipt_for_the_same_parent(self):
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT)")
+        parent = "aaaaaaaa-1111-2222-3333-444444444444"
+        ids = ["mcp-123-12345678-1", "mcp-123-12345679-2"]
+        body = (
+            f"Projet, le 16/12. Les messages d’avancement {ids[0]} et {ids[1]} vers le parent "
+            f"{parent} apparaissent toujours en_vol dans le journal après rejeu strict. "
+            "Le parent est connecté. Retard d’accusé constaté, perte non établie."
+        )
+        con.execute("INSERT INTO ledger VALUES ('report', 229, 'src', 'maint', ?)", (body,))
+        con.execute("INSERT INTO ledger VALUES ('question', 99, 'maint', 'src', '')")
+        for mid, sent in zip(ids, [100, 123]):
+            msg = json.dumps({"id": mid, "from": "src", "to": parent, "reply": False})
+            con.execute("INSERT INTO ledger VALUES (?, ?, 'src', ?, '')", (mid, sent, parent))
+            con.execute(
+                """INSERT INTO send_deliveries
+                   (delivery_id, issuer_scope, operation_kind, idempotency_key, recipient_instance_id,
+                    delivery_generation, phase, expires_at, message_bytes, recipient_agent, acked_at)
+                   VALUES (?, 'scope', 'send', ?, 'inst', 1, 'acked', 5000, ?, ?, 237)""",
+                ("d-" + mid, mid, msg, parent),
+            )
+            con.execute(
+                """INSERT INTO idempotency_records
+                   VALUES ('scope','send',?,X'','terminal','accepted',NULL,NULL,?,5000)""",
+                (mid, sent),
+            )
+
+        def alerts(now=446):
+            return [a["key"] for a in sentinel.detect_silent_maintainer_reports(con, "maint", now)]
+
+        self.assertEqual(alerts(236), ["silent_report:report"])
+        self.assertEqual(alerts(), [])
+        for code in ("in_flight", "dispatching", "en vol"):
+            con.execute("UPDATE ledger SET body=? WHERE id='report'", (body.replace("en_vol", code),))
+            self.assertEqual(alerts(), [])
+        for changed in (
+            body.replace(ids[1], ids[0]), body.replace(ids[1], ids[1] + "9"),
+            body.replace(parent, "b" + parent[1:]), body + " Un avis a disparu.",
+            body.replace("Le parent", "Autre erreur. Le parent"),
+            body.replace("Le parent", "Un envoi est indéterminé. Le parent"),
+            body.replace("perte non établie", "perte avérée"),
+        ):
+            with self.subTest(changed=changed):
+                con.execute("UPDATE ledger SET body=? WHERE id='report'", (changed,))
+                self.assertEqual(alerts(), ["silent_report:report"])
+        con.execute("UPDATE ledger SET body=? WHERE id='report'", (body,))
+        for change, value in (
+            ("UPDATE send_deliveries SET phase=? WHERE idempotency_key=?", "dispatching"),
+            ("UPDATE send_deliveries SET phase=? WHERE idempotency_key=?", "indeterminate"),
+            ("UPDATE send_deliveries SET phase=? WHERE idempotency_key=?", "orphaned"),
+            ("UPDATE send_deliveries SET acked_at=? WHERE idempotency_key=?", None),
+            ("UPDATE send_deliveries SET recipient_agent=? WHERE idempotency_key=?", "other"),
+            ("UPDATE send_deliveries SET message_bytes=? WHERE idempotency_key=?", "{}"),
+        ):
+            with self.subTest(change=change, value=value):
+                con.execute("SAVEPOINT change")
+                con.execute(change, (value, ids[1]))
+                self.assertEqual(alerts(), ["silent_report:report"])
+                con.execute("ROLLBACK TO change")
+                con.execute("RELEASE change")
+        # La même clé dans un autre périmètre rend la preuve ambiguë.
+        con.execute(
+            """INSERT INTO send_deliveries
+               (delivery_id, issuer_scope, operation_kind, idempotency_key, recipient_instance_id,
+                delivery_generation, phase, expires_at, recipient_agent)
+               VALUES ('other', 'scope2', 'send', ?, 'inst', 1, 'dispatching', 5000, ?)""",
+            (ids[0], parent),
+        )
+        self.assertEqual(alerts(), ["silent_report:report"])
+
     def test_silent_wait_needs_the_exact_ack_and_no_other_problem(self):
         now = 1_797_409_540
         sent = now - 265
