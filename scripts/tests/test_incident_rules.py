@@ -119,6 +119,22 @@ class RulesTests(unittest.TestCase):
                      prefix + "workspace_trust_required:exit=78:other"):
             self.assertNotIn("guidance", evaluate(code, "bridget_graph_status"))
 
+    def test_storage_failure_is_guided_without_hiding_alerts(self):
+        code = "remote_start_failed:remote_commit_view_prepare:disk_full:cause=disk_full"
+        for options in ({}, {"blocking": True}, {"unexpected": True}):
+            result = evaluate(code, "bridget_task_status", **options)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("volume", result["guidance"])
+            self.assertIn(code, result["dedup_key"])
+        for other in (code + ":extra", code.replace("cause=disk_full", "cause=unknown"),
+                      code.replace("prepare:disk_full", "prepare:unauthorized")):
+            self.assertNotIn("guidance", evaluate(other, "bridget_task_status"))
+        review = catalog.dismissal_review(catalog.load(), "agent:" + code + ":blocking",
+                                          code + " (bridget_task_status)")
+        self.assertEqual(review["status"], "advice_only")
+        for invalid in ("disk_full:cause=disk_full", code + "=valeur", code + ":extra"):
+            self.assertFalse(catalog.valid_code(invalid))
+
     def test_exact_conditions_and_override_for_every_rule(self):
         for (code, action), rule in catalog.load().items():
             facts = tuple(rule["requires"])
