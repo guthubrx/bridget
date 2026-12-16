@@ -493,6 +493,11 @@ pub(crate) fn run(args: &[String]) {
                     token: (*token).into(),
                 },
             },
+            ["prepare-protected", token] => A::Updates {
+                request: Q::PrepareProtected {
+                    token: (*token).into(),
+                },
+            },
             ["finish", token] => A::Updates {
                 request: Q::Finish {
                     token: (*token).into(),

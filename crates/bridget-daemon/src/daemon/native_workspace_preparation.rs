@@ -206,6 +206,22 @@ pub(super) fn project(task: &Task, view: &mut Value) {
         return;
     }
     let suffix = error.strip_prefix(REMOTE_WORKSPACE_PREPARE_PREFIX).unwrap();
+    if matches!(suffix, "WorkerUnavailable" | "StaleConnection")
+        && task.state == "queued"
+        && !task.remote_prepared
+        && task.child_instance.is_none()
+        && task.launch_issued_at.is_none()
+        && task.mission_issued_at.is_none()
+        && task.result.is_none()
+    {
+        view["error_message"] = json!(
+            "Le service distant n’a pas confirmé la préparation de cette tâche. Le dossier peut déjà exister. Aucun lancement n’est enregistré. La cause de la coupure reste à vérifier."
+        );
+        view["error_recovery"] = json!(
+            "Le propriétaire doit relire cette tâche avec bridget_task_status. Si cet état persiste, annulez uniquement cette tâche avec bridget_task_cancel. Vérifiez la clôture native, le reçu et le dossier distant avant toute nouvelle demande. La même clé retrouve le reçu sans relancer la préparation. Si une preuve manque, signalez le cas au mainteneur. Les autres travaux peuvent continuer selon leur état."
+        );
+        return;
+    }
     let recognized = matches!(
         suffix,
         "WorkspacePrepareFailed"

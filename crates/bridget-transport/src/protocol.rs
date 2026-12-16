@@ -3074,6 +3074,9 @@ pub enum UpdateRequest {
     Prepare {
         token: String,
     },
+    PrepareProtected {
+        token: String,
+    },
     Finish {
         token: String,
     },

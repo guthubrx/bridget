@@ -181,11 +181,25 @@ pub(super) fn handle(
         use bridget_transport::protocol::UpdateRequest as Q;
         let result = (|| -> Result<serde_json::Value, &'static str> {
             match &request {
-                Q::Prepare { token } => {
-                    // L'état et le compteur sont observés sous le même verrou métier.
+                Q::Prepare { token } | Q::PrepareProtected { token } => {
+                    // Les lancements de graphe et les admissions peuvent survivre à
+                    // l'appel initial. Vérifier leurs gardes sous le même verrou que
+                    // la prise du bail, avant que le worker ait un reçu de commande.
                     let st = state.lock().recover_poison();
-                    if activation_blockers(&st)?["status"] != "idle_observed" {
+                    let blockers = activation_blockers(&st)?;
+                    if matches!(request, Q::Prepare { .. }) && blockers["status"] != "idle_observed"
+                    {
                         return Err("update_missions_active_or_unconfirmed");
+                    }
+                    if st.recovering
+                        || !st.graph_launching_steps.is_empty()
+                        || !st
+                            .routing_admission_claims
+                            .lock()
+                            .map_err(|_| "update_activity_unknown")?
+                            .is_empty()
+                    {
+                        return Err("update_operations_active");
                     }
                     st.update_gate.prepare(token)
                 }

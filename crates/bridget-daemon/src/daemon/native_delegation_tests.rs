@@ -28840,6 +28840,18 @@ fn spec208_interrupted_remote_preparation_is_read_only_and_epoch_scoped() {
     assert!(
         current_task_view(&st, &task, true).unwrap()["detail"]["admission_interruption"].is_null()
     );
+    for cause in ["WorkerUnavailable", "StaleConnection"] {
+        let mut interrupted = task.clone();
+        interrupted.error = Some(format!(
+            "remote_start_failed:remote_workspace_prepare:{cause}"
+        ));
+        let view = current_task_view(&st, &interrupted, true).unwrap();
+        assert_eq!(view["status"], "queued");
+        let guidance = view["error_recovery"].as_str().unwrap();
+        for word in ["bridget_task_cancel", "clôture", "dossier", "même clé"] {
+            assert!(guidance.contains(word), "{guidance}");
+        }
+    }
     st.coordinator_epoch += 1;
     let before = serde_json::to_vec(&task).unwrap();
     let receipt = st
