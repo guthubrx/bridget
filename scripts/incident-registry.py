@@ -23,6 +23,7 @@ Regles anti-spam et coupe-circuits :
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -629,7 +630,22 @@ def dismiss_incident(
             (reason.strip()[:500], ts, incident_id),
         )
         updated = con.execute("SELECT * FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
-    return _row_to_dict(updated)
+    result = _row_to_dict(updated)
+    # Contrôle systématique après le classement, sans altérer la base ni publier de règle.
+    try:
+        path = Path(__file__).resolve().with_name("incident-rules.py")
+        spec = importlib.util.spec_from_file_location("bridget_dismiss_rules", path)
+        rules = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rules)
+        result["preflight_review"] = rules.dismissal_review(
+            rules.load(), result["signature"], result["title"]
+        )
+    except (OSError, ValueError, ImportError, SyntaxError, AttributeError, TypeError):
+        result["preflight_review"] = {
+            "status": "catalog_unavailable",
+            "next_action": "Classement enregistré. Vérifiez le catalogue avant de conclure sur les prochains signalements.",
+        }
+    return result
 
 
 def can_autostart(

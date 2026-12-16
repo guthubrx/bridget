@@ -41,6 +41,13 @@ contrôles « coup d'après », correctif + déploiement flotte + vérifications
 réelles, retour ciblé au demandeur). Consigne permanente de François du
 2 décembre 2026.
 
+Décision de François du 16 décembre 2026. À chaque refus légitime, vérifier
+que le pré-tri donne à l’agent la marche à suivre et évite le signalement
+quand les faits sont établis. Lire le contrôle de clôture `preflight_review`,
+compléter les règles manquantes et tester la diffusion dans le même lot.
+Si les preuves ne permettent pas de trancher, documenter la limite et garder
+l’alerte. Un blocage ou une contradiction reste toujours à signaler.
+
 Pour chaque incident remonté, vérifier la cause réelle. Tout défaut confirmé de
 Bridget, y compris un message ou un conseil insuffisant, doit être corrigé puis
 livré dans le binaire actif, avec les contrôles ciblés utiles et les sources
