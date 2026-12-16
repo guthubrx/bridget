@@ -25,6 +25,15 @@ CATEGORIES = (
     "defaut",
 )
 KEY = re.compile(r"(?:-[0-9]{1,6}|[a-z0-9][a-z0-9_.:-]{0,95})")
+# Seuls les codes de préparation des vues portent ici un suffixe de cause.
+# Ne pas autoriser les paires clé=valeur libres dans le catalogue.
+VIEW_CODE = re.compile(r"remote_start_failed:remote_commit_view_prepare:[a-z_]{1,32}:cause=[a-z_]{1,32}")
+
+
+def valid_code(code):
+    return bool(KEY.fullmatch(code) or VIEW_CODE.fullmatch(code))
+
+
 # Ces faits sont attestés par l'appelant, jamais devinés dans un récit.
 FACTS = (
     "task_closed",
@@ -70,7 +79,7 @@ def validate(rows):
         )
         if (
             not all(isinstance(s, str) for s in (code, action, msg))
-            or not KEY.fullmatch(code)
+            or not valid_code(code)
             or (action != "*" and not KEY.fullmatch(action))
             or row["category"] not in CATEGORIES
         ):
@@ -141,7 +150,7 @@ def dismissal_review(rules, signature, title):
         return manual
     code = signature[6:].lower().removesuffix(":unexpected").removesuffix(":blocking")
     match = re.fullmatch(r"(.+) \((bridget_[a-z0-9_]+)\)", title.lower())
-    if (not match or not KEY.fullmatch(code) or PRIVATE.search(code)
+    if (not match or not valid_code(code) or PRIVATE.search(code)
             or re.sub(r"\s+", "_", match[1].strip()) != code):
         return manual
     action = match[2]
@@ -243,7 +252,7 @@ def review(path, rules, days, now):
                 action = re.search(r"\(([a-z0-9_.:-]+)\)$", title.lower())
                 if lookup(rules, code, action[1] if action else ""):
                     counts[code] += 1
-                elif KEY.fullmatch(code) and not PRIVATE.search(code):
+                elif valid_code(code) and not PRIVATE.search(code):
                     unknown[code] += 1
                 else:
                     unclassified += 1
