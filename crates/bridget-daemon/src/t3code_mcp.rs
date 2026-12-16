@@ -102,6 +102,21 @@ fn resolve_binding(
 
 fn binding_failure(error: crate::communication::client::ClientError) -> IdentityError {
     use crate::communication::client::ClientError;
+    // La vérification précède l'appel métier. Un éventuel envoi antérieur
+    // conserve son propre reçu et ne peut pas être déduit de cet échec.
+    macro_rules! transport {
+        ($cause:literal) => {
+            concat!(
+                "binding_transport_unavailable : ", $cause,
+                " Échec avant transmission de cet appel, pendant la vérification du lien avec Bridget. ",
+                "Vérifiez le retour du lien avec bridget_status. Pour une lecture de mission, ",
+                "reprenez bridget_task_status avec le même task_id. Pour un envoi ou un réveil, ",
+                "vérifiez d’abord tout reçu antérieur ou la liste des réveils. Gardez les mêmes clés ",
+                "et paramètres, ne recréez pas la mission. Aucune révocation de session établie. ",
+                "Si le problème persiste, signalez le code et l’heure. Les autres travaux suivent leur propre état."
+            )
+        };
+    }
     IdentityError::T3SessionUnavailableAt(match error {
         ClientError::Technical {
             code: "auxiliary_identity_unproven",
@@ -132,9 +147,13 @@ fn binding_failure(error: crate::communication::client::ClientError) -> Identity
             code: "daemon_protocol",
             ..
         } => "binding_protocol_invalid : réponse du démon invalide",
-        _ => {
-            "binding_transport_unavailable : connexion au démon interrompue ou délai dépassé ; aucune révocation de session établie. Attendez le retour du lien, puis reprenez la lecture avec bridget_task_status et le même task_id. Sans task_id, conservez request_id et tous les paramètres pour retrouver le sort de la demande. Si le refus persiste, signalez ce code ; ne recréez pas la mission et ne changez pas les permissions."
+        ClientError::Technical {
+            code: "daemon_unreachable",
+            message,
+        } if message == "réponse daemon indisponible : délai de lecture JSONL dépassé" => {
+            transport!("Délai de lecture dépassé (binding_read_timeout).")
         }
+        _ => transport!("Liaison indisponible, cause précise inconnue."),
     })
 }
 

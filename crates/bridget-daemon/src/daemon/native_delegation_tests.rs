@@ -31295,3 +31295,51 @@ fn incident620_workspace_trust_requires_correlated_acp_negotiation() {
         assert!(!workspace_trust_failure(&other));
     }
 }
+
+#[test]
+fn incident626_invalid_prompt_keeps_the_mission_and_explains_the_refusal() {
+    let (st, config, mut task, _) = remote162_capture_fixture();
+    task.state = "failed".into();
+    task.error = Some("terminal Codex: failed:cause=invalid_prompt".into());
+    for stopped in [false, true] {
+        task.cleanup_done = stopped;
+        let before = serde_json::to_value(&task).unwrap();
+        for full in [false, true] {
+            let view = current_task_view(&st, &task, full).unwrap();
+            assert!(
+                view["error_message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("règles d’utilisation")
+            );
+            assert!(
+                view["error_recovery"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Ne rejouez pas")
+            );
+            assert!(
+                view["error_human_action"]
+                    .as_str()
+                    .unwrap()
+                    .contains("utilisateur")
+            );
+            let detail = &view["detail"]["provider_failure"];
+            if full {
+                assert_eq!(detail["cause"], "invalid_prompt");
+                assert_eq!(detail["round"], task.round);
+                assert!(detail["verification"].as_str().unwrap().contains("refus"));
+            } else {
+                assert!(detail.is_null());
+            }
+        }
+        assert_eq!(serde_json::to_value(&task).unwrap(), before);
+    }
+    task.error = Some("terminal Codex: failed".into());
+    assert_eq!(
+        current_task_view(&st, &task, true).unwrap()["detail"]["provider_failure"]["cause"],
+        "unobserved"
+    );
+    drop(st);
+    cleanup(&config);
+}
