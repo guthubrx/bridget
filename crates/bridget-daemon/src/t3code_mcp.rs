@@ -240,6 +240,40 @@ fn attest_http(url: &str, authorization: &str) -> Result<SessionProof, IdentityE
     })
 }
 
+// Ne jamais refléter l'URL, les en-têtes ou le texte libre de la bibliothèque.
+fn attestation_transport_error(error: minreq::Error) -> IdentityError {
+    use std::io::ErrorKind;
+    macro_rules! report {
+        ($cause:literal) => {
+            IdentityError::T3SessionUnavailableAt(concat!(
+                "attestation_transport_unavailable : vérifiez le retour de la session avec bridget_status. ",
+                $cause,
+                " Pour une délégation, vérifiez tout reçu existant. Si une reprise est nécessaire, ",
+                "gardez la même clé et les mêmes paramètres. Si la liaison reste indisponible, ",
+                "signalez l’heure et le code au mainteneur. Les travaux indépendants peuvent continuer."
+            ))
+        };
+    }
+    match error {
+        minreq::Error::IoError(err) => match err.kind() {
+            ErrorKind::TimedOut => {
+                report!("Délai HTTP dépassé pendant la vérification de cette session.")
+            }
+            ErrorKind::ConnectionRefused => report!(
+                "Vérification de cette session impossible, connexion refusée par le service local."
+            ),
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof => {
+                report!("Connexion interrompue pendant la vérification de cette session.")
+            }
+            _ => report!("Échec de la liaison de cette session, cause exacte inconnue."),
+        },
+        _ => report!("Échange HTTP de cette session impossible, cause exacte inconnue."),
+    }
+}
+
 fn post(
     url: &str,
     authorization: &str,
@@ -258,8 +292,7 @@ fn post(
     if let Some(session_id) = session_id.as_ref() {
         request = request.with_header("Mcp-Session-Id", session_id);
     }
-    let response = request.send_lazy().map_err(|_| IdentityError::T3SessionUnavailableAt(
-        "attestation_transport_unavailable : transport T3 indisponible ou délai HTTP de 10 s dépassé"))?;
+    let response = request.send_lazy().map_err(attestation_transport_error)?;
     if !(200..300).contains(&response.status_code) {
         return Err(IdentityError::T3SessionUnavailableAt(
             match response.status_code {
@@ -294,7 +327,7 @@ fn post(
     let mut bytes = Vec::new();
     Read::take(response, MAX_RESPONSE + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| denied())?;
+        .map_err(|err| attestation_transport_error(err.into()))?;
     if bytes.len() as u64 > MAX_RESPONSE {
         return Err(denied());
     }

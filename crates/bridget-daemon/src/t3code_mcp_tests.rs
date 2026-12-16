@@ -496,3 +496,39 @@ fn spec348_namespace_permission_error_is_not_masked_as_t3_session_unavailable() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn incident624_transport_refusal_does_not_claim_a_timeout_or_retry_the_command() {
+    // Serveur local fermé avant le premier POST de vérification.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    let error = attest_http(&url, "Bearer PRIVATE").err().unwrap();
+    assert_eq!(error.code(), "t3_session_unavailable");
+    assert!(!is_transient_turn_handoff_refusal(&error));
+    let message = error.remediation();
+    assert!(message.starts_with("attestation_transport_unavailable"));
+    assert!(message.contains("connexion refusée"));
+    assert!(!message.contains("délai"));
+    assert!(message.contains("bridget_status") && message.contains("même clé"));
+    assert!(!message.contains("PRIVATE") && !message.contains(&url));
+}
+
+#[test]
+fn incident624_transport_reports_only_confirmed_causes() {
+    use std::io::{Error, ErrorKind};
+    for (kind, expected) in [
+        (ErrorKind::TimedOut, "Délai HTTP dépassé"),
+        (ErrorKind::ConnectionReset, "Connexion interrompue"),
+        (ErrorKind::BrokenPipe, "Connexion interrompue"),
+        (ErrorKind::UnexpectedEof, "Connexion interrompue"),
+        (ErrorKind::Other, "cause exacte inconnue"),
+    ] {
+        let err = attestation_transport_error(Error::new(kind, "PRIVATE").into());
+        assert!(err.remediation().contains(expected));
+        assert!(!err.remediation().contains("PRIVATE"));
+        assert!(!is_transient_turn_handoff_refusal(&err));
+    }
+    let unknown = attestation_transport_error(minreq::Error::InvalidUtf8InResponse);
+    assert!(unknown.remediation().contains("cause exacte inconnue"));
+}
