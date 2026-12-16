@@ -612,6 +612,12 @@ def detect_disk_pressure(
 
 _IN_FLIGHT_RE = re.compile(r"\b(?:in_flight|en[ _]vol|dispatching)\b", re.I)
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
+_WAIT_REF_RE = re.compile(
+    rf"\b(par|parent|destinataire|coordinateur|delivery_id|livraison)\s*[:=]?\s*({_UUID_RE.pattern})",
+    re.I,
+)
+# Un passage supplémentaire du minuteur (5 min, avec décalage et tolérance).
+_WAIT_RECHECK_SECS = 6 * 60
 _MAX_WAIT_MESSAGES = 16
 
 
@@ -623,15 +629,17 @@ def _short_wait_verified(
     note = body.casefold()
     # Le récit délimite la question. Seuls les reçus peuvent y répondre.
     states = _IN_FLIGHT_RE.findall(note)
-    references = _UUID_RE.findall(body)
+    references = _UUID_RE.findall(note)
     ids = re.findall(r"\bmcp-[\w-]+", body)
+    labels = _WAIT_REF_RE.findall(note)
+    deliveries = [ref for label, ref in labels if label in ("delivery_id", "livraison")]
     # L'envoi et sa relecture peuvent nommer deux fois la même attente.
     # N'accepter ce cas que pour une seule paire message/remise vérifiée plus bas.
     ledger_echo = (
         len(states) == 2 and states[0] == "in_flight" and states[1] in ("en_vol", "en vol")
-        and len(ids) == len(references) == 1
-        and note.count("delivery_id") == 1
-        and re.search(r"\bbridget_ledger (?:récent )?indique (?:toujours )?en[ _]vol\b", note)
+        and len(ids) == len(deliveries) == 1
+        and len(re.findall(r"\b(?:delivery_id|livraison)\b", note)) == 1
+        and re.search(r"\b(?:bridget_ledger|journal) (?:récent )?indique (?:toujours )?en[ _]vol\b", note)
         and not re.search(r"\b(?:autre|second|deuxième) (?:envoi|avis|message)\b", note)
     )
     if not (
@@ -725,15 +733,18 @@ def _short_wait_verified(
 
     if by_delivery:
         return True
-    if "delivery_id" not in note:
-        return references == [parent] and bool(re.search(
-            r"\b(?:parent|destinataire)\s*[:=]?\s*" + re.escape(parent) + r"\b", note
-        ))
-    receipts = {row["delivery_id"] for row in rows}
-    return (
-        set(references) - {parent} == receipts
-        and all(re.search(r"\bdelivery_id\s*[:=]?\s*" + re.escape(did) + r"\b", body) for did in receipts)
-    )
+    # Chaque identifiant cité doit correspondre au rôle annoncé, sans UUID résiduel.
+    if [ref for _, ref in labels] != references:
+        return False
+    for label, ref in labels:
+        if label == "par" and ref != report["sender"]:
+            return False
+        if label in ("parent", "destinataire", "coordinateur") and ref != parent:
+            return False
+    if not deliveries:
+        return (references == [parent] and labels[0][0] != "par"
+                and not re.search(r"\b(?:delivery_id|livraison)\b", note))
+    return set(deliveries) == {row["delivery_id"] for row in rows}
 
 
 def detect_silent_maintainer_reports(
@@ -752,6 +763,9 @@ def detect_silent_maintainer_reports(
     ):
         return []
     since = now - window_secs
+    # Une attente signalée tôt peut sortir de la fenêtre entre deux passages,
+    # juste avant le contrôle du seuil. Les nouveaux signalements restent prioritaires.
+    recheck_since = min(since, now - stuck_secs - _WAIT_RECHECK_SECS)
     rows = con.execute(
         """
         SELECT l.id, l.ts, l.sender, l.body,
@@ -777,15 +791,15 @@ def detect_silent_maintainer_reports(
                 AND r.target = l.sender
                 AND r.ts > l.ts
           )
-        ORDER BY l.ts ASC
+        ORDER BY (l.ts < ?), l.ts ASC
         LIMIT 50
         """,
-        (SILENT_RECENT_CONTACT_SECS, maintainer_id, maintainer_id, since),
+        (SILENT_RECENT_CONTACT_SECS, maintainer_id, maintainer_id, recheck_since, since),
     ).fetchall()
     anomalies: list[dict[str, Any]] = []
     for row in rows:
         body = " ".join(str(row["body"] or "").strip().split())
-        if not body:
+        if not body or (row["ts"] < since and not _IN_FLIGHT_RE.search(body)):
             continue
         msg_id = str(row["id"])
         # 1) Les reponses automatiques du pont T3 (t3code::reply_id "t3-<uuid>" ou
