@@ -603,12 +603,20 @@ def ssh_stderr_signature(exit_code, stderr):
     # Un texte inconnu reste explicitement inconnu.
     if exit_code != 255:
         return "unobserved"
+    if not stderr:
+        return "stderr_empty"
     known = ((b"Host key verification failed", "host_key_verification_failed"),
              (b"Permission denied (", "permission_denied"),
              (b"Connection refused", "connection_refused"),
              (b"Connection timed out", "connection_timed_out"),
              (b"Operation timed out", "connection_timed_out"),
              (b"Could not resolve hostname", "name_resolution_failed"),
+             (b"No route to host", "network_unreachable"),
+             (b"Network is unreachable", "network_unreachable"),
+             (b"mux_client_request_session: session request failed", "channel_open_failed"),
+             (b"open failed: administratively prohibited", "channel_open_failed"),
+             (b"Connection closed by ", "connection_closed"),
+             (b"Connection reset by peer", "connection_reset"),
              (b"kex_exchange_identification: Connection closed", "connection_closed"),
              (b"kex_exchange_identification: read: Connection reset", "connection_reset"))
     observed = {cause for text, cause in known if text in stderr[:65536]}

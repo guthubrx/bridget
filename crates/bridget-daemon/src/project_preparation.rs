@@ -76,6 +76,9 @@ fn process_diagnostic(request: &Value, answer: &Value) -> Option<Value> {
             | "name_resolution_failed"
             | "connection_closed"
             | "connection_reset"
+            | "network_unreachable"
+            | "channel_open_failed"
+            | "stderr_empty"
     ) {
         return None;
     }
@@ -231,6 +234,9 @@ mod tests {
             "name_resolution_failed",
             "connection_closed",
             "connection_reset",
+            "network_unreachable",
+            "channel_open_failed",
+            "stderr_empty",
         ] {
             answer["detail"]["stderr_signature"] = json!(cause);
             let log = process_diagnostic(&request, &answer).unwrap();

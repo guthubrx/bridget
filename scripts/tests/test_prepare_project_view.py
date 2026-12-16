@@ -32,6 +32,13 @@ class PremiereVue(unittest.TestCase):
                  (b'ssh: Could not resolve hostname private: Name or service not known', 'name_resolution_failed'),
                  (b'kex_exchange_identification: Connection closed by remote host', 'connection_closed'),
                  (b'kex_exchange_identification: read: Connection reset by peer', 'connection_reset'),
+                 (b'Connection closed by private port 22', 'connection_closed'),
+                 (b'Read from remote host private: Connection reset by peer', 'connection_reset'),
+                 (b'ssh: connect to host private port 22: No route to host', 'network_unreachable'),
+                 (b'ssh: connect to host private port 22: Network is unreachable', 'network_unreachable'),
+                 (b'mux_client_request_session: session request failed: private', 'channel_open_failed'),
+                 (b'channel 4: open failed: administratively prohibited: private', 'channel_open_failed'),
+                 (b'', 'stderr_empty'),
                  (b'private diagnostic not classified', 'unobserved')]
         for raw, expected in cases:
             with self.subTest(expected=expected):

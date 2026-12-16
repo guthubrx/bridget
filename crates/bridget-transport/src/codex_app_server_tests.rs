@@ -587,7 +587,7 @@ fn spec093_lecteur_interactif_ignore_les_fils_codex_tiers_sans_fermer_le_parent(
             .unwrap()
             .response_by_turn
             .get("parent-turn")
-            .map(String::as_str),
+            .map(|response| response.text.as_str()),
         Some("PARENT TOUJOURS ACTIF")
     );
     assert!(
@@ -1572,6 +1572,18 @@ fn fake_options(_trace: &std::path::Path) -> CodexAppServerOptions {
                                         printf '%s\n' '{"method":"item/futureWidget/delta","params":{"threadId":"thread-native","turnId":"turn-native","itemId":"future-1","delta":"ne pas inventer"}}'
                                     fi
                                     case "${BRIDGET_CODEX_TEXT_MODE:-default}" in
+                                        verdict)
+                                            printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-native","turnId":"turn-native","itemId":"p","delta":"mémoire."}}'
+                                            printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread-native","turnId":"turn-native","item":{"id":"p","type":"agentMessage","phase":"commentary","text":"mémoire."}}}'
+                                            printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread-native","turnId":"turn-native","item":{"id":"q","type":"agentMessage","phase":"commentary","text":"Contrôle."}}}'
+                                            printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread-native","turnId":"turn-native","item":{"id":"f","type":"agentMessage","phase":"final_answer","text":"VERDICT : oui"}}}'
+                                            ;;
+                                        verdict_deltas)
+                                            printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-native","turnId":"turn-native","itemId":"p","delta":"mémoire."}}'
+                                            printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-native","turnId":"turn-native","itemId":"f","delta":"VER"}}'
+                                            printf '%s\n' '{"method":"agentMessage/delta","params":{"threadId":"thread-native","turnId":"turn-native","itemId":"f","delta":"DICT"}}'
+                                            printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread-native","turnId":"turn-native","item":{"id":"f","type":"agentMessage","phase":"final_answer","text":"VERDICT"}}}'
+                                            ;;
                                         deltas)
                                             printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-native","turnId":"turn-native","itemId":"i","delta":"BONJOUR "}}'
                                             printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-native","turnId":"turn-native","itemId":"i","delta":"JE SUIS VIVANT"}}'
@@ -1722,6 +1734,10 @@ fn journal_detail_fixture(label: &str, with_activity: bool) -> (Vec<Value>, Vec<
 }
 
 fn journal_text_fixture(label: &str, text_mode: &str) -> Vec<Value> {
+    text_turn_fixture(label, text_mode).0
+}
+
+fn text_turn_fixture(label: &str, text_mode: &str) -> (Vec<Value>, String) {
     let root = root(label);
     let trace = root.join("trace.jsonl");
     let environment = vec![
@@ -1742,23 +1758,24 @@ fn journal_text_fixture(label: &str, text_mode: &str) -> Vec<Value> {
     transport.deliver(&msg).expect("livraison texte");
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut finished = false;
+    let mut result = None;
     while Instant::now() < deadline {
-        finished |= transport.drain_events().iter().any(|event| {
-            matches!(
-                event.kind,
+        result = transport
+            .drain_events()
+            .into_iter()
+            .find_map(|event| match event.kind {
                 ManagedEventKind::TurnFinished {
                     terminal: ManagedTerminal::Completed,
+                    response,
                     ..
-                }
-            )
-        });
-        if finished {
+                } => Some(response),
+                _ => None,
+            });
+        if result.is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(finished, "le tour texte Codex n'a pas terminé");
     transport.stop();
 
     let journal_path = fs::read_dir(root.join("codex-native"))
@@ -1769,7 +1786,47 @@ fn journal_text_fixture(label: &str, text_mode: &str) -> Vec<Value> {
         .path();
     let events = crate::journal::valid_events(&journal_path);
     fs::remove_dir_all(root).expect("nettoyage de la fixture texte");
-    events
+    (events, result.expect("fin du tour texte"))
+}
+
+#[test]
+fn incident622_progression_seule_et_flux_sans_phase() {
+    let mut response = TurnResponse::default();
+    response.delta(Some("a"), "En cours.");
+    response.complete(Some("a"), Some("commentary"), "En cours.");
+    assert!(response.text.is_empty());
+    response.delta(Some("b"), "VER");
+    response.delta(Some("b"), "DICT");
+    assert_eq!(response.text, "VERDICT");
+    response.delta(Some("c"), "Suite");
+    assert_eq!(response.text, "Suite");
+    response.complete(Some("c"), None, "Suite complète");
+    assert_eq!(response.text, "Suite complète");
+    response.complete(Some("d"), Some("final_answer"), "Décision");
+    response.delta(Some("e"), "Tardif");
+    response.complete(Some("e"), Some("commentary"), "Tardif");
+    assert_eq!(response.text, "Décision");
+}
+
+#[test]
+fn incident622_verdict_seul_et_progression_conservee_par_message() {
+    for (mode, expected, journal) in [
+        (
+            "verdict",
+            "VERDICT : oui",
+            vec!["mémoire.", "Contrôle.", "VERDICT : oui"],
+        ),
+        ("verdict_deltas", "VERDICT", vec!["mémoire.", "VER", "DICT"]),
+    ] {
+        let (events, response) = text_turn_fixture(mode, mode);
+        assert_eq!(response, expected);
+        let updates: Vec<_> = events
+            .iter()
+            .filter(|e| e["event"] == "update" && e["payload"]["kind"] == "text")
+            .map(|e| e["payload"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(updates, journal);
+    }
 }
 
 fn assert_whitelist_events_exclude(text: &str, forbidden: &str) {
