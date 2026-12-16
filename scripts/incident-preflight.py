@@ -281,16 +281,22 @@ def evaluate_incident(
                 "verdict": "false_positive",
                 "reason": "recipient_busy_in_turn",
                 "explanation": (
-                    "Le destinataire est en plein tour continu (etat="
-                    f"{rec_state}). Garder un message en dispatching/in_flight "
-                    "jusqu'a la fin du tour est le comportement normal de Bridget."
+                    f"Le destinataire est occupé ({rec_state}). La remise peut attendre "
+                    "la fin de son tour. Elle reste à confirmer."
                 ),
-                "next_action": "Attendre la fin du tour du destinataire puis relire le recu avant tout signalement.",
+                "next_action": (
+                    "Poursuivez les travaux indépendants sans renvoyer le message. "
+                    "À la fin du tour du destinataire, relisez chaque reçu dans bridget_ledger. "
+                    "Si la remise reste incertaine, refaites le pré-tri avec --unexpected, "
+                    "même si un nouveau tour a commencé. En cas de blocage, utilisez --blocking dès maintenant."
+                ),
                 "dedup_key": f"{norm_code}@{build_id}",
             }
         advice["guidance"] = (
-            "Vérifiez la présence du destinataire. Une connexion seule ne confirme aucune remise. "
-            "Relisez chaque identifiant dans bridget_ledger sans nouvel envoi. "
+            "Vérifiez la présence du destinataire dans bridget_who et relisez chaque identifiant "
+            "dans bridget_ledger sans nouvel envoi. Si le seul constat est une attente pendant "
+            "le tour en cours et que bridget_who confirme busy, refaites le pré-tri avec "
+            "--recipient-state busy. Une simple connexion ne suffit pas. "
             "Si tous les avis sans réponse attendue sont passés à recu en moins de 15 minutes, "
             "refaites le pré-tri avec --fact all_deliveries_acked --fact no_reply_expected "
             "et --in-flight-secs pour le délai maximal. Sinon signalez toute incertitude persistante."
