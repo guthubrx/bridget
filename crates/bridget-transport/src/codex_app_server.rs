@@ -180,10 +180,54 @@ impl PendingProviderRequest {
     }
 }
 
+/// Le journal conserve la progression. La remise porte uniquement sur la
+/// réponse finale, ou le dernier message pour les flux sans phase explicite.
+#[derive(Default)]
+struct TurnResponse {
+    text: String,
+    item_id: Option<String>,
+    completed: bool,
+    final_answer: bool,
+}
+
+impl TurnResponse {
+    fn delta(&mut self, id: Option<&str>, delta: &str) {
+        if self.final_answer || delta.is_empty() {
+            return;
+        }
+        if self.completed || self.item_id.as_deref() != id {
+            self.text.clear();
+            self.item_id = id.map(str::to_owned);
+            self.completed = false;
+        }
+        self.text.push_str(delta);
+    }
+
+    fn complete(&mut self, id: Option<&str>, phase: Option<&str>, text: &str) {
+        let is_final = matches!(phase, Some("final_answer" | "finalAnswer"));
+        if self.final_answer && !is_final {
+            return;
+        }
+        if phase == Some("commentary") {
+            // Une progression tardive ne doit pas effacer un autre message.
+            if id.is_some() && self.item_id.is_some() && self.item_id.as_deref() != id {
+                return;
+            }
+            self.text.clear();
+        } else if !text.is_empty() || self.item_id.as_deref() != id {
+            // Le texte complet fait foi même si des fragments manquent.
+            text.clone_into(&mut self.text);
+        }
+        self.item_id = id.map(str::to_owned);
+        self.completed = true;
+        self.final_answer = is_final;
+    }
+}
+
 #[derive(Default)]
 struct Observations {
     events: VecDeque<ManagedEvent>,
-    response_by_turn: HashMap<String, String>,
+    response_by_turn: HashMap<String, TurnResponse>,
     terminal_by_turn: HashMap<String, ManagedTerminal>,
     /// Un `item/started` de type `userMessage` dont le `clientId` est présent
     /// prouve la visibilité d’un `turn/steer`. La clé porte le thread ET le tour
@@ -202,9 +246,9 @@ struct CodexTurnDetail {
     provider_item_id: Option<String>,
     input_seen: bool,
     prompt_dispatched: bool,
-    /// Nombre d'updates texte déjà journalisés (deltas ou repli
-    /// `item/completed` agentMessage). Sert d'anti-doublon pour B.
-    text_updates: usize,
+    /// Déduplication du journal par message et non pour tout le tour.
+    text_items: HashSet<String>,
+    anonymous_delta: bool,
     reasoning_seen: bool,
     summary: String,
     raw_reasoning: String,
@@ -1929,6 +1973,7 @@ fn wait_for_turn(
             observed
                 .response_by_turn
                 .remove(turn_id)
+                .map(|response| response.text)
                 .unwrap_or_default()
         });
         if terminal.is_some() {
@@ -2507,7 +2552,7 @@ fn unix_now_secs_i64() -> i64 {
         .unwrap_or(0)
 }
 
-/// (A) Journalise un fragment texte assistant et incrémente `text_updates`.
+/// (A) Journalise un fragment texte assistant et retient son identifiant.
 fn record_agent_text_delta(
     journal: &Journal,
     observations: &Arc<(Mutex<Observations>, Condvar)>,
@@ -2523,7 +2568,11 @@ fn record_agent_text_delta(
         else {
             return;
         };
-        detail.text_updates = detail.text_updates.saturating_add(1);
+        if let Some(id) = value.pointer("/params/itemId").and_then(Value::as_str) {
+            detail.text_items.insert(id.to_owned());
+        } else {
+            detail.anonymous_delta = true;
+        }
         detail.message_id.clone()
     };
     record_or_terminal(
@@ -2536,7 +2585,7 @@ fn record_agent_text_delta(
 }
 
 /// (B) Repli sans delta : `item/completed` agentMessage → un seul update
-/// si aucun delta n'a déjà été journalisé (anti-doublon).
+/// si ce message précis n'a pas déjà été journalisé.
 fn maybe_record_final_agent_message(
     journal: &Journal,
     observations: &Arc<(Mutex<Observations>, Condvar)>,
@@ -2555,10 +2604,14 @@ fn maybe_record_final_agent_message(
         else {
             return;
         };
-        if detail.text_updates > 0 {
+        let anonymous_delta = std::mem::take(&mut detail.anonymous_delta);
+        let already_seen = value
+            .pointer("/params/item/id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !detail.text_items.insert(id.to_owned()));
+        if already_seen || anonymous_delta {
             return;
         }
-        detail.text_updates = 1;
         detail.message_id.clone()
     };
     record_or_terminal(
@@ -3756,9 +3809,11 @@ fn on_item_completed(
                 .response_by_turn
                 .entry(turn_id.to_string())
                 .or_default();
-            if entry.is_empty() {
-                entry.push_str(text);
-            }
+            entry.complete(
+                value.pointer("/params/item/id").and_then(Value::as_str),
+                value.pointer("/params/item/phase").and_then(Value::as_str),
+                text,
+            );
         }
         maybe_record_final_agent_message(journal, observations, active_detail, value, text);
     }
@@ -4206,7 +4261,10 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                             .response_by_turn
                             .entry(turn_id.to_string())
                             .or_default()
-                            .push_str(delta);
+                            .delta(
+                                value.pointer("/params/itemId").and_then(Value::as_str),
+                                delta,
+                            );
                         record_agent_text_delta(
                             &journal,
                             &observations,

@@ -361,6 +361,8 @@ fn wrapper_codex_natif_repond_et_reste_attachable() {
             *'"method":"turn/start"'*)
                 [ "$started" = 1 ] || exit 72
                 printf '%s\n' '{"id":4,"result":{"turn":{"id":"turn-native"}}}'
+                printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-native","turnId":"turn-native","itemId":"progress","delta":"Contrôle en cours."}}'
+                printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread-native","turnId":"turn-native","item":{"type":"agentMessage","id":"progress","phase":"commentary","text":"Contrôle en cours."}}}'
                 printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-native","turnId":"turn-native","itemId":"item","delta":"réponse gpt-5.6-terra"}}'
                 printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-native","turn":{"id":"turn-native","status":"completed","items":[]}}}' ;;
         esac
