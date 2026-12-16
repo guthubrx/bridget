@@ -40,6 +40,27 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_remote_start_preserves_evidence_and_never_filters(self):
+        prefix = "remote_start_failed:"
+        for reason, category in [
+            ("negotiation_failed:exit=1", "technique"),
+            ("workspace_trust_required:exit=78", "restriction"),
+            ("workspace_trust_required", "restriction"),
+            ("workspace_trust_required:exit=1", "technique"),
+            ("negotiation_failed:exit=78", "technique"),
+            ("other:exit=1", "technique"),
+        ]:
+            with self.subTest(reason=reason):
+                result = evaluate(prefix + reason, "bridget_graph_status")
+                self.assertEqual(result["verdict"], "send")
+                self.assertEqual(result["category"], category)
+                self.assertIn(prefix + reason, result["dedup_key"])
+                if reason.startswith("negotiation_failed"):
+                    self.assertIn("cause reste inconnue", result["guidance"])
+        for code in ("prefix_" + prefix + "negotiation_failed:exit=1",
+                     prefix + "workspace_trust_required:exit=78:other"):
+            self.assertNotIn("guidance", evaluate(code, "bridget_graph_status"))
+
     def test_exact_conditions_and_override_for_every_rule(self):
         for (code, action), rule in catalog.load().items():
             facts = tuple(rule["requires"])

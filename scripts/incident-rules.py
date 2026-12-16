@@ -99,7 +99,22 @@ def load(path=CATALOG):
 
 
 def lookup(rules, code, action):
-    return rules.get((code, action)) or rules.get((code, "*"))
+    exact = rules.get((code, action)) or rules.get((code, "*"))
+    if exact:
+        return exact
+    # Un motif embarqué peut fournir un conseil, jamais filtrer l'incident.
+    # Même contrat que workspace_trust_failure dans le démon.
+    start = re.fullmatch(r"remote_start_failed:([a-z0-9_]+)(?::exit=(-?[0-9]+))?", code)
+    if not start:
+        return None
+    reason, exit_code = start.groups()
+    if reason == "negotiation_failed" or (
+        reason == "workspace_trust_required" and exit_code in (None, "78")
+    ):
+        advice = rules.get((reason, "*"))
+        if advice:
+            return advice
+    return rules.get(("remote_start_failed", "*"))
 
 
 def mentions(rules, body):
