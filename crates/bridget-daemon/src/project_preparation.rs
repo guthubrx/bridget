@@ -78,6 +78,7 @@ fn process_diagnostic(request: &Value, answer: &Value) -> Option<Value> {
             | "connection_reset"
             | "network_unreachable"
             | "channel_open_failed"
+            | "connect_bad_descriptor"
             | "stderr_empty"
     ) {
         return None;
@@ -236,6 +237,7 @@ mod tests {
             "connection_reset",
             "network_unreachable",
             "channel_open_failed",
+            "connect_bad_descriptor",
             "stderr_empty",
         ] {
             answer["detail"]["stderr_signature"] = json!(cause);

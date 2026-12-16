@@ -12,6 +12,38 @@ spec.loader.exec_module(prep)
 
 
 class PremiereVue(unittest.TestCase):
+    def test_prepare_bundle_timeout_does_not_repeat_the_upload(self):
+        link = dict(remote_root='/target', known_hosts='/known', identity='/identity',
+                    port='22', user='fixture', host='fixture.invalid')
+        with patch.object(prep.subprocess, 'run',
+                          side_effect=subprocess.TimeoutExpired('ssh', prep.TIMEOUT)) as run:
+            with self.assertRaisesRegex(prep.Refused, '^project_preparation_ssh_prepare_timeout$'):
+                prep.ssh(link, {}, 'prepare', bundle=Path(__file__))
+        run.assert_called_once()
+        self.assertIn('ConnectionAttempts=2', run.call_args.args[0])
+        self.assertEqual(run.call_args.kwargs['timeout'], prep.TIMEOUT)
+        self.assertTrue(run.call_args.kwargs['stdin'].closed)
+
+    def test_prepare_retries_only_the_connection_not_the_command(self):
+        link = dict(remote_root='/target', known_hosts='/known', identity='/identity',
+                    port='22', user='fixture', host='fixture.invalid')
+        # Une sortie distante 255 peut suivre une écriture. Ne pas réexécuter
+        # le processus, même si sa sortie ressemble à une erreur de connexion.
+        err = b'ssh: connect to host private port 22: Bad file descriptor\r\n'
+        for operation in ('inspect', 'prepare'):
+            with self.subTest(operation=operation), patch.object(
+                    prep.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 255, b'', err)) as run:
+                with self.assertRaises(prep.Refused) as refused:
+                    prep.ssh(link, {}, operation)
+                run.assert_called_once()
+                argv = run.call_args.args[0]
+                attempts = [v for v in argv if v.startswith('ConnectionAttempts=')]
+                self.assertEqual(attempts, ['ConnectionAttempts=2'] if operation == 'prepare' else [])
+                self.assertIn('StrictHostKeyChecking=yes', argv)
+                self.assertEqual(refused.exception.detail, dict(
+                    operation=operation, exit_code=255, stderr_signature='connect_bad_descriptor'))
+
     def test_transport_refuse_conserve_operation_et_exit_sans_sortie_privee(self):
         link = dict(remote_root='/target', known_hosts='/known', identity='/identity',
                     port='22', user='fixture', host='fixture.invalid')
@@ -33,6 +65,10 @@ class PremiereVue(unittest.TestCase):
                  (b'kex_exchange_identification: Connection closed by remote host', 'connection_closed'),
                  (b'kex_exchange_identification: read: Connection reset by peer', 'connection_reset'),
                  (b'Connection closed by private port 22', 'connection_closed'),
+                 (b'ssh: connect to host private port 2222: Bad file descriptor', 'connect_bad_descriptor'),
+                 (b'write: Bad file descriptor', 'unobserved'),
+                 (b'ssh: connect to host private port 22: Bad file descriptor extra', 'unobserved'),
+                 (b'ssh: connect to host private port 22: Bad file descriptor\nConnection refused', 'unobserved'),
                  (b'Read from remote host private: Connection reset by peer', 'connection_reset'),
                  (b'ssh: connect to host private port 22: No route to host', 'network_unreachable'),
                  (b'ssh: connect to host private port 22: Network is unreachable', 'network_unreachable'),
