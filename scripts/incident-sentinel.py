@@ -628,18 +628,18 @@ def _short_wait_verified(
     """Recontrôler au prochain passage toute attente courte d'un destinataire occupé."""
     note = body.casefold()
     # Le récit délimite la question. Seuls les reçus peuvent y répondre.
-    states = _IN_FLIGHT_RE.findall(note)
+    states = [state.replace(" ", "_") for state in _IN_FLIGHT_RE.findall(note)]
     references = _UUID_RE.findall(note)
     ids = re.findall(r"\bmcp-[\w-]+", body)
     labels = _WAIT_REF_RE.findall(note)
     deliveries = [ref for label, ref in labels if label in ("delivery_id", "livraison")]
-    # L'envoi et sa relecture peuvent nommer deux fois la même attente.
-    # N'accepter ce cas que pour une seule paire message/remise vérifiée plus bas.
+    # L'ordre de citation du journal et du reçu ne prouve pas l'ordre des lectures.
+    # Exiger un état de chaque source et une seule paire message/remise vérifiée plus bas.
     ledger_echo = (
-        len(states) == 2 and states[0] == "in_flight" and states[1] in ("en_vol", "en vol")
+        len(states) == 2 and set(states) == {"in_flight", "en_vol"}
         and len(ids) == len(deliveries) == 1
         and len(re.findall(r"\b(?:delivery_id|livraison)\b", note)) == 1
-        and re.search(r"\b(?:bridget_ledger|journal) (?:récent )?indique (?:toujours )?en[ _]vol\b", note)
+        and re.search(r"\b(?:bridget_ledger|journal) (?:récent )?indique (?:(?:toujours|encore) )?en[ _]vol\b", note)
         and not re.search(r"\b(?:autre|second|deuxième) (?:envoi|avis|message)\b", note)
     )
     if not (
@@ -653,7 +653,7 @@ def _short_wait_verified(
         return False
     parts = re.split(
         r"\b(?:aucune perte établie|perte non établie|aucun refus ni perte avérée|"
-        r"sans refus explicite ni preuve de perte)\b", note,
+        r"sans refus explicite ni preuve de perte|sans preuve de perte ni de panne)\b", note,
     )
     if len(parts) != 2 or not re.fullmatch(
         r"(?:, délai d[’']accusé (?:supérieur à |de )?\d+ secondes?"
@@ -666,7 +666,7 @@ def _short_wait_verified(
         r"bloqu|blocage|perte|perdu|expir|dépass|manqu|urgent|refus|régression|"
         r"non (?:reçu|livré|remis)|pas reçu|unknown|ind.termin|orphelin|contradiction|"
         r"disparu|doublon|interrompu|répét|récidive|fin (?:du|de|de son) tour|"
-        r"tour (?:suivant|terminé)|nouveau tour|[?]|[a-z]+_failed",
+        r"tour (?:suivant|terminé)|nouveau tour|\breply\s*[:=]\s*true\b|[?]|[a-z]+_failed",
         parts[0],
     ):
         return False
