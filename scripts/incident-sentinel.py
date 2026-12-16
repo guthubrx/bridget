@@ -622,14 +622,31 @@ def _short_wait_verified(
     """Recontrôler au prochain passage toute attente courte d'un destinataire occupé."""
     note = body.casefold()
     # Le récit délimite la question. Seuls les reçus peuvent y répondre.
+    states = _IN_FLIGHT_RE.findall(note)
+    references = _UUID_RE.findall(body)
+    ids = re.findall(r"\bmcp-[\w-]+", body)
+    # L'envoi et sa relecture peuvent nommer deux fois la même attente.
+    # N'accepter ce cas que pour une seule paire message/remise vérifiée plus bas.
+    ledger_echo = (
+        len(states) == 2 and states[0] == "in_flight" and states[1] in ("en_vol", "en vol")
+        and len(ids) == len(references) == 1
+        and note.count("delivery_id") == 1
+        and re.search(r"\bbridget_ledger (?:récent )?indique (?:toujours )?en[ _]vol\b", note)
+        and not re.search(r"\b(?:autre|second|deuxième) (?:envoi|avis|message)\b", note)
+    )
     if not (
-        len(_IN_FLIGHT_RE.findall(note)) == 1
-        and ("sans réponse attendue" in note or re.search(r"\b(?:messages?|avis) d[’']avancement\b", note))
+        (len(states) == 1 or ledger_echo)
+        and ("sans réponse attendue" in note or re.search(
+            r"\b(?:messages?|avis) (?:d[’']avancement|de progression)\b", note
+        ))
         and re.search(r"\b(?:parent|destinataire|coordinateur) (?:est )?(?:occupé|connecté)\b", note)
         and not set(re.findall(r"\bbridget_\w+", note)) - {"bridget_send", "bridget_ledger"}
     ):
         return False
-    parts = re.split(r"\b(?:aucune perte établie|perte non établie|aucun refus ni perte avérée)\b", note)
+    parts = re.split(
+        r"\b(?:aucune perte établie|perte non établie|aucun refus ni perte avérée|"
+        r"sans refus explicite ni preuve de perte)\b", note,
+    )
     if len(parts) != 2 or not re.fullmatch(
         r"(?:, délai d[’']accusé (?:supérieur à |de )?\d+ secondes?"
         r"(?: pour un avis demandé immédiatement)?)?\.?"
@@ -640,15 +657,14 @@ def _short_wait_verified(
     if _SILENT_INCIDENT_MARKER_RE.search(parts[0]) or re.search(
         r"bloqu|blocage|perte|perdu|expir|dépass|manqu|urgent|refus|régression|"
         r"non (?:reçu|livré|remis)|pas reçu|unknown|ind.termin|orphelin|contradiction|"
-        r"disparu|doublon|interrompu|répét|récidive|[?]|[a-z]+_failed",
+        r"disparu|doublon|interrompu|répét|récidive|fin (?:du|de|de son) tour|"
+        r"tour (?:suivant|terminé)|nouveau tour|[?]|[a-z]+_failed",
         parts[0],
     ):
         return False
 
-    references = _UUID_RE.findall(body)
     if not references or len(set(references)) != len(references):
         return False
-    ids = re.findall(r"\bmcp-[\w-]+", body)
     by_delivery = not ids
     if by_delivery:
         # Une liste de remises peut suffire sans clés client. Exiger une liste
