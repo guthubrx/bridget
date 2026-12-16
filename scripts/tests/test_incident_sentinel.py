@@ -832,6 +832,31 @@ class IncidentSentinelTests(unittest.TestCase):
         self.assertTrue(alerts(body.replace(sender, parent).replace("au parent " + parent, "au parent " + sender)))
         self.assertTrue(alerts(body.replace("Livraison", "Autre avis")))
         self.assertTrue(alerts(body.replace("Parent occupé", "Tour terminé")))
+        # Le journal et la relecture portent le même état, quel que soit leur ordre.
+        journal = "le journal indique encore en_vol"
+        receipt = "la relecture identique renvoie in_flight"
+        progress = (
+            f"Message de progression, reply=false. Identifiant {mid}, livraison {did}. "
+            f"Plus de deux minutes après, {journal} et {receipt}. "
+            "Destinataire occupé. Délai observé, sans preuve de perte ni de panne."
+        )
+        for first, last in ((journal, receipt), (receipt, journal)):
+            for modifier in ("encore ", "toujours ", ""):
+                note = progress.replace(f"{journal} et {receipt}", f"{first} et {last}")
+                note = note.replace("encore ", modifier)
+                self.assertFalse(alerts(note), note)
+                self.assertTrue(alerts(note, now=1000))
+                self.assertTrue(alerts(note, state="idle"))
+        for changed in (
+            progress.replace("en_vol", "in_flight"),
+            progress.replace("la relecture", "un second message en relecture"),
+            progress.replace("reply=false", "reply=true"),
+            progress.replace(did, other),
+            progress.replace("sans preuve de perte ni de panne", "panne confirmée"),
+            progress.replace("Délai observé", "Panne du service"),
+            progress + " Un avis est perdu.",
+        ):
+            self.assertTrue(alerts(changed), changed)
         self.assertFalse(alerts(now=999))
         self.assertTrue(alerts(now=1000))
         # Le passage suivant peut tomber après la fenêtre du signalement (262 + 900).
