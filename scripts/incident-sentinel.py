@@ -612,23 +612,25 @@ _UUID_RE = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 _MAX_WAIT_MESSAGES = 16
 
 
-def _confirmed_short_wait(
+def _short_wait_verified(
     con: sqlite3.Connection, report: sqlite3.Row, body: str, now: int, stuck_secs: int,
+    live_agents: dict[str, dict[str, str]] | None,
 ) -> bool:
-    """Ne filtrer une observation de délai que si toutes les remises concordent."""
+    """Recontrôler au prochain passage toute attente courte d'un destinataire occupé."""
     note = body.casefold()
     # Le récit délimite la question. Seuls les reçus peuvent y répondre.
     if not (
         len(_IN_FLIGHT_RE.findall(note)) == 1
         and ("sans réponse attendue" in note or re.search(r"\b(?:messages?|avis) d[’']avancement\b", note))
-        and re.search(r"\b(?:parent|destinataire) est (?:occupé|connecté)\b", note)
+        and re.search(r"\b(?:parent|destinataire|coordinateur) (?:est )?(?:occupé|connecté)\b", note)
         and not set(re.findall(r"\bbridget_\w+", note)) - {"bridget_send", "bridget_ledger"}
     ):
         return False
-    parts = re.split(r"\b(?:aucune perte établie|perte non établie)\b", note)
+    parts = re.split(r"\b(?:aucune perte établie|perte non établie|aucun refus ni perte avérée)\b", note)
     if len(parts) != 2 or not re.fullmatch(
         r"(?:, délai d[’']accusé (?:supérieur à |de )?\d+ secondes?"
-        r"(?: pour un avis demandé immédiatement)?)?\.?(?: aucun nouvel envoi(?: de cet avis)?\.?)?",
+        r"(?: pour un avis demandé immédiatement)?)?\.?"
+        r"(?: aucun nouvel envoi(?: de cet avis)?\.?| signalement du délai de confirmation uniquement\.?)?",
         parts[1],
     ):
         return False
@@ -640,35 +642,59 @@ def _confirmed_short_wait(
     ):
         return False
 
+    references = _UUID_RE.findall(body)
+    if not references or len(set(references)) != len(references):
+        return False
     ids = re.findall(r"\bmcp-[\w-]+", body)
+    by_delivery = not ids
+    if by_delivery:
+        # Une liste de remises peut suffire sans clés client. Exiger une liste
+        # complète, sans interpréter comme remise un identifiant de tâche ou d'agent.
+        count = re.search(r"\b(un|deux|\d{1,2}) envois? bridget_send\b", note)
+        if not count or {"un": "1", "deux": "2"}.get(count[1], count[1]) != str(len(references)):
+            return False
+        entry = rf"{_UUID_RE.pattern}(?: à \d{{1,2}} h \d{{1,2}} min \d{{1,2}} s(?: utc)?)?"
+        listing = re.search(
+            rf"\bremises? ({entry}(?:(?:, | et ){entry})*)\.", note
+        )
+        if not listing or _UUID_RE.findall(listing[1]) != references:
+            return False
+        ids = references
     if (not 1 <= len(ids) <= _MAX_WAIT_MESSAGES or len(set(ids)) != len(ids)
             or report["id"] in ids or report["ts"] > now):
         return False
 
-    # L'identifiant de remise est parfois absent du journal de l'appelant.
-    # Dans ce cas exiger un destinataire explicite et une seule ligne par clé,
-    # tous périmètres confondus. Ne jamais choisir parmi plusieurs candidats.
+    # Une seule ligne par référence, tous périmètres confondus.
+    column = "delivery_id" if by_delivery else "idempotency_key"
     try:
         rows = con.execute(
-            """
+            f"""
             SELECT d.idempotency_key, d.delivery_id, d.message_bytes, d.recipient_agent,
-                   (l.sender = ? AND d.phase = 'acked'
+                   (l.sender = :sender AND i.issued_at <= l.ts AND l.ts <= :reported) AS linked,
+                   (d.phase = 'acked'
                     AND i.state = 'terminal' AND i.public_result_kind = 'accepted'
-                    AND i.issued_at <= l.ts AND l.ts <= ?
-                    AND d.acked_at BETWEEN l.ts AND ? AND d.acked_at - i.issued_at < ?) AS confirmed
+                    AND d.acked_at BETWEEN l.ts AND :now AND d.acked_at - i.issued_at < :limit_s) AS confirmed,
+                   (d.phase = 'dispatching' AND d.acked_at IS NULL
+                    AND i.state = 'dispatching' AND i.public_result_kind IS NULL
+                    AND d.expires_at > :now AND i.expires_at > :now
+                    AND :now - i.issued_at < :limit_s) AS pending
             FROM send_deliveries d
             LEFT JOIN idempotency_records i USING (issuer_scope, operation_kind, idempotency_key)
             LEFT JOIN ledger l ON l.id = d.idempotency_key AND l.target = d.recipient_agent
-            WHERE d.operation_kind = 'send' AND d.idempotency_key IN (SELECT value FROM json_each(?))
-            LIMIT ?
+            WHERE d.operation_kind = 'send' AND d.{column} IN (SELECT value FROM json_each(:ids))
+            LIMIT :max_rows
             """,
-            (report["sender"], report["ts"], now, stuck_secs, json.dumps(ids), len(ids) + 1),
+            dict(sender=report["sender"], reported=report["ts"], now=now, limit_s=stuck_secs,
+                 ids=json.dumps(ids), max_rows=len(ids) + 1),
         ).fetchall()
-        if len(rows) != len(ids) or {row["idempotency_key"] for row in rows} != set(ids):
+        if len(rows) != len(ids) or {row[column] for row in rows} != set(ids):
             return False
         parent = rows[0]["recipient_agent"]
+        busy = (live_agents or {}).get(parent, {}).get("state") in ACTIVE_BUSY_STATES
         for row in rows:
-            if not row["confirmed"] or row["recipient_agent"] != parent:
+            if not row["linked"] or row["recipient_agent"] != parent or row["idempotency_key"] == report["id"]:
+                return False
+            if not row["confirmed"] and not (busy and row["pending"]):
                 return False
             msg = json.loads(row["message_bytes"])
             if not (isinstance(msg, dict) and msg.get("reply") is False
@@ -678,9 +704,8 @@ def _confirmed_short_wait(
     except (sqlite3.Error, TypeError, ValueError, RecursionError):
         return False
 
-    references = _UUID_RE.findall(body)
-    if not references or len(set(references)) != len(references):
-        return False
+    if by_delivery:
+        return True
     if "delivery_id" not in note:
         return references == [parent] and bool(re.search(
             r"\b(?:parent|destinataire)\s*[:=]?\s*" + re.escape(parent) + r"\b", note
@@ -698,6 +723,7 @@ def detect_silent_maintainer_reports(
     now: int,
     window_secs: int = DEFAULT_WINDOW_SECS,
     stuck_secs: int = DEFAULT_STUCK_DISPATCH_SECS,
+    live_agents: dict[str, dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Rattrape les signalements envoyes au mainteneur en intent=information (dans ledger sans send_deliveries)."""
     if not (
@@ -748,9 +774,9 @@ def detect_silent_maintainer_reports(
         #    elles reveillent deja le destinataire en direct sans ligne send_deliveries.
         if _T3_RELAY_REPLY_ID_RE.match(msg_id) or body.startswith(_T3_RELAY_PREFIX):
             continue
-        # 2) Une attente courte signalée en cours de remise peut être déjà acquittée.
+        # 2) Une remise peut être acquittée ou encore attendre la fin du tour.
         if _IN_FLIGHT_RE.search(body):
-            if _confirmed_short_wait(con, row, body, now, stuck_secs):
+            if _short_wait_verified(con, row, body, now, stuck_secs, live_agents):
                 continue
         # 3) Un avis purement informatif (ex. "Info Kairn : deploye en prod" ou
         #    reponse normale a un echange recent initie par le mainteneur) sans aucun
@@ -868,6 +894,7 @@ def run_sentinel(
                 now_ts,
                 window_secs=window_secs,
                 stuck_secs=stuck_secs,
+                live_agents=resolved_live,
             )
         )
 

@@ -704,6 +704,76 @@ class IncidentSentinelTests(unittest.TestCase):
         )
         self.assertEqual(alerts(), ["silent_report:report"])
 
+    def test_wait_with_only_delivery_ids_requires_live_busy_or_exact_receipts(self):
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT)")
+        ids = ["aaaaaaaa-1111-2222-3333-444444444444", "bbbbbbbb-1111-2222-3333-444444444444"]
+        body = (
+            "Deux envois bridget_send sans réponse attendue vers le coordinateur occupé, "
+            f"remises {ids[0]} à 10 h 36 min 50 s UTC et {ids[1]} à 10 h 37 min 12 s. "
+            "Les relectures strictement identiques conseillées par l’outil renvoient toujours "
+            "in_flight à 10 h 38 min 56 s. Aucun refus ni perte avérée. "
+            "Signalement du délai de confirmation uniquement."
+        )
+        con.execute("INSERT INTO ledger VALUES ('report', 261, 'src', 'maint', ?)", (body,))
+        for n, did in enumerate(ids):
+            mid = f"mcp-123-12345678-{n}"
+            sent = 100 + 22 * n
+            msg = json.dumps({"id": mid, "reply": False, "to": "coord", "from": "src"})
+            con.execute("INSERT INTO ledger VALUES (?, ?, 'src', 'coord', '')", (mid, sent))
+            con.execute(
+                """INSERT INTO send_deliveries
+                   (delivery_id,issuer_scope,operation_kind,idempotency_key,recipient_instance_id,
+                    delivery_generation,phase,expires_at,message_bytes,recipient_agent)
+                   VALUES (?, 'scope', 'send', ?, 'inst', 1, 'dispatching', 5000, ?, 'coord')""",
+                (did, mid, msg),
+            )
+            con.execute(
+                """INSERT INTO idempotency_records
+                   VALUES ('scope','send',?,X'','dispatching',NULL,NULL,NULL,?,5000)""", (mid, sent),
+            )
+
+        def alerts(state="busy", now=440):
+            return sentinel.detect_silent_maintainer_reports(
+                con, "maint", now, live_agents={"coord": {"state": state}} if state else None,
+            )
+
+        self.assertEqual(alerts(), [])
+        for state in (None, "connected", "unreachable"):
+            self.assertEqual(len(alerts(state)), 1)
+        self.assertEqual(len(alerts(now=1000)), 1)
+        for changed in (
+            body.replace(ids[0], ids[1]), body.replace(ids[1], "c" + ids[1][1:]),
+            body.replace(ids[1], "inconnu"), body + " Un avis a disparu.",
+            body.replace(" et " + ids[1] + " à 10 h 37 min 12 s", ""),
+            body.replace("Deux", "Blocage urgent. Deux"), body + " Autre erreur.",
+            body.replace("Aucun refus ni perte avérée", "Perte avérée"),
+        ):
+            con.execute("UPDATE ledger SET body=? WHERE id='report'", (changed,))
+            self.assertEqual(len(alerts()), 1, changed)
+        con.execute("UPDATE ledger SET body=? WHERE id='report'", (body,))
+        for change in (
+            "UPDATE ledger SET sender='other' WHERE id='report'",
+            "UPDATE send_deliveries SET phase='cancelled' WHERE queue_rank=2",
+            "UPDATE send_deliveries SET recipient_agent='other' WHERE queue_rank=2",
+            "UPDATE send_deliveries SET expires_at=420 WHERE queue_rank=2",
+            "UPDATE idempotency_records SET state='terminal'",
+            "UPDATE send_deliveries SET message_bytes='{}' WHERE queue_rank=1",
+        ):
+            con.execute("SAVEPOINT change")
+            con.execute(change)
+            self.assertEqual(len(alerts()), 1, change)
+            con.execute("ROLLBACK TO change")
+            con.execute("RELEASE change")
+        for n, did in enumerate(ids):
+            con.execute("UPDATE send_deliveries SET phase='acked',acked_at=400 WHERE delivery_id=?", (did,))
+            con.execute("UPDATE idempotency_records SET state='terminal',public_result_kind='accepted' "
+                        "WHERE idempotency_key=?", (f"mcp-123-12345678-{n}",))
+            self.assertEqual(alerts(), [])
+            self.assertEqual(len(alerts(None)), 1 - n)
+
     def test_silent_wait_needs_the_exact_ack_and_no_other_problem(self):
         now = 1_797_409_540
         sent = now - 265
