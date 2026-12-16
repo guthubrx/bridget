@@ -40,6 +40,24 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_registration_mismatch_needs_confirmed_strict_recovery(self):
+        tool = "bridget_auto_delegate"
+        reason = "binding_registration_refused : credential_mismatch"
+        for code in (reason, "t3_session_unavailable: " + reason,
+                     "t3_session_unavailable:binding_registration_refused:credential_mismatch"):
+            result = evaluate(code, tool)
+            self.assertEqual(result["verdict"], "send")
+            for step in ("bridget_status", "reçu antérieur", "même request_id"):
+                self.assertIn(step, result["guidance"])
+            confirmed = evaluate(code, tool, recovered=True)
+            self.assertEqual(confirmed["verdict"], "expected")
+            self.assertIn("sans nouvel envoi", confirmed["next_action"])
+            for override in (dict(blocking=True), dict(unexpected=True)):
+                self.assertEqual(evaluate(code, tool, recovered=True, **override)["verdict"], "send")
+        for code, action in (("credential_mismatch", tool), (reason, "bridget_send"),
+                             (reason + ":unknown", tool), ("t3_session_unavailable", tool)):
+            self.assertEqual(evaluate(code, action, recovered=True)["verdict"], "send")
+
     def test_recent_refusals_stay_local_only_with_evidence(self):
         for code, facts in [
             ("invalid_prompt", ("provider_refusal_confirmed",)),

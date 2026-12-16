@@ -54,6 +54,7 @@ FACTS = (
     "schema_confirmed",
     "deadline_confirmed",
     "journal_recovered",
+    "strict_replay_confirmed",
     "own_child",
 )
 PRIVATE = re.compile(
@@ -115,6 +116,13 @@ def load(path=CATALOG):
 
 
 def lookup(rules, code, action):
+    # Le registre remplace les espaces autour des deux-points par des soulignés.
+    # Une cause seule ou assortie d'un autre diagnostic ne prouve pas cette étape.
+    if re.fullmatch(
+        r"(?:t3_session_unavailable_?:_?)?binding_registration_refused_?:_?credential_mismatch",
+        code,
+    ):
+        code = "binding_registration_refused:credential_mismatch"
     exact = rules.get((code, action)) or rules.get((code, "*"))
     if exact:
         return exact
