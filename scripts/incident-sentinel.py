@@ -607,68 +607,88 @@ def detect_disk_pressure(
     return anomalies
 
 
+_IN_FLIGHT_RE = re.compile(r"\b(?:in_flight|en[ _]vol|dispatching)\b", re.I)
+_UUID_RE = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
+_MAX_WAIT_MESSAGES = 16
+
+
 def _confirmed_short_wait(
     con: sqlite3.Connection, report: sqlite3.Row, body: str, now: int, stuck_secs: int,
 ) -> bool:
-    """Un avis sur une attente ne prouve rien sans le reçu de l'envoi initial."""
+    """Ne filtrer une observation de délai que si toutes les remises concordent."""
     note = body.casefold()
+    # Le récit délimite la question. Seuls les reçus peuvent y répondre.
     if not (
-        note.startswith("observation")
-        and note.count("in_flight") == 1
-        and re.findall(r"\bbridget_\w+", note) == ["bridget_send"]
-        and "sans réponse attendue" in note
-        and "destinataire est occupé" in note
-        and "aucune perte établie" in note
+        len(_IN_FLIGHT_RE.findall(note)) == 1
+        and ("sans réponse attendue" in note or re.search(r"\b(?:messages?|avis) d[’']avancement\b", note))
+        and re.search(r"\b(?:parent|destinataire) est (?:occupé|connecté)\b", note)
+        and not set(re.findall(r"\bbridget_\w+", note)) - {"bridget_send", "bridget_ledger"}
     ):
         return False
-    # Une seconde observation, même sans mot d'erreur connu, reste à examiner.
-    before, _, after = note.partition("aucune perte établie")
-    if not re.fullmatch(
+    parts = re.split(r"\b(?:aucune perte établie|perte non établie)\b", note)
+    if len(parts) != 2 or not re.fullmatch(
         r"(?:, délai d[’']accusé (?:supérieur à |de )?\d+ secondes?"
         r"(?: pour un avis demandé immédiatement)?)?\.?(?: aucun nouvel envoi(?: de cet avis)?\.?)?",
-        after,
+        parts[1],
     ):
         return False
-    if _SILENT_INCIDENT_MARKER_RE.search(before) or re.search(
+    if _SILENT_INCIDENT_MARKER_RE.search(parts[0]) or re.search(
         r"bloqu|blocage|perte|perdu|expir|dépass|manqu|urgent|refus|régression|"
-        r"non (?:reçu|livré|remis)|pas reçu|outcome_unknown|contradiction|\?",
-        before,
+        r"non (?:reçu|livré|remis)|pas reçu|unknown|ind.termin|orphelin|contradiction|"
+        r"disparu|doublon|interrompu|répét|récidive|[?]|[a-z]+_failed",
+        parts[0],
     ):
         return False
+
     ids = re.findall(r"\bmcp-[\w-]+", body)
-    receipts = re.findall(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", body)
-    if (
-        len(ids) != 1 or ids[0] == report["id"] or len(receipts) != 1
-        or not re.search(r"\bdelivery_id\s*[:=]?\s*" + receipts[0], body)
-        or report["ts"] > now
-    ):
+    if (not 1 <= len(ids) <= _MAX_WAIT_MESSAGES or len(set(ids)) != len(ids)
+            or report["id"] in ids or report["ts"] > now):
         return False
-    # La clé seule peut se répéter dans un autre périmètre. Vérifier la remise,
-    # l'émetteur et la destination, sans journaliser le contenu du message.
+
+    # L'identifiant de remise est parfois absent du journal de l'appelant.
+    # Dans ce cas exiger un destinataire explicite et une seule ligne par clé,
+    # tous périmètres confondus. Ne jamais choisir parmi plusieurs candidats.
     try:
-        row = con.execute(
+        rows = con.execute(
             """
-            SELECT d.message_bytes, d.recipient_agent
+            SELECT d.idempotency_key, d.delivery_id, d.message_bytes, d.recipient_agent,
+                   (l.sender = ? AND d.phase = 'acked'
+                    AND i.state = 'terminal' AND i.public_result_kind = 'accepted'
+                    AND i.issued_at <= l.ts AND l.ts <= ?
+                    AND d.acked_at BETWEEN l.ts AND ? AND d.acked_at - i.issued_at < ?) AS confirmed
             FROM send_deliveries d
-            JOIN idempotency_records i USING (issuer_scope, operation_kind, idempotency_key)
-            JOIN ledger l ON l.id = d.idempotency_key AND l.target = d.recipient_agent
-            WHERE d.delivery_id = ? AND d.idempotency_key = ? AND l.sender = ?
-              AND d.operation_kind = 'send' AND d.phase = 'acked'
-              AND i.state = 'terminal' AND i.public_result_kind = 'accepted'
-              AND i.issued_at <= l.ts AND l.ts <= ?
-              AND d.acked_at BETWEEN l.ts AND ? AND d.acked_at - i.issued_at < ?
+            LEFT JOIN idempotency_records i USING (issuer_scope, operation_kind, idempotency_key)
+            LEFT JOIN ledger l ON l.id = d.idempotency_key AND l.target = d.recipient_agent
+            WHERE d.operation_kind = 'send' AND d.idempotency_key IN (SELECT value FROM json_each(?))
+            LIMIT ?
             """,
-            (receipts[0], ids[0], report["sender"], report["ts"], now, stuck_secs),
-        ).fetchone()
-        if row is None:
+            (report["sender"], report["ts"], now, stuck_secs, json.dumps(ids), len(ids) + 1),
+        ).fetchall()
+        if len(rows) != len(ids) or {row["idempotency_key"] for row in rows} != set(ids):
             return False
-        message = json.loads(row["message_bytes"])
+        parent = rows[0]["recipient_agent"]
+        for row in rows:
+            if not row["confirmed"] or row["recipient_agent"] != parent:
+                return False
+            msg = json.loads(row["message_bytes"])
+            if not (isinstance(msg, dict) and msg.get("reply") is False
+                    and msg.get("id") == row["idempotency_key"]
+                    and msg.get("from") == report["sender"] and msg.get("to") == parent):
+                return False
     except (sqlite3.Error, TypeError, ValueError, RecursionError):
         return False
+
+    references = _UUID_RE.findall(body)
+    if not references or len(set(references)) != len(references):
+        return False
+    if "delivery_id" not in note:
+        return references == [parent] and bool(re.search(
+            r"\b(?:parent|destinataire)\s*[:=]?\s*" + re.escape(parent) + r"\b", note
+        ))
+    receipts = {row["delivery_id"] for row in rows}
     return (
-        isinstance(message, dict) and message.get("reply") is False
-        and message.get("id") == ids[0] and message.get("from") == report["sender"]
-        and message.get("to") == row["recipient_agent"]
+        set(references) - {parent} == receipts
+        and all(re.search(r"\bdelivery_id\s*[:=]?\s*" + re.escape(did) + r"\b", body) for did in receipts)
     )
 
 
@@ -729,7 +749,7 @@ def detect_silent_maintainer_reports(
         if _T3_RELAY_REPLY_ID_RE.match(msg_id) or body.startswith(_T3_RELAY_PREFIX):
             continue
         # 2) Une attente courte signalée en cours de remise peut être déjà acquittée.
-        if "in_flight" in body.casefold():
+        if _IN_FLIGHT_RE.search(body):
             if _confirmed_short_wait(con, row, body, now, stuck_secs):
                 continue
         # 3) Un avis purement informatif (ex. "Info Kairn : deploye en prod" ou

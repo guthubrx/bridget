@@ -145,6 +145,23 @@ class RulesTests(unittest.TestCase):
                 for c, a in [(code, "other"), ("prefix_" + code, action)]:
                     self.assertEqual(evaluate(c, a, facts=facts)["verdict"], "send")
 
+    def test_progress_wait_uses_the_ledger_alias_and_all_receipts(self):
+        for code in ("in_flight", "en_vol", "en vol", "dispatching"):
+            for action in ("bridget_send", "bridget_ledger"):
+                with self.subTest(code=code, action=action):
+                    proof = dict(recipient_state="connected", in_flight_secs=137,
+                                 facts=("all_deliveries_acked", "no_reply_expected"))
+                    self.assertEqual(evaluate(code, action, **proof)["verdict"], "expected")
+                    for missing in (
+                        dict(facts=()), dict(facts=("no_reply_expected",)),
+                        dict(facts=("all_deliveries_acked",)), dict(blocking=True),
+                        dict(unexpected=True), dict(in_flight_secs=900), dict(in_flight_secs=None),
+                    ):
+                        self.assertEqual(evaluate(code, action, **{**proof, **missing})["verdict"], "send")
+        unknown = evaluate("en_vol", "bridget_send", recipient_state="connected", in_flight_secs=120)
+        self.assertIn("bridget_ledger", unknown["guidance"])
+        self.assertEqual(evaluate("en_vol", "bridget_send", recipient_state="busy")["verdict"], "false_positive")
+
     def test_mixed_or_repeated_incident_stays_visible(self):
         unknown = evaluate("in_flight", "bridget_send", in_flight_secs=90)
         self.assertEqual(unknown["verdict"], "send")
