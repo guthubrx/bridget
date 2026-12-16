@@ -469,6 +469,7 @@ def build_activation_script(
     payload_json = json.dumps(payload, ensure_ascii=False)
     return f"""set -e
 python3 - <<'PY'
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -631,7 +632,9 @@ def verify_services(expected_bin):
                 raise RuntimeError(f"EXE_MISMATCH:{{svc}}:{{pid}}")
             verified.append(f"{{svc}}:active:{{pid}}:{{expected_bin}}")
     if is_master:
-        st_res = run_cmd([str(link_path), "status"], timeout=20)
+        # Le bail interdit les appels métier, y compris status. Utiliser le
+        # contrôle administratif jusqu'à sa libération, puis le test de fumée.
+        st_res = run_cmd([str(link_path), "updates", "status"], timeout=20)
         if st_res.returncode != 0:
             raise RuntimeError(f"MASTER_STATUS_FAILED:{{(st_res.stderr or st_res.stdout).strip()}}")
     return verified
@@ -667,7 +670,7 @@ else:
 
 # 2. Acquérir update-host.lock AVANT toute bascule du lien symbolique.
 lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-with os.fdopen(lock_fd, "r+") as lf:
+with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
     lock_deadline = time.monotonic() + 5.0
     while True:
         try:
@@ -683,6 +686,14 @@ with os.fdopen(lock_fd, "r+") as lf:
     gate_token = str(uuid.uuid4())
     gate_acquired = False
     gate_reason = "unavailable"
+
+    @cleanup.callback
+    def release_gate():
+        if gate_acquired and link_path.exists():
+            released = run_cmd([str(link_path), "updates", "finish", gate_token], timeout=8)
+            if released.returncode:
+                raise RuntimeError("Libération du bail à vérifier avec bridget updates status.")
+
     if is_master and link_path.exists():
         drain_deadline = time.monotonic() + drain_timeout
         while True:
@@ -730,7 +741,6 @@ with os.fdopen(lock_fd, "r+") as lf:
                     check = run_cmd(["systemctl", "--user", "show", svc, "-p", "KillMode", "-p", "SendSIGKILL"])
                     protected = {{"KillMode=process", "SendSIGKILL=no"}}.issubset(check.stdout.splitlines())
                     require_restart_condition(check.returncode == 0 and protected, svc)
-            print(f"GATE:protected_active_restart({{gate_reason}})")
         else:
             print(f"Activation différée sur cet hôte ({{gate_reason}}). Vérifiez bridget updates status et les missions avant de reprendre.", file=sys.stderr)
             sys.exit(25)
@@ -746,8 +756,11 @@ with os.fdopen(lock_fd, "r+") as lf:
         for cmd_file in (home / ".local" / "share" / "bridget-worker").glob("*/store/commands/*.json"):
             try:
                 rec = json.loads(cmd_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 continue
+            except (OSError, ValueError):
+                print("Reçu de démarrage illisible, vérifier le worker avant de reprendre.", file=sys.stderr)
+                sys.exit(25)
             phase = rec.get("phase")
             if phase in ("reserved", "marked", "release_authorized") or (
                 phase == "released"
@@ -756,12 +769,37 @@ with os.fdopen(lock_fd, "r+") as lf:
                 and now_epoch - int(rec.get("created_at") or 0) < 600
             ):
                 starting.append(cmd_file.stem[:12])
+        if not starting and is_master and not gate_acquired:
+            # La préparation précède la création du reçu de commande.
+            # Réserver la bascule côté coordinateur avant le dernier contrôle.
+            reserve_deadline = time.monotonic() + drain_timeout
+            while True:
+                reservation = run_cmd([str(link_path), "updates", "prepare-protected", gate_token], timeout=8)
+                try:
+                    reply = json.loads((reservation.stdout or reservation.stderr).strip())
+                except ValueError:
+                    reply = None
+                if not isinstance(reply, dict):
+                    reply = {{}}
+                if reservation.returncode == 0 and reply.get("status") == "ok":
+                    gate_acquired = True
+                    require_restart_condition(
+                        type(reply.get("expires_at")) is int and reply["expires_at"] > time.time() + 60,
+                        "durée restante du bail insuffisante",
+                    )
+                    break
+                if reply.get("code") == "update_operations_active" and time.monotonic() < reserve_deadline:
+                    time.sleep(1)
+                    continue
+                require_restart_condition(False, "réservation non confirmée, vérifier les préparations en cours et la version du coordinateur")
+            print(f"GATE:protected_active_restart({{gate_reason}})")
+            # Recontrôler sous le bail. Ne pas retenir le service si une
+            # commande est apparue pendant la réservation.
+            continue
         if not starting:
             break
-        if time.monotonic() >= start_wait_deadline:
+        if gate_acquired or time.monotonic() >= start_wait_deadline:
             print("Démarrage de mission non confirmé. Attendre la confirmation du lancement avant de reprendre sur cette machine.", file=sys.stderr)
-            if gate_acquired:
-                run_cmd([str(link_path), "updates", "finish", gate_token], timeout=8)
             sys.exit(25)
         start_wait_reason = "waited"
         time.sleep(2)
@@ -857,8 +895,6 @@ with os.fdopen(lock_fd, "r+") as lf:
                 Path(macos_app_tar_remote).unlink(missing_ok=True)
             except OSError:
                 pass
-        if gate_acquired and link_path.exists():
-            run_cmd([str(link_path), "updates", "finish", gate_token], timeout=8)
 PY
 """
 

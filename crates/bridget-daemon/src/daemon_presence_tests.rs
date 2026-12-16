@@ -25925,6 +25925,53 @@ fn spec295_update_status_names_blockers_without_mutation_or_business_content() {
         matches!(mobile_admin::handle("update295", A::Updates {request:Q::Prepare {token:Uuid::new_v4().to_string()}}, &state),
         DaemonToWrapper::MobileAdministrationResult {result:R::Error {code}} if code=="update_missions_active_or_unconfirmed")
     );
+    // Une bascule courte peut conserver les missions, jamais couper une préparation.
+    let token = Uuid::new_v4().to_string();
+    let protected = |conn| {
+        mobile_admin::handle(
+            conn,
+            A::Updates {
+                request: Q::PrepareProtected {
+                    token: token.clone(),
+                },
+            },
+            &state,
+        )
+    };
+    assert!(
+        matches!(protected("absent"), DaemonToWrapper::MobileAdministrationResult {
+        result: R::Error {code} } if code == "human_principal_required")
+    );
+    let busy = || {
+        assert!(matches!(protected("update295"),
+        DaemonToWrapper::MobileAdministrationResult { result: R::Error {code} }
+        if code == "update_operations_active"))
+    };
+    let activity = update_activity(&state).unwrap();
+    busy();
+    drop(activity);
+    let claims = state.lock().unwrap().routing_admission_claims.clone();
+    let key = ("owner".into(), "key".into());
+    claims.lock().unwrap().insert(key.clone());
+    busy();
+    claims.lock().unwrap().remove(&key);
+    state
+        .lock()
+        .unwrap()
+        .graph_launching_steps
+        .insert("step".into());
+    busy();
+    state.lock().unwrap().graph_launching_steps.remove("step");
+    assert!(
+        matches!(protected("update295"), DaemonToWrapper::MobileAdministrationResult {
+        result: R::Updates {value} } if value["status"]=="ok")
+    );
+    assert!(update_activity(&state).is_none());
+    assert!(
+        matches!(mobile_admin::handle("update295", A::Updates {request:Q::Finish {token}}, &state),
+        DaemonToWrapper::MobileAdministrationResult {result:R::Updates {value}} if value["status"]=="ok")
+    );
+    assert!(update_activity(&state).is_some());
     let st = state.lock().unwrap();
     assert_eq!(
         serde_json::to_value(st.delegation_store.tasks().unwrap()).unwrap(),

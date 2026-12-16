@@ -260,6 +260,37 @@ esac
             proc.mkdir(parents=True)
             (proc / "exe").symlink_to(new)
             script = script.replace('/proc/{pid}/exe', str(home) + '/proc/{pid}/exe')
+            # La préparation existe côté coordinateur avant tout reçu de commande.
+            # Un ancien maître ou une opération active ne permet aucune bascule.
+            def simulate_reservation(response, before=""):
+                old.write_text(gated.replace("echo ", f"""
+if [ "$2" = finish ]; then echo finish >> "$HOME/calls"; exit 0; fi
+if [ "$2" = prepare-protected ]; then
+    {before}
+    echo '{json.dumps(response)}'
+    exit {0 if response.get("status") == "ok" else 1}
+fi
+echo """))
+
+            for reply in ({"code": "invalid_request"}, {"code": "update_operations_active"},
+                          {"code": "update_activity_unknown"}, {"status": "ok", "expires_at": 1}):
+                simulate_reservation(reply)
+                result = subprocess.run(["sh"], input=script, text=True, capture_output=True, env=env)
+                self.assertEqual(result.returncode, 25, result.stderr)
+                self.assertEqual(link.resolve(), old.resolve())
+                self.assertNotIn("restart bridget-core.service", (home / "calls").read_text())
+            granted = {"status": "ok", "expires_at": 4102444800}
+            commands = home / ".local/share/bridget-worker/test/store/commands"
+            commands.mkdir(parents=True)
+            receipt = commands / "new.json"
+            simulate_reservation(granted, """echo '{"phase":"reserved"}' > "%s" """ % receipt)
+            result = subprocess.run(["sh"], input=script, text=True, capture_output=True, env=env)
+            self.assertEqual(result.returncode, 25, result.stderr)
+            self.assertIn("finish", (home / "calls").read_text())
+            self.assertNotIn("restart bridget-core.service", (home / "calls").read_text())
+            self.assertEqual(link.resolve(), old.resolve())
+            receipt.unlink()
+            simulate_reservation(granted)
             result = subprocess.run(["sh"], input=script, text=True, capture_output=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(link.resolve(), new.resolve())
