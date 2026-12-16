@@ -607,11 +607,77 @@ def detect_disk_pressure(
     return anomalies
 
 
+def _confirmed_short_wait(
+    con: sqlite3.Connection, report: sqlite3.Row, body: str, now: int, stuck_secs: int,
+) -> bool:
+    """Un avis sur une attente ne prouve rien sans le reçu de l'envoi initial."""
+    note = body.casefold()
+    if not (
+        note.startswith("observation")
+        and note.count("in_flight") == 1
+        and re.findall(r"\bbridget_\w+", note) == ["bridget_send"]
+        and "sans réponse attendue" in note
+        and "destinataire est occupé" in note
+        and "aucune perte établie" in note
+    ):
+        return False
+    # Une seconde observation, même sans mot d'erreur connu, reste à examiner.
+    before, _, after = note.partition("aucune perte établie")
+    if not re.fullmatch(
+        r"(?:, délai d[’']accusé (?:supérieur à |de )?\d+ secondes?"
+        r"(?: pour un avis demandé immédiatement)?)?\.?(?: aucun nouvel envoi(?: de cet avis)?\.?)?",
+        after,
+    ):
+        return False
+    if _SILENT_INCIDENT_MARKER_RE.search(before) or re.search(
+        r"bloqu|blocage|perte|perdu|expir|dépass|manqu|urgent|refus|régression|"
+        r"non (?:reçu|livré|remis)|pas reçu|outcome_unknown|contradiction|\?",
+        before,
+    ):
+        return False
+    ids = re.findall(r"\bmcp-[\w-]+", body)
+    receipts = re.findall(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", body)
+    if (
+        len(ids) != 1 or ids[0] == report["id"] or len(receipts) != 1
+        or not re.search(r"\bdelivery_id\s*[:=]?\s*" + receipts[0], body)
+        or report["ts"] > now
+    ):
+        return False
+    # La clé seule peut se répéter dans un autre périmètre. Vérifier la remise,
+    # l'émetteur et la destination, sans journaliser le contenu du message.
+    try:
+        row = con.execute(
+            """
+            SELECT d.message_bytes, d.recipient_agent
+            FROM send_deliveries d
+            JOIN idempotency_records i USING (issuer_scope, operation_kind, idempotency_key)
+            JOIN ledger l ON l.id = d.idempotency_key AND l.target = d.recipient_agent
+            WHERE d.delivery_id = ? AND d.idempotency_key = ? AND l.sender = ?
+              AND d.operation_kind = 'send' AND d.phase = 'acked'
+              AND i.state = 'terminal' AND i.public_result_kind = 'accepted'
+              AND i.issued_at <= l.ts AND l.ts <= ?
+              AND d.acked_at BETWEEN l.ts AND ? AND d.acked_at - i.issued_at < ?
+            """,
+            (receipts[0], ids[0], report["sender"], report["ts"], now, stuck_secs),
+        ).fetchone()
+        if row is None:
+            return False
+        message = json.loads(row["message_bytes"])
+    except (sqlite3.Error, TypeError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(message, dict) and message.get("reply") is False
+        and message.get("id") == ids[0] and message.get("from") == report["sender"]
+        and message.get("to") == row["recipient_agent"]
+    )
+
+
 def detect_silent_maintainer_reports(
     con: sqlite3.Connection,
     maintainer_id: str | None,
     now: int,
     window_secs: int = DEFAULT_WINDOW_SECS,
+    stuck_secs: int = DEFAULT_STUCK_DISPATCH_SECS,
 ) -> list[dict[str, Any]]:
     """Rattrape les signalements envoyes au mainteneur en intent=information (dans ledger sans send_deliveries)."""
     if not (
@@ -662,10 +728,14 @@ def detect_silent_maintainer_reports(
         #    elles reveillent deja le destinataire en direct sans ligne send_deliveries.
         if _T3_RELAY_REPLY_ID_RE.match(msg_id) or body.startswith(_T3_RELAY_PREFIX):
             continue
-        # 2) Un avis purement informatif (ex. "Info Kairn : deploye en prod" ou
+        # 2) Une attente courte signalée en cours de remise peut être déjà acquittée.
+        if "in_flight" in body.casefold():
+            if _confirmed_short_wait(con, row, body, now, stuck_secs):
+                continue
+        # 3) Un avis purement informatif (ex. "Info Kairn : deploye en prod" ou
         #    reponse normale a un echange recent initie par le mainteneur) sans aucun
         #    marqueur d'incident/erreur respecte le contrat intent=information (0 reveil).
-        if not _SILENT_INCIDENT_MARKER_RE.search(body) and (
+        elif not _SILENT_INCIDENT_MARKER_RE.search(body) and (
             bool(row["recent_maint_contact"]) or _BENIGN_INFO_HEADER_RE.match(body)
         ):
             continue
@@ -777,6 +847,7 @@ def run_sentinel(
                 maintainer.get("agent_id"),
                 now_ts,
                 window_secs=window_secs,
+                stuck_secs=stuck_secs,
             )
         )
 
