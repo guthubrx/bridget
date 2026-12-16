@@ -81,6 +81,25 @@ def create_fixture_db(db_path: Path | str) -> sqlite3.Connection:
 
 
 class IncidentSentinelTests(unittest.TestCase):
+    def test_disk_tiers_use_only_space_available_to_the_service(self):
+        root = Path("/")
+        for used, free, tier in (
+            (840, 160, None),  # Sans réserve, le seuil reste à 85 %.
+            (850, 150, 85),
+            (933, 17, 95),     # 50 blocs réservés, occupation utile de 98,2 %.
+            (950, 0, 100),
+            (0, 0, 100),       # Aucun bloc accessible au service.
+            (950, -1, 100),
+        ):
+            with self.subTest(used=used, free=free), mock.patch.object(
+                sentinel.shutil, "disk_usage", return_value=mock.Mock(total=1000, used=used, free=free)
+            ):
+                alerts = sentinel.detect_disk_pressure([root, root])
+                self.assertEqual([a["key"] for a in alerts], [] if tier is None else [f"disk:/:{tier}"])
+                if tier == 95:
+                    self.assertIn("98.2%", alerts[0]["summary"])
+                    self.assertEqual(alerts[0]["severity"], "urgent")
+
     def test_resolve_unique_maintainer_and_reject_ambiguity(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "bridget.db"
