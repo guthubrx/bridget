@@ -828,6 +828,35 @@ class IncidentSentinelTests(unittest.TestCase):
 
         self.assertEqual(alerts(), [])
         self.assertEqual(alerts(stuck_secs=98), ["silent_report:report"])
+        # Un avis relu dans le journal porte deux libellés, mais un seul reçu.
+        progress = (
+            f"Message de progression {mid} vers le coordinateur. "
+            f"Rejeu strictement identique renvoie in_flight, delivery_id {did}. "
+            "Le bridget_ledger récent indique toujours en_vol. Destinataire occupé. "
+            "Délai de plus de deux minutes pour un avis demandé immédiatement, "
+            "sans refus explicite ni preuve de perte."
+        )
+        con.execute("SAVEPOINT progress")
+        con.execute("UPDATE ledger SET body=? WHERE id='report'", (progress,))
+        self.assertEqual(alerts(), [])
+        con.execute("UPDATE send_deliveries SET phase='dispatching', acked_at=NULL")
+        con.execute("UPDATE idempotency_records SET state='dispatching',public_result_kind=NULL")
+        live = {"coord": {"state": "busy"}}
+        self.assertEqual(alerts(live_agents=live), [])
+        self.assertEqual(alerts(), ["silent_report:report"])
+        self.assertEqual(alerts(live_agents=live, stuck_secs=now - sent), ["silent_report:report"])
+        for changed in (
+            progress.replace(did, "b" + did[1:]), progress.replace(mid, mid + "0"),
+            progress.replace("bridget_ledger", "autre envoi"),
+            progress.replace("Le bridget_ledger", "Pour un autre avis le bridget_ledger"),
+            progress.replace("toujours en_vol", "toujours in_flight"),
+            progress.replace("occupé", "occupé après la fin du tour"),
+            progress + " Une erreur bloque la suite.", progress + " Autre envoi en_vol.",
+        ):
+            con.execute("UPDATE ledger SET body=? WHERE id='report'", (changed,))
+            self.assertEqual(alerts(live_agents=live), ["silent_report:report"], changed)
+        con.execute("ROLLBACK TO progress")
+        con.execute("RELEASE progress")
         # Un contact récent avec le mainteneur ne prouve pas une remise au coordinateur.
         con.execute("INSERT INTO ledger VALUES ('question', ?, 'maint', 'source', '')", (sent - 1,))
         self.assertEqual(alerts(), [])
