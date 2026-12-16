@@ -619,7 +619,10 @@ def ssh_stderr_signature(exit_code, stderr):
              (b"Connection reset by peer", "connection_reset"),
              (b"kex_exchange_identification: Connection closed", "connection_closed"),
              (b"kex_exchange_identification: read: Connection reset", "connection_reset"))
-    observed = {cause for text, cause in known if text in stderr[:65536]}
+    sample = stderr[:65536]
+    observed = {cause for text, cause in known if text in sample}
+    if re.search(rb"(?m)^ssh: connect to host [^ \r\n]+ port [0-9]+: Bad file descriptor\r?$", sample):
+        observed.add("connect_bad_descriptor")
     return observed.pop() if len(observed) == 1 else "unobserved"
 
 def ssh(link, request, operation, bundle=None):
@@ -627,7 +630,11 @@ def ssh(link, request, operation, bundle=None):
         registry=str(Path(link["remote_root"]) / "agents.json"))).encode()).decode()
     code = base64.b64encode(Path(__file__).read_bytes()).decode()
     remote = "python3 -c 'import base64;exec(base64.b64decode(\"" + code + "\"))' --receive " + encoded
-    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+    # Seule la cible attestée par inspect bénéficie d'une seconde tentative
+    # d'ouverture TCP. Une seule invocation SSH, même avec un paquet Git :
+    # une sortie 255 après le début de la commande ne permet aucun rejeu.
+    connect = ["-o", "ConnectionAttempts=2"] if operation == "prepare" else []
+    command = ["ssh", "-T", *connect, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
                "-o", "ServerAliveCountMax=3", "-o", "IdentitiesOnly=yes",
                "-o", "UserKnownHostsFile=" + link["known_hosts"],

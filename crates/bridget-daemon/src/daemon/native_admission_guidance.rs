@@ -80,8 +80,8 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             None,
         ),
         "project_preparation_process_failed" => (
-            "Faites lire le refus de préparation à la même heure dans la sortie d’erreur du worker source.",
-            "La commande ssh de préparation a rendu un code de sortie non nul. Le responsable Bridget doit lire l’événement bridget_project_preparation à l’heure de ce refus dans la sortie d’erreur du service worker de la machine source du parent : journal de l’unité sous systemd, ou StandardErrorPath du plist chargé sous launchd. Rapprocher observed_at_unix, opération inspect/prepare et exit_code. Quand la préparation passe par un worker source distant du maître, celui-ci journalise bridget_project_preparation_result avec les machines source/cible et le même correlation_id ; ce champ permet de joindre les deux journaux. Il ne figure pas dans ce reçu et ne doit pas être inventé. Un ancien worker peut ne pas avoir conservé cet horodatage ni sa signature : sa cause historique reste alors inconnue. Ces faits ne prouvent ni panne de réseau ni défaut de compte ou de droits ; la cause amont reste à vérifier avant une reprise. Conserver la clé, l’enveloppe et tout dépôt préparé ; lire detail.admission pour suivre une tâche existante ou une admission encore incertaine. Ne pas recréer une mission pour tester la liaison. Les autres travaux autorisés suivent leur propre état.",
+            "Conservez la clé et vérifiez le reçu de cette demande avant toute reprise.",
+            "La commande SSH de préparation a échoué. Lisez detail.admission. Si une tâche existe, suivez son identifiant. Si l’admission est incertaine, vérifiez le reçu avec la même clé. Faites rapprocher les événements bridget_project_preparation du worker source et bridget_project_preparation_result du coordinateur par correlation_id et observed_at_unix. Sur la source, consultez le journal du service ou StandardErrorPath sous launchd pour lire l’opération inspect/prepare, exit_code et stderr_signature. En phase inspect, la première erreur peut concerner un autre lien. En phase prepare, la cible a déjà été identifiée. Vérifiez le dépôt et le commit en lecture seule, car un transfert a pu avoir lieu. Le code 255 seul ne prouve ni un refus de droits ni une panne réseau. Sans preuve, la cause reste inconnue. Ne recréez aucune mission pour tester. Les autres travaux autorisés peuvent continuer.",
             None,
         ),
         "project_preparation_transport_failed" => (
@@ -508,6 +508,15 @@ mod tests {
                 .unwrap()
                 .contains("bridget_project_preparation")
         );
+        let recovery = view["detail"]["recovery"].as_str().unwrap();
+        for clue in [
+            "stderr_signature",
+            "autre lien",
+            "cible a déjà été identifiée",
+            "lecture seule",
+        ] {
+            assert!(recovery.contains(clue));
+        }
         assert!(view["detail"].get("transport").is_none());
         let legacy = refusal("project_preparation_transport_failed").unwrap();
         assert!(
