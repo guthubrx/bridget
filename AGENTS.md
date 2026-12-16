@@ -80,6 +80,22 @@ identifiées à la livraison, sans supprimer de travaux non intégrés ni de pre
 
 ## Livraison : distribuer et activer sans attente de fin des sessions
 
+Décision permanente de François du 16 décembre 2026. Pour chaque mise à jour
+demandée ou nécessaire, livrer sur **tout le parc actif, Cartae compris**.
+Utiliser le déploiement complet avec les deux binaires et `--post-delivery`.
+Redémarrer Bridget dès que nécessaire sans redemander d'accord. Sur Cartae,
+le déployeur sauvegarde la base et prévoit une bascule courte protégée si
+des missions actives ou d'anciens dossiers empêchent la mise au repos.
+Ne pas reporter la livraison au seul motif qu'il reste des dossiers ouverts.
+Ne jamais effacer les reçus pour obtenir le feu vert. T3 reste exclu.
+
+Les passages ciblés servent au diagnostic et à la reprise. Terminer par le
+contrôle du parc complet. Tant que `delivery_complete` n'est pas vrai,
+identifier les machines restantes, corriger la cause et reprendre sur la
+même version sans redémarrer les hôtes déjà à jour. Si une machine reste
+inaccessible, conserver le candidat et organiser la reprise avec Bridget.
+Une livraison partielle ne clôt ni les incidents ni le suivi de production.
+
 Consigne permanente de l’utilisateur, confirmée le 29 octobre 2026 :
 chaque nouvelle version exécutable validée de Bridget doit être distribuée sur
 les serveurs concernés et activée dans la même livraison. Les composants de

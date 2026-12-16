@@ -18,6 +18,67 @@ SPEC.loader.exec_module(deploy_fleet)
 
 
 class DeployFleetTests(unittest.TestCase):
+    def run_inventory(self, machines, *extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "bridget"
+            binary.write_bytes(b"sample")
+            agents = Path(tmp) / "agents.json"
+            agents.write_text(json.dumps({"machines": {m: {"enabled": True} for m in machines}}))
+            calls = {}
+
+            def probe(runner, **kwargs):
+                kind = machines[runner.machine_id]
+                return {"reachable": kind != "absent", "os": kind, "arch": "x86_64", "home": tmp}
+
+            def deploy(runner, **kwargs):
+                calls[runner.machine_id] = kwargs
+                return {"machine_id": runner.machine_id, "status": "activated"}
+
+            with mock.patch.object(deploy_fleet, "probe_host", side_effect=probe), \
+                 mock.patch.object(deploy_fleet, "deploy_one_host", side_effect=deploy), \
+                 mock.patch("builtins.print") as output:
+                rc = deploy_fleet.main(["--build-name", "test621", "--agents-json", str(agents),
+                                        "--linux-bin", str(binary), "--no-smoke", "--json", *extra])
+            return rc, json.loads(output.call_args.args[0]), calls
+
+    def test_cartae_default_uses_protected_short_restart_and_backup(self):
+        rc, report, calls = self.run_inventory({"cartae": "Linux", "ksstore": "Linux"})
+        self.assertEqual(rc, 0)
+        self.assertTrue(calls["cartae"]["allow_active_restart"])
+        self.assertTrue(calls["cartae"]["backup_db"])
+        self.assertFalse(report["delivery_complete"])  # contrôles de santé désactivés
+
+    def test_missing_machine_never_finishes_delivery(self):
+        for kind in ("absent", "Darwin"):
+            with self.subTest(kind=kind):
+                rc, report, calls = self.run_inventory(
+                    {"cartae": "Linux", "ksstore": "Linux", "portable": kind})
+                self.assertEqual(rc, 1)
+                self.assertIn("cartae", calls)
+                self.assertEqual(report["remaining_machines"], ["portable"])
+                self.assertFalse(report["delivery_complete"])
+
+    def test_partial_run_does_not_close_delivery(self):
+        rc, report, calls = self.run_inventory(
+            {"cartae": "Linux", "ksstore": "Linux"}, "--only", "ksstore")
+        self.assertEqual(rc, 0)
+        self.assertEqual(list(calls), ["ksstore"])
+        self.assertEqual(report["remaining_machines"], ["cartae"])
+        self.assertFalse(report["delivery_complete"])
+
+    def test_missing_coordinator_fails_full_run(self):
+        rc, report, calls = self.run_inventory({"ksstore": "Linux"})
+        self.assertEqual(rc, 1)
+        self.assertFalse(calls)
+        self.assertIn("cartae", report["remaining_machines"])
+
+    def test_partial_run_cannot_close_even_with_post_delivery(self):
+        rc, report, _ = self.run_inventory(
+            {"cartae": "Linux", "ksstore": "Linux"}, "--only", "ksstore", "--post-delivery")
+        self.assertEqual(rc, 1)
+        self.assertFalse(report["delivery_complete"])
+        self.assertNotIn("post_delivery", report)
+
     def test_discover_enabled_machines_includes_macbook_and_excludes_disabled(self):
         agents = {
             "machines": {
@@ -137,9 +198,9 @@ exit 1
             self.assertIn("start bridget-updates.service", calls)
             self.assertNotIn("restart bridget-core", calls)
 
-    def test_master_allow_active_restart_bypasses_busy_gate_after_drain(self):
+    def test_master_short_restart_requires_socket_and_protected_children(self):
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
+            home = Path(tmp).resolve()
             bindir = home / ".local/bin"
             bindir.mkdir(parents=True)
             link = bindir / "bridget"
@@ -157,7 +218,15 @@ exit 0
             new.chmod(0o700)
             link.symlink_to(old)
             systemctl = bindir / "systemctl"
-            systemctl.write_text('#!/bin/sh\necho "$@" >> "$HOME/calls"\nif [ "$2" = "is-active" ]; then echo "active"; fi\n')
+            systemctl.write_text("""#!/bin/sh
+echo "$@" >> "$HOME/calls"
+case "$2" in
+  is-active) echo "${SOCKET_STATE:-active}" ;;
+  show) if [ "$4" = MainPID ]; then echo 123; else
+          echo "KillMode=${KILL_MODE:-process}"; echo "SendSIGKILL=no"
+        fi ;;
+esac
+""")
             systemctl.chmod(0o700)
             script = deploy_fleet.build_activation_script(
                 os_name="Linux", remote_bin=str(new), previous_bin=str(old),
@@ -165,10 +234,36 @@ exit 0
                 preserve_existing_rollback=False, is_master=True,
                 drain_timeout_secs=0, allow_active_restart=True,
             )
-            result = subprocess.run(["sh"], input=script, text=True, capture_output=True,
-                                    env=dict(os.environ, HOME=tmp, PATH=str(bindir) + ":" + os.environ["PATH"]))
-            self.assertNotEqual(result.returncode, 25, result.stderr)
-            self.assertIn("GATE:bypassed_active_restart(update_missions_active_or_unconfirmed)", result.stdout)
+            env = dict(os.environ, HOME=tmp, PATH=str(bindir) + ":" + os.environ["PATH"])
+            for unsafe in ({"SOCKET_STATE": "inactive"}, {"KILL_MODE": "control-group"}):
+                result = subprocess.run(["sh"], input=script, text=True, capture_output=True,
+                                        env={**env, **unsafe})
+                self.assertEqual(result.returncode, 25, result.stderr)
+                self.assertEqual(link.resolve(), old.resolve())
+                self.assertNotIn("restart bridget-core.service", (home / "calls").read_text())
+            gated = old.read_text()
+            for code in ("update_operations_active", "update_activation_active", "unknown"):
+                old.write_text(gated.replace("update_missions_active_or_unconfirmed", code))
+                result = subprocess.run(["sh"], input=script, text=True, capture_output=True, env=env)
+                self.assertEqual(result.returncode, 25, result.stderr)
+                self.assertEqual(link.resolve(), old.resolve())
+            old.write_text(gated)
+            lease = home / ".cache/bridget-core/update-activation.json"
+            for content in ('{"token":"00000000-0000-0000-0000-000000000001","expires_at":4102444800}', '{'):
+                lease.write_text(content)
+                result = subprocess.run(["sh"], input=script, text=True, capture_output=True, env=env)
+                self.assertEqual(result.returncode, 25, result.stderr)
+                self.assertEqual(link.resolve(), old.resolve())
+            lease.unlink()
+            # Simuler aussi le lien du processus Linux sur les postes de test macOS.
+            proc = home / "proc/123"
+            proc.mkdir(parents=True)
+            (proc / "exe").symlink_to(new)
+            script = script.replace('/proc/{pid}/exe', str(home) + '/proc/{pid}/exe')
+            result = subprocess.run(["sh"], input=script, text=True, capture_output=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(link.resolve(), new.resolve())
+            self.assertIn("GATE:protected_active_restart(update_missions_active_or_unconfirmed)", result.stdout)
             calls = (home / "calls").read_text()
             self.assertIn("restart bridget-core.service", calls)
 

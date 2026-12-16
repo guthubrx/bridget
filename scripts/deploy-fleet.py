@@ -13,7 +13,8 @@ Règles strictes préservées :
   après arrêt de l'updater, et ne qualifie `rollback` que si l'image précédente
   couvre tous les formats requis par la nouvelle image (`bridget formats`).
 - Signale clairement tout hôte injoignable (ex. MacBook en veille) sans bloquer
-  le reste de la flotte.
+  le reste de la flotte. Une machine manquante laisse la livraison incomplète.
+- Sur Cartae, sauvegarde et bascule courte protégée par défaut, même en activité.
 """
 from __future__ import annotations
 
@@ -320,10 +321,21 @@ if raw_services:
                 mapped.append("bridget-mobile.service")
             else:
                 mapped.append(s if s.endswith(".service") else f"{{s}}.service")
+        if os.path.isfile(os.path.join(home_dir, ".config/systemd/user/bridget-console.service")):
+            mapped.append("bridget-console.service")
         ok_all = True
         for svc in mapped:
             r = subprocess.run(["systemctl", "--user", "is-active", svc], capture_output=True, text=True)
             if r.returncode != 0 or r.stdout.strip() != "active":
+                ok_all = False
+                break
+            pid = subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", svc],
+                                 capture_output=True, text=True).stdout.strip()
+            try:
+                running = pid.isdigit() and os.path.samefile(f"/proc/{{pid}}/exe", active)
+            except OSError:
+                running = False
+            if not running:
                 ok_all = False
                 break
         services_active = ok_all
@@ -333,6 +345,17 @@ if raw_services:
         for svc in raw_services:
             r = subprocess.run(["launchctl", "print", f"gui/{{uid}}/{{svc}}"], capture_output=True, text=True)
             if r.returncode != 0 or "state = running" not in r.stdout:
+                ok_all = False
+                break
+            pid = next((line.split("=", 1)[1].strip() for line in r.stdout.splitlines()
+                        if line.strip().startswith("pid = ")), "")
+            if not pid.isdigit() or not active_sha:
+                ok_all = False
+                break
+            ls = subprocess.run(["lsof", "-nP", "-a", "-p", pid, "-d", "txt", "-F", "fin"],
+                                capture_output=True, text=True)
+            identity = "i" + str(os.stat(active).st_ino) + "\\nn" + os.path.realpath(active) + "\\n"
+            if ls.returncode or identity not in ls.stdout:
                 ok_all = False
                 break
         services_active = ok_all
@@ -681,8 +704,33 @@ with os.fdopen(lock_fd, "r+") as lf:
             break
         print(f"GATE:{{gate_reason}}")
     if is_master and not gate_acquired:
-        if allow_active_restart and gate_reason in ("update_missions_active_or_unconfirmed", "update_operations_active"):
-            print(f"GATE:bypassed_active_restart({{gate_reason}})")
+        # Une mission déjà lancée peut survivre au changement de service.
+        # Une opération atomique en cours ou un état inconnu reste bloquant.
+        if allow_active_restart and gate_reason == "update_missions_active_or_unconfirmed":
+            def require_restart_condition(ok, detail):
+                if not ok:
+                    print(f"Bascule courte impossible ({{detail}}). Vérifiez la protection des missions avant de reprendre.", file=sys.stderr)
+                    sys.exit(25)
+
+            require_restart_condition(os_name == "Linux" and "bridget-core.service" in services, "service central absent")
+            require_restart_condition(rollback_target and os.access(rollback_target, os.X_OK), "retour compatible absent")
+            # Le refus pour missions précède le contrôle de l'activation concurrente.
+            try:
+                lease = json.loads((cache / "update-activation.json").read_text())
+                uuid.UUID(lease["token"])
+                require_restart_condition(int(lease["expires_at"]) <= time.time(), "autre activation en cours")
+            except FileNotFoundError:
+                pass
+            except (OSError, KeyError, ValueError, TypeError, AttributeError):
+                require_restart_condition(False, "état de l'activation illisible")
+            socket = run_cmd(["systemctl", "--user", "is-active", "bridget-core.socket"])
+            require_restart_condition(socket.returncode == 0 and socket.stdout.strip() == "active", "bridget-core.socket inactif")
+            for svc in services:
+                if svc == "bridget-core.service" or svc.startswith("bridget-worker"):
+                    check = run_cmd(["systemctl", "--user", "show", svc, "-p", "KillMode", "-p", "SendSIGKILL"])
+                    protected = {{"KillMode=process", "SendSIGKILL=no"}}.issubset(check.stdout.splitlines())
+                    require_restart_condition(check.returncode == 0 and protected, svc)
+            print(f"GATE:protected_active_restart({{gate_reason}})")
         else:
             print(f"Activation différée sur cet hôte ({{gate_reason}}). Vérifiez bridget updates status et les missions avant de reprendre.", file=sys.stderr)
             sys.exit(25)
@@ -711,8 +759,10 @@ with os.fdopen(lock_fd, "r+") as lf:
         if not starting:
             break
         if time.monotonic() >= start_wait_deadline:
-            start_wait_reason = "timeout:" + ",".join(starting[:4])
-            break
+            print("Démarrage de mission non confirmé. Attendre la confirmation du lancement avant de reprendre sur cette machine.", file=sys.stderr)
+            if gate_acquired:
+                run_cmd([str(link_path), "updates", "finish", gate_token], timeout=8)
+            sys.exit(25)
         start_wait_reason = "waited"
         time.sleep(2)
     print(f"START_WAIT:{{start_wait_reason}}")
@@ -724,8 +774,6 @@ with os.fdopen(lock_fd, "r+") as lf:
     state_backed_up = False
     bak_path = Path(str(state_path) + ".bak")
     try:
-        if start_wait_reason.startswith("timeout:"):
-            raise RuntimeError("Démarrage de mission non confirmé sur cet hôte. Vérifiez le worker avant de reprendre la maintenance.")
         data = {{}}
         if state_path.exists():
             data = json.loads(state_path.read_text(encoding="utf-8"))
@@ -893,6 +941,8 @@ def deploy_one_host(
         return plan
 
     # 1. Sauvegarde SQLite en umask 077 via API Python sqlite3.backup (zero injection) + compression.
+    if is_master and allow_active_restart and not backup_db:
+        raise ValueError("La bascule courte nécessite une sauvegarde de la base.")
     if is_master and backup_db:
         db_src = f"{home_dir}/{CACHE_DIR_REL}/bridget.db"
         bak = f"{home_dir}/{CACHE_DIR_REL}/bridget.db.before-{build_name}.bak"
@@ -903,9 +953,11 @@ import os, sqlite3
 os.umask(0o077)
 src_path = {db_src!r}
 dst_path = {bak!r}
+if not os.path.isfile(src_path) or not os.path.getsize(src_path):
+    raise RuntimeError("Base de production absente ou vide")
 if os.path.exists(dst_path):
     os.unlink(dst_path)
-with sqlite3.connect(src_path) as src_conn, sqlite3.connect(dst_path) as dst_conn:
+with sqlite3.connect("file:" + src_path + "?mode=ro", uri=True) as src_conn, sqlite3.connect(dst_path) as dst_conn:
     src_conn.backup(dst_conn)
 os.chmod(dst_path, 0o600)
 PY
@@ -1018,7 +1070,7 @@ PY
         build_name=build_name,
         expected_bin_sha=expected_sha,
     )
-    act_res = runner.run(activate_script, timeout=90)
+    act_res = runner.run(activate_script, timeout=240 + max(drain_timeout_secs, 0))
     if act_res.returncode != 0:
         rb_lines = [
             line.split(":", 1)[1]
@@ -1206,11 +1258,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", action="append", default=[], help="Limiter le déploiement à une ou plusieurs machines (répétable ou séparées par virgule, ex. --only macbook-m1)")
     parser.add_argument("--force-restart", action="store_true", help="Redéployer et redémarrer même si le binaire actif a déjà le même SHA-256 et ses services actifs")
     parser.add_argument("--drain-timeout", type=int, default=10, help="Attente maximale (s) du Gate natif updates::prepare avant bascule sur le maître (défaut: 10)")
-    parser.add_argument("--allow-active-restart", action="store_true", help="Autoriser la bascule courte du maître (socket activation) même si updates::prepare signale des missions actives ou clôtures en attente")
+    parser.add_argument("--allow-active-restart", action="store_true", help="Autoriser la bascule courte protégée sur un autre coordinateur (automatique sur Cartae)")
     parser.add_argument("--local-machine", default=None, help="machine_id exécuté en local sans SSH")
     parser.add_argument("--ssh-map", action="append", default=[], help="Override SSH machine_id=alias")
     parser.add_argument("--rollback-policy", choices=("auto", "null"), default="auto")
-    parser.add_argument("--backup-db", action="store_true", help="Sauvegarder bridget.db sur le maître avant redémarrage")
+    parser.add_argument("--backup-db", action="store_true", help="Sauvegarder bridget.db avant redémarrage (automatique avec la bascule courte)")
     parser.add_argument("--keep-db-backups", type=int, default=3, help="Nombre maximal de sauvegardes bridget.db.before-*.bak conservées sur le maître (défaut: 3)")
     parser.add_argument("--post-delivery", action="store_true", help="Exécuter le hook post-livraison (propreté Git, synchro maître, ménage disques, notifications)")
     parser.add_argument("--clean-target", action="store_true", help="Avec --post-delivery, purger target/ local si aucun cargo/rustc actif")
@@ -1327,6 +1379,7 @@ def main(argv: list[str] | None = None) -> int:
                 macos_app_tar, src, expected_sha = ensure_macos_app_bundle(stage_root)
             assert expected_sha is not None
             try:
+                active_restart = mid == args.master and (mid == "cartae" or args.allow_active_restart)
                 deploy_kwargs: dict[str, Any] = {
                     "runner": runner,
                     "info": info,
@@ -1334,12 +1387,12 @@ def main(argv: list[str] | None = None) -> int:
                     "expected_sha": expected_sha,
                     "build_name": args.build_name,
                     "is_master": (mid == args.master),
-                    "backup_db": args.backup_db,
+                    "backup_db": args.backup_db or active_restart,
                     "rollback_policy": args.rollback_policy,
                     "dry_run": args.dry_run,
                     "keep_db_backups": args.keep_db_backups,
                     "drain_timeout_secs": args.drain_timeout,
-                    "allow_active_restart": args.allow_active_restart,
+                    "allow_active_restart": active_restart,
                 }
                 if macos_app_tar is not None:
                     deploy_kwargs["macos_app_tar"] = macos_app_tar
@@ -1355,13 +1408,39 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="bridget-app-stage-") as stage_tmp:
         stage_root = Path(stage_tmp)
-        canary_ok = run_phase(canary_ids, "canary", stage_root)
+        if args.master not in machines and not only_set:
+            report["failed"].append({"machine_id": args.master, "phase": "inventory",
+                                     "error": "Coordinateur absent du parc actif. Vérifiez le registre."})
+            canary_ok = False
+        else:
+            canary_ok = run_phase(canary_ids, "canary", stage_root)
         report["canary_ok"] = canary_ok
         if canary_ok and not args.canary_only:
             run_phase(rest_ids, "fleet", stage_root)
 
+    # Une intervention ciblée peut réussir sans constituer une livraison.
+    expected = set(machines) | {args.master}
+    seen = {item["machine_id"] for key in ("activated", "already_up_to_date") for item in report[key]}
+    report["remaining_machines"] = sorted(expected - seen)
+    phase_ok = canary_ok and not any(report[k] for k in ("failed", "unreachable", "skipped_missing_binary"))
+    full_run = phase_ok and not report["remaining_machines"] and not args.dry_run and not args.canary_only
+    smoke_ok = False
+    if full_run and not args.no_smoke:
+        import importlib.util as _ilu_smoke
+
+        smoke_path = Path(__file__).resolve().parent / "post-deploy-smoke.py"
+        if smoke_path.is_file():
+            spec_smoke = _ilu_smoke.spec_from_file_location("bridget_post_deploy_smoke", smoke_path)
+            assert spec_smoke and spec_smoke.loader
+            smoke_mod = _ilu_smoke.module_from_spec(spec_smoke)
+            spec_smoke.loader.exec_module(smoke_mod)
+            smoke_res = smoke_mod.run_smoke(master_ssh=ssh_map.get(args.master, args.master))
+            report["smoke"] = smoke_res
+            smoke_ok = bool(smoke_res.get("ok"))
+
+    report["delivery_complete"] = full_run and smoke_ok
     run_hook = args.post_delivery or bool(args.notify_waiting) or bool(args.notify_info)
-    if canary_ok and not report["failed"] and not args.dry_run and not args.canary_only and run_hook:
+    if report["delivery_complete"] and run_hook:
         import importlib.util as _ilu
 
         hook_path = Path(__file__).resolve().parent / "post-delivery.py"
@@ -1384,21 +1463,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=False,
         )
 
-    smoke_ok = True
-    if canary_ok and not report["failed"] and not args.dry_run and not args.canary_only and not args.no_smoke:
-        import importlib.util as _ilu_smoke
-
-        smoke_path = Path(__file__).resolve().parent / "post-deploy-smoke.py"
-        if smoke_path.is_file():
-            spec_smoke = _ilu_smoke.spec_from_file_location("bridget_post_deploy_smoke", smoke_path)
-            assert spec_smoke and spec_smoke.loader
-            smoke_mod = _ilu_smoke.module_from_spec(spec_smoke)
-            spec_smoke.loader.exec_module(smoke_mod)
-            smoke_res = smoke_mod.run_smoke(master_ssh=ssh_map.get(args.master, args.master))
-            report["smoke"] = smoke_res
-            smoke_ok = bool(smoke_res.get("ok"))
-
-    if canary_ok and not report["failed"] and smoke_ok and not args.dry_run and not args.canary_only:
+    if report["delivery_complete"]:
         master_alias = ssh_map.get(args.master, args.master)
         deployed_build_id = None
         for chk in (report.get("smoke") or {}).get("checks") or []:
@@ -1461,7 +1526,14 @@ def main(argv: list[str] | None = None) -> int:
             label = "OK" if sm.get("ok") else f"ECHEC ({', '.join(sm.get('failed') or [])})"
             print(f"  SMOKE {label} ({sm.get('passed_count')}/{sm.get('total_count')})")
 
-    return 0 if (canary_ok and not report["failed"] and smoke_ok) else 1
+        if report["remaining_machines"]:
+            print("  Livraison incomplète. Machines restantes : " + ", ".join(report["remaining_machines"]))
+    # Les opérations techniques ciblées sans clôture gardent leur propre code de sortie.
+    if not phase_ok or (full_run and not args.no_smoke and not smoke_ok):
+        return 1
+    if run_hook and not args.dry_run and not report["delivery_complete"]:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
