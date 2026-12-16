@@ -104,6 +104,19 @@ fn binding_failure(error: crate::communication::client::ClientError) -> Identity
     use crate::communication::client::ClientError;
     // La vérification précède l'appel métier. Un éventuel envoi antérieur
     // conserve son propre reçu et ne peut pas être déduit de cet échec.
+    macro_rules! registration {
+        ($cause:literal) => {
+            concat!(
+                "binding_registration_refused : ", $cause,
+                ". Refus avant transmission de cet appel. Vérifiez bridget_status dans ce même fil, ",
+                "puis recherchez tout reçu antérieur. Si la mission existe, suivez-la avec bridget_task_status ",
+                "et le même task_id. Sinon, après rétablissement du lien et vérification de l’état, ",
+                "reprenez la demande avec le même request_id et des paramètres identiques. ",
+                "En cas de doute ou de refus persistant, ne recréez pas la mission et signalez le code, ",
+                "l’heure et la clé sans secret. Les autres travaux suivent leur propre état."
+            )
+        };
+    }
     macro_rules! transport {
         ($cause:literal) => {
             concat!(
@@ -126,16 +139,18 @@ fn binding_failure(error: crate::communication::client::ClientError) -> Identity
                 "binding_registration_refused : primary_absent : le lien Bridget du fil est absent. Attendez sa reconnexion, puis reprenez la lecture avec bridget_task_status et le même task_id. Une attestation bridget_session ne prouve pas que ce lien est revenu. Si le refus persiste, conservez la demande et signalez ce code ; ne recréez pas la mission."
             }
             "auxiliary_identity_unproven : credential_mismatch" => {
-                "binding_registration_refused : credential_mismatch : la preuve locale ne correspond plus au lien du fil"
+                registration!(
+                    "credential_mismatch : la preuve locale ne correspond plus au lien du fil"
+                )
             }
             "auxiliary_identity_unproven : instance_mismatch" => {
-                "binding_registration_refused : instance_mismatch : le lien appartient à une autre instance"
+                registration!("instance_mismatch : le lien appartient à une autre instance")
             }
             "auxiliary_identity_unproven : primary_not_live" => {
                 "binding_registration_refused : primary_not_live : le lien du fil n’est plus actif. Attendez sa reconnexion, puis reprenez la lecture avec bridget_task_status et le même task_id. Si le refus persiste, conservez la demande et signalez ce code ; ne recréez pas la mission."
             }
             "auxiliary_identity_unproven : connection_already_registered" => {
-                "binding_registration_refused : connection_already_registered : la connexion est déjà enregistrée"
+                registration!("connection_already_registered : la connexion est déjà enregistrée")
             }
             _ => "binding_registration_refused : le démon refuse le rattachement de cette session",
         },

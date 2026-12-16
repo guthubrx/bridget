@@ -147,6 +147,37 @@ fn spec172_binding_refusal_is_closed_and_never_prints_raw_proof() {
 }
 
 #[test]
+fn incident627_registration_refusal_distinguishes_this_call_from_earlier_attempts() {
+    for reason in [
+        "credential_mismatch",
+        "instance_mismatch",
+        "connection_already_registered",
+    ] {
+        let error = binding_failure(crate::communication::client::ClientError::Technical {
+            code: "auxiliary_identity_unproven",
+            message: format!("auxiliary_identity_unproven : {reason}"),
+        });
+        let message = error.remediation();
+        assert!(message.starts_with(&format!("binding_registration_refused : {reason}")));
+        for expected in [
+            "avant transmission",
+            "bridget_status",
+            "reçu antérieur",
+            "même request_id",
+            "paramètres identiques",
+            "bridget_task_status",
+            "ne recréez pas",
+            "signalez",
+        ] {
+            assert!(
+                message.contains(expected),
+                "{expected} absent pour {reason}"
+            );
+        }
+    }
+}
+
+#[test]
 fn spec174_binding_transitoire_guide_sans_assouplir_identite() {
     for (code, reason) in [
         (

@@ -196,7 +196,7 @@ def _consult_shared_registry(
     return None
 
 
-def catalog_advice(code, action, facts):
+def catalog_advice(code, action, facts, recovered=False):
     path = Path(__file__).resolve().with_name("incident-rules.py")
     try:
         spec = importlib.util.spec_from_file_location("bridget_incident_rules", path)
@@ -218,8 +218,11 @@ def catalog_advice(code, action, facts):
         return {"catalog_unavailable": True}
     if not entry:
         return {}
+    if recovered and "strict_replay_confirmed" in entry["requires"]:
+        facts = (*facts, "strict_replay_confirmed")
     missing = sorted(set(entry["requires"]) - set(facts))
     return {"category": entry["category"], "guidance": entry["message"],
+            "strict_replay": "strict_replay_confirmed" in entry["requires"],
             "missing_facts": missing, "confirmed": bool(entry["requires"])
             and set(facts) == set(entry["requires"])}
 
@@ -258,9 +261,15 @@ def evaluate_incident(
     if code == "terminal Codex: failed:cause=invalid_prompt":
         norm_code = "invalid_prompt"
         facts = (*facts, "provider_refusal_confirmed")
-    advice = catalog_advice(norm_code, action, facts)
+    advice = catalog_advice(norm_code, action, facts, recovered)
     allow_filter = not blocking and not unexpected
+    strict_replay = advice.pop("strict_replay", False)
     if advice.pop("confirmed", False) and allow_filter:
+        if strict_replay:
+            advice["guidance"] = (
+                "La reprise a déjà réussi. Conservez le reçu et suivez la tâche avec "
+                "bridget_task_status et le même task_id, sans nouvel envoi."
+            )
         return {**advice, "verdict": "expected", "reason": "verified_context",
                 "explanation": "Le code, l’outil et les faits fournis correspondent à une règle.",
                 "next_action": advice["guidance"], "dedup_key": f"{norm_code}@{build_id}"}
