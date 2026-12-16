@@ -18,7 +18,7 @@ sentinel = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sentinel)
 
 
-def create_fixture_db(db_path: Path) -> sqlite3.Connection:
+def create_fixture_db(db_path: Path | str) -> sqlite3.Connection:
     con = sqlite3.connect(db_path)
     con.executescript(
         """
@@ -630,6 +630,76 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(anomalies[0]["severity"], "urgent")
             self.assertEqual(anomalies[0]["references"], ["t-link-queued"])
             con.close()
+
+    def test_silent_wait_needs_the_exact_ack_and_no_other_problem(self):
+        now = 1_797_409_540
+        sent = now - 265
+        mid = "mcp-123-12345678-1"
+        did = "aaaaaaaa-1111-2222-3333-444444444444"
+        body = (
+            "Observation. Un bridget_send intermédiaire sans réponse attendue reste in_flight. "
+            f"Identifiant {mid}, delivery_id {did}. Le destinataire est occupé. "
+            "Aucune perte établie, délai d’accusé supérieur à 96 secondes."
+        )
+        msg = {"id": mid, "from": "source", "to": "coord", "reply": False}
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT)")
+        con.execute("INSERT INTO ledger VALUES (?, ?, 'source', 'coord', '')", (mid, sent))
+        con.execute("INSERT INTO ledger VALUES ('report', ?, 'source', 'maint', ?)", (sent + 110, body))
+        con.execute(
+            """INSERT INTO send_deliveries
+               (delivery_id, issuer_scope, operation_kind, idempotency_key, recipient_instance_id,
+                delivery_generation, phase, expires_at, message_bytes, recipient_agent, acked_at)
+               VALUES (?, 'scope', 'send', ?, 'inst', 1, 'acked', ?, ?, 'coord', ?)""",
+            (did, mid, now + 3600, json.dumps(msg).encode(), sent + 98),
+        )
+        con.execute(
+            """INSERT INTO idempotency_records
+               VALUES ('scope','send',?,X'','terminal','accepted',NULL,NULL,?,?)""",
+            (mid, sent, now + 3600),
+        )
+
+        def alerts(**options):
+            return [a["key"] for a in sentinel.detect_silent_maintainer_reports(con, "maint", now, **options)]
+
+        self.assertEqual(alerts(), [])
+        self.assertEqual(alerts(stuck_secs=98), ["silent_report:report"])
+        # Un contact récent avec le mainteneur ne prouve pas une remise au coordinateur.
+        con.execute("INSERT INTO ledger VALUES ('question', ?, 'maint', 'source', '')", (sent - 1,))
+        self.assertEqual(alerts(), [])
+        for change, value in [
+            ("ledger SET sender=? WHERE id='report'", "other"),
+            ("ledger SET target=? WHERE id!='report'", "other"),
+            ("send_deliveries SET phase=?", "dispatching"),
+            ("send_deliveries SET acked_at=?", None),
+            ("send_deliveries SET acked_at=?", now + 1),
+            ("send_deliveries SET acked_at=?", sent - 1),
+            ("send_deliveries SET message_bytes=?", b"{"),
+            ("send_deliveries SET message_bytes=?", json.dumps(dict(msg, reply=True))),
+            ("send_deliveries SET message_bytes=?", json.dumps(dict(msg, to="other"))),
+            ("idempotency_records SET public_result_kind=?", "rejected"),
+        ]:
+            with self.subTest(change=change, value=value):
+                con.execute("SAVEPOINT change")
+                con.execute("UPDATE " + change, (value,))
+                self.assertEqual(alerts(), ["silent_report:report"])
+                con.execute("ROLLBACK TO change")
+                con.execute("RELEASE change")
+        for altered in [
+            body.replace(mid, mid + "0"), body.replace(did, "b" + did[1:]),
+            body.replace("occupé", "disponible"), body + " Autre envoi mcp-123-ab-2.",
+            body + " Perte confirmée.", body + " Blocage en cours.", body + " outcome_unknown",
+            body + " Autre erreur.", body + " Message non reçu.", body + " Délai dépassé.",
+            body + " Le second avis a disparu.", body.replace("reste", "échoue puis reste"),
+        ]:
+            with self.subTest(altered=altered):
+                con.execute("UPDATE ledger SET body=? WHERE id='report'", (altered,))
+                self.assertEqual(alerts(), ["silent_report:report"])
+        con.execute("UPDATE ledger SET body=? WHERE id='report'", (body,))
+        con.execute("DROP TABLE idempotency_records")
+        self.assertEqual(alerts(), ["silent_report:report"])
 
     def test_silent_reports_ignores_t3_relayed_replies_and_benign_info_while_keeping_real_incidents(self) -> None:
         """Non-regression inc-20261207-5117b2e9 et inc-20261206-a3632e65."""
