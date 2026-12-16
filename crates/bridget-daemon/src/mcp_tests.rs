@@ -222,6 +222,7 @@ fn spec228_catalogue_input_schemas_are_objects_before_identity() {
             "bridget_auto_delegate",
             "bridget_domain",
             "bridget_events",
+            "bridget_journal",
             "bridget_queue",
             "bridget_send",
             "bridget_specialists",
@@ -7822,6 +7823,7 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
 #[test]
 fn technical_result_guides_auxiliary_identity_unproven_without_double_wrapping() {
     let raw = technical_result(
+        "bridget_send",
         "auxiliary_identity_unproven",
         "auxiliary_identity_unproven : primary_absent",
     );
@@ -7838,7 +7840,11 @@ fn technical_result_guides_auxiliary_identity_unproven_without_double_wrapping()
         Some("raccordement préalable au plafond MCP"),
         Some("task_id=t-1"),
     );
-    let wrapped = technical_result("auxiliary_identity_unproven", &already_formatted);
+    let wrapped = technical_result(
+        "bridget_send",
+        "auxiliary_identity_unproven",
+        &already_formatted,
+    );
     assert_eq!(
         wrapped["content"][0]["text"].as_str().unwrap(),
         already_formatted
@@ -7857,7 +7863,7 @@ fn hot_reload_relink_backoff_covers_only_readonly_tools_and_transient_causes() {
         "bridget_read_commit_file",
     ] {
         assert!(
-            is_readonly_hot_reload_relink_tool(readonly),
+            is_readonly_hot_reload_relink_tool(readonly, &serde_json::Map::new()),
             "{readonly} doit beneficier de l'attente de re-attestation"
         );
     }
@@ -7873,24 +7879,27 @@ fn hot_reload_relink_backoff_covers_only_readonly_tools_and_transient_causes() {
         "bridget_cancel",
     ] {
         assert!(
-            !is_readonly_hot_reload_relink_tool(mutating),
+            !is_readonly_hot_reload_relink_tool(mutating, &serde_json::Map::new()),
             "{mutating} est mutant et ne doit jamais etre rejoue automatiquement"
         );
     }
 
     assert!(is_transient_hot_reload_relink_error(
+        "bridget_task_status",
         &ToolError::Technical {
             code: "auxiliary_identity_unproven",
             message: "auxiliary_identity_unproven : primary_absent".into(),
         }
     ));
     assert!(is_transient_hot_reload_relink_error(
+        "bridget_task_status",
         &ToolError::Technical {
             code: "auxiliary_identity_unproven",
             message: "auxiliary_identity_unproven : primary_not_live".into(),
         }
     ));
     assert!(is_transient_hot_reload_relink_error(
+        "bridget_task_status",
         &ToolError::Technical {
             code: "native_delegation_refused",
             message:
@@ -7899,24 +7908,28 @@ fn hot_reload_relink_backoff_covers_only_readonly_tools_and_transient_causes() {
         }
     ));
     assert!(is_transient_hot_reload_relink_error(
+        "bridget_task_status",
         &ToolError::Technical {
             code: "native_delegation_refused",
             message: "permission_attestation_unavailable {\"cause\":\"origin_proof_busy\"}".into(),
         }
     ));
     assert!(!is_transient_hot_reload_relink_error(
+        "bridget_task_status",
         &ToolError::Technical {
             code: "auxiliary_identity_unproven",
             message: "auxiliary_identity_unproven : mismatch".into(),
         }
     ));
     assert!(!is_transient_hot_reload_relink_error(
+        "bridget_task_status",
         &ToolError::Technical {
             code: "auxiliary_identity_unproven",
             message: "auxiliary_identity_unproven : revoked".into(),
         }
     ));
     assert!(!is_transient_hot_reload_relink_error(
+        "bridget_task_status",
         &ToolError::InvalidParams("champ inconnu".into())
     ));
 }
@@ -8049,4 +8062,105 @@ fn incident623_journal_refus_local_precis_sans_lecture() {
         assert_eq!(msg.contains("query"), expected == "query");
         assert_eq!(msg.contains("from_seq"), expected == "next_seq");
     }
+}
+
+#[test]
+fn incident625_journal_returns_readable_errors_without_replaying_the_mission() {
+    let mut session = Session {
+        initialize_seen: true,
+        initialized: true,
+    };
+    let resolve = || {
+        Ok(crate::mcp_identity::ResolvedIdentity {
+            name: "caller625".into(),
+            instance_id: "instance625".into(),
+            delegated_origin: None,
+        })
+    };
+    let request = json!({"jsonrpc":"2.0","id":625,"method":"tools/call",
+        "params":{"name":"bridget_journal","arguments":{"agent":"source625","tail":150}}});
+    for (code, message, reason) in [
+        (
+            "journal_unavailable",
+            "réponse daemon indisponible : délai de lecture JSONL dépassé",
+            "read_timeout",
+        ),
+        (
+            "daemon_unreachable",
+            "réponse daemon indisponible : délai de lecture JSONL dépassé",
+            "read_timeout",
+        ),
+        (
+            "journal_unavailable",
+            "journal indisponible (AgentStopped) : consulter son historique conservé",
+            "AgentStopped",
+        ),
+        ("journal_unavailable", "réponse daemon invalide", ""),
+        ("in_flight_capacity", "appel non transmis", ""),
+    ] {
+        let response = dispatch_with_executor(&request, &mut session, &resolve, &|_, _, _| {
+            Err(ToolError::Technical {
+                code,
+                message: message.into(),
+            })
+        })
+        .unwrap();
+        let result = &response["result"];
+        let payload = &result["structuredContent"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["code"], code);
+        assert_eq!(payload["status"], "error", "{response}");
+        assert_eq!(payload["code"], code);
+        assert_eq!(payload["message"], message);
+        assert_eq!(payload["reason"].as_str().unwrap_or_default(), reason);
+        assert_eq!(
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+            *payload
+        );
+        assert!(!result.to_string().contains("source625"));
+        if reason == "read_timeout" {
+            let recovery = payload["recovery"].as_str().unwrap();
+            assert!(recovery.contains("bridget_task_status") && recovery.contains("sans to"));
+        }
+    }
+}
+
+#[test]
+fn incident625_journal_sharing_and_full_read_timeout_are_not_retried() {
+    let timeout = ToolError::Technical {
+        code: "daemon_unreachable",
+        message: "réponse daemon indisponible : délai de lecture JSONL dépassé".into(),
+    };
+    assert!(!is_transient_hot_reload_relink_error(
+        "bridget_journal",
+        &timeout
+    ));
+    assert!(is_transient_hot_reload_relink_error(
+        "bridget_task_status",
+        &timeout
+    ));
+    let args = json!({"agent":"source625","to":"dest625"});
+    assert!(!is_readonly_hot_reload_relink_tool(
+        "bridget_journal",
+        args.as_object().unwrap()
+    ));
+    let mut session = Session {
+        initialize_seen: true,
+        initialized: true,
+    };
+    let request = json!({"jsonrpc":"2.0","id":625,"method":"tools/call",
+        "params":{"name":"bridget_journal","arguments":args}});
+    let response = dispatch_with_executor(
+        &request,
+        &mut session,
+        &|| Err(crate::mcp_identity::IdentityError::T3SessionUnavailable),
+        &|_, _, _| panic!("aucun appel sans identité"),
+    )
+    .unwrap();
+    let result = &response["result"];
+    assert_eq!(
+        result["structuredContent"]["code"],
+        "t3_session_unavailable"
+    );
+    assert!(!result.to_string().contains("dest625"));
 }
