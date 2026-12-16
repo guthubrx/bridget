@@ -793,6 +793,54 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(alerts(), [])
             self.assertEqual(len(alerts(None)), 1 - n)
 
+    def test_progress_echo_checks_each_identity_and_rechecks_after_timer_jitter(self):
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        sender, parent, did, other = [c * 8 + "-1111-2222-3333-444444444444" for c in "abcd"]
+        mid = "mcp-123-12345678-1"
+        body = (
+            f"Le message d’avancement {mid} déposé par {sender} au parent {parent} "
+            "reste in_flight après plus de 145 secondes, y compris au rejeu identique. "
+            f"Le journal indique en_vol. Livraison {did}. Parent occupé. Aucune perte établie."
+        )
+        con.execute("CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT)")
+        con.execute("INSERT INTO ledger VALUES (?, 100, ?, ?, '')", (mid, sender, parent))
+        con.execute("INSERT INTO ledger VALUES ('report', 262, ?, 'maint', '')", (sender,))
+        msg = json.dumps({"id": mid, "from": sender, "to": parent, "reply": False})
+        con.execute(
+            """INSERT INTO send_deliveries
+               (delivery_id,issuer_scope,operation_kind,idempotency_key,recipient_instance_id,
+                delivery_generation,phase,expires_at,message_bytes,recipient_agent)
+               VALUES (?, 'scope', 'send', ?, 'inst', 1, 'dispatching', 5000, ?, ?)""",
+            (did, mid, msg, parent),
+        )
+        con.execute("INSERT INTO idempotency_records VALUES "
+                    "('scope','send',?,X'','dispatching',NULL,NULL,NULL,100,5000)", (mid,))
+
+        def alerts(note=body, now=560, state="busy"):
+            con.execute("UPDATE ledger SET body=? WHERE id='report'", (note,))
+            return sentinel.detect_silent_maintainer_reports(
+                con, "maint", now, live_agents={parent: {"state": state}},
+            )
+
+        self.assertFalse(alerts())
+        self.assertFalse(alerts(body.replace("Livraison", "delivery_id")))
+        self.assertTrue(alerts(state="idle"))
+        for ref in (sender, parent, did):
+            self.assertTrue(alerts(body.replace(ref, other)))
+        self.assertTrue(alerts(body.replace(sender, parent).replace("au parent " + parent, "au parent " + sender)))
+        self.assertTrue(alerts(body.replace("Livraison", "Autre avis")))
+        self.assertTrue(alerts(body.replace("Parent occupé", "Tour terminé")))
+        self.assertFalse(alerts(now=999))
+        self.assertTrue(alerts(now=1000))
+        # Le passage suivant peut tomber après la fenêtre du signalement (262 + 900).
+        self.assertTrue(alerts(now=1200))
+        self.assertFalse(alerts("Autre incident ancien.", now=1200))
+        con.execute("UPDATE send_deliveries SET phase='acked',acked_at=600")
+        con.execute("UPDATE idempotency_records SET state='terminal',public_result_kind='accepted'")
+        self.assertFalse(alerts(now=1200, state="idle"))
+
     def test_silent_wait_needs_the_exact_ack_and_no_other_problem(self):
         now = 1_797_409_540
         sent = now - 265
