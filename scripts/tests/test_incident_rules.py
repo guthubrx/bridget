@@ -166,6 +166,16 @@ class RulesTests(unittest.TestCase):
         unknown = evaluate("in_flight", "bridget_send", in_flight_secs=90)
         self.assertEqual(unknown["verdict"], "send")
         self.assertIn("présence", unknown["guidance"])
+        for action, code in (("bridget_send", "in_flight"), ("bridget_ledger", "en_vol")):
+            waiting = evaluate(code, action, recipient_state="connected", in_flight_secs=132)
+            self.assertEqual(waiting["verdict"], "send")
+            for step in ("bridget_who", "--recipient-state busy", "bridget_ledger"):
+                self.assertIn(step, waiting["guidance"])
+            busy = evaluate(code, action, recipient_state="busy", in_flight_secs=132)
+            self.assertEqual(busy["verdict"], "false_positive")
+            for step in ("fin du tour", "bridget_ledger", "--unexpected"):
+                self.assertIn(step, busy["next_action"])
+            self.assertEqual(evaluate(code, action, recipient_state="busy", unexpected=True)["verdict"], "send")
         other = evaluate("in_flight", "another_tool", recipient_state="busy")
         self.assertEqual(other["verdict"], "send")
         for kw in [dict(blocking=True), dict(unexpected=True)]:
