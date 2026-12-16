@@ -306,18 +306,25 @@ impl JournalRequest {
         socket: &Path,
     ) -> Result<JournalExcerpt, crate::communication::client::ClientError> {
         use crate::communication::client::ClientError;
-        if (self.tail.is_some() && self.from_seq.is_some())
-            || (self.reply && self.to.is_none())
+        if self.tail.is_some() && self.from_seq.is_some() {
+            return Err(ClientError::InvalidParams(
+                "Choisissez tail pour les dernières entrées ou from_seq pour reprendre, jamais ensemble. Pour continuer, gardez from_seq avec la valeur next_seq reçue et retirez tail.".into(),
+            ));
+        }
+        if (self.reply || self.cross_project_reason.is_some()) && self.to.is_none()
             || self.to.as_ref().is_some_and(|to| to.trim().is_empty())
-            || (self.cross_project_reason.is_some() && self.to.is_none())
-            || self
-                .query
-                .as_ref()
-                .is_some_and(|q| q.trim().is_empty() || q.len() > 256)
         {
             return Err(ClientError::InvalidParams(
-                "tail/from_seq exclusifs ; reply et cross_project_reason exigent to non vide ; query doit contenir 1..=256 octets"
-                    .into(),
+                "Indiquez un destinataire non vide dans to pour partager. Pour lire seulement, omettez to, reply et cross_project_reason.".into(),
+            ));
+        }
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|q| q.trim().is_empty() || q.len() > 256)
+        {
+            return Err(ClientError::InvalidParams(
+                "Omettez query ou indiquez un texte non vide de 256 octets au maximum.".into(),
             ));
         }
         let window = self

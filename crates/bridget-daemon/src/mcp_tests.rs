@@ -7997,3 +7997,56 @@ fn spec605_provisional_routing_retry_recovers_on_same_idempotency_key() {
     };
     assert!(!is_provisional_routing_rejection(&permanent));
 }
+
+#[test]
+fn incident623_journal_explique_le_choix_des_deux_fenetres() {
+    let full = tools();
+    let compact = compact_discovery_tools(full.clone());
+    for catalogue in [&full, &compact] {
+        let journal = catalogue
+            .iter()
+            .find(|t| t["name"] == "bridget_journal")
+            .unwrap();
+        let desc = journal["description"].as_str().unwrap();
+        for hint in ["tail", "from_seq", "jamais ensemble", "next_seq"] {
+            assert!(desc.contains(hint), "{desc}");
+        }
+    }
+    let mut journal = full
+        .into_iter()
+        .find(|t| t["name"] == "bridget_journal")
+        .unwrap();
+    let schema = &mut journal["inputSchema"];
+    assert_eq!(schema["not"]["required"], json!(["tail", "from_seq"]));
+    flatten_top_level_schema_for_discovery(schema.as_object_mut().unwrap());
+    assert!(schema.get("not").is_none());
+    assert_eq!(schema["required"], json!(["agent"]));
+    for (field, other) in [("tail", "from_seq"), ("from_seq", "tail")] {
+        assert!(
+            schema["properties"][field]["description"]
+                .as_str()
+                .unwrap()
+                .contains(other)
+        );
+    }
+}
+
+#[test]
+fn incident623_journal_refus_local_precis_sans_lecture() {
+    use crate::communication::client::ClientError;
+    for (args, expected) in [
+        (json!({"agent":"a","from_seq":2,"tail":5}), "next_seq"),
+        (json!({"agent":"a","reply":true}), "to"),
+        (json!({"agent":"a","query":" "}), "query"),
+    ] {
+        let req: crate::attach::JournalRequest = serde_json::from_value(args).unwrap();
+        let Err(ClientError::InvalidParams(msg)) =
+            req.read(std::path::Path::new("/absent623/socket"))
+        else {
+            panic!("refus attendu avant connexion");
+        };
+        assert!(msg.contains(expected), "{msg}");
+        assert_eq!(msg.contains("query"), expected == "query");
+        assert_eq!(msg.contains("from_seq"), expected == "next_seq");
+    }
+}
