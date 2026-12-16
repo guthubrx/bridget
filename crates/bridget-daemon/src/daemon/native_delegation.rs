@@ -9546,6 +9546,17 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "Si le modèle reste saturé, demandez à l’utilisateur de choisir entre attendre et autoriser une suite avec une autre contrainte de modèle. Ne changez ni moteur, ni compte, ni droits et ne redémarrez aucun service pour contourner ce refus."
         );
     }
+    if task.projected_error() == Some("terminal Codex: failed:cause=invalid_prompt") {
+        view["error_message"] = json!(
+            "Le fournisseur a refusé la demande de ce tour pour un risque de non-conformité à ses règles d’utilisation. Il ne désigne aucun passage précis. Les autres travaux autorisés peuvent continuer selon leur état."
+        );
+        view["error_recovery"] = json!(
+            "Ne rejouez pas la demande. Conservez la clé, les fichiers et les reçus. Examinez la consigne et les pièces de ce tour avec le propriétaire. Vérifiez l’arrêt et le dossier avant toute suite distincte autorisée. Ne changez ni compte, ni modèle, ni droits pour contourner ce refus."
+        );
+        view["error_human_action"] = json!(
+            "Si la conformité reste incertaine, demandez à l’utilisateur de vérifier la demande et les pièces avant de poursuivre."
+        );
+    }
     if task.projected_error() == Some("terminal Codex: failed:cause=model_not_found") {
         view["error_message"] = json!(
             "Cette connexion ne permet pas d’utiliser le modèle demandé : le fournisseur le refuse (HTTP 400, model_not_found). Ce refus concerne cette tâche et cette connexion, pas toute la flotte. Les autres travaux autorisés suivent leur propre état."
@@ -10295,6 +10306,7 @@ fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value,
                     | "api_error:oauth_session_expired"
                     | "api_error:server_error"
                     | "terminal Codex: failed:cause=model_not_found"
+                    | "terminal Codex: failed:cause=invalid_prompt"
                     | "terminal Claude inconnu"
                     | "error_during_execution"
             )
@@ -10323,6 +10335,15 @@ fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value,
             "command_identity_confirmed":command.is_some(),
             "cause":match task.projected_error(){Some("terminal Codex: failed:cause=model_not_found")=>"model_not_found",Some("api_error:oauth_session_expired")=>"oauth_session_expired",Some("api_error:server_error")=>"server_error",_=>"unobserved"},
             "verification":"Transmettez cette référence au responsable de la machine : retrouver le reçu natif lié à task_id, vérifier instance et génération, puis lire seulement le stderr de cette identité. Si command_identity_confirmed=false, la référence de commande reste à vérifier ; ne choisissez pas un journal par approximation ni un ancien slot. Ces identifiants n’autorisent aucune reprise et ne prouvent pas un état courant du fournisseur."});
+    }
+    if full && task.projected_error() == Some("terminal Codex: failed:cause=invalid_prompt") {
+        let detail = &mut view["detail"]["provider_failure"];
+        detail["cause"] = json!("invalid_prompt");
+        detail["round"] = json!(task.round);
+        detail["mission_id"] = json!(task.mission);
+        detail["verification"] = json!(
+            "Le diagnostic final de ce tour correspond au refus de contenu du fournisseur. Aucune lecture de données privées ni relance de mission n’est nécessaire pour identifier ce motif."
+        );
     }
     if full && task.projected_error() == Some("terminal Codex: failed") {
         view["detail"]["provider_failure"]["round"] = json!(task.round);

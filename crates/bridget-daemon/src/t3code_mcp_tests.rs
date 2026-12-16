@@ -532,3 +532,25 @@ fn incident624_transport_reports_only_confirmed_causes() {
     let unknown = attestation_transport_error(minreq::Error::InvalidUtf8InResponse);
     assert!(unknown.remediation().contains("cause exacte inconnue"));
 }
+
+#[test]
+fn incident626_binding_failure_distinguishes_read_timeout_from_unknown_transport() {
+    for (message, timeout) in [
+        (
+            "réponse daemon indisponible : délai de lecture JSONL dépassé",
+            true,
+        ),
+        ("PRIVATE", false),
+    ] {
+        let refusal = binding_failure(crate::communication::client::ClientError::Technical {
+            code: "daemon_unreachable",
+            message: message.into(),
+        });
+        let detail = refusal.remediation();
+        assert!(detail.starts_with("binding_transport_unavailable"));
+        assert_eq!(detail.contains("binding_read_timeout"), timeout);
+        assert!(detail.contains("avant transmission"));
+        assert!(detail.contains("reçu"));
+        assert!(!detail.contains("PRIVATE"));
+    }
+}

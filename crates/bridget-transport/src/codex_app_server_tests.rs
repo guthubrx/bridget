@@ -1349,12 +1349,35 @@ fn spec204_failed_terminal_reaches_real_transport_and_journal() {
 
 #[test]
 fn spec217_failed_terminal_reaches_real_transport_and_journal() {
-    let root = root("spec217-terminal");
+    let error = json!({"codexErrorInfo":"other","message":json!({"type":"error","status":400,
+            "error":{"type":"invalid_request_error","code":"model_not_found","message":"PRIVATE_PROVIDER_MESSAGE"}}).to_string()});
+    check_failed_terminal626(error, "terminal Codex: failed:cause=model_not_found");
+}
+
+#[test]
+fn incident626_policy_refusal_reaches_journal_without_provider_text() {
+    let message = "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning#advice-on-prompting";
+    let error = json!({"codexErrorInfo":"other","message":message,"additionalDetails":null,"misalignment":null});
+    let event = |error: &Value| json!({"params":{"turn":{"error":error}}});
+    for bad in [
+        json!({"message":message}),
+        json!({"codexErrorInfo":"other","message":format!("{message} PRIVATE")}),
+        json!({"codexErrorInfo":"other","message":"Invalid prompt"}),
+        json!({"codexErrorInfo":"badRequest","message":message}),
+    ] {
+        assert_eq!(codex_turn_stop_reason(&event(&bad), "failed"), "failed");
+    }
+    for status in ["completed", "interrupted"] {
+        assert_eq!(codex_turn_stop_reason(&event(&error), status), status);
+    }
+    check_failed_terminal626(error, "terminal Codex: failed:cause=invalid_prompt");
+}
+
+fn check_failed_terminal626(error: Value, expected: &str) {
+    let root = root("provider-terminal");
     let trace = root.join("trace.jsonl");
     let mut options = fake_options(&trace);
     let old = r#""id":"turn-native","status":"completed","items":[]"#;
-    let error = json!({"codexErrorInfo":"other","message":json!({"type":"error","status":400,
-            "error":{"type":"invalid_request_error","code":"model_not_found","message":"PRIVATE_PROVIDER_MESSAGE"}}).to_string()});
     let new = format!(
         r#""id":"turn-native","status":"failed","items":[],"error":{}"#,
         error
@@ -1380,7 +1403,7 @@ fn spec217_failed_terminal_reaches_real_transport_and_journal() {
         for event in transport.drain_events() {
             if let ManagedEventKind::TurnFinished { terminal, .. } = event.kind {
                 assert!(matches!(terminal,ManagedTerminal::Failed {detail}
-                        if detail=="terminal Codex: failed:cause=model_not_found"));
+                        if detail==expected));
                 finished = true;
             }
         }
@@ -1395,12 +1418,20 @@ fn spec217_failed_terminal_reaches_real_transport_and_journal() {
         .unwrap()
         .path();
     let events = crate::journal::valid_events(&journal_path);
-    assert!(events.iter().any(|event| event["event"] == "turn_end"
-        && event["payload"]["stop_reason"] == "terminal Codex: failed:cause=model_not_found"));
+    assert!(
+        events.iter().any(
+            |event| event["event"] == "turn_end" && event["payload"]["stop_reason"] == expected
+        )
+    );
     assert!(
         !serde_json::to_string(&events)
             .unwrap()
             .contains("PRIVATE_PROVIDER_MESSAGE")
+    );
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains("Invalid prompt")
     );
     fs::remove_dir_all(root).unwrap();
 }

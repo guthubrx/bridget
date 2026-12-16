@@ -4942,6 +4942,20 @@ fn codex_turn_stop_reason<'a>(value: &Value, status: &'a str) -> &'a str {
         Some("usageLimitExceeded") => "usage_limit",
         Some("serverOverloaded") => "terminal Codex: failed:cause=server_overloaded",
         Some("modelNotFound") => "terminal Codex: failed:cause=model_not_found",
+        // La version 0.178.0 expose le refus invalid_prompt sous "other".
+        // Ne pas classifier les citations ni publier le message du fournisseur.
+        Some("other")
+            if value
+                .pointer("/params/turn/error/message")
+                .and_then(Value::as_str)
+                == Some(concat!(
+                    "Invalid prompt: your prompt was flagged as potentially violating our usage policy. ",
+                    "Please try again with a different prompt: ",
+                    "https://platform.openai.com/docs/guides/reasoning#advice-on-prompting"
+                )) =>
+        {
+            "terminal Codex: failed:cause=invalid_prompt"
+        }
         Some("other") if codex_model_not_found217(value) => {
             "terminal Codex: failed:cause=model_not_found"
         }
