@@ -585,8 +585,11 @@ def detect_disk_pressure(
         usage = shutil.disk_usage(target)
         if usage.total <= 0:
             continue
-        used_pct = round((usage.used / usage.total) * 100.0, 1)
-        free_gib = round(usage.free / (1024 ** 3), 2)
+        # Sur Unix, total inclut les blocs réservés au système, free les exclut.
+        # Comme df, mesurer la pression sur les blocs accessibles au service.
+        free = max(0, usage.free)
+        used_pct = 100.0 if not free else 100.0 * usage.used / (usage.used + free)
+        free_gib = free / (1024 ** 3)
         if used_pct < warn_pct:
             continue
         tier = int(used_pct // 5) * 5
@@ -596,11 +599,11 @@ def detect_disk_pressure(
                 "key": f"disk:{target}:{tier}",
                 "kind": "disk_pressure",
                 "severity": severity,
-                "title": f"Pression disque {target} ({used_pct}%)",
+                "title": f"Pression disque {target} ({used_pct:.1f}%)",
                 "references": [],
                 "summary": (
-                    f"Pression disque sur {target} : {used_pct}% utilise "
-                    f"({free_gib} Gio libres)."
+                    f"Occupation sur {target} hors réserve système ({used_pct:.1f}%, "
+                    f"{free_gib:.2f} Gio disponibles pour le service)."
                 ),
             }
         )
