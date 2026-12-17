@@ -1157,6 +1157,24 @@ fn sc005_deux_vues_ne_degradent_pas_le_p95_d_append_de_plus_de_cinq_pourcent() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+// Après le flush, le lecteur peut observer la réponse du faux adaptateur
+// avant que le fil d'écriture ait signalé l'envoi. Exiger les deux preuves.
+fn assert_prompt_observed(events: &mpsc::Receiver<AcpEvent>, id: &str, marker: &str) {
+    let receive = || {
+        events
+            .recv_timeout(Duration::from_secs(2))
+            .expect("événement ACP attendu")
+    };
+    match (receive(), receive()) {
+        (AcpEvent::PromptDispatched { message_id }, AcpEvent::Update { detail })
+        | (AcpEvent::Update { detail }, AcpEvent::PromptDispatched { message_id }) => {
+            assert_eq!(message_id, id);
+            assert_eq!(detail, marker);
+        }
+        pair => panic!("envoi et lecture du prompt attendus pour {id}, reçu {pair:?}"),
+    }
+}
+
 #[test]
 fn prompt_dispatched_suit_le_flush_et_le_faux_adaptateur_lit_la_frame() {
     let script = r#"
@@ -1185,17 +1203,7 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
     )
     .unwrap();
     transport.deliver(&message("prompt-dispatched")).unwrap();
-    assert!(matches!(
-        observed_events.recv_timeout(Duration::from_secs(2)),
-        Ok(AcpEvent::PromptDispatched { message_id }) if message_id == "prompt-dispatched"
-    ));
-    assert!(
-        matches!(
-            observed_events.recv_timeout(Duration::from_secs(2)),
-            Ok(AcpEvent::Update { detail }) if detail == "prompt-lu"
-        ),
-        "le faux adaptateur n'a pas lu la frame session/prompt"
-    );
+    assert_prompt_observed(&observed_events, "prompt-dispatched", "prompt-lu");
 }
 
 #[test]
@@ -1738,9 +1746,10 @@ read request
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture-session"}}'
 read prompt
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"prompt-observe"}}}}'
-read cancel
+read -r cancel
+case "$cancel" in *'"method":"session/cancel"'*) ;; *) exit 1 ;; esac
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"cancel-observe"}}}}'
-while :; do :; done
+read -r next_request
 "#;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1772,20 +1781,18 @@ while :; do :; done
     active.deadline_at = Some(now + 1);
     transport.deliver(&active).unwrap();
     transport.deliver(&message("deadline-queued")).unwrap();
-    assert!(
-        matches!(
-            observed_events.recv_timeout(Duration::from_secs(2)),
-            Ok(AcpEvent::PromptDispatched { message_id }) if message_id == "deadline-active"
-        ),
-        "la frontière write+flush n'a pas été publiée"
-    );
-    assert!(
-        matches!(
-            observed_events.recv_timeout(Duration::from_secs(2)),
-            Ok(AcpEvent::Update { detail }) if detail == "prompt-observe"
-        ),
-        "le faux adaptateur n'a pas observé le prompt"
-    );
+    assert_prompt_observed(&observed_events, "deadline-active", "prompt-observe");
+    // Le canal de test voit la ligne avant son traitement. Attendre la publication
+    // de la réponse par le transport avant de faire avancer l'horloge simulée.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !transport
+        .drain_events()
+        .iter()
+        .any(|event| matches!(event, AcpEvent::Update { detail } if detail == "prompt-observe"))
+    {
+        assert!(Instant::now() < deadline, "réponse ACP non prise en compte");
+        thread::sleep(Duration::from_millis(1));
+    }
     observed_now.store(now + 1, Ordering::SeqCst);
     assert!(
         matches!(
