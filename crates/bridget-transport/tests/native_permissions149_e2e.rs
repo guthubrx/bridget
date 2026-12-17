@@ -59,36 +59,42 @@ fn attendre(
 ) -> bool {
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
+        // Vérifier tout le lot, même si le refus précède une fin de tour parasite.
+        let mut trouve = false;
         for event in transport.drain_events() {
-            if condition(&event.kind) {
-                return true;
-            }
+            trouve |= condition(&event.kind);
+        }
+        if trouve {
+            return true;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     false
 }
 
-fn refus_nomme(kind: &ManagedEventKind, message_id: &str) -> bool {
-    matches!(
-        kind,
-        ManagedEventKind::DeliveryRejected { message_id: id, reason }
-            if id == message_id && reason == "provider_permission_denied"
-    )
+fn verifier_refus(transport: &ClaudeStreamJsonTransport) {
+    assert!(
+        attendre(transport, |kind| match kind {
+            ManagedEventKind::DeliveryRejected { message_id, reason } => {
+                assert_eq!(message_id, "mission-149");
+                assert_eq!(reason, "provider_permission_denied");
+                true
+            }
+            ManagedEventKind::TurnFinished { .. } => panic!("tour refusé marqué terminé"),
+            _ => false,
+        }),
+        "refus nommé attendu malgré le résultat « OK »"
+    );
 }
 
 /// Le faux CLI demande un outil, reçoit le refus du transport, le copie tel
 /// quel dans la capture, puis rend un résultat apparemment vertueux (« OK »).
-const SCRIPT_DENY: &str = r#"printf '%s\n' '{"type":"control_request","request_id":"perm-149","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}'
-while IFS= read -r line; do
-  case "$line" in
-    *control_response*)
-      printf '%s\n' "$line" >> "$1"
-      printf '%s\n' '{"type":"assistant","message":{"id":"msg-149","role":"assistant","content":[{"type":"text","text":"OK"}]}}'
-      printf '%s\n' '{"type":"result","is_error":false,"terminal_reason":"completed"}'
-      exit 0;;
-  esac
-done
+const SCRIPT_DENY: &str = r#"IFS= read -r prompt || exit 1
+printf '%s\n' '{"type":"control_request","request_id":"perm-149","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}'
+IFS= read -r line || exit 1
+printf '%s\n' "$line" > "$1"
+printf '%s\n' '{"type":"assistant","message":{"id":"msg-149","role":"assistant","content":[{"type":"text","text":"OK"}]}}'
+printf '%s\n' '{"type":"result","is_error":false,"terminal_reason":"completed"}'
 "#;
 
 #[test]
@@ -96,25 +102,22 @@ fn native149_can_use_tool_deny_est_correle_par_request_id_exact_et_refuse_la_rem
     let (options, capture) = fixture("deny", SCRIPT_DENY);
     let mut transport = ClaudeStreamJsonTransport::spawn(options).unwrap();
     transport.deliver(&message("mission-149")).unwrap();
+    verifier_refus(&transport);
+    // stop rejoint les deux fils. Aucun événement ne peut arriver après cette lecture.
+    transport.stop();
     assert!(
-        attendre(&transport, |kind| refus_nomme(kind, "mission-149")),
-        "la remise doit être refusée par son nom malgré le résultat « OK »"
-    );
-    assert!(
-        !attendre(&transport, |kind| matches!(
-            kind,
-            ManagedEventKind::TurnFinished { .. }
-        )),
+        !transport
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event.kind, ManagedEventKind::TurnFinished { .. })),
         "aucun TurnFinished sur un tour refusé"
     );
-    transport.stop();
-    let trace = fs::read_to_string(&capture).unwrap_or_default();
-    assert!(
-        trace.contains("\"request_id\":\"perm-149\""),
-        "le request_id doit être corrélé à l'identique : {trace}"
-    );
-    assert!(trace.contains("\"behavior\":\"deny\""), "{trace}");
-    assert!(trace.contains("provider_permission_denied"), "{trace}");
+    let trace: serde_json::Value = serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
+    assert_eq!(trace["type"], "control_response");
+    assert_eq!(trace["response"]["request_id"], "perm-149");
+    let decision = &trace["response"]["response"];
+    assert_eq!(decision["behavior"], "deny");
+    assert_eq!(decision["message"], "provider_permission_denied");
     let _ = fs::remove_dir_all(capture.parent().unwrap());
 }
 
@@ -191,27 +194,36 @@ fn native149_result_avec_permission_denials_est_refuse_sans_trame() {
 
 #[test]
 fn native149_control_request_sans_request_id_n_obtient_aucune_reponse() {
-    let script = concat!(
-        "printf '%s\\n' '{\"type\":\"control_request\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\"}}'\n",
-        "line=\"\"\n",
-        "while IFS= read -t 2 -r line; do\n",
-        "  case \"$line\" in\n",
-        "    *control_response*) printf '%s\\n' \"$line\" >> \"$1\";;\n",
-        "  esac\n",
-        "done\n",
-        "printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"terminal_reason\":\"completed\"}'\n"
-    );
+    // Le flux est ordonné. La trame suivant la demande invalide doit être
+    // celle du prochain tour. Une réponse parasite serait capturée à sa place.
+    let script = r#"IFS= read -r prompt || exit 1
+printf '%s\n' '{"type":"control_request","request":{"subtype":"can_use_tool","tool_name":"Bash"}}'
+printf '%s\n' '{"type":"result","is_error":false,"terminal_reason":"completed"}'
+IFS= read -r line || exit 1
+printf '%s\n' "$line" > "$1"
+printf '%s\n' '{"type":"result","is_error":false,"terminal_reason":"completed","result":"OK"}'
+"#;
     let (options, capture) = fixture("sans-id", script);
     let mut transport = ClaudeStreamJsonTransport::spawn(options).unwrap();
     transport.deliver(&message("mission-149")).unwrap();
+    verifier_refus(&transport);
+    transport.deliver(&message("suite-149")).unwrap();
     assert!(
-        attendre(&transport, |kind| refus_nomme(kind, "mission-149")),
-        "un control_request sans request_id reste un refus nommé"
+        attendre(&transport, |kind| matches!(
+            kind,
+            ManagedEventKind::TurnFinished { message, terminal: ManagedTerminal::Completed, .. }
+                if message.id == "suite-149"
+        )),
+        "le tour suivant doit réussir"
     );
     transport.stop();
+    let trace: serde_json::Value = serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
+    assert_eq!(trace["type"], "user", "réponse parasite : {trace}");
     assert!(
-        fs::read_to_string(&capture).unwrap_or_default().is_empty(),
-        "aucune control_response ne répond à un request_id absent"
+        trace["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("suite-149")
     );
     let _ = fs::remove_dir_all(capture.parent().unwrap());
 }
