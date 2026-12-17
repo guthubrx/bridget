@@ -1399,13 +1399,15 @@ fn spec221_catalogue_no_match_is_local_without_admission_or_probe() {
     let original = serde_json::to_vec(&request).unwrap();
     let mut previous = None;
     for _ in 0..2 {
-        let DaemonToWrapper::NativeDelegationResult { result } = handle(
+        let before = unix_timestamp();
+        let DaemonToWrapper::NativeDelegationResult { mut result } = handle(
             "conn-1",
             NativeDelegationRequest::AutoDelegateV2(request.clone()),
             &state,
         ) else {
             panic!("refus natif attendu")
         };
+        let after = unix_timestamp();
         assert_eq!(result["code"], "routing_candidate_unavailable");
         assert_eq!(result["detail"]["stage"], "catalogue_selection");
         assert_eq!(result["detail"]["cause"], "no_active_declared_combination");
@@ -1426,6 +1428,12 @@ fn spec221_catalogue_no_match_is_local_without_admission_or_probe() {
                 .unwrap()
                 .contains("utilisateur")
         );
+        // Chaque lecture date sa propre observation. Seul cet instant peut varier.
+        let observed_at = result["detail"]["admission"]["observed_at"]
+            .take()
+            .as_i64()
+            .expect("horodatage de lecture attendu");
+        assert!((before..=after).contains(&observed_at));
         if let Some(previous) = previous.as_ref() {
             assert_eq!(&result, previous)
         }
