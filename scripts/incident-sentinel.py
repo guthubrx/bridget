@@ -703,7 +703,7 @@ def _short_wait_verified(
     column = "delivery_id" if by_delivery else "idempotency_key"
     try:
         rows = con.execute(
-            f"""
+            """
             SELECT d.idempotency_key, d.delivery_id, d.message_bytes, d.recipient_agent, i.issued_at,
                    (l.sender = :sender AND i.issued_at <= l.ts AND l.ts <= :reported) AS linked,
                    (d.phase = 'acked'
@@ -713,14 +713,21 @@ def _short_wait_verified(
                     AND i.state = 'dispatching' AND i.public_result_kind IS NULL
                     AND d.expires_at > :now AND i.expires_at > :now
                     AND :now - i.issued_at < :limit_s) AS pending
-            FROM send_deliveries d
+            FROM (
+                SELECT * FROM send_deliveries
+                WHERE :by_delivery AND operation_kind = 'send'
+                  AND delivery_id IN (SELECT value FROM json_each(:ids))
+                UNION ALL
+                SELECT * FROM send_deliveries
+                WHERE NOT :by_delivery AND operation_kind = 'send'
+                  AND idempotency_key IN (SELECT value FROM json_each(:ids))
+            ) d
             LEFT JOIN idempotency_records i USING (issuer_scope, operation_kind, idempotency_key)
             LEFT JOIN ledger l ON l.id = d.idempotency_key AND l.target = d.recipient_agent
-            WHERE d.operation_kind = 'send' AND d.{column} IN (SELECT value FROM json_each(:ids))
             LIMIT :max_rows
             """,
             dict(sender=report["sender"], reported=report["ts"], now=now, limit_s=stuck_secs,
-                 ids=json.dumps(ids), max_rows=len(ids) + 1),
+                 by_delivery=by_delivery, ids=json.dumps(ids), max_rows=len(ids) + 1),
         ).fetchall()
         if len(rows) != len(ids) or {row[column] for row in rows} != set(ids):
             return False

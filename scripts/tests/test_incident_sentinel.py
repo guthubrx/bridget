@@ -759,6 +759,15 @@ class IncidentSentinelTests(unittest.TestCase):
                 con, "maint", now, live_agents={"coord": {"state": state}} if state else None,
             )
 
+        # Une clé de message identique à une référence de remise ne doit pas
+        # ajouter de ligne quand le signalement ne cite que des remises.
+        con.execute(
+            """INSERT INTO send_deliveries
+               (delivery_id,issuer_scope,operation_kind,idempotency_key,recipient_instance_id,
+                delivery_generation,phase,expires_at,recipient_agent)
+               VALUES ('unrelated', 'scope2', 'send', ?, 'inst', 1, 'dispatching', 5000, 'other')""",
+            (ids[0],),
+        )
         self.assertEqual(alerts(), [])
         for state in (None, "connected", "unreachable"):
             self.assertEqual(len(alerts(state)), 1)
