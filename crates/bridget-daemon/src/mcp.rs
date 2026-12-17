@@ -3502,7 +3502,7 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
         "bridget_auto_delegate" => "Flotte (tier A|B|C).".to_owned(),
         "bridget_delegate" => "Déléguer (explicite).".to_owned(),
         "bridget_delegate_graph" => {
-            "DAG 1-16 étapes (tier A, map, git_join).".to_owned()
+            "DAG 1-16, tier A, map. git_join sur coordinateur.".to_owned()
         }
         _ => truncate_compact_description(raw, 128),
     }
@@ -4716,7 +4716,17 @@ mod compact318_tests {
         // 956bed25 : la description courte annonce « tier A » ; convergence reste
         // annoncée par l'indice de steps (vérifié plus bas : « convergence? »).
         let graph_desc = graph["description"].as_str().unwrap();
-        for token in ["tier A", "map", "git_join"] {
+        let catalogue = tools();
+        let full = catalogue
+            .iter()
+            .find(|t| t["name"] == "bridget_delegate_graph")
+            .unwrap();
+        let step = &full["inputSchema"]["properties"]["steps"]["items"]["properties"];
+        for field in ["merge_from_steps", "git_join_only"] {
+            let hint = step[field]["description"].as_str().unwrap();
+            assert!(hint.contains("coordinateur") && hint.contains("pin"));
+        }
+        for token in ["tier A", "map", "git_join", "coordinateur"] {
             assert!(
                 graph_desc.contains(token),
                 "description sans {token}: {graph_desc}"
