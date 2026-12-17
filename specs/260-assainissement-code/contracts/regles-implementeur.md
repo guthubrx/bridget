@@ -3,11 +3,9 @@
 Ces règles valent pour toutes les tâches. Une tâche ne les répète pas.
 En cas de conflit entre une tâche et une règle, la règle gagne. Écrire le conflit dans `implementation.md`.
 
-## R0 - Décision de François du 10 novembre 2026 au soir (prévaut sur R1)
+## R1 - Un lot, une branche, un worktree
 
-Travailler sur `main`, dans le checkout principal. Ne créer ni branche ni worktree sans nouvelle instruction explicite (voir `AGENTS.md`, « Branche unique »). Dans ce fichier et dans les guides, ignorer les mots « branche », « worktree » et la procédure d'intégration de `quickstart.md` : committer sur `main` (un commit par tâche), `git fetch origin`, `git pull --rebase origin main` si `main` a avancé, puis `git push origin main`. Le cache de build reste hors du dépôt (`$HOME/.cache/bridget-build-260`).
-
-## R1 - Un lot, une branche, un worktree (remplacé par R0)
+Suivre la règle de livraison du dépôt dans `AGENTS.md`. Le cache de build reste hors du dépôt (`$HOME/.cache/bridget-build-260`).
 
 ```sh
 cd /Users/moi/Nextcloud/10.Scripts/64.bridget
@@ -18,7 +16,7 @@ cd .worktrees/260-lotNN-nom
 
 - Un seul lot ouvert à la fois.
 - Faire un premier commit avant le premier Cargo. Sans commit propre, l'outil de build retire le worktree.
-- Fin de lot : intégration à `main`, push, retrait du worktree et de la branche (procédure dans `quickstart.md`).
+- Fin de lot : intégration par PR GitHub, vérification sur `main` puis retrait du worktree et de la branche (procédure dans `quickstart.md`).
 
 ## R2 - Cargo seulement par l'outil du projet
 

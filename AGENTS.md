@@ -1,10 +1,17 @@
-## Branche unique — décision de François du 10 novembre 2026 au soir
+## Développement de Bridget par pull request (17 décembre 2026)
 
-Pour ce dépôt, travailler désormais sur `main`, dans le checkout principal.
-Ne plus créer de branche de travail ni de worktree auxiliaire sans nouvelle
-instruction explicite de François. Cette décision prévaut sur les anciennes
-obligations de branche ou de worktree de la constitution et des sessions.
-Intégrer et pousser les travaux existants avant de retirer leurs branches.
+Pour chaque nouveau lot, créer une branche dédiée et un dossier de travail
+séparé (worktree) à partir de la dernière version distante de `main`.
+Intégrer uniquement par une pull request (PR) GitHub après les contrôles
+et les revues requis. Ne pas pousser directement sur `main`.
+Cette décision remplace celle du 10 novembre 2026 et ses reprises dans
+les anciens plans de travail. Ne pas déplacer les travaux en cours.
+
+Vérifier le mode de Bridget avec `iris statut`. En observation, publier
+la branche et ouvrir ou reprendre la PR sur GitHub. Utiliser `iris livrer`
+quand la livraison par Iris est activée pour Bridget.
+
+Vérifier l’intégration des travaux existants avant de retirer leurs branches.
 Préserver les changements non intégrés et les preuves utiles ; les anciennes
 variantes peuvent être archivées dans l'historique de `main`. Supprimer les
 builds reproductibles inutilisés après vérification des processus et verrous.
@@ -135,9 +142,9 @@ Contrôler aussi le champ `rollback` de l’état privé de l’outil de mise à
 
 À chaque livraison autorisée, sans nouvelle demande utilisateur :
 
-- committer le travail validé avec l’identité Git existante, l’intégrer à `main`
-  et pousser les sources ; vérifier que `main` est propre et aligné au distant
-  sur les machines concernées ;
+- committer le travail validé avec l’identité Git existante, publier la branche
+  et intégrer la PR. Vérifier ensuite que `main` est propre et aligné avec
+  le dépôt distant sur les machines concernées.
 - retirer les worktrees et branches de travail devenus inutiles après vérification
   de l’intégration, de la clôture des tâches, des fichiers ignorés et des usages
   réels ; supprimer aussi les références distantes obsolètes vérifiées ;

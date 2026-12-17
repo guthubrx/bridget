@@ -23,7 +23,7 @@ Aucun code exécutable ne change. Ce lot crée le journal et les lignes de base.
 | T004 | Écrire `validation/base-noms.txt` avec la commande `C-NOMS` (la comparaison `diff` est sans objet : le fichier n'existe pas encore, retirer le `diff`). | Fichier trié d'environ 3813 lignes, une par test. |
 | T005 | Lancer `C-CLIPPY` avec `<nom>` = `base`. Copier la sortie dans `validation/base-clippy.txt`. | Le fichier contient 3 erreurs et 385 avertissements (`releves.md` section 2). Un écart de quelques unités est possible : noter les chiffres lus. |
 | T006 | Lancer `cargo fmt --all -- --check 2>&1 \| rg '^Diff in' \| sed -E 's/^Diff in (.*):[0-9]+:?$/\1/' \| sort -u > validation/base-format.txt`. C'est l'exception de la règle R2 : `cargo fmt` ne compile pas. Ne PAS lancer `cargo fmt --all` sans `--check`. | Environ 120 fichiers listés. Aucun fichier source modifié (`git status --short`). |
-| T007 | Créer `validation/README.md` avec le texte de la section « Sorties de preuve » ci-dessous. Committer le journal, `validation/` et les fichiers `base-*.txt`. Intégrer à `main` (procédure « Fin de lot »). | `git ls-remote origin main` donne le SHA du dernier commit. |
+| T007 | Créer `validation/README.md` avec le texte de la section « Sorties de preuve » ci-dessous. Committer le journal, `validation/` et les fichiers `base-*.txt`. Intégrer à `main` (procédure « Fin de lot »). | Le commit de fusion de la PR est présent sur `origin/main`. |
 
 Si T003 échoue avec plus de 100 échecs, la recette d'environnement est fausse. Relire « Commandes nommées », refaire `umask 077` et le dossier `$R`. Si l'échec persiste après deux essais, observer la sortie réelle (R4) puis arrêter le lot.
 
@@ -47,24 +47,14 @@ git log --oneline HEAD..origin/main      # commits arrivés pendant le lot
 git rebase origin/main
 # Conflit sur un fichier déplacé ou renommé : ARRÊT du lot (règle R4). Ne pas résoudre.
 # Après rebase : relancer C-CHECK. Relancer C-TESTS + C-ECHECS si des fichiers Rust ont changé.
-
-# 3. Intégrer depuis le dépôt principal (jamais de force)
-cd /Users/moi/Nextcloud/10.Scripts/64.bridget
-git status --short                       # attendu : aucune ligne
-git merge --ff-only session-260-lotNN-nom
-git push origin main
-git ls-remote origin main                # doit afficher le SHA de HEAD
-git rev-parse HEAD
-
-# 4. Retirer le worktree et la branche, une fois l'intégration vérifiée
-git worktree remove .worktrees/260-lotNN-nom
-git branch -d session-260-lotNN-nom
-git worktree prune
 ```
+
+3. Suivre la procédure de PR GitHub de `AGENTS.md`. Si la branche ou la cible change, refaire les contrôles sur le nouveau résultat avant la fusion.
+4. Après la fusion, vérifier que le commit d’intégration de la PR figure dans l’historique de `origin/main` actualisé. Conserver la référence de la PR et du commit. Ne retirer la branche et le worktree qu’après les vérifications de fin de livraison de `AGENTS.md`.
 
 Vérifications :
 
-- `git merge --ff-only` échoue : `main` a avancé. Retourner dans le worktree, refaire l'étape 2.
+- Si les contrôles échouent ou si l’intégration reste incertaine, conserver la branche et le worktree et noter le motif.
 - `git branch -d` refuse : la branche n'est pas intégrée. Ne pas utiliser `-D`. Écrire l'arrêt dans le journal.
 - `git worktree remove` refuse (fichiers non suivis) : lire `git status`, ne rien supprimer à l'aveugle. Conserver et noter.
 - Écrire le bilan du lot dans `implementation.md` : tâches faites, arrêtées, différées ; preuves ; « activation en attente » si du code exécutable a changé (R8).
@@ -92,7 +82,7 @@ Procédure :
 |-------|--------|------------------|
 | T155 | Pour chaque critère SC01 à SC14 de `spec.md`, relancer la commande de mesure indiquée dans le guide du lot concerné. Écrire un tableau `critère / mesure / lot / preuve` dans `implementation.md`, section « Bilan final ». Un critère non atteint s'écrit « non atteint » avec la raison (porte en attente, tâche arrêtée). | 14 lignes. Aucune ligne sans preuve ni raison. |
 | T156 | Contrôle des portes : relire `decisions.md` sur `origin/main`. Pour chaque porte D1 à D16, écrire dans le bilan : tranchée (réponse appliquée) ou en attente (action par défaut appliquée, effet). | 16 lignes. |
-| T157 | Nettoyage : `git worktree list` ne montre aucun worktree `260-*` ; `git branch --list 'session-260-*'` est vide ; `git branch -r --list 'origin/session-260-*'` est vide (sinon `git push origin --delete <branche>` pour les seules branches intégrées). Lancer `C-DISQUE`. Écrire le statut : « In Progress » si une tâche est arrêtée ou différée, sinon « Implemented, activation en attente » (D1). | Bilan commité et poussé sur `main`. |
+| T157 | Nettoyage : `git worktree list` ne montre aucun worktree `260-*` ; `git branch --list 'session-260-*'` est vide ; `git branch -r --list 'origin/session-260-*'` est vide (sinon `git push origin --delete <branche>` pour les seules branches intégrées). Lancer `C-DISQUE`. Écrire le statut : « In Progress » si une tâche est arrêtée ou différée, sinon « Implemented, activation en attente » (D1). | Bilan intégré à `main` par PR. |
 
 ## Quand s'arrêter
 
