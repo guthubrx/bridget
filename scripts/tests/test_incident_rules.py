@@ -104,6 +104,14 @@ class RulesTests(unittest.TestCase):
             facts = ("not_recorded", "separate_repo_missing_commit", extra)
             self.assertEqual(evaluate("routing_candidate_unavailable", "bridget_auto_delegate", facts=facts)["verdict"], "send")
 
+    def test_join_missing_commit_guides_without_filtering(self):
+        for opts in ({}, {"facts": ("proof_complete",)}, {"blocking": True}):
+            result = evaluate("git_join_commit_unreachable_locally", "bridget_delegate_graph", **opts)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("coordinateur", result["guidance"])
+            self.assertIn("SSH", result["guidance"])
+            self.assertIn("pin", result["guidance"])
+
     def test_exact_native_refusal_only(self):
         terminal = "terminal Codex: failed:cause=invalid_prompt"
         for action in ("bridget_task_status", "bridget_auto_delegate"):
