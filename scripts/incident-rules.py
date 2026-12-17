@@ -56,6 +56,10 @@ FACTS = (
     "journal_recovered",
     "strict_replay_confirmed",
     "own_child",
+    "selected_probe_permissions_only",
+    "refused_without_task",
+    "verified_launcher_update",
+    "rights_unchanged",
 )
 PRIVATE = re.compile(
     r"(?i)(?:https?://|/Users/|/home/|[\w.+-]+@[\w.-]+\.|bearer\s|sk-|gh[pousr]_|glpat-|rdm_|private key|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{32})"
@@ -123,6 +127,10 @@ def lookup(rules, code, action):
         code,
     ):
         code = "binding_registration_refused:credential_mismatch"
+    # Le reçu durable précise l'étape et le champ. La façade expose le code court.
+    # Les deux formes exigent les mêmes preuves, sans élargir aux autres étapes.
+    if code == "routing_connection_changed:selected_probe:permissions":
+        code = "routing_connection_changed"
     exact = rules.get((code, action)) or rules.get((code, "*"))
     if exact:
         return exact
