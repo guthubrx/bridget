@@ -40,6 +40,29 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_launcher_update_needs_exact_evidence_without_blockage(self):
+        action = "bridget_auto_delegate"
+        code = "routing_connection_changed"
+        facts = ("selected_probe_permissions_only", "refused_without_task",
+                 "verified_launcher_update", "rights_unchanged")
+        for reason in (code, code + ":selected_probe:permissions"):
+            with patch.object(pre, "_consult_shared_registry") as registry:
+                result = evaluate(reason, action, facts=facts, record=True)
+                self.assertEqual(result["verdict"], "expected")
+                self.assertIn("lanceur", result["next_action"])
+                registry.assert_not_called()
+            for missing in facts:
+                partial = tuple(f for f in facts if f != missing)
+                self.assertEqual(evaluate(reason, action, facts=partial)["verdict"], "send")
+            for override in (dict(blocking=True), dict(unexpected=True)):
+                self.assertEqual(evaluate(reason, action, facts=facts, **override)["verdict"], "send")
+        for other in (code + ":start_recovery:permissions", code + ":selected_probe:definition,permissions"):
+            self.assertEqual(evaluate(other, action, facts=facts)["verdict"], "send")
+        self.assertEqual(evaluate(code, "bridget_delegate", facts=facts)["verdict"], "send")
+        self.assertEqual(evaluate(code, action, facts=(*facts, "not_recorded"))["verdict"], "send")
+        review = catalog.dismissal_review(catalog.load(), "agent:" + code + ":blocking", f"{code} ({action})")
+        self.assertEqual(review["evidence_options"], [list(facts)])
+
     def test_registration_mismatch_needs_confirmed_strict_recovery(self):
         tool = "bridget_auto_delegate"
         reason = "binding_registration_refused : credential_mismatch"
