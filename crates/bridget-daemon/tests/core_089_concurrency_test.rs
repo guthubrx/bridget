@@ -313,6 +313,9 @@ fn huit_retries_socket_sur_daemon_reel_ne_preparent_qu_une_remise() {
     use bridget_transport::protocol::IdempotencyIssue;
     let root = test_root("concurrency-retry");
     let daemon = spawn_daemon(&root, None);
+    // Les huit clients se ferment avant les relectures. Leur propriétaire
+    // doit garder la même connexion pendant les deux phases.
+    let owner = register_agent_as(&socket(&root), ACTOR, "concurrent-owner");
     let mut recipient = register_recipient_as(&socket(&root), "concurrent-recipient");
     let issued_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -372,10 +375,15 @@ fn huit_retries_socket_sur_daemon_reel_ne_preparent_qu_une_remise() {
     }
     // Barrière après ACK sur sa connexion ; aucune autre remise intercalée.
     recipient.send(WrapperToDaemon::ListAgents);
-    assert!(matches!(
-        recipient.receive(),
-        DaemonToWrapper::AgentList { .. }
-    ));
+    let DaemonToWrapper::AgentList { agents } = recipient.receive() else {
+        panic!("annuaire attendu après acquittement");
+    };
+    assert!(
+        agents.iter().any(|agent| {
+            agent.agent_id == ACTOR && matches!(agent.state.as_str(), "connected" | "busy")
+        }),
+        "le propriétaire doit rester connecté pour les huit relectures"
+    );
     for _ in 0..8 {
         assert!(matches!(
             retry_command_issue(&socket(&root), command.clone()),
@@ -396,6 +404,7 @@ fn huit_retries_socket_sur_daemon_reel_ne_preparent_qu_une_remise() {
     assert_no_delivery(&mut recipient);
     drop(db);
     drop(recipient);
+    drop(owner);
     daemon.stop();
     fs::remove_dir_all(root).unwrap();
 }
