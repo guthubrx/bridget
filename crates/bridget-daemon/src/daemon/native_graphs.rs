@@ -6940,11 +6940,10 @@ fn requeue_map_item_after_start_failure(
     task: &crate::delegation::Task,
     now: i64,
 ) -> bool {
-    let start_failed = task
-        .error
-        .as_deref()
-        .is_some_and(|e| e.starts_with("remote_start_failed")
-            && !super::native_delegation::workspace_trust_failure(e));
+    let start_failed = task.error.as_deref().is_some_and(|e| {
+        e.starts_with("remote_start_failed")
+            && !super::native_delegation::workspace_trust_failure(e)
+    });
     let produced = task.mission_issued_at.is_some()
         || task
             .workspace
@@ -8363,9 +8362,10 @@ pub(crate) fn sync_convergence_step_from_tasks(
                             || is_recoverable_verifier_adapter_failure(
                                 task.error.as_deref(),
                             ))
-                            && step.convergence.as_ref().is_some_and(|c| {
-                                verifier_choice_is_free(&c.verify)
-                            })))
+                            && step
+                                .convergence
+                                .as_ref()
+                                .is_some_and(|c| verifier_choice_is_free(&c.verify))))
                         && cs.verifier_start_retries < MAX_VERIFIER_QUOTA_FAILOVERS =>
                 {
                     let failed_fam = {
@@ -20423,12 +20423,12 @@ mod tests {
                 },
             };
 
-        // Sur monordinateur : uniquement des modeles Classe S (claude-opus-5-5 et gemini-4-neon-high), aucun Classe B.
+        // Sur monordinateur : uniquement des modeles Classe S (claude-opus-5-5 et gemini-4-carbon-high), aucun Classe B.
         let mut mon_cats = std::collections::HashMap::new();
         mon_cats.insert("claude".into(), mk_cat("claude-mon", &["claude-opus-5-5"]));
         mon_cats.insert(
             "antigravity".into(),
-            mk_cat("agy-mon", &["gemini-4-neon-high"]),
+            mk_cat("agy-mon", &["gemini-4-carbon-high"]),
         );
         st.remote_workers.insert(
             "monordinateur".into(),
@@ -20500,7 +20500,7 @@ mod tests {
         );
         assert!(found_s);
         assert_eq!(s_del.engine.as_deref(), Some("antigravity"));
-        assert_eq!(s_del.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(s_del.model.as_deref(), Some("gemini-4-carbon-high"));
     }
 
     #[test]
@@ -20611,7 +20611,7 @@ mod tests {
         );
         mon_cats.insert(
             "antigravity".into(),
-            mk_cat("antigravity-mac", &["gemini-4-carbon"]),
+            mk_cat("antigravity-mac", &["gemini-4-neon"]),
         );
         st.remote_workers.insert(
             "monordinateur".into(),
@@ -20670,7 +20670,7 @@ mod tests {
             "antigravity pool gemini doit rester eligible malgre 3p epuise"
         );
         assert_eq!(del_ag.engine.as_deref(), Some("antigravity"));
-        assert_eq!(del_ag.model.as_deref(), Some("gemini-4-carbon"));
+        assert_eq!(del_ag.model.as_deref(), Some("gemini-4-neon"));
     }
 
     #[test]
@@ -21330,8 +21330,7 @@ mod tests {
         });
         std::fs::write(&cache_path, serde_json::to_vec_pretty(&cache_json).unwrap()).unwrap();
 
-        // Les noms de modeles n'ont pas de suffixe d'effort `-high` : sans `settings.json` (HOME vide),
-        // la classification neutre classe `*-high` en Classe S, alors que ce test vise la Classe A.
+        // Les deux familles proposées par Antigravity doivent concourir en classe A.
         let mk_cat =
             |conn: &str, models: &[&str]| super::native_provider_catalogue::CachedCatalogue {
                 sequence: 1,
@@ -21366,7 +21365,7 @@ mod tests {
             "antigravity".into(),
             mk_cat(
                 "antigravity-mac",
-                &["gemini-4-carbon", "claude-sonnet-5-5-extended"],
+                &["gemini-4-neon", "claude-sonnet-5-5-extended"],
             ),
         );
         st.remote_workers.insert(
@@ -21438,7 +21437,11 @@ mod tests {
                 .success()
         );
         std::fs::create_dir(&checkout).unwrap();
-        std::fs::write(checkout.join(".git"), format!("gitdir: {}\n", repo.display())).unwrap();
+        std::fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", repo.display()),
+        )
+        .unwrap();
         let registry = crate::registry::AgentRegistry::from_json(
             &json!({"machines":{"cartae":{
                 "enabled":true,"worker_id":"worker-cartae","provisioning_revision":1,
@@ -21761,7 +21764,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        // Modele sans suffixe `-high` : sans `settings.json` (HOME vide), `*-high` serait de Classe S, pas A.
+        // Les deux candidats sont en classe A pour isoler l'effet de la disponibilité.
         let reg_path = dir.join("agents.json");
         let reg_json = json!({
             "agents": {
@@ -21825,7 +21828,7 @@ mod tests {
                         { "model": "gpt-6.2-sol", "supported_efforts": ["high"], "default_effort": "high", "provenance": "declared" }
                     ],
                     "antigravity-cartae": [
-                        { "model": "gemini-4-carbon", "supported_efforts": [], "default_effort": null, "provenance": "declared" }
+                        { "model": "gemini-4-neon", "supported_efforts": [], "default_effort": null, "provenance": "declared" }
                     ]
                 }
             }
@@ -21856,7 +21859,7 @@ mod tests {
         );
         assert!(found);
         assert_eq!(del.engine.as_deref(), Some("antigravity"));
-        assert_eq!(del.model.as_deref(), Some("gemini-4-carbon"));
+        assert_eq!(del.model.as_deref(), Some("gemini-4-neon"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
