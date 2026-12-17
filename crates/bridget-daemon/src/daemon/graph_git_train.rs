@@ -241,7 +241,7 @@ fn verify_commit_exists_locally(repo_cwd: &Path, sha: &str) -> Result<(), String
         .is_ok_and(|s| s.success());
     if !ok {
         return Err(format!(
-            "git_join_commit_unreachable_locally: le commit {sha} n'est pas present dans le depot Git local '{}' (les objets d'un worker distant doivent etre rapatries localement avant git_join).",
+            "git_join_commit_unreachable_locally: vérifiez le commit {sha} dans le dépôt du coordinateur '{}'. Git ne peut pas le lire. La fusion reste sur le coordinateur même si une machine est imposée à l’agent. Pour une source distante, vérifiez depuis le coordinateur la liaison SSH et l’accès au dépôt source. Conservez les commits sans relancer les étapes réussies.",
             repo_cwd.display()
         ));
     }
@@ -1106,7 +1106,11 @@ mod tests {
                     .success()
             );
         }
-        assert!(verify_commit_exists_locally(&local, &sha).is_err());
+        let refusal = verify_commit_exists_locally(&local, &sha).unwrap_err();
+        assert!(refusal.starts_with("git_join_commit_unreachable_locally:"));
+        assert!(refusal.contains(&sha));
+        assert!(refusal.contains("coordinateur"));
+        assert!(refusal.contains("SSH"));
         let sources = vec![(
             sha.clone(),
             "maitre".to_string(),
