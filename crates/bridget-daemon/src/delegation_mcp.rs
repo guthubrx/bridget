@@ -1105,7 +1105,7 @@ fn parse_convergence_escalation(
         && candidates <= 1
     {
         return Err(ClientError::InvalidParams(format!(
-            "steps[{idx}].convergence.escalation exige au moins une surcharge (engine, model, effort, machine_id ou candidates > 1). {GRAPH_LOCAL_REFUSAL_FOOTER}"
+            "steps[{idx}].convergence.escalation exige au moins une surcharge (engine, model, effort, machine_id ou candidates >= 2 ; candidates=1 seul ne suffit pas, ex. {{\"candidates\":2,\"extra_iterations\":1}} ou {{\"effort\":\"xhigh\",\"extra_iterations\":1}}). {GRAPH_LOCAL_REFUSAL_FOOTER}"
         )));
     }
     let extra_iterations = match obj.get("extra_iterations") {
@@ -2255,7 +2255,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
             "different_provider":{"type":"boolean","default":false,"description":"Préfère un moteur fournisseur orthogonal au producteur pour verify (repli gracieux si indisponible)."},
             "gate":{"type":"object","description":"Porte déterministe 0 jeton (argv sans shell) exécutée dans le worktree du producteur avant verify ; exige posture development.","properties":{"argv":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string"}},"timeout_secs":{"type":"integer","minimum":5,"maximum":300,"default":120}},"required":["argv"],"additionalProperties":false},
             "pre_verify":{"type":"object","description":"Pré-vérificateur rapide optionnel (défaut Classe B, <= 180 s) exécuté avant verify pour intercepter les omissions évidentes sans refroidir le cache producteur.","properties":{"tier":{"type":"string","enum":["S","A","B","C","frontier","standard","light"],"default":"B"},"reply_timeout_secs":{"type":"integer","minimum":30,"maximum":600,"default":180},"different_provider":{"type":"boolean","default":true}},"additionalProperties":false},
-            "escalation":{"type":"object","description":"Escalade bornée unique vers un palier 1 (modèle/moteur/effort/machine plus fort ou Best-of-N candidates 2..=3 sur stagnation/plafond, jamais sur verdict escalate).","properties":{"engine":{"type":"string"},"model":{"type":"string"},"effort":{"type":"string"},"machine_id":{"type":"string"},"extra_iterations":{"type":"integer","minimum":1,"maximum":3,"default":2},"on_stagnation":{"type":"boolean","default":true},"on_max_iterations":{"type":"boolean","default":true},"candidates":{"type":"integer","minimum":1,"maximum":3,"default":1,"description":"Candidats parallèles Best-of-N sur escalade (1..=3 ; plafonné à 2 sans gate)."}},"additionalProperties":false}
+            "escalation":{"type":"object","description":"Escalade bornée unique vers un palier 1 (sur stagnation/plafond, jamais sur verdict escalate). Exige au moins une surcharge effective : engine, model, effort, machine_id ou candidates >= 2 (candidates=1 seul est refusé).","properties":{"engine":{"type":"string"},"model":{"type":"string"},"effort":{"type":"string"},"machine_id":{"type":"string"},"extra_iterations":{"type":"integer","minimum":1,"maximum":3,"default":2},"on_stagnation":{"type":"boolean","default":true},"on_max_iterations":{"type":"boolean","default":true},"candidates":{"type":"integer","minimum":1,"maximum":3,"default":1,"description":"Candidats parallèles Best-of-N sur escalade (1..=3 ; 1 seulement si engine, model, effort ou machine_id est fourni, sinon 2..=3 ; plafonné à 2 sans gate)."}},"additionalProperties":false}
         },
         "required":["verify"],
         "additionalProperties":false
@@ -4799,6 +4799,52 @@ mod workspace_text321_tests {
             panic!("InvalidParams attendu sur on_stagnation + !stop_on_stagnation");
         };
         assert!(msg.contains("stop_on_stagnation=false"));
+
+        // 4b) escalation avec seulement extra_iterations + candidates=1 refusé avec guidage actionnable,
+        // et accepté avec candidates=2.
+        let Err(ClientError::InvalidParams(msg)) = execute_with_proof(
+            &identity,
+            "bridget_delegate_graph",
+            &json!({
+                "request_id": "g314-esc-no-override",
+                "steps": [{
+                    "step_id": "impl",
+                    "delegation": {"task":"code","cwd":"/tmp","posture":"development","expected_base_commit":"0123456789abcdef0123456789abcdef01234567","workspace":{"strategy":"worktree"}},
+                    "convergence": {
+                        "escalation": {"extra_iterations": 1, "candidates": 1},
+                        "verify": {"task":"review","cwd":"/tmp","posture":"discovery","workspace":{"strategy":"commit_view"}}
+                    }
+                }]
+            }),
+            never_touched,
+            None,
+        ) else {
+            panic!("InvalidParams attendu sur escalation sans surcharge (candidates=1 seul)");
+        };
+        assert!(msg.contains("candidates >= 2"), "{msg}");
+        assert!(msg.contains("candidates=1 seul ne suffit pas"), "{msg}");
+
+        let parsed_bon = parse_delegate_graph(&json!({
+            "request_id": "g314-esc-candidates-2",
+            "steps": [{
+                "step_id": "impl",
+                "delegation": {"task":"code","cwd":"/tmp","posture":"development","expected_base_commit":"0123456789abcdef0123456789abcdef01234567","workspace":{"strategy":"worktree"}},
+                "convergence": {
+                    "escalation": {"extra_iterations": 1, "candidates": 2},
+                    "verify": {"task":"review","cwd":"/tmp","posture":"discovery","workspace":{"strategy":"commit_view"}}
+                }
+            }]
+        }))
+        .expect("escalation avec candidates=2 doit être acceptée");
+        let esc_bon = parsed_bon.steps[0]
+            .convergence
+            .as_ref()
+            .unwrap()
+            .escalation
+            .as_ref()
+            .unwrap();
+        assert_eq!(esc_bon.candidates, 2);
+        assert_eq!(esc_bon.extra_iterations, 1);
 
         // 5) Parsing nominal complet : gate + escalation + different_provider + branche on_outcome.
         let parsed = parse_delegate_graph(&json!({
