@@ -270,7 +270,31 @@ pub(crate) fn build_sanitized_gate_path() -> String {
     }
 }
 
+/// Retourne `(venv_dir, venv_bin)` si `dir/.venv/bin` est un dossier réel (sans lien
+/// symbolique) confiné dans `dir`. Permet aux portes `pytest`/`python3` d'utiliser le
+/// `.venv` du dossier de travail sans traverser de lien externe.
+fn local_venv_paths(dir: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let venv = dir.join(".venv");
+    let bin = venv.join("bin");
+    let venv_meta = std::fs::symlink_metadata(&venv).ok()?;
+    let bin_meta = std::fs::symlink_metadata(&bin).ok()?;
+    if !venv_meta.file_type().is_dir() || !bin_meta.file_type().is_dir() {
+        return None;
+    }
+    let canon_dir = dir.canonicalize().ok()?;
+    let canon_venv = venv.canonicalize().ok()?;
+    let canon_bin = bin.canonicalize().ok()?;
+    if !canon_venv.starts_with(&canon_dir) || !canon_bin.starts_with(&canon_venv) {
+        return None;
+    }
+    Some((canon_venv, canon_bin))
+}
+
 fn sanitize_env_for_gate(cmd: &mut Command) {
+    sanitize_env_for_gate_in_dir(cmd, None);
+}
+
+fn sanitize_env_for_gate_in_dir(cmd: &mut Command, dir: Option<&Path>) {
     cmd.env_clear();
     const ALLOWED_KEYS: &[&str] = &[
         "HOME",
@@ -289,7 +313,13 @@ fn sanitize_env_for_gate(cmd: &mut Command) {
             cmd.env(key, val);
         }
     }
-    cmd.env("PATH", build_sanitized_gate_path());
+    let base_path = build_sanitized_gate_path();
+    if let Some((venv_dir, venv_bin)) = dir.and_then(local_venv_paths) {
+        cmd.env("PATH", format!("{}:{base_path}", venv_bin.display()));
+        cmd.env("VIRTUAL_ENV", venv_dir);
+    } else {
+        cmd.env("PATH", base_path);
+    }
 }
 
 fn git_head_sha(dir: &Path) -> Result<String, String> {
@@ -516,7 +546,8 @@ pub fn execute_gate_in_dir(
                 vec![
                     "/bin/sh".to_string(),
                     "-c".to_string(),
-                    "\"$0\" && exec \"$@\"".to_string(),
+                    "\"$0\" && if [ -d \"$PWD/.venv/bin\" ] && [ ! -L \"$PWD/.venv\" ] && [ ! -L \"$PWD/.venv/bin\" ]; then PATH=\"$PWD/.venv/bin:$PATH\"; VIRTUAL_ENV=\"$PWD/.venv\"; export PATH VIRTUAL_ENV; fi; exec \"$@\""
+                        .to_string(),
                     script,
                 ],
                 argv.to_vec(),
@@ -532,7 +563,7 @@ pub fn execute_gate_in_dir(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    sanitize_env_for_gate(&mut cmd);
+    sanitize_env_for_gate_in_dir(&mut cmd, Some(dir));
 
     #[cfg(unix)]
     {
@@ -1006,6 +1037,38 @@ mod tests {
         ];
         let out = execute_gate_in_dir(dir.path(), &sha, &check, 20);
         assert!(out.passed, "{out:?}");
+    }
+
+    #[test]
+    fn prepare_gate_active_le_venv_local_dans_path() {
+        let (dir, _) = init_temp_git_repo();
+        std::fs::create_dir_all(dir.path().join(".bridget")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), ".venv/\n").unwrap();
+        let script = dir.path().join(".bridget/prepare-gate");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nmkdir -p .venv/bin\nprintf '#!/bin/sh\\necho venv-ok\\n' > .venv/bin/fake-pytest\nchmod +x .venv/bin/fake-pytest\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for args in [
+            &["add", ".gitignore", ".bridget/prepare-gate"][..],
+            &["commit", "-q", "-m", "prepare venv"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha = git_head_sha(dir.path()).unwrap();
+        let out = execute_gate_in_dir(dir.path(), &sha, &["fake-pytest".to_string()], 20);
+        assert!(out.passed, "{out:?}");
+        assert!(out.output_excerpt.contains("venv-ok"), "{out:?}");
     }
 
     #[test]
