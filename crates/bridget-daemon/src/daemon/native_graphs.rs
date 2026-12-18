@@ -8850,7 +8850,7 @@ pub(crate) fn apply_gate_result(
             iter_rec.gate_duration_ms = Some(outcome.duration_ms);
             iter_rec.gate_output_excerpt = Some(outcome.output_excerpt.clone());
             iter_rec.reason = Some(format!(
-                "porte non exécutable : environnement incomplet ({missing}) ; relecture sans le résultat des tests. Déclarer la préparation du projet pour rétablir la porte."
+                "porte non exécutable : environnement incomplet ({missing}) ; relecture sans le résultat des tests. Fournir un script exécutable .bridget/prepare-gate dans le dépôt (ex. création de .venv ou npm ci) pour rétablir la porte."
             ));
         }
         cs.phase = "pending_verify".into();
@@ -8928,14 +8928,17 @@ pub(crate) fn apply_gate_result(
 }
 
 /// Élément d'environnement manquant dans la sortie d'une porte, s'il ne relève pas du code
-/// produit : artefact compilé (build/, .node, .wasm), dépendance (node_modules, paquet nommé)
-/// ou données hors dépôt. Un fichier source relatif absent reste une faute du producteur.
+/// produit : artefact compilé (build/, .node, .wasm), dépendance (node_modules, paquet nommé
+/// Node ou Python) ou données hors dépôt. Un fichier source relatif ou sous-module local absent
+/// reste une faute du producteur.
 fn gate_environment_missing(output: &str) -> Option<String> {
     let markers = [
         "Cannot find module '",
         "Cannot find package '",
         "ENOENT: no such file or directory, open '",
         "ENOENT: no such file or directory, stat '",
+        "ModuleNotFoundError: No module named '",
+        "ImportError: No module named '",
     ];
     for line in output.lines() {
         for marker in markers {
@@ -8950,12 +8953,25 @@ fn gate_environment_missing(output: &str) -> Option<String> {
                 || lower.ends_with(".node")
                 || lower.ends_with(".wasm")
                 || lower.contains("/node_modules/");
-            let package = marker.starts_with("Cannot find")
+            let node_package = marker.starts_with("Cannot find")
                 && !name.starts_with('.')
                 && !name.starts_with('/')
                 && !name.is_empty()
                 && (!name.contains('/') || name.starts_with('@'));
-            if artefact || package {
+            let python_package = marker.ends_with("No module named '")
+                && !name.is_empty()
+                && !name.contains('.')
+                && !name.contains('/')
+                && !name.contains('\\')
+                && !name.starts_with('_')
+                && !matches!(
+                    lower.as_str(),
+                    "src" | "tests" | "test" | "lib" | "app" | "pkg" | "scripts"
+                )
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if artefact || node_package || python_package {
                 return Some(name.chars().take(160).collect());
             }
         }
@@ -22237,6 +22253,28 @@ mod gate_environment_tests {
         // Un module source relatif oublié par le producteur reste sa faute.
         assert!(gate_environment_missing("Cannot find module './src/ville/nouveau.js'").is_none());
         assert!(gate_environment_missing("✖ calcul : attendu 3, obtenu 4").is_none());
+        // Paquet Python tiers absent dans la porte (ex. pytest système sans venv).
+        assert_eq!(
+            gate_environment_missing("E   ModuleNotFoundError: No module named 'shapely'")
+                .as_deref(),
+            Some("shapely")
+        );
+        assert_eq!(
+            gate_environment_missing("ImportError: No module named 'scipy'").as_deref(),
+            Some("scipy")
+        );
+        // Un sous-module ou dossier local du dépôt reste une faute du producteur.
+        assert!(
+            gate_environment_missing("E   ModuleNotFoundError: No module named 'src.voirie.ponts'")
+                .is_none()
+        );
+        assert!(
+            gate_environment_missing("E   ModuleNotFoundError: No module named 'tests'").is_none()
+        );
+        assert!(
+            gate_environment_missing("E   ModuleNotFoundError: No module named '_local_helper'")
+                .is_none()
+        );
     }
 }
 
