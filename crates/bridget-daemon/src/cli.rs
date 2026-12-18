@@ -373,6 +373,17 @@ fn run_with_args(args: Vec<String>) {
         return;
     }
 
+    if (cmd == "graphs" || cmd == "metrics")
+        && (args.get(2).is_some_and(|arg| arg == "help")
+            || args
+                .iter()
+                .skip(2)
+                .any(|arg| matches!(arg.as_str(), "--help" | "-h")))
+    {
+        println!("{GRAPHS_CLI_USAGE}");
+        return;
+    }
+
     if command_initializes_namespace(cmd)
         && let Err(error) = crate::environment::initialize_process()
     {
@@ -2730,6 +2741,7 @@ usage:
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedGraphsCli {
+    Help,
     Metrics {
         project: Option<String>,
         window_days: Option<u32>,
@@ -2756,6 +2768,7 @@ fn parse_graphs_cli(args: &[String]) -> Result<ParsedGraphsCli, String> {
             .map_err(|_| format!("{flag} attend un entier positif (reçu '{raw}')"))
     };
     match sub.as_str() {
+        "help" | "--help" | "-h" => Ok(ParsedGraphsCli::Help),
         "metrics" => {
             let mut project = None;
             let mut window_days = None;
@@ -2764,6 +2777,7 @@ fn parse_graphs_cli(args: &[String]) -> Result<ParsedGraphsCli, String> {
             let mut idx = 0;
             while idx < rest.len() {
                 match rest[idx].as_str() {
+                    "--help" | "-h" | "help" => return Ok(ParsedGraphsCli::Help),
                     "--project" => {
                         idx += 1;
                         let val = rest
@@ -2827,6 +2841,7 @@ fn parse_graphs_cli(args: &[String]) -> Result<ParsedGraphsCli, String> {
             let mut idx = 0;
             while idx < rest.len() {
                 match rest[idx].as_str() {
+                    "--help" | "-h" | "help" => return Ok(ParsedGraphsCli::Help),
                     "--raw-days" => {
                         patch.raw_retention_days = Some(next_u32("--raw-days", rest, &mut idx)?);
                         has_patch = true;
@@ -2875,6 +2890,10 @@ fn parse_graphs_cli(args: &[String]) -> Result<ParsedGraphsCli, String> {
 fn cmd_graphs(args: &[String]) {
     let parsed = parse_graphs_cli(args).unwrap_or_else(|error| exit_argument_error(&error));
     let (request, as_json) = match parsed {
+        ParsedGraphsCli::Help => {
+            println!("{GRAPHS_CLI_USAGE}");
+            return;
+        }
         ParsedGraphsCli::Metrics {
             project,
             window_days,
@@ -10084,6 +10103,22 @@ mod message244_tests {
             super::parse_graphs_cli(&["metrics".into(), "--window".into(), "0".into()]).is_err()
         );
         assert!(super::parse_graphs_cli(&["unknown".into()]).is_err());
+        assert_eq!(
+            super::parse_graphs_cli(&["--help".into()]).unwrap(),
+            super::ParsedGraphsCli::Help
+        );
+        assert_eq!(
+            super::parse_graphs_cli(&["metrics".into(), "--help".into()]).unwrap(),
+            super::ParsedGraphsCli::Help
+        );
+        assert_eq!(
+            super::parse_graphs_cli(&["metrics".into(), "-h".into()]).unwrap(),
+            super::ParsedGraphsCli::Help
+        );
+        assert_eq!(
+            super::parse_graphs_cli(&["metrics-policy".into(), "--help".into()]).unwrap(),
+            super::ParsedGraphsCli::Help
+        );
         assert!(!super::command_requires_principal(
             "graphs",
             Some("metrics")

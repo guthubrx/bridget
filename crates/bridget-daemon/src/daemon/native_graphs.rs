@@ -827,7 +827,7 @@ pub(crate) fn validate_escalation_spec(
         return Err((
             "graph_invalid".into(),
             format!(
-                "étape '{step_id}' : convergence.escalation exige au moins une surcharge (engine, model, effort, machine_id ou candidates > 1)."
+                "étape '{step_id}' : convergence.escalation exige au moins une surcharge (engine, model, effort, machine_id ou candidates >= 2 ; candidates=1 seul ne suffit pas)."
             ),
         ));
     }
