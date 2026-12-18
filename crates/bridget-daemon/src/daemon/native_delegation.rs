@@ -9612,15 +9612,46 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         );
     }
     if task.projected_error() == Some(bridget_transport::acp::PROVIDER_NOT_FOUND) {
-        view["error_message"] = json!(
-            "Faites vérifier la ressource demandée au fournisseur pour cette connexion. Il a renvoyé une erreur 404 à la place du résultat, sans identifier la ressource manquante. Les autres travaux suivent leur propre état."
-        );
-        view["error_recovery"] = json!(
-            "Conservez la tâche, sa clé et son dossier. Vérifiez le journal de ce tour avec le responsable et examinez les modifications locales. Une nouvelle demande autorisée exige l’arrêt confirmé et la cause vérifiée. La clé de cette tâche échouée ne la redémarre pas."
-        );
-        view["error_human_action"] = json!(
-            "Si la ressource reste inconnue, demandez au responsable de cette connexion d’examiner le diagnostic du fournisseur sur la machine indiquée."
-        );
+        let elapsed_secs = match (task.started_at, task.completed_at) {
+            (Some(start), Some(end)) if end > start => Some(end - start),
+            _ => None,
+        };
+        let ready_for_followup =
+            task.terminal() && task.cleanup_done && workspace_report_ready(task);
+        if let Some(secs) = elapsed_secs.filter(|secs| *secs >= 60) {
+            let mins = secs / 60;
+            view["error_message"] = json!(format!(
+                "Le fournisseur a renvoyé une erreur 404 en cours de session après {mins} min de travail, sans identifier de ressource manquante. Ce constat ne prouve ni un modèle inconnu ni une panne de cette connexion : il s’agit souvent d’une erreur transitoire du serveur fournisseur sur une session longue. Cette erreur concerne cette tâche ; les autres travaux autorisés suivent leur propre état."
+            ));
+            view["error_recovery"] = if ready_for_followup {
+                json!(
+                    "L’arrêt natif et le rapport du dossier sont confirmés. Inspectez les commits et modifications locales conservés dans le dossier, puis lancez une nouvelle demande autorisée (nouvelle request_id) avec le même modèle en précisant l’état déjà atteint pour reprendre sans rien perdre. Privilégiez des rondes plus courtes (10 à 15 min) pour réduire l’exposition aux 404 sur sessions longues. La clé de cette tâche échouée ne la redémarre pas ; n’escaladez au responsable qu’en cas de récidive immédiate au démarrage."
+                )
+            } else {
+                json!(
+                    "Conservez la tâche, sa clé et son dossier. Attendez la confirmation native d’arrêt et le rapport du dossier avant de lancer une nouvelle demande autorisée (nouvelle request_id) avec le même modèle et passation explicite du travail déjà effectué. La clé de cette tâche échouée ne la redémarre pas."
+                )
+            };
+            view["error_human_action"] = json!(
+                "Aucune action requise sur le compte ni la connexion sur une occurrence isolée après plusieurs minutes de travail. Demandez l’examen du journal fournisseur au responsable seulement si l’erreur 404 se répète immédiatement au démarrage de la reprise."
+            );
+        } else {
+            view["error_message"] = json!(
+                "Faites vérifier la ressource demandée au fournisseur pour cette connexion. Il a renvoyé une erreur 404 à la place du résultat, sans identifier la ressource manquante (ce code diffère d’un modèle refusé acp_provider_model_not_found). Cette erreur concerne cette tâche ; les autres travaux autorisés suivent leur propre état."
+            );
+            view["error_recovery"] = if ready_for_followup {
+                json!(
+                    "Conservez la tâche, sa clé et son dossier (arrêt natif et rapport du dossier confirmés). Vérifiez les modifications locales et le journal de ce tour avant toute nouvelle demande autorisée (nouvelle request_id). La clé de cette tâche échouée ne la redémarre pas."
+                )
+            } else {
+                json!(
+                    "Conservez la tâche, sa clé et son dossier. Attendez la confirmation native d’arrêt et le rapport du dossier, puis vérifiez le journal de ce tour avec le responsable avant toute nouvelle demande autorisée. La clé de cette tâche échouée ne la redémarre pas."
+                )
+            };
+            view["error_human_action"] = json!(
+                "Si l’erreur 404 se répète au démarrage, demandez au responsable de cette connexion d’examiner le diagnostic du fournisseur sur la machine indiquée."
+            );
+        }
     }
     if task.projected_error() == Some(bridget_transport::acp::PROVIDER_MODEL_NOT_FOUND) {
         view["error_message"] = json!(
