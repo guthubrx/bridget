@@ -124,6 +124,14 @@ class RulesTests(unittest.TestCase):
             self.assertIn("SSH", result["guidance"])
             self.assertIn("pin", result["guidance"])
 
+    def test_acp_provider_not_found_guides_without_filtering(self):
+        for action in ("bridget_auto_delegate", "bridget_task_status"):
+            for opts in ({}, {"facts": ("proof_complete",)}, {"blocking": True}, {"unexpected": True}):
+                result = evaluate("acp_provider_not_found", action, **opts)
+                self.assertEqual(result["verdict"], "send")
+                self.assertIn("durée du tour", result["guidance"])
+                self.assertIn("nouvelle clé", result["guidance"])
+
     def test_exact_native_refusal_only(self):
         terminal = "terminal Codex: failed:cause=invalid_prompt"
         for action in ("bridget_task_status", "bridget_auto_delegate"):
