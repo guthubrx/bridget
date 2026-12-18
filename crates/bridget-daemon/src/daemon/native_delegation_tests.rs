@@ -27098,6 +27098,57 @@ fn spec204_provider_overload_guidance_preserves_state_and_stop_prerequisites() {
 }
 
 #[test]
+fn acp_provider_not_found_guidance_distinguishes_long_session_and_stop_readiness() {
+    let (st, config, mut task, _) = remote162_capture_fixture();
+    task.state = "failed".into();
+    task.error = Some(bridget_transport::acp::PROVIDER_NOT_FOUND.into());
+    task.started_at = Some(1_797_616_187);
+    task.completed_at = Some(1_797_617_646); // 24 min 19 s
+    task.cleanup_done = false;
+    let before = serde_json::to_value(&task).unwrap();
+
+    let waiting = task_view(&task, None, true);
+    assert_eq!(waiting["error"], bridget_transport::acp::PROVIDER_NOT_FOUND);
+    let msg = waiting["error_message"].as_str().unwrap();
+    assert!(msg.contains("24 min"));
+    assert!(msg.contains("ne prouve ni un modèle inconnu"));
+    assert!(
+        waiting["error_recovery"]
+            .as_str()
+            .unwrap()
+            .contains("Attendez la confirmation native")
+    );
+    assert_eq!(serde_json::to_value(&task).unwrap(), before);
+
+    task.cleanup_done = true;
+    let stopped = task_view(&task, None, true);
+    let rec = stopped["error_recovery"].as_str().unwrap();
+    assert!(rec.contains("nouvelle request_id"));
+    assert!(rec.contains("10 à 15 min"));
+    assert!(
+        stopped["error_human_action"]
+            .as_str()
+            .unwrap()
+            .contains("Aucune action requise")
+    );
+
+    task.completed_at = Some(1_797_616_195); // 8 s (echec immediat au demarrage)
+    let startup = task_view(&task, None, true);
+    let startup_msg = startup["error_message"].as_str().unwrap();
+    assert!(startup_msg.contains("acp_provider_model_not_found"));
+    assert!(!startup_msg.contains("min de travail"));
+    assert!(
+        startup["error_human_action"]
+            .as_str()
+            .unwrap()
+            .contains("répète au démarrage")
+    );
+
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
 fn spec191_eof_guidance_preserves_error_and_waits_for_native_stop() {
     let (st, config, mut task, _) = remote162_capture_fixture();
     task.state = "failed".into();
