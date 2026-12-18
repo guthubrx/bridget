@@ -93,10 +93,37 @@ pub(crate) fn flush() {
 fn write_output(bytes: &[u8]) {
     let mut out = io::stdout().lock();
     if let Err(error) = out.write_all(bytes).and_then(|()| out.flush()) {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
         eprintln!(
             "Sortie du tableau interrompue : {error}. Conserver les références déjà reçues ; ne pas recréer une opération d'issue inconnue."
         );
         std::process::exit(1);
+    }
+}
+fn write_args_checked(
+    out: &mut impl Write,
+    args: std::fmt::Arguments<'_>,
+    newline: bool,
+) -> io::Result<bool> {
+    let result = if newline {
+        writeln!(out, "{args}")
+    } else {
+        write!(out, "{args}")
+    };
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+pub(crate) fn write_stdout_args(args: std::fmt::Arguments<'_>, newline: bool) {
+    let mut out = io::stdout().lock();
+    match write_args_checked(&mut out, args, newline) {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(0),
+        Err(error) => panic!("failed printing to stdout: {error}"),
     }
 }
 pub(crate) fn exit(code: i32) -> ! {
@@ -104,11 +131,29 @@ pub(crate) fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
 macro_rules! table_println {
-    () => { if $crate::cli_table::active() {$crate::cli_table::capture(String::new(),true)}else{std::println!()} };
-    ($($arg:tt)*) => { if $crate::cli_table::active() {$crate::cli_table::capture(format!($($arg)*),true)}else{std::println!($($arg)*)} };
+    () => {
+        if $crate::cli_table::active() {
+            $crate::cli_table::capture(String::new(), true)
+        } else {
+            $crate::cli_table::write_stdout_args(format_args!(""), true)
+        }
+    };
+    ($($arg:tt)*) => {
+        if $crate::cli_table::active() {
+            $crate::cli_table::capture(format!($($arg)*), true)
+        } else {
+            $crate::cli_table::write_stdout_args(format_args!($($arg)*), true)
+        }
+    };
 }
 macro_rules! table_print {
-    ($($arg:tt)*) => { if $crate::cli_table::active() {$crate::cli_table::capture(format!($($arg)*),false)}else{std::print!($($arg)*)} };
+    ($($arg:tt)*) => {
+        if $crate::cli_table::active() {
+            $crate::cli_table::capture(format!($($arg)*), false)
+        } else {
+            $crate::cli_table::write_stdout_args(format_args!($($arg)*), false)
+        }
+    };
 }
 pub(crate) use table_print;
 pub(crate) use table_println;
@@ -1177,5 +1222,23 @@ mod tests225 {
         ] {
             assert_eq!(normalize(values.clone()).unwrap().args, values);
         }
+    }
+    #[test]
+    fn stdout_broken_pipe_exits_cleanly_without_panic() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = BrokenPipeWriter;
+        assert!(!write_args_checked(&mut writer, format_args!("ligne"), true).unwrap());
+        assert!(!write_args_checked(&mut writer, format_args!("ligne"), false).unwrap());
+        let mut ok_buf = Vec::new();
+        assert!(write_args_checked(&mut ok_buf, format_args!("ok"), true).unwrap());
+        assert_eq!(ok_buf, b"ok\n");
     }
 }
