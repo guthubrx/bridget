@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Test fumee post-deploiement 0-jeton pour Bridget.
 
-Execute 5 controles rapides (2 a 4 s, aucun jeton LLM, aucune mutation des
+Execute 6 controles rapides (2 a 5 s, aucun jeton LLM, aucune mutation des
 registres de production, aucun redemarrage de T3 Code) :
 1. Sante du daemon (bridget status --json) et build_id actif.
-2. Console web locale HTTP 200 (sur macOS).
+2. Console web locale HTTP 200 (sur macOS) ou service console sur le maitre.
 3. Pointeurs rollback valides dans update-host-state.json (local et maitre).
 4. Preparation de depot Git neuf meme machine (prepare-project.py) en dossier
    temporaire isole (succes avec origin, refus propre sans origin).
 5. Verification binaire actif (bridget --version / formats) et detection ExFAT
    (/Volumes/8TB2 si monte) + etat du timer sentinelle sur le maitre.
+6. Routabilite flotte : chaque machine active dans machine_policies du maitre
+   est connue du coordinateur local et dispose d'un lien federation installe.
 """
 
 from __future__ import annotations
@@ -32,6 +34,9 @@ import urllib.request
 DEFAULT_CONSOLE_URL = "http://127.0.0.1:4747/"
 DEFAULT_LOCAL_UPDATE_STATE = Path.home() / ".cache" / "bridget-core" / "update-host-state.json"
 DEFAULT_REMOTE_UPDATE_STATE = "/home/moi/.cache/bridget-core/update-host-state.json"
+DEFAULT_REMOTE_MASTER_REGISTRY = "/home/moi/.cache/bridget-core/agents.json"
+DEFAULT_LOCAL_COORDINATOR_REGISTRY = Path.home() / ".cache" / "bridget-core" / "worker-monordinateur-agents.json"
+DEFAULT_LOCAL_FEDERATION_DIR = Path.home() / ".local" / "share" / "bridget-federation"
 
 
 def _run_cmd(cmd: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
@@ -373,6 +378,129 @@ def check_binary_and_environment(
     return {"name": "binary_and_environment", "ok": ok, "details": details}
 
 
+def _evaluate_fleet_routability(
+    master_info: dict[str, Any],
+    local_machines: set[str] | None,
+    local_links: list[str] | None,
+    local_machine_id: str | None = None,
+) -> dict[str, Any]:
+    machines = master_info.get("machines") or {}
+    machine_policies = master_info.get("machine_policies") or {}
+    conn_machines = set(master_info.get("connection_machines") or [])
+
+    routed_machines = sorted(m for m, enabled in machine_policies.items() if enabled is True)
+    unrouted_enabled = sorted(
+        m
+        for m, enabled in machines.items()
+        if enabled is True and m in conn_machines and not machine_policies.get(m)
+    )
+    problems: list[str] = []
+    if not routed_machines:
+        problems.append("no_routed_machines_in_master_policy")
+
+    for machine_id in routed_machines:
+        if machines.get(machine_id) is not True:
+            problems.append(f"master_machine_disabled_or_missing:{machine_id}")
+        if local_machines is not None and machine_id not in local_machines:
+            problems.append(f"local_registry_missing_machine:{machine_id}")
+        if (
+            local_links is not None
+            and machine_id != local_machine_id
+            and not any(
+                link == machine_id or link.startswith(f"{machine_id}-") or f"-{machine_id}" in link
+                for link in local_links
+            )
+        ):
+            problems.append(f"local_federation_link_missing:{machine_id}")
+
+    return {
+        "name": "fleet_routability",
+        "ok": len(problems) == 0,
+        "routed_machines": routed_machines,
+        "unrouted_enabled_machines": unrouted_enabled,
+        "problems": problems,
+    }
+
+
+def check_fleet_routability(
+    master_ssh: str | None = None,
+    remote_registry_path: str = DEFAULT_REMOTE_MASTER_REGISTRY,
+    local_registry_path: Path = DEFAULT_LOCAL_COORDINATOR_REGISTRY,
+    local_federation_dir: Path = DEFAULT_LOCAL_FEDERATION_DIR,
+) -> dict[str, Any]:
+    if not master_ssh:
+        return {"name": "fleet_routability", "ok": True, "skipped": True, "reason": "no_master_ssh"}
+    script = (
+        "import json, sys\n"
+        "d = json.load(open(sys.argv[1], encoding='utf-8'))\n"
+        "machines = {k: bool(v.get('enabled', True)) for k, v in (d.get('machines') or {}).items() if isinstance(v, dict)}\n"
+        "rp = d.get('routing_policy') or {}\n"
+        "mps = {k: bool(v.get('enabled', False)) for k, v in (rp.get('machine_policies') or {}).items() if isinstance(v, dict)}\n"
+        "conns = sorted({c.get('machine_id') for c in (rp.get('connections') or []) if isinstance(c, dict) and c.get('enabled') and c.get('machine_id')})\n"
+        "print(json.dumps({'machines': machines, 'machine_policies': mps, 'connection_machines': conns}))\n"
+    )
+    try:
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", master_ssh, "python3", "-", remote_registry_path],
+            input=script,
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"name": "fleet_routability", "ok": False, "error": str(exc)}
+    if proc.returncode != 0:
+        return {
+            "name": "fleet_routability",
+            "ok": False,
+            "error": (proc.stderr or proc.stdout).strip()[:250] or f"ssh_exit_{proc.returncode}",
+        }
+    try:
+        master_info = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError as exc:
+        return {"name": "fleet_routability", "ok": False, "error": f"invalid_master_json:{exc}"}
+
+    local_machines: set[str] | None = None
+    local_machine_id: str | None = None
+    if local_registry_path.is_file():
+        try:
+            local_reg = json.loads(local_registry_path.read_text(encoding="utf-8"))
+            local_machines = set((local_reg.get("machines") or {}).keys())
+            stem = local_registry_path.name
+            if stem.startswith("worker-") and stem.endswith("-agents.json"):
+                local_machine_id = stem[len("worker-") : -len("-agents.json")]
+        except (OSError, json.JSONDecodeError) as exc:
+            return {"name": "fleet_routability", "ok": False, "error": f"unreadable_local_registry:{exc}"}
+
+    local_links: list[str] | None = None
+    if local_federation_dir.is_dir():
+        links: list[str] = []
+        for entry in sorted(local_federation_dir.iterdir()):
+            cfg = entry / "config"
+            if not (entry.is_dir() and cfg.is_file()):
+                continue
+            label = entry.name
+            try:
+                for line in cfg.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("label="):
+                        val = line.split("=", 1)[1].strip()
+                        if val:
+                            label = val
+                        break
+            except OSError:
+                pass
+            links.append(label)
+        local_links = links
+
+    return _evaluate_fleet_routability(
+        master_info,
+        local_machines=local_machines,
+        local_links=local_links,
+        local_machine_id=local_machine_id,
+    )
+
+
 def run_smoke(
     *,
     bridget_bin: str | None = None,
@@ -382,7 +510,7 @@ def run_smoke(
     master_ssh: str | None = None,
     prepare_script: Path | None = None,
 ) -> dict[str, Any]:
-    binary = bridget_bin or shutil.which("bridget") or str(Path.home() / ".local" / "bin" / "bridget")
+    binary = bridget_bin or shutil.which("bridget") or str(Path.home() / ".local/bin/bridget")
     prep_path = prepare_script or (Path(__file__).resolve().parent / "prepare-project.py")
 
     checks = [
@@ -391,6 +519,7 @@ def run_smoke(
         check_rollback_pointers(local_state_path=local_update_state, master_ssh=master_ssh),
         check_same_host_git_prepare(prep_path),
         check_binary_and_environment(binary, master_ssh=master_ssh),
+        check_fleet_routability(master_ssh=master_ssh),
     ]
     failed = [c["name"] for c in checks if not c.get("ok")]
     return {

@@ -1830,6 +1830,22 @@ fn prepare_routing_projects_with_producer(
             }
         }
     }
+    if !refused.is_empty() {
+        for (machine, code) in &refused {
+            let note = json!({
+                "event": "project_preparation_skipped",
+                "machine_id": machine,
+                "code": code,
+            })
+            .to_string();
+            eprintln!("bridget_project_prep_skipped {note}");
+            if plan.decision_notes.len() < MAX_ROUTING_PROBE_REFUSAL_NOTES
+                && note.len() <= MAX_ROUTING_PROBE_REFUSAL_NOTE_BYTES
+            {
+                plan.decision_notes.push(note);
+            }
+        }
+    }
     plan.candidates
         .retain(|candidate| !refused.contains_key(&candidate.machine_id));
     if plan.candidates.is_empty() {
