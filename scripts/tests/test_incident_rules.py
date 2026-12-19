@@ -83,6 +83,19 @@ class RulesTests(unittest.TestCase):
                     "send",
                 )
 
+    def test_send_timed_out_in_queue_requires_exact_evidence(self):
+        code = "timed_out"
+        facts = ("deadline_confirmed", "refused_without_delivery", "proof_complete")
+        result = evaluate(code, "bridget_send", facts=facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("journal", result["next_action"])
+        for missing in facts:
+            partial = tuple(f for f in facts if f != missing)
+            self.assertEqual(evaluate(code, "bridget_send", facts=partial)["verdict"], "send")
+        for override in (dict(blocking=True), dict(unexpected=True)):
+            self.assertEqual(evaluate(code, "bridget_send", facts=facts, **override)["verdict"], "send")
+        self.assertEqual(evaluate(code, "bridget_thread", facts=facts)["verdict"], "send")
+
     def test_registration_mismatch_needs_confirmed_strict_recovery(self):
         tool = "bridget_auto_delegate"
         reason = "binding_registration_refused : credential_mismatch"
