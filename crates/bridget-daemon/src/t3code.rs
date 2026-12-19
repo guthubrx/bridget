@@ -3189,7 +3189,14 @@ impl LinkWorker {
                 )
             )
         });
-        let index = guidance.unwrap_or(0);
+        let busy = summary_is_actively_busy(summary);
+        let index = match guidance {
+            Some(i) => i,
+            None if busy => {
+                return pick_busy_deliverable_index(&self.queue, v2, provider.as_deref());
+            }
+            None => 0,
+        };
         let (frame, _) = self.queue.get(index)?;
         let message = delivery_message(frame);
 
@@ -3207,17 +3214,6 @@ impl LinkWorker {
         if let Some(reason) = unavailable {
             let (frame, _) = self.queue.remove(index).expect("remise présente");
             self.report_discard(&frame, Discard::GuidanceUnavailable(reason));
-            return None;
-        }
-        let busy = summary_is_actively_busy(summary);
-        if guidance.is_none()
-            && busy
-            && (!v2
-                || !deliverable_while_busy(
-                    provider.as_deref(),
-                    groupable(message) && delivery_mid_turn_ok(frame),
-                ))
-        {
             return None;
         }
         Some(index)
@@ -3254,10 +3250,11 @@ impl LinkWorker {
                 )
             )
         });
-        let head_can_guide = self.queue.front().is_some_and(|(frame, _)| {
-            groupable(delivery_message(frame)) && delivery_mid_turn_ok(frame)
-        });
-        if self.observed_busy && !guidance_pending && !head_can_guide {
+        let any_mid_turn_ready = self
+            .queue
+            .iter()
+            .any(|(frame, _)| groupable(delivery_message(frame)) && delivery_mid_turn_ok(frame));
+        if self.observed_busy && !guidance_pending && !any_mid_turn_ready {
             return;
         }
         let snapshot = match self.session.call(|client| client.snapshot()) {
@@ -3352,12 +3349,13 @@ impl LinkWorker {
         } else if busy {
             self.queue
                 .iter()
-                .take(self.batchable_prefix())
+                .skip(index)
+                .take(self.batchable_prefix_from(index))
                 .take_while(|(frame, _)| delivery_mid_turn_ok(frame))
                 .count()
                 .max(1)
         } else {
-            self.batchable_prefix()
+            self.batchable_prefix_from(index)
         };
         // Session 114 : les messages sans réponse attendue en tête de file
         // partagent un seul tour. Sans cela, vingt-trois comptes rendus
@@ -3444,15 +3442,20 @@ impl LinkWorker {
     /// entrent dans le lot : un message écarté doit garder son propre sort,
     /// rapporté au daemon par le cycle suivant (session 113).
     /// Complexité : O(n) sur la file, bornée par `QUEUE_BOUND`.
+    #[cfg(test)]
     fn batchable_prefix(&self) -> usize {
+        self.batchable_prefix_from(0)
+    }
+
+    fn batchable_prefix_from(&self, start: usize) -> usize {
         let now = unix_now();
         let mut bytes = 0;
         let mut length = 0;
         let family = self
             .queue
-            .front()
+            .get(start)
             .and_then(|(frame, _)| batch_family(delivery_message(frame)));
-        for (frame, received) in &self.queue {
+        for (frame, received) in self.queue.iter().skip(start) {
             let message = delivery_message(frame);
             if family.is_none()
                 || batch_family(message) != family
@@ -4672,6 +4675,23 @@ fn deliverable_while_busy(provider: Option<&str>, groupable_front: bool) -> bool
     groupable_front && matches!(provider, Some("claude" | "codex"))
 }
 
+/// Sur un fil occupé, évite l'effet bouchon (head-of-line blocking) : un réveil
+/// ou une notification autorisée en cours de tour (`mid_turn_ok = true`) peut
+/// dépasser un message pair en attente de fin de tour (`mid_turn_ok = false`).
+fn pick_busy_deliverable_index(
+    queue: &VecDeque<(DaemonToWrapper, Instant)>,
+    v2: bool,
+    provider: Option<&str>,
+) -> Option<usize> {
+    if !v2 {
+        return None;
+    }
+    queue.iter().position(|(frame, _)| {
+        let message = delivery_message(frame);
+        deliverable_while_busy(provider, groupable(message) && delivery_mid_turn_ok(frame))
+    })
+}
+
 /// Famille de regroupement : seuls des membres d'une même famille partagent un
 /// tour, chacune ayant sa consigne. Une demande suivie attend LA réponse du
 /// tour et une sollicitation de fil sa propre lecture : jamais groupées.
@@ -5363,5 +5383,58 @@ mod mobile183_compaction_projection_tests {
             );
         }
         assert!(!summary_is_actively_busy(&make(None, None)));
+    }
+
+    #[test]
+    fn busy_queue_mid_turn_wake_overtakes_blocked_peer_message() {
+        let now = Instant::now();
+        let peer_msg = bridget_core::BridgetMessage::new("peer-a", "pilote-dot", "rappel pair");
+        let wake_msg = bridget_core::BridgetMessage::new("bridget", "pilote-dot", "reveil");
+        let mut queue = VecDeque::new();
+        queue.push_back((
+            DaemonToWrapper::DeliverIdempotent {
+                delivery_id: "d-peer".into(),
+                recipient_instance_id: "inst-1".into(),
+                delivery_generation: 1,
+                expires_at: 9_999_999_999,
+                message: peer_msg,
+                execution: None,
+                mid_turn_ok: Some(false),
+            },
+            now,
+        ));
+        queue.push_back((
+            DaemonToWrapper::DeliverIdempotent {
+                delivery_id: "d-wake".into(),
+                recipient_instance_id: "inst-1".into(),
+                delivery_generation: 2,
+                expires_at: 9_999_999_999,
+                message: wake_msg,
+                execution: None,
+                mid_turn_ok: Some(true),
+            },
+            now,
+        ));
+
+        assert_eq!(
+            pick_busy_deliverable_index(&queue, true, Some("codex")),
+            Some(1),
+            "un reveil mid_turn_ok=true doit depasser un message pair bloque en tete sur codex"
+        );
+        assert_eq!(
+            pick_busy_deliverable_index(&queue, true, Some("claude")),
+            Some(1),
+            "un reveil mid_turn_ok=true doit depasser un message pair bloque en tete sur claude"
+        );
+        assert_eq!(
+            pick_busy_deliverable_index(&queue, true, Some("gemini")),
+            None,
+            "sur gemini, la livraison en cours de tour reste desactivee"
+        );
+        assert_eq!(
+            pick_busy_deliverable_index(&queue, false, Some("codex")),
+            None,
+            "sans protocole T3 v2, la livraison en cours de tour reste desactivee"
+        );
     }
 }
