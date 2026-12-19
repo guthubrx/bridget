@@ -52,6 +52,41 @@ class PostDeploySmokeTests(unittest.TestCase):
         self.assertTrue(ok_res["ok"])
         self.assertFalse(bad_res["ok"])
 
+    def test_fleet_routability_detects_missing_local_machine_and_federation_link(self):
+        master_info = {
+            "machines": {
+                "cartae": True,
+                "berges": True,
+                "monordinateur": True,
+                "ines": True,
+            },
+            "machine_policies": {
+                "cartae": True,
+                "berges": True,
+                "monordinateur": True,
+            },
+            "connection_machines": ["cartae", "berges", "monordinateur", "ines"],
+        }
+        ok_res = smoke._evaluate_fleet_routability(
+            master_info,
+            local_machines={"cartae", "berges", "monordinateur", "ines"},
+            local_links=["cartae-master177", "berges-source"],
+            local_machine_id="monordinateur",
+        )
+        self.assertTrue(ok_res["ok"], ok_res)
+        self.assertEqual(ok_res["routed_machines"], ["berges", "cartae", "monordinateur"])
+        self.assertEqual(ok_res["unrouted_enabled_machines"], ["ines"])
+
+        bad_res = smoke._evaluate_fleet_routability(
+            master_info,
+            local_machines={"cartae", "monordinateur"},
+            local_links=["cartae-master177"],
+            local_machine_id="monordinateur",
+        )
+        self.assertFalse(bad_res["ok"])
+        self.assertIn("local_registry_missing_machine:berges", bad_res["problems"])
+        self.assertIn("local_federation_link_missing:berges", bad_res["problems"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2248,6 +2248,9 @@ impl WorkerStore {
 
         // Balayage complémentaire des worktrees orphelins (dont le reçu > 7 j a
         // déjà été purgé de `workspaces/` ou créés sous `.worktrees/` d'un dépôt géré).
+        // Garde stricte (inc-20261219-abb3b8d8) : sans reçu Bridget, seul un worktree
+        // dont la branche courante commence par `bridget/` peut être purgé. Un worktree
+        // manuel, Iris ou SpecKit (ex. `session-05-*`) n'est jamais retiré ni sauvé.
         if !hit_limit && candidates.len() < max_purges {
             'repos: for toplevel in &known_repo_toplevels {
                 let wt_root = toplevel.join(".worktrees");
@@ -2274,6 +2277,9 @@ impl WorkerStore {
                         continue;
                     };
                     if short_name.starts_with('.') {
+                        continue;
+                    }
+                    if !is_bridget_owned_orphan_worktree(&wt_path) {
                         continue;
                     }
                     if active_task_ids.iter().any(|tid| {
@@ -5903,6 +5909,28 @@ fn collect_live_process_cwds() -> HashSet<PathBuf> {
 #[cfg(not(target_os = "linux"))]
 fn collect_live_process_cwds() -> HashSet<PathBuf> {
     HashSet::new()
+}
+
+/// Vérifie qu'un worktree orphelin (sans reçu Bridget dans `workspaces/`) a bien
+/// été créé par Bridget sur une branche `bridget/...`. Tout worktree manuel, Iris
+/// ou SpecKit (branche hors `bridget/` ou HEAD détachée) est ignoré.
+fn is_bridget_owned_orphan_worktree(wt_path: &Path) -> bool {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(wt_path)
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output();
+    matches!(
+        out,
+        Ok(ref res)
+            if res.status.success()
+                && String::from_utf8_lossy(&res.stdout)
+                    .trim()
+                    .starts_with("bridget/")
+    )
 }
 
 /// Supprime récursivement un arbre éventuellement en lecture seule (`0555`/`0444`,
@@ -12593,6 +12621,8 @@ fn prune_stale_commit_view_without_record_and_orphan_worktree_salvaged() {
     fs::create_dir_all(&wt_dir).unwrap();
     let wt_active = wt_dir.join("active12");
     let wt_orphan = wt_dir.join("orphan99");
+    let wt_user_clean = wt_dir.join("005-v6-constructeur");
+    let wt_user_dirty = wt_dir.join("008-v6-perf");
     git(
         &repo,
         &[
@@ -12613,7 +12643,28 @@ fn prune_stale_commit_view_without_record_and_orphan_worktree_salvaged() {
             wt_orphan.to_str().unwrap(),
         ],
     );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "session-05-v6-constructeur",
+            wt_user_clean.to_str().unwrap(),
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "session-08-v6-perf",
+            wt_user_dirty.to_str().unwrap(),
+        ],
+    );
     fs::write(wt_orphan.join("draft.txt"), "sauvetage orphelin\n").unwrap();
+    fs::write(wt_user_dirty.join("wip.txt"), "travail utilisateur\n").unwrap();
 
     let worker = WorkerIdentity {
         machine_id: "cartae".into(),
@@ -12736,8 +12787,20 @@ fn prune_stale_commit_view_without_record_and_orphan_worktree_salvaged() {
         report.dirty_worktrees_salvaged, 1,
         "worktree orphelin > 48h doit etre sauve puis purge"
     );
+    assert_eq!(
+        report.worktrees_removed, 0,
+        "un worktree manuel propre non bridget/ ne doit jamais etre purge"
+    );
     assert!(!wt_orphan.exists());
     assert!(wt_active.exists(), "worktree actif doit rester intact");
+    assert!(
+        wt_user_clean.exists(),
+        "worktree manuel propre hors branche bridget/ doit rester intact"
+    );
+    assert!(
+        wt_user_dirty.exists(),
+        "worktree manuel sale hors branche bridget/ doit rester intact"
+    );
     assert_eq!(
         git(&repo, &["show", "refs/bridget-salvage/orphan99:draft.txt"]),
         "sauvetage orphelin"

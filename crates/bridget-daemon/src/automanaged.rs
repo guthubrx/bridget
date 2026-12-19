@@ -1112,6 +1112,41 @@ fn probe_local_agy_models(command: &str, antigravity_home: Option<&str>) -> Vec<
         .collect()
 }
 
+fn discover_registries_under_home(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut add = |p: PathBuf| {
+        if p.is_file() && seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    let dirs = [
+        home.join(".cache").join("bridget-core"),
+        home.join(".config").join("bridget"),
+    ];
+    for dir in dirs {
+        add(dir.join("agents.json"));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut workers = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("worker-") && name.ends_with("-agents.json") && path.is_file() {
+                workers.push(path);
+            }
+        }
+        workers.sort();
+        for path in workers {
+            add(path);
+        }
+    }
+    out
+}
+
 fn discover_local_registries(explicit: Option<&Path>) -> Vec<PathBuf> {
     if let Some(p) = explicit {
         return vec![p.to_path_buf()];
@@ -1127,13 +1162,9 @@ fn discover_local_registries(explicit: Option<&Path>) -> Vec<PathBuf> {
         add(primary);
     }
     if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(home);
-        add(h.join(".cache").join("bridget-core").join("agents.json"));
-        add(h
-            .join(".cache")
-            .join("bridget-core")
-            .join("worker-monordinateur-agents.json"));
-        add(h.join(".config").join("bridget").join("agents.json"));
+        for path in discover_registries_under_home(&PathBuf::from(home)) {
+            add(path);
+        }
     }
     out
 }
@@ -2391,6 +2422,29 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_registries_under_home_finds_worker_files_and_ignores_backups() {
+        let dir =
+            std::env::temp_dir().join(format!("bridget-automanaged-reg-{}", uuid::Uuid::new_v4()));
+        let cache = dir.join(".cache").join("bridget-core");
+        let cfg = dir.join(".config").join("bridget");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        let master = cache.join("agents.json");
+        let mac_worker = cache.join("worker-monordinateur-agents.json");
+        let berges_worker = cfg.join("worker-berges-agents.json");
+        let backup = cache.join("worker-monordinateur-agents.json.bak");
+        for f in [&master, &mac_worker, &berges_worker, &backup] {
+            fs::write(f, "{}").unwrap();
+        }
+        let found = discover_registries_under_home(&dir);
+        assert!(found.contains(&master));
+        assert!(found.contains(&mac_worker));
+        assert!(found.contains(&berges_worker));
+        assert!(!found.contains(&backup));
         let _ = fs::remove_dir_all(&dir);
     }
 }

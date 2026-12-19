@@ -330,7 +330,7 @@ impl WorkerReadView<'_> {
                 return Err(WorkerRefusal::PlacementMismatch);
             }
         }
-        let origin = crate::workspace_git::run_git(
+        let origin = match crate::workspace_git::run_git(
             &root,
             &[
                 "config",
@@ -340,12 +340,42 @@ impl WorkerReadView<'_> {
                 "remote.origin.url",
             ],
             crate::workspace_git::READ_TIMEOUT,
-        )
-        .map_err(|_| WorkerRefusal::PlacementMismatch)?;
+        ) {
+            Ok(origin) => origin,
+            Err(error) => {
+                let code = if error.starts_with("workspace_git_unsupported") {
+                    "git_version_unsupported"
+                } else {
+                    "git_command_failed"
+                };
+                eprintln!(
+                    "bridget_worker_mapping_git_refusal {}",
+                    serde_json::json!({
+                        "machine_id": self.identity.machine_id,
+                        "code": code,
+                    })
+                );
+                return Err(WorkerRefusal::PlacementMismatch);
+            }
+        };
         if !origin.success()
             || origin.truncated
             || origin.stdout.trim_end_matches(['\r', '\n']) != mapping.expected_git_identity
         {
+            let code = if !origin.success() {
+                "git_origin_unreadable"
+            } else if origin.truncated {
+                "git_origin_truncated"
+            } else {
+                "git_origin_mismatch"
+            };
+            eprintln!(
+                "bridget_worker_mapping_git_refusal {}",
+                serde_json::json!({
+                    "machine_id": self.identity.machine_id,
+                    "code": code,
+                })
+            );
             return Err(WorkerRefusal::PlacementMismatch);
         }
         Ok((mapping, cwd))
