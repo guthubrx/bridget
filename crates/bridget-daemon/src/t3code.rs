@@ -1026,6 +1026,10 @@ impl Session {
         self.lock().token.label.clone()
     }
 
+    fn uses_v2(&self) -> bool {
+        self.lock().client.uses_v2()
+    }
+
     fn reset_runtime(&self, runtime: ServerRuntime) {
         let mut inner = self.lock();
         inner.client = Client::new(&runtime, &inner.token.token);
@@ -3680,7 +3684,13 @@ impl LinkWorker {
                     && observation_origin(&detail, turn).is_none()
                     && !spontaneous_turn(&detail, turn)
             });
-            if (anchors_missing || !seeded || origin_missing)
+            // En protocole T3 v2, tout appel au-delà de DETAIL_PAGE bascule
+            // vers la route complète non paginée (`/api/orchestration/threads/:id`).
+            // Sur un fil long (> 64 MiB), cette lecture complète sature le tas V8
+            // d'Electron et fait planter T3 Code en boucle (inc-20261219-a3e2848e).
+            // La fenêtre bornée compacte (`/bounded?compactTurnItems=1`) suffit.
+            if !self.session.uses_v2()
+                && (anchors_missing || !seeded || origin_missing)
                 && limit < self.detail_page_cap.unwrap_or(DETAIL_PAGE_MAX)
             {
                 limit *= 2;

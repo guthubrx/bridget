@@ -109,6 +109,31 @@ class RulesTests(unittest.TestCase):
             self.assertEqual(evaluate(code, "bridget_task_continue", facts=facts, **override)["verdict"], "send")
         self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
 
+    def test_workspace_base_unavailable_after_local_fetch_and_strict_replay(self):
+        code = "workspace_base_unavailable"
+        facts = ("commit_missing_locally", "not_recorded")
+        unrecovered = evaluate(code, "bridget_auto_delegate", facts=facts, recovered=False)
+        self.assertEqual(unrecovered["verdict"], "send")
+        self.assertIn("git fetch", unrecovered["guidance"])
+        result = evaluate(code, "bridget_auto_delegate", facts=facts, recovered=True)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("sans nouvel envoi", result["next_action"])
+        for missing in facts:
+            partial = tuple(f for f in facts if f != missing)
+            self.assertEqual(
+                evaluate(code, "bridget_auto_delegate", facts=partial, recovered=True)["verdict"],
+                "send",
+            )
+        for override in (dict(blocking=True), dict(unexpected=True)):
+            self.assertEqual(
+                evaluate(code, "bridget_auto_delegate", facts=facts, recovered=True, **override)["verdict"],
+                "send",
+            )
+        self.assertEqual(
+            evaluate(code, "bridget_send", facts=facts, recovered=True)["verdict"],
+            "send",
+        )
+
     def test_registration_mismatch_needs_confirmed_strict_recovery(self):
         tool = "bridget_auto_delegate"
         reason = "binding_registration_refused : credential_mismatch"
