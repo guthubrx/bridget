@@ -262,6 +262,9 @@ def evaluate_incident(
     if code == "terminal Codex: failed:cause=invalid_prompt":
         norm_code = "invalid_prompt"
         facts = (*facts, "provider_refusal_confirmed")
+    elif code == "terminal Codex: failed:cause=cyber_policy":
+        norm_code = "cyber_policy"
+        facts = (*facts, "provider_refusal_confirmed")
     advice = catalog_advice(norm_code, action, facts, recovered)
     allow_filter = not blocking and not unexpected
     strict_replay = advice.pop("strict_replay", False)

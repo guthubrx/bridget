@@ -31406,6 +31406,30 @@ fn incident626_invalid_prompt_keeps_the_mission_and_explains_the_refusal() {
         }
         assert_eq!(serde_json::to_value(&task).unwrap(), before);
     }
+    task.error = Some("terminal Codex: failed:cause=cyber_policy".into());
+    let cyber_view = current_task_view(&st, &task, true).unwrap();
+    assert!(
+        cyber_view["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("cybersécurité")
+    );
+    assert!(
+        cyber_view["error_recovery"]
+            .as_str()
+            .unwrap()
+            .contains("nouvelle request_id")
+    );
+    assert_eq!(
+        cyber_view["detail"]["provider_failure"]["cause"],
+        "cyber_policy"
+    );
+    assert!(
+        cyber_view["detail"]["provider_failure"]["verification"]
+            .as_str()
+            .unwrap()
+            .contains("cyber_policy")
+    );
     task.error = Some("terminal Codex: failed".into());
     assert_eq!(
         current_task_view(&st, &task, true).unwrap()["detail"]["provider_failure"]["cause"],

@@ -4942,6 +4942,7 @@ fn codex_turn_stop_reason<'a>(value: &Value, status: &'a str) -> &'a str {
         Some("usageLimitExceeded") => "usage_limit",
         Some("serverOverloaded") => "terminal Codex: failed:cause=server_overloaded",
         Some("modelNotFound") => "terminal Codex: failed:cause=model_not_found",
+        Some("cyberPolicy" | "cyber_policy") => "terminal Codex: failed:cause=cyber_policy",
         // La version 0.178.0 expose le refus invalid_prompt sous "other".
         // Ne pas classifier les citations ni publier le message du fournisseur.
         Some("other")
@@ -4955,6 +4956,26 @@ fn codex_turn_stop_reason<'a>(value: &Value, status: &'a str) -> &'a str {
                 )) =>
         {
             "terminal Codex: failed:cause=invalid_prompt"
+        }
+        Some("other")
+            if value
+                .pointer("/params/turn/error/message")
+                .and_then(Value::as_str)
+                .is_some_and(|msg| {
+                    msg == concat!(
+                        "This content was flagged for possible cybersecurity risk. ",
+                        "If this seems wrong, try rephrasing your request. ",
+                        "If you’re doing authorized security work that requires more cyber permissive safeguards, ",
+                        "apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying."
+                    ) || msg == concat!(
+                        "This content was flagged for possible cybersecurity risk. ",
+                        "If this seems wrong, try rephrasing your request. ",
+                        "If you're doing authorized security work that requires more cyber permissive safeguards, ",
+                        "apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying."
+                    )
+                }) =>
+        {
+            "terminal Codex: failed:cause=cyber_policy"
         }
         Some("other") if codex_model_not_found217(value) => {
             "terminal Codex: failed:cause=model_not_found"

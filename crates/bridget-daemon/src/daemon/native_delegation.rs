@@ -9648,6 +9648,17 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "Si la conformité reste incertaine, demandez à l’utilisateur de vérifier la demande et les pièces avant de poursuivre."
         );
     }
+    if task.projected_error() == Some("terminal Codex: failed:cause=cyber_policy") {
+        view["error_message"] = json!(
+            "Le fournisseur a interrompu ce tour par son filtre de cybersécurité (cyber_policy). Ce refus vient du contrôle de contenu du fournisseur : il ne prouve ni une panne Bridget, ni un défaut machine, ni une limite de quota ou de compte. Les autres travaux autorisés suivent leur propre état."
+        );
+        view["error_recovery"] = json!(
+            "Ne rejouez pas la même demande à l’identique. Conservez la clé, les pièces déjà produites et les reçus. Vérifiez l’arrêt et le dossier de travail, puis relancez éventuellement sous une nouvelle request_id avec une formulation plus sobre (sans termes de sondage ou d’exploitation susceptibles de déclencher le filtre) ou sur un autre moteur si votre mandat l’autorise."
+        );
+        view["error_human_action"] = json!(
+            "Si ce refus du filtre de cybersécurité se répète sur un travail légitime, demandez à l’utilisateur s’il souhaite reformuler la consigne, utiliser un autre moteur autorisé ou demander un accès cybersécurité auprès du fournisseur."
+        );
+    }
     if task.projected_error() == Some("terminal Codex: failed:cause=model_not_found") {
         view["error_message"] = json!(
             "Cette connexion ne permet pas d’utiliser le modèle demandé : le fournisseur le refuse (HTTP 400, model_not_found). Ce refus concerne cette tâche et cette connexion, pas toute la flotte. Les autres travaux autorisés suivent leur propre état."
@@ -10429,6 +10440,7 @@ fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value,
                     | "api_error:server_error"
                     | "terminal Codex: failed:cause=model_not_found"
                     | "terminal Codex: failed:cause=invalid_prompt"
+                    | "terminal Codex: failed:cause=cyber_policy"
                     | "terminal Claude inconnu"
                     | "error_during_execution"
             )
@@ -10465,6 +10477,15 @@ fn current_task_view(st: &DaemonState, task: &Task, full: bool) -> Result<Value,
         detail["mission_id"] = json!(task.mission);
         detail["verification"] = json!(
             "Le diagnostic final de ce tour correspond au refus de contenu du fournisseur. Aucune lecture de données privées ni relance de mission n’est nécessaire pour identifier ce motif."
+        );
+    }
+    if full && task.projected_error() == Some("terminal Codex: failed:cause=cyber_policy") {
+        let detail = &mut view["detail"]["provider_failure"];
+        detail["cause"] = json!("cyber_policy");
+        detail["round"] = json!(task.round);
+        detail["mission_id"] = json!(task.mission);
+        detail["verification"] = json!(
+            "Le diagnostic final de ce tour correspond au filtre de cybersécurité du fournisseur (cyber_policy). Aucune lecture de stderr ni relance à l’identique n’est nécessaire pour identifier ce motif."
         );
     }
     if full && task.projected_error() == Some("terminal Codex: failed") {

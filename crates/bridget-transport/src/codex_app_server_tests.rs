@@ -1373,6 +1373,43 @@ fn incident626_policy_refusal_reaches_journal_without_provider_text() {
     check_failed_terminal626(error, "terminal Codex: failed:cause=invalid_prompt");
 }
 
+#[test]
+fn codex_cyber_policy_is_classified_without_false_positives() {
+    let message = concat!(
+        "This content was flagged for possible cybersecurity risk. ",
+        "If this seems wrong, try rephrasing your request. ",
+        "If you’re doing authorized security work that requires more cyber permissive safeguards, ",
+        "apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying."
+    );
+    let event = |error: &Value| json!({"params":{"turn":{"error":error}}});
+    for good in [
+        json!({"codexErrorInfo":"cyberPolicy","message":message}),
+        json!({"codexErrorInfo":"cyber_policy","message":message}),
+        json!({"codexErrorInfo":"other","message":message}),
+    ] {
+        assert_eq!(
+            codex_turn_stop_reason(&event(&good), "failed"),
+            "terminal Codex: failed:cause=cyber_policy"
+        );
+    }
+    for bad in [
+        json!({"message":message}),
+        json!({"codexErrorInfo":"other","message":format!("{message} PRIVATE")}),
+        json!({"codexErrorInfo":"other","message":"cybersecurity risk"}),
+        json!({"codexErrorInfo":"badRequest","message":message}),
+    ] {
+        assert_eq!(codex_turn_stop_reason(&event(&bad), "failed"), "failed");
+    }
+    for status in ["completed", "interrupted"] {
+        let good = json!({"codexErrorInfo":"cyberPolicy","message":message});
+        assert_eq!(codex_turn_stop_reason(&event(&good), status), status);
+    }
+    check_failed_terminal626(
+        json!({"codexErrorInfo":"cyberPolicy","message":message}),
+        "terminal Codex: failed:cause=cyber_policy",
+    );
+}
+
 fn check_failed_terminal626(error: Value, expected: &str) {
     let root = root("provider-terminal");
     let trace = root.join("trace.jsonl");
