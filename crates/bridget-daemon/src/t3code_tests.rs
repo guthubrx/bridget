@@ -1587,6 +1587,96 @@ fn incident171_elargissement_impossible_garde_la_page_bornee() {
 }
 
 #[test]
+fn inc_20261219_a3e2848e_t3_v2_ne_demande_jamais_la_route_complete_non_bornee() {
+    // Régression inc-20261219-a3e2848e : en protocole T3 v2, tout turn_limit > 20
+    // appelle `/api/orchestration/threads/:id` sans `/bounded`, saturant Electron V8
+    // sur les fils longs. Même non amorcé (`!seeded`) et avec ancre manquante,
+    // `refresh` doit s'arrêter à la page bornée compacte (un seul appel HTTP).
+    let (mut worker, _peer) = worker099();
+    assert!(!worker.state.seeded);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    {
+        let mut inner = worker.session.lock();
+        inner.runtime.port = port;
+        inner.client = Client::for_base_url(&format!("http://127.0.0.1:{port}"), "fixture");
+        inner.client.set_test_protocol(true);
+    }
+    let thread_id = worker.thread_id.clone();
+    let body = serde_json::json!({
+        "snapshotSequence": 18,
+        "projection": {
+            "thread": {"id": thread_id},
+            "runs": [{
+                "id": "t1",
+                "threadId": thread_id,
+                "ordinal": 1,
+                "userMessageId": "u1",
+                "rootNodeId": "root",
+                "status": "running",
+                "requestedAt": "2026-12-19T21:00:00Z"
+            }],
+            "nodes": [{"id": "root", "kind": "root_turn", "parentNodeId": null}],
+            "messages": [{
+                "id": "u1",
+                "threadId": thread_id,
+                "runId": "t1",
+                "nodeId": null,
+                "role": "user",
+                "text": "bonjour",
+                "streaming": false,
+                "createdAt": "2026-12-19T21:00:00Z"
+            }],
+            "turnItems": [],
+            "runtimeRequests": [],
+            "visibleTurnItems": []
+        }
+    })
+    .to_string();
+    let expected_prefix = format!(
+        "GET /api/orchestration/threads/{}/bounded?compactTurnItems=1 ",
+        worker.thread_id
+    );
+    let server = thread::spawn(move || {
+        use std::io::{Read, Write};
+        listener.set_nonblocking(false).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+        // Aucun second appel (route complète non bornée) ne doit arriver.
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let second_called = listener.accept().is_ok();
+        (req, second_called)
+    });
+    let summary = summary(Some(("t1", "running")));
+    assert!(worker.refresh(&summary));
+    let (req, second_called) = server.join().unwrap();
+    assert!(
+        req.starts_with(&expected_prefix),
+        "requête inattendue : {req:?}"
+    );
+    assert!(
+        !second_called,
+        "T3 v2 ne doit jamais tenter un second appel non borné"
+    );
+    assert!(worker.state.seeded);
+    assert!(worker.state.seen.iter().any(|id| id == "u1"));
+    worker.relay.shutdown();
+    worker.journal.stop();
+}
+
+#[test]
 fn spec101_http_capacites_honnetes_et_lacune_signalee() {
     use bridget_transport::protocol::ObservationKind as Kind;
     for provider in ["codex", "claudeAgent"] {
