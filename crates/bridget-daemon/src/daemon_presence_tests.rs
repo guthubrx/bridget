@@ -26176,6 +26176,124 @@ fn message_ordinaire_vers_pair_busy_annonce_la_mise_en_file() {
 }
 
 #[test]
+fn expiration_avant_demarrage_sans_injection_distingue_le_recu_d_outcome_unknown() {
+    let label = "expired-before-start-receipt";
+    let (mut st, config) = state_with_registered_agent(label);
+    let (writer, _reader) = control_socket(label);
+    st.connections.insert("conn-1".into(), writer);
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "peer-client",
+        "012_scope_expired_before_start",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    let issued_at = unix_now_secs();
+    let mut message = idempotent_message("demande suivie expirant en file");
+    message.reply = true;
+    message.reply_timeout = Some(60);
+    let initial = handle_wrapper_message(
+        "peer-client",
+        WrapperToDaemon::SendIdempotent {
+            message: message.clone(),
+            message_id: "expired-before-start-1".into(),
+            issued_at,
+        },
+        &shared,
+    )
+    .unwrap();
+    let DaemonToWrapper::IdempotencyResult {
+        issue:
+            IdempotencyIssue::OutcomeUnknown {
+                delivery_id: Some(delivery_id),
+                ..
+            },
+        ..
+    } = initial
+    else {
+        panic!("remise en vol attendue : {initial:?}")
+    };
+    let delivery_generation = {
+        let mut st = shared.lock().unwrap();
+        let inst = st.conn_instances["conn-1"].clone();
+        st.idempotency
+            .dispatching_deliveries_for_instance(&inst, unix_now_secs())
+            .unwrap()
+            .into_iter()
+            .find(|d| d.delivery_id == delivery_id)
+            .unwrap()
+            .delivery_generation
+    };
+    // Le pont rapporte DeliveryIndeterminate puis DeliveryRejected attestant la non-injection.
+    assert!(
+        handle_wrapper_message(
+            "conn-1",
+            WrapperToDaemon::DeliveryIndeterminate {
+                delivery_id: delivery_id.clone(),
+                delivery_generation,
+            },
+            &shared,
+        )
+        .is_none()
+    );
+    let bridge_reason = "Relisez cette demande #expired-before-start-1 dans bridget_ledger. Son échéance de demande est dépassée avant démarrage : ce pont ne l'a pas injectée.";
+    assert!(
+        handle_wrapper_message(
+            "conn-1",
+            WrapperToDaemon::DeliveryRejected {
+                id: "expired-before-start-1".into(),
+                reason: bridge_reason.into(),
+                execution_id: None,
+                generation: None,
+            },
+            &shared,
+        )
+        .is_none()
+    );
+    // Le rejeu strict distingue la non-injection certaine d'un sort indéterminé.
+    let replay = handle_wrapper_message(
+        "peer-client",
+        WrapperToDaemon::SendIdempotent {
+            message,
+            message_id: "expired-before-start-1".into(),
+            issued_at,
+        },
+        &shared,
+    )
+    .unwrap();
+    let DaemonToWrapper::IdempotencyResult { issue, .. } = replay else {
+        panic!("issue idempotente attendue au rejeu : {replay:?}")
+    };
+    let rendered = crate::mcp::send_issue_result("expired-before-start-1", issued_at, issue);
+    assert_eq!(rendered["status"], "expired_before_start", "{rendered}");
+    assert_eq!(rendered["effect"], "not_delivered", "{rendered}");
+    assert!(
+        rendered["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("non injectée")),
+        "{rendered}"
+    );
+    // Le ledger n'annonce plus faussement `indetermine` sur ce message.
+    let ledger = {
+        let st = shared.lock().unwrap();
+        crate::ledger::read_projection(
+            &st.store,
+            bridget_transport::protocol::LedgerScope::Messages,
+            10,
+        )
+        .unwrap()
+    };
+    let entry = ledger
+        .messages
+        .iter()
+        .find(|m| m.id == "expired-before-start-1")
+        .expect("message présent au ledger");
+    assert_eq!(entry.delivery_status, None);
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
 fn enfant_natif_sans_projet_atteste_prend_le_projet_de_son_parent() {
     // inc-20261211-c83311dc : enfant dans un worktree préparé, project=null.
     let label = "projet-enfant";
