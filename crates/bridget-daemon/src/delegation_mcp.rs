@@ -3540,6 +3540,7 @@ pub(crate) fn apply_capabilities_filter(
                             "machine_id",
                             "engine",
                             "model",
+                            "tier",
                             "connection_id",
                             "default_effort",
                             "supported_efforts",

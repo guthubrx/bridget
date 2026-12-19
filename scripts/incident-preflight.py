@@ -42,6 +42,7 @@ TRANSIENT_RECONNECT_TOKENS = (
     "origin_worker_unavailable",
     "origin_proof_unavailable",
     "permission_attestation_unavailable",
+    "binding_transport_unavailable",
 )
 ASYNC_CLOSURE_TOKENS = (
     "view_conservation_unconfirmed",
@@ -324,8 +325,13 @@ def evaluate_incident(
             "dedup_key": f"{norm_code}@{build_id}",
         }
 
-    # 2b. Faux positif : refus transitoire d'attestation pendant un redemarrage/reconnexion deja recupere.
-    if allow_filter and recovered and set(norm_code.split(":")).issubset(TRANSIENT_RECONNECT_TOKENS):
+    # 2b. Faux positif : refus transitoire d'attestation ou de transport pendant un redemarrage/reconnexion deja recupere.
+    reconnect_tokens = {tok.strip("_") for tok in norm_code.split(":") if tok.strip("_")}
+    is_transient_reconnect = bool(reconnect_tokens) and (
+        reconnect_tokens.issubset(TRANSIENT_RECONNECT_TOKENS)
+        or reconnect_tokens == {"t3_session_unavailable", "binding_transport_unavailable"}
+    )
+    if allow_filter and recovered and is_transient_reconnect:
         return {
             "verdict": "false_positive",
             "reason": "transient_reconnect_recovered",

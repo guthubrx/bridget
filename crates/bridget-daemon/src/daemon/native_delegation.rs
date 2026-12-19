@@ -309,8 +309,33 @@ fn routing_admission_plan(
                 .collect();
             if !filtered.is_empty() || has_settings {
                 if filtered.is_empty() {
+                    let mut available = Vec::new();
+                    for class in [
+                        bridget_transport::protocol::CapabilityClass::S,
+                        bridget_transport::protocol::CapabilityClass::A,
+                        bridget_transport::protocol::CapabilityClass::B,
+                        bridget_transport::protocol::CapabilityClass::C,
+                    ] {
+                        if annotated_candidates.iter().any(|(cand, _)| {
+                            effective_routable_class_for_model(
+                                &settings,
+                                from_file,
+                                &cand.model,
+                                &all_models,
+                                filters.effort.as_deref(),
+                                now,
+                            ) == Some(class)
+                        }) {
+                            available.push(class.as_str());
+                        }
+                    }
+                    let suffix = if available.is_empty() {
+                        String::new()
+                    } else {
+                        format!(":available={}", available.join(","))
+                    };
                     return Err(format!(
-                        "routing_candidate_unavailable:catalogue_axis_tier:{}",
+                        "routing_candidate_unavailable:catalogue_axis_tier:{}{suffix}",
                         target_class.as_str()
                     ));
                 }
@@ -4484,8 +4509,20 @@ fn score_routing_candidates_with_yield(
         let user_model_rank: usize = yield_ctx
             .and_then(|ctx| ctx.user_class_ranks.get(&cand.model).copied())
             .unwrap_or(usize::MAX);
+        let near_exhausted_rank: u8 = if request.connection_id.is_none()
+            && connection_facts
+                .get(&cand.connection_id)
+                .is_some_and(|fact| {
+                    fact.quota.used_percent.is_some_and(|p| p >= 95)
+                        && fact.quota.credits != Some(LineageDecisionCreditsV4::Usable)
+                }) {
+            1
+        } else {
+            0
+        };
         (
             tier_rank,
+            near_exhausted_rank,
             affinity_rank,
             std::cmp::Reverse(effective_score),
             user_model_rank,
@@ -7859,16 +7896,37 @@ fn failure(code: &str) -> Value {
                 "human_action":"Si la valeur d’effort demandée doit être ajoutée pour ce modèle, demandez au responsable Bridget de vérifier sa déclaration supported_efforts dans le catalogue, ou demandez à l’utilisateur quelle valeur déclarée retenir. Conservez request_id et tous les paramètres tant que le sort de la demande n’est pas établi."}});
     }
 
-    if let Some(axis) = match code {
-        "routing_candidate_unavailable:catalogue_axis_machine_id" => Some("machine_id"),
-        "routing_candidate_unavailable:catalogue_axis_engine" => Some("engine"),
-        "routing_candidate_unavailable:catalogue_axis_connection_id" => Some("connection_id"),
-        "routing_candidate_unavailable:catalogue_axis_model" => Some("model"),
-        c if c.starts_with("routing_candidate_unavailable:catalogue_axis_tier:") => Some("tier"),
+    if let Some((axis, tier_info)) = match code {
+        "routing_candidate_unavailable:catalogue_axis_machine_id" => Some(("machine_id", None)),
+        "routing_candidate_unavailable:catalogue_axis_engine" => Some(("engine", None)),
+        "routing_candidate_unavailable:catalogue_axis_connection_id" => {
+            Some(("connection_id", None))
+        }
+        "routing_candidate_unavailable:catalogue_axis_model" => Some(("model", None)),
+        c if c.starts_with("routing_candidate_unavailable:catalogue_axis_tier:") => {
+            let rest = c
+                .strip_prefix("routing_candidate_unavailable:catalogue_axis_tier:")
+                .unwrap_or_default();
+            let (requested, avail_raw) = rest
+                .split_once(":available=")
+                .map_or((rest, ""), |(req, av)| (req, av));
+            let available: Vec<&str> = avail_raw
+                .split(',')
+                .filter(|t| matches!(*t, "S" | "A" | "B" | "C"))
+                .collect();
+            Some(("tier", Some((requested, available))))
+        }
         _ => None,
     } {
         let message = if axis == "engine" {
             "Vérifiez le champ engine dans bridget_capabilities, sous fleet.options. Aucun moteur de ce nom ne correspond aux filtres du catalogue avant le choix du niveau. Un agent présent dans l’annuaire ne garantit pas un moteur de même nom. Vérifiez le couple engine et model sans modifier les contraintes imposées. Seule cette demande est refusée.".to_owned()
+        } else if let Some((requested, ref available)) = tier_info
+            && !available.is_empty()
+        {
+            let list = available.join(", ");
+            format!(
+                "Aucune option active n’est classée en {requested} pour ces filtres ; classes disponibles pour ces candidats : {list} (voir le champ tier dans fleet.options). Pour la classe S, précisez tier=\"S\" avec tier_reason ; sinon ajustez la classe ou le moteur selon votre mandat. Les autres travaux autorisés suivent leur propre état."
+            )
         } else {
             format!(
                 "Consultez fleet.options : au moins une option active correspond aux autres contraintes, mais l’axe {axis} demandé exclut tous les candidats déclarés. Les autres travaux autorisés suivent leur propre état."
@@ -7877,16 +7935,33 @@ fn failure(code: &str) -> Value {
         let verification = format!(
             "Ce fait local décrit le catalogue, la politique de la machine coordinatrice et les contraintes à cet instant, avant toute sonde de cette tentative : des options actives correspondent aux autres filtres, mais aucune ne correspond à la valeur demandée sur l’axe {axis}. Il ne prouve ni refus du modèle par le fournisseur, ni problème d’abonnement, de compte ou d’installation, ni état actuel."
         );
-        let recovery = format!(
-            "Lisez bridget_capabilities puis fleet.options : l’axe {axis} seul a exclu les options actives. Vérifiez aussi les contraintes de la politique coordinatrice. Ne changez aucun axe imposé pour contourner le refus. Consultez detail.admission et suivez toute tâche connue ; une demande en attente ou d’issue inconnue ne permet aucun remplacement. Un rejeu strict exige not_recorded et la fin confirmée de tout appel concurrent."
-        );
+        let recovery = if let Some((requested, ref available)) = tier_info
+            && !available.is_empty()
+        {
+            let list = available.join(", ");
+            format!(
+                "Lisez bridget_capabilities puis fleet.options (champ tier) : l’axe tier={requested} seul a exclu les options actives, qui sont classées en {list}. Si votre mandat autorise une de ces classes (avec tier_reason pour S) ou un autre moteur, relancez sous une nouvelle request_id ; sinon demandez l’arbitrage de l’utilisateur. Ne changez aucun axe imposé pour contourner le refus. Consultez detail.admission et suivez toute tâche connue ; un rejeu strict exige not_recorded et la fin confirmée de tout appel concurrent."
+            )
+        } else {
+            format!(
+                "Lisez bridget_capabilities puis fleet.options : l’axe {axis} seul a exclu les options actives. Vérifiez aussi les contraintes de la politique coordinatrice. Ne changez aucun axe imposé pour contourner le refus. Consultez detail.admission et suivez toute tâche connue ; une demande en attente ou d’issue inconnue ne permet aucun remplacement. Un rejeu strict exige not_recorded et la fin confirmée de tout appel concurrent."
+            )
+        };
+        let mut detail = json!({"message":message,"stage":"catalogue_selection",
+            "cause":"no_active_declared_combination","blocking_axis":axis,
+            "axis_reason":"axis_value_not_declared","scope":"this_admission",
+            "verification":verification,
+            "recovery":recovery,
+            "human_action":"Si la combinaison autorisée manque, demandez au responsable Bridget de vérifier sa déclaration, son activation et sa qualification sur la machine prévue. Si une contrainte doit changer, demandez à l’utilisateur laquelle ; ne changez pas de compte, de modèle, de droits ou de machine automatiquement. Conservez request_id et tous les paramètres tant que le sort de la demande n’est pas établi."});
+        if let Some((requested, available)) = tier_info
+            && !available.is_empty()
+            && let Some(obj) = detail.as_object_mut()
+        {
+            obj.insert("requested_tier".into(), json!(requested));
+            obj.insert("available_tiers".into(), json!(available));
+        }
         return json!({"status":"refused","code":"routing_candidate_unavailable","message":message,
-            "detail":{"message":message,"stage":"catalogue_selection",
-                "cause":"no_active_declared_combination","blocking_axis":axis,
-                "axis_reason":"axis_value_not_declared","scope":"this_admission",
-                "verification":verification,
-                "recovery":recovery,
-                "human_action":"Si la combinaison autorisée manque, demandez au responsable Bridget de vérifier sa déclaration, son activation et sa qualification sur la machine prévue. Si une contrainte doit changer, demandez à l’utilisateur laquelle ; ne changez pas de compte, de modèle, de droits ou de machine automatiquement. Conservez request_id et tous les paramètres tant que le sort de la demande n’est pas établi."}});
+            "detail":detail});
     }
 
     if code == "routing_candidate_unavailable:catalogue_no_match" {
@@ -14562,14 +14637,45 @@ pub(super) fn catalogue_scope212(
         }
     }
     result["fleet"] = match declared {
-        Ok(catalogue) => json!({
-            "status":"declared",
-            "scope":"enabled_routes",
-            "eligibility":"not_checked",
-            "auth":"not_checked",
-            "observed_at":catalogue.observed_at,
-            "options":catalogue.options,
-        }),
+        Ok(catalogue) => {
+            let (settings, from_file, _) =
+                crate::instance_settings::settings_snapshot_nonblocking();
+            let all_models: Vec<String> = catalogue
+                .options
+                .iter()
+                .map(|opt| opt.model.clone())
+                .collect();
+            let options: Vec<Value> = catalogue
+                .options
+                .into_iter()
+                .map(|opt| {
+                    let tier = effective_routable_class_for_model(
+                        &settings,
+                        from_file,
+                        &opt.model,
+                        &all_models,
+                        None,
+                        catalogue.observed_at,
+                    )
+                    .map(|class| class.as_str());
+                    let mut val = serde_json::to_value(&opt).unwrap_or_else(|_| json!({}));
+                    if let Some(tier_str) = tier
+                        && let Some(obj) = val.as_object_mut()
+                    {
+                        obj.insert("tier".into(), json!(tier_str));
+                    }
+                    val
+                })
+                .collect();
+            json!({
+                "status":"declared",
+                "scope":"enabled_routes",
+                "eligibility":"not_checked",
+                "auth":"not_checked",
+                "observed_at":catalogue.observed_at,
+                "options":options,
+            })
+        }
         Err(code) => json!({
             "status":"unavailable",
             "code":match code.as_str() {
@@ -14635,6 +14741,31 @@ mod catalogue212_tests {
         assert_eq!(view["fleet"]["eligibility"], "not_checked");
         assert_eq!(view["fleet"]["auth"], "not_checked");
         assert!(view["fleet"]["options"][0].get("can_run").is_none());
+        assert!(
+            view["fleet"]["options"][0]
+                .get("tier")
+                .and_then(Value::as_str)
+                .is_some_and(|t| matches!(t, "S" | "A" | "B" | "C")),
+            "fleet.options doit exposer la classe active (tier) : {}",
+            view["fleet"]["options"][0]
+        );
+    }
+
+    #[test]
+    fn catalogue_axis_tier_refusal_reports_available_tiers() {
+        let refusal = failure("routing_candidate_unavailable:catalogue_axis_tier:A:available=S,C");
+        assert_eq!(refusal["status"], "refused");
+        assert_eq!(refusal["code"], "routing_candidate_unavailable");
+        assert_eq!(refusal["detail"]["blocking_axis"], "tier");
+        assert_eq!(refusal["detail"]["requested_tier"], "A");
+        assert_eq!(refusal["detail"]["available_tiers"], json!(["S", "C"]));
+        let msg = refusal["message"].as_str().unwrap();
+        assert!(msg.contains("S, C") && msg.contains("tier_reason"), "{msg}");
+        let recovery = refusal["detail"]["recovery"].as_str().unwrap();
+        assert!(
+            recovery.contains("tier=A") && recovery.contains("S, C"),
+            "{recovery}"
+        );
     }
 
     #[test]

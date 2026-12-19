@@ -3203,6 +3203,16 @@ fn technical_result(name: &str, code: &str, message: &str) -> Value {
         }
         return tool_result(payload);
     }
+    if name == "bridget_thread" && journal_read_timeout(code, message) {
+        let payload = json!({
+            "status": "error",
+            "code": code,
+            "message": text,
+            "reason": "read_timeout",
+            "recovery": "Le délai de lecture JSONL ne prouve pas l’échec de l’opération. Relisez le fil avec bridget_thread action=read ou action=history pour vérifier si le dépôt est déjà enregistré. Si vous devez rejouer un post, réutilisez strictement le même operation_id (idempotent, sans doublon). Les autres travaux peuvent continuer selon leur état."
+        });
+        return tool_result(payload);
+    }
     json!({
         "content": [{ "type": "text", "text": text }],
         "isError": true,

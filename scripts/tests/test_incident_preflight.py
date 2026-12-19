@@ -110,6 +110,29 @@ class IncidentPreflightTests(unittest.TestCase):
             )
             self.assertEqual(res["verdict"], "false_positive")
             self.assertEqual(res["reason"], "transient_reconnect_recovered")
+            res2 = preflight.evaluate_incident(
+                project="/Users/moi/Nextcloud/10.Scripts/73.parix",
+                code="t3_session_unavailable: binding_transport_unavailable",
+                action="bridget_thread",
+                summary="Coupure breve pendant deploiement puis acquittement OK",
+                build_id="ddefd2d7e58d",
+                recovered=True,
+                cache_path=Path(tmp) / "cache.json",
+                now=1_800_000_000,
+            )
+            self.assertEqual(res2["verdict"], "false_positive")
+            self.assertEqual(res2["reason"], "transient_reconnect_recovered")
+            res_unrec = preflight.evaluate_incident(
+                project="/Users/moi/Nextcloud/10.Scripts/73.parix",
+                code="t3_session_unavailable: binding_transport_unavailable",
+                action="bridget_thread",
+                summary="Coupure persistante",
+                build_id="ddefd2d7e58d",
+                recovered=False,
+                cache_path=Path(tmp) / "cache.json",
+                now=1_800_000_000,
+            )
+            self.assertEqual(res_unrec["verdict"], "send")
 
     def test_filters_async_view_conservation_closure_when_recovered(self):
         with tempfile.TemporaryDirectory() as tmp:

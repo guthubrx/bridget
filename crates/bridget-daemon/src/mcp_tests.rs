@@ -8192,3 +8192,20 @@ fn incident625_journal_sharing_and_full_read_timeout_are_not_retried() {
     );
     assert!(!result.to_string().contains("dest625"));
 }
+
+#[test]
+fn thread_jsonl_read_timeout_provides_idempotent_recovery_guidance() {
+    let response = technical_result(
+        "bridget_thread",
+        "daemon_unreachable",
+        "réponse daemon indisponible : délai de lecture JSONL dépassé",
+    );
+    assert_eq!(response["isError"], true);
+    let payload = &response["structuredContent"];
+    assert_eq!(payload["reason"], "read_timeout");
+    let recovery = payload["recovery"].as_str().unwrap();
+    assert!(
+        recovery.contains("bridget_thread") && recovery.contains("operation_id"),
+        "{recovery}"
+    );
+}
