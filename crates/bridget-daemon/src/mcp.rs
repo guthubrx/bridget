@@ -44,6 +44,9 @@ const PROJECT_UNKNOWN_NOTE: &str = "Avertissement seulement, pas un refus : Brid
 /// Message ordinaire vers son propre enfant en pleine mission : remis à la fin du tour.
 pub(crate) const QUEUED_UNTIL_TURN_END_MODE: &str = "queued_until_turn_end";
 const QUEUED_UNTIL_TURN_END_REASON: &str = "Votre enfant est en pleine mission : ce message ordinaire (intent=queue) ne sera lu qu'à la fin de son tour en cours, qui peut durer longtemps. S'il doit agir maintenant (arrêt, changement de cap), renvoyez-le avec intent=steer : Codex le lit aussitôt, Claude à la fin de l'outil en cours.";
+/// Message ordinaire vers un agent pair actuellement occupé (état busy) : mis en file jusqu'à fin de tour.
+pub(crate) const QUEUED_PEER_BUSY_MODE: &str = "queued_peer_busy";
+const QUEUED_PEER_BUSY_REASON: &str = "Le destinataire est en cours de tour (état busy) : ce message ordinaire est enregistré et mis en file d'attente jusqu'à la fin de son tour en cours. Il n'est pas perdu et sera remis automatiquement dès que le destinataire se libère ; ne le renvoyez pas en doublon.";
 /// Refus passagers juste après une mise à jour de Bridget (reconnexion des liens).
 const RECONNECTION_HINT: &str = "Si le motif commence par « refus provisoire », rejouez ce même envoi (même id et issued_at) dans 10 à 30 s : la clé reste ouverte. Sinon le refus est enregistré pour cette clé et un rejeu identique rend le même refus : vérifiez que l'agent est connecté ou occupé (bridget_who), puis faites un nouvel envoi sans id. Après une mise à jour de Bridget, les liens reviennent en quelques secondes à quelques minutes.";
 pub(crate) const STEER_IN_TURN_MODE: &str = "steer_in_turn_or_next_turn";
@@ -3046,6 +3049,9 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
             } else if delivery_mode.as_deref() == Some(QUEUED_UNTIL_TURN_END_MODE) {
                 result["delivery_mode"] = json!(QUEUED_UNTIL_TURN_END_MODE);
                 result["reason"] = json!(QUEUED_UNTIL_TURN_END_REASON);
+            } else if delivery_mode.as_deref() == Some(QUEUED_PEER_BUSY_MODE) {
+                result["delivery_mode"] = json!(QUEUED_PEER_BUSY_MODE);
+                result["reason"] = json!(QUEUED_PEER_BUSY_REASON);
             }
             result
         }
@@ -3092,6 +3098,10 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                     result["reason"] = json!(format!(
                         "{QUEUED_UNTIL_TURN_END_REASON} ; {REJEU_A_L_IDENTIQUE}"
                     ));
+                } else if delivery_mode.as_deref() == Some(QUEUED_PEER_BUSY_MODE) {
+                    result["delivery_mode"] = json!(QUEUED_PEER_BUSY_MODE);
+                    result["reason"] =
+                        json!(format!("{QUEUED_PEER_BUSY_REASON} ; {REJEU_A_L_IDENTIQUE}"));
                 }
                 result
             }
