@@ -76,7 +76,12 @@ pub(super) fn ingest(
     {
         // Keep only the closed mismatch diagnostic. An old definition must not
         // leave the reader waiting for an observation that cannot be accepted.
-        update.catalogue.state = CatalogueState::Unavailable;
+        // Conserve toutefois un SignInRequired déjà observé par la sonde worker
+        // afin que le routage automatique continue d'écarter une session absente
+        // tandis que la projection expose toujours `definition_changed`.
+        if update.catalogue.state != CatalogueState::SignInRequired {
+            update.catalogue.state = CatalogueState::Unavailable;
+        }
         update.catalogue.models.clear();
         update.catalogue.account_scope = None;
         if update.catalogue.cause != Some(CatalogueCause::StopUnconfirmed) {
@@ -204,21 +209,62 @@ pub(super) fn unannounced_models(
 }
 
 /// Connexions dont le catalogue frais rapporte explicitement une absence de
-/// session connectée (`status == "sign_in_required"`, soit `auth == "reported_absent"`).
+/// session connectée (`status == "sign_in_required"`, soit `auth == "reported_absent"`),
+/// y compris lorsqu'une observation fraîche `SignInRequired` d'un worker connecté
+/// serait masquée en projection par une dérive de définition (`definition_changed`).
 /// Sert au placement automatique flotte V2 pour éviter de sélectionner une
 /// connexion connue non connectée dès qu'un autre candidat admissible existe.
-/// O(C), une seule projection partageant toutes les gardes de fraîcheur.
+/// O(C), partage toutes les gardes de fraîcheur et d'activation.
 pub(super) fn sign_in_required_connections(
     st: &DaemonState,
     registry: &AgentRegistry,
 ) -> HashSet<String> {
-    project(st, registry)
+    use bridget_transport::protocol::{WorkerCapability, WorkerContactState};
+    let now = unix_timestamp();
+    let instant = Instant::now();
+    let mut result: HashSet<String> = project_at(st, registry, now, instant)
         .iter()
         .filter(|view| view["status"] == "sign_in_required")
         .filter_map(|view| view["connection_id"].as_str())
         .filter(|connection| !connection.is_empty())
         .map(str::to_owned)
-        .collect()
+        .collect();
+    if let Some(policy) = registry.routing_policy().filter(|p| p.enabled) {
+        for connection in &policy.connections {
+            if !connection.enabled
+                || result.contains(&connection.connection_id)
+                || registry
+                    .machines()
+                    .get(&connection.machine_id)
+                    .is_some_and(|m| !m.enabled)
+            {
+                continue;
+            }
+            let Some(worker) = st.remote_workers.get(&connection.machine_id) else {
+                continue;
+            };
+            if worker.contact != WorkerContactState::Connected
+                || instant.saturating_duration_since(worker.last_contact)
+                    >= Duration::from_secs(bridget_transport::protocol::WORKER_STALE_SECS as u64)
+                || !worker
+                    .capabilities
+                    .contains(&WorkerCapability::ProviderCatalogueV1)
+            {
+                continue;
+            }
+            let Some(cached) = worker.catalogues.get(&connection.connection_id) else {
+                continue;
+            };
+            let fresh = instant.saturating_duration_since(cached.received)
+                <= Duration::from_secs(CATALOGUE_TTL_SECS)
+                && now.saturating_sub(cached.value.observed_at) <= CATALOGUE_TTL_SECS as i64
+                && cached.value.observed_at <= now + 30;
+            if fresh && cached.value.state == CatalogueState::SignInRequired {
+                result.insert(connection.connection_id.clone());
+            }
+        }
+    }
+    result
 }
 
 /// Enregistre dans le cache catalogue du worker concerné qu'un tour natif vient
@@ -261,7 +307,14 @@ pub(super) fn note_oauth_session_expired(st: &mut DaemonState, task: &crate::del
     let now = unix_timestamp();
     let instant = Instant::now();
     for (connection_id, conn_agent_type) in matching {
+        let resolved_digest = registry
+            .resolved_definition(&conn_agent_type)
+            .ok()
+            .map(|def| def.digest);
         if let Some(cached) = worker.catalogues.get_mut(&connection_id) {
+            if let Some(digest) = resolved_digest {
+                cached.value.definition_digest = digest;
+            }
             cached.value.state = CatalogueState::SignInRequired;
             cached.value.account_scope = None;
             cached.value.models.clear();
@@ -274,7 +327,7 @@ pub(super) fn note_oauth_session_expired(st: &mut DaemonState, task: &crate::del
                 machine_id, connection_id, task.task_id
             );
         } else if worker.catalogues.len() < MAX_CATALOGUE_CONNECTIONS
-            && let Ok(def) = registry.resolved_definition(&conn_agent_type)
+            && let Some(digest) = resolved_digest
         {
             worker.catalogues.insert(
                 connection_id.clone(),
@@ -284,7 +337,7 @@ pub(super) fn note_oauth_session_expired(st: &mut DaemonState, task: &crate::del
                     received_at: now,
                     value: ProviderCatalogue {
                         connection_id: connection_id.clone(),
-                        definition_digest: def.digest,
+                        definition_digest: digest,
                         observed_at: now,
                         state: CatalogueState::SignInRequired,
                         account_scope: None,

@@ -2188,6 +2188,188 @@ fn oauth_session_expired_marks_connection_sign_in_required_without_blocking_late
 }
 
 #[test]
+fn oauth_session_expired_and_worker_sign_in_required_are_not_masked_by_definition_digest_drift() {
+    use super::super::native_provider_catalogue as catalogue;
+    use bridget_transport::protocol::{WorkerCapability, WorkerContactState, WorkerIdentity};
+    use bridget_transport::provider_catalogue::*;
+    let (shared, config, _rx, _reader, _request, _root) = super::tests::routing168_fixture(1);
+    {
+        let mut st = shared.lock().unwrap();
+        let path = st.registry.source().to_path_buf();
+        let mut raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["agents"]["claude-local-agent"] = json!({
+            "command": "/bin/sh",
+            "args": ["--model", "claude-sonnet-5-5"],
+            "protocol": "claude_stream_json",
+            "forbidden_env": [],
+            "capabilities": {
+                "execution_paths": ["claude_stream_json"],
+                "models": {"claude-sonnet-5-5": {"efforts": []}}
+            }
+        });
+        raw["routing_policy"]["connections"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "connection_id": "claude-local",
+                "machine_id": "local",
+                "engine": "claude",
+                "agent_type": "claude-local-agent",
+                "enabled": true
+            }));
+        raw["routing_policy"]["model_catalog"]["claude-local"] = json!([{
+            "model": "claude-sonnet-5-5",
+            "supported_efforts": [],
+            "default_effort": null,
+            "provenance": "declared",
+            "observed_at": null
+        }]);
+        std::fs::write(&path, raw.to_string()).unwrap();
+        st.registry = AgentRegistry::load_from_path_quiet(path).unwrap();
+        let master_digest = st
+            .registry
+            .resolved_definition("claude-local-agent")
+            .unwrap()
+            .digest;
+        let drifted_digest = "e".repeat(64);
+        assert_ne!(master_digest, drifted_digest);
+        let now = unix_timestamp();
+        let mut catalogues = HashMap::new();
+        catalogues.insert(
+            "claude-local".into(),
+            catalogue::CachedCatalogue {
+                sequence: 4,
+                received: Instant::now(),
+                received_at: now,
+                value: ProviderCatalogue {
+                    connection_id: "claude-local".into(),
+                    definition_digest: drifted_digest.clone(),
+                    observed_at: now,
+                    state: CatalogueState::Observed,
+                    account_scope: Some("c".repeat(32)),
+                    models: Vec::new(),
+                    cause: None,
+                },
+            },
+        );
+        let identity = WorkerIdentity {
+            machine_id: "local".into(),
+            worker_id: "worker-claude".into(),
+            provisioning_revision: 1,
+        };
+        st.remote_workers.insert(
+            "local".into(),
+            RemoteWorkerConnection {
+                identity: identity.clone(),
+                conn_id: "worker-claude".into(),
+                epoch: "epoch".into(),
+                capabilities: vec![WorkerCapability::ProviderCatalogueV1],
+                catalogues,
+                catalogue_refresh_id: "epoch".into(),
+                catalogue_refresh_at: None,
+                contact: WorkerContactState::Connected,
+                last_contact: Instant::now(),
+                last_contact_at: now,
+            },
+        );
+        let before = catalogue::project(&st, &st.registry);
+        assert_eq!(before[0]["status"], "definition_changed");
+
+        let (_, _, mut task, _) = super::tests::remote162_capture_fixture();
+        task.remote_placement = None;
+        task.request = NativeDelegationRequest::Delegate {
+            request_id: "req-oauth-drift".into(),
+            agent_type: "claude-local-agent".into(),
+            model: "claude-sonnet-5-5".into(),
+            effort: None,
+            task: "test".into(),
+            cwd: "/tmp".into(),
+            brief: None,
+            posture: None,
+            workspace: None,
+            machine_id: Some("local".into()),
+            reply_timeout: None,
+            keep_alive_secs: None,
+            fallback: Vec::new(),
+            resume_on_limit: None,
+            child_requests: None,
+            project_id: None,
+            quota_fallback_authorized: None,
+        };
+        catalogue::note_oauth_session_expired(&mut st, &task);
+        let after_mark = catalogue::project(&st, &st.registry);
+        assert_eq!(after_mark[0]["status"], "sign_in_required");
+        assert!(
+            catalogue::sign_in_required_connections(&st, &st.registry).contains("claude-local")
+        );
+
+        // Coup d'après : même si le worker renvoie ensuite SignInRequired avec
+        // un ancien definition_digest, le routage continue d'écarter la connexion
+        // tandis que la projection conserve l'alerte definition_changed.
+        let rejection = catalogue::ingest(
+            &mut st,
+            "worker-claude",
+            WorkerCatalogueUpdate {
+                version: 1,
+                worker: identity.clone(),
+                connection_epoch: "epoch".into(),
+                sequence: 5,
+                refresh_id: "epoch".into(),
+                catalogue: ProviderCatalogue {
+                    connection_id: "claude-local".into(),
+                    definition_digest: drifted_digest,
+                    observed_at: unix_timestamp(),
+                    state: CatalogueState::SignInRequired,
+                    account_scope: None,
+                    models: Vec::new(),
+                    cause: None,
+                },
+            },
+        );
+        assert!(rejection.is_none(), "{rejection:?}");
+        let drifted_view = catalogue::project(&st, &st.registry);
+        assert_eq!(drifted_view[0]["status"], "definition_changed");
+        assert!(
+            catalogue::sign_in_required_connections(&st, &st.registry).contains("claude-local"),
+            "une sonde worker fraiche SignInRequired doit rester ecartee malgre definition_changed"
+        );
+
+        // Après reconnexion confirmée par le worker, la connexion redevient admissible.
+        let recovery = catalogue::ingest(
+            &mut st,
+            "worker-claude",
+            WorkerCatalogueUpdate {
+                version: 1,
+                worker: identity,
+                connection_epoch: "epoch".into(),
+                sequence: 6,
+                refresh_id: "epoch".into(),
+                catalogue: ProviderCatalogue {
+                    connection_id: "claude-local".into(),
+                    definition_digest: master_digest,
+                    observed_at: unix_timestamp(),
+                    state: CatalogueState::Observed,
+                    account_scope: Some("d".repeat(32)),
+                    models: vec![CatalogueModel {
+                        service_tiers_unavailable: false,
+                        model: "claude-sonnet-5-5".into(),
+                        supported_efforts: Vec::new(),
+                        default_effort: None,
+                        service_tiers: Vec::new(),
+                        default_service_tier: None,
+                    }],
+                    cause: None,
+                },
+            },
+        );
+        assert!(recovery.is_none(), "{recovery:?}");
+        assert!(catalogue::sign_in_required_connections(&st, &st.registry).is_empty());
+    }
+    super::tests::cleanup(&config);
+}
+
+#[test]
 fn capabilities_and_oauth_recovery_document_local_pre_launch_fallback_scope() {
     let cap = catalogue_projection177(Vec::new(), false, false, None, None, None);
     assert_eq!(cap["features"]["fallback"], true);
