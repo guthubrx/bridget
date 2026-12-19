@@ -7749,9 +7749,37 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
     assert!(
         // Garde-fou interne (la contrainte Antigravity constatée est par outil) ;
         // 7 000 depuis l'ajout de bridget_ledger (11/12), relecture des échanges ;
-        // 7 500 depuis l'ajout de bridget_wake (13/12), surveillance watch à 0 jeton.
-        total_bytes <= 7_500,
+        // 7 500 depuis l'ajout de bridget_wake (13/12), surveillance watch à 0 jeton ;
+        // 8 000 depuis l'ajout de bridget_thread (19/12), lecture/ack/dépôt fils partagés.
+        total_bytes <= 8_000,
         "budget compact depasse ({total_bytes} octets)"
+    );
+    let thread_tool = compact
+        .iter()
+        .find(|t| t["name"] == "bridget_thread")
+        .expect("bridget_thread present en mode compact");
+    for field in [
+        "action",
+        "thread_id",
+        "operation_id",
+        "body",
+        "kind",
+        "notify",
+        "receipt",
+        "cross_project_reason",
+        "limit",
+        "from_seq",
+    ] {
+        assert!(
+            thread_tool["inputSchema"]["properties"]
+                .get(field)
+                .is_some(),
+            "champ bridget_thread manquant: {field}"
+        );
+    }
+    assert_eq!(
+        thread_tool["inputSchema"]["properties"]["notify"],
+        json!({"type": "array", "items": {"type": "string"}})
     );
     let auto = compact
         .iter()
