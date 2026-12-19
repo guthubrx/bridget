@@ -155,6 +155,105 @@ fn default_model_catalog_for_engine(engine: &str) -> Value {
     }])
 }
 
+fn default_machine_policy(existing: Option<&serde_json::Map<String, Value>>) -> Value {
+    if let Some(template) = existing.and_then(|map| {
+        map.values()
+            .find(|v| v.is_object() && v.get("enabled").and_then(Value::as_bool) == Some(true))
+            .or_else(|| map.values().find(|v| v.is_object()))
+    }) {
+        let mut policy = template.clone();
+        if let Some(obj) = policy.as_object_mut() {
+            obj.insert("enabled".into(), json!(true));
+            obj.insert(
+                "automatic_axes".into(),
+                json!({
+                    "connection": true,
+                    "effort": true,
+                    "engine": true,
+                    "machine": true,
+                    "model": true
+                }),
+            );
+            obj.insert(
+                "fixed_values".into(),
+                json!({
+                    "connection_id": null,
+                    "effort": null,
+                    "engine": null,
+                    "machine_id": null,
+                    "model": null
+                }),
+            );
+            if let Some(tel) = obj.get_mut("telemetry").and_then(Value::as_object_mut) {
+                tel.insert("enabled".into(), json!(true));
+            }
+        }
+        return policy;
+    }
+    json!({
+        "enabled": true,
+        "automatic_axes": {
+            "connection": true,
+            "effort": true,
+            "engine": true,
+            "machine": true,
+            "model": true
+        },
+        "fixed_values": {
+            "connection_id": null,
+            "effort": null,
+            "engine": null,
+            "machine_id": null,
+            "model": null
+        },
+        "decision_timeout_ms": 10000,
+        "service_timeout_ms": 2000,
+        "compilation_capacity": null,
+        "decision_service": {
+            "accessible": false,
+            "enabled": false,
+            "service_id": "laya"
+        },
+        "lightweight_decision": {
+            "accessible": false,
+            "connection_id": "claude-cartae",
+            "effort": null,
+            "enabled": false,
+            "engine": "claude",
+            "model": "claude-haiku-5-5"
+        },
+        "telemetry": {
+            "cpu_saturation_percent": 90,
+            "enabled": true,
+            "max_age_secs": 30,
+            "memory_available_min_percent": 10,
+            "normalized_load_saturation_percent": 100
+        }
+    })
+}
+
+pub(crate) fn parse_git_version_ready(raw: &str) -> (Option<String>, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, false);
+    }
+    let version = trimmed
+        .strip_prefix("git version ")
+        .unwrap_or(trimmed)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    if version.is_empty() {
+        return (None, false);
+    }
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
+    let ready = matches!((major, minor), (Some(maj), Some(min)) if (maj, min) >= (2, 44));
+    (Some(version), ready)
+}
+
 fn default_agent_template(engine: &str, remote_os: VaultOs) -> Value {
     match engine {
         "claude" => json!({
@@ -315,6 +414,14 @@ pub(crate) fn plan_registry_addition(
                 agents_map.insert(agent_type.clone(), def);
             }
             added_agent_defs.push(agent_type.clone());
+        } else if let Some(agents_map) = next["agents"].as_object_mut()
+            && !agents_map.contains_key(&agent_type)
+        {
+            agents_map.insert(
+                agent_type.clone(),
+                default_agent_template(engine, input.remote_os),
+            );
+            added_agent_defs.push(agent_type.clone());
         }
         allowed_agent_types.push(agent_type.clone());
 
@@ -377,13 +484,30 @@ pub(crate) fn plan_registry_addition(
         }
     }
 
-    if !added_connections.is_empty()
-        && let Some(policy) = next
-            .get_mut("routing_policy")
-            .and_then(Value::as_object_mut)
-        && let Some(rev) = policy.get("revision").and_then(Value::as_u64)
+    let mut machine_policy_added = false;
+    if let Some(policy) = next
+        .get_mut("routing_policy")
+        .and_then(Value::as_object_mut)
     {
-        policy.insert("revision".into(), json!(rev + 1));
+        let existing_policies = policy
+            .get("machine_policies")
+            .and_then(Value::as_object)
+            .cloned();
+        let default_mp = default_machine_policy(existing_policies.as_ref());
+        let mp_entry = policy
+            .entry("machine_policies")
+            .or_insert_with(|| json!({}));
+        if let Some(mp_map) = mp_entry.as_object_mut()
+            && !mp_map.contains_key(machine)
+        {
+            mp_map.insert(machine.to_owned(), default_mp);
+            machine_policy_added = true;
+        }
+        if (!added_connections.is_empty() || machine_policy_added)
+            && let Some(rev) = policy.get("revision").and_then(Value::as_u64)
+        {
+            policy.insert("revision".into(), json!(rev + 1));
+        }
     }
 
     let mut machine_obj = json!({
@@ -421,6 +545,7 @@ pub(crate) fn plan_registry_addition(
         "allowed_agent_types": allowed_agent_types,
         "agent_types_added": added_agent_defs,
         "connections_added": added_connections,
+        "machine_policy_added": machine_policy_added,
         "vault_paths": if input.mode == DeploymentMode::EphemeralThirdParty {
             json!({
                 "cipher": vault_record.cipher_path,
@@ -611,6 +736,12 @@ HAS_AGENT=$(command -v agent >/dev/null 2>&1 && echo 1 || echo 0)
 HAS_BRIDGET=$(command -v bridget >/dev/null 2>&1 || [ -x "$HOME_DIR/.local/bin/bridget" ] && echo 1 || echo 0)
 HAS_GOCRYPTFS=$(command -v gocryptfs >/dev/null 2>&1 || [ -x "$HOME_DIR/.local/bin/gocryptfs" ] && echo 1 || echo 0)
 HAS_HDIUTIL=$(command -v hdiutil >/dev/null 2>&1 && echo 1 || echo 0)
+GIT_VER=""
+if [ -x "$HOME_DIR/.local/lib/bridget-tools/git-current/bin/git" ]; then
+  GIT_VER=$("$HOME_DIR/.local/lib/bridget-tools/git-current/bin/git" --version 2>/dev/null || true)
+elif command -v git >/dev/null 2>&1; then
+  GIT_VER=$(git --version 2>/dev/null || true)
+fi
 HAS_SUDO_NOPASS=$(sudo -n true >/dev/null 2>&1 && echo 1 || echo 0)
 EXISTING_CLAUDE=$([ -d "$HOME_DIR/.claude" ] && echo 1 || echo 0)
 EXISTING_CODEX=$([ -d "$HOME_DIR/.codex" ] && echo 1 || echo 0)
@@ -619,10 +750,10 @@ SHM_FREE_MB=0
 if [ -d /dev/shm ]; then SHM_FREE_MB=$(df -Pm /dev/shm 2>/dev/null | awk 'NR==2{print $4}'); fi
 DISK_FREE_MB=$(df -Pm "$HOME_DIR" 2>/dev/null | awk 'NR==2{print $4}')
 OTHER_USERS=$(who 2>/dev/null | awk '{print $1}' | sort -u | wc -l | tr -d ' ')
-printf 'OS=%s\nARCH=%s\nHOST=%s\nUSER=%s\nHOME=%s\nHAS_CLAUDE=%s\nHAS_CODEX=%s\nHAS_AGY=%s\nHAS_AGENT=%s\nHAS_BRIDGET=%s\nHAS_GOCRYPTFS=%s\nHAS_HDIUTIL=%s\nHAS_SUDO_NOPASS=%s\nEXISTING_CLAUDE=%s\nEXISTING_CODEX=%s\nEXISTING_BRIDGET=%s\nSHM_FREE_MB=%s\nDISK_FREE_MB=%s\nOTHER_USERS=%s\n' \
+printf 'OS=%s\nARCH=%s\nHOST=%s\nUSER=%s\nHOME=%s\nHAS_CLAUDE=%s\nHAS_CODEX=%s\nHAS_AGY=%s\nHAS_AGENT=%s\nHAS_BRIDGET=%s\nHAS_GOCRYPTFS=%s\nHAS_HDIUTIL=%s\nGIT_VER=%s\nHAS_SUDO_NOPASS=%s\nEXISTING_CLAUDE=%s\nEXISTING_CODEX=%s\nEXISTING_BRIDGET=%s\nSHM_FREE_MB=%s\nDISK_FREE_MB=%s\nOTHER_USERS=%s\n' \
   "$OS" "$ARCH" "$HOST" "$USER_NAME" "$HOME_DIR" \
   "$HAS_CLAUDE" "$HAS_CODEX" "$HAS_AGY" "$HAS_AGENT" "$HAS_BRIDGET" \
-  "$HAS_GOCRYPTFS" "$HAS_HDIUTIL" "$HAS_SUDO_NOPASS" \
+  "$HAS_GOCRYPTFS" "$HAS_HDIUTIL" "$GIT_VER" "$HAS_SUDO_NOPASS" \
   "$EXISTING_CLAUDE" "$EXISTING_CODEX" "$EXISTING_BRIDGET" \
   "${SHM_FREE_MB:-0}" "${DISK_FREE_MB:-0}" "${OTHER_USERS:-0}"
 "#;
@@ -700,7 +831,16 @@ printf 'OS=%s\nARCH=%s\nHOST=%s\nUSER=%s\nHOME=%s\nHAS_CLAUDE=%s\nHAS_CODEX=%s\n
         DeploymentMode::Dedicated
     };
 
+    let (git_version, git_ready) =
+        parse_git_version_ready(kv.get("GIT_VER").map(String::as_str).unwrap_or(""));
+
     let mut warnings = Vec::new();
+    if !git_ready {
+        let detected = git_version.as_deref().unwrap_or("absent");
+        warnings.push(format!(
+            "Git 2.44 ou plus est requis pour les missions distantes Bridget (detecte : {detected}). Installer git >= 2.44 dans ~/.local/lib/bridget-tools/git-current/bin ou mettre a jour le paquet git."
+        ));
+    }
     if existing_claude || existing_codex {
         warnings.push(
             "Des profils Claude/Codex existent déjà sur ce compte distant : la protection par coffre chiffré (et/ou un compte Unix dédié) évite toute interférence avec ces profils.".to_owned(),
@@ -742,6 +882,8 @@ printf 'OS=%s\nARCH=%s\nHOST=%s\nUSER=%s\nHOME=%s\nHAS_CLAUDE=%s\nHAS_CODEX=%s\n
         "remote_home": remote_home,
         "detected_engines": detected_engines,
         "has_bridget": flag("HAS_BRIDGET"),
+        "git_version": git_version,
+        "git_ready": git_ready,
         "has_sudo_nopass": has_sudo_nopass,
         "can_create_dedicated_user": can_create_dedicated_user,
         "vault_tool_ready": vault_ready,
@@ -1255,7 +1397,7 @@ Description=Bridget worker {machine_id}
 After=network-online.target
 
 [Service]
-Environment="PATH=$HOME_DIR/.local/bin:$HOME_DIR/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="PATH=$HOME_DIR/.local/lib/bridget-tools/git-current/bin:$HOME_DIR/.local/bin:$HOME_DIR/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Type=simple
 WorkingDirectory=$HOME_DIR
 ExecStart=$HOME_DIR/.local/bin/bridget worker --machine-id {machine_id} --worker-id worker-{machine_id} --provisioning-revision 1 --credential-file $HOME_DIR/.config/bridget/worker-{machine_id}.credential --state-root $HOME_DIR/.local/share/bridget-worker/{machine_id} --registry-file $HOME_DIR/.config/bridget/worker-{machine_id}-agents.json --master-socket $HOME_DIR/.cache/bridget-core/bridget.sock
@@ -1319,6 +1461,75 @@ systemctl --user is-active "bridget-worker-"{m_q}".service" || true
     }))
 }
 
+/// Construit le registre minimal d'un worker depuis le registre maitre, en
+/// incluant sa tranche de `routing_policy` (`connections`, `model_catalog`,
+/// `machine_policies`) pour que `candidate_probe` aboutisse immediatement.
+pub(crate) fn build_worker_registry(reg: &Value, machine: &str) -> Result<Value, String> {
+    let Some(m_entry) = reg["machines"].get(machine) else {
+        return Err(format!(
+            "machine_not_in_federation : « {machine} » n'est pas dans agents.json."
+        ));
+    };
+    let allowed: Vec<String> = m_entry["allowed_agent_types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let mut sub_agents = serde_json::Map::new();
+    if let Some(all_agents) = reg["agents"].as_object() {
+        for name in &allowed {
+            if let Some(def) = all_agents.get(name) {
+                sub_agents.insert(name.clone(), def.clone());
+            }
+        }
+    }
+    let mut worker_registry = json!({
+        "agents": sub_agents,
+        "machines": {
+            machine: m_entry.clone()
+        }
+    });
+    if let Some(policy) = reg.get("routing_policy").and_then(Value::as_object) {
+        let mut machine_conns = Vec::new();
+        let mut conn_ids = BTreeSet::new();
+        if let Some(conns) = policy.get("connections").and_then(Value::as_array) {
+            for conn in conns {
+                if conn.get("machine_id").and_then(Value::as_str) == Some(machine) {
+                    if let Some(cid) = conn.get("connection_id").and_then(Value::as_str) {
+                        conn_ids.insert(cid.to_owned());
+                    }
+                    machine_conns.push(conn.clone());
+                }
+            }
+        }
+        let mut machine_catalog = serde_json::Map::new();
+        if let Some(catalog) = policy.get("model_catalog").and_then(Value::as_object) {
+            for cid in &conn_ids {
+                if let Some(models) = catalog.get(cid) {
+                    machine_catalog.insert(cid.clone(), models.clone());
+                }
+            }
+        }
+        let existing_policies = policy.get("machine_policies").and_then(Value::as_object);
+        let machine_policy = existing_policies
+            .and_then(|mp| mp.get(machine))
+            .cloned()
+            .unwrap_or_else(|| default_machine_policy(existing_policies));
+        let mut mp_map = serde_json::Map::new();
+        mp_map.insert(machine.to_owned(), machine_policy);
+        worker_registry["routing_policy"] = json!({
+            "version": policy.get("version").cloned().unwrap_or_else(|| json!(2)),
+            "revision": policy.get("revision").cloned().unwrap_or_else(|| json!(1)),
+            "enabled": policy.get("enabled").cloned().unwrap_or(Value::Bool(true)),
+            "connections": machine_conns,
+            "model_catalog": machine_catalog,
+            "machine_policies": mp_map,
+        });
+    }
+    Ok(worker_registry)
+}
+
 /// CLI maître : `bridget fleet worker-bundle <machine> [--json]`, retourne le secret
 /// worker et le registre minimal extrait de `agents.json` pour installation par la console.
 pub(crate) fn run_worker_bundle_cli(args: &[String]) -> Result<Value, String> {
@@ -1346,26 +1557,7 @@ pub(crate) fn run_worker_bundle_cli(args: &[String]) -> Result<Value, String> {
         ));
     };
     let (secret, fp, _) = ensure_master_worker_credential(&namespace_root, &machine)?;
-    let allowed: Vec<String> = m_entry["allowed_agent_types"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
-    let mut sub_agents = serde_json::Map::new();
-    if let Some(all_agents) = reg["agents"].as_object() {
-        for name in &allowed {
-            if let Some(def) = all_agents.get(name) {
-                sub_agents.insert(name.clone(), def.clone());
-            }
-        }
-    }
-    let worker_registry = json!({
-        "agents": sub_agents,
-        "machines": {
-            machine.clone(): m_entry.clone()
-        }
-    });
+    let worker_registry = build_worker_registry(&reg, &machine)?;
     let vault_rec = load_vault_record(&namespace_root, &machine).ok().flatten();
     Ok(json!({
         "machine_id": machine,
@@ -1611,5 +1803,74 @@ mod tests {
             .find(|p| p["hostname"] == "bridget-cartae")
             .unwrap();
         assert_eq!(cartae["is_self_owner"], true);
+    }
+
+    #[test]
+    fn fleet_add_populates_machine_policy_and_worker_bundle_routing_policy() {
+        let dir = std::env::temp_dir().join(format!("bridget-fadd-rp-{}", uuid::Uuid::new_v4()));
+        crate::environment::ensure_private_directory(&dir).unwrap();
+        let reg_path = dir.join("agents.json");
+        let base = sample_registry();
+        let input = AddMachinePlanInput {
+            machine_id: "berges".into(),
+            display_name: Some("Berges".into()),
+            ssh_host: "berges".into(),
+            ssh_hostname: Some("100.72.245.86".into()),
+            ssh_port: Some(22),
+            mode: DeploymentMode::Dedicated,
+            dedicated_unix_user: None,
+            remote_os: VaultOs::Linux,
+            remote_user: "moi".into(),
+            remote_home: "/home/moi".into(),
+            engines: vec!["codex".into(), "claude".into(), "antigravity".into()],
+            worker_id: None,
+            credential_fingerprint: None,
+        };
+        let (next, summary, _) = plan_registry_addition(&base, &input).unwrap();
+        assert_eq!(summary["machine_policy_added"], true);
+        assert_eq!(
+            next["routing_policy"]["machine_policies"]["berges"]["enabled"],
+            true
+        );
+        assert!(next["agents"].get("antigravity").is_some());
+
+        let worker_reg = build_worker_registry(&next, "berges").unwrap();
+        let worker_text = serde_json::to_string_pretty(&worker_reg).unwrap();
+        let parsed = crate::registry::AgentRegistry::from_json(&worker_text, &reg_path)
+            .expect("le registre worker genere doit etre valide et complet");
+        let rp = parsed
+            .routing_policy()
+            .expect("routing_policy doit etre present dans worker-bundle");
+        assert!(rp.enabled);
+        assert!(
+            rp.machine_policies
+                .get("berges")
+                .is_some_and(|mp| mp.enabled),
+            "machine_policies[berges] doit etre actif dans le worker-bundle"
+        );
+        assert!(
+            parsed
+                .routing_candidates()
+                .is_some_and(|cands| cands.len() >= 3),
+            "les candidats routables de berges doivent etre presents"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_git_version_parser_enforces_2_44_minimum() {
+        assert_eq!(
+            parse_git_version_ready("git version 2.56.0"),
+            (Some("2.56.0".into()), true)
+        );
+        assert_eq!(
+            parse_git_version_ready("git version 2.44.0"),
+            (Some("2.44.0".into()), true)
+        );
+        assert_eq!(
+            parse_git_version_ready("git version 2.43.0"),
+            (Some("2.43.0".into()), false)
+        );
+        assert_eq!(parse_git_version_ready(""), (None, false));
     }
 }
