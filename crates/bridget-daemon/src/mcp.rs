@@ -3058,7 +3058,16 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
         IdempotencyIssue::Rejected {
             category, reason, ..
         } => {
-            json!({ "status": public_refusal_category(&category), "id": id, "issued_at": issued_at, "reason": reason })
+            let mut result = json!({
+                "status": public_refusal_category(&category),
+                "id": id,
+                "issued_at": issued_at,
+                "reason": reason
+            });
+            if category == "expired_before_start" {
+                result["effect"] = json!("not_delivered");
+            }
+            result
         }
         // Le daemon répond AVANT l'accusé du destinataire : sur un premier envoi
         // nominal, l'issue est donc toujours `OutcomeUnknown`. Un `delivery_id`
