@@ -1220,6 +1220,16 @@ pub(super) fn on_delivery_rejected(
         }
         if reason.contains("échéance") || reason.contains("timeout ACP") {
             st.delegation_store.wait_epoch().bump();
+            if reason.contains("avant démarrage")
+                && reason.contains("ne l'a pas injectée")
+                && let Some(recipient_instance_id) = st.conn_instances.get(conn_id).cloned()
+            {
+                let _ = st.idempotency.settle_delivery_expired_before_start(
+                    &recipient_instance_id,
+                    &id,
+                    "échéance dépassée avant démarrage : remise non injectée par le pont ; la même clé reste close, utiliser une nouvelle clé si une suite est décidée",
+                );
+            }
         }
         let writer = st
             .router
