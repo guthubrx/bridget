@@ -63,6 +63,7 @@ FACTS = (
     "cross_project_authorized",
     "refused_without_delivery",
     "corrected_send_confirmed",
+    "commit_missing_locally",
 )
 PRIVATE = re.compile(
     r"(?i)(?:https?://|/Users/|/home/|[\w.+-]+@[\w.-]+\.|bearer\s|sk-|gh[pousr]_|glpat-|rdm_|private key|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{32})"
