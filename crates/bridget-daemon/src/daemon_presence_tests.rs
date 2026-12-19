@@ -26110,6 +26110,72 @@ fn message_ordinaire_vers_enfant_en_mission_annonce_la_remise_en_fin_de_tour() {
 }
 
 #[test]
+fn message_ordinaire_vers_pair_busy_annonce_la_mise_en_file() {
+    let label = "queue-peer-busy";
+    let (mut st, config) = state_with_registered_agent(label);
+    let (writer, _reader) = control_socket(label);
+    st.connections.insert("conn-1".into(), writer);
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "peer-client",
+        "012_scope_queue_peer_busy",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    let message = idempotent_message("rappel pair vers fil occupe");
+    {
+        let mut st = shared.lock().unwrap();
+        let inst = st.conn_instances["conn-1"].clone();
+        st.presences.get_mut(&inst).unwrap().state = "busy".into();
+    }
+    let response = handle_wrapper_message(
+        "peer-client",
+        WrapperToDaemon::SendIdempotent {
+            message,
+            message_id: "queue-peer-busy-1".into(),
+            issued_at: unix_now_secs(),
+        },
+        &shared,
+    )
+    .unwrap();
+    let DaemonToWrapper::IdempotencyResult {
+        issue:
+            IdempotencyIssue::OutcomeUnknown {
+                delivery_id,
+                delivery_mode,
+                ..
+            },
+        ..
+    } = response
+    else {
+        panic!("remise en vol attendue : {response:?}")
+    };
+    assert_eq!(
+        delivery_mode.as_deref(),
+        Some(crate::mcp::QUEUED_PEER_BUSY_MODE)
+    );
+    let rendered = crate::mcp::send_issue_result(
+        "queue-peer-busy-1",
+        1_797_697_600,
+        IdempotencyIssue::OutcomeUnknown {
+            expires_at: 1_797_700_000,
+            delivery_id,
+            delivery_mode,
+        },
+    );
+    assert_eq!(rendered["status"], "in_flight");
+    assert_eq!(rendered["delivery_mode"], crate::mcp::QUEUED_PEER_BUSY_MODE);
+    assert!(
+        rendered["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("en cours de tour")),
+        "motif attendu sur envoi vers pair busy : {rendered}"
+    );
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
 fn enfant_natif_sans_projet_atteste_prend_le_projet_de_son_parent() {
     // inc-20261211-c83311dc : enfant dans un worktree préparé, project=null.
     let label = "projet-enfant";

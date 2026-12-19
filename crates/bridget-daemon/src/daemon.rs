@@ -14156,6 +14156,17 @@ fn handle_idempotent_send_with_result_authority(
                 }))
         .then(|| crate::mcp::QUEUED_UNTIL_TURN_END_MODE.to_string())
     });
+    // Message ordinaire vers un agent pair actuellement occupé (état busy) :
+    // le pont T3 retient la remise jusqu'à la fin du tour actif. L'annoncer
+    // dès le retour de bridget_send évite toute confusion avec une panne.
+    let steer_delivery_mode = steer_delivery_mode.or_else(|| {
+        (message.intent.is_none()
+            && st
+                .presences
+                .get(&recipient_instance_id)
+                .is_some_and(|p| p.state == "busy"))
+        .then(|| crate::mcp::QUEUED_PEER_BUSY_MODE.to_string())
+    });
     // O(log N): messages mobiles retenus avant le porteur, même pour T3.
     let mobile_hold = scoped_mobile_human && message.intent.is_none()
         && st.presences.get(&recipient_instance_id).is_some_and(|p| p.turn_attest
