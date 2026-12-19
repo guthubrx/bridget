@@ -3394,6 +3394,24 @@ const COMPACT_MCP_TOOLS: &[&str] = &[
     "bridget_read_artifact",
     "bridget_ledger",
     "bridget_wake",
+    "bridget_thread",
+];
+
+// Champs compacts des fils partagés (10 sur 17, budget ACP <= 500 octets et <= 12
+// champs) : les autres champs (title, members, ack_receipt, reply_to_seq,
+// supersedes_seq, to_seq, after_thread_id) restent acceptés côté serveur et
+// documentés dans le schéma complet et skills/bridget/SKILL.md.
+const COMPACT_THREAD_FIELDS: &[&str] = &[
+    "action",
+    "thread_id",
+    "operation_id",
+    "body",
+    "kind",
+    "notify",
+    "receipt",
+    "cross_project_reason",
+    "limit",
+    "from_seq",
 ];
 
 // Champs compacts des réveils (la surveillance watch est le parcours recommandé ;
@@ -3501,6 +3519,9 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
         "bridget_wake" => {
             "Réveil schedule|list|update|cancel ; watch à 0 jeton.".to_owned()
         }
+        "bridget_thread" => {
+            "Fil partagé (read|ack|post|history|list|show|create|close).".to_owned()
+        }
         "bridget_task_wait" => {
             "Attendre la fin d'une ou plusieurs tâches natives (task_ids), sans polling ni annulation sur timeout."
                 .to_owned()
@@ -3545,11 +3566,19 @@ fn compact_property_schema(schema: &Value) -> Value {
             .or_else(|| schema.get("anyOf"))
             .and_then(Value::as_array)
         && !variants.is_empty()
-        && variants
+    {
+        if variants
             .iter()
             .all(|v| v.get("type") == Some(&json!("object")))
-    {
-        return json!({ "type": "object" });
+        {
+            return json!({ "type": "object" });
+        }
+        if let Some(array_variant) = variants
+            .iter()
+            .find(|v| v.get("type") == Some(&json!("array")))
+        {
+            return compact_property_schema(array_variant);
+        }
     }
     let ty = schema
         .get("type")
@@ -3638,6 +3667,12 @@ pub(crate) fn compact_discovery_tools(catalogue: Vec<Value>) -> Vec<Value> {
                     }
                 } else if name == "bridget_ledger" {
                     for &field in COMPACT_LEDGER_FIELDS {
+                        if let Some(val) = src_props.get(field) {
+                            insert_prop(&mut props, field, val);
+                        }
+                    }
+                } else if name == "bridget_thread" {
+                    for &field in COMPACT_THREAD_FIELDS {
                         if let Some(val) = src_props.get(field) {
                             insert_prop(&mut props, field, val);
                         }

@@ -66,14 +66,22 @@ class RulesTests(unittest.TestCase):
     def test_cross_project_refusal_requires_distinct_confirmed_send(self):
         code = "cross_project_reason_required"
         facts = ("cross_project_authorized", "refused_without_delivery", "corrected_send_confirmed")
-        result = evaluate(code, "bridget_send", facts=facts)
-        self.assertEqual(result["verdict"], "expected")
-        self.assertIn("cross_project_reason", result["next_action"])
-        self.assertIn("nouvelle clé", result["next_action"])
-        self.assertIn("sans renvoyer", result["next_action"])
-        for evidence in (facts[:2], (*facts, "strict_replay_confirmed")):
-            result = evaluate(code, "bridget_send", facts=evidence, recovered=True)
-            self.assertEqual(result["verdict"], "send")
+        for action in ("bridget_send", "bridget_thread"):
+            with self.subTest(action=action):
+                result = evaluate(code, action, facts=facts)
+                self.assertEqual(result["verdict"], "expected")
+                self.assertIn("cross_project_reason", result["next_action"])
+                self.assertIn("nouvelle clé", result["next_action"])
+                self.assertIn("sans renvoyer", result["next_action"])
+                for missing in facts:
+                    partial = tuple(f for f in facts if f != missing)
+                    self.assertEqual(evaluate(code, action, facts=partial, recovered=True)["verdict"], "send")
+                for override in (dict(blocking=True), dict(unexpected=True)):
+                    self.assertEqual(evaluate(code, action, facts=facts, **override)["verdict"], "send")
+                self.assertEqual(
+                    evaluate(code, action, facts=(*facts, "strict_replay_confirmed"), recovered=True)["verdict"],
+                    "send",
+                )
 
     def test_registration_mismatch_needs_confirmed_strict_recovery(self):
         tool = "bridget_auto_delegate"
