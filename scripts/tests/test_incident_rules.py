@@ -96,6 +96,19 @@ class RulesTests(unittest.TestCase):
             self.assertEqual(evaluate(code, "bridget_send", facts=facts, **override)["verdict"], "send")
         self.assertEqual(evaluate(code, "bridget_thread", facts=facts)["verdict"], "send")
 
+    def test_keep_alive_ended_on_continue_requires_exact_evidence(self):
+        code = "keep_alive_ended"
+        facts = ("deadline_confirmed", "result_readable", "proof_complete")
+        result = evaluate(code, "bridget_task_continue", facts=facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("keep_alive", result["next_action"])
+        for missing in facts:
+            partial = tuple(f for f in facts if f != missing)
+            self.assertEqual(evaluate(code, "bridget_task_continue", facts=partial)["verdict"], "send")
+        for override in (dict(blocking=True), dict(unexpected=True)):
+            self.assertEqual(evaluate(code, "bridget_task_continue", facts=facts, **override)["verdict"], "send")
+        self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
+
     def test_registration_mismatch_needs_confirmed_strict_recovery(self):
         tool = "bridget_auto_delegate"
         reason = "binding_registration_refused : credential_mismatch"
@@ -154,13 +167,17 @@ class RulesTests(unittest.TestCase):
                 self.assertIn("nouvelle clé", result["guidance"])
 
     def test_exact_native_refusal_only(self):
-        terminal = "terminal Codex: failed:cause=invalid_prompt"
-        for action in ("bridget_task_status", "bridget_auto_delegate"):
-            self.assertEqual(evaluate(terminal, action)["verdict"], "expected")
-            for code in ("invalid_prompt", "terminal Codex: failed", terminal + ":unknown", "note " + terminal):
-                self.assertEqual(evaluate(code, action)["verdict"], "send")
-            self.assertEqual(evaluate(terminal, action, blocking=True)["verdict"], "send")
-        self.assertEqual(evaluate(terminal, "bridget_send")["verdict"], "send")
+        for terminal, bare in (
+            ("terminal Codex: failed:cause=invalid_prompt", "invalid_prompt"),
+            ("terminal Codex: failed:cause=cyber_policy", "cyber_policy"),
+        ):
+            with self.subTest(terminal=terminal):
+                for action in ("bridget_task_status", "bridget_auto_delegate"):
+                    self.assertEqual(evaluate(terminal, action)["verdict"], "expected")
+                    for code in (bare, "terminal Codex: failed", terminal + ":unknown", "note " + terminal):
+                        self.assertEqual(evaluate(code, action)["verdict"], "send")
+                    self.assertEqual(evaluate(terminal, action, blocking=True)["verdict"], "send")
+                self.assertEqual(evaluate(terminal, "bridget_send")["verdict"], "send")
 
     def test_dismissal_checks_the_action_and_evidence(self):
         reg = script("incident-registry")
