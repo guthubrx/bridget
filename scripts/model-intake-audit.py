@@ -49,9 +49,9 @@ def canonical_base_model(model: str) -> str:
     return EFFORT_SUFFIX_RE.sub("", raw)
 
 
-def run_ssh_json(host: str, script: str, timeout: int = 20) -> Any:
+def run_ssh_json(host: str, script: str, script_args: list[str], timeout: int = 20) -> Any:
     proc = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=6", host, "python3", "-"],
+        ["ssh", "-o", "ConnectTimeout=6", host, "python3", "-", *script_args],
         input=script,
         capture_output=True,
         text=True,
@@ -61,6 +61,70 @@ def run_ssh_json(host: str, script: str, timeout: int = 20) -> Any:
     if proc.returncode != 0:
         raise RuntimeError(f"ssh {host} a echoue (rc={proc.returncode}): {proc.stderr.strip()}")
     return json.loads(proc.stdout)
+
+
+REMOTE_MASTER_SCRIPT = """
+import json, re, sqlite3, statistics, sys, time
+from pathlib import Path
+
+agents_path, settings_path, db_path_str, window_str = sys.argv[1:5]
+EFFORT_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max|ultra)$")
+
+def canon(m):
+    raw = (m or "").strip().lower()
+    if "[" in raw:
+        raw = raw.split("[", 1)[0]
+    return EFFORT_RE.sub("", raw)
+
+agents = json.loads(Path(agents_path).read_text(encoding="utf-8"))
+settings = json.loads(Path(settings_path).read_text(encoding="utf-8"))
+since = int(time.time()) - int(window_str) * 86400
+stats = {}
+db_path = Path(db_path_str)
+if db_path.exists():
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+    try:
+        for (raw,) in con.execute("SELECT payload FROM native_delegations"):
+            try:
+                d = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            ts = d.get("completed_at") or d.get("updated_at") or d.get("started_at") or 0
+            if not isinstance(ts, (int, float)) or ts < since:
+                continue
+            model = canon(d.get("request", {}).get("model") or "")
+            if not model:
+                continue
+            state = str(d.get("state") or "")
+            if state in ("completed", "result_available"):
+                bucket = "completed"
+            elif state in ("failed", "cancelled"):
+                bucket = state
+            else:
+                continue
+            rec = stats.setdefault(model, {"completed": 0, "failed": 0, "cancelled": 0, "durations": []})
+            rec[bucket] += 1
+            st_at = d.get("started_at")
+            end_at = d.get("completed_at")
+            if isinstance(st_at, (int, float)) and isinstance(end_at, (int, float)) and end_at > st_at:
+                rec["durations"].append(int(end_at - st_at))
+    finally:
+        con.close()
+
+summary = {}
+for m, rec in stats.items():
+    total = rec["completed"] + rec["failed"] + rec["cancelled"]
+    durs = rec["durations"]
+    summary[m] = {
+        "total": total,
+        "completed": rec["completed"],
+        "failed": rec["failed"],
+        "cancelled": rec["cancelled"],
+        "success_rate_pct": round(100.0 * rec["completed"] / total, 1) if total else None,
+        "median_duration_secs": int(statistics.median(durs)) if durs else None,
+    }
+print(json.dumps({"agents": agents, "settings": settings, "stats": summary}))
+"""
 
 
 def load_master_state(
@@ -76,67 +140,12 @@ def load_master_state(
         stats = collect_db_stats_local(local_db, window_days) if local_db else {}
         return agents, settings, stats
 
-    remote_script = f"""
-import json, sqlite3, statistics, time, re
-from pathlib import Path
-
-EFFORT_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max|ultra)$")
-def canon(m):
-    raw = (m or "").strip().lower()
-    if "[" in raw:
-        raw = raw.split("[", 1)[0]
-    return EFFORT_RE.sub("", raw)
-
-agents = json.loads(Path({DEFAULT_MASTER_AGENTS!r}).read_text(encoding="utf-8"))
-settings = json.loads(Path({DEFAULT_MASTER_SETTINGS!r}).read_text(encoding="utf-8"))
-since = int(time.time()) - {int(window_days)} * 86400
-stats = {{}}
-db_path = Path({DEFAULT_MASTER_DB!r})
-if db_path.exists():
-    con = sqlite3.connect(f"file:{{db_path}}?mode=ro", uri=True, timeout=2.0)
-    try:
-        for (raw,) in con.execute("SELECT payload FROM native_delegations"):
-            try:
-                d = json.loads(raw)
-            except Exception:
-                continue
-            ts = d.get("completed_at") or d.get("updated_at") or d.get("started_at") or 0
-            if not isinstance(ts, (int, float)) or ts < since:
-                continue
-            model = canon(d.get("request", {{}}).get("model") or "")
-            if not model:
-                continue
-            state = str(d.get("state") or "")
-            if state in ("completed", "result_available"):
-                bucket = "completed"
-            elif state in ("failed", "cancelled"):
-                bucket = state
-            else:
-                continue
-            rec = stats.setdefault(model, {{"completed": 0, "failed": 0, "cancelled": 0, "durations": []}})
-            rec[bucket] += 1
-            st_at = d.get("started_at")
-            end_at = d.get("completed_at")
-            if isinstance(st_at, (int, float)) and isinstance(end_at, (int, float)) and end_at > st_at:
-                rec["durations"].append(int(end_at - st_at))
-    finally:
-        con.close()
-
-summary = {{}}
-for m, rec in stats.items():
-    total = rec["completed"] + rec["failed"] + rec["cancelled"]
-    durs = rec["durations"]
-    summary[m] = {{
-        "total": total,
-        "completed": rec["completed"],
-        "failed": rec["failed"],
-        "cancelled": rec["cancelled"],
-        "success_rate_pct": round(100.0 * rec["completed"] / total, 1) if total else None,
-        "median_duration_secs": int(statistics.median(durs)) if durs else None,
-    }}
-print(json.dumps({{"agents": agents, "settings": settings, "stats": summary}}))
-"""
-    payload = run_ssh_json(master_host, remote_script, timeout=30)
+    payload = run_ssh_json(
+        master_host,
+        REMOTE_MASTER_SCRIPT,
+        [DEFAULT_MASTER_AGENTS, DEFAULT_MASTER_SETTINGS, DEFAULT_MASTER_DB, str(int(window_days))],
+        timeout=30,
+    )
     return payload["agents"], payload["settings"], payload["stats"]
 
 
@@ -151,7 +160,7 @@ def collect_db_stats_local(db_path: str, window_days: int) -> dict[str, dict[str
         for (raw,) in con.execute("SELECT payload FROM native_delegations"):
             try:
                 d = json.loads(raw)
-            except Exception:
+            except (json.JSONDecodeError, TypeError):
                 continue
             ts = d.get("completed_at") or d.get("updated_at") or d.get("started_at") or 0
             if not isinstance(ts, (int, float)) or ts < since:
