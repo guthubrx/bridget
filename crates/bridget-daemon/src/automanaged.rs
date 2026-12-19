@@ -773,7 +773,8 @@ fn collect_discovered_models(
 
     // 2. Complément direct local pour Antigravity (`agy models`), Cursor (`cursor-agent --list-models`)
     // et Claude (`stream-json` `initialize`, métadonnées seules, 0 jeton) si non encore présents.
-    let mut probed_agy_cmds: BTreeMap<String, Vec<DiscoveredModel>> = BTreeMap::new();
+    let mut probed_agy_cmds: BTreeMap<(String, Option<String>), Vec<DiscoveredModel>> =
+        BTreeMap::new();
     let mut probed_cursor_cmds: BTreeMap<String, Vec<DiscoveredModel>> = BTreeMap::new();
     let mut probed_claude_cmds: BTreeMap<(String, Option<String>), Vec<DiscoveredModel>> =
         BTreeMap::new();
@@ -787,6 +788,23 @@ fn collect_discovered_models(
         let Some(policy) = registry.routing_policy() else {
             continue;
         };
+        #[cfg(not(target_os = "macos"))]
+        let local_agy_homes = {
+            let mut homes: BTreeMap<String, String> = BTreeMap::new();
+            for conn in &policy.connections {
+                if !conn.enabled || conn.engine != "antigravity" {
+                    continue;
+                }
+                if let Ok(def) = registry.get(&conn.agent_type)
+                    && let Some(home) = def.antigravity_home.as_deref()
+                    && Path::new(home).exists()
+                    && let Some(group) = antigravity_account_group(&conn.connection_id)
+                {
+                    homes.entry(group).or_insert_with(|| home.to_string());
+                }
+            }
+            homes
+        };
         for conn in &policy.connections {
             if !conn.enabled || by_conn.contains_key(&conn.connection_id) {
                 continue;
@@ -798,13 +816,31 @@ fn collect_discovered_models(
                 continue;
             };
             if conn.engine == "antigravity" {
-                if def.antigravity_home.is_some() {
-                    continue;
-                }
+                let agy_home = if let Some(declared) = def.antigravity_home.as_deref() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = declared;
+                        continue;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let Some(resolved) = resolve_local_antigravity_home(
+                            &conn.connection_id,
+                            declared,
+                            &local_agy_homes,
+                        ) else {
+                            continue;
+                        };
+                        Some(resolved)
+                    }
+                } else {
+                    None
+                };
                 let cmd = resolve_local_probe_command(&def.command);
+                let key = (cmd.clone(), agy_home.clone());
                 let models = probed_agy_cmds
-                    .entry(cmd.clone())
-                    .or_insert_with(|| probe_local_agy_models(&cmd));
+                    .entry(key)
+                    .or_insert_with(|| probe_local_agy_models(&cmd, agy_home.as_deref()));
                 if !models.is_empty() {
                     by_conn.insert(conn.connection_id.clone(), models.clone());
                 }
@@ -1018,7 +1054,33 @@ fn probe_local_cursor_models(command: &str) -> Vec<DiscoveredModel> {
         .collect()
 }
 
-fn probe_local_agy_models(command: &str) -> Vec<DiscoveredModel> {
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn antigravity_account_group(connection_id: &str) -> Option<String> {
+    let parts: Vec<&str> = connection_id.split('-').collect();
+    if parts.len() >= 4
+        && parts[0] == "account"
+        && parts[1] == "antigravity"
+        && !parts[2].is_empty()
+    {
+        return Some(format!("account-antigravity-{}", parts[2]));
+    }
+    None
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn resolve_local_antigravity_home(
+    connection_id: &str,
+    declared_home: &str,
+    local_homes_by_group: &BTreeMap<String, String>,
+) -> Option<String> {
+    if Path::new(declared_home).exists() {
+        return Some(declared_home.to_string());
+    }
+    let group = antigravity_account_group(connection_id)?;
+    local_homes_by_group.get(&group).cloned()
+}
+
+fn probe_local_agy_models(command: &str, antigravity_home: Option<&str>) -> Vec<DiscoveredModel> {
     let mut cmd = Command::new(command);
     cmd.arg("models")
         .env_remove("GEMINI_API_KEY")
@@ -1027,6 +1089,9 @@ fn probe_local_agy_models(command: &str) -> Vec<DiscoveredModel> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(dir) = antigravity_home {
+        cmd.env("ANTIGRAVITY_CLI_HOME", dir);
+    }
     let Ok(child) = cmd.spawn() else {
         return Vec::new();
     };
@@ -2249,5 +2314,83 @@ mod tests {
             Some(&vec!["gpt-oss-120b-medium".to_string()])
         );
         assert!(!strikes.contains_key("reg-a::antigravity-ksstore::gpt-oss-120b-medium"));
+    }
+
+    #[test]
+    fn antigravity_secondary_home_resolution_and_probe_env() {
+        assert_eq!(
+            antigravity_account_group("account-antigravity-gmail-monordinateur").as_deref(),
+            Some("account-antigravity-gmail")
+        );
+        assert_eq!(
+            antigravity_account_group("account-antigravity-invitee-macbook-m1").as_deref(),
+            Some("account-antigravity-invitee")
+        );
+        assert_eq!(antigravity_account_group("antigravity-cartae"), None);
+
+        let dir =
+            std::env::temp_dir().join(format!("bridget-agy-home-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.to_string_lossy().to_string();
+
+        let mut by_group = BTreeMap::new();
+        by_group.insert("account-antigravity-gmail".to_string(), existing.clone());
+
+        assert_eq!(
+            resolve_local_antigravity_home(
+                "account-antigravity-gmail-cartae",
+                &existing,
+                &by_group
+            ),
+            Some(existing.clone())
+        );
+        assert_eq!(
+            resolve_local_antigravity_home(
+                "account-antigravity-gmail-monordinateur",
+                "/Users/absent/antigravity",
+                &by_group
+            ),
+            Some(existing.clone())
+        );
+        assert_eq!(
+            resolve_local_antigravity_home(
+                "account-antigravity-inconnu-monordinateur",
+                "/Users/absent/antigravity",
+                &by_group
+            ),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script_path = dir.join("fake-agy.sh");
+            fs::write(
+                &script_path,
+                "#!/bin/sh\nif [ \"$ANTIGRAVITY_CLI_HOME\" = \"$1_unused\" ]; then exit 1; fi\nif [ -n \"$ANTIGRAVITY_CLI_HOME\" ]; then\n  printf 'gemini-helium-high\\tGemini Helium (High)\\n'\nelse\n  printf 'gemini-4-neon-high\\tGemini Neon (High)\\n'\nfi\n",
+            )
+            .unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let cmd = script_path.to_string_lossy().to_string();
+            let with_home = probe_local_agy_models(&cmd, Some(&existing));
+            assert_eq!(
+                with_home
+                    .iter()
+                    .map(|m| m.model.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["gemini-helium-high"]
+            );
+            let default_home = probe_local_agy_models(&cmd, None);
+            assert_eq!(
+                default_home
+                    .iter()
+                    .map(|m| m.model.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["gemini-4-neon-high"]
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
