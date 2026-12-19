@@ -197,7 +197,12 @@ class RulesTests(unittest.TestCase):
             ("terminal Codex: failed:cause=cyber_policy", "cyber_policy"),
         ):
             with self.subTest(terminal=terminal):
-                for action in ("bridget_task_status", "bridget_auto_delegate"):
+                for action in (
+                    "bridget_task_status",
+                    "bridget_auto_delegate",
+                    "bridget_task_continue",
+                    "bridget_task_wait",
+                ):
                     self.assertEqual(evaluate(terminal, action)["verdict"], "expected")
                     for code in (bare, "terminal Codex: failed", terminal + ":unknown", "note " + terminal):
                         self.assertEqual(evaluate(code, action)["verdict"], "send")
