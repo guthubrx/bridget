@@ -3445,7 +3445,11 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
                 .join(",");
             let sql = format!(
                 "SELECT payload FROM native_delegations \
-                 WHERE json_extract(payload,'$.mission') IN ({placeholders})"
+                 WHERE json_extract(payload,'$.mission') IN ({placeholders}) \
+                   AND (json_extract(payload,'$.result') IS NOT NULL \
+                        OR json_extract(payload,'$.state') = 'cancelled' \
+                        OR (json_extract(payload,'$.state') = 'failed' \
+                            AND json_extract(payload,'$.error') IN ('mission_reply_timeout','remote_execution_ended','unreachable')))"
             );
             let mut statement = self.conn.prepare(&sql).map_err(|error| error.to_string())?;
             let params: Vec<&dyn rusqlite::ToSql> =

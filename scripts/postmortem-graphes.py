@@ -17,8 +17,8 @@ from pathlib import Path
 DB = Path.home() / ".cache/bridget-core/bridget.db"
 RATES = [(("opus",), (5, 25, 6.25, .5)), (("haiku",), (1, 5, 1.25, .1)), (("sonnet", "claude", "fable"), (3, 15, 3.75, .3)),
          (("mini", "nano"), (.25, 2, .25, .025)), (("flash", "light"), (.3, 2.5, .3, .03)), (("frontier", "astra"), (5, 25, 6.25, .5)),
-         (("gemini", "neon", "carbon", "hydrogen"), (1.25, 10, 1.25, .125)), (("gpt", "codex", "sol", "o3", "o4"), (2.5, 10, 2.5, .25))]
-FAMILIES = ("opus", "fable", "sonnet", "haiku", "astra", "sol", "luna", "neon", "carbon", "glm", "composer", "auto")
+         (("gemini", "neon", "carbon", "helium", "hydrogen"), (1.25, 10, 1.25, .125)), (("gpt", "codex", "sol", "terra", "o3", "o4"), (2.5, 10, 2.5, .25))]
+FAMILIES = ("opus", "fable", "sonnet", "haiku", "astra", "sol", "terra", "luna", "neon", "carbon", "helium", "hydrogen", "glm", "composer", "auto")
 ENV = re.compile(r"ERR_MODULE_NOT_FOUND|Cannot find (?:module|package)|ENOENT|\.node\b|parix-reserve|mfa-kit")
 NEED = re.compile(r"chrome|navigateur|capture|trace|fps|gpu|webgl|rendu|cadence", re.I)
 
@@ -148,7 +148,12 @@ def measure(db, start, end):
         its = cs["iterations"]
         v0 = its[0].get("verdict")
         if v0 in ("approve", "revise"):
-            k = fam(its[0].get("verifier_model"))
+            vmodel = its[0].get("verifier_model")
+            if not vmodel:
+                vtid = its[0].get("verifier_task_id")
+                if vtid and vtid in tasks:
+                    vmodel = tasks[vtid].get("model")
+            k = fam(vmodel)
             first_pass[k][0] += 1
             first_pass[k][1] += v0 == "approve"
         revs = [i for i in its if i.get("verdict") == "revise" and i.get("blocking_points")]
@@ -182,7 +187,14 @@ def measure(db, start, end):
         "couverture_couts": {
             "references": len(ids), "references_absentes": missing,
             "references_mesurees": len(ids & measured.keys()),
+            "couverture_references_pct": round(100 * len(ids & measured.keys()) / len(ids), 1) if ids else None,
             "missions_sans_mesure_ou_tarif": len(tasks) - len(measured),
+            "missions_terminees_sans_mesure": sum(
+                1 for t in tasks.values() if t["cost"] is None and t.get("state") == "result_available"
+            ),
+            "missions_echec_ou_annulees_sans_mesure": sum(
+                1 for t in tasks.values() if t["cost"] is None and t.get("state") in ("failed", "cancelled")
+            ),
             "comparaison_possible": complete and step_complete,
         },
         "depense_usd": round(total, 2) if complete else None,

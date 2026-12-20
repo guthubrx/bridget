@@ -3340,3 +3340,56 @@ fn inc_20261220_b9e94278_pending_et_failed_for_owners_utilisent_les_index_partie
         "failed_for_owners() doit utiliser l'index partiel native_delegations_failed_unsent : {failed_plan:?}"
     );
 }
+
+#[test]
+fn for_missions_filtre_les_echecs_sans_resultat_non_closables() {
+    let store = DelegationStore::open(Path::new(":memory:")).unwrap();
+    let make = |id: &str, mission: &str, state: &str, err: Option<&str>, result: Option<&str>| {
+        let mut t = legacy_task151();
+        t.task_id = id.to_string();
+        t.owner = "owner-a".to_string();
+        t.child = format!("child-{id}");
+        if let bridget_transport::protocol::NativeDelegationRequest::Delegate {
+            ref mut request_id,
+            ..
+        } = t.request
+        {
+            *request_id = format!("req-{id}");
+        }
+        t.mission = mission.to_string();
+        t.state = state.to_string();
+        t.error = err.map(str::to_string);
+        t.result = result.map(str::to_string);
+        let key = format!("req-{id}");
+        store.insert(&t, &key, key.as_bytes()).unwrap();
+    };
+    make("t-ignore", "m-ignore", "failed", Some("usage_limit"), None);
+    make("t-cancel", "m-cancel", "cancelled", None, None);
+    make(
+        "t-remote-end",
+        "m-remote-end",
+        "failed",
+        Some("remote_execution_ended"),
+        None,
+    );
+    make(
+        "t-result",
+        "m-result",
+        "failed",
+        Some("usage_limit"),
+        Some("ok"),
+    );
+
+    let found = store
+        .for_missions(&[
+            "m-ignore".to_string(),
+            "m-cancel".to_string(),
+            "m-remote-end".to_string(),
+            "m-result".to_string(),
+        ])
+        .unwrap();
+    assert!(!found.contains_key("m-ignore"));
+    assert!(found.contains_key("m-cancel"));
+    assert!(found.contains_key("m-remote-end"));
+    assert!(found.contains_key("m-result"));
+}

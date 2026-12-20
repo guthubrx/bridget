@@ -961,6 +961,10 @@ federation_remove() {
     federation_recover_socket "$root" "$socket"
   fi
   federation_remove_if_attested "$service_path" 600 "$receipt_service_hash"
+  if [[ "$backend" == systemd ]]; then
+    # Recharger systemd apres suppression du fichier d'unite pour que LoadState repasse a not-found.
+    systemctl --user daemon-reload || true
+  fi
   federation_remove_if_attested "$config_path" 600 "$receipt_config_hash"
   federation_remove_if_attested "$runner_path" 700 "$receipt_runner_hash"
   federation_remove_log "$stdout_path"; federation_remove_log "$stderr_path"

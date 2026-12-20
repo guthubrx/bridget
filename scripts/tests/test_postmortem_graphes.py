@@ -70,3 +70,35 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(first["par_issue"]["correction"]["approbations_finales"], 1)
         self.assertEqual(first["detail_sans_verdict"], {"production_en_echec": 1, "production_non_documentee": 1})
         self.assertIsNone(post.first_attempt([], {})["accord_immediat_pct"])
+
+    def test_reviewer_family_fallback_and_helium_terra_coverage(self):
+        self.assertIsNotNone(post.price("gemini-4-helium-high", 1000000, 0, 0, 0))
+        self.assertIsNotNone(post.price("gpt-6.1-terra", 1000000, 0, 0, 0))
+        self.assertEqual(post.fam("gemini-4-helium-high"), "helium")
+        self.assertEqual(post.fam("gpt-6.1-terra"), "terra")
+        self.assertEqual(post.fam("gemini-4-hydrogen-low"), "hydrogen")
+        # 10 iterations where verifier_model is omitted on iteration, resolved via verifier_task_id
+        for idx in range(10):
+            tid = f"v{idx}"
+            self.db.execute(
+                "INSERT INTO native_delegations VALUES(?,?)",
+                (tid, json.dumps({"created_at": 1, "child": "agent", "model": "gemini-4-helium-high", "state": "result_available"})),
+            )
+            step = {
+                "convergence": True,
+                "convergence_state": {
+                    "outcome": "approved",
+                    "iterations": [{"producer_task_id": "p", "verifier_task_id": tid, "verdict": "approve"}],
+                },
+            }
+            self.db.execute("INSERT INTO native_delegation_graphs VALUES(1,?)", (json.dumps({"steps": [step]}),))
+        # One failed task without usage_samples should be counted separately from completed tasks
+        self.db.execute(
+            "INSERT INTO native_delegations VALUES('f1',?)",
+            (json.dumps({"created_at": 1, "child": "dead-agent", "model": "composer-2.5", "state": "failed"}),),
+        )
+        m = post.measure(self.db, 0, 3)
+        self.assertEqual(m["approbation_1er_passage_par_relecteur"].get("helium"), "10/10")
+        self.assertEqual(m["couverture_couts"]["missions_terminees_sans_mesure"], 0)
+        self.assertEqual(m["couverture_couts"]["missions_echec_ou_annulees_sans_mesure"], 1)
+        self.assertEqual(m["couverture_couts"]["couverture_references_pct"], 100.0)

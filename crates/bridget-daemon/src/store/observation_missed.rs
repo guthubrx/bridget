@@ -431,6 +431,21 @@ impl Store {
         available: bool,
         _now: i64,
     ) -> Result<bool, StoreError> {
+        // Lecture seule rapide : evite une transaction BEGIN IMMEDIATE et une ecriture WAL
+        // chaque seconde pour les dizaines de proprietaires absents ou dont l'etat est inchange.
+        let cached: Option<Option<bool>> = self
+            .conn
+            .query_row(
+                "SELECT available FROM observation_missed_owners WHERE kind='owner' AND owner=?1",
+                [owner],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match cached {
+            None => return Ok(false),
+            Some(Some(prev)) if prev == available => return Ok(false),
+            _ => {}
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -444,6 +459,9 @@ impl Store {
         let Some(previous) = previous else {
             return Ok(false);
         };
+        if previous == Some(available) {
+            return Ok(false);
+        }
         let returned = previous == Some(false) && available;
         tx.execute("UPDATE observation_missed_owners SET available=?2,return_episode=return_episode+?3 WHERE kind='owner' AND owner=?1",params![owner,available,i64::from(returned)])?;
         tx.commit()?;
