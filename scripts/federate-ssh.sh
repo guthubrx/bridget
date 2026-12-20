@@ -104,10 +104,10 @@ federation_label() {
 
 federation_hash() {
   local out
-  if command -v shasum >/dev/null 2>&1; then
-    out=$(shasum -a 256 "$1") || return 1
-  elif command -v sha256sum >/dev/null 2>&1; then
+  if command -v sha256sum >/dev/null 2>&1; then
     out=$(sha256sum "$1") || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    out=$(shasum -a 256 "$1") || return 1
   else
     federation_fail "outil SHA-256 absent"
   fi
@@ -433,21 +433,231 @@ REMOTE
 }
 
 federation_stream_run() {
-  federation_connection
-  [[ "$direction" == to-master ]] || federation_fail "direction de flux invalide"
-  # Observer le premier octet sans le consommer conserve le flux duplex natif.
-  python3 -c 'import select,socket,sys; ready=select.select([0],[],[],10)[0]; channel=socket.socket(fileno=0); sys.exit(0 if ready and channel.recv(1,socket.MSG_PEEK) else 1)' || return 0
-  local -a stream_ssh_args=("${ssh_args[@]}")
-  if (( 10#${mux_slots:-0} > 0 )); then
-    local slot ctl_path
-    slot=$(( RANDOM % 10#$mux_slots ))
-    ctl_path="$install_dir/m${slot}.sock"
-    # OpenSSH applique la première occurrence d'une option : placer ControlMaster avant ssh_args.
-    if (( ${#ctl_path} <= 100 )); then
-      stream_ssh_args=(-o ControlMaster=auto -o "ControlPath=$ctl_path" -o ControlPersist=600 "${ssh_args[@]}")
-    fi
-  fi
-  exec ssh "${stream_ssh_args[@]}" "$target" "exec env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin socat STDIO 'UNIX-CONNECT:$remote_socket'"
+  local supplied_config=$1 platform
+  platform=$(uname -s)
+  # Valider intégrité, droits 0700/0600, empreintes SHA-256, clé/known_hosts et
+  # premier octet MSG_PEEK en un seul processus python3 -S avant exec ssh.
+  # Évite les ~25 forks bash et les 3 démarrages Perl shasum par connexion macOS.
+  exec python3 -S -c '
+import hashlib, os, re, select, socket, stat, sys
+
+supplied_config, platform = sys.argv[1], sys.argv[2]
+uid = os.getuid()
+PATH_RE = re.compile(r"^/[a-zA-Z0-9_./ -]+\Z")
+LABEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\Z")
+HOST_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.-]*\Z")
+USER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]*\Z")
+PORT_RE = re.compile(r"^[0-9]{1,5}\Z")
+HASH_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    raise SystemExit(2)
+
+def check_path(p):
+    if not PATH_RE.match(p):
+        fail(f"chemin absolu invalide : {p}")
+    if p == "/" or p.endswith("/") or "//" in p or "/./" in p or p.endswith("/.") or "/../" in p or p.endswith("/.."):
+        fail(f"chemin non normalisé : {p}")
+
+def check_ancestors(p):
+    parts = p.lstrip("/").split("/")
+    cur = ""
+    last = len(parts) - 1
+    for i, part in enumerate(parts):
+        cur += "/" + part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            fail(f"lien symbolique interdit : {cur}")
+        if i < last and not stat.S_ISDIR(st.st_mode):
+            fail(f"parent non répertoire : {cur}")
+
+def check_private_dir(p):
+    check_ancestors(p)
+    try:
+        st = os.lstat(p)
+    except OSError:
+        fail(f"répertoire 0700 possédé par le compte requis : {p}")
+    if not (stat.S_ISDIR(st.st_mode) and st.st_uid == uid and stat.S_IMODE(st.st_mode) == 0o700):
+        fail(f"répertoire 0700 possédé par le compte requis : {p}")
+
+def check_regular_mode(p, mode):
+    check_path(p)
+    check_ancestors(p)
+    try:
+        st = os.lstat(p)
+    except OSError:
+        fail(f"fichier régulier possédé mode {mode:03o} requis : {p}")
+    if not (stat.S_ISREG(st.st_mode) and st.st_uid == uid and stat.S_IMODE(st.st_mode) == mode):
+        fail(f"fichier régulier possédé mode {mode:03o} requis : {p}")
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+def parse_kv(p, expected_keys, label_err):
+    try:
+        with open(p, "r", encoding="utf-8", newline="\n") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        fail(f"{label_err} inerte invalide")
+    out = {}
+    for idx, line in enumerate(lines):
+        if "=" not in line:
+            fail(f"{label_err} inerte invalide")
+        key, value = line.split("=", 1)
+        if idx >= len(expected_keys) or key != expected_keys[idx]:
+            fail(f"champ ou ordre de {label_err} invalide : {key}")
+        out[key] = value
+    return out, len(lines)
+
+check_regular_mode(supplied_config, 0o600)
+cfg_keys = (
+    "version", "label", "backend", "host", "user", "port",
+    "identity", "known_hosts", "root", "socket", "remote_root", "remote_socket",
+    "direction", "mux_slots",
+)
+cfg, cfg_count = parse_kv(supplied_config, cfg_keys, "configuration")
+if cfg_count not in (12, 13, 14):
+    fail("configuration incomplète")
+if cfg.get("version") != "1":
+    fail("version de configuration inconnue")
+label = cfg["label"]
+config_backend = cfg["backend"]
+host = cfg["host"]
+user = cfg["user"]
+port = cfg["port"]
+identity = cfg["identity"]
+known_hosts = cfg["known_hosts"]
+root = cfg["root"]
+sock = cfg["socket"]
+remote_root = cfg["remote_root"]
+remote_socket = cfg["remote_socket"]
+direction = cfg.get("direction", "from-master")
+mux_slots_raw = cfg.get("mux_slots", "0")
+
+if direction not in ("from-master", "to-master"):
+    fail("direction de fédération invalide")
+if not mux_slots_raw.isdigit() or not (0 <= int(mux_slots_raw) <= 16):
+    fail("mux_slots invalide (0..16)")
+mux_slots = int(mux_slots_raw)
+if mux_slots != 0 and direction != "to-master":
+    fail("mux_slots réservé à direction=to-master")
+if not LABEL_RE.match(label):
+    fail("label privé invalide")
+if config_backend not in ("launchd", "systemd"):
+    fail("backend de configuration invalide")
+if not HOST_RE.match(host) or ".." in host:
+    fail("hôte invalide")
+if not USER_RE.match(user):
+    fail("utilisateur invalide")
+if not PORT_RE.match(port) or not (1 <= int(port) <= 65535):
+    fail("port invalide")
+for p in (identity, known_hosts, root, sock, remote_root, remote_socket):
+    check_path(p)
+
+home = os.environ.get("HOME", "")
+check_path(home)
+data_home = home + "/.local/share"
+config_home = home + "/.config"
+check_path(data_home)
+check_path(config_home)
+install_dir = f"{data_home}/bridget-federation/{label}"
+runner_path = f"{install_dir}/runner.sh"
+config_path = f"{install_dir}/config"
+receipt_path = f"{install_dir}/receipt"
+if platform == "Darwin":
+    backend = "launchd"
+    service_path = f"{home}/Library/LaunchAgents/com.bridget.federation.{label}.plist"
+elif platform == "Linux":
+    backend = "systemd"
+    service_path = f"{config_home}/systemd/user/bridget-federation-{label}.service"
+else:
+    fail(f"plateforme non couverte : {platform} (Darwin/Linux seulement)")
+
+if supplied_config != config_path or config_backend != backend:
+    fail("runner/config hors installation attestée")
+
+check_private_dir(install_dir)
+check_regular_mode(runner_path, 0o700)
+check_regular_mode(config_path, 0o600)
+check_regular_mode(receipt_path, 0o600)
+check_regular_mode(service_path, 0o600)
+
+rcpt_keys = (
+    "version", "label", "backend", "runner", "config", "service",
+    "runner_sha256", "config_sha256", "service_sha256",
+)
+rcpt, rcpt_count = parse_kv(receipt_path, rcpt_keys, "reçu")
+if rcpt_count != 9:
+    fail("reçu incomplet")
+if rcpt.get("version") != "1":
+    fail("version de reçu inconnue")
+if not (HASH_RE.match(rcpt["runner_sha256"]) and HASH_RE.match(rcpt["config_sha256"]) and HASH_RE.match(rcpt["service_sha256"])):
+    fail("hash de reçu invalide")
+if rcpt["label"] != label or rcpt["backend"] != backend:
+    fail("reçu incompatible avec le service demandé")
+if rcpt["runner"] != runner_path or rcpt["config"] != config_path or rcpt["service"] != service_path:
+    fail("chemins du reçu incompatibles")
+if sha256_file(runner_path) != rcpt["runner_sha256"]:
+    fail("runner installé altéré")
+if sha256_file(config_path) != rcpt["config_sha256"]:
+    fail("configuration installée altérée")
+if sha256_file(service_path) != rcpt["service_sha256"]:
+    fail("unité installée altérée")
+
+check_regular_mode(identity, 0o600)
+check_regular_mode(known_hosts, 0o600)
+if direction != "to-master":
+    fail("direction de flux invalide")
+
+ready = select.select([0], [], [], 10)[0]
+if not ready:
+    raise SystemExit(0)
+channel = socket.socket(fileno=0)
+try:
+    peek = channel.recv(1, socket.MSG_PEEK)
+except OSError:
+    peek = b""
+finally:
+    channel.detach()
+if not peek:
+    raise SystemExit(0)
+
+base_args = [
+    "-F", "/dev/null", "-p", port, "-i", identity,
+    "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", f"UserKnownHostsFile=\"{known_hosts}\"",
+    "-o", "GlobalKnownHostsFile=/dev/null",
+    "-o", "UpdateHostKeys=no", "-o", "ControlMaster=no",
+    "-o", "ControlPath=none", "-o", "ControlPersist=no",
+    "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10",
+    "-o", "ConnectionAttempts=1", "-o", "RequestTTY=no",
+    "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+    "-o", "PermitLocalCommand=no", "-o", "StreamLocalBindUnlink=no",
+    "-o", "StreamLocalBindMask=0177",
+]
+prefix = []
+if mux_slots > 0:
+    slot = int.from_bytes(os.urandom(2), "big") % mux_slots
+    ctl_path = f"{install_dir}/m{slot}.sock"
+    if len(ctl_path) <= 100:
+        prefix = ["-o", "ControlMaster=auto", "-o", f"ControlPath={ctl_path}", "-o", "ControlPersist=600"]
+
+remote_cmd = f"exec env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin socat STDIO '\''UNIX-CONNECT:{remote_socket}'\''"
+os.execvp("ssh", ["ssh"] + prefix + base_args + [f"{user}@{host}", remote_cmd])
+' "$supplied_config" "$platform"
 }
 
 federation_run() {
@@ -1186,14 +1396,17 @@ federation_main() {
         federation_fail "usage : status --label NAME"
       fi
       ;;
-    service-run|stream-run)
+    stream-run)
+      [[ ${1:-} == --config && -n ${2:-} && $# == 2 ]] || federation_fail "usage interne invalide"
+      federation_stream_run "$2"
+      ;;
+    service-run)
       [[ ${1:-} == --config && -n ${2:-} && $# == 2 ]] || federation_fail "usage interne invalide"
       supplied_config=$2
       federation_load_config "$supplied_config"
       federation_set_install_paths
       [[ "$supplied_config" == "$config_path" && "$config_backend" == "$backend" ]] || federation_fail "runner/config hors installation attestée"
       federation_validate_install
-      if [[ "$action" == stream-run ]]; then federation_stream_run; return; fi
       dry_run=false
       federation_run recover
       ;;

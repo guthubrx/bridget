@@ -80,7 +80,10 @@ if name == 'ssh':
       'ConnectionAttempts=1','StreamLocalBindUnlink=no','StreamLocalBindMask=0177',
       'ForwardAgent=no','PermitLocalCommand=no']
     assert all(item in args for item in required), args
-    assert args[:2] == ['-F','/dev/null'], args
+    if args[:2] == ['-o','ControlMaster=auto']:
+        assert args[6:8] == ['-F','/dev/null'], args
+    else:
+        assert args[:2] == ['-F','/dev/null'], args
     if '-N' in args:
         assert args.count('-R') == 1, args
         sys.exit(int(os.environ.get('TEST_FORWARD_EXIT','0')))
@@ -588,6 +591,136 @@ class Federation095(unittest.TestCase):
             self.run_script(['remove', '--label', 'muxok'])
         finally:
             live.close()
+            if target.exists():
+                target.unlink()
+
+    def test_stream_run_fast_enforces_integrity_and_mux_roundtrip(self):
+        # 1. Rejet sur direction from-master (installation existante intacte)
+        self.install()
+        res = self.run_script(
+            ['stream-run', '--config', str(self.install_dir / 'config')],
+            success=False,
+            installed=True,
+        )
+        self.assertIn('direction de flux invalide', res.stderr)
+        self.run_script(['remove', '--label', 'fixture'])
+
+        # 2. Rejet si runner, config, service ou droits identity sont altérés
+        target = self.remote / 'stream-auth.sock'
+        authority = socket.socket(socket.AF_UNIX)
+        authority.bind(str(target))
+        target.chmod(0o600)
+        authority.listen(8)
+        authority.settimeout(0.2)
+        stopped = threading.Event()
+
+        def echo():
+            while not stopped.is_set():
+                try:
+                    conn, _ = authority.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(2)
+                    try:
+                        while data := conn.recv(65536):
+                            conn.sendall(data)
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=echo, daemon=True)
+        thread.start()
+        try:
+            opts = [
+                '--label', 'fastmux', '--host', 'fixture.invalid', '--user', 'fixture',
+                '--identity', str(self.identity), '--known-hosts', str(self.known),
+                '--root', str(self.local), '--socket', str(self.local / 'fast.sock'),
+                '--remote-root', str(self.remote), '--remote-socket', str(target),
+                '--direction', 'to-master', '--mux-slots', '4',
+            ]
+            self.run_script(['install', *opts])
+            inst = self.home / '.local/share/bridget-federation/fastmux'
+            runner = inst / 'runner.sh'
+            cfg = inst / 'config'
+            plist = self.home / 'Library/LaunchAgents/com.bridget.federation.fastmux.plist'
+
+            # Altération runner.sh -> refusé
+            orig_runner = runner.read_bytes()
+            runner.write_bytes(orig_runner + b'\n# tamper\n')
+            bad = subprocess.run(
+                ['/bin/bash', str(runner), 'stream-run', '--config', str(cfg)],
+                env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn('runner installé altéré', bad.stderr)
+            runner.write_bytes(orig_runner)
+
+            # Altération config -> refusé
+            orig_cfg = cfg.read_bytes()
+            cfg.write_bytes(orig_cfg.replace(b'mux_slots=4', b'mux_slots=8'))
+            bad = subprocess.run(
+                ['/bin/bash', str(runner), 'stream-run', '--config', str(cfg)],
+                env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn('configuration installée altérée', bad.stderr)
+            cfg.write_bytes(orig_cfg)
+
+            # Altération plist -> refusé
+            orig_plist = plist.read_bytes()
+            plist.write_bytes(orig_plist + b'\n<!-- tamper -->\n')
+            bad = subprocess.run(
+                ['/bin/bash', str(runner), 'stream-run', '--config', str(cfg)],
+                env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn('unité installée altérée', bad.stderr)
+            plist.write_bytes(orig_plist)
+
+            # Droits identity trop larges -> refusé
+            self.identity.chmod(0o644)
+            bad = subprocess.run(
+                ['/bin/bash', str(runner), 'stream-run', '--config', str(cfg)],
+                env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn('mode 600 requis', bad.stderr)
+            self.identity.chmod(0o600)
+
+            # Roundtrip complet avec mux_slots=4 via socat si disponible
+            if shutil.which('socat'):
+                self.clear_calls()
+                proc = subprocess.Popen(
+                    ['/bin/bash', str(runner), 'service-run', '--config', str(cfg)],
+                    env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                try:
+                    deadline = time.monotonic() + 5
+                    while not (self.local / 'fast.sock').exists() and proc.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertIsNone(proc.poll())
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(5)
+                        client.connect(str(self.local / 'fast.sock'))
+                        payload = b'fast-stream-run-mux-ok\n'
+                        client.sendall(payload)
+                        self.assertEqual(client.recv(1024), payload)
+                    ssh_calls = [args for name, args in self.calls() if name == 'ssh' and '-o' in args and 'ControlMaster=auto' in args]
+                    self.assertTrue(ssh_calls, self.calls())
+                    ctl_arg = next(a for a in ssh_calls[-1] if a.startswith('ControlPath='))
+                    self.assertRegex(ctl_arg, r'fastmux/m[0-3]\.sock$')
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                    if proc.stderr:
+                        proc.stderr.close()
+            self.run_script(['remove', '--label', 'fastmux'])
+        finally:
+            stopped.set()
+            authority.close()
+            thread.join(timeout=3)
             if target.exists():
                 target.unlink()
 
