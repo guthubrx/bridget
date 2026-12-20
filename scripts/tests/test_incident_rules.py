@@ -147,6 +147,30 @@ class RulesTests(unittest.TestCase):
             "send",
         )
 
+    def test_workspace_base_unavailable_source_head_unresolved_distinguishes_ancestor_repo(self):
+        facts = ("source_head_unresolved", "not_recorded")
+        for code in (
+            "workspace_base_unavailable:source_head_unresolved",
+            "workspace_base_source_head_unresolved",
+            "source_head_unresolved",
+            "workspace_base_unavailable",
+        ):
+            res = evaluate(code, "bridget_auto_delegate", facts=facts)
+            self.assertEqual(res["verdict"], "expected", code)
+            self.assertIn("ni fetch ni reset", res["next_action"])
+            self.assertIn("rev-parse --show-toplevel", res["next_action"])
+            self.assertNotIn("git fetch", res["next_action"])
+        # Sans preuve complete ou si bloquant/inattendu, le signalement reste maintenu.
+        self.assertEqual(
+            evaluate("workspace_base_unavailable:source_head_unresolved", "bridget_auto_delegate", facts=("source_head_unresolved",))["verdict"],
+            "send",
+        )
+        for override in (dict(blocking=True), dict(unexpected=True)):
+            self.assertEqual(
+                evaluate("workspace_base_unavailable:source_head_unresolved", "bridget_auto_delegate", facts=facts, **override)["verdict"],
+                "send",
+            )
+
     def test_registration_mismatch_needs_confirmed_strict_recovery(self):
         tool = "bridget_auto_delegate"
         reason = "binding_registration_refused : credential_mismatch"

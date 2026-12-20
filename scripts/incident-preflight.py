@@ -265,6 +265,8 @@ def evaluate_incident(
     elif code == "terminal Codex: failed:cause=cyber_policy":
         norm_code = "cyber_policy"
         facts = (*facts, "provider_refusal_confirmed")
+    elif norm_code == "workspace_base_unavailable" and "source_head_unresolved" in facts:
+        norm_code = "workspace_base_unavailable:source_head_unresolved"
     advice = catalog_advice(norm_code, action, facts, recovered)
     allow_filter = not blocking and not unexpected
     strict_replay = advice.pop("strict_replay", False)

@@ -64,6 +64,7 @@ FACTS = (
     "refused_without_delivery",
     "corrected_send_confirmed",
     "commit_missing_locally",
+    "source_head_unresolved",
 )
 PRIVATE = re.compile(
     r"(?i)(?:https?://|/Users/|/home/|[\w.+-]+@[\w.-]+\.|bearer\s|sk-|gh[pousr]_|glpat-|rdm_|private key|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{32})"
@@ -135,6 +136,11 @@ def lookup(rules, code, action):
     # Les deux formes exigent les mêmes preuves, sans élargir aux autres étapes.
     if code == "routing_connection_changed:selected_probe:permissions":
         code = "routing_connection_changed"
+    if re.fullmatch(
+        r"(?:workspace_base_unavailable_?:_?)?source_head_unresolved|workspace_base_source_head_unresolved",
+        code,
+    ):
+        code = "workspace_base_unavailable:source_head_unresolved"
     exact = rules.get((code, action)) or rules.get((code, "*"))
     if exact:
         return exact
