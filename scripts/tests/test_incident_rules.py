@@ -109,6 +109,19 @@ class RulesTests(unittest.TestCase):
             self.assertEqual(evaluate(code, "bridget_task_continue", facts=facts, **override)["verdict"], "send")
         self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
 
+    def test_specialist_not_found_on_specialists_get_requires_exact_evidence(self):
+        code = "specialist_not_found"
+        facts = ("schema_confirmed", "corrected")
+        result = evaluate(code, "bridget_specialists", facts=facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("action=list", result["next_action"])
+        for missing in facts:
+            partial = tuple(f for f in facts if f != missing)
+            self.assertEqual(evaluate(code, "bridget_specialists", facts=partial)["verdict"], "send")
+        for override in (dict(blocking=True), dict(unexpected=True)):
+            self.assertEqual(evaluate(code, "bridget_specialists", facts=facts, **override)["verdict"], "send")
+        self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
+
     def test_workspace_base_unavailable_after_local_fetch_and_strict_replay(self):
         code = "workspace_base_unavailable"
         facts = ("commit_missing_locally", "not_recorded")
