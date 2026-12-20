@@ -34,6 +34,7 @@ pub use execution_store::{
     ConditionalTransition, ExecutionSnapshot, ExecutionStore, QueuedSubmission,
 };
 pub mod federate;
+pub mod federation_relay;
 pub mod fleet;
 pub mod greffe_policy_refresh;
 pub(crate) mod guidance;

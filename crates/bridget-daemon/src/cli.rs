@@ -536,8 +536,12 @@ fn run_with_args(args: Vec<String>) {
                     crate::cli_table::exit(2);
                 }
             },
+            Some("relay-client") => crate::federation_relay::run_client(&args[3..]),
+            Some("relay-server") => crate::federation_relay::run_server(&args[3..]),
             _ => {
-                eprintln!("Usage : bridget federation links [--state <dossier>] [--json]");
+                eprintln!(
+                    "Usage : bridget federation links [--state <dossier>] [--json] | relay-client | relay-server"
+                );
                 crate::cli_table::exit(2);
             }
         },

@@ -417,9 +417,12 @@ REMOTE
   } | ssh "${ssh_args[@]}" "$target" "$remote_command"
 }
 
+remote_relay_cap=""
+
 federation_master_preflight() {
   federation_remote_command "$remote_root" "$remote_socket"
-  {
+  local out
+  out=$({
     federation_remote_guards
     cat <<'REMOTE'
 federation_private_dir "$1"
@@ -427,9 +430,19 @@ federation_path "$2"; federation_ancestors "$2"
 [[ ${2%/*} == "$1" && -S "$2" ]] || federation_fail "socket maître distante absente"
 metadata=$(federation_metadata "$2")
 [[ "$metadata" == "$(id -u) 600" || "$metadata" == "$(id -u) 700" ]] || federation_fail "socket maître distante non privée"
-PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v socat >/dev/null || federation_fail "socat requis sur la machine maître"
+if bridget_remote=$(PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" command -v bridget 2>/dev/null) \
+   && [[ "$("$bridget_remote" federation relay-server --probe 2>/dev/null)" == brmx-v1 ]]; then
+  printf 'BRIDGET_RELAY_CAP=brmx-v1\n'
+else
+  PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v socat >/dev/null || federation_fail "socat requis sur la machine maître"
+fi
 REMOTE
-  } | ssh "${ssh_args[@]}" "$target" "$remote_command"
+  } | ssh "${ssh_args[@]}" "$target" "$remote_command") || return $?
+  if [[ "$out" == *BRIDGET_RELAY_CAP=brmx-v1* ]]; then
+    remote_relay_cap=brmx-v1
+  else
+    remote_relay_cap=""
+  fi
 }
 
 federation_stream_run() {
@@ -674,6 +687,15 @@ federation_run() {
       federation_recover_socket "$root" "$socket"
     fi
     federation_remote_preflight "$mode"
+    if [[ "${BRIDGET_FEDERATION_FORCE_SOCAT:-0}" != 1 && "${remote_relay_cap:-}" == brmx-v1 ]]; then
+      local bridget_bin
+      if bridget_bin=$(PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" command -v bridget 2>/dev/null) \
+         && [[ "$("$bridget_bin" federation relay-client --probe 2>/dev/null)" == brmx-v1 ]]; then
+        local remote_relay_cmd
+        remote_relay_cmd="exec env PATH=\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin bridget federation relay-server --socket '$remote_socket'"
+        exec "$bridget_bin" federation relay-client --socket "$socket" -- ssh "${ssh_args[@]}" "$target" "$remote_relay_cmd"
+      fi
+    fi
     local socat_bin
     socat_bin=$(PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v socat) || federation_fail "socat requis sur la machine cliente"
     # Borne de transport explicite : les canaux ne sont pas des missions.
