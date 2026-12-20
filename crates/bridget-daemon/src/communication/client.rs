@@ -226,7 +226,7 @@ pub(crate) fn oauth_clipboard_relay(
 ) -> Result<serde_json::Value, ClientError> {
     let mut connection = DaemonConnection::connect_until(
         socket,
-        std::time::Instant::now() + std::time::Duration::from_millis(1200),
+        std::time::Instant::now() + std::time::Duration::from_secs(4),
     )?;
     match connection.exchange(&WrapperToDaemon::RoleHandshake {
         role: ConnectionRole::Client,

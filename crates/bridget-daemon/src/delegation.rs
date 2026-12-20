@@ -1479,6 +1479,8 @@ pub fn validate_task_quality(
     }
 }
 
+const PENDING_DELEGATIONS_WHERE: &str = "json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available') OR (json_extract(payload,'$.state')='result_available' AND (json_extract(payload,'$.result_sent')=0 OR coalesce(json_extract(payload,'$.cleanup_done'),0)=0)) OR (json_extract(payload,'$.state')='failed' AND coalesce(json_extract(payload,'$.cleanup_done'),0)=0) OR (json_extract(payload,'$.state')='cancelled' AND (json_extract(payload,'$.workspace') IS NOT NULL OR json_extract(payload,'$.commit_view_prepare') IS NOT NULL) AND coalesce(json_extract(payload,'$.cleanup_done'),0)=0)";
+
 impl DelegationStore {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
@@ -1651,6 +1653,17 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             }
             Some(_) => return Err(rusqlite::Error::InvalidQuery),
         }
+        // Index partiels pour éviter le scan complet JSON de native_delegations
+        // à chaque tick 1 s (pending() + failed_for_owners()) sous Mutex<DaemonState>.
+        tx.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS native_delegations_pending \
+             ON native_delegations(task_id) WHERE {PENDING_DELEGATIONS_WHERE}; \
+             CREATE INDEX IF NOT EXISTS native_delegations_failed_unsent \
+             ON native_delegations(json_extract(payload,'$.owner'), task_id) \
+             WHERE json_extract(payload,'$.state')='failed' \
+               AND coalesce(json_extract(payload,'$.failure_sent'),0)=0 \
+               AND coalesce(json_extract(payload,'$.cleanup_done'),0)=1;"
+        ))?;
         tx.commit()?;
         let (notify, receiver) = std::sync::mpsc::sync_channel(1);
         let store = Self {
@@ -3330,7 +3343,10 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
     }
 
     pub fn pending(&self) -> Result<Vec<Task>, String> {
-        let mut statement=self.conn.prepare("SELECT payload FROM native_delegations WHERE json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available') OR (json_extract(payload,'$.state')='result_available' AND (json_extract(payload,'$.result_sent')=0 OR coalesce(json_extract(payload,'$.cleanup_done'),0)=0)) OR (json_extract(payload,'$.state')='failed' AND coalesce(json_extract(payload,'$.cleanup_done'),0)=0) OR (json_extract(payload,'$.state')='cancelled' AND (json_extract(payload,'$.workspace') IS NOT NULL OR json_extract(payload,'$.commit_view_prepare') IS NOT NULL) AND coalesce(json_extract(payload,'$.cleanup_done'),0)=0) ORDER BY task_id").map_err(|error|error.to_string())?;
+        let sql = format!(
+            "SELECT payload FROM native_delegations WHERE {PENDING_DELEGATIONS_WHERE} ORDER BY task_id"
+        );
+        let mut statement = self.conn.prepare(&sql).map_err(|error| error.to_string())?;
         statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|error| error.to_string())?

@@ -3296,3 +3296,47 @@ fn retention_517_delete_tree_union_bound_and_orphan_admitted_pressure() {
         MAX_RETAINED_TASKS - 1
     );
 }
+
+#[test]
+fn inc_20261220_b9e94278_pending_et_failed_for_owners_utilisent_les_index_partiels() {
+    let store = DelegationStore::open(Path::new(":memory:")).unwrap();
+
+    let pending_plan: Vec<String> = store
+        .conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN SELECT payload FROM native_delegations WHERE {PENDING_DELEGATIONS_WHERE} ORDER BY task_id"
+        ))
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        pending_plan
+            .iter()
+            .any(|line| line.contains("USING INDEX native_delegations_pending")),
+        "pending() doit utiliser l'index partiel native_delegations_pending : {pending_plan:?}"
+    );
+
+    let failed_plan: Vec<String> = store
+        .conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT payload FROM native_delegations \
+             WHERE json_extract(payload,'$.owner') IN (?1) \
+               AND json_extract(payload,'$.state')='failed' \
+               AND coalesce(json_extract(payload,'$.failure_sent'),0)=0 \
+               AND coalesce(json_extract(payload,'$.cleanup_done'),0)=1 \
+             ORDER BY task_id",
+        )
+        .unwrap()
+        .query_map(["owner-a"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        failed_plan
+            .iter()
+            .any(|line| line.contains("USING INDEX native_delegations_failed_unsent")),
+        "failed_for_owners() doit utiliser l'index partiel native_delegations_failed_unsent : {failed_plan:?}"
+    );
+}
