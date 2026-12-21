@@ -9,7 +9,7 @@ import { once } from 'node:events'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { requireThat } from './store.mjs'
-import { bytes, readRequest, json, replyFailure } from './network.mjs'
+import { bytes, readRequest, json, replyFailure, whileListening } from './network.mjs'
 
 export const stationId=id=>id!=='cle'&&typeof id==='string'&&/^[a-z0-9][a-z0-9-]{0,47}$/.test(id)
 const dns=id=>id+'.bridget.invalid'
@@ -93,7 +93,7 @@ export async function connectPeers({config,dir,receive,admin}){
   }
   const server=createServer({...identity,ca:[...peers.values()].map(peer=>peer.cert),requestCert:true,
     rejectUnauthorized:true,requestTimeout:30000,headersTimeout:12000,handshakeTimeout:8000},
-    (req,res)=>handle(req,res).catch(e=>replyFailure(res,e)))
+    whileListening((req,res)=>handle(req,res).catch(e=>replyFailure(res,e))))
   // Le poste peut ouvrir sa session avant que l’adresse privée soit disponible.
   // Seule l’écoute reprend. Une commande interrompue n’est jamais mise en file.
   let timer,closing=false,pending

@@ -11,7 +11,7 @@ import { desktopService } from './service.mjs'
 import { requireThat } from './store.mjs'
 import { enabled } from './bridge.mjs'
 import { createReceiptReader } from '../renderer/checks.mjs'
-import { readRequest, checkRequest, json, replyFailure, handleRemote, exclusive } from './network.mjs'
+import { readRequest, checkRequest, json, replyFailure, handleRemote, exclusive, whileListening } from './network.mjs'
 import { Devices, createPortal } from './web.mjs'
 import { ArchiveSync } from './sync.mjs'
 import { connectPeers, stationId } from './peers.mjs'
@@ -166,7 +166,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       requireThat(stale.isSocket()&&stale.uid===process.getuid(),'Le point de connexion local est occupé.')
       rmSync(socket)
     }
-    const server=createServer((req,res)=>{
+    const server=createServer(whileListening((req,res)=>{
       if(req.method==='GET'&&req.url==='/events'){
         res.writeHead(200,{'Content-Type':'application/x-ndjson'})
         res.write(JSON.stringify({type:'service-ready'})+'\n')
@@ -176,7 +176,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       }
       if(req.method!=='POST'||req.url!=='/call')return json(res,404,{ok:false})
       readRequest(req,18*1024*1024).then(q=>invoke(q)).then(value=>json(res,200,{ok:true,value})).catch(e=>replyFailure(res,e))
-    })
+    }))
     servers.push(server)
     await listen(server,socket)
     chmodSync(socket,0o600)

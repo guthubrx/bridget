@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { extname, join } from 'node:path'
 import guard from './vendor/http-guard-kit.cjs'
 import { line, requireThat, uuid } from './store.mjs'
-import { bytes, json, Problem, readRequest, replyFailure } from './network.mjs'
+import { bytes, json, Problem, readRequest, replyFailure, whileListening } from './network.mjs'
 import { esc } from '../renderer/escape.mjs'
 import { logoPath, mark } from '../renderer/mark.mjs'
 
@@ -159,5 +159,5 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true}){
     if(file==='index.html')data=data.toString().replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
     send(res,type,data)
   }
-  return createServer({requestTimeout:30000,headersTimeout:12000},(req,res)=>handle(req,res).catch(e=>replyFailure(res,e)))
+  return createServer({requestTimeout:30000,headersTimeout:12000},whileListening((req,res)=>handle(req,res).catch(e=>replyFailure(res,e))))
 }

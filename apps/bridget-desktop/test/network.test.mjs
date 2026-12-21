@@ -2,7 +2,7 @@ import test from 'node:test'
 import { stations } from './stations.mjs'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { createServer } from 'node:net'
+import { createConnection, createServer } from 'node:net'
 import { setTimeout as wait } from 'node:timers/promises'
 import { mkdtempSync, readFileSync, rmSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -42,6 +42,45 @@ async function portal(t,options={}){
   }
   return {...rest,devices,calls,request,post,pair}
 }
+
+for(const reprise of [false,true])test('arrêt du bureau avec une lecture en cours'+(reprise?' et une seconde requête sur la même connexion':''),{timeout:5000},async t=>{
+  const {devices}=fixture(t)
+  const code=devices.issue()
+  const token=devices.use(code.code,'Téléphone','test')
+  const entered=Promise.withResolvers(),release=Promise.withResolvers()
+  let calls=0
+  const server=createPortal({origin,devices,invoke:async()=>{
+    calls++
+    entered.resolve()
+    await release.promise
+    return 'lecture terminée'
+  }})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const socket=createConnection(server.address().port,'127.0.0.1')
+  const closed=once(server,'close',{signal:AbortSignal.timeout(2000)})
+  t.after(()=>{release.resolve();socket.destroy();if(server.listening)server.close()})
+  let received=''
+  socket.setEncoding('utf8')
+  socket.on('data',data=>{received+=data})
+  const body=JSON.stringify({name:'changes',params:{}})
+  const query=['POST /bureau/api HTTP/1.1','Host: bureau.example.test','Origin: '+origin,
+    'X-Authenticated-Sub: test','Cookie: __Secure-BridgetBureau='+token,'Connection: keep-alive',
+    'Content-Type: application/json','Content-Length: '+Buffer.byteLength(body),'',body].join('\r\n')
+  socket.write(query)
+  await entered.promise
+  server.close()
+  if(reprise){
+    const pending=once(server,'request')
+    socket.write(query)
+    await pending
+  }
+  release.resolve()
+  await Promise.all([closed,once(socket,'end')])
+  assert.equal(calls,1)
+  assert.match(received,/200 OK[\s\S]*lecture terminée/)
+  if(reprise)assert.match(received,/503 Service Unavailable[\s\S]*pas été transmise/)
+})
 
 test('la fenêtre fermée ne permet pas une seconde ouverture de la même base',t=>{
   const {dir}=fixture(t)

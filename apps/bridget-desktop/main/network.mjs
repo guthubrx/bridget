@@ -50,6 +50,23 @@ export function exclusive(dir){
 export class Problem extends Error {
   constructor(status,message){super(message);this.status=status}
 }
+
+// close() retire l'écoute mais une connexion occupée peut encore recevoir une
+// commande. Finir chaque réponse admise, puis rendre la connexion au client.
+export function whileListening(handle){
+  return function(req,res){
+    const server=this
+    if(!server.listening){
+      res.setHeader('Connection','close')
+      res.setHeader('Cache-Control','no-store')
+      return replyFailure(res,new Problem(503,'Le bureau se ferme. Cette demande n’a pas été transmise. Attendez la reconnexion avant de la refaire.'))
+    }
+    res.once('finish',()=>{
+      if(!server.listening)setImmediate(()=>server.closeIdleConnections())
+    })
+    return handle(req,res)
+  }
+}
 export async function bytes(req,max){
   const data=[]
   let total=0

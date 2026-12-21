@@ -111,5 +111,6 @@ test('les chemins du gestionnaire de services sont protégés sans interpréteur
   const linux=definition('linux','/usr/bin/node',entry,'/100% $HOME')
   assert.ok(linux.includes('"/100%% $$HOME"'))
   assert.match(linux,/UMask=0077/)
+  assert.match(linux,/KillMode=mixed\nSendSIGKILL=no\nTimeoutStopSec=150\n/)
   assert.throws(()=>definition('linux','/bin/node','/tmp/app\nExecStart=autre','/tmp'),/Chemin/)
 })

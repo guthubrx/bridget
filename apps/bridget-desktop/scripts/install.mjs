@@ -126,7 +126,9 @@ UMask=0077
 NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=15
-TimeoutStopSec=45
+KillMode=mixed
+SendSIGKILL=no
+TimeoutStopSec=150
 
 [Install]
 WantedBy=default.target
