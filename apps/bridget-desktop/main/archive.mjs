@@ -470,7 +470,7 @@ export class Archive {
       }
       for(const msg of messages)count+=s.history.saveMessage(f.id,msg)
       if(messages.length)s.run('UPDATE threads SET updated=max(updated,?) WHERE id=?',messages.reduce((ts,m)=>Math.max(ts,m.time),0),f.id)
-      for(const entry of steps)s.history.saveStep(f.id,turn,entry)
+      for(const entry of steps)s.history.saveStep(f.id,turn,entry,!!saved)
       s.run('INSERT OR REPLACE INTO turns(thread,turn,stamp,meta) VALUES(?,?,?,?)',f.id,turn,missing?'':signature,JSON.stringify({...meta,missing,files}))
       return count
     })

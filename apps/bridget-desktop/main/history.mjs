@@ -97,10 +97,13 @@ export class History {
       return {added,missing:0,files:meta.files,steps}
     })
   }
-  saveStep(thread,turn,{ref,position,time,kind,status='',label,detail}){
+  saveStep(thread,turn,{ref,position,time,kind,status='',label,detail},resuming=false){
     const raw=JSON.stringify(detail)
     const hash=digest(raw)
-    if(!this.s.one('SELECT 1 FROM outputs WHERE hash=?',hash))
+    // La clé étrangère d'une étape identique atteste déjà sa sortie. Sur un
+    // tour repris, relire chaque gros résultat disperse les accès sur le disque.
+    const known=resuming&&this.s.one('SELECT 1 FROM steps WHERE thread=? AND turn=? AND ref=? AND detail=?',thread,turn,ref,hash)
+    if(!known&&!this.s.one('SELECT 1 FROM outputs WHERE hash=?',hash))
       this.s.run('INSERT INTO outputs(hash,bytes) VALUES(?,?)',hash,deflateRawSync(raw,{level:1}))
     this.s.run(`INSERT INTO steps(thread,turn,ref,position,time,kind,status,label,detail) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(thread,turn,ref) DO UPDATE SET position=excluded.position,time=excluded.time,kind=excluded.kind,

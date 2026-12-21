@@ -22,6 +22,10 @@ import { configuration, socketPath, verifiedRetirements } from './connection.mjs
 const modifying=new Set(['agent','project','group','ungroup','editProject','editThread','newThread','draft','changeTarget','back',
   'send','intervene','attachIncoming','settings','link','transform','spawn','archiveImport','confirm'])
 
+// Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
+// le statut et les notifications restent disponibles, sans différer un envoi.
+const readsJournal=new Set(['tree','thread','list','findMessages','steps','stepDetail','piece','receipt','inbox','questions','subagents'])
+
 export async function listen(server,...args){
   server.listen(...args)
   await once(server,'listening')
@@ -82,6 +86,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       active++
       try{
         const {name,params}=q
+        if(readsJournal.has(name)&&sync?.checkpoint)await sync.checkpoint
         const result=await guardCommand(service.store,q,()=>{
           if(remote)return handleRemote(service,q,device)
           requireThat(Object.hasOwn(service.commands,name),'Action inconnue sur ce poste.')
@@ -122,7 +127,10 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       }
       if(q.action==='anchors'||q.action==='anchorScope'){
         requireThat(from===id||canLink(sender),'Ce poste ne peut pas consulter les rattachements.')
-        if(q.action==='anchorScope')return anchorScope(service.store.db,q.nonce)
+        if(q.action==='anchorScope'){
+          const scope=()=>anchorScope(service.store.db,q.nonce)
+          return sync?.checkpoint?sync.checkpoint.then(scope):scope()
+        }
         checkAnchors(q.refs)
         if(!q.refs.length)return []
         const selection=JSON.stringify(q.refs)
@@ -133,6 +141,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         const previous=[...resolving.values()].at(-1)
         const promise=(async()=>{
           if(previous)await previous.catch(()=>{})
+          if(sync?.checkpoint)await sync.checkpoint
           const links=await readIsolated('anchors',q.refs,dir,journalMemo)
           return links.map((link,i)=>({id:q.refs[i].id,link}))
         })().finally(()=>resolving.delete(selection))
@@ -258,6 +267,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     const readReceipts=createReceiptReader()
     function inspect(){
       if(closing)return
+      if(sync.checkpoint){sync.checkpoint.then(inspect);return}
       const {store,bridge}=service
       const projects=store.all('SELECT * FROM projects').filter(p=>enabled(store,p,'bridget'))
       const known=new Set()

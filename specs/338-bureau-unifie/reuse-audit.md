@@ -158,3 +158,11 @@ Dans renderer/app.mjs, la sélection du fil vérifie déjà la cible et sait que
 ## Navigation pendant une actualisation
 
 Les fonctions de renderer/navigation.mjs produisent déjà le contenu complet de chaque zone et renderer/ui.mjs reçoit les clics sur le document. Conserver la zone en place quand le même contenu est rendu à nouveau. L’aide et la recherche suivent les mêmes règles, la vue redessinée en cas de changement reste la seule cible. Aucun gestionnaire de geste ni système de navigation supplémentaire.
+
+## Recopie du journal SQLite
+
+Le bureau utilise déjà le journal SQLite avec écriture durable et un seul propriétaire des échanges. Le suivi existant rend la main entre les groupes et attend leur fin avant la fermeture. Réutiliser ces points pour déclencher et attendre la recopie, sans ajouter de planificateur. Le lecteur de la source reste strictement en lecture seule. La recopie utilise exclusivement la base de destination et les commandes natives de SQLite. Aucune copie des messages entre fils de travail, aucune nouvelle table, aucune nouvelle dépendance.
+
+## Résultats déjà conservés
+
+La contrainte de référence steps.detail vers outputs.hash est active à chaque ouverture et l’unicité de (thread, turn, ref) possède déjà son index. Utiliser cette référence pour une étape existante et le contrôle de contenu du lecteur pour les nouveaux rattachements. Aucune liste persistante ni cache supplémentaire. Les mises à jour de métadonnées et le traitement d’une modification dans le journal gardent leur chemin actuel.

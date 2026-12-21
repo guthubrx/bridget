@@ -1,6 +1,7 @@
 import test from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
 import assert from 'node:assert/strict'
-import { mkdtempSync,renameSync,rmSync,writeFileSync } from 'node:fs'
+import { mkdtempSync,readFileSync,renameSync,rmSync,writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { archiveSample,prefix } from './archive-sample.mjs'
@@ -392,4 +393,144 @@ test('ancien format, deux réponses sans tour et plusieurs niveaux de bifurcatio
   assert.deepEqual(ms.slice(0,3).map(m=>m.role),['user','assistant','assistant'])
   assert.equal(ms.length,8)
   assert.ok(!ms.some(m=>m.body==='Après la séparation'))
+})
+
+function journalCase(t){
+  const dir=mkdtempSync(join(tmpdir(),'suivi-journal-'))
+  const file=join(dir,'desktop.db'),s=new Store(file)
+  const sync=new ArchiveSync({archive:{s},dir,automatic:false})
+  const read=()=>s.db.prepare('PRAGMA main.wal_checkpoint(NOOP)').get()
+  const threshold=()=>s.db.prepare('PRAGMA wal_autocheckpoint').get().wal_autocheckpoint
+  const original=threshold()
+  t.after(async()=>{await sync.close();s.close();rmSync(dir,{recursive:true,force:true})})
+  const bytes=s.db.prepare('PRAGMA page_size').get().page_size*(original+80)
+  s.db.exec('CREATE TABLE volumes(data BLOB)')
+  const write=()=>s.transaction(()=>s.run('INSERT INTO volumes VALUES (zeroblob(?))',bytes))
+  return {file,s,sync,read,threshold,original,write,bytes}
+}
+
+const [major,minor,revision]=process.versions.sqlite.split('.').map(Number)
+const compatible=major>3||major===3&&(minor>51||minor===51&&revision>=3)
+
+// La vérification se fait exactement à la validation, avant d’avoir rendu la main.
+// Aucun seuil de temps dépendant du disque ou du système de test.
+test('le suivi peut servir les autres postes avant la recopie et attend sa fin à la fermeture',{skip:!compatible},async t=>{
+  const {s,sync,read,threshold,original,write,file,bytes}=journalCase(t)
+  let pending
+  sync.work=async()=>{
+    write()
+    const {log,checkpointed}=read()
+    pending=log-checkpointed
+  }
+  await sync.control('start')
+  await sync.tick()
+  assert.ok(pending>=original,'La validation a recopié le journal dans la boucle qui reçoit les connexions.')
+  assert.ok(threshold()>original)
+  assert.equal(s.db.prepare('PRAGMA synchronous').get().synchronous,2)
+  assert.equal(s.one('SELECT length(data) n FROM volumes').n,bytes)
+  await sync.close()
+  assert.equal(threshold(),original)
+  const {log,checkpointed}=read()
+  assert.equal(log,checkpointed)
+  s.close()
+  const reopened=new DatabaseSync(file,{readOnly:true})
+  try{
+    assert.equal(reopened.prepare('SELECT length(data) n FROM volumes').get().n,bytes)
+    assert.equal(reopened.prepare('PRAGMA quick_check').get().quick_check,'ok')
+  }finally{reopened.close()}
+})
+
+test('un lecteur garde son instantané pendant la recopie puis le suivi absorbe le retard',{skip:!compatible},async t=>{
+  const {s,sync,read,threshold,original,write,file}=journalCase(t)
+  const reader=new DatabaseSync(file,{readOnly:true})
+  try{
+    reader.exec('BEGIN')
+    const count=()=>reader.prepare('SELECT count(*) n FROM volumes').get().n
+    assert.equal(count(),0)
+    sync.work=async()=>write()
+    await sync.control('start')
+    await sync.tick()
+    await sync.control('pause')
+    assert.equal(threshold(),original)
+    assert.equal(count(),0)
+    const {log,checkpointed}=read()
+    assert.ok(log-checkpointed>=original)
+    assert.equal(s.one('SELECT count(*) n FROM volumes').n,1)
+  }finally{reader.close()}
+  sync.work=async()=>{}
+  await sync.control('start')
+  await sync.tick()
+  await sync.close()
+  const {log,checkpointed}=read()
+  assert.equal(log,checkpointed)
+})
+
+test('le passage suivant laisse finir la recopie sans bloquer la boucle de service',async t=>{
+  const {sync}=journalCase(t)
+  const {promise,resolve}=Promise.withResolvers()
+  let started=false,work=0,done=false
+  sync.journal={check(){started=true;return promise}}
+  sync.work=async()=>{work++}
+  await sync.control('start')
+  const first=sync.tick().then(()=>{done=true})
+  try{
+    await new Promise(go=>setImmediate(go))
+    assert.ok(started)
+    assert.equal(done,false)
+    const next=sync.tick()
+    assert.equal(work,1)
+    resolve()
+    await Promise.all([first,next])
+  }finally{resolve()}
+  assert.ok(done)
+})
+
+test('un long tour relu vérifie le détail existant sans reparcourir les sorties déjà associées',async t=>{
+  const {sync,db,s,turn,threadOf,user,final}=sample(t)
+  const tools=Array.from({length:64},(_,i)=>({type:'command_execution',input:'lire '+i,output:'Relevé '+i}))
+  turn('a',3,[user,...tools,final],'running')
+  await sync.control('start')
+  await drain(sync)
+  const id=threadOf('a').id
+  const get=s.one.bind(s)
+  let outputs=0
+  s.one=(sql,...args)=>{
+    if(sql.includes('FROM outputs WHERE hash='))outputs++
+    return get(sql,...args)
+  }
+  db.exec("UPDATE "+prefix+"turn_items SET status='failed' WHERE turn_item_id='a3-2'")
+  db.exec("UPDATE "+prefix+"turn_items SET payload_json=json_set(payload_json,'$.output','Relevé corrigé') WHERE turn_item_id='a3-3'")
+  db.exec("UPDATE "+prefix+"runs SET status='completed' WHERE run_id='a3'")
+  await drain(sync)
+  assert.equal(outputs,1)
+  const {rows}=s.history.steps({id,turn:'t3:a3'})
+  assert.equal(rows[1].status,'failed')
+  assert.equal(s.history.detail({id,event:rows[1].id}).output,'Relevé 1')
+  assert.equal(s.history.detail({id,event:rows[2].id}).output,'Relevé corrigé')
+  const step={ref:'bis',position:70,time:1,kind:'command_execution',label:'Lire',detail:{output:'Relevé 1'}}
+  s.history.saveStep(id,'t3:a3',step)
+  assert.equal(outputs,2)
+  assert.deepEqual(s.all('PRAGMA foreign_key_check'),[])
+})
+
+test('un fichier de journal indisponible rend la main au mécanisme natif et ne crée aucune base',{skip:!compatible},async t=>{
+  const {s,sync,threshold,original,write,file}=journalCase(t)
+  // Rendre le fichier désigné au lecteur indisponible juste avant son ouverture.
+  // La véritable base de test reste à sa place et sa connexion reste valide.
+  const path=file+'.autre'
+  writeFileSync(path,'')
+  t.mock.method(s.db,'location',()=>path)
+  let guard
+  sync.work=async()=>{
+    guard=threshold()
+    rmSync(path)
+    write()
+  }
+  await sync.control('start')
+  await sync.tick()
+  assert.ok(guard>original)
+  assert.equal(threshold(),original)
+  assert.equal(s.one('SELECT count(*) n FROM volumes').n,1)
+  assert.throws(()=>readFileSync(path),{code:'ENOENT'})
+  assert.equal(sync.status().error,'')
 })

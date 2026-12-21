@@ -52,3 +52,15 @@ Le parcours du navigateur a rencontré le texte de chargement entre deux lecture
 ## Sélection d’un agent pendant la synchronisation
 
 Une consultation des deux postes a laissé l’ancienne conversation visible après un clic. Le témoin impose l’actualisation de la liste entre l’appui et le relâchement. Malgré un contenu identique, la ligne disparaît et le navigateur ne transmet aucun clic. Remplacer les seules zones dont le contenu a changé et conserver les actions déléguées au document. Vérifier la recherche, le retour aux groupes, le clic droit et la conservation des données. Ne jamais fabriquer de clic ni reprendre une commande.
+
+## Disponibilité du poste pendant la recopie du journal
+
+À la reprise simultanée des trois postes, le Mac prend 34,6 secondes pour rendre une lecture de parc, alors que les autres terminent en 4,2 secondes. Deux ouvertures de connexion dépassent les cinq secondes. Pendant la vérification d’une sauvegarde, une reprise isolée sur une copie de la même base reproduit une pause du service de 35,6 secondes. Une seule validation SQLite y passe 35,47 secondes. Les 440 échantillons de la boucle principale la montrent dans l’écriture des pages du journal vers la base.
+
+Conserver un seul écrivain des données métier, les transactions et la durabilité complète. Utiliser uniquement sur un moteur compatible la recopie passive de SQLite dans un fil de travail temporaire. Vérifier la quantité restante sans déclencher de recopie sur le fil qui sert les messages. Ne pas répéter les contrôles si le premier est encore actif. En cas d’échec revenir au fonctionnement antérieur. Garder dans tous les cas une protection native contre l’accumulation et attendre la fin d’une recopie à l’arrêt. Tester avec une lecture en cours, une grande écriture, plusieurs passages, la mise en pause et la réouverture. Sur la même sauvegarde comparer les pauses, les fils et les pièces. Aucun changement de délai réseau ni rejeu de commande.
+
+Références consultées le 21 décembre 2026. [Fonctionnement du journal et versions corrigées](https://sqlite.org/wal.html), [recopie passive](https://sqlite.org/c3ref/wal_checkpoint_v2.html), [contrôle sans écriture](https://sqlite.org/pragma.html#pragma_wal_checkpoint). Les deux Mac utilisent SQLite 3.54.1 et le serveur utilise SQLite 3.54.0.
+
+## Réouverture d’une réponse longue
+
+La première correction déplace la recopie. La lecture du même fichier pendant celle-ci peut encore suspendre la boucle pendant 31 secondes. Le suivi doit donc attendre de façon asynchrone la fin de la recopie avant de rouvrir le fichier. Les demandes de statut et les connexions restent disponibles. La mesure suivante isole une seconde attente dans une réponse de 7 268 étapes. Une lecture complète a recherché 12 650 résultats d’outil pour 451 ajouts. Une même étape avec la même empreinte prouve déjà l’existence du résultat. Vérifier cette référence locale pendant la transaction, conserver les mises à jour de statut et ne relire la table des sorties que pour les étapes nouvelles ou différentes. Comparer les pauses et relire le résultat après fermeture.

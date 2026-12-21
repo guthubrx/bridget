@@ -165,9 +165,11 @@ Exécuter le programme `app/scripts/install.mjs` du paquet avec Node. Les param�
 
 ## Relier le poste de mesure et les outils
 
-La version 1.3.2 conserve les profils des versions 1.3.1, 1.3.0 et 1.2.6. Avant le changement, fermer les terminaux dans la fenêtre prévue, vérifier les brouillons, les transferts et les opérations actives. Arrêter normalement le service et sauvegarder le profil, sa configuration et la version installée. Le premier démarrage construit un index supplémentaire sur les appels de délégation. Attendre la fin de la création avant de se reconnecter.
+La version 1.3.3 conserve les profils des versions 1.3.2, 1.3.1, 1.3.0 et 1.2.6. Avant le changement, fermer les terminaux dans la fenêtre prévue, vérifier les brouillons, les transferts et les opérations actives. Arrêter normalement le service et sauvegarder le profil, sa configuration et la version installée. Le premier démarrage construit un index supplémentaire sur les appels de délégation. Attendre la fin de la création avant de se reconnecter.
 
 Sur Mac, la fenêtre et les autres postes interrogent le même service. Utiliser le type de processus `Standard` fourni par l’installateur. Lors d’une mise à jour, vérifier ce champ dans la définition existante avant de la recharger. Une ancienne définition `Background` peut priver les lectures de temps processeur sous forte charge. Conserver les chemins et les droits du poste. Contrôler ensuite le dernier message et les liens vers les missions depuis chaque poste autorisé.
+
+Sur les postes qui suivent les échanges et utilisent SQLite 3.51.3 ou une version plus récente, le service garde la validation complète des transactions. Il demande la recopie passive du journal dans un fil de travail temporaire. Sur un disque occupé, les nouvelles lectures du fil peuvent attendre cette recopie. Le statut et les connexions restent disponibles. Avec une version antérieure ou si le fil de travail est indisponible, SQLite retrouve sa recopie habituelle. Ne pas déplacer une base ouverte ni séparer ses fichiers.
 
 Une première lecture de Consommation après redémarrage peut durer plus longtemps. Lors des suivantes, le poste utilise les empreintes des appels déjà décodés. Aucun message, résultat de commande, droit ou lien vers un fil ne figure dans cette mémoire. Elle se limite aux 8 192 premières entrées admissibles de la dernière sélection et disparaît à l’arrêt. Les autres entrées restent lues à la demande. Le service vérifie toujours la propriété du fil, les demandes et le journal actuels.
 

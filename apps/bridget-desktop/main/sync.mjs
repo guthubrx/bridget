@@ -2,6 +2,7 @@
 // Le navigateur voit l’avancement mais n’ouvre jamais la source du poste.
 import { lstatSync,statfsSync } from 'node:fs'
 import { SourceReader } from './source-reader.mjs'
+import { followJournal } from './checkpoint.mjs'
 import { writable } from './custody.mjs'
 import { requireThat } from './store.mjs'
 
@@ -37,6 +38,7 @@ export class ArchiveSync {
     this.schedule(0)
   }
   get pending(){return this.priority.size+this.backlog.size>0}
+  get checkpoint(){return this.journal?.pending}
   // La lecture d’un fil déjà retenu peut changer l’ordre du rattrapage,
   // jamais son périmètre ni le droit d’activer la copie depuis un navigateur.
   opening(thread){
@@ -87,6 +89,9 @@ export class ArchiveSync {
       await this.task
       if(this.mode==='paused'){
         this.disconnect()
+        const finished=this.journal?.close?.()
+        this.journal=null
+        await finished
         this.notify()
       }
     }else{
@@ -103,15 +108,20 @@ export class ArchiveSync {
     clearTimeout(this.timer)
     await this.task
     this.disconnect()
+    await this.journal?.close?.()
   }
   tick(force=false){
     if(this.task)return this.task
     if(this.stopped||this.mode!=='on')return
     clearTimeout(this.timer)
+    this.journal??=followJournal(this.s.db)??{}
     this.task=this.work(force).catch(error=>{
       this.disconnect()
       this.error=error.code==='ENOSPC'||error.errcode===13?space:unreadable
-    }).finally(()=>{
+    }).finally(async()=>{
+      // Sur un volume cloné, la lecture suivante peut attendre le même fichier.
+      // Suspendre ce cycle de copie sans monopoliser la boucle du service.
+      await this.journal.check?.()
       this.task=null
       this.schedule(this.error?retry:this.reset?0:this.pending?12:interval)
     })

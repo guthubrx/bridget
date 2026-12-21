@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { startStation } from '../main/server.mjs'
+import { ArchiveSync } from '../main/sync.mjs'
 import { connectWindow, sendLocal } from '../main/connection.mjs'
 import { Store } from '../main/store.mjs'
 import { createPortal, Devices } from '../main/web.mjs'
@@ -483,4 +484,32 @@ test('deux périodes concurrentes, références minimales et liens reçus incomp
   const sent=reads
   assert.equal((await read()).linksAvailable,false)
   assert.equal(reads,sent)
+})
+
+test('un autre poste peut entrer et consulter le suivi pendant la recopie du journal',async t=>{
+  const [a,b]=await stations(t)
+  await a.open()
+  await b.open()
+  const p=b.store.project(b.dir)
+  const person=b.store.agent(p.id,{name:'Alice',kind:'local'})
+  const f=await b.call('newThread',{agent:person.id})
+  const copy=Promise.withResolvers(),pending=Promise.withResolvers()
+  let finished=false
+  t.mock.getter(ArchiveSync.prototype,'checkpoint',function(){
+    if(this.dir!==b.dir||finished)return
+    pending.resolve(true)
+    return copy.promise
+  })
+  const read=a.call('thread',{id:f.id},b.id)
+  try{
+    assert.equal(await Promise.race([pending.promise,read.then(()=>false)]),true)
+    assert.equal((await b.call('health')).id,b.id)
+    assert.equal((await a.call('syncStatus',{},b.id)).mode,'off')
+    assert.ok((await a.call('changes',{},b.id)).revision)
+    assert.equal(b.store.writes.size,0)
+  }finally{finished=true;copy.resolve()}
+  const result=await read
+  assert.ok(!result.offline)
+  assert.equal(result.id,f.id)
+  assert.equal(result.messages.length,0)
 })
