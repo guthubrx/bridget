@@ -1211,8 +1211,36 @@ Un humain peut accorder ou retirer des droits natifs à une instance avec
 `bridget delegate-grant`, dans un terminal humain. Le grant porte sur l'instance,
 une racine absolue et une posture maximale. Le MCP ne crée jamais ce grant.
 
-Un grant n'est requis que pour la voie 148 : `discovery` sans preuve de droits du
-parent. Une délégation héritée d'un parent attesté n'en demande aucun.
+La voie historique peut demander cette autorisation pour une lecture sans preuve
+de droits du parent. Une délégation héritée d'un parent attesté n'en demande aucune.
+
+### Autoriser un client de commande
+
+Dans un terminal sur le poste du client, vérifiez son identité et le chemin réel du
+dépôt ouvert avant de donner un mandat.
+
+```sh
+bridget delegate-grant "$CLIENT" --cwd "$DEPOT" --posture discovery --operator
+```
+
+Utilisez `development` pour permettre aussi des modifications. Le plafond
+s'applique à ce projet et à cette instance. Il ne donne ni accès complet ni
+autorisation réseau supplémentaire. Les moteurs incapables de respecter les
+restrictions sont exclus. L'option ordinaire sans `--operator` ne suffit pas.
+Le catalogue indique le niveau effectif dans `operator_grant`.
+
+Pour retirer le mandat, utilisez la commande de révocation habituelle.
+
+```sh
+bridget delegate-grant "$CLIENT" --cwd "$DEPOT" --posture discovery --revoke
+```
+
+Avant une nouvelle remise, Bridget vérifie la même instance, le même hôte, le
+même projet et la même décision. Une courte déconnexion peut être résorbée
+par le retour de cette instance. Une autre instance doit être autorisée à part.
+Le remplacement ou le retrait du mandat bloque les nouvelles remises. Une
+demande déjà admise garde son suivi sans deuxième envoi. Après une coupure,
+relisez les droits et le reçu avant toute nouvelle décision.
 
 La révocation reste prioritaire. Elle ferme les nouvelles demandes du même agent,
 même après changement d'instance, héritage compris (`delegation_grant_required`).

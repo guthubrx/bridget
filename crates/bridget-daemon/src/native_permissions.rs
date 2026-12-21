@@ -2508,8 +2508,24 @@ fn child_policy_reader_catalogue_scope171<'a>(
             parent.source == "provider_turn",
         )?;
         let mut policy = parent.provider_policy.clone();
-        let readonly = posture == Some(SpawnPosture::Discovery);
-        match (parent.driver.as_str(), definition.protocol.as_str()) {
+        // Un client de commande ne porte pas de session de modèle. Il
+        // exprime seulement un plafond. Traduire les bornes du projet avant
+        // les contrôles ordinaires sur le moteur de destination.
+        let operator = parent.source == "operator_grant";
+        let readonly = posture == Some(SpawnPosture::Discovery) || (operator && posture.is_none());
+        let driver = if operator {
+            if !readonly && policy["write"] != true {
+                return Err("permission_not_inherited".into());
+            }
+            policy = json!({"kind":"codex","approval_policy":"never","approvals_reviewer":"user",
+                "sandbox_policy": if readonly {json!({"type":"readOnly","networkAccess":false})}
+                    else {json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":[],
+                        "excludeTmpdirEnvVar":true,"excludeSlashTmp":true})}});
+            "codex_app_server"
+        } else {
+            parent.driver.as_str()
+        };
+        match (driver, definition.protocol.as_str()) {
             ("codex_app_server", "codex_app_server") => {
                 if policy["sandbox_policy"]["type"] == "externalSandbox" {
                     return Err("provider_confinement_unavailable".into());

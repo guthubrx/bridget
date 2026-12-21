@@ -1143,6 +1143,8 @@ struct DaemonState {
         ),
     >,
     native_permission_refusals: HashMap<String, String>,
+    // Vérifications d'origine en cours, une seule peut valider sa décision par cible.
+    operator_grants_in_progress: HashMap<String, Uuid>,
     workspace_work: Arc<Mutex<native_delegation::WorkspaceWork>>,
     /// La projection projet historique ne conserve pas son origine.
     t3_project_connections: HashSet<String>,
@@ -5475,6 +5477,7 @@ impl DaemonState {
             t3_thread_bindings: HashMap::new(),
             native_permission_facts: HashMap::new(),
             native_permission_refusals: HashMap::new(),
+            operator_grants_in_progress: HashMap::new(),
             workspace_work: Arc::new(Mutex::new(native_delegation::WorkspaceWork::default())),
             t3_project_connections: HashSet::new(),
             observations,
@@ -11994,6 +11997,18 @@ fn announce_communication_project_inner(
         let foreign = host_ok
             && owner.is_some()
             && ((host != st.host && t3 && source == CommunicationProjectSource::T3)
+                || (source == CommunicationProjectSource::Git
+                    && host != st.host
+                    && !native_owner
+                    && st
+                        .conn_instances
+                        .get(conn_id)
+                        .and_then(|id| st.presences.get(id))
+                        .is_some_and(|p| {
+                            p.transport == "operator"
+                                && p.agent_type == "operator"
+                                && p.mode == Some(PresenceMode::Cli)
+                        }))
                 || native_command.is_some())
             && owner
                 .as_ref()

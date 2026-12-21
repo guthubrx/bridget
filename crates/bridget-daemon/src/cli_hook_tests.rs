@@ -26,9 +26,24 @@ fn delegation_grant_requires_explicit_root_and_closed_options() {
             "Regional".into(),
             "/tmp/project".into(),
             SpawnPosture::Development,
-            true
+            true,
+            false
         )
     );
+    let base = [
+        "client",
+        "--cwd",
+        "/tmp/project",
+        "--posture",
+        "discovery",
+        "--operator",
+    ];
+    assert!(parse_delegate_grant(&argv(&base)).unwrap().4);
+    for last in ["--operator", "--revoke"] {
+        let mut args = argv(&base);
+        args.push(last.into());
+        assert!(parse_delegate_grant(&args).is_err());
+    }
     for args in [
         argv(&[]),
         argv(&["agent"]),
