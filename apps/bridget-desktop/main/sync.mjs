@@ -165,6 +165,7 @@ export class ArchiveSync {
         if(saved){
           entry.ordinal=saved.ordinal
           entry.stamp=saved.stamp
+          entry.recorded=saved.stamp
           entry.missing=saved.missing
           entry.done=true
           entry.available=true
@@ -238,17 +239,20 @@ export class ArchiveSync {
         entry.runs=entry.runs.filter(r=>missing.has('t3:'+r.run_id))
       }
     }
-    const run=urgent?entry.recent.shift():entry.runs.pop()
+    // Retirer un groupe de la file seulement une fois sa transaction validée.
+    const copied=!urgent&&entry.runs.length>1?await this.archive.copyKnown(reader,p,f,entry.runs,row):0
+    if(copied)entry.runs.length-=copied
+    const run=urgent?entry.recent.shift():copied?null:entry.runs.pop()
+    let update=copied
     if(run){
       const current=run.thread_id===row.thread_id&&!run.legacy&&active(run.status)?
         await reader.current(run.run_id,run.thread_id):run
-      if(current){
-        const update=await this.archive.copyTurn(reader,p,f,current,row,{deep:urgent||active(current.status)})
-        if(update){
-          this.dirty=true
-          this.lastChange=Date.now()
-        }
-      }
+      if(current)update=await this.archive.copyTurn(reader,p,f,current,row,{deep:urgent||active(current.status)})
+    }
+    if(update){
+      entry.recorded=null
+      this.dirty=true
+      this.lastChange=Date.now()
     }
     entry.available=true
     if(urgent&&entry.recent.length){
@@ -256,6 +260,9 @@ export class ArchiveSync {
       return
     }
     if(this.backlog.has(entry)&&(!entry.runs||entry.runs.length))return
+    // Un événement sur un autre fil ne doit pas provoquer une écriture
+    // durable pour chaque réponse encore ouverte et inchangée.
+    if(!this.backlog.has(entry)&&entry.done&&entry.recorded===entry.stamp)return
     this.backlog.delete(entry)
     entry.runs=null
     entry.onlyMissing=false
@@ -268,6 +275,7 @@ export class ArchiveSync {
       this.s.run('INSERT OR REPLACE INTO sync_progress(remote,thread,stamp,ordinal,missing) VALUES(?,?,?,?,?)',
         row.thread_id,f.id,entry.stamp,entry.ordinal,missing)
     })
+    entry.recorded=entry.stamp
   }
   async work(force){
     if(this.archive.busy)return

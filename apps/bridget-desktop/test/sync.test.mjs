@@ -249,6 +249,129 @@ test('une page ancienne sans autre tour est complète dès sa première lecture'
   assert.equal(threadOf('e').messages.length,48)
 })
 
+test('pendant une réponse, ne retraiter que les étapes modifiées puis tout vérifier à la fin',async t=>{
+  const {sync,db,s,turn,threadOf,user,final}=sample(t)
+  const tools=Array.from({length:32},(_,i)=>({type:'command_execution',input:'lire '+i,output:'Compte rendu '+i}))
+  turn('a',3,[user,...tools,{...final,streaming:true}],'running')
+  await sync.control('start')
+  await drain(sync)
+  const f=threadOf('a'),save=s.history.saveStep.bind(s.history)
+  let written=0
+  s.history.saveStep=(...a)=>{written++;return save(...a)}
+  const total=()=>s.one('SELECT total_changes() n').n
+  const n=total()
+  db.exec("UPDATE "+prefix+"threads SET title='Autre titre' WHERE thread_id='d'")
+  await drain(sync)
+  assert.equal(total(),n)
+  const edit=db.prepare("UPDATE "+prefix+"turn_items SET updated_at=?,payload_json=json_set(payload_json,?,?) WHERE turn_item_id=?")
+  edit.run('2026-03-01','$.text','Nouvelle réponse','a3-33')
+  await drain(sync)
+  assert.equal(written,0)
+  assert.equal(threadOf('a').messages.at(-1).meta.steps,32)
+  edit.run('2026-03-02','$.output','Compte rendu tardif','a3-1')
+  await drain(sync)
+  assert.equal(written,1)
+  const row=s.history.steps({id:f.id,turn:'t3:a3'}).rows[0]
+  assert.equal(s.history.detail({id:f.id,event:row.id}).output,'Compte rendu tardif')
+  db.exec("UPDATE "+prefix+"runs SET status='completed' WHERE run_id='a3'")
+  await drain(sync)
+  assert.equal(written,33)
+  assert.equal(threadOf('a').messages.at(-1).body,'Nouvelle réponse')
+})
+
+test('après annulation de l’écriture, les sorties manquantes sont relues à la reprise',async t=>{
+  const {sync,db,s,turn,threadOf,user,final}=sample(t)
+  turn('a',3,[user,{type:'command_execution',input:'lire',output:'Premier état'},final],'running')
+  await sync.control('start')
+  await drain(sync)
+  const save=s.history.saveStep.bind(s.history)
+  s.history.saveStep=(...a)=>{save(...a);throw Error('Écriture interrompue')}
+  db.exec("UPDATE "+prefix+"turn_items SET updated_at='2026-03-02',payload_json=json_set(payload_json,'$.output','État à reprendre') WHERE turn_item_id='a3-1'")
+  assert.equal((await drain(sync)).issues.length,1)
+  const id=threadOf('a').id
+  const event=s.history.steps({id,turn:'t3:a3'}).rows[0].id
+  assert.equal(s.history.detail({id,event}).output,'Premier état')
+  s.history.saveStep=save
+  await sync.control('refresh')
+  assert.equal((await drain(sync)).issues.length,0)
+  assert.equal(s.history.detail({id,event}).output,'État à reprendre')
+})
+
+test('un groupe hérité s’arrête au premier écart de version et ne verrouille pas le bureau pendant une lecture de la source',async t=>{
+  const {sync,s,db,thread,threadOf,turn,user,final}=sample(t)
+  const refs=[]
+  for(let i=3;i<=25;i++){
+    turn('a',i,[{...user,text:'Question '+i},{...final,text:'Réponse '+i}])
+    refs.push('a'+i)
+  }
+  await sync.control('start')
+  await drain(sync)
+  thread('e',{forkedFrom:{type:'run',threadId:'a',runId:'a25'}},refs)
+  db.exec("UPDATE "+prefix+"threads SET project_id='one' WHERE thread_id='e'")
+  turn('e',1,[{...user,text:'Et après ?'}])
+  const transaction=s.transaction.bind(s)
+  let transactions=0,batches=0
+  for(const name of ['stamp','stamps']){
+    const read=sync.reader[name]
+    sync.reader[name]=(...a)=>{
+      assert.equal(s.db.isTransaction,false)
+      if(name==='stamps')batches++
+      return read(...a)
+    }
+  }
+  s.transaction=fn=>{
+    if(!s.db.isTransaction)transactions++
+    return transaction(fn)
+  }
+  // Après le premier passage un des tours a acquis un texte supplémentaire.
+  const p={id:'nouveau',type:'assistant_message',text:'Complément tardif',phase:'final_answer',startedAt:'2026-01-02'}
+  db.prepare('INSERT INTO '+prefix+'turn_items VALUES(?,?,?,?,?,?,?,?,?)')
+    .run(p.id,'a','a17',3,p.type,'completed',p.startedAt,JSON.stringify(p),0)
+  const state=await drain(sync)
+  assert.equal(state.issues.length,0)
+  const messages=threadOf('e').messages
+  assert.equal(messages.length,48)
+  assert.equal(messages.filter(m=>m.body===p.text).length,1)
+  assert.ok(batches>0)
+  assert.ok(transactions<refs.length,'Les tours connus doivent être enregistrés par groupes.')
+})
+
+test('aucune copie partielle ne survit à une interruption au milieu d’un groupe',async t=>{
+  const {sync,s,db,thread,threadOf,turn,user,final}=sample(t)
+  const ids=[]
+  for(let i=3;i<15;i++){
+    turn('a',i,[user,final])
+    ids.push('a'+i)
+  }
+  // Le dernier tour utilise la lecture approfondie. Garder hors de la
+  // branche ce tour qui n’est pas repris par le chemin groupé.
+  turn('a',15,[user])
+  await sync.control('start')
+  await drain(sync)
+  thread('e',{forkedFrom:{type:'run',threadId:'a',runId:'a14'}},ids)
+  db.exec("UPDATE "+prefix+"threads SET project_id='one' WHERE thread_id='e'")
+  turn('e',1,[user])
+  const copy=s.history.copyImported.bind(s.history)
+  let inserted=false
+  s.history.copyImported=(...a)=>{
+    const copied=copy(...a)
+    if(a[2]==='t3:a14'){
+      inserted=!!copied&&s.db.isTransaction
+      throw Error('Écriture interrompue')
+    }
+    return copied
+  }
+  assert.equal((await drain(sync)).issues.length,1)
+  assert.equal(inserted,true)
+  assert.equal(threadOf('e').messages.length,1)
+  s.history.copyImported=copy
+  await sync.control('refresh')
+  assert.equal((await drain(sync)).issues.length,0)
+  const messages=threadOf('e').messages
+  assert.equal(messages.length,25)
+  assert.equal(new Set(messages.map(m=>m.meta.sourceId)).size,25)
+})
+
 test('ancien format, deux réponses sans tour et plusieurs niveaux de bifurcations',async t=>{
   const {sync,db,thread,threadOf,turn,user}=sample(t)
   db.exec("UPDATE "+prefix+"threads SET payload_json=json_set(payload_json,'$.historyOrigin','v1_import') WHERE thread_id='a'")

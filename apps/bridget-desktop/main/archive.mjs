@@ -17,6 +17,9 @@ const date=v=>Date.parse(v)||0
 const name=(v,fallback='Conversation')=>String(v||'').replace(/\p{Cc}/gu,' ').trim().slice(0,175)||fallback
 const statusOf=v=>['failed','interrupted','cancelled','queued','pending','running','rolled_back'].includes(v)?v:'completed'
 const origin='t3'
+const closed=r=>r.completed_at&&['completed','interrupted','cancelled','failed','rolled_back'].includes(r.status)
+const reuseKey=(project,r)=>JSON.stringify([project.id,r.thread_id,r.run_id])
+const versionOf=row=>JSON.stringify([row.type,row.ordinal,row.status,row.updated_at])
 const detailFields={
   command_execution:['input','output','exitCode'],dynamic_tool:['toolName','input','output'],
   file_change:['fileName','diffStr','changes'],file_search:['pattern','patterns','results'],
@@ -65,6 +68,7 @@ export class Reader {
       this.hasMessageDates=this.hasMessages&&this.db.prepare('PRAGMA table_info('+prefix+'messages)').all().some(c=>c.name==='updated_at')
       this.statements=new Map()
       this.verified=new Map()
+      this.live=new Map()
     }catch(error){this.close();throw error}
   }
   read(sql,...args){
@@ -158,22 +162,40 @@ export class Reader {
       ' FROM @pmessages WHERE run_id=?',run.run_id)[0]:{n:0}
     return [run.status,run.completed_at,cells.n,messages.n,...(deep?[cells.last,messages.last]:[])].join('|')
   }
+  stamps(runs){return runs.map(r=>this.stamp(r))}
   // Deux projections complémentaires. Les notifications peuvent ne figurer
   // que dans messages. Les éléments d'activité fournissent la phase et l'ordre.
-  items(r){
+  items(r,progress){
     if(r.legacy){
       const rows=this.read(`SELECT m.message_id,m.role,m.payload_json,m.created_at FROM json_each(?) j
         CROSS JOIN @pmessages m ON m.message_id=j.value WHERE m.thread_id=? AND m.run_id IS NULL ORDER BY j.key`,
         JSON.stringify(r.legacy.map(m=>m.message_id)),r.thread_id)
       requireThat(rows.length===r.legacy.length,'La conversation a changé pendant sa lecture.')
-      return rows.map(m=>({...JSON.parse(m.payload_json),id:m.message_id,messageId:m.message_id,
-        type:m.role+'_message',startedAt:m.created_at,status:'completed',phase:m.role==='assistant'?'final_answer':undefined}))
+      return {kept:0,items:rows.map(m=>({...JSON.parse(m.payload_json),id:m.message_id,messageId:m.message_id,
+        type:m.role+'_message',startedAt:m.created_at,status:'completed',phase:m.role==='assistant'?'final_answer':undefined}))}
     }
     const args=[r.run_id,r.thread_id]
-    const rows=this.read(`SELECT turn_item_id,ordinal,type,status,
-      CASE WHEN type='secret_request' THEN '{}' ELSE payload_json END AS payload_json FROM @pturn_items
-      WHERE run_id=? AND thread_id=? AND type NOT IN ('reasoning','thought','thinking')
-      ORDER BY ordinal`,...args)
+    // Pendant une réponse, ne relire que les sorties modifiées. La version
+    // doit être celle réellement enregistrée dans ce fil. Si l’écriture a
+    // échoué, après une reprise ou à la fin du tour, tout est relu.
+    const previous=this.live.get(r.run_id)
+    this.live.delete(r.run_id)
+    const known=new Map()
+    const fields='turn_item_id,ordinal,i.type,status'+(progress?',updated_at':'')
+    const where="run_id=? AND thread_id=? AND i.type NOT IN ('reasoning','thought','thinking')"
+    const selected=[]
+    if(progress?.saved&&previous?.thread===progress.thread&&previous.stamp===progress.saved){
+      for(const row of this.read('SELECT '+fields+' FROM @pturn_items i WHERE '+where,...args)){
+        const key=row.turn_item_id,version=previous.known.get(key)
+        if(version&&version===versionOf(row))known.set(key,version)
+        else selected.push(key)
+      }
+    }
+    const kept=known.size
+    const rows=this.read('SELECT '+fields+`,
+      CASE WHEN i.type='secret_request' THEN '{}' ELSE payload_json END AS payload_json FROM `+
+      (kept?'json_each(?) j CROSS JOIN @pturn_items i ON turn_item_id=j.value':'@pturn_items i')+
+      ' WHERE '+where+' ORDER BY ordinal',...(kept?[JSON.stringify(selected)]:[]),...args)
     const messages=new Map()
     // Le filtre unaire empêche SQLite de reparcourir tout le fil par date
     // pour chacun de ses tours. L'index de run_id borne la lecture.
@@ -187,14 +209,21 @@ export class Reader {
       if(!Object.hasOwn(detailFields,row.type)&&row.type!=='user_message')continue
       const msg=messages.get(p.messageId)
       if(msg)messages.delete(p.messageId)
+      if(progress&&row.type!=='user_message'&&row.type!=='assistant_message'&&!p.messageId&&
+        !list(p.attachments).length&&row.updated_at&&['completed','failed','cancelled'].includes(row.status))
+        known.set(row.turn_item_id,versionOf(row))
       items.push({...msg,...p,id:row.turn_item_id,type:row.type,ordinal:row.ordinal,status:row.status,
         attachments:list(p.attachments).length?p.attachments:msg?.attachments})
     }
     for(const [key,p] of messages){
-      items.push({...p,id:'message:'+key,messageId:key,type:p.role+'_message',ordinal:items.length,
+      items.push({...p,id:'message:'+key,messageId:key,type:p.role+'_message',ordinal:items.length+kept,
         startedAt:p.createdAt,status:p.streaming?'running':'completed'})
     }
-    return items.sort((a,b)=>a.ordinal-b.ordinal)
+    if(progress&&known.size&&known.size<=10000){
+      if(this.live.size>=12)this.live.delete(this.live.keys().next().value)
+      this.live.set(r.run_id,{thread:progress.thread,stamp:progress.stamp,known})
+    }
+    return {kept,items:items.sort((a,b)=>a.ordinal-b.ordinal)}
   }
 }
 
@@ -326,23 +355,55 @@ export class Archive {
     if(!data||(Number.isInteger(a.sizeBytes)&&a.sizeBytes!==data.length))return missing
     return this.workspace.saveBytes(project,label,data,key)
   }
+  // Plusieurs branches peuvent reprendre des milliers de tours communs.
+  // Vérifier leur version avant de prendre le verrou, puis regrouper les
+  // copies locales. Le premier écart rend la main au parcours ordinaire.
+  async copyKnown(reader,project,f,runs,source){
+    const batch=[]
+    for(let i=runs.length-1;i>=0&&batch.length<12;i--){
+      const r=runs[i]
+      if(!closed(r)||r.legacy)break
+      const ref=reader.verified.get(reuseKey(project,r))
+      if(!ref||ref.thread===f.id)break
+      batch.push({r,ref})
+    }
+    if(batch.length<2)return 0
+    // Au redémarrage, la première partie a souvent déjà été copiée.
+    // Éviter de demander les mêmes versions en groupe puis à l’unité.
+    if(this.s.one('SELECT 1 FROM turns WHERE thread=? AND turn=?',f.id,origin+':'+batch[0].r.run_id))return 0
+    const stamps=await reader.stamps(batch.map(b=>b.r))
+    return this.s.transaction(()=>{
+      writable(this.s,f.agent)
+      const end=performance.now()+8
+      let n=0
+      for(const {r,ref} of batch){
+        if(stamps[n]!==ref.stamp)break
+        const turn=origin+':'+r.run_id
+        if(this.s.one('SELECT 1 FROM turns WHERE thread=? AND turn=?',f.id,turn))break
+        if(!this.s.history.copyImported(ref.thread,f,turn,ref.stamp,r.thread_id!==source.thread_id))break
+        n++
+        if(performance.now()>=end)break
+      }
+      return n
+    })
+  }
   async copyTurn(reader,project,f,r,source,{deep=false}={}){
     const s=this.s,turn=origin+':'+r.run_id
     const saved=s.one('SELECT stamp FROM turns WHERE thread=? AND turn=?',f.id,turn)
     const signature=await reader.stamp(r,deep)
     // Un tour en cours ou une pièce absente reste à compléter à la prochaine lecture.
     const same=saved?.stamp===signature||!deep&&saved?.stamp.startsWith(signature+'|')
-    const closed=r.completed_at&&['completed','interrupted','cancelled','failed','rolled_back'].includes(r.status)
+    const finished=closed(r)
     const inherited=r.thread_id!==source.thread_id
     // Dans un même projet, de nombreux fils partagent la même partie de leur
     // passé. Le cache ne contient que des références de tours clos déjà lus.
-    const key=closed&&!deep?JSON.stringify([project.id,r.thread_id,turn]):null
+    const key=finished&&!deep?reuseKey(project,r):null
     function remember(){
       if(!key)return
       if(reader.verified.size>=32000)reader.verified.delete(reader.verified.keys().next().value)
       reader.verified.set(key,{thread:f.id,stamp:signature})
     }
-    if(same&&(deep||closed)){
+    if(same&&(deep||finished)){
       if(saved.stamp===signature)remember()
       return null
     }
@@ -352,7 +413,9 @@ export class Archive {
       const reused=s.history.copyImported(ref.thread,f,turn,signature,inherited)
       if(reused)return reused
     }
-    const items=await reader.items(r)
+    const progress=deep&&!inherited&&['running','waiting'].includes(r.status)?
+      {thread:f.id,saved:saved?.stamp,stamp:signature}:null
+    const {items,kept}=await reader.items(r,progress)
     const response=items.filter(p=>p.type==='assistant_message')
     const explicit=response.some(p=>p.phase==='final_answer')
     const last=response.at(-1)
@@ -384,11 +447,12 @@ export class Archive {
           partial:!!p.streaming||['interrupted','failed','cancelled','rolled_back'].includes(p.status)}})
     }
     let anchor=messages.findLast(m=>m.role==='assistant')||messages.at(-1)
-    if(!anchor&&steps.length){
+    const stepCount=steps.length+kept
+    if(!anchor&&stepCount){
       anchor={role:'event',body:'',time:meta.started,files:[],meta:{...meta,sourceId:turn+':work',target:f.agent}}
       messages.push(anchor)
     }
-    if(anchor)anchor.meta.steps=steps.length
+    if(anchor)anchor.meta.steps=stepCount
     const added=s.transaction(()=>{
       // Une cession a pu commencer pendant la lecture des pièces.
       writable(s,f.agent)
@@ -411,7 +475,7 @@ export class Archive {
       return count
     })
     if(!missing)remember()
-    return {added,missing,files,steps:steps.length}
+    return {added,missing,files,steps:stepCount}
   }
   async import(q,progress=()=>{}){
     requireThat(!this.busy,'Une récupération est déjà en cours sur ce poste.')

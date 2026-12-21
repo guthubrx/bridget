@@ -3,7 +3,7 @@
 import { Worker,workerData,parentPort } from 'node:worker_threads'
 import { Reader } from './archive.mjs'
 
-const operations=['version','index','rows','heads','since','turns','current','stamp','items']
+const operations=['version','index','rows','heads','since','turns','current','stamp','stamps','items']
 const error=e=>Object.assign(Error(e.message),{code:e.code,errcode:e.errcode})
 
 export class SourceReader {
