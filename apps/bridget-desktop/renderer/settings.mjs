@@ -214,7 +214,7 @@ async function accountView(host,machines=false,force=false){
 async function devices(host){
   const data=await api.devices()
   const portals=data.stations.filter(row=>row.origin)
-  host.innerHTML=head('Associer un navigateur','Ouvrez l’adresse privée sur votre appareil. Le code est utilisable une seule fois pendant cinq minutes.')+
+  host.innerHTML=head('Associer un navigateur','Repérez le nom indiqué dans le navigateur. Cliquez sur « Afficher un code » sur la même ligne. Le code est valable cinq minutes, une seule fois.')+
     (data.incoming===false?note('Votre poste reste accessible ici. Les autres postes pourront le joindre dès que la connexion privée sera disponible.'):'')+
     portals.map((r,i)=>'<div class="device block"><div class="line wrap"><strong>'+esc(r.label)+'</strong><span class="gap"></span>'+
       '<button class="bt outlined" data-code="'+i+'">Afficher un code</button></div><p class="copyable">'+esc(r.origin)+'/bureau/</p><div class="pairCode" role="status"></div></div>').join('')+

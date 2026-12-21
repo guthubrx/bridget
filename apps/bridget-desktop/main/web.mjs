@@ -6,6 +6,7 @@ import { extname, join } from 'node:path'
 import guard from './vendor/http-guard-kit.cjs'
 import { line, requireThat, uuid } from './store.mjs'
 import { bytes, json, Problem, readRequest, replyFailure } from './network.mjs'
+import { esc } from '../renderer/escape.mjs'
 
 const renderer=fileURLToPath(new URL('../renderer/',import.meta.url))
 const types={'.html':'text/html; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.js':'text/javascript; charset=utf-8',
@@ -57,22 +58,25 @@ export class Devices {
 }
 
 const policy="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
-const page=`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Accès au bureau Bridget</title>
+const pairingPage=label=>`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Accès au bureau Bridget</title>
 <style>html{font:16px/1.5 system-ui;color-scheme:light dark}body{display:grid;place-items:center;margin:0;min-height:100dvh;background:light-dark(#f5f6fb,#161722);color:light-dark(#25283b,#fafaff)}
 main{margin:18px;padding:clamp(20px,5vw,36px);max-width:350px;border:1px solid #878aa440;background:light-dark(white,#202230);border-radius:20px;box-shadow:0 12px 40px #1312320c}
-h1{font-size:23px;margin:0}p{font-size:15px;opacity:.82}label{display:block;font-size:14px;font-weight:550;margin-top:18px}
+h1{font-size:23px;margin:0}p{font-size:15px;overflow-wrap:anywhere}p[role=alert]{color:light-dark(#a32331,#ffb6b6)}label{display:block;font-size:14px;font-weight:550;margin-top:18px}
 input,button{box-sizing:border-box;width:100%;border:1px solid #8585a456;border-radius:10px;padding:12px 14px;font:inherit;margin-top:6px}button{background:#5546ce;color:white;cursor:pointer;margin-top:22px;font-weight:600;padding:5px 14px;min-height:36px}
-input[name=code]{font-variant-numeric:tabular-nums;letter-spacing:3px}input:focus{outline:2px solid #8678eb;outline-offset:1px}</style>
-</head><body><main><h1>Ouvrir mon bureau Bridget</h1><p>Dans Bridget Desktop, ouvrez Paramètres puis Appareils. Demandez un code pour cette adresse.</p>
-<form method="post" action="./pair"><label>Nom de cet appareil<input name="name" required maxlength="64" placeholder="Mon téléphone" autocomplete="off"></label>
+input::placeholder{color:light-dark(#65677a,#c7c7d4);opacity:1}input[name=code]{font-variant-numeric:tabular-nums;letter-spacing:3px}input:focus{outline:2px solid #8678eb;outline-offset:1px}</style>
+</head><body><main><h1>Ouvrir mon bureau Bridget</h1><p>Sur le Mac, ouvrez <strong>Bridget Desktop</strong>, puis <strong>Paramètres › Appareils</strong>.</p>
+<p>Sur la ligne <strong>${esc(label)}</strong>, cliquez sur <strong>Afficher un code</strong>. Saisissez ici les neuf chiffres dans les cinq minutes.</p>
+<form method="post" action="./pair"><label>Nom au choix pour cet appareil<input name="name" required maxlength="64" placeholder="Mon téléphone" autocomplete="off"></label>
 <label>Code à neuf chiffres<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="11" required></label><button type="submit">Autoriser cet appareil</button></form></main></body></html>`
 const send=(res,type,data,status=200)=>{
   res.writeHead(status,{'Content-Type':type})
   res.end(data)
 }
-export function createPortal({origin,devices,invoke,requireSSO=true}){
+export function createPortal({origin,label,devices,invoke,requireSSO=true}){
   const url=new URL(origin)
   requireThat(url.protocol==='https:'&&url.origin===origin,'Adresse sécurisée du bureau invalide.')
+  const station=label?.trim()||url.host
+  const page=pairingPage(station)
   const limiter=new guard.LimiteurDebit(guard.creerCompteurDebitMemoire())
   const limit=(nom,valeur,max)=>limiter.verifier([{nom,valeur,max,fenetreSecondes:60}])
   async function handle(req,res){
@@ -114,8 +118,8 @@ export function createPortal({origin,devices,invoke,requireSSO=true}){
         const status=error.status||error.statutHttp
         if(![403,429].includes(status))throw error
         const msg=status===429?'Trop de tentatives. Attendez une minute avant de demander un autre code.':
-          'Code incorrect, déjà utilisé ou expiré. Vérifiez le dernier code affiché pour cette adresse.'
-        return send(res,types['.html'],page.replace('<form ','<p role="alert"><strong>'+msg+'</strong></p><form '),status)
+          'Code refusé. Demandez un nouveau code sur la ligne '+esc(station)+' et utilisez-le une seule fois.'
+        return send(res,types['.html'],page.replace('<form ',()=>'<p role="alert"><strong>'+msg+'</strong></p><form '),status)
       }
       res.writeHead(303,{'Set-Cookie':cookie+'='+token+'; Max-Age='+lifetime+scope,Location:base})
       return res.end()

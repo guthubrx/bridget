@@ -2,7 +2,8 @@
 export {client as api} from './client.mjs'
 export const $=(selector,parent=document)=>parent.querySelector(selector)
 export const all=(selector,parent=document)=>[...parent.querySelectorAll(selector)]
-export const esc=v=>String(v??'').replace(/[<>&"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c])
+import { esc } from './escape.mjs'
+export { esc }
 export const fold=v=>String(v||'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
 export const clamp=(n,min,max)=>Math.max(min,Math.min(max,n))
 export const unique=items=>Array.from(new Set(items.filter(Boolean)))

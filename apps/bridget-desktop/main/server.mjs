@@ -150,7 +150,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       windowClosed:()=>service.workspace.close()
     })
     if(portal){
-      const web=createPortal({...portal,devices,invoke})
+      const web=createPortal({...portal,label,devices,invoke})
       servers.push(web)
       await listen(web,portal.port,'127.0.0.1')
     }

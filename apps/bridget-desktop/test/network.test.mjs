@@ -91,6 +91,21 @@ test('portail, accès aux ressources et aux données, code à usage unique et r�
   assert.equal(calls.length,1)
 })
 
+test('la page indique la ligne exacte du poste, même après un code refusé',async t=>{
+  const {request,post,devices}=await portal(t,{label:'Mac & <atelier>'})
+  const landing=await request('')
+  const rejected=await post('pair',new URLSearchParams({code:'invalide',name:'Téléphone'}))
+  assert.equal(rejected.status,403)
+  for(const response of [landing,rejected]){
+    const html=await response.text()
+    assert.match(html,/ligne <strong>Mac &amp; &lt;atelier&gt;<\/strong>/)
+    assert.match(html,/Afficher un code/)
+    assert.doesNotMatch(html,/pour cette adresse|<atelier>|invalide/)
+  }
+  const {code}=devices.issue()
+  assert.equal((await post('pair',new URLSearchParams({name:'Ordinateur',code:code.match(/.{3}/g).join(' ')}))).status,303)
+})
+
 test('le retrait pendant la lecture verrouille la page sans restituer de contenu',async t=>{
   const started=Promise.withResolvers(),wait=Promise.withResolvers()
   const {pair,post,devices}=await portal(t,{invoke:async()=>{started.resolve();await wait.promise;return {secret:'donnée tardive'}}})
