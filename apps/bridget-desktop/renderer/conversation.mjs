@@ -260,7 +260,10 @@ async function withWriter(id,b,listen){
       }
       if(preparing!==request||s.f?.id!==m.thread)return
       preparing=null
-      const url=URL.createObjectURL(new Blob([voice.audio],{type:'audio/wav'}))
+      // Une autre machine peut encore transmettre l'ancien Buffer sérialisé.
+      const bytes=typeof voice.audio==='string'?Uint8Array.from(atob(voice.audio),c=>c.charCodeAt(0)):
+        new Uint8Array(voice.audio?.data??voice.audio)
+      const url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}))
       const audio=new Audio(url)
       player={id:m.id,audio,url}
       if(voice.text!==m.body){

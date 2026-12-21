@@ -165,7 +165,8 @@ export class Local {
       await run('/usr/bin/say',['-v',voice,'-r',String(Math.min(240,Math.max(100,Number(prefs.speed)||175))),'-o',aiff,'-f','-'],
         {input:text.replaceAll('[[','(').replaceAll(']]',')'),timeout:30000})
       await run('/usr/bin/afconvert',['-f','WAVE','-d','LEI16',aiff,wave])
-      return {audio:await readFile(wave),text,voice}
+      // Les trois clients reçoivent le même contenu après le transport JSON.
+      return {audio:await readFile(wave,'base64'),text,voice}
     }catch(error){
       throw Error('Le Mac n’a pas pu préparer le son. Vérifiez la voix dans Réponses et écoute. Le texte reste disponible.',{cause:error})
     }finally{await rm(dir,{recursive:true,force:true})}

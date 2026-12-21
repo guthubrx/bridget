@@ -73,7 +73,7 @@ try{
   await owner.open()
   await owner.call('link',{id:ids.f,item:'D3D-07',share:false})
   station=(await relay.open()).station
-  browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true})
+  browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:['--mute-audio']})
   const ctx=await browser.newContext({locale:'fr-FR',ignoreHTTPSErrors:true,viewport:{width:1420,height:900}})
   page=await ctx.newPage()
   page.setDefaultTimeout(7500)
@@ -86,11 +86,18 @@ try{
       failures.push(res.status()+' '+res.url()+' '+res.request().postDataJSON()?.name)
   })
   await page.goto(origin+'/bureau/')
+  assert.ok((await page.locator('main').innerText()).includes('ligne '+relay.config.label))
   await page.fill('input[name=name]','Mobile de test')
-  await page.fill('input[name=code]',(await call('deviceCode',{station:relay.id})).code)
+  await page.fill('input[name=code]',(await call('deviceCode',{station:relay.id})).code.match(/.{3}/g).join(' '))
   await page.click('[type=submit]')
   await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
   await page.waitForSelector('#msg')
+  if(process.platform==='darwin'){
+    await page.locator('[data-act=listen]').first().click()
+    await page.waitForSelector('.audioPlayer [data-act=play][data-state=Pause]',{timeout:35000})
+    await page.click('.audioPlayer [data-act=stop]')
+    await page.waitForSelector('.audioPlayer',{state:'detached'})
+  }
   const before=await page.screenshot({scale:'css',animations:'disabled'})
   await page.fill('#msg','Reprends la pente côté est. Compare le relevé avec le plan du projet.')
   await page.waitForFunction(()=>!document.querySelector('#send').disabled)

@@ -9,6 +9,16 @@ import { Store } from '../main/store.mjs'
 import { Workspace } from '../main/workspace.mjs'
 import { Local, shortRequest } from '../main/local.mjs'
 
+test('la voix garde son format WAV sur la liaison du bureau et du navigateur',{skip:process.platform!=='darwin'},async()=>{
+  const voice=await new Local().speak({must:()=>({role:'assistant',body:'Bonjour.'}),pref:()=>({})},1)
+  const {audio}=JSON.parse(JSON.stringify(voice))
+  assert.equal(typeof audio,'string')
+  const bytes=Buffer.from(audio,'base64')
+  assert.equal(bytes.toString('ascii',0,4),'RIFF')
+  assert.equal(bytes.toString('ascii',8,12),'WAVE')
+  assert.ok(bytes.length>44)
+})
+
 test('la synthèse ne reçoit que la question et la réponse originale',async ()=>{
   const request=shortRequest('local','Question','Réponse','summary')
   assert.equal(request.messages.length,2)
