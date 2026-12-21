@@ -7612,9 +7612,14 @@ mod incident240_tests {
 fn failure(code: &str) -> Value {
     if matches!(
         code,
-        "operator_binding_required" | "operator_project_required" | "operator_grant_changed"
+        "operator_binding_required"
+            | "operator_project_required"
+            | "operator_grant_changed"
+            | "operator_recovery_read_only"
     ) {
-        let message = if code == "operator_grant_changed" {
+        let message = if code == "operator_recovery_read_only" {
+            "Demandez au responsable du service de vérifier la version active avant d’accorder ce mandat. Le coordinateur utilise la version de secours. Les droits actuels restent vérifiés et révocables. Cette demande ne les a pas modifiés."
+        } else if code == "operator_grant_changed" {
             "Relisez les droits du client. Une décision plus récente a remplacé cette demande pendant la vérification du dossier. Cette demande ne modifie aucun droit."
         } else if code == "operator_binding_required" {
             "Vérifiez sur le poste concerné que le client de commande est connecté avec sa propre identité. Une session de modèle ne peut recevoir ce mandat. Aucun changement de droit."
@@ -11654,8 +11659,12 @@ fn handle_with_fact_inner(
             cwd,
             posture,
         } => {
-            let result = operator_grant::grant(state, conn, &agent_id, &host, &cwd, posture)
-                .unwrap_or_else(|code| failure(&code));
+            let result = if cfg!(feature = "operator-recovery") {
+                failure("operator_recovery_read_only")
+            } else {
+                operator_grant::grant(state, conn, &agent_id, &host, &cwd, posture)
+                    .unwrap_or_else(|code| failure(&code))
+            };
             DaemonToWrapper::NativeDelegationResult { result }
         }
         NativeDelegationRequest::DelegateGraph(graph_req) => {

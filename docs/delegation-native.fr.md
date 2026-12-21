@@ -1247,6 +1247,29 @@ même après changement d'instance, héritage compris (`delegation_grant_require
 Seul un nouveau grant humain explicite lève ce refus durable. Elle ne transforme pas
 le rejeu d'une demande déjà acceptée en une nouvelle mission.
 
+### Secours du coordinateur pendant une mise à jour
+
+Si le coordinateur refuse une bascule protégée faute de version de retour
+compatible, conservez la version en place et les reçus. Préparez sur Linux une
+seconde image de Bridget avec la fonctionnalité de compilation
+`operator-recovery`. Utilisez le pilote de construction du projet. Conservez
+les deux exécutables séparément.
+
+Passez cette image à `--master-recovery-bin` lors de la livraison habituelle.
+Le service précédent reste prioritaire s'il comprend les formats du candidat.
+Sinon, le déployeur vérifie le mode du secours et fait contrôler son rapport
+par le candidat sous le verrou. La sauvegarde et la réservation restent
+obligatoires pendant les missions. Une erreur de bascule reste un échec de
+livraison même après un retour réussi. La politique de retour `null` ou l'absence
+de lecteur compatible interdit tout retour automatique du coordinateur. Si le
+candidat échoue dans ce cas, conservez la sauvegarde et les reçus, contrôlez
+le processus réellement actif et préparez une image compatible.
+
+Si le code `operator_recovery_read_only` apparaît, vérifiez la version active
+du coordinateur. Le secours vérifie les mandats enregistrés et autorise leur
+révocation. Il refuse toute création ou modification de mandat. Relisez
+les droits après une livraison réussie avant de décider à nouveau.
+
 ## Identité du client de bureau
 
 [Détail du contrat de l’adaptateur](adapters/t3.md#note-44).

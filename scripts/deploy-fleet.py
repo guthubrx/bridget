@@ -205,10 +205,11 @@ class HostRunner:
         self.copy_file(local_src, remote_dest, mode=0o700)
 
     def copy_file(self, local_src: Path, remote_dest: str, mode: int = 0o600) -> None:
+        temporary = remote_dest + ".tmp-" + secrets.token_hex(8)
         if self.is_local:
             dest_path = Path(os.path.expanduser(remote_dest))
             dest_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest_path.with_name(dest_path.name + ".tmp")
+            tmp = Path(os.path.expanduser(temporary))
             tmp.write_bytes(local_src.read_bytes())
             os.chmod(tmp, mode)
             os.replace(tmp, dest_path)
@@ -226,7 +227,7 @@ class HostRunner:
                 "-o",
                 "ConnectTimeout=5",
                 str(local_src),
-                f"{self.ssh_alias}:{remote_dest}.tmp",
+                f"{self.ssh_alias}:{temporary}",
             ],
             capture_output=True,
             text=True,
@@ -236,7 +237,7 @@ class HostRunner:
             raise RuntimeError(f"scp échoué vers {self.machine_id}: {scp.stderr.strip()}")
         oct_mode = format(mode, "o")
         finalize = self.run(
-            f"chmod {oct_mode} {shlex.quote(remote_dest + '.tmp')} && mv -f {shlex.quote(remote_dest + '.tmp')} {shlex.quote(remote_dest)}"
+            f"chmod {oct_mode} {shlex.quote(temporary)} && mv -f {shlex.quote(temporary)} {shlex.quote(remote_dest)}"
         )
         if finalize.returncode != 0:
             raise RuntimeError(
@@ -446,6 +447,7 @@ def build_activation_script(
     macos_app_exec: str | None = None,
     build_name: str | None = None,
     expected_bin_sha: str | None = None,
+    recovery_sha: str | None = None,
 ) -> str:
     """Construit le script distant atomique d'activation sous flock, avec Gate natif et rollback auto."""
     validated_services = [validate_service_name(svc) for svc in services]
@@ -465,6 +467,7 @@ def build_activation_script(
         "macos_app_exec": macos_app_exec,
         "build_name": build_name,
         "expected_bin_sha": expected_bin_sha,
+        "recovery_sha": recovery_sha,
     }
     payload_json = json.dumps(payload, ensure_ascii=False)
     return f"""set -e
@@ -498,6 +501,7 @@ macos_app_tar_remote = cfg.get("macos_app_tar_remote")
 macos_app_exec = cfg.get("macos_app_exec")
 build_name = cfg.get("build_name")
 expected_bin_sha = cfg.get("expected_bin_sha")
+recovery_sha = cfg.get("recovery_sha")
 
 home = Path.home()
 cache = home / ".cache" / "bridget-core"
@@ -523,6 +527,50 @@ def sha256_path(path_obj):
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def intact(name, digest):
+    path = Path(name)
+    return (path.is_file() and not path.is_symlink() and path.stat().st_uid == uid_num
+            and not path.stat().st_mode & 0o022 and os.access(path, os.X_OK)
+            and sha256_path(path) == digest)
+
+
+def qualify_recovery():
+    if not recovery_sha:
+        return
+    if not is_master or os_name != "Linux" or not rollback_target or not expected_bin_sha or recovery_sha == expected_bin_sha:
+        raise RuntimeError("Configuration de secours invalide pour ce coordinateur.")
+    for name, digest in ((remote_bin, expected_bin_sha), (rollback_target, recovery_sha)):
+        if not intact(name, digest):
+            raise RuntimeError("Image modifiée avant activation. Vérifier le candidat et son secours.")
+    if rollback_target != previous_bin:
+        policy = run_cmd([rollback_target, "formats", "policy", "--json"])
+        if policy.returncode or json.loads(policy.stdout).get("operator_recovery") is not True:
+            raise RuntimeError("Le secours doit refuser tout nouveau mandat.")
+    nonce = uuid.uuid4().hex
+    report = run_cmd([rollback_target, "formats", "report", "--nonce", nonce])
+    if report.returncode:
+        raise RuntimeError("Rapport du secours indisponible.")
+    decision = subprocess.run(
+        [remote_bin, "formats", "validate-report", "--nonce", nonce, "--sha256", recovery_sha],
+        input=report.stdout, text=True, capture_output=True, timeout=20,
+    )
+    if decision.returncode or json.loads(decision.stdout).get("valid") is not True:
+        raise RuntimeError("Le secours ne sait pas relire les formats du candidat.")
+
+
+def write_state(data):
+    tmp_state = Path(str(state_path) + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        with tmp_state.open("x", encoding="utf-8") as sf:
+            json.dump(data, sf, ensure_ascii=False, separators=(",", ":"))
+            sf.flush()
+            os.fsync(sf.fileno())
+        os.chmod(tmp_state, 0o600)
+        os.replace(tmp_state, state_path)
+    finally:
+        tmp_state.unlink(missing_ok=True)
 
 
 def switch_symlink(target):
@@ -682,6 +730,7 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
                 sys.exit(24)
             time.sleep(0.1)
 
+    qualify_recovery()
     # 3. Drainage borne via le Gate natif (`bridget updates prepare <token>`) si disponible.
     gate_token = str(uuid.uuid4())
     gate_acquired = False
@@ -809,7 +858,7 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
     swapped_app = False
     prev_app_backup = None
     stage_dir = None
-    state_backed_up = False
+    state_backed_up = state_written = False
     bak_path = Path(str(state_path) + ".bak")
     try:
         data = {{}}
@@ -820,14 +869,8 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
             state_backed_up = True
         if not preserve_existing_rollback:
             data["rollback"] = rollback_target
-        tmp_state = Path(str(state_path) + ".tmp")
-        with tmp_state.open("w", encoding="utf-8") as sf:
-            json.dump(data, sf, ensure_ascii=False, separators=(",", ":"))
-            sf.flush()
-            os.fsync(sf.fileno())
-        os.chmod(tmp_state, 0o600)
-        os.replace(tmp_state, state_path)
-        os.chmod(state_path, 0o600)
+        write_state(data)
+        state_written = True
 
         if use_macos_app:
             apps_dir.mkdir(parents=True, exist_ok=True)
@@ -876,16 +919,33 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
                     os.rename(prev_app_backup, app_bundle_path)
             except Exception as app_rb_exc:
                 print(f"APP_ROLLBACK_FAILED:{{app_rb_exc}}", file=sys.stderr)
-        if switched and previous_bin and os.access(previous_bin, os.X_OK):
+        # Le coordinateur peut avoir enregistré un nouveau format. Ne jamais
+        # remettre le lecteur précédent s'il a échoué à la qualification.
+        fallback = rollback_target if is_master else previous_bin
+        if not switched and state_written:
+            if state_backed_up:
+                write_state(json.loads(bak_path.read_text(encoding="utf-8")))
+            else:
+                state_path.unlink(missing_ok=True)
+        elif switched and fallback and os.access(fallback, os.X_OK):
             try:
-                switch_symlink(previous_bin)
-                if state_backed_up and bak_path.exists():
-                    shutil.copy2(bak_path, state_path)
-                    os.chmod(state_path, 0o600)
+                # Ne pas demander une seconde attestation au candidat en échec.
+                if recovery_sha and not intact(fallback, recovery_sha):
+                    raise RuntimeError("Image de secours modifiée pendant l'activation.")
+                if is_master:
+                    data["rollback"] = None
+                    write_state(data)
+                elif state_backed_up:
+                    write_state(json.loads(bak_path.read_text(encoding="utf-8")))
+                switch_symlink(fallback)
                 restart_services()
-                print(f"ROLLBACK_PERFORMED:{{previous_bin}}")
+                if is_master:
+                    verify_services(fallback)
+                print(f"ROLLBACK_PERFORMED:{{fallback}}", file=sys.stderr)
             except Exception as rb_exc:
                 print(f"ROLLBACK_FAILED:{{rb_exc}}", file=sys.stderr)
+        elif switched and is_master:
+            print("Vérifiez le service actif de ce coordinateur et fournissez une image de secours compatible avant de reprendre. Aucun retour qualifié disponible. Aucun retour automatique tenté. Conservez la sauvegarde et les reçus.", file=sys.stderr)
         sys.exit(21)
     finally:
         if stage_dir and stage_dir.exists():
@@ -944,6 +1004,7 @@ def deploy_one_host(
     drain_timeout_secs: int = 10,
     allow_active_restart: bool = False,
     macos_app_tar: Path | None = None,
+    recovery_bin: Path | None = None,
 ) -> dict[str, Any]:
     build_name = validate_build_name(build_name)
     home_dir = info["home"]
@@ -1080,6 +1141,21 @@ PY
             if check_remote_rollback_compatible(runner, previous_archive_bin, remote_bin)
             else None
         )
+    recovery_sha = None
+    if is_master and os_name == "Linux" and rollback_target:
+        recovery_sha = info.get("active_binary_sha256")
+        if not recovery_sha or previous_bin != rollback_target:
+            raise RuntimeError("Vérifier l’image active du coordinateur avant de reprendre la livraison.")
+    if is_master and os_name == "Linux" and recovery_bin and not rollback_target and not preserve_existing_rollback:
+        if rollback_policy != "auto":
+            raise ValueError("Le secours exige le contrôle automatique de compatibilité.")
+        recovery_sha = sha256_file(recovery_bin)
+        if recovery_sha == expected_sha:
+            raise ValueError("Le secours doit être différent du candidat.")
+        rollback_target = f"{home_dir}/{INSTALL_ROOT_REL}/secours-{recovery_sha[:32]}/bin/bridget"
+        if rollback_target in (previous_bin, previous_archive_bin, remote_bin):
+            raise ValueError("Le secours ne doit pas remplacer une image en service.")
+        runner.copy_binary(recovery_bin, rollback_target)
     plan["rollback"] = "preserved" if preserve_existing_rollback else rollback_target
 
     # 3b. Transfert du bundle signe Bridget.app sur macOS pour stabiliser les permissions TCC.
@@ -1105,12 +1181,13 @@ PY
         macos_app_exec=macos_app_exec,
         build_name=build_name,
         expected_bin_sha=expected_sha,
+        recovery_sha=recovery_sha,
     )
     act_res = runner.run(activate_script, timeout=240 + max(drain_timeout_secs, 0))
     if act_res.returncode != 0:
         rb_lines = [
             line.split(":", 1)[1]
-            for line in act_res.stdout.splitlines()
+            for line in (act_res.stdout + "\n" + act_res.stderr).splitlines()
             if line.startswith("ROLLBACK_PERFORMED:")
         ]
         rb_note = f" [rollback auto effectué vers {rb_lines[-1]}]" if rb_lines else ""
@@ -1297,6 +1374,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-active-restart", action="store_true", help="Autoriser la bascule courte protégée sur un autre coordinateur (automatique sur Cartae)")
     parser.add_argument("--local-machine", default=None, help="machine_id exécuté en local sans SSH")
     parser.add_argument("--ssh-map", action="append", default=[], help="Override SSH machine_id=alias")
+    parser.add_argument("--master-recovery-bin", type=Path, help="Image Linux de secours si le coordinateur précédent ne lit pas les nouveaux formats")
     parser.add_argument("--rollback-policy", choices=("auto", "null"), default="auto")
     parser.add_argument("--backup-db", action="store_true", help="Sauvegarder bridget.db avant redémarrage (automatique avec la bascule courte)")
     parser.add_argument("--keep-db-backups", type=int, default=3, help="Nombre maximal de sauvegardes bridget.db.before-*.bak conservées sur le maître (défaut: 3)")
@@ -1312,6 +1390,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Afficher le bilan complet au format JSON")
     args = parser.parse_args(argv)
     args.build_name = validate_build_name(args.build_name)
+    if args.master_recovery_bin and (args.rollback_policy != "auto" or not args.master_recovery_bin.is_file()):
+        parser.error("Le secours exige un fichier existant et le contrôle automatique de compatibilité.")
 
     ssh_map = parse_ssh_map(args.ssh_map)
     local_machine = args.local_machine or detect_local_machine_id()
@@ -1430,6 +1510,8 @@ def main(argv: list[str] | None = None) -> int:
                     "drain_timeout_secs": args.drain_timeout,
                     "allow_active_restart": active_restart,
                 }
+                if mid == args.master and args.master_recovery_bin is not None:
+                    deploy_kwargs["recovery_bin"] = args.master_recovery_bin
                 if macos_app_tar is not None:
                     deploy_kwargs["macos_app_tar"] = macos_app_tar
                 result = deploy_one_host(**deploy_kwargs)

@@ -31493,7 +31493,19 @@ fn mandate335_operator_requires_explicit_human_and_rechecks_project_and_revocati
     assert!(current(&shared).unwrap().is_none());
     let before = ask("conn-1", NativeDelegationRequest::Catalogue);
     assert_eq!(before["operator_grant"], "none");
-    let answer = ask("human", grant(SpawnPosture::Development));
+    // Une image de secours doit relire les mandats enregistrés avant la bascule
+    // et permettre leur retrait. Aucune commande ne peut en créer ni les étendre.
+    let set = |posture| {
+        let reply = ask("human", grant(posture));
+        if cfg!(feature = "operator-recovery") {
+            assert_eq!(reply["code"], "operator_recovery_read_only");
+            // Reconstituer uniquement l'état antérieur, hors du point d'entrée.
+            operator_grant::grant(&shared, "human", OWNER, &host, &cwd, posture).unwrap()
+        } else {
+            reply
+        }
+    };
+    let answer = set(SpawnPosture::Development);
     assert_eq!(answer["status"], "granted", "{answer:?}");
     let first = current(&shared).unwrap().unwrap();
     assert_eq!(first.source, "operator_grant");
@@ -31621,10 +31633,15 @@ fn mandate335_operator_requires_explicit_human_and_rechecks_project_and_revocati
             .unwrap();
         recorded
     };
-    let lowered = ask("human", grant(SpawnPosture::Discovery));
+    let lowered = set(SpawnPosture::Discovery);
     assert_eq!(lowered["status"], "granted");
     let second = current(&shared).unwrap().unwrap();
     assert_ne!(first.run_id, second.run_id);
+    if cfg!(feature = "operator-recovery") {
+        let denied = ask("human", grant(SpawnPosture::Development));
+        assert_eq!(denied["code"], "operator_recovery_read_only");
+        assert_eq!(current(&shared).unwrap().unwrap().run_id, second.run_id);
+    }
     assert!(operator_grant::recheck(&shared.lock().unwrap(), &pending).is_err());
     assert!(!continuation_parent_matches(Some(&first), Some(&second)));
     {
@@ -31755,6 +31772,7 @@ fn negotiate_operator_control(st: &mut DaemonState) {
 }
 
 #[test]
+#[cfg(not(feature = "operator-recovery"))]
 fn mandate335_foreign_project_grant_does_not_override_a_concurrent_revocation() {
     use bridget_transport::protocol::*;
     use std::io::BufRead;
