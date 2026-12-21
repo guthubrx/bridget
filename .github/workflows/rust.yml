@@ -5,6 +5,22 @@ on:
 permissions:
   contents: read
 jobs:
+  desktop:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/bridget-desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run lint
+      - run: npm test
   clippy:
     runs-on: ubuntu-latest
     steps:
@@ -18,7 +34,7 @@ jobs:
             echo "ERROR: unaudited SAFETY placeholder found in crates/" >&2
             exit 1
           fi
-      - run: cargo clippy --workspace --all-targets --locked --features bridget-daemon/test-support -- -D warnings
+      - run: python3 scripts/build.py cargo --local clippy --workspace --all-targets --locked --features bridget-daemon/test-support,bridget-daemon/desktop-link -- -D warnings
   format:
     runs-on: ubuntu-latest
     steps:
@@ -40,7 +56,7 @@ jobs:
           export TMPDIR="$(mktemp -d /tmp/b.XXXX)"
           cargo test -p bridget-core --locked
           cargo test -p bridget-transport --lib --locked
-          cargo test -p bridget-daemon --lib --locked --features bridget-daemon/test-support -- spec306 mobile::store::tests mobile::http::tests sentinel::tests
+          python3 scripts/build.py cargo --local test -p bridget-daemon --lib --locked --features bridget-daemon/test-support,bridget-daemon/desktop-link -- spec306 mobile::store::tests mobile::http::tests sentinel::tests desktop_link::
       - name: Reprises, annulations, contrôle du travail et quotas
         if: ${{ !cancelled() }}
         run: make test-fiabilite

@@ -1,0 +1,245 @@
+// Commandes communes. Les contenus reçus sont toujours rendus comme du texte.
+export {client as api} from './client.mjs'
+export const $=(selector,parent=document)=>parent.querySelector(selector)
+export const all=(selector,parent=document)=>[...parent.querySelectorAll(selector)]
+import { esc } from './escape.mjs'
+export { esc }
+export const fold=v=>String(v||'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
+export const clamp=(n,min,max)=>Math.max(min,Math.min(max,n))
+export const unique=items=>Array.from(new Set(items.filter(Boolean)))
+export const time=(ts,seconds=false)=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit',...(seconds?{second:'2-digit'}:{})})
+export const stamp=ts=>ts?new Date(ts).toLocaleString('fr-FR',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):''
+export function duration(ms){
+  const sec=Math.max(0,Math.floor(ms/1000))
+  if(!sec)return 'moins d’une seconde'
+  return [sec>=3600?Math.floor(sec/3600)+' h':'',sec>=60?Math.floor(sec%3600/60)+' min':'',sec%60?sec%60+' s':''].filter(Boolean).join(' ')
+}
+export const state={projects:[],agents:[],groups:[],jobs:[],alerts:[],prefs:{},view:{},p:null,f:null,rail:null,
+  trail:[],index:-1,panel:null,tabs:[],terminal:false,termFull:false,wide:false,compact:false,settings:null,
+  children:new Map(),streams:new Map(),online:new Map()}
+export const project=id=>state.projects.find(p=>p.id===id)
+export const agent=id=>state.agents.find(a=>a.id===id)
+export const group=id=>state.groups.find(g=>g.id===id)
+export const target=()=>agent(state.f?.target)
+export const enabled=(kind,p=state.p)=>Boolean(p&&(p.settings[kind]??state.prefs[kind]??false))
+export const defaults=(a=target(),p=state.p)=>({...state.prefs.runtime,...p?.settings.runtime,...a?.options})
+export const runtime=()=>({...defaults(),...state.f?.options,...(state.p?.settings.readOnly?{access:'read'}:{})})
+export const statusNames={prepared:'Préparé',emitted:'Envoi en cours',unknown:'À vérifier',delivered:'Déposé',accepted:'Admis',working:'En cours',
+  decision:'À décider',paused:'En pause',finished:'Terminé',failed:'Échec',refused:'Refusé',cancelled:'Annulé'}
+export const done=j=>['finished','failed','refused','cancelled'].includes(j.phase)
+export const storage=k=>({lire:()=>{try{return JSON.parse(localStorage.getItem('bureau.'+k))}catch{return null}},
+  ecrire:v=>localStorage.setItem('bureau.'+k,JSON.stringify(v))})
+export const theme=window.ThemeKit.creerControleurThemes({stockage:storage('theme'),
+  defaut:{mode:'light',themeClair:'dracula',themeSombre:'one-dark',styleIcones:'expressif'}})
+export const empty=(title,desc='')=>window.GrammaireKit.creerEtatVideGuide(document,{titre:title,etapes:desc?[desc]:[]}).outerHTML
+const iconCache=new Map()
+export function icon(name,size=16){
+  if(!name)return ''
+  const key=name+size
+  if(!iconCache.has(key)){
+    const drawing=window.lucide.icons[name]
+    if(!drawing)throw Error('Icône manquante ('+name+').')
+    const el=window.lucide.createElement(drawing,{width:size,height:size,'aria-hidden':'true','stroke-width':1.8})
+    iconCache.set(key,el.outerHTML)
+  }
+  return iconCache.get(key)
+}
+export function avatar(a){
+  const text=(a?.name||'Bridget').trim().split(/\s+/).filter(w=>w.length>2||/\d/.test(w)).map(w=>w[0]).join('').slice(0,2).toUpperCase()
+  const tone=a?.pilot?0:1+(a?.name||'').split('').reduce((n,c)=>n+c.charCodeAt(0),0)%5
+  return '<span class="ava tone'+tone+'" aria-hidden="true">'+esc(text||(a?.name||'B').slice(0,1).toUpperCase())+'</span>'
+}
+export function button(action,symbol,label,tip,cls='',id='',attrs=''){
+  return '<button type="button" class="bt '+(label?'':'ico ')+cls+'" data-act="'+esc(action)+'" data-id="'+esc(id)+'" '+
+    'aria-label="'+esc(label||tip.split('.')[0])+'" data-tip="'+esc(tip||label)+'" '+attrs+'>'+icon(symbol)+
+    (label?'<span>'+esc(label)+'</span>':'')+'</button>'
+}
+export const input=(key,label,value='',attrs='')=>'<label class="field"><span>'+esc(label)+'</span><input name="'+key+'" value="'+esc(value)+'" '+attrs+'></label>'
+export const area=(key,label,value='',attrs='')=>'<label class="field"><span>'+esc(label)+'</span><textarea rows="4" name="'+key+'" '+attrs+'>'+esc(value)+'</textarea></label>'
+export const options=(rows,value)=>rows.map(row=>{
+  const [v,t,disabled]=Array.isArray(row)?row:[row,row]
+  return '<option value="'+esc(v)+'"'+((value??'')===v?' selected':'')+(disabled?' disabled':'')+'>'+esc(t)+'</option>'
+}).join('')
+export const select=(key,label,rows,value,attrs='')=>'<label class="field"><span>'+esc(label)+'</span><select name="'+key+'" '+attrs+'>'+options(rows,value)+'</select></label>'
+export const check=(key,label,checked,tip='')=>'<label class="check" data-tip="'+esc(tip||label)+'"><input type="checkbox" name="'+key+'"'+(checked?' checked':'')+'><span>'+esc(label)+'</span></label>'
+export const submit=text=>'<button type="submit" class="bt primary">'+esc(text)+'</button>'
+export const note=text=>'<p class="note">'+esc(text)+'</p>'
+export const row=(name,value)=>value||value===0?'<div class="detail"><span>'+esc(name)+'</span><strong>'+esc(value)+'</strong></div>':''
+export const errorHtml=error=>'<div class="problem" role="alert">'+icon('CircleAlert')+'<span>'+esc(error.message||error)+'</span></div>'
+export const waiting=label=>'<div class="waiting">'+icon('LoaderCircle')+esc(label)+'</div>'
+let timer
+export function toast(text,error=false){
+  const host=$('#toast')
+  const container=$('#modal')||$('#desktop')
+  container.append(host)
+  host.textContent=text
+  host.classList.toggle('bad',!!error)
+  host.hidden=false
+  clearTimeout(timer)
+  timer=setTimeout(()=>{host.hidden=true},error?9000:3400)
+}
+export function fail(error){
+  if(!error)return
+  toast(error.message||String(error),true)
+}
+const commands=new Map()
+export function register(o){
+  for(const [name,fn] of Object.entries(o)){
+    if(commands.has(name))throw Error('Commande déjà définie ('+name+').')
+    commands.set(name,fn)
+  }
+}
+export async function go(action,id='',el,event){
+  const fn=commands.get(action)
+  if(!fn)throw Error('Commande indisponible ('+action+').')
+  return fn(id,el,event)
+}
+export function doAction(...args){go(...args).catch(fail)}
+function busy(form,fn){
+  if(form.dataset.busy)return
+  form.dataset.busy='1'
+  const controls=all('[type=submit]',form)
+  controls.forEach(b=>b.disabled=true)
+  return Promise.resolve().then(fn).catch(fail).finally(()=>{
+    delete form.dataset.busy
+    controls.forEach(b=>b.disabled=false)
+  })
+}
+export const actForm=(form,fn)=>{
+  form.onsubmit=e=>{
+    e.preventDefault()
+    const values=Object.fromEntries(new FormData(form))
+    busy(form,()=>fn(values,form))
+  }
+  return form
+}
+export function webVisibility(){
+  document.dispatchEvent(new CustomEvent('bounds'))
+}
+export function dismiss(){
+  const m=$('#popup')
+  if(!m)return
+  $('.route')?.setAttribute('aria-expanded','false')
+  m.remove()
+  hideHint()
+  webVisibility()
+}
+export function closeDialog(){
+  const d=$('#modal')
+  if(!d)return
+  dismiss()
+  hideHint()
+  $('#desktop').append($('#hint'),$('#toast'))
+  d.close()
+  d.remove()
+  webVisibility()
+}
+export function dialog(title,content,cls='',onDismiss){
+  closeDialog()
+  dismiss()
+  const d=document.createElement('dialog')
+  d.className='desktopModal '+cls
+  d.id='modal'
+  d.setAttribute('aria-labelledby','modalTitle')
+  d.innerHTML='<header class="bar"><h2 id="modalTitle">'+esc(title)+'</h2>'+button('dismissDialog','X','','Fermer la fenêtre. Rien ne sera envoyé.')+'</header><div class="modalBody">'+content+'</div>'
+  $('#desktop').append(d)
+  d.addEventListener('cancel',e=>{e.preventDefault();closeDialog()})
+  d.addEventListener('close',()=>onDismiss?.(),{once:true})
+  d.showModal()
+  webVisibility()
+  return d
+}
+export function formDialog(title,content,primary,fn,cls=''){
+  const d=dialog(title,'<form class="stack">'+content+'<div class="line end formEnd">'+button('dismissDialog','','Annuler','Fermer sans appliquer les modifications.','outlined')+submit(primary)+'</div></form>',cls)
+  const form=actForm($('form',d),async(values,form)=>{
+    const result=await fn(values,form)
+    if(d.isConnected&&result!==false)closeDialog()
+  })
+  $('input:not([type=hidden]),textarea,select',form)?.focus()
+  return form
+}
+export function popup(el,html,cls='',pos){
+  dismiss()
+  const m=document.createElement('div')
+  m.id='popup'
+  m.trigger=el
+  m.className='menu '+cls
+  m.innerHTML=html
+  ;($('#modal')||$('#desktop')).append(m)
+  const r=el?.getBoundingClientRect()||{x:0,bottom:0}
+  const x=pos?.x??r.x,y=pos?.y??r.bottom+4
+  m.style.left=clamp(x,8,Math.max(8,innerWidth-m.offsetWidth-8))+'px'
+  m.style.top=clamp(y,8,Math.max(8,innerHeight-m.offsetHeight-8))+'px'
+  webVisibility()
+  return m
+}
+export const menuAction=(action,symbol,label,tip,id)=>button(action,symbol,label,tip,'fill',id)
+
+let hintTimeout,hintFor
+export function hideHint(){
+  clearTimeout(hintTimeout)
+  hintFor=null
+  $('#hint').hidden=true
+}
+function showHint(el){
+  hideHint()
+  if(!el?.dataset.tip||state.prefs.hints===false)return
+  hintFor=el
+  hintTimeout=setTimeout(()=>{
+    if(!el.isConnected||hintFor!==el)return
+    const hint=$('#hint')
+    const host=el.closest('#modal')||$('#desktop')
+    host.append(hint)
+    hint.textContent=el.dataset.tip
+    hint.hidden=false
+    const r=el.getBoundingClientRect()
+    const above=r.top-10-hint.offsetHeight
+    const below=r.bottom+8
+    hint.style.left=clamp(r.left+r.width/2-hint.offsetWidth/2,10,innerWidth-hint.offsetWidth-10)+'px'
+    hint.style.top=(below+hint.offsetHeight>innerHeight-8?Math.max(8,above):below)+'px'
+  },480)
+}
+export function events(){
+  register({dismissDialog:closeDialog,dismiss})
+  document.addEventListener('pointerover',e=>{
+    if(e.pointerType==='touch'||matchMedia('(hover: none)').matches)return
+    const help=e.target.closest('[data-tip]')
+    if(help!==hintFor)showHint(help)
+  })
+  document.addEventListener('pointerout',e=>{if(!hintFor?.contains(e.relatedTarget))hideHint()})
+  document.addEventListener('scroll',hideHint,true)
+  document.addEventListener('pointerdown',e=>{
+    hideHint()
+    if(!e.target.closest('#popup,[data-popup]'))dismiss()
+  },true)
+  document.addEventListener('click',e=>{
+    const el=e.target.closest('[data-act]')
+    if(!el||el.disabled)return
+    e.preventDefault()
+    if(el.closest('#popup:not(.picker)'))dismiss()
+    doAction(el.dataset.act,el.dataset.id||'',el,e)
+  })
+  // Le menu du modèle est au-dessus de la modale. Consommer Échap avant
+  // que la modale des paramètres ne reçoive le même événement.
+  window.addEventListener('keydown',e=>{
+    hideHint()
+    const menu=$('#popup')
+    if(e.key==='Escape'&&menu){
+      e.stopImmediatePropagation()
+      e.preventDefault()
+      const origin=menu.trigger
+      dismiss()
+      if(origin?.isConnected)origin.focus({preventScroll:true})
+      else $('#msg')?.focus()
+    }
+  },true)
+  window.addEventListener('resize',()=>{
+    hideHint()
+    const menu=$('#popup')
+    if(menu?.reposition&&menu.trigger?.isConnected)menu.reposition()
+    else dismiss()
+    webVisibility()
+  })
+  window.addEventListener('blur',hideHint)
+  window.addEventListener('unhandledrejection',event=>fail(event.reason))
+}

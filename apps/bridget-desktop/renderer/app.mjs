@@ -1,0 +1,257 @@
+import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done } from './ui.mjs'
+import { initialize,browser,current,stations,changeStation,firstThread,setReadOnly } from './client.mjs'
+import { mount,saveView,fit } from './layout.mjs'
+import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
+import { mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
+import { startPicker } from './picker.mjs'
+import { startConversation,renderConversation,chunk,stopVoice } from './conversation.mjs'
+import { startPanels,changeProject,leaveThread,renderPanel,restorePanels } from './panels.mjs'
+import { startTransfers } from './transfer.mjs'
+import { startHistory } from './history.mjs'
+import { startSettings } from './settings.mjs'
+import { createReceiptReader } from './checks.mjs'
+
+let viewEpoch=0, refreshEpoch=0, reloadEpoch=0
+let lastContact=Date.now()
+function availability(time){
+  s.offline=time||null
+  setReadOnly(s.offline)
+  if(!s.offline)lastContact=Date.now()
+}
+async function refresh(){
+  const rev=++refreshEpoch
+  const {view:_view,...tree}=await api.tree()
+  if(rev!==refreshEpoch)return
+  Object.assign(s,tree)
+  availability(s.f?.offline||tree.offline)
+  s.p=project(s.p?.id)||null
+  for(const p of s.projects)if(!enabled('bridget',p)){s.children.delete(p.id);observed.delete(p.id)}
+  refreshChildren()
+  navigation()
+  header()
+  controls()
+  if(!s.f)homeScreen()
+  fit()
+}
+async function reload({resetDraft=false,end=false,background=false}={}){
+  const before=s.f,epoch=viewEpoch,token=++reloadEpoch
+  if(!before)return refresh()
+  const f=await api.thread({id:before.id})
+  if(epoch!==viewEpoch||token!==reloadEpoch&&!resetDraft)return
+  if(before.generation!==f.generation){
+    s.streams.clear()
+  }else if(before.hasNewer&&!end&&!resetDraft){
+    f.messages=before.messages
+    f.jobs=before.jobs
+    f.hasOlder=before.hasOlder
+    f.hasNewer=true
+  }else if(!end&&before.messages.length>60&&f.messages[0]){
+    const first=f.messages[0]
+    const older=before.messages.filter(m=>m.time<first.time||m.time===first.time&&m.id<first.id)
+    const keys=new Set(older.map(m=>m.job))
+    f.messages=older.concat(f.messages)
+    f.jobs=f.jobs.concat(before.jobs.filter(j=>keys.has(j.key)&&!f.jobs.some(other=>other.key===j.key)))
+    f.hasOlder=before.hasOlder
+  }
+  s.f=f
+  availability(f.offline)
+  if(resetDraft)mountComposer()
+  else reconcileDraft(f)
+  if(!document.hidden||end)await api.seen({id:f.id})
+  await refresh()
+  if(epoch!==viewEpoch||s.f?.id!==f.id)return
+  renderConversation({end})
+  if(s.panel?.type==='receipts'){
+    const current=j=>j.key===s.panel.id
+    if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
+  }
+}
+async function selectView({id,index,home}){
+  if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
+  await go('save')
+  const ticket=++viewEpoch
+  const f=id?await api.thread({id}):null
+  if(ticket!==viewEpoch)return
+  const next=project(f?.project||home)
+  // Un passage retrouvé dans les messages peut appartenir à un agent caché
+  // dans plusieurs groupes repliés. Ouvrir seulement son chemin.
+  const found=f&&$('#find').value.trim()&&agent(f.agent)
+  if(found&&next)await reveal(next,found.groupId)
+  if(ticket!==viewEpoch)return
+  if(s.p?.id!==next?.id)await changeProject(next)
+  if(ticket!==viewEpoch)return
+  if(s.f?.id!==f?.id){
+    leaveThread()
+    stopVoice()
+  }
+  closeDialog()
+  dismiss()
+  s.rail.basculerMobile(false)
+  clearEditor()
+  s.p=next||null
+  s.f=f
+  availability(f?.offline||s.offline)
+  s.termFull=false
+  s.wide=false
+  $('#find').value=''
+  if(f){
+    if(index!=null)s.index=index
+    else if(s.trail[s.index]!==id){
+      s.trail=s.trail.slice(0,s.index+1).concat(id).slice(-100)
+      s.index=s.trail.length-1
+    }
+    await api.seen({id})
+    if(ticket!==viewEpoch)return
+    mountComposer()
+    renderConversation({end:true})
+  }else homeScreen()
+  await refresh()
+  if(ticket!==viewEpoch)return
+  if(f&&!$('#find').value){
+    const list=$('.as-nav-stack'),row=$('[aria-current="true"]',list)?.getBoundingClientRect()
+    const area=list.getBoundingClientRect()
+    if(row&&(row.top<area.top||row.bottom>area.bottom))list.scrollTop+=row.top-area.top-(area.height-row.height)/2
+  }
+  if(s.panel&&['kairn','files','receipts','alerts'].includes(s.panel.type))renderPanel().catch(fail)
+  await saveView()
+  $('#msg')?.focus()
+  if(enabled('bridget')&&s.p)connect(s.p)
+}
+
+const observed=new Map()
+async function refreshChildren(){
+  const p=s.p
+  if(!enabled('bridget',p)||!p||s.stopping||s.offline)return
+  const time=Date.now()
+  if(time-(observed.get(p.id)||0)<20000)return
+  observed.set(p.id,time)
+  const rows=await api.subagents({id:p.id}).catch(()=>[])
+  if(observed.get(p.id)!==time||s.stopping||!enabled('bridget',project(p.id)))return
+  const before=s.children.get(p.id)||[]
+  s.children.set(p.id,rows)
+  const labels=values=>values.map(({id,name,phase})=>[id,name,phase])
+  if(JSON.stringify(labels(before))!==JSON.stringify(labels(rows))&&!$('#find').value)navigation()
+}
+const checking=new Set()
+function connect(p){
+  if(s.offline||checking.has(p.id)||s.online.get(p.id)===true||!enabled('bridget',p))return
+  checking.add(p.id)
+  api.connect({id:p.id}).then(r=>s.online.set(p.id,r.connected)).catch(e=>s.online.set(p.id,e.message)).finally(()=>checking.delete(p.id))
+}
+const readReceipts=createReceiptReader()
+function poll(){
+  if(s.stopping)return
+  refreshChildren()
+  if(stations){
+    if(!document.hidden&&!s.sending)api.changes().then(v=>{
+      if(v.revision!==s.revision||s.offline)changed({type:'remote-change'})
+      else lastContact=Date.now()
+    }).catch(()=>{
+      if(s.offline)return
+      availability(lastContact)
+      controls()
+      navigation()
+    })
+    setTimeout(poll,document.hidden?6000:2500)
+    return
+  }
+  const jobs=s.jobs.filter(j=>j.kind!=='local'&&enabled('bridget',project(j.project))&&j.phase!=='emitted')
+  readReceipts(jobs,async j=>{
+    if(s.stopping||!enabled('bridget',project(j.project)))return false
+    try{await api.inspect({key:j.key});s.online.set(j.project,true)}
+    catch(e){s.online.set(j.project,e.message);return false}
+  }).catch(fail)
+  if(!s.stopping)setTimeout(poll,jobs.length?5500:11000)
+}
+let scheduled
+function changed(e){
+  if(s.stopping)return
+  if(e.type==='job'&&done(e))s.streams.delete(e.key)
+  clearTimeout(scheduled)
+  scheduled=setTimeout(()=>{
+    if(s.stopping)return
+    if(s.sending){changed(e);return}
+    reload({background:true}).catch(fail)
+  },100)
+}
+async function incoming(e){
+  if(current&&!current.local&&!['closing','shortcut','service-ready','confirmed','terminal','terminal-exit','url'].includes(e.type))return
+  if(e.type==='closing'){
+    s.stopping=true
+    try{
+      await go('save')
+      await saveView()
+      await api.closeReady()
+    }catch(error){s.stopping=false;fail(error);await api.closeReady({error:true})}
+  }else if(e.type==='shortcut'){
+    if($('#modal')||s.settingsOpen)return
+    if(['files','diff'].includes(e.action))doAction('panel',e.action)
+    else doAction(e.action)
+  }else if(e.type==='chunk')chunk(e)
+  else if(['job','incoming','text','remote-change','service-ready'].includes(e.type))changed(e)
+  else if(e.type==='open-thread')await go('open',e.id)
+  else if(e.type==='issue')fail(e.message)
+  else document.dispatchEvent(new CustomEvent('native',{detail:e}))
+}
+async function start(){
+  await initialize()
+  Object.assign(s,await api.tree())
+  availability(s.offline)
+  const initial={...s.view}
+  events()
+  register({header,refresh,reload,async station(id){
+    if(s.sending)throw Error('Attendez la confirmation de cette demande.')
+    if(current?.id===id){closeDialog();return}
+    await go('save')
+    if(!s.offline)await saveView()
+    changeStation(id)
+  },open:q=>selectView(typeof q==='string'?{id:q}:q),home:home=>selectView({home})})
+  startPicker()
+  startComposer()
+  startConversation()
+  mount()
+  startNavigation()
+  startPanels()
+  startSettings()
+  startHistory()
+  startTransfers()
+  api.listen(e=>incoming(e).catch(fail))
+  const id=firstThread()||initial.thread
+  if(id)await selectView({id})
+  else await selectView({home:initial.project||s.projects[0]?.id})
+  await restorePanels(initial)
+  document.addEventListener('keydown',e=>{
+    if(!e.defaultPrevented&&e.key==='Escape'&&!s.settingsOpen&&!$('#modal')&&!$('#popup')){
+      if(s.termFull)doAction('expandTerminal')
+      else if(s.panel)doAction('closePanel')
+      else $('#msg')?.focus()
+    }
+  })
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden&&s.f&&!s.offline)api.seen({id:s.f.id}).then(()=>reload({background:true})).catch(fail)
+  })
+  if(browser){
+    window.addEventListener('offline',()=>{availability(lastContact);controls();navigation()})
+    window.addEventListener('pagehide',()=>go('save').catch(fail))
+    window.addEventListener('online',()=>changed({type:'remote-change'}))
+  }
+  await api.ready()
+  setTimeout(poll,1200)
+}
+start().catch(e=>{
+  console.error(e)
+  const root=$('#app')
+  root.className='lockedScreen'
+  const title=document.createElement('h1'),message=document.createElement('p'),reload=document.createElement('button')
+  title.textContent='Bureau inaccessible'
+  message.textContent=e.message
+  reload.textContent='Actualiser'
+  reload.onclick=()=>location.reload()
+  root.replaceChildren(title,message,reload)
+  for(const item of stations?.stations||[])if(current?.id!==item.id){
+    const button=document.createElement('button')
+    button.textContent='Ouvrir '+item.label
+    button.onclick=()=>changeStation(item.id)
+    root.append(button)
+  }
+})

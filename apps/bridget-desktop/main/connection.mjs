@@ -1,0 +1,93 @@
+import { request } from 'node:http'
+import { join,resolve } from 'node:path'
+import { lstatSync,readFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+
+export const socketPath=dir=>join(dir,'bureau.sock')
+export const configuration=dir=>join(dir,'poste.json')
+// Une restauration du profil ne doit pas faire disparaître les cessions ultérieures.
+export const retirementDirectory=dir=>resolve(dir)+'.retraits'
+export function verifiedRetirements(dir,config){
+  const outside=retirementDirectory(dir)
+  const st=lstatSync(outside,{throwIfNoEntry:false})
+  if(st?.isDirectory()&&st.uid===process.getuid()&&!(st.mode&0o077)&&typeof config.register==='string'){
+    const marker=join(outside,'poste')
+    if(lstatSync(marker,{throwIfNoEntry:false})?.isFile()&&readFileSync(marker,'utf8')===config.register)return outside
+  }
+  throw Error('Le registre des transferts manque ou ne correspond pas au profil. Rétablissez le dernier registre du poste avant de continuer.')
+}
+const lost='Le service du poste ne répond plus. Vérifiez le reçu avant toute nouvelle demande.'
+export function sendLocal(dir,q){
+  return new Promise((resolve,reject)=>{
+    const data=JSON.stringify(q)
+    const req=request({method:'POST',socketPath:socketPath(dir),path:'/call',
+      headers:{'content-type':'application/json','content-length':Buffer.byteLength(data)}},res=>{
+      const parts=[]
+      res.on('data',v=>parts.push(v))
+      res.on('error',()=>reject(Error(lost)))
+      res.on('end',()=>{
+        try{
+          const reply=JSON.parse(Buffer.concat(parts).toString())
+          if(!reply.ok)reject(Error(reply.error||lost))
+          else resolve(reply.value)
+        }catch{reject(Error(lost))}
+      })
+    })
+    req.setTimeout(q.name==='archiveImport'||q.name?.endsWith('Transfer')?3600000:180000,()=>req.destroy())
+    req.on('error',()=>reject(Error(lost)))
+    req.end(data)
+  })
+}
+
+// Une fenêtre n'a jamais le choix d'un chemin système à transmettre. Les
+// chemins et les confirmations viennent uniquement des dialogues natifs.
+export function connectWindow({dir,emit,pick,confirm}){
+  let closed=false,stream,reconnect,events
+  const forward=(name,params={},meta)=>sendLocal(dir,{name,params,meta})
+  async function call(name,params={}){
+    const meta={}
+    if(name==='project'||name==='openFiles')meta.files=await pick(name==='project'?'directory':'files')
+    const question=name==='spawn'?['Lancer cet agent dans Bridget ?',params.data.name+' travaillera en lecture dans le projet choisi.','Lancer']:
+      name==='intervene'&&params.operation==='cancel'?['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt']:
+      name==='intervene'&&params.operation==='respond'&&params.args?.decision==='accept'?
+        ['Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser']:null
+    if(question){
+      if(!await confirm(...question))return null
+      meta.confirmed=true
+    }
+    return forward(name,params,meta)
+  }
+  function listen(){
+    if(closed)return
+    stream=request({socketPath:socketPath(dir),path:'/events',agent:false},res=>{
+      // La coupure HTTP est aussi transmise au lecteur de lignes. La
+      // fermeture volontaire et la perte du service doivent finir ce flux.
+      const lines=events=createInterface({input:res})
+      lines.on('error',()=>lines.close())
+      res.on('error',()=>lines.close())
+      lines.on('line',line=>{
+        if(closed)return
+        let event
+        try{event=JSON.parse(line)}catch{return}
+        emit(event)
+      })
+    })
+    stream.on('error',()=>{})
+    stream.on('close',()=>{
+      if(closed)return
+      reconnect=setTimeout(listen,1800)
+    })
+    stream.end()
+  }
+  listen()
+  return {call,
+    remote:(name,params,station)=>sendLocal(dir,{name,params,station}),
+    hasTerminal:()=>forward('hasTerminal'),
+    close(){
+      closed=true
+      clearTimeout(reconnect)
+      events?.close()
+      stream?.destroy()
+      forward('windowClosed').catch(()=>{})
+    }}
+}

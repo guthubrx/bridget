@@ -1,0 +1,275 @@
+// Recette du véritable client web. Le proxy et les données de l'essai restent
+// sur la boucle locale. Aucun navigateur, jeton ou profil personnel n'est utilisé.
+import { evidence } from './evidence.mjs'
+import { createServer } from 'node:https'
+import { request } from 'node:http'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync, readFileSync } from 'node:fs'
+import { isolated } from './daemon.mjs'
+import { join,resolve } from 'node:path'
+import { stations } from './stations.mjs'
+import { attachSample,visibleHistory,visibleUpdate,visibleSearch } from './archive-sample.mjs'
+import { strict as assert } from 'node:assert'
+import { chromium } from 'playwright-core'
+import { listen } from '../main/server.mjs'
+import { sendLocal } from '../main/connection.mjs'
+import { Store } from '../main/store.mjs'
+import { fixtures, populate } from './fixtures.mjs'
+
+const cleanup=[]
+const isolatedHome=realpathSync(mkdtempSync('/tmp/desktop-'))
+const daemon=isolated(isolatedHome)
+const [owner,relay]=await stations({after:fn=>cleanup.push(fn)},undefined,{atelier:isolatedHome})
+const {dir}=owner
+const output=process.env.DESKTOP_EVIDENCE
+if(output)mkdirSync(output,{recursive:true})
+// Les connecteurs ne doivent jamais interroger le compte ou les dossiers réels.
+process.env.HOME=dir
+const {root,compare}=fixtures(dir)
+const seed=new Store(join(dir,'desktop.db'))
+const p=seed.project(root)
+seed.editProject(p.id,{settings:{bridget:true,kairn:true,iris:true}})
+owner.cli=join(dir,'.local','bin','bridget')
+owner.env=daemon.env
+owner.binary=resolve(process.argv[2]||'../../target/debug/bridget-desktop-link')
+seed.group(p.id,{name:'Direction 3D'})
+seed.agent(p.id,{name:'Carnet local',kind:'local'})
+seed.close()
+const ids=populate(dir)
+const key=join(dir,'key'),cert=join(dir,'cert')
+execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=localhost'],{stdio:'ignore'})
+let station,browser,page
+const failures=[]
+const gateway=createServer({key:readFileSync(key),cert:readFileSync(cert)},(req,res)=>{
+  const up=request({hostname:'127.0.0.1',port:station.portal.address().port,path:req.url,method:req.method,
+    headers:{...req.headers,'x-authenticated-sub':'test'}},response=>{
+    res.writeHead(response.statusCode,response.headers)
+    response.pipe(res)
+  })
+  up.on('error',()=>res.end())
+  req.pipe(up)
+})
+const call=(name,params={})=>sendLocal(dir,{name,params})
+async function capture(name){
+  if(output)await evidence(page,output,name)
+  const size=await page.evaluate(()=>{
+    const r=document.querySelector('#appShell')?.getBoundingClientRect()
+    const field=document.querySelector('#msg')?.getBoundingClientRect()
+    return {width:innerWidth,height:innerHeight,bottom:r?.bottom,right:r?.right,input:field?.bottom,overflow:document.documentElement.scrollWidth-innerWidth}
+  })
+  console.log(name,size)
+  assert.equal(size.bottom,size.height)
+  assert.equal(size.right,size.width)
+  assert.equal(size.overflow,0)
+  assert.ok(size.input&&size.input<=size.height)
+}
+try{
+  await daemon.ready()
+  await listen(gateway,0,'127.0.0.1')
+  const origin='https://127.0.0.1:'+gateway.address().port
+  owner.config.label='Mac de l’atelier'
+  relay.config.peers[0].label=owner.config.label
+  relay.config.portal={port:0,origin,requireSSO:true}
+  relay.config.initial=owner.id
+  await owner.open()
+  await owner.call('link',{id:ids.f,item:'D3D-07',share:false})
+  station=(await relay.open()).station
+  browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:['--mute-audio']})
+  const ctx=await browser.newContext({locale:'fr-FR',ignoreHTTPSErrors:true,viewport:{width:1420,height:900}})
+  page=await ctx.newPage()
+  page.setDefaultTimeout(7500)
+  page.on('pageerror',err=>failures.push(err.message))
+  let conflicts=0,disconnecting=false
+  page.on('response',res=>{
+    if(res.status()===409&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='draft')conflicts++
+    else if(disconnecting&&res.status()===401&&res.url().endsWith('/api'))return
+    else if(res.status()>=400&&!res.url().includes('favicon')&&!(res.request().postDataJSON()?.name==='changes'&&!owner.station.service.store.db.isOpen))
+      failures.push(res.status()+' '+res.url()+' '+res.request().postDataJSON()?.name)
+  })
+  await page.goto(origin+'/bureau/')
+  assert.ok((await page.locator('main').innerText()).includes('ligne '+relay.config.label))
+  await page.fill('input[name=name]','Mobile de test')
+  await page.fill('input[name=code]',(await call('deviceCode',{station:relay.id})).code.match(/.{3}/g).join(' '))
+  await page.click('[type=submit]')
+  await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
+  await page.waitForSelector('#msg')
+  if(process.platform==='darwin'){
+    await page.locator('[data-act=listen]').first().click()
+    await page.waitForSelector('.audioPlayer [data-act=play][data-state=Pause]',{timeout:35000})
+    await page.click('.audioPlayer [data-act=stop]')
+    await page.waitForSelector('.audioPlayer',{state:'detached'})
+  }
+  const before=await page.screenshot({scale:'css',animations:'disabled'})
+  await page.fill('#msg','Reprends la pente côté est. Compare le relevé avec le plan du projet.')
+  await page.waitForFunction(()=>!document.querySelector('#send').disabled)
+  const waitDraft=async text=>{
+    for(let i=0;i<60;i++){
+      const saved=await call('thread',{id:ids.f})
+      if(saved.draft.text===text)return saved
+      await page.waitForTimeout(100)
+    }
+    throw Error('Brouillon non conservé.')
+  }
+  const old=await waitDraft(await page.inputValue('#msg'))
+  await capture('web-01-bureau')
+  const panel=name=>page.locator('#links [data-id="'+name+'"]').click()
+  const draft=await page.inputValue('#msg')
+  compare(before,await page.screenshot({scale:'css',animations:'disabled'}))
+  await panel('kairn')
+  await page.getByText('Profil en travers coté',{exact:true}).first().waitFor()
+  assert.equal(await page.locator('#right .adjustShare,#right [data-act=unlink],#right [data-id=choose]').count(),0)
+  assert.match(await page.innerText('#right'),/Mac de l’atelier/)
+  await capture('web-10-kairn')
+  await page.locator('.proofPair button').filter({hasText:'Après'}).first().click()
+  await page.waitForFunction(()=>document.querySelector('.proofImage img')?.naturalWidth>0)
+  await page.keyboard.press('Escape')
+  await page.click('[data-act=kairnMode][data-id=memory]')
+  await page.locator('details.record summary').first().click()
+  await page.locator('#right [data-act=source]').first().click()
+  await page.waitForSelector('#modal pre')
+  assert.match(await page.innerText('#modal pre'),/profil/)
+  await page.keyboard.press('Escape')
+  await panel('iris')
+  await page.getByText('voirie/ormes',{exact:true}).first().waitFor()
+  assert.match(await page.innerText('#right'),/Mac de l’atelier/)
+  assert.equal(await page.inputValue('#msg'),draft)
+  await capture('web-11-iris')
+  await panel('directory')
+  const contact=page.locator('.roster .hit').filter({hasText:'Alignement des façades'})
+  await contact.waitFor()
+  assert.equal(await contact.evaluate(el=>el.tagName),'DIV')
+  assert.match(await contact.getAttribute('data-tip'),/Mac de l’atelier/)
+  assert.equal(await page.locator('.roster .connectProfile').count(),0)
+  const [entry]=await call('directory',{id:p.id,all:true})
+  const linked=await call('agent',{project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,external:entry.external,lifetime:'temporary'}})
+  const other=await call('newThread',{agent:linked.id,title:'Fil déjà rattaché'})
+  await page.locator('.person[data-act=agent][data-id="'+linked.id+'"]').first().waitFor()
+  await panel('iris')
+  await panel('directory')
+  await page.locator('.roster button.connectProfile').click()
+  await page.getByText('Fil déjà rattaché',{exact:true}).first().waitFor()
+  assert.equal((await call('thread',{id:other.id})).draft.text,'')
+  await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
+  await page.waitForFunction(t=>document.querySelector('#msg')?.value===t,draft)
+  if(await page.locator('#right').isVisible())await page.click('[data-act=togglePanel]')
+  await call('draft',{id:ids.f,version:old.version,text:'Un autre texte écrit depuis le Mac.'})
+  await page.waitForFunction(()=>document.querySelector('#msg').value.startsWith('Un autre texte'))
+  await page.fill('#msg','Un brouillon sur le téléphone.')
+  const conflict=await call('draft',{id:ids.f,version:old.version+1,text:'Message enregistré sur le Mac.'})
+  assert.equal(conflict.version,old.version+2)
+  await page.click('[data-act=resolveDraft]')
+  await page.click('#combine')
+  const next=await waitDraft('Message enregistré sur le Mac.\n\nUn brouillon sur le téléphone.')
+  assert.equal(next.version,old.version+3)
+  await page.waitForSelector('#modal',{state:'detached'})
+  await page.waitForSelector('#toast.bad',{state:'hidden'})
+  const choose=page.waitForEvent('filechooser')
+  await page.click('[data-act=attach]')
+  await (await choose).setFiles({name:'Note.txt',mimeType:'text/plain',buffer:Buffer.from('Contenu joint')})
+  await page.waitForSelector('.chip')
+  const fullChoice=await page.innerText('.route')
+  await page.setViewportSize({width:390,height:844})
+  assert.notEqual(await page.innerText('.route'),fullChoice)
+  assert.equal(await page.locator('[data-act=cancelWork]').count(),0)
+  await capture('web-02-mobile')
+  await page.click('#mobileMenuBtn')
+  await page.waitForSelector('.as-sidebar.is-mobile-open')
+  assert.ok(await page.locator('.as-main-col').evaluate(el=>el.inert))
+  await capture('web-03-agents')
+  await page.click('#mobileNavBackdrop',{position:{x:358,y:260}})
+  await page.click('[data-act=findMessages]')
+  await page.waitForSelector('.historyHits .hit')
+  await page.click('.historyHits .hit')
+  await page.waitForSelector('.foundMessage')
+  await page.click('.route')
+  await page.waitForSelector('#popup')
+  await page.waitForFunction(()=>document.querySelector('.pickBody')&&!document.querySelector('.pickTop .loading'))
+  await capture('web-04-choix')
+  for(const width of [320,375,430,390]){
+    await page.setViewportSize({width,height:844})
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    const fits=await page.evaluate(()=>{
+      const body=document.querySelector('.pickOptions'),root=document.querySelector('#popup')?.getBoundingClientRect()
+      return body&&body.scrollWidth<=body.clientWidth+1&&root?.left>=0&&root.right<=innerWidth+1
+    })
+    assert.ok(fits,'Réglages du modèle accessibles à '+width+' px')
+  }
+  await page.keyboard.press('Escape')
+  await page.click('[data-act=theme]')
+  await page.mouse.move(1,1)
+  await page.waitForFunction(()=>document.getAnimations().every(a=>a.playState!=='running'||a.effect.getTiming().iterations===Infinity))
+  await capture('web-05-sombre')
+  await owner.close()
+  await page.waitForSelector('.offlineStatus')
+  assert.equal(await page.locator('#send').isDisabled(),true)
+  assert.ok(await page.locator('#msg').evaluate(el=>el.readOnly))
+  await capture('web-07-coupure')
+  await owner.open()
+  await page.waitForSelector('.offlineStatus',{state:'detached'})
+  assert.equal(await page.inputValue('#msg'),next.draft.text)
+  await page.click('#mobileMenuBtn')
+  await page.click('#btnSettings')
+  await page.waitForSelector('.sk-overlay')
+  await capture('web-06-preferences')
+  assert.ok(await page.locator('.sk-body').evaluate(el=>el.clientWidth>innerWidth*.85&&el.scrollWidth===el.clientWidth))
+  assert.ok(await page.locator('.sk-head').evaluate(el=>el.scrollWidth===el.clientWidth))
+  assert.ok(await page.locator('.sk-nav-list').evaluate(el=>el.scrollWidth===el.clientWidth))
+  const source=attachSample(owner)
+  cleanup.push(()=>source.db.close())
+  try{
+    await page.locator('.sk-nav').getByText('Synchronisation',{exact:true}).click()
+    await page.getByText('Synchronisation désactivée',{exact:true}).waitFor()
+    await owner.call('syncControl',{action:'start'})
+    await page.getByText('2 fils dans 2 projets',{exact:true}).waitFor()
+    assert.equal(await page.locator('[data-sync]').count(),0)
+    assert.ok(await page.locator('.sk-body').evaluate(el=>el.scrollWidth===el.clientWidth))
+    await capture('web-12-suivi')
+  }finally{await owner.call('syncControl',{action:'pause'})}
+  await page.locator('.sk-nav').getByText('Cet appareil',{exact:true}).click()
+  await page.waitForSelector('form[action="./logout"]')
+  await capture('web-09-deconnexion')
+  await page.setViewportSize({width:1420,height:900})
+  assert.equal(await page.innerText('.route'),fullChoice)
+  await page.locator('.sk-nav').getByText('Cet appareil',{exact:true}).click()
+  disconnecting=true
+  await page.getByText('Déconnecter ce navigateur',{exact:true}).click()
+  await page.waitForSelector('[name=code]')
+  assert.equal((await call('devices')).devices.length,0)
+  assert.ok(await page.locator('form[action="./pair"]').evaluate(form=>{
+    const r=form.getBoundingClientRect()
+    return r.left>=0&&r.right<=innerWidth&&r.top>0&&r.bottom<=innerHeight&&document.documentElement.scrollWidth===innerWidth
+  }))
+  if(output)await evidence(page,output,'web-08-associer')
+  disconnecting=false
+  await page.fill('input[name=name]','Autre mobile de test')
+  await page.fill('input[name=code]',(await call('deviceCode',{station:relay.id})).code)
+  await page.click('[type=submit]')
+  await page.waitForSelector('.person')
+  await owner.call('syncControl',{action:'start'})
+  await visibleUpdate(page,owner,source)
+  await visibleHistory(page,owner,source,()=>capture('web-13-historique'))
+  await visibleSearch(page,owner,result=>capture(result?'web-15-resultat':'web-14-recherche'))
+  await owner.call('syncControl',{action:'pause'})
+  const {devices}=await call('devices')
+  disconnecting=true
+  await call('deviceRevoke',{id:devices[0].id,station:devices[0].station})
+  await page.waitForSelector('.lockedScreen')
+  assert.equal(await page.locator('#msg').count(),0)
+  await page.locator('.lockedScreen a').click()
+  await page.waitForSelector('[name=code]')
+  assert.deepEqual(failures,[])
+  assert.equal(conflicts,1)
+  console.log('Accès privé, deux saisies, résolution, pièce, téléphone et révocation vérifiés.')
+}catch(error){
+  if(page){
+    console.error(failures,await page.locator('#toast,.lockedScreen,.problem').allTextContents())
+    if(output)await page.screenshot({path:join(output,'web-erreur.png')}).catch(()=>{})
+  }
+  throw error
+}finally{
+  await browser?.close()
+  gateway.close()
+  await owner.close()
+  await daemon.closeChildren()
+  for(const end of cleanup)await end()
+}

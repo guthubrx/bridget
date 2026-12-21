@@ -1,0 +1,30 @@
+const { contextBridge, ipcRenderer } = require('electron')
+const methods = [
+ 'transferInfo','prepareTransfer','commitTransfer','resumeTransfer','abortTransfer',
+ 'stations','devices','deviceCode','deviceRevoke','changes','upload',
+ 'findMessages','steps','stepDetail','archiveList','archiveImport','syncControl','syncStatus','savePiece',
+ 'tree','project','editProject','group','ungroup','agent','newThread','thread','list','editThread','draft','changeTarget','back',
+ 'send','receipt','inspect','intervene','context','openFiles','attach','preview','piece','folder','diff','terminal','input',
+ 'settings','view','inbox','attachIncoming','seen','alertsRead','catalogue','directory','subagents','rights','types','spawn','connect','console','questions',
+ 'decision','confirm','models','voices','transform','speak','items','link','knowledge','searchKnowledge','suggest','source','iris',
+ 'page','pageBounds','external','closeReady','copy','ready','version'
+]
+const data=Object.fromEntries(methods.map(name=>[name,async(params={})=>{
+  const result=await ipcRenderer.invoke('desktop:call',name,params)
+  if(!result.ok)throw Error(result.error)
+  return result.value
+}]))
+contextBridge.exposeInMainWorld('desktop',Object.freeze({
+ ...data,
+ async remote(name,params,station){
+   if(!methods.includes(name)||!station)throw Error('Commande indisponible.')
+   const result=await ipcRenderer.invoke('desktop:call',name,params,station)
+   if(!result.ok)throw Error(result.error)
+   return result.value
+ },
+ listen(fn){
+   const handler=(_event,change)=>fn(change)
+   ipcRenderer.on('desktop:change',handler)
+   return ()=>ipcRenderer.removeListener('desktop:change',handler)
+ }
+}))
