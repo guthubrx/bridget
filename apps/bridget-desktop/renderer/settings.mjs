@@ -239,6 +239,88 @@ async function devices(host){
     catch(error){fail(error);el.disabled=false}
   }
 }
+function synchronization(host){
+  const place=current?.label||'ce poste'
+  const control=!remote()
+  const amount=(n,unit)=>n.toLocaleString('fr-FR')+' '+unit+(n>1?'s':'')
+  const when=ts=>{
+    const date=new Date(ts)
+    const day=date.toDateString()===new Date().toDateString()?'':'le '+date.toLocaleDateString('fr-FR')+' '
+    return day+'à '+date.toLocaleTimeString('fr-FR')
+  }
+  host.innerHTML=head('De T3 vers Bridget','Bridget suit les fils principaux non archivés de tous les projets du poste « '+place+' ». Les nouveaux fils sont inclus. Les sous-agents sont exclus.')+
+    '<div class="syncBox"><strong role="status"></strong><progress aria-label="Fils vérifiés" hidden></progress>'+
+    '<p class="note" data-count></p><p class="note" data-checked></p><div data-error hidden></div>'+
+    '<details class="instructions" hidden><summary></summary><div class="stack"></div></details>'+
+    '<div class="line wrap" data-controls></div></div>'+
+    head('Ce qui est copié','Vos messages envoyés, les réponses, les étapes visibles et les pièces disponibles. Les brouillons restent dans leur application. Bridget ne renvoie rien vers T3.')+
+    note('La copie continue même fenêtre fermée, tant que le poste reste allumé. Si vous suspendez la copie ou archivez un fil dans T3, son historique reste dans Bridget.')
+  const title=$('[role=status]',host),count=$('[data-count]',host),checked=$('[data-checked]',host)
+  const error=$('[data-error]',host),bar=$('progress',host),details=$('details',host),controls=$('[data-controls]',host)
+  let timer,epoch=0,mode,issues
+  function show(data){
+    const {total,available,copied,projects,running}=data
+    const active=data.mode==='on'
+    title.textContent=data.mode==='paused'?'En pause':!active?'Synchronisation désactivée':data.error?'Lecture interrompue':
+      !data.checked?'Recherche des conversations…':running&&available<total?'Copie des échanges récents…':
+      running&&total-copied>1?'Mise à jour des historiques…':data.issues.length?'Synchronisation à vérifier':'Synchronisation active'
+    count.hidden=!data.checked
+    if(data.checked)count.textContent=!total?'Aucun fil principal à suivre sur ce poste.':
+      (available<total?available+' sur '+amount(total,'fil')+' disponibles':amount(total,'fil')+' dans '+amount(projects,'projet'))+
+      (copied<total?' · '+copied+' sur '+total+' vérifiés':'')
+    bar.hidden=!running||!total||total-copied<=1
+    bar.max=total||1
+    bar.value=copied
+    checked.hidden=!data.checked
+    if(data.checked)checked.textContent='Dernière vérification '+when(data.checked)
+    error.hidden=!data.error
+    error.innerHTML=data.error?errorHtml(data.error):''
+    const signature=JSON.stringify(data.issues)
+    if(issues!==signature){
+      issues=signature
+      details.hidden=!data.issues.length
+      $('summary',details).textContent=amount(data.issues.length,'fil')+' à vérifier'
+      $('.stack',details).innerHTML=data.issues.map(i=>'<div><strong>'+esc(i.title)+'</strong>'+note(i.reason)+'</div>').join('')
+    }
+    const key=data.mode+'/'+data.present
+    if(mode===key)return
+    mode=key
+    if(!active&&!data.present){
+      controls.innerHTML=note('Aucun historique T3 accessible sur ce poste. Choisissez le poste où vous utilisez T3.')
+      return
+    }
+    if(!control){
+      controls.innerHTML=note('Pour modifier le suivi, ouvrez Paramètres puis Synchronisation dans l’application du poste « '+place+' ».')
+      return
+    }
+    const btn=(action,text,style)=>'<button type="button" class="bt '+style+'" data-sync="'+action+'">'+text+'</button>'
+    controls.innerHTML=active?btn('refresh','Actualiser','outlined')+btn('pause','Mettre en pause','outlined'):
+      btn('start',data.mode==='paused'?'Reprendre':'Activer la synchronisation','primary')
+    for(const b of all('[data-sync]',controls))b.onclick=()=>load(b.dataset.sync)
+  }
+  async function load(action){
+    clearTimeout(timer)
+    if(!host.isConnected||!s.settingsOpen)return
+    const key=++epoch
+    if(action)for(const b of all('button',controls))b.disabled=true
+    try{
+      const data=await (action?api.syncControl({action}):api.syncStatus())
+      if(key===epoch&&host.isConnected)show(data)
+    }catch(e){
+      if(key===epoch){
+        title.textContent='État indisponible'
+        error.hidden=false
+        error.innerHTML=errorHtml(e)
+      }
+    }finally{
+      if(key===epoch&&host.isConnected&&s.settingsOpen){
+        for(const b of all('button',controls))b.disabled=false
+        timer=setTimeout(()=>load(),2000)
+      }
+    }
+  }
+  return load()
+}
 function settings(id=''){
   if(s.settingsOpen)return s.settings.selectionner(id||'general')
   dismiss()
@@ -254,7 +336,8 @@ function settings(id=''){
         host.innerHTML=note('Ce navigateur ouvre votre bureau par '+window.location.host+'.')+
           note('Après déconnexion, il faudra un nouveau code depuis l’application. Vos fils et les brouillons enregistrés restent sur leurs postes.')+
           '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form>'
-      }:devices)]:[]),
+      }:devices),
+      section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),
     section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','titres','audio'],generation),
     notices(),
     section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
@@ -268,7 +351,7 @@ function settings(id=''){
     })
   ]
   if(remote()){
-    sections=sections.filter(x=>x===appearance||['accounts','machines','about','devices'].includes(x.id))
+    sections=sections.filter(x=>x===appearance||['accounts','machines','about','devices','sync'].includes(x.id))
     if(!sections.some(x=>x.id===id))id=appearance.id
   }
   s.settings?.detruire()

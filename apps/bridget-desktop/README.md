@@ -54,9 +54,17 @@ Désactiver une liaison conserve ses références locales et les autres fonction
 
 ## Reprendre les échanges
 
-Dans les paramètres d’un projet ou par le clic droit sur le projet, choisir **Récupérer des conversations**. L’adaptateur lit la source locale sans y écrire. Vérifier les correspondances par identité et prendre en compte le dossier indiqué pour chaque agent. Un nom identique ne suffit jamais. Les résultats d’un import peuvent être complétés par une deuxième lecture de la source. Il n’existe pas de synchronisation continue avec cette source.
+Dans l’application de bureau du poste qui possède l’historique T3, ouvrir **Paramètres > Synchronisation** et choisir **Activer la synchronisation**. Les fils principaux non archivés de tous les projets apparaissent dans la colonne de gauche. Déplier le projet ou chercher l’agent avec ⌘K. Sur un autre appareil, choisir le même poste en haut à gauche. Le navigateur affiche l’avancement dans les paramètres. Seule l’application du poste source peut modifier le suivi.
 
-Les messages récupérés restent consultables après déconnexion de la source. Cliquer sur la durée d’un tour pour ouvrir ses étapes publiées. La loupe recherche les textes de la conversation. Les pièces appartiennent au poste qui détient le fil. Une pièce restée indisponible à la lecture de la source ne peut pas être reconstituée à partir de son seul nom. Un contact reste une adresse de messagerie. Un message à ce contact ne recrée pas sa session ni sa mémoire de travail.
+Le service lit les derniers échanges en priorité puis complète le passé. Il vérifie les changements toutes les deux secondes, même fenêtre fermée. Il copie uniquement les éléments publiés dans la source. La veille du poste, une copie volumineuse et la liaison du navigateur peuvent allonger le délai. Les commandes et les questions affichées restent inactives. Aucun modèle n’est utilisé. Les brouillons et les messages écrits dans le bureau ne sont pas transmis à la source par la synchronisation.
+
+**Mettre en pause** garde les copies et interrompt les lectures. **Reprendre** récupère les changements intervenus depuis. **Actualiser** force une nouvelle vérification des derniers échanges et des pièces manquantes. Archiver un fil dans la source arrête son suivi et conserve le passé dans le bureau. Les nouveaux projets apparaissent repliés et en lecture seule, sans activer de liaison. Les projets déjà configurés, les classements et les brouillons restent en place.
+
+Pour une archive, un sous-agent ou une sélection ponctuelle, faire un clic droit sur le projet puis choisir **Récupérer des conversations**. L’adaptateur lit la source locale sans y écrire. Vérifier les correspondances par identité et prendre en compte le dossier indiqué pour chaque agent. Un nom identique ne suffit jamais.
+
+Pour contrôler le même service en ligne de commande sur le Mac, utiliser `node "$HOME/Applications/Bridget Desktop.app/Contents/Resources/app/scripts/install.mjs" synchronisation "$HOME/Library/Application Support/Bridget Desktop" etat`. Les autres actions sont `activer`, `pause`, `reprendre` et `actualiser`. La commande affiche un état sans contenu de conversation. Elle ne lance aucun deuxième importateur.
+
+Les messages récupérés restent consultables après déconnexion de la source. Cliquer sur la durée d’un tour pour ouvrir ses étapes publiées. La loupe recherche les textes de la conversation. Les pièces appartiennent au poste qui détient le fil. Le bureau conserve les originaux disponibles jusqu’à 32 Mio. Pour les fichiers volumineux ou sans aperçu, choisir **Enregistrer une copie** sur ce poste. Les limites d’envoi restent inchangées. Une pièce indisponible à la lecture de la source ne peut pas être reconstituée à partir de son seul nom. Un contact reste une adresse de messagerie. Un message à ce contact ne recrée pas sa session ni sa mémoire de travail.
 
 ## Utiliser plusieurs postes
 

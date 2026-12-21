@@ -214,7 +214,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     attach:({id,path})=>workspace.attach(project(id),path,true),
     preview:({id,path})=>workspace.preview(project(id),path),
-    piece:({id,file})=>workspace.piece(project(id),file),
+    piece:({id,file,infoOnly})=>workspace.piece(project(id),file,infoOnly===true),
     folder:({id,path})=>workspace.list(project(id),path),
     diff:({id})=>workspace.diff(project(id)),
     terminal:({id,cols,rows})=>workspace.terminal(project(id),Math.max(10,Math.min(500,cols|0)),Math.max(3,Math.min(200,rows|0)),safeEmit),
@@ -293,7 +293,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     iris:({id})=>links.iris(id),
   }
   return {
-    commands,store:s,bridge,workspace,actions,
+    commands,store:s,bridge,workspace,actions,archive,
     close(){
       stopping=true
       if(prompt&&!prompt.sent)prompt.answer('Escape')

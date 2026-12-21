@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, realpathSync, readFileSync } from 'node:fs'
 import { isolated } from './daemon.mjs'
 import { join,resolve } from 'node:path'
 import { stations } from './stations.mjs'
+import { attachSample,visibleUpdate } from './archive-sample.mjs'
 import { strict as assert } from 'node:assert'
 import { chromium } from 'playwright-core'
 import { listen } from '../main/server.mjs'
@@ -213,6 +214,17 @@ try{
   assert.ok(await page.locator('.sk-body').evaluate(el=>el.clientWidth>innerWidth*.85&&el.scrollWidth===el.clientWidth))
   assert.ok(await page.locator('.sk-head').evaluate(el=>el.scrollWidth===el.clientWidth))
   assert.ok(await page.locator('.sk-nav-list').evaluate(el=>el.scrollWidth===el.clientWidth))
+  const source=attachSample(owner)
+  cleanup.push(()=>source.db.close())
+  try{
+    await page.locator('.sk-nav').getByText('Synchronisation',{exact:true}).click()
+    await page.getByText('Synchronisation désactivée',{exact:true}).waitFor()
+    await owner.call('syncControl',{action:'start'})
+    await page.getByText('2 fils dans 2 projets',{exact:true}).waitFor()
+    assert.equal(await page.locator('[data-sync]').count(),0)
+    assert.ok(await page.locator('.sk-body').evaluate(el=>el.scrollWidth===el.clientWidth))
+    await capture('web-12-suivi')
+  }finally{await owner.call('syncControl',{action:'pause'})}
   await page.locator('.sk-nav').getByText('Cet appareil',{exact:true}).click()
   await page.waitForSelector('form[action="./logout"]')
   await capture('web-09-deconnexion')
@@ -233,6 +245,9 @@ try{
   await page.fill('input[name=code]',(await call('deviceCode',{station:relay.id})).code)
   await page.click('[type=submit]')
   await page.waitForSelector('.person')
+  await owner.call('syncControl',{action:'start'})
+  await visibleUpdate(page,owner,source)
+  await owner.call('syncControl',{action:'pause'})
   const {devices}=await call('devices')
   disconnecting=true
   await call('deviceRevoke',{id:devices[0].id,station:devices[0].station})

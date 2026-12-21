@@ -13,6 +13,7 @@ import { enabled } from './bridge.mjs'
 import { createReceiptReader } from '../renderer/checks.mjs'
 import { readRequest, checkRequest, json, replyFailure, handleRemote, exclusive } from './network.mjs'
 import { Devices, createPortal } from './web.mjs'
+import { ArchiveSync } from './sync.mjs'
 import { connectPeers, stationId } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
 
@@ -40,11 +41,12 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
   const release=exclusive(dir)
   const streams=new Set(),servers=[]
   const local=new AsyncLocalStorage()
-  let service,closing=false,revision=randomUUID(),timer,mesh,active=0
+  let service,closing=false,revision=randomUUID(),timer,mesh,sync,active=0
   const stop=async()=>{
     if(closing)return
     closing=true
     clearTimeout(timer)
+    await sync?.close()
     for(const res of streams)res.end()
     await Promise.all(servers.map(server=>new Promise(resolve=>{if(server.listening)server.close(resolve);else resolve()})))
     await mesh?.close()
@@ -131,7 +133,10 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       }
       return rpc({...q,station:undefined},!!device,device)
     }
+    sync=new ArchiveSync({archive:service.archive,dir,notify:()=>emit({type:'incoming'})})
     Object.assign(service.commands,{
+      syncStatus:()=>sync.status(),
+      syncControl:({action})=>sync.control(action),
       changes:()=>({revision}),
       hasTerminal:service.hasTerminal,
       devices:async()=>{

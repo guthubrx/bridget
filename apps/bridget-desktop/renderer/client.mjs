@@ -27,8 +27,8 @@ function scoped(name,params){
   return generations.has(owner)?{...params,generation:generations.get(owner)}:params
 }
 const localOnly=new Set(['stations','devices','deviceCode','deviceRevoke','ready','copy','version','closeReady','listen',
-  'pageBounds','page','external'])
-const forbidden=new Set(['project','archiveList','archiveImport','input','terminal','preview','folder','spawn','attach','diff','settings',
+  'pageBounds','page','external','savePiece'])
+const forbidden=new Set(['project','archiveList','archiveImport','syncControl','input','terminal','preview','folder','spawn','attach','diff','settings',
   'editProject','group','ungroup','agent','types','console','deviceCode','deviceRevoke','devices','decision','confirm','link'])
 const safeURL=address=>{
   const u=new URL(address)

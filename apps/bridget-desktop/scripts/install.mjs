@@ -211,6 +211,17 @@ async function addProject(dir,root){
   const rights=await sendLocal(dir,{name:'rights',params:{id:p.id}})
   return {dossier:p.root,mandat:rights.mandate||'aucun'}
 }
+export async function syncState(dir,action='etat'){
+  const actions=new Map([['activer','start'],['reprendre','start'],['pause','pause'],['actualiser','refresh']])
+  requireThat(action==='etat'||actions.has(action),'Choisissez etat, activer, pause, reprendre ou actualiser.')
+  await inspect(dir)
+  const data=await sendLocal(dir,action==='etat'?{name:'syncStatus',params:{}}:
+    {name:'syncControl',params:{action:actions.get(action)}})
+  // Ne pas écrire les titres, les coordonnées des contacts ou les textes dans le terminal.
+  return {mode:data.mode,projets:data.projects,fils:data.total,disponibles:data.available,verifies:data.copied,
+    aVerifier:data.issues.length,piecesManquantes:data.missing,enCours:data.running,
+    derniereLecture:data.checked?new Date(data.checked).toISOString():null,erreur:data.error||null}
+}
 async function command([op,dir,a,b,c]){
   process.umask(0o077)
   requireThat(dir&&isAbsolute(dir),'Un dossier absolu est requis.')
@@ -220,8 +231,9 @@ async function command([op,dir,a,b,c]){
   case 'service':return prepare(dir,JSON.parse(readFileSync(a,'utf8')),b,c)
   case 'sauvegarder':return saveProfile(dir,a)
   case 'verifier':return inspect(dir)
+  case 'synchronisation':return syncState(dir,a)
   case 'dossier':return addProject(dir,a)
-  default:throw Error('Précisez identite, assembler, service, sauvegarder, verifier ou dossier.')
+  default:throw Error('Précisez identite, assembler, service, sauvegarder, verifier, synchronisation ou dossier.')
   }
 }
 if(process.argv[1]&&resolve(process.argv[1])===self){

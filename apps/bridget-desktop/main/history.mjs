@@ -18,6 +18,8 @@ export class History {
       CREATE INDEX IF NOT EXISTS by_date ON messages(thread,time DESC,id DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS by_source ON messages(thread,json_extract(meta,'$.sourceId'))
         WHERE json_extract(meta,'$.sourceId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS by_message_turn ON messages(thread,json_extract(meta,'$.turn'))
+        WHERE json_extract(meta,'$.origin')='t3' AND job IS NULL;
       CREATE TRIGGER IF NOT EXISTS message_delete AFTER DELETE ON messages BEGIN
         DELETE FROM search WHERE rowid=old.id;
       END;
@@ -45,6 +47,30 @@ export class History {
         file TEXT NOT NULL REFERENCES files,PRIMARY KEY(project,source));
     `)
   }
+  // La filiation et le tour ont déjà été vérifiés dans la source. Ne réutiliser
+  // que les lignes importées de ce tour, jamais un message local ou sa synthèse.
+  copyImported(from,to,turn,stamp,inherited){
+    const s=this.s
+    const row=s.one(`SELECT t.meta FROM turns t JOIN threads f ON f.id=t.thread
+      JOIN origins o ON o.thread=f.id AND o.source='t3'
+      LEFT JOIN custody c ON c.agent=f.agent
+      WHERE t.thread=? AND t.turn=? AND t.stamp=? AND f.project=? AND coalesce(c.state,'active')='active'`,
+      from,turn,stamp,to.project)
+    if(!row||row.meta.missing)return null
+    return s.transaction(()=>{
+      const meta={...row.meta,inherited}
+      const added=s.run(`INSERT INTO messages(thread,role,body,time,files,meta)
+        SELECT ?,role,body,time,files,json_set(meta,'$.target',?,'$.inherited',json(?))
+        FROM messages WHERE thread=? AND json_extract(meta,'$.turn')=? AND json_extract(meta,'$.origin')='t3'
+          AND job IS NULL ORDER BY id`,to.id,to.agent,json(inherited),from,turn).changes
+      if(added)s.run(`UPDATE threads SET updated=max(updated,(SELECT max(time) FROM messages WHERE thread=?)) WHERE id=?`,to.id,to.id)
+      const steps=s.run(`INSERT INTO steps(thread,turn,ref,position,time,kind,status,label,detail)
+        SELECT ?,turn,ref,position,time,kind,status,label,detail FROM steps WHERE thread=? AND turn=? ORDER BY position,id`,
+        to.id,from,turn).changes
+      s.run('INSERT INTO turns(thread,turn,stamp,meta) VALUES(?,?,?,?)',to.id,turn,stamp,json(meta))
+      return {added,missing:0,files:meta.files,steps}
+    })
+  }
   saveStep(thread,turn,{ref,position,time,kind,status='',label,detail}){
     const raw=JSON.stringify(detail)
     const hash=digest(raw)
@@ -52,7 +78,9 @@ export class History {
       this.s.run('INSERT INTO outputs(hash,bytes) VALUES(?,?)',hash,deflateRawSync(raw,{level:1}))
     this.s.run(`INSERT INTO steps(thread,turn,ref,position,time,kind,status,label,detail) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(thread,turn,ref) DO UPDATE SET position=excluded.position,time=excluded.time,kind=excluded.kind,
-      status=excluded.status,label=excluded.label,detail=excluded.detail`,
+      status=excluded.status,label=excluded.label,detail=excluded.detail
+      WHERE (position,time,kind,status,label,detail) IS NOT
+        (excluded.position,excluded.time,excluded.kind,excluded.status,excluded.label,excluded.detail)`,
       thread,turn,ref,position,time,kind,status,label.slice(0,200),hash)
   }
   steps({id,turn,offset}){

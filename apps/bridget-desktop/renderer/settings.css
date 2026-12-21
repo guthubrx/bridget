@@ -5,9 +5,16 @@
 #desktop .sk-head h2,#desktop .sk-head-title{font-size:19px;letter-spacing:-.03em}
 #desktop .sk-body{padding:21px 24px;overflow-x:hidden;user-select:text;scrollbar-width:thin}
 .preferences{font-size:13px;gap:17px}
+.preferences .note{color:color-mix(in srgb,var(--text) 32%,var(--muted))}
 .preferences .bt{align-self:flex-start;max-width:100%}
 .preferences .field>span,.switchRow>span,.linkSetting strong{font-weight:550}
 .preferences .prefBlock{margin-top:5px}
+.syncBox{display:grid;gap:8px;min-width:0;border:var(--line);border-radius:11px;padding:16px;background:var(--panel);overflow-wrap:anywhere}
+.syncBox>strong{font-size:14px;font-weight:600}
+.syncBox progress{accent-color:var(--accent);height:8px;width:100%}
+.syncBox [data-controls]{margin-top:5px}
+.syncBox details{color:var(--warn)}
+.syncBox details .stack{color:var(--text)}
 .prefBlock h3{margin-bottom:5px}
 .switchRow,.linkSetting{display:flex;align-items:center;justify-content:space-between;gap:25px;padding:3px 0;font-size:13px;line-height:1.55}
 .switchRow{cursor:pointer}

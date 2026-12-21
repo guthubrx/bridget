@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { appendFileSync,rmSync,readFileSync,statSync,existsSync } from 'node:fs'
 import { stations } from './stations.mjs'
 import { connectPeers } from '../main/peers.mjs'
+import { exportPiece } from '../main/workspace.mjs'
 
 async function setup(t){
   const [a,b]=await stations(t)
@@ -45,6 +46,27 @@ async function setup(t){
   const draft={id:f.id,version:2,text:'Sur le poste actif.'}
   return {a,b,alice,f,file,key,older,plan,draft,cut}
 }
+
+test('un original importé de plus de 12 Mio se conserve, se transfère et se copie sans autoriser son envoi',async t=>{
+  const {a,b,f,plan}=await setup(t)
+  const w=a.station.service.workspace
+  const data=Buffer.alloc(13*1024*1024,'a')
+  data.write('fin',data.length-3)
+  await assert.rejects(w.saveBytes(a.p,'texte.txt',data),/12 Mio/)
+  const file=await w.saveBytes(a.p,'texte.txt',data,'t3:historique')
+  a.store.message(f.id,'user','Annexe',{files:[file]})
+  const preview=await w.piece(a.p,file.id)
+  assert.ok(preview.large&&preview.text.length<data.length)
+  await assert.rejects(w.content(a.p,[file],true),/12 Mio/)
+  assert.equal((await a.call('prepareTransfer',plan)).status,'ready')
+  assert.equal((await a.call('commitTransfer',plan)).status,'done')
+  const destination=join(b.dir,'original.txt')
+  const dir=b.station.service.workspace.dir
+  await exportPiece(dir,file.id,data.length,destination)
+  assert.ok(readFileSync(destination).equals(data))
+  await assert.rejects(exportPiece(dir,file.id,data.length,destination),/existe déjà/)
+  await assert.rejects(exportPiece(dir,'../desktop.db',data.length,destination),/non reconnue/)
+})
 
 test('la passation copie seulement le profil, les fils, les pièces et les reçus, et permet un retour',async t=>{
   const {a,b,alice,f,file,key,older,plan,draft}=await setup(t)

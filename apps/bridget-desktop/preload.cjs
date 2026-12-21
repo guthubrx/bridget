@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 const methods = [
  'transferInfo','prepareTransfer','commitTransfer','resumeTransfer','abortTransfer',
  'stations','devices','deviceCode','deviceRevoke','changes','upload',
- 'findMessages','steps','stepDetail','archiveList','archiveImport',
+ 'findMessages','steps','stepDetail','archiveList','archiveImport','syncControl','syncStatus','savePiece',
  'tree','project','editProject','group','ungroup','agent','newThread','thread','list','editThread','draft','changeTarget','back',
  'send','receipt','inspect','intervene','context','openFiles','attach','preview','piece','folder','diff','terminal','input',
  'settings','view','inbox','attachIncoming','seen','alertsRead','catalogue','directory','subagents','rights','types','spawn','connect','console','questions',

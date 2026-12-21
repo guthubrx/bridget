@@ -1,0 +1,269 @@
+// Un seul écrivain, celui du bureau. Les lots rendent la main entre les tours.
+// Le navigateur voit l’avancement mais n’ouvre jamais la source du poste.
+import { lstatSync,statfsSync } from 'node:fs'
+import { Reader } from './archive.mjs'
+import { writable } from './custody.mjs'
+import { requireThat } from './store.mjs'
+
+const interval=2000
+const retry=30000
+const pref='synchronisation:t3'
+const space='Espace insuffisant sur le poste. Libérez de la place puis cliquez sur Actualiser.'
+const unreadable='La base de conversations est inaccessible. Vérifiez le poste source. La copie reprendra automatiquement.'
+const first=set=>set.values().next().value
+const active=status=>['queued','pending','running','starting','preparing','waiting'].includes(status)
+const failure=e=>{
+  if(e.code==='ENOSPC'||e.errcode===13)return space
+  if(e.errcode===5||e.errcode===6)return 'La source est occupée. Nouvelle lecture automatique dans quelques secondes.'
+  if(/transfert|poste responsable/i.test(e.message))return 'Ce poste ne peut plus modifier cet agent. Vérifiez son transfert.'
+  if(/historique d’origine|séparation|filiation/.test(e.message))return 'Une partie du fil d’origine manque. Les messages propres au fil restent accessibles.'
+  if(/rattachement|identité|copies existent/.test(e.message))return 'Vérifiez le rattachement de la conversation sur le poste source.'
+  return 'Lecture interrompue. Vérifiez la conversation et relancez la lecture.'
+}
+
+export class ArchiveSync {
+  constructor({archive,dir,notify=()=>{},automatic=true}){
+    this.archive=archive
+    this.s=archive.s
+    this.dir=dir
+    this.notify=notify
+    this.automatic=automatic
+    this.mode=this.s.pref(pref,'off')
+    this.entries=new Map()
+    this.priority=new Set()
+    this.backlog=new Set()
+    this.s.db.exec(`CREATE TABLE IF NOT EXISTS sync_progress(
+      remote TEXT PRIMARY KEY,thread TEXT NOT NULL,stamp TEXT NOT NULL,ordinal INTEGER NOT NULL,missing INTEGER NOT NULL)`)
+    this.schedule(0)
+  }
+  get pending(){return this.priority.size+this.backlog.size>0}
+  status(){
+    let copied=0,available=0,missing=0
+    let present=false
+    try{present=lstatSync(this.archive.source).isFile()}catch{ /* Source absente ou non montée. */ }
+    const projects=new Set(),issues=[]
+    for(const entry of this.entries.values()){
+      projects.add(entry.row.workspace_root)
+      if(entry.done)copied++
+      if(entry.available)available++
+      missing+=entry.missing||0
+      if(entry.problem||entry.missing)issues.push({title:entry.row.title,reason:entry.problem||'Pièce absente ou trop volumineuse dans la source.'})
+    }
+    return {mode:this.mode,present,total:this.entries.size,projects:projects.size,copied,available,missing,issues,
+      checked:this.checked||null,lastChange:this.lastChange||null,error:this.error||'',
+      running:this.mode==='on'&&!this.error&&Boolean(this.pending||this.reset||!this.checked)}
+  }
+  schedule(ms){
+    clearTimeout(this.timer)
+    if(!this.automatic||this.stopped||this.mode!=='on')return
+    this.timer=setTimeout(()=>this.tick(),ms)
+    this.timer.unref()
+  }
+  disconnect(){
+    this.reader?.close()
+    this.reader=null
+    this.index=null
+    this.archive.paths=null
+  }
+  async control(action){
+    requireThat(['start','pause','refresh'].includes(action),'Choisissez une action de synchronisation.')
+    if(action==='pause'){
+      this.mode=this.s.setPref(pref,'paused')
+      clearTimeout(this.timer)
+      await this.task
+      if(this.mode==='paused')this.disconnect()
+    }else{
+      if(action==='start')this.mode=this.s.setPref(pref,'on')
+      requireThat(this.mode==='on','Reprenez la synchronisation pour actualiser les fils.')
+      this.reset=true
+      this.error=''
+      this.schedule(0)
+    }
+    return this.status()
+  }
+  async close(){
+    this.stopped=true
+    clearTimeout(this.timer)
+    await this.task
+    this.disconnect()
+  }
+  tick(force=false){
+    if(this.task)return this.task
+    if(this.stopped||this.mode!=='on')return
+    clearTimeout(this.timer)
+    this.task=this.work(force).catch(error=>{
+      this.disconnect()
+      this.error=error.code==='ENOSPC'||error.errcode===13?space:unreadable
+    }).finally(()=>{
+      this.task=null
+      this.schedule(this.error?retry:this.reset?0:this.pending?12:interval)
+    })
+    return this.task
+  }
+  async scan(){
+    const file=lstatSync(this.archive.source)
+    requireThat(file.isFile(),'Archive indisponible.')
+    const key=file.dev+':'+file.ino
+    if(key!==this.file){
+      this.disconnect()
+      this.file=key
+    }
+    const reader=this.reader??=new Reader(this.archive.source)
+    const version=reader.read('PRAGMA data_version')[0].data_version
+    const reset=this.reset
+    this.reset=false
+    const now=Date.now()
+    const retryDue=now>=(this.retryAt||0)
+    if(!reset&&this.index&&version===this.version&&!retryDue){
+      this.checked=now
+      return
+    }
+    const index=new Map(reader.index().map(r=>[r.thread_id,r.updated_at+'|'+r.project_id]))
+    const ids=this.index&&!reset?[...index.keys()].filter(id=>this.index.get(id)!==index.get(id)):undefined
+    const rows=ids?.length===0?[]:await this.archive.catalog(reader,null,{ids,known:this.entries})
+    const replacing=ids?new Set(ids):null
+    if(this.stopped||this.mode!=='on')return
+    const visible=new Set(rows.map(r=>r.thread_id))
+    for(const [id,entry] of this.entries){
+      if(!index.has(id)||(!replacing||replacing.has(id))&&!visible.has(id)){
+        this.backlog.delete(entry)
+        this.priority.delete(entry)
+        this.entries.delete(id)
+      }
+    }
+    for(const row of rows){
+      const id=row.thread_id
+      const previous=this.entries.get(id)
+      if(previous)previous.row=row
+      else this.entries.set(id,{row,missing:0})
+    }
+    const heads=reader.heads([...this.entries.keys()])
+    for(const head of heads){
+      const entry=this.entries.get(head.id)
+      const stamp=JSON.stringify([index.get(head.id),head.run_id,head.status,head.completed_at,head.item_count,head.floor])
+      if(entry.stamp===undefined){
+        const saved=this.s.one(`SELECT c.* FROM sync_progress c JOIN origins o ON o.thread=c.thread
+          WHERE c.remote=? AND o.remote=c.remote AND o.source='t3' AND o.address=?`,head.id,entry.row.address)
+        if(saved){
+          entry.ordinal=saved.ordinal
+          entry.stamp=saved.stamp
+          entry.missing=saved.missing
+          entry.done=true
+          entry.available=true
+        }
+      }
+      const repair=(reset||retryDue)&&(entry.problem||entry.missing)
+      const initial=entry.stamp===undefined||!this.index&&entry.stamp!==stamp
+      if(initial||repair||reset&&this.backlog.has(entry)){
+        entry.runs=null
+        entry.recent=null
+        entry.problem=null
+        entry.target=null
+        this.backlog.add(entry)
+      }
+      if(initial||repair||entry.stamp!==stamp||head.floor!=null||reset){
+        entry.done=false
+        entry.stamp=stamp
+        entry.head=head
+        entry.refresh=true
+        this.priority.add(entry)
+      }
+    }
+    if(retryDue||reset||rows.length)this.archive.paths=null
+    if(retryDue||reset){
+      this.retryAt=now+5*60000
+    }
+    this.index=index
+    this.checked=now
+    this.version=version
+    this.error=''
+  }
+  async target(entry){
+    if(!entry.target){
+      entry.target=await this.archive.syncTarget(entry.row)
+      this.dirty=true
+    }
+    writable(this.s,entry.target.f.agent)
+    return entry.target
+  }
+  async copy(entry){
+    const reader=this.reader
+    const {row,head}=entry
+    const {p,f}=await this.target(entry)
+    if(this.stopped||this.mode!=='on')return
+    const urgent=this.priority.delete(entry)
+    if(urgent&&entry.refresh){
+      // Ne pas sauter les tours intervenus pendant la veille, même si plusieurs
+      // se terminent entre deux lectures. Relire aussi le dernier tour connu.
+      const next=head.floor??head.ordinal
+      const recent=next==null?reader.legacy(row).slice(-1):reader.since(row,Math.min(entry.ordinal??next,next))
+      entry.recent=[...new Map([...(entry.recent||[]),...recent].map(r=>[r.run_id,r])).values()]
+      entry.refresh=false
+      entry.ordinal=next??0
+    }else if(!urgent&&!entry.runs){
+      entry.runs=reader.turns(row)
+    }
+    const run=urgent?entry.recent.shift():entry.runs.pop()
+    if(run){
+      const current=run.thread_id===row.thread_id&&!run.legacy&&active(run.status)?
+        reader.read('SELECT * FROM @pruns WHERE run_id=? AND thread_id=?',run.run_id,run.thread_id)[0]:run
+      if(current){
+        const update=await this.archive.copyTurn(reader,p,f,current,row,{deep:urgent||active(current.status)})
+        if(update){
+          this.dirty=true
+          this.lastChange=Date.now()
+        }
+      }
+    }
+    entry.available=true
+    if(urgent&&entry.recent.length){
+      this.priority.add(entry)
+      return
+    }
+    if(urgent&&this.backlog.has(entry)||!urgent&&entry.runs.length)return
+    this.backlog.delete(entry)
+    entry.runs=null
+    entry.done=true
+    entry.problem=null
+    const missing=this.s.one("SELECT sum(json_extract(meta,'$.missing')) n FROM turns WHERE thread=? AND stamp=''",f.id).n||0
+    entry.missing=missing
+    this.s.transaction(()=>{
+      this.s.run('UPDATE origins SET fetched=? WHERE thread=?',Date.now(),f.id)
+      this.s.run('INSERT OR REPLACE INTO sync_progress(remote,thread,stamp,ordinal,missing) VALUES(?,?,?,?,?)',
+        row.thread_id,f.id,entry.stamp,entry.ordinal,missing)
+    })
+  }
+  async work(force){
+    if(this.archive.busy)return
+    const now=Date.now()
+    if(force||this.reset||!this.reader||now-this.checked>=interval)await this.scan()
+    if(this.stopped||this.mode!=='on'||this.archive.busy)return
+    if(this.pending&&(!this.spaceAt||now-this.spaceAt>3000)){
+      const disk=statfsSync(this.dir)
+      if(disk.bavail*disk.bsize<5*1024**3){this.error=space;return}
+      this.spaceAt=now
+      this.error=''
+    }
+    const end=performance.now()+26
+    while(this.pending&&!this.stopped&&this.mode==='on'&&!this.reset&&performance.now()<end){
+      const entry=first(this.priority)||first(this.backlog)
+      this.archive.busy=true
+      try{
+        await this.copy(entry)
+      }catch(error){
+        this.priority.delete(entry)
+        this.backlog.delete(entry)
+        entry.runs=null
+        entry.target=null
+        entry.problem=failure(error)
+        entry.done=false
+        if(entry.problem===space)throw error
+      }finally{this.archive.busy=false}
+    }
+    if(this.dirty&&(!this.pending||!this.published||now-this.published>1600)){
+      this.published=now
+      this.dirty=false
+      this.notify()
+    }
+  }
+}

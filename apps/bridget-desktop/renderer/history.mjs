@@ -1,5 +1,6 @@
 import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,closeDialog,note,stamp,
   duration,errorHtml,empty,waiting,fail } from './ui.mjs'
+import { stations } from './client.mjs'
 
 const overview={queued:'En attente à la copie',running:'En cours à la copie',pending:'En attente à la copie',
   cancelled:'Annulé',failed:'En échec',interrupted:'Interrompu',rolled_back:'Annulé dans la source'}
@@ -26,7 +27,8 @@ async function migrate(projectId,address){
   const p=project(projectId)
   if(!p)throw Error('Choisissez le projet qui accueillera les conversations.')
   const d=dialog('Récupérer des conversations',
-    '<div class="stack">'+note('Depuis T3 sur ce poste vers '+p.name+'. Les agents sont identifiés par leur adresse. Les échanges et les pièces disponibles sont copiés sans envoi.')+
+    '<div class="stack">'+note('Copie ponctuelle depuis T3 vers '+p.name+'. Les agents sont identifiés par leur adresse. Aucun message ne sera envoyé.')+
+    (stations?'<div><button type="button" class="bt small outlined" id="openSync">'+icon('RefreshCw')+'Synchronisation de tous les projets</button></div>':'')+
     '<div class="line wrap archiveFilters">'+(address?'':'<input class="textBox grow" type="search" aria-label="Rechercher dans les archives" placeholder="Nom, groupe ou projet">')+
     '<select class="textBox" aria-label="Source des conversations"><option value="active">Agents</option><option value="archived">Archives</option>'+
     '<option value="children">Sous-agents</option><option value="oldChildren">Sous-agents archivés</option></select></div>'+
@@ -34,6 +36,7 @@ async function migrate(projectId,address){
     '<button type="button" id="recover" class="bt primary" disabled>Récupérer</button></div></div>','wide')
   const el=$('#archiveRows',d),field=$('input',d),mode=$('select',d),submit=$('#recover',d),summary=$('[role=status]',d)
   const picked=new Set()
+  if(stations)$('#openSync',d).onclick=()=>{closeDialog();go('settings','sync')}
   let epoch=0,timer,total=0
   const filters=()=>({project:p.id,archived:['archived','oldChildren'].includes(mode.value),children:['children','oldChildren'].includes(mode.value)})
   const selection=()=>{

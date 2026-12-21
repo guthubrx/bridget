@@ -1,14 +1,15 @@
-// Cet adaptateur n'ouvre la source qu'à la demande. Les fils récupérés
+// La source est ouverte en lecture seule, sur demande ou suivi activé. Les fils
 // restent lisibles avec la seule base du bureau, même si la source disparaît.
 import { DatabaseSync } from 'node:sqlite'
 import { lstatSync } from 'node:fs'
 import { readdir, lstat } from 'node:fs/promises'
-import { join, dirname, basename } from 'node:path'
+import { join, dirname, basename, isAbsolute, normalize } from 'node:path'
 import { homedir } from 'node:os'
 import { setImmediate as giveTime } from 'node:timers/promises'
 import { requireThat, uuid } from './store.mjs'
-import { bounded } from './workspace.mjs'
+import { bounded,storedLimit } from './workspace.mjs'
 import { run } from './system.mjs'
+import { writable } from './custody.mjs'
 
 const prefix='orchestration_v2_projection_'
 const list=v=>Array.isArray(v)?v:[]
@@ -49,7 +50,7 @@ function author(p){
 const fold=v=>String(v).toLowerCase().normalize('NFC')
 const safely=(txt,fallback)=>txt?JSON.parse(txt)??fallback:fallback
 
-class Reader {
+export class Reader {
   constructor(source){
     requireThat(lstatSync(source,{throwIfNoEntry:false})?.isFile(),'Aucune archive locale sur ce poste.')
     this.db=new DatabaseSync(source,{readOnly:true,allowExtension:false})
@@ -59,50 +60,110 @@ class Reader {
       requireThat(tables.has('projection_projects')&&['threads','runs','turn_items'].every(key=>tables.has(prefix+key)),
         'La structure de cette archive ne permet pas une reprise sûre.')
       this.hasMessages=tables.has(prefix+'messages')
+      this.hasProjectTitle=this.db.prepare('PRAGMA table_info(projection_projects)').all().some(c=>c.name==='title')
+      this.hasCounts=tables.has(prefix+'thread_item_counts')
+      this.hasMessageDates=this.hasMessages&&this.db.prepare('PRAGMA table_info('+prefix+'messages)').all().some(c=>c.name==='updated_at')
       this.statements=new Map()
+      this.verified=new Map()
     }catch(error){this.close();throw error}
   }
   read(sql,...args){
     if(!this.statements.has(sql))this.statements.set(sql,this.db.prepare(sql.replaceAll('@p',prefix)))
     return this.statements.get(sql).all(...args)
   }
+  rows({archived,children,ids}={}){
+    return this.read(`SELECT t.thread_id,t.title,t.created_at,t.updated_at,t.archived_at,t.fork_run_ids_json,
+      p.workspace_root,`+(this.hasProjectTitle?'p.title':'NULL')+` AS projectTitle,
+      json_extract(t.payload_json,'$.historyOrigin') AS historyOrigin,
+      json_extract(t.payload_json,'$.group.name') AS groupName,
+      json_extract(t.payload_json,'$.pinnedAt') AS pin,json_extract(t.payload_json,'$.forkedFrom') AS fork
+      FROM @pthreads t JOIN projection_projects p ON p.project_id=t.project_id AND p.deleted_at IS NULL
+      WHERE t.deleted_at IS NULL AND (t.archived_at IS NOT NULL)=?
+      AND ifnull(json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent',0)=?`+
+      (ids?' AND t.thread_id IN (SELECT value FROM json_each(?))':'')+
+      ' ORDER BY t.updated_at DESC,t.thread_id',Number(archived===true),Number(children===true),...(ids?[JSON.stringify(ids)]:[]))
+  }
   close(){this.db.close()}
-  // Une liste de tours matérialisée par la source fait foi. Sur une ancienne
-  // bifurcation, remonter jusqu'au tour de coupure, jamais au-delà.
+  index(){
+    return this.read(`SELECT t.thread_id,t.updated_at,t.project_id FROM @pthreads t
+      JOIN projection_projects p ON p.project_id=t.project_id
+      WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL`)
+  }
+  heads(ids){
+    // Une lecture des index suffit, sans les sorties d’outils ni le contenu.
+    return this.read(`WITH live AS (SELECT thread_id,min(ordinal) AS floor FROM @pruns
+      WHERE status IN ('queued','preparing','starting','running','waiting','pending') GROUP BY thread_id)
+      SELECT j.value AS id,r.run_id,r.ordinal,r.status,r.completed_at,live.floor`+
+      (this.hasCounts?',c.item_count':'')+` FROM json_each(?) j
+      LEFT JOIN @pruns r ON r.run_id=(SELECT run_id FROM @pruns
+        WHERE thread_id=j.value ORDER BY ordinal DESC LIMIT 1)
+      LEFT JOIN live ON live.thread_id=j.value`+
+      (this.hasCounts?' LEFT JOIN @pthread_item_counts c ON c.thread_id=j.value':''),JSON.stringify(ids))
+  }
+  since(row,floor){
+    return this.read('SELECT * FROM @pruns WHERE thread_id=? AND ordinal>=? ORDER BY ordinal DESC',row.thread_id,floor)
+  }
+  // Les anciennes conversations précèdent les identifiants de tour. Conserver
+  // chaque message, même deux réponses consécutives, et borner les pages lues.
+  legacy(row){
+    if(!this.hasMessages||row.historyOrigin!=='v1_import')return []
+    const records=this.read('SELECT message_id,created_at,'+(this.hasMessageDates?'updated_at':'created_at AS updated_at')+
+      " FROM @pmessages WHERE thread_id=? AND run_id IS NULL AND role IN ('user','assistant') ORDER BY created_at,message_id",row.thread_id)
+    const pages=[]
+    for(let i=0;i<records.length;i+=48){
+      const batch=records.slice(i,i+48)
+      pages.push({thread_id:row.thread_id,run_id:'legacy:'+row.thread_id+':'+batch[0].message_id,legacy:batch,
+        status:'completed',requested_at:batch[0].created_at,completed_at:batch.at(-1).created_at})
+    }
+    return pages
+  }
+  // Chaque branche fixe son propre point de séparation. La source conserve
+  // la portion héritée même si le fil parent ne figure plus dans la liste.
   ancestry(row,visited=new Set()){
     const id=row.thread_id
     requireThat(!visited.has(id)&&visited.size<64,'La filiation de cette conversation est incohérente.')
     visited.add(id)
     const fork=row.forkedFrom||safely(row.payload_json,{}).forkedFrom
     const saved=safely(row.fork_run_ids_json,null)
-    if(Array.isArray(saved)){
-      if(!saved.length)return []
-      const items=this.read(`SELECT r.* FROM json_each(?) j JOIN @pruns r ON r.run_id=j.value ORDER BY j.key`,JSON.stringify(saved))
-      requireThat(items.length===saved.length&&new Set(saved).size===saved.length&&
-        (!fork?.runId||saved.at(-1)===fork.runId),'Une partie de l’historique d’origine est absente. La suite du fil peut être reprise séparément.')
-      return items
-    }
     if(!fork||fork.type!=='run')return []
-    const [parent]=this.read('SELECT * FROM @pthreads WHERE thread_id=? AND deleted_at IS NULL',fork.threadId)
+    const [parent]=this.read("SELECT *,json_extract(payload_json,'$.historyOrigin') historyOrigin FROM @pthreads WHERE thread_id=?",fork.threadId)
     const [cut]=this.read('SELECT ordinal FROM @pruns WHERE thread_id=? AND run_id=?',fork.threadId,fork.runId)
     requireThat(cut&&parent,'Le point de séparation du fil d’origine manque.')
-    return [...this.ancestry(parent,visited),...this.read('SELECT * FROM @pruns WHERE thread_id=? AND ordinal<=? ORDER BY ordinal',fork.threadId,cut.ordinal)]
+    const items=Array.isArray(saved)?
+      this.read(`SELECT r.* FROM json_each(?) j CROSS JOIN @pruns r ON r.run_id=j.value
+        WHERE r.thread_id=? AND r.ordinal<=? ORDER BY j.key`,JSON.stringify(saved),fork.threadId,cut.ordinal):
+      this.read(`SELECT * FROM @pruns WHERE thread_id=? AND ordinal<=?
+        AND NOT coalesce(status='rolled_back' AND julianday(completed_at)<julianday(?),0) ORDER BY ordinal`,
+        fork.threadId,cut.ordinal,row.created_at)
+    if(Array.isArray(saved))requireThat(items.length===saved.length&&new Set(saved).size===saved.length&&
+      (!saved.length||saved.at(-1)===fork.runId),'Une partie de l’historique d’origine est absente. La suite du fil peut être reprise séparément.')
+    return [...this.ancestry(parent,visited),...this.legacy(parent),...items]
   }
   turns(row){
     const inherited=this.ancestry(row)
     const own=this.read('SELECT * FROM @pruns WHERE thread_id=? ORDER BY ordinal',row.thread_id)
-    return [...new Map([...inherited,...own].map(r=>[r.run_id,r])).values()]
+    return [...new Map([...inherited,...this.legacy(row),...own].map(r=>[r.run_id,r])).values()]
   }
-  stamp(run){
+  stamp(run,deep=false){
     // Détecter aussi les événements tardifs sur un tour déjà clos, sans
     // charger ses entrées ou les sorties longues pour la seconde lecture.
-    const cells=this.read('SELECT count(*) n FROM @pturn_items WHERE run_id=?',run.run_id)[0].n
-    const messages=this.hasMessages?this.read('SELECT count(*) n FROM @pmessages WHERE run_id=?',run.run_id)[0].n:0
-    return [run.status,run.completed_at,cells,messages].join('|')
+    if(run.legacy)return JSON.stringify(run.legacy.map(m=>[m.message_id,m.updated_at]))
+    const cells=this.read('SELECT count(*) n'+(deep?',max(updated_at) last':'')+' FROM @pturn_items WHERE run_id=?',run.run_id)[0]
+    const messages=this.hasMessages?this.read('SELECT count(*) n'+(deep&&this.hasMessageDates?',max(updated_at) last':'')+
+      ' FROM @pmessages WHERE run_id=?',run.run_id)[0]:{n:0}
+    return [run.status,run.completed_at,cells.n,messages.n,...(deep?[cells.last,messages.last]:[])].join('|')
   }
   // Deux projections complémentaires. Les notifications peuvent ne figurer
   // que dans messages. Les éléments d'activité fournissent la phase et l'ordre.
   items(r){
+    if(r.legacy){
+      const rows=this.read(`SELECT m.message_id,m.role,m.payload_json,m.created_at FROM json_each(?) j
+        CROSS JOIN @pmessages m ON m.message_id=j.value WHERE m.thread_id=? AND m.run_id IS NULL ORDER BY j.key`,
+        JSON.stringify(r.legacy.map(m=>m.message_id)),r.thread_id)
+      requireThat(rows.length===r.legacy.length,'La conversation a changé pendant sa lecture.')
+      return rows.map(m=>({...JSON.parse(m.payload_json),id:m.message_id,messageId:m.message_id,
+        type:m.role+'_message',startedAt:m.created_at,status:'completed',phase:m.role==='assistant'?'final_answer':undefined}))
+    }
     const args=[r.run_id,r.thread_id]
     const rows=this.read(`SELECT turn_item_id,ordinal,type,status,
       CASE WHEN type='secret_request' THEN '{}' ELSE payload_json END AS payload_json FROM @pturn_items
@@ -139,33 +200,31 @@ export class Archive {
     this.source=source
     this.identify=identify||((keys)=>run(binary,['--history-identities'],{structured:true,input:JSON.stringify(keys)}))
   }
-  async catalog(reader,project,{archived=false,children=false,query='',addresses}={}){
-    const p=this.s.must('projects',project)
-    const rows=reader.read(`SELECT t.thread_id,t.title,t.created_at,t.updated_at,t.archived_at,t.fork_run_ids_json,
-      p.workspace_root,json_extract(t.payload_json,'$.group.name') AS groupName,
-      json_extract(t.payload_json,'$.pinnedAt') AS pin,json_extract(t.payload_json,'$.forkedFrom') AS fork
-      FROM @pthreads t JOIN projection_projects p ON p.project_id=t.project_id AND p.deleted_at IS NULL
-      WHERE t.deleted_at IS NULL AND (t.archived_at IS NOT NULL)=?
-      AND ifnull(json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent',0)=?
-      ORDER BY t.updated_at DESC,t.thread_id`,Number(archived===true),Number(children===true))
-    const existing=new Map(this.s.all("SELECT address,id FROM agents WHERE project=? AND kind='contact'",p.id).map(a=>[a.address,a.id]))
-    const taken=new Map(this.s.all('SELECT o.remote,o.thread,o.fetched FROM origins o JOIN threads t ON t.id=o.thread WHERE t.project=? AND o.source=?',p.id,origin).map(r=>[r.remote,r]))
+  async catalog(reader,project,{archived=false,children=false,query='',addresses,ids:only,known}={}){
+    const p=project&&this.s.must('projects',project)
+    const rows=reader.rows({archived,children,ids:only})
+    const existing=new Map(p?this.s.all("SELECT address,id FROM agents WHERE project=? AND kind='contact'",p.id).map(a=>[a.address,a.id]):[])
+    const taken=new Map(p?this.s.all('SELECT o.remote,o.thread,o.fetched FROM origins o JOIN threads t ON t.id=o.thread WHERE t.project=? AND o.source=?',p.id,origin).map(r=>[r.remote,r]):[])
     const wanted=addresses&&new Set(addresses)
     const search=fold(query.trim().slice(0,160))
     const visible=[]
     for(let i=0;i<rows.length;i+=512){
       const slice=rows.slice(i,i+512)
-      const ids=await this.identify(slice.map(r=>r.thread_id))
+      const needed=slice.filter(r=>!known?.has(r.thread_id)).map(r=>r.thread_id)
+      const fresh=needed.length?await this.identify(needed):[]
+      requireThat(fresh.length===needed.length,'Les identités de la source ne peuvent pas être vérifiées.')
+      let n=0
+      const ids=slice.map(r=>known?.get(r.thread_id)?.row.address??fresh[n++])
       requireThat(ids.length===slice.length&&ids.every(uuid),'Les identités de la source ne peuvent pas être vérifiées.')
       for(const [j,row] of slice.entries()){
         const address=ids[j]
         if(wanted&&!wanted.has(address))continue
         const title=name(row.title)
-        const group=row.groupName||''
+        const group=typeof row.groupName==='string'?row.groupName:''
         const root=row.workspace_root
         if(search&&!fold([title,group,root,address].join(' ')).includes(search))continue
         const link=taken.get(row.thread_id)
-        visible.push({...row,address,title,group,root,archived:!!row.archived_at,existing:existing.get(address),
+        visible.push({...row,address,title,group,root,projectTitle:name(row.projectTitle,basename(root)||'Projet'),archived:!!row.archived_at,existing:existing.get(address),
           imported:link?.thread,updated:date(row.updated_at),fetched:link?.fetched,forkedFrom:safely(row.fork,null)})
       }
     }
@@ -181,6 +240,23 @@ export class Archive {
           address,title,group,root,archived,existing,imported,updated,fetched,forked:!!forkedFrom
         }))}
     }finally{reader.close()}
+  }
+  async syncTarget(row){
+    const s=this.s
+    // Un rattachement explicite prime, y compris quand l’utilisateur a regroupé
+    // dans son projet des agents qui travaillaient dans un autre dossier.
+    const links=s.all(`SELECT o.thread,o.address,t.project FROM origins o JOIN threads t ON t.id=o.thread
+      WHERE o.source=? AND o.remote=?`,origin,row.thread_id)
+    requireThat(links.length<=1,'Plusieurs copies existent. Vérifiez le rattachement dans le bureau.')
+    if(links.length){
+      const link=links[0]
+      requireThat(link.address===row.address,'La source a changé d’identité. Vérifiez le rattachement.')
+      return {p:s.must('projects',link.project),f:this.bind(link.project,{...row,imported:link.thread})}
+    }
+    requireThat(isAbsolute(row.root)&&normalize(row.root)===row.root,'Le dossier de la source est invalide.')
+    const p=await this.workspace.project(row.root,{importName:row.projectTitle})
+    const existing=s.one('SELECT id FROM agents WHERE project=? AND address=?',p.id,row.address)?.id
+    return {p,f:this.bind(p.id,{...row,existing,automatic:true})}
   }
   classify(project,row){
     let groupId=null
@@ -207,7 +283,7 @@ export class Archive {
       const candidates=s.all(`SELECT t.* FROM threads t WHERE t.agent=? AND t.target=? AND NOT EXISTS
         (SELECT 1 FROM origins o WHERE o.thread=t.id) LIMIT 2`,a.id,a.id)
       let f
-      if(candidates.length===1){
+      if(candidates.length===1&&(!row.automatic||!s.one('SELECT id FROM messages WHERE thread=? LIMIT 1',candidates[0].id))){
         f=candidates[0]
         // Une fiche déjà classée, renommée ou utilisée garde tous ses réglages.
         if(!f.manual&&!f.version&&!f.archived&&f.title==='Nouvel échange'&&!s.one('SELECT id FROM messages WHERE thread=? LIMIT 1',f.id)){
@@ -241,16 +317,36 @@ export class Archive {
     }
     const file=this.paths.get(a.id)
     if(!file)return missing
-    const data=await bounded(join(dir,file)).catch(()=>null)
+    const data=await bounded(join(dir,file),storedLimit).catch(()=>null)
     if(!data||(Number.isInteger(a.sizeBytes)&&a.sizeBytes!==data.length))return missing
     return this.workspace.saveBytes(project,label,data,key)
   }
-  async copyTurn(reader,project,f,r,source){
+  async copyTurn(reader,project,f,r,source,{deep=false}={}){
     const s=this.s,turn=origin+':'+r.run_id
     const saved=s.one('SELECT stamp FROM turns WHERE thread=? AND turn=?',f.id,turn)
-    const signature=reader.stamp(r)
+    const signature=reader.stamp(r,deep)
     // Un tour en cours ou une pièce absente reste à compléter à la prochaine lecture.
-    if(saved?.stamp===signature&&r.completed_at&&!['running','pending','queued'].includes(r.status))return null
+    const same=saved?.stamp===signature||!deep&&saved?.stamp.startsWith(signature+'|')
+    const closed=r.completed_at&&['completed','interrupted','cancelled','failed','rolled_back'].includes(r.status)
+    const inherited=r.thread_id!==source.thread_id
+    // Dans un même projet, de nombreux fils partagent la même partie de leur
+    // passé. Le cache ne contient que des références de tours clos déjà lus.
+    const key=closed&&!deep?JSON.stringify([project.id,r.thread_id,turn]):null
+    function remember(){
+      if(!key)return
+      if(reader.verified.size>=32000)reader.verified.delete(reader.verified.keys().next().value)
+      reader.verified.set(key,{thread:f.id,stamp:signature})
+    }
+    if(same&&(deep||closed)){
+      if(saved.stamp===signature)remember()
+      return null
+    }
+    const ref=key&&!saved&&reader.verified.get(key)
+    if(ref&&ref.thread!==f.id&&ref.stamp===signature){
+      writable(s,f.agent)
+      const reused=s.history.copyImported(ref.thread,f,turn,signature,inherited)
+      if(reused)return reused
+    }
     const items=reader.items(r)
     const response=items.filter(p=>p.type==='assistant_message')
     const explicit=response.some(p=>p.phase==='final_answer')
@@ -259,7 +355,7 @@ export class Archive {
     let missing=0,files=0
     const run=safely(r.payload_json,{})
     const meta={origin,turn,started:date(run.startedAt)||date(r.requested_at),ended:date(r.completed_at),
-      provider:r.provider,status:statusOf(r.status),inherited:r.thread_id!==source.thread_id}
+      provider:r.provider,status:statusOf(r.status),inherited}
     for(const p of items){
       const assistant=p.type==='assistant_message'
       const final=assistant&&(p.phase==='final_answer'||!p.phase&&!explicit&&last===p&&r.status!=='running')
@@ -276,7 +372,7 @@ export class Archive {
         pieces.push(piece)
       }
       if(assistant)answers.push(p.id)
-      const role=author(p)
+      const role=r.legacy&&p.type==='user_message'&&p.createdBy==='user'&&!p.notification?'user':author(p)
       const sourceId=origin+':'+(p.messageId||p.id)
       messages.push({role,body:String(p.text??''),time:date(p.startedAt)||date(p.createdAt)||meta.started,
         files:pieces,meta:{...meta,sourceId,target:f.agent,source:p.creationSource,phase:p.phase,
@@ -289,6 +385,8 @@ export class Archive {
     }
     if(anchor)anchor.meta.steps=steps.length
     const added=s.transaction(()=>{
+      // Une cession a pu commencer pendant la lecture des pièces.
+      writable(s,f.agent)
       let count=0
       // L'étape provisoire disparaît seulement quand le même tour possède
       // une vraie réponse. Ne jamais retirer un texte ou une pièce d'origine.
@@ -302,10 +400,12 @@ export class Archive {
         for(const ref of answers)s.run('DELETE FROM steps WHERE thread=? AND turn=? AND ref=?',f.id,turn,ref)
       }
       for(const msg of messages)count+=s.history.saveMessage(f.id,msg)
+      if(messages.length)s.run('UPDATE threads SET updated=max(updated,?) WHERE id=?',messages.reduce((ts,m)=>Math.max(ts,m.time),0),f.id)
       for(const entry of steps)s.history.saveStep(f.id,turn,entry)
       s.run('INSERT OR REPLACE INTO turns(thread,turn,stamp,meta) VALUES(?,?,?,?)',f.id,turn,missing?'':signature,JSON.stringify({...meta,missing,files}))
       return count
     })
+    if(!missing)remember()
     return {added,missing,files,steps:steps.length}
   }
   async import(q,progress=()=>{}){

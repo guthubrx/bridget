@@ -1,5 +1,5 @@
 import { app, clipboard, BrowserWindow, ipcMain, dialog, Menu, Notification, shell, WebContentsView, session } from 'electron'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -7,6 +7,7 @@ import { configuration, connectWindow, retirementDirectory } from './connection.
 import { exclusive } from './network.mjs'
 import { desktopService } from './service.mjs'
 import { cleanUrl } from './links.mjs'
+import { exportPiece } from './workspace.mjs'
 
 process.umask(0o077)
 const checking=process.argv.includes('--verification')
@@ -148,6 +149,14 @@ function openDesktop(){
     setImmediate(()=>{if(!win.isDestroyed())win.close()})
   }
   const methods={...service.commands,ready:()=>{ready=true},copy:({text})=>{if(typeof text==='string'&&text.length<=1000000)clipboard.writeText(text)},version:()=>app.getVersion(),page:web.page,pageBounds:web.pageBounds,
+    async savePiece({id,file}){
+      const request={id,file,infoOnly:true}
+      const item=await (shared?service.call('piece',request):service.commands.piece(request))
+      const {filePath,canceled}=await dialog.showSaveDialog(win,{title:'Enregistrer une copie',defaultPath:basename(item.name)})
+      if(canceled||!filePath)return false
+      await exportPiece(join(dir,'pieces'),file,item.size,filePath)
+      return true
+    },
     external:({url})=>shell.openExternal(cleanUrl(url)),closeReady}
   ipcMain.handle('desktop:call',async(e,name,payload,station)=>{
     if(ending||e.sender!==win.webContents||!e.senderFrame||e.senderFrame!==win.webContents.mainFrame||

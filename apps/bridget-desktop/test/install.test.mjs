@@ -52,7 +52,7 @@ test('préparer un poste sans fenêtre exige le bon certificat et préserve le s
   copyFileSync(who.path,join(trust,b.id+'.pem'))
   const config={...a.config,initial:b.id,portal:{origin:'https://test.example',port:9365,requireSSO:false}}
   const release=assemble(target,process.execPath)
-  assert.equal(release.version,'1.1.0')
+  assert.equal(release.version,JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version)
   for(const name of ['test','.git','node_modules','desktop.db','pairs','poste.json'])
     assert.equal(existsSync(join(target,'app',name)),false)
   assert.ok(existsSync(join(target,'app/scripts/install.mjs')))

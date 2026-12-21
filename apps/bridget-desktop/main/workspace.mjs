@@ -11,6 +11,9 @@ const pty=()=>createRequire(import.meta.url)('node-pty')
 const imageTypes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif'}
 const outside=path=>path==='..'||path.startsWith('..'+sep)||isAbsolute(path)
 const fileLimit=12*1024*1024
+// Le stockage d'un original et l'envoi à un moteur ont des limites distinctes.
+// Une pièce de 32 Mio tient dans une ligne de transfert de 48 Mio après encodage.
+export const storedLimit=32*1024*1024
 const decoder=new TextDecoder('utf-8',{fatal:true})
 function asText(data){
   if(data.includes(0))return null
@@ -39,21 +42,50 @@ function describe(name,data){
   if(text!==null)return {name,mime:'text/plain',text}
   return {name,mime:'application/octet-stream',size:data.length}
 }
+export async function exportPiece(dir,id,size,destination){
+  requireThat(uuid(id),'Pièce non reconnue.')
+  const data=await bounded(join(dir,id),storedLimit)
+  requireThat(data.length===size,'Cette pièce est incomplète.')
+  try{
+    await writeFile(destination,data,{flag:'wx',mode:0o600,flush:true})
+  }catch(error){
+    if(error.code==='EEXIST')throw Error('Ce fichier existe déjà. Choisissez un autre nom pour la copie.')
+    throw Error('Copie impossible. Vérifiez le dossier de destination et l’espace disponible.')
+  }
+}
 function git(cwd,args) {
   return run('/usr/bin/git',['--no-pager','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','color.ui=false',
     '-c','core.quotePath=false',...args],{cwd,env:{...environment(),GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'}})
 }
 export class Workspace {
   constructor(store,dir){this.store=store;this.dir=dir;this.terminals=new Map()}
-  async project(folder){
-    const root=await realpath(folder)
-    requireThat((await stat(root)).isDirectory(),'Choisissez un dossier.')
+  async project(folder,{importName}={}){
+    let root,present=true
+    try{
+      root=await realpath(folder)
+      requireThat((await stat(root)).isDirectory(),'Choisissez un dossier.')
+    }catch(error){
+      if(!importName||!['ENOENT','EACCES','EPERM'].includes(error.code))throw error
+      root=folder
+      present=false
+    }
+    if(importName){
+      const installed=this.store.one('SELECT * FROM projects WHERE root=?',root)
+      if(installed)return installed
+    }
     let common=root
-    try {
+    if(present)try {
       const path=(await git(root,['rev-parse','--path-format=absolute','--git-common-dir'])).trim()
       common=await realpath(path)
     }catch{ /* Un projet local peut ne pas être un dépôt. */ }
-    return this.store.project(root,common)
+    if(!importName)return this.store.project(root,common)
+    return this.store.transaction(()=>{
+      const previous=this.store.one('SELECT * FROM projects WHERE root=?',root)
+      if(previous)return previous
+      const p=this.store.project(root,common,importName)
+      // Aucun accès à un service externe ne découle de la lecture de l'historique.
+      return this.store.editProject(p.id,{collapsed:true,settings:{bridget:false,kairn:false,iris:false,readOnly:true}})
+    })
   }
   async head(p){
     try{
@@ -98,9 +130,10 @@ export class Workspace {
   }
   async saveBytes(p,name,bytes,source){
     requireThat(typeof name==='string'&&name.length>0&&name.length<=512&&basename(name)===name&&!/[\p{Cc}\\]/u.test(name),'Nom de pièce invalide.')
-    requireThat(Buffer.isBuffer(bytes)&&bytes.length<=fileLimit,'Cette pièce dépasse 12 Mio.')
+    requireThat(Buffer.isBuffer(bytes)&&bytes.length<=(source?storedLimit:fileLimit),
+      source?'L’original dépasse 32 Mio.':'Cette pièce dépasse 12 Mio.')
     const id=randomUUID(),size=bytes.length
-    const mime=describe(name,bytes).mime
+    const mime=imageTypes[extname(name).toLowerCase()]||(asText(bytes)===null?'application/octet-stream':'text/plain')
     await mkdir(this.dir,{recursive:true,mode:0o700})
     await writeFile(join(this.dir,id),bytes,{flag:'wx',mode:0o600})
     try{
@@ -120,8 +153,15 @@ export class Workspace {
     requireThat(f.project===p.id,'Cette pièce appartient à un autre projet.')
     return f
   }
-  async piece(p,id) {
+  async piece(p,id,infoOnly=false) {
     const file=this.file(p,id)
+    if(infoOnly)return {name:file.name,size:file.size,mime:file.mime}
+    if(file.size>fileLimit){
+      const bytes=await bounded(join(this.dir,id),storedLimit)
+      requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
+      const text=file.mime==='text/plain'?asText(bytes)?.slice(0,128*1024):undefined
+      return {name:file.name,size:file.size,mime:file.mime,text,large:true}
+    }
     return describe(file.name,await bounded(join(this.dir,id)))
   }
   async content(p,files,local) {

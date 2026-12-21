@@ -9,7 +9,7 @@ const remote=new Set([
   'tree','thread','list','findMessages','steps','stepDetail','receipt','inspect','context','piece',
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
   'newThread','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
-  'models','voices','transform','speak','upload','changes','view'
+  'models','voices','transform','speak','upload','changes','view','syncStatus'
 ])
 export function allowedRemote(name,params){
   if(name==='intervene')return params?.operation==='guide'||params?.operation==='respond'&&params.args?.decision==='decline'

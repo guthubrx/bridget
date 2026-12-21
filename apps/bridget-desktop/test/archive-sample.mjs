@@ -3,6 +3,31 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { mkdirSync, writeFileSync } from 'node:fs'
 
+// Brancher seulement un profil d'essai vide. Aucun accès à la source du compte.
+export function attachSample(post){
+  const dir=join(post.dir,'source-fictive')
+  mkdirSync(dir)
+  const sample=archiveSample(dir)
+  const archive=post.station.service.archive
+  archive.source=sample.source
+  archive.identify=keys=>keys.map(k=>sample.ids[k])
+  return sample
+}
+export async function visibleUpdate(ui,post,sample){
+  const [a]=post.store.all('SELECT id,project FROM agents WHERE address=?',sample.ids.a)
+  const section=ui.locator('[data-act=foldProject][data-id="'+a.project+'"]')
+  await section.waitFor()
+  if(await section.getAttribute('aria-expanded')==='false')await section.click()
+  await ui.click('[data-act=agent][data-id="'+a.id+'"]')
+  await ui.getByText('Après la séparation',{exact:true}).first().waitFor()
+  const start=performance.now()
+  const text='Message publié pendant la consultation.'
+  sample.turn('a',5,[{...sample.user,text},{...sample.final,text:'La dernière réponse est ici.'}])
+  await ui.getByText(text,{exact:true}).first().waitFor({timeout:9500})
+  await ui.getByText('La dernière réponse est ici.',{exact:true}).first().waitFor()
+  console.log('Question et réponse visibles sans recharger en '+Math.round(performance.now()-start)+' ms.')
+}
+
 export const prefix='orchestration_v2_projection_'
 export function archiveSample(dir){
   const source=join(dir,'statev2.sqlite')

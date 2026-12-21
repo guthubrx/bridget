@@ -8,7 +8,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { inflateRawSync } from 'node:zlib'
 import { Store,uuid,line,requireThat } from './store.mjs'
-import { bounded } from './workspace.mjs'
+import { bounded,storedLimit } from './workspace.mjs'
 import { digest } from './history.mjs'
 
 const bytesPerLine=48*1024*1024
@@ -76,7 +76,7 @@ export async function inspectFiles(service,agent){
   let size=0
   for(const id of ids){
     const file=service.workspace.file(p,id)
-    const data=await bounded(join(service.workspace.dir,id)).catch(()=>null)
+    const data=await bounded(join(service.workspace.dir,id),storedLimit).catch(()=>null)
     requireThat(data&&data.length===file.size,missing)
     size+=file.size
   }
@@ -102,7 +102,7 @@ async function *records(service,meta,local){
     move:meta.id,generation:meta.generation,groups:groupNames(s,a)}]
   for(const id of attachments(s,a.id)){
     const file=workspace.file(p,id)
-    const buf=await bounded(join(workspace.dir,id))
+    const buf=await bounded(join(workspace.dir,id),storedLimit)
     requireThat(buf.length===file.size,missing)
     const source=s.one('SELECT source FROM file_sources WHERE project=? AND file=?',p.id,id)?.source
     yield ['piece',{id,name:file.name,size:file.size,mime:file.mime,source,data:buf.toString('base64')}]
@@ -192,7 +192,7 @@ function addProfile(s,p,meta,r){
 async function addPiece(s,p,dir,r,statements){
   requireThat(uuid(r.id)&&basename(r.name)===line(r.name,512)&&!r.name.includes('\\')&&typeof r.mime==='string',bad)
   const data=Buffer.from(r.data,'base64')
-  requireThat(data.length===r.size&&data.length<=12*1024*1024&&data.toString('base64')===r.data,bad)
+  requireThat(data.length===r.size&&data.length<=(r.source?storedLimit:12*1024*1024)&&data.toString('base64')===r.data,bad)
   await writeFile(join(dir,r.id),data,{mode:0o600,flag:'wx',flush:true})
   insert(s,'files',{...r,project:p},statements)
   if(r.source)insert(s,'file_sources',{project:p,file:r.id,source:line(r.source,300)},statements)
@@ -295,10 +295,10 @@ export async function verifyParcel(service,meta,dir,install=false){
   if(install)await mkdir(workspace.dir,{recursive:true,mode:0o700})
   for(const file of files){
     const path=join(dir,file.id),dest=join(workspace.dir,file.id)
-    const data=await bounded(path)
+    const data=await bounded(path,storedLimit)
     requireThat(data.length===file.size,bad)
     if(install)await link(path,dest).catch(e=>{if(e.code!=='EEXIST')throw e})
-    const previous=await bounded(dest).catch(e=>{if(e.code!=='ENOENT')throw e})
+    const previous=await bounded(dest,storedLimit).catch(e=>{if(e.code!=='ENOENT')throw e})
     if(previous)requireThat(data.equals(previous),'Une autre pièce porte déjà cet identifiant. Aucune copie écrasée.')
   }
 }

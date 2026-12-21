@@ -35,6 +35,7 @@ export class Store {
       if(existsSync(file)) requireThat(lstatSync(file).isFile(),'Base locale invalide.')
     }
     this.db=new DatabaseSync(file)
+    this.statements=new Map()
     this.db.function('fold',{deterministic:true},s=>s.toLowerCase().normalize('NFC'))
     if (file!==':memory:') chmodSync(file,0o600)
     this.db.exec(`
@@ -89,9 +90,17 @@ export class Store {
     try {const value=fn();this.db.exec('COMMIT');return value}
     catch(e){this.db.exec('ROLLBACK');throw e}
   }
-  all(sql,...args){return this.db.prepare(sql).all(...args).map(decode)}
-  one(sql,...args){return decode(this.db.prepare(sql).get(...args))}
-  run(sql,...args){return this.db.prepare(sql).run(...args)}
+  // Les mêmes écritures d'une conversation réutilisent leurs requêtes.
+  statement(sql){
+    if(!this.statements.has(sql)){
+      if(this.statements.size>=128)this.statements.delete(this.statements.keys().next().value)
+      this.statements.set(sql,this.db.prepare(sql))
+    }
+    return this.statements.get(sql)
+  }
+  all(sql,...args){return this.statement(sql).all(...args).map(decode)}
+  one(sql,...args){return decode(this.statement(sql).get(...args))}
+  run(sql,...args){return this.statement(sql).run(...args)}
   must(table,id) {
     const row=this.one('SELECT * FROM '+table+' WHERE id=?',id)
     requireThat(row, 'Élément introuvable dans ce projet.')

@@ -1,6 +1,7 @@
 import { $,state as s,api,esc,theme,icon,button,go,register,note,input,dialog,actForm,submit,fail,empty,errorHtml,webVisibility,toast } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
 import { header } from './navigation.mjs'
+import { current,remote } from './client.mjs'
 
 const terminals=new Map()
 const nameOf=path=>path.split('/').pop()
@@ -13,7 +14,7 @@ async function files({host,t,p,f}){
   const path=t.path||''
   const rows=await api.folder({id:p.id,path})
   const attachments=new Map()
-  for(const entry of f?.messages||[])for(const file of entry.files)attachments.set(file.id,file)
+  for(const entry of f?.messages||[])for(const file of entry.files)if(file.id&&!file.missing)attachments.set(file.id,file)
   const copies=!path&&attachments.size?'<h3>Pièces de la conversation</h3><div class="fileList">'+
     [...attachments.values()].map(v=>fileButton('attachment',v.id,v.name)).join('')+'</div>':''
   host.innerHTML=controls('Fichiers','la liste des fichiers')+copies+
@@ -24,11 +25,14 @@ async function files({host,t,p,f}){
 async function file({host,t,p}){
   const copy=t.type==='piece'
   const f=await (copy?api.piece({id:p.id,file:t.id}):api.preview({id:p.id,path:t.id}))
-  const filename=copy?'Copie du message, conservée sur ce Mac.':p.root+'/'+t.id
+  const filename=copy?'Copie conservée sur le poste « '+(current?.label||'Mac')+' ».':p.root+'/'+t.id
   const content=f.src?'<button type="button" class="pic" data-act="zoom" data-tip="Agrandir cette image."><img alt="'+esc(f.name)+'" src="'+esc(f.src)+'"></button>':
     f.text!=null?'<pre class="fileText">'+esc(f.text)+'</pre>':note('Aperçu indisponible pour ce format de fichier.')
   host.innerHTML='<div><h2>'+esc(f.name)+'</h2>'+note(filename)+'</div>'+
-    (s.f&&!s.f.archived&&(f.src||f.text!=null)?button('attachCopy','Paperclip','Joindre au brouillon','Conserver une copie avec le brouillon. Rien ne sera envoyé.','outlined',t.id):'')+content
+    (copy&&(f.large||!f.src&&f.text==null)?(remote()?note('Ouvrez cette pièce dans l’application du poste source pour enregistrer son original.'):
+      button('savePiece','Download','Enregistrer une copie','Choisir où conserver une copie du fichier original.','outlined',t.id)):'')+
+    (f.large&&f.text!=null?note('Aperçu du début du fichier. L’original complet est conservé.'):'')+
+    (s.f&&!s.f.archived&&!f.large&&(f.src||f.text!=null)?button('attachCopy','Paperclip','Joindre au brouillon','Conserver une copie avec le brouillon. Rien ne sera envoyé.','outlined',t.id):'')+content
 }
 async function diff({host,p}){
   const data=await api.diff({id:p.id})
@@ -195,8 +199,11 @@ export function startWorkspace(){
     folder(path){s.panel.path=path;return go('renderPanel')},
     file:id=>go('panel',{type:'file',id,label:nameOf(id)}),
     async attachment(id){
-      const f=await api.piece({id:s.p.id,file:id})
+      const f=await api.piece({id:s.p.id,file:id,infoOnly:true})
       return go('panel',{type:'piece',id,label:f.name})
+    },
+    async savePiece(file){
+      if(!remote()&&await api.savePiece({id:s.p.id,file}))toast('Copie enregistrée.')
     },
     async attachCopy(id){
       const f=s.panel.type==='piece'?{id,name:s.panel.label}:await api.attach({id:s.p.id,path:id})

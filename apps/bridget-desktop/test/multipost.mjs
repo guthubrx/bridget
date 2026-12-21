@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { mkdirSync,writeFileSync,rmSync } from 'node:fs'
 import { windowTest,profile,dir } from './window.mjs'
 import { stations } from './stations.mjs'
+import { attachSample,visibleUpdate } from './archive-sample.mjs'
 import { configuration } from '../main/connection.mjs'
 
 const output=process.env.DESKTOP_EVIDENCE
@@ -109,6 +110,33 @@ try{
   window=await windowTest()
   await window.page.waitForSelector('#msg')
   assert.equal(await window.page.inputValue('#msg'),'Message après retour du poste.')
+  const source=attachSample(a)
+  try{
+    const ui=window.page
+    await ui.click('#btnSettings')
+    await ui.locator('.sk-nav').getByText('Synchronisation',{exact:true}).click()
+    await ui.waitForSelector('[data-sync="start"]')
+    await shot('05-suivi-desactive')
+    await ui.click('[data-sync="start"]')
+    const updated=ui.getByText('2 fils dans 2 projets',{exact:true})
+    await updated.waitFor()
+    await shot('06-suivi-actif')
+    await ui.setViewportSize({width:1660,height:960})
+    await shot('07-suivi-grand')
+    await ui.click('[data-sync="pause"]')
+    await ui.getByText('En pause',{exact:true}).waitFor()
+    source.turn('a',3,[{...source.user,text:'Question posée pendant la pause.'}])
+    assert.equal(a.store.one("SELECT count(*) AS n FROM messages WHERE body='Question posée pendant la pause.'").n,0)
+    await ui.click('[data-sync="start"]')
+    await ui.waitForSelector('[data-sync="refresh"]')
+    await ui.click('[data-sync="refresh"]')
+    await updated.waitFor()
+    await ui.keyboard.press('Escape')
+    assert.equal(await ui.inputValue('#msg'),'Message après retour du poste.')
+    assert.equal(a.store.one('select count(*) n from jobs').n,0)
+    assert.equal(a.store.one("SELECT count(*) AS n FROM messages WHERE body='Question posée pendant la pause.'").n,1)
+    await visibleUpdate(ui,a,source)
+  }finally{await a.call('syncControl',{action:'pause'});source.db.close()}
   await close()
   console.log('Fenêtre, service, préparation, annulation, aller-retour, brouillon et association vérifiés sans envoi.')
 }catch(error){
