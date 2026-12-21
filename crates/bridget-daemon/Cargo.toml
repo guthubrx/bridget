@@ -13,6 +13,12 @@ path = "src/lib.rs"
 
 [features]
 test-support = []
+desktop-link = []
+
+[[bin]]
+name = "bridget-desktop-link"
+path = "src/bin/bridget-desktop-link.rs"
+required-features = ["desktop-link"]
 
 [[bin]]
 name = "bridget"

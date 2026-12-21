@@ -1,0 +1,317 @@
+import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
+  done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
+import { engineName } from './picker.mjs'
+
+const versions=new Map()
+let player=null,preparing=null
+const openStates=new Set()
+const message=id=>s.f?.messages.find(m=>m.id===Number(id))
+const job=id=>s.f?.jobs.find(j=>j.key===id)
+const pendingText={
+  prepared:'Enregistré sur ce Mac, en attente d’envoi.',emitted:'Envoi en cours. Aucun reçu pour l’instant.',
+  unknown:'Issue inconnue. Vérifiez le reçu sans renvoyer la demande.',delivered:'Message remis. La réponse n’est pas encore arrivée.',
+  accepted:'Demande admise. Le travail n’est pas encore terminé.',working:'Travail en cours',decision:'Une décision est attendue.',
+  paused:'Travail suspendu. Vérifiez le compte ou la machine dans le reçu.',failed:'Travail interrompu.',refused:'La demande a été refusée.',
+  cancelled:'Travail annulé.',finished:'Fin confirmée sans texte de réponse.'
+}
+const botName=j=>j?.kind==='delegate'?'Sous-agent':j?.payload.name||''
+function inline(text){
+  // Pas d'insertion HTML depuis un message, y compris dans les extraits de code.
+  if(text.length>20000)return esc(text)
+  const pattern=/\x60([^\x60\n]+)\x60|\*\*([^*\n]+)\*\*|\[([^\]\n]{1,250})\]\((https?:\/\/[^\s)]+)\)/g
+  let html='',pos=0
+  for(const match of text.matchAll(pattern)){
+    html+=esc(text.slice(pos,match.index))
+    if(match[1])html+='<code>'+esc(match[1])+'</code>'
+    else if(match[2])html+='<strong>'+esc(match[2])+'</strong>'
+    else html+='<button type="button" class="urlLink" data-act="link" data-id="'+esc(match[4])+'" data-tip="Ouvrir cette adresse selon le réglage de liens. '+esc(match[4])+'">'+esc(match[3])+'</button>'
+    pos=match.index+match[0].length
+  }
+  return html+esc(text.slice(pos))
+}
+export function prose(text){
+  if(text.length>160000)return '<div class="verbatim">'+esc(text)+'</div>'
+  return text.replaceAll('\r\n','\n').split(/\x60{3}/).map((part,i)=>{
+    if(i%2)return '<pre><code>'+esc(part.replace(/^[a-zA-Z0-9._+-]{0,20}\n/,''))+'</code></pre>'
+    return part.split(/\n{2,}/).filter(Boolean).map(block=>{
+      if(/^#{1,4} /.test(block))return '<h3>'+inline(block.replace(/^#{1,4} /,''))+'</h3>'
+      if(block.split('\n').every(v=>/^[-*] /.test(v)))return '<ul>'+block.split('\n').map(line=>'<li>'+inline(line.slice(2))+'</li>').join('')+'</ul>'
+      return '<p>'+inline(block)+'</p>'
+    }).join('')
+  }).join('')
+}
+
+function disclosure(key,summary,body,cls='',tip=''){
+  return '<details class="'+cls+'" data-collapse="'+esc(key)+'" '+(openStates.has(key)?'open':'')+'><summary data-tip="'+esc(tip)+'">'+
+    icon('ChevronRight',14)+summary+'</summary>'+body+'</details>'
+}
+function publicActivity(j){
+  if(!j)return ''
+  const events=j.events||[]
+  const reportedDuration=j.ended&&Number.isFinite(j.details.duration)&&j.details.duration>=0
+  const dt=duration(reportedDuration?j.details.duration*1000:(j.ended||Date.now())-j.started)
+  const times='<time>'+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
+  const publicLines=(j.details.lines||[]).map(line=>'<p>'+esc(line)+'</p>').join('')
+  const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')
+  if(!events.length&&!reported&&!publicLines&&!j.ended)return ''
+  let segments=''
+  for(let i=0;i<events.length;){
+    const e=events[i]
+    if(e.type==='note'){
+      segments+='<div class="progressNote">'+(e.time?'<time>'+time(e.time,true)+'</time>':'')+prose(e.text)+'</div>'
+      i++
+    }else{
+      const start=i
+      const group=[]
+      while(i<events.length&&events[i].type!=='note')group.push(events[i++])
+      const entries=group.map((ev,k)=>{
+        const title=icon(ev.type==='file'?'FileCode2':'SquareTerminal',14)+'<span>'+(ev.failed?'Échec · ':'')+esc(ev.text)+'</span>'+(ev.time?'<time>'+time(ev.time,true)+'</time>':'')
+        return ev.output?disclosure(j.key+'-step-'+(start+k),title,'<pre>'+esc(ev.output)+'</pre>','publicStep','Afficher la sortie publiée par cet outil. Le bureau ne relance pas la commande.'):
+          '<div class="publicStep line">'+title+'</div>'
+      }).join('')
+      const label=group.length===1?'1 opération':group.length+' opérations'
+      segments+=disclosure(j.key+'-ops-'+start,icon('Terminal',15)+label,entries,'ops','Commandes et fichiers extraits du journal public de ce travail.')
+    }
+  }
+  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Depuis '+dt
+  const body=(reported?note(reported):'')+publicLines+segments+
+    (j.details.journalPartial?note('Bridget a signalé un extrait incomplet. Seules les opérations reçues figurent ici.'):'')+
+    (j.details.journalUnavailable?note('Le journal de cet agent n’est pas accessible. Les éléments déjà reçus sont conservés.'):'')
+  const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur ce Mac.':'Durée entre l’envoi et le dernier état observé sur ce Mac.')+
+    ' Déplier pour lire les messages d’avancement et les outils publiés pour cette demande.'
+  const clock=!j.ended?' data-since="'+Number(j.started)+'"':''
+  const summary='<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
+  return body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>'
+}
+function files(list=[]){
+  return list.length?'<div class="line wrap filesInMessage">'+list.map(file=>button('attachment','FileText',file.name,'Copie conservée avec ce message. Consulter dans le volet droit.','small outlined',file.id)).join('')+'</div>':''
+}
+const activeVersion=m=>m.summary&&(versions.get(m.id)??s.prefs.brief)
+function playerControls(m){
+  if(m.meta.partial)return ''
+  if(preparing?.id===m.id)return button('stop','X','Préparation…','Annuler la lecture avant le début du son.','audioBtn small',m.id)
+  if(player?.id===m.id){
+    return '<div class="audioPlayer">'+button('play',player.audio.paused?'Play':'Pause','','Lire ou suspendre la version orale.','small',m.id)+
+      '<input type="range" min="0" max="1000" value="0" aria-label="Position de lecture" data-tip="Revenir à un passage du fichier vocal préparé par macOS.">'+
+      '<time></time>'+button('stop','X','','Fermer le lecteur et effacer le son temporaire.','small')+'</div>'
+  }
+  return button('listen','Play','Écouter',m.summary?'Lire la version courte avec la voix du Mac.':
+    m.body.length>500?'Produire une réponse orale courte avec le modèle local puis la lire avec la voix du Mac.':'Lire cette réponse avec la voix du Mac.','audioBtn small',m.id)
+}
+function assistant(m,j){
+  const a=agent(m.meta.target)||{name:s.agents.find(a=>a.address===m.meta.sender)?.name||'Correspondant Bridget'}
+  const name=botName(j)||a.name
+  const brief=activeVersion(m)
+  const canWrite=!!(s.prefs.writer||j?.kind==='local')
+  const text=brief?m.summary:m.body
+  const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
+  return '<article data-message="'+m.id+'"><div class="by">'+avatar({...a,name})+'<b>'+esc(name)+'</b><time data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time></div>'+
+    '<div class="answer">'+publicActivity(j)+scope+'<div class="responseText">'+prose(text)+'</div>'+
+    '<div class="line wrap answerActions">'+playerControls(m)+
+    (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur ce Mac.','small',m.id):
+      !m.meta.partial?button('shorten','AlignLeft','Résumer',canWrite?'Demander au modèle local une réponse brève à partir de la question et de la réponse finale.':'Choisir un modèle de rédaction dans les paramètres.','small',m.id):'')+
+    (j?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',j.key):'')+
+    '<span class="gap"></span>'+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
+    (s.f.archived?'':button('quote','CornerDownLeft','','Ajouter cette version au brouillon sans l’envoyer.','small',m.id))+
+    '</div></div></article>'
+}
+function active(j){
+  const reason=j.details.reason||j.details.error||j.details.quota||''
+  const intervention=j.phase==='decision'
+  const canInspect=j.kind!=='local'&&!done(j)&&enabled('bridget')
+  const canCancel=!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending
+  const show=j.kind==='delegate'?'Sous-agent · ':''
+  const problem=['failed','refused','unknown','paused','decision'].includes(j.phase)
+  return '<article class="job" data-job="'+esc(j.key)+'"><div class="line wrap jobLine '+(problem?'issue':'')+'">'+
+    icon(problem?'CircleAlert':done(j)?'CircleCheck':'Clock3',15)+'<strong>'+esc(show+(j.details.notWritten?'Message non transmis.':pendingText[j.phase]))+'</strong></div>'+
+    (reason?'<p class="reason">'+esc(reason)+'</p>':'')+
+    publicActivity(j)+'<div class="partial">'+esc(s.streams.get(j.key)||'')+'</div>'+
+    (j.details.pending||[]).map(p=>'<div class="need">'+icon('MessageCircleQuestion',15)+esc(p.summary||'Autorisation demandée')+'</div>').join('')+
+    '<div class="line wrap jobActions">'+button('receipt',intervention?'MessageCircleQuestion':'ListChecks',intervention?'Examiner la demande':'Reçu',
+      'Ouvrir les éléments vérifiés et les décisions disponibles pour ce travail.','small '+(intervention?'ask':'outlined'),j.key)+
+    (canInspect?button('inspect','RefreshCw','Vérifier','Relire le reçu sans renvoyer de message.','small',j.key):'')+
+    (j.child&&!done(j)?button('guide','MessageSquareText','Intervenir','Adresser une précision à ce sous-agent uniquement.','small',j.key):'')+
+    (canCancel?button('cancelWork','Square','Arrêter','Demander l’arrêt de cette réponse. Les messages et les reçus restent conservés.','small',j.key):'')+
+    (['failed','refused','cancelled'].includes(j.phase)&&!s.f.archived?button('recover','Undo2','Récupérer le texte','Recopier la demande dans le brouillon. Aucune nouvelle émission.','small',j.key):'')+'</div></article>'
+}
+function display(m){
+  const j=job(m.job)
+  if(m.role==='assistant')return assistant(m,j)
+  return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
+    (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+esc(m.body)+files(m.files)+'</div>'+
+    (j&&!j.result?active(j):'')
+}
+const follow=host=>host.scrollHeight-host.scrollTop-host.clientHeight<70
+export function renderConversation({end=false,earlier=false}={}){
+  const host=$('.feed'),f=s.f
+  if(!f)return
+  const near=follow(host),previous=host.scrollTop,old=host.scrollHeight
+  const a=target()
+  host.innerHTML=f.messages.length?'<div class="transcript">'+
+    (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis la base du Mac.','textlink')+'</div>':'')+
+    f.messages.map(display).join('')+'</div>':
+    '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
+      button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
+  for(const d of all('details[data-collapse]',host))d.addEventListener('toggle',()=>{
+    if(!d.isConnected)return
+    if(d.open)openStates.add(d.dataset.collapse)
+    else openStates.delete(d.dataset.collapse)
+  })
+  if(player)wirePlayer()
+  host.scrollTop=earlier?host.scrollHeight-old+previous:end||near?host.scrollHeight:previous
+}
+export function chunk(e){
+  s.streams.set(e.key,e.text)
+  const host=$('.feed')
+  const near=follow(host)
+  const node=all('[data-job]',host).find(el=>el.dataset.job===e.key)
+  if(node)$('.partial',node).textContent=e.text
+  if(near)host.scrollTop=host.scrollHeight
+}
+
+function wirePlayer(){
+  const rail=$('.audioPlayer')
+  if(!rail||!player)return
+  const {audio}=player
+  const slider=$('input',rail)
+  slider.oninput=()=>{if(audio.duration)audio.currentTime=audio.duration*Number(slider.value)/1000}
+  const tick=()=>{
+    if(!rail.isConnected)return
+    const elapsed=audio.currentTime||0
+    const n=Math.max(0,Math.round((audio.duration||0)-elapsed))
+    $('time',rail).textContent=Math.floor(n/60)+':'+String(n%60).padStart(2,'0')
+    slider.value=audio.duration?clamp(elapsed/audio.duration*1000,0,1000):0
+    const b=$('button',rail)
+    const sym=audio.paused?'Play':'Pause'
+    if(b.dataset.state!==sym){
+      b.dataset.state=sym
+      b.innerHTML=icon(sym,14)
+      b.setAttribute('aria-label',audio.paused?'Reprendre la lecture':'Mettre en pause')
+    }
+  }
+  audio.ontimeupdate=audio.onloadedmetadata=audio.onpause=audio.onplay=audio.onended=tick
+  tick()
+}
+// play() peut rester en attente pendant que la personne suspend déjà le son.
+// Seul le démarrage encore demandé peut annoncer un échec au fil.
+async function playVoice(current){
+  const attempt=Symbol()
+  current.attempt=attempt
+  try{await current.audio.play()}
+  catch(cause){
+    if(player!==current||current.attempt!==attempt)return
+    stopVoice()
+    renderConversation()
+    throw Error('Le Mac ne peut pas lire ce son. Vérifiez la sortie audio ou choisissez une autre voix. Le texte reste disponible.',{cause})
+  }
+}
+function toggleVoice(){
+  if(!player)return
+  if(player.audio.paused)return playVoice(player)
+  player.attempt=null
+  player.audio.pause()
+}
+export function stopVoice(){
+  preparing=null
+  if(!player)return
+  player.audio.pause()
+  player.audio.removeAttribute('src')
+  URL.revokeObjectURL(player.url)
+  player=null
+}
+function textOf(id){
+  const m=message(id)
+  if(!m)throw Error('Message absent de la page actuelle.')
+  return activeVersion(m)?m.summary:m.body
+}
+async function withWriter(id,b,listen){
+  const m=message(id)
+  const owner=job(m.job)
+  if(!m.summary&&(!listen||m.body.length>500)&&!s.prefs.writer&&owner?.kind!=='local')return go('settings','responses')
+  const before=b.innerHTML
+  b.disabled=true
+  b.innerHTML='<i class="spinning">'+icon('LoaderCircle',14)+'</i>'+(listen?'Préparation':'Résumé en cours')
+  try{
+    if(!listen){
+      await api.transform({id:m.id,kind:'summary'})
+      versions.set(m.id,true)
+      if(s.f?.id===m.thread)await go('reload')
+    }else{
+      stopVoice()
+      const request={id:m.id}
+      preparing=request
+      renderConversation()
+      let voice
+      try{
+        voice=await api.speak({id:m.id})
+      }catch(error){
+        if(preparing!==request)return
+        preparing=null
+        renderConversation()
+        throw error
+      }
+      if(preparing!==request||s.f?.id!==m.thread)return
+      preparing=null
+      const url=URL.createObjectURL(new Blob([voice.audio],{type:'audio/wav'}))
+      const audio=new Audio(url)
+      player={id:m.id,audio,url}
+      if(voice.text!==m.body){
+        versions.set(m.id,true)
+        await go('reload')
+      }else renderConversation()
+      if(player?.audio===audio)await playVoice(player)
+    }
+  }finally{if(b.isConnected){b.innerHTML=before;b.disabled=false}}
+}
+async function intervene(key,operation,args){
+  const j=await api.intervene({key,operation,args})
+  if(j?.details.actionReceipt?.text)toast(j.details.actionReceipt.text)
+  await go('reload')
+}
+export function startConversation(){
+  // Ne pas reconstruire le fil ni replier un outil pour actualiser la durée.
+  setInterval(()=>{
+    if(!document.hidden)for(const el of all('.feed [data-since]')){
+      el.textContent='Depuis '+duration(Date.now()-Number(el.dataset.since))
+    }
+  },1000)
+  register({
+    async earlier(){
+      const f=s.f
+      const page=await api.thread({id:f.id,before:f.messages[0].id})
+      if(f.id!==s.f?.id)return
+      s.f.messages=[...page.messages,...s.f.messages]
+      s.f.jobs=[...s.f.jobs,...page.jobs.filter(j=>!s.f.jobs.some(v=>v.key===j.key))]
+      s.f.hasOlder=page.hasOlder
+      renderConversation({earlier:true})
+    },
+    version(id){const m=message(id);versions.set(m.id,!activeVersion(m));renderConversation()},
+    async copy(id){await api.copy({text:textOf(id)});toast('Texte copié.')},
+    quote:id=>go('insert',textOf(id)),
+    recover:key=>go('insert',job(key).payload.question),
+    shorten:(id,b)=>withWriter(id,b,false),
+    listen:(id,b)=>withWriter(id,b,true),
+    play:toggleVoice,
+    stop(){stopVoice();renderConversation()},
+    receipt:key=>go('panel',{type:'receipts',id:key,label:'Reçu'}),
+    async job(key){
+      const j=s.jobs.find(j=>j.key===key)||job(key)
+      if(!j)return
+      if(j.thread!==s.f?.id)await go('open',j.thread)
+      await go('receipt',key)
+    },
+    async inspect(key,b){
+      if(b)b.disabled=true
+      try{
+        const j=await api.inspect({key})
+        if(j.phase==='unknown')toast('Aucune preuve de fin. Aucun renvoi effectué.')
+        await go('reload')
+      }finally{if(b)b.disabled=false}
+    },
+    cancelWork:key=>intervene(key,'cancel'),
+    guide:key=>formDialog('Intervenir auprès du sous-agent',area('text','Précision à transmettre','','required maxlength="8000"')+
+      note('Seul le sous-agent de cette mission recevra le message. Votre brouillon principal reste indépendant.'),
+      'Transmettre',v=>intervene(key,'guide',{text:v.text})),
+    intervene:({key,operation,args})=>intervene(key,operation,args)
+  })
+}

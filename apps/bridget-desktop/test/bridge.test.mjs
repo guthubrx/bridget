@@ -1,0 +1,748 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { Bridge, bridgeProblem, childLinks, catalogue, projectAgents, publicEvents, missionArgs, taskProgress, respondArgs } from '../main/bridge.mjs'
+import { Store } from '../main/store.mjs'
+import { Actions } from '../main/actions.mjs'
+import { subscriptionSummary,connectionOptions } from '../renderer/subscriptions.mjs'
+
+const now=Math.floor(Date.now()/1000)
+const row={machine_id:'serveur',engine:'codex',connection_id:'compte',model:'m',supported_efforts:['medium','high']}
+const raw={options:[row],connection_catalogues:[{...row,models:[{...row,authorized_service_tiers:['priority']}],auth:'reported_present',age_secs:5,ttl_secs:180}]}
+const usage={cache_ttl_secs:300,subscriptions:[{connection_ids:['compte'],engine:'codex',machines:['serveur'],source_state:'live_probe',observed_at:now,account_email:'privé@example.invalid',windows:[{label:'5h',remaining_percent:64}]}]}
+const base={root:'/projet',text:'Question',head:'1'.repeat(40),key:randomUUID(),lifetime:'persistent'}
+test('quotas avec date, rattachement précis, aucune clé ni adresse dans le résultat',()=>{
+  const models=catalogue(raw,usage)
+  assert.equal(models[0].windows[0].percent,64)
+  assert.equal(models[0].windows[0].label,'5h')
+  assert.ok(!JSON.stringify(models).includes('example.invalid'))
+  assert.deepEqual(catalogue(raw,{subscriptions:[{...usage.subscriptions[0],machines:['ailleurs']} ]})[0].windows,[])
+  assert.equal(catalogue(raw,{subscriptions:[{...usage.subscriptions[0],observed_at:1}]})[0].stale,true)
+})
+
+test('un abonnement partagé reste une réserve, avec une connexion choisissable par machine',()=>{
+  const models=['portable','bureau','monordinateur','serveur']
+  const ids=models.map(machine=>'profil-'+machine)
+  const options=models.flatMap((machine_id,i)=>['un','deux'].map(model=>({...row,model,machine_id,connection_id:ids[i]})))
+  const sub={...usage.subscriptions[0],id:'information-privée',machines:models,connection_ids:ids,account_label:'Équipe'}
+  const all=catalogue({options},{subscriptions:[sub]})
+  assert.equal(new Set(all.map(r=>r.quotaGroup)).size,1)
+  assert.ok(all[0].quotaGroup)
+  assert.ok(!JSON.stringify(all).includes(sub.id))
+  assert.ok(!JSON.stringify(all).includes(sub.account_email))
+  const accounts=subscriptionSummary(all)
+  assert.equal(accounts.length,1)
+  assert.equal(accounts[0].connections.length,4)
+  assert.equal(accounts[0].windows.length,1)
+  assert.deepEqual(accounts[0].windows.map(w=>w.percent),[64])
+  assert.equal(subscriptionSummary(all.filter(r=>r.machine==='bureau'))[0].connections.length,1)
+  const choices=connectionOptions(all)
+  assert.equal(new Set(choices.map(c=>c[1])).size,4)
+  assert.ok(choices.some(([id,name])=>id===ids[2]&&name.includes('Ce Mac')))
+  for(const [id,,unavailable] of choices){
+    assert.equal(unavailable,false)
+    const args=missionArgs(base,{account:id},all)
+    assert.equal(args.connection_id,id)
+    assert.equal(args.machine_id,undefined)
+    assert.equal(args.pin,undefined)
+  }
+  assert.equal(missionArgs(base,{},all).connection_id,undefined)
+})
+
+test('ni un même nom ni une attribution ambiguë ne prouvent un abonnement commun',()=>{
+  const options=['alpha','bêta'].map(machine_id=>({...row,machine_id,connection_id:'acc-'+machine_id}))
+  const subscriptions=options.map(o=>({...usage.subscriptions[0],machines:[o.machine_id],connection_ids:[o.connection_id],account_label:'Équipe'}))
+  const a=catalogue({options},{subscriptions})
+  assert.equal(subscriptionSummary(a).length,2)
+  assert.equal(new Set(connectionOptions(a).map(c=>c[1])).size,2)
+  const b=catalogue({options},{subscriptions:[...subscriptions,subscriptions[0]]})
+  assert.equal(subscriptionSummary(b).length,2)
+  assert.ok(!b[0].quotaGroup)
+  assert.deepEqual(b[0].windows,[])
+  const c=catalogue({options},null)
+  assert.equal(subscriptionSummary(c).length,2)
+  assert.ok(c.every(r=>!r.quotaGroup&&r.usageUnavailable))
+})
+
+test('une limite de durée inconnue reste visible et deux fenêtres de sept jours restent distinctes',()=>{
+  const sub={...usage.subscriptions[0],windows:[
+    {label:'unknown',window:'unknown',status:'rate_limit_reached',remaining_percent:0},
+    {label:'7j',window:'primary/10080m',remaining_percent:64},
+    {label:'7j',window:'secondary/10080m',remaining_percent:19}
+  ]}
+  const all=catalogue({options:[row,{...row,model:'alternative'}]},{subscriptions:[sub]})
+  const [a]=subscriptionSummary(all)
+  assert.deepEqual(a.windows.map(w=>w.percent),[0,64,19])
+  assert.match(a.windows[0].label,/Période non précisée/)
+  assert.equal(a.windows[0].blocked,true)
+  assert.notEqual(a.windows[1].label,a.windows[2].label)
+  assert.equal(a.exhausted,true)
+})
+
+test('placement automatique, modèle et machine indépendants, droits restrictifs',()=>{
+  const models=catalogue(raw,usage)
+  const automatic=missionArgs(base,{},models)
+  for(const field of ['model','machine_id','engine','effort','connection_id','service_tier']) assert.equal(automatic[field],undefined)
+  assert.equal(automatic.posture,'discovery')
+  assert.equal(automatic.expected_base_commit,base.head)
+  assert.equal(automatic.quota_fallback_authorized,false)
+  const manual=missionArgs(base,{model:'m',effort:'high',service:'priority'},models)
+  assert.equal(manual.model,'m')
+  assert.equal(manual.effort,'high')
+  assert.equal(manual.service_tier,'priority')
+  assert.equal(manual.connection_id,undefined)
+  assert.equal(manual.machine_id,undefined)
+  assert.throws(()=>missionArgs(base,{access:'full'},models),/autorisé/)
+  assert.throws(()=>missionArgs(base,{machine:'absente'},models),/disponible/)
+  assert.throws(()=>missionArgs(base,{model:'m',effort:'max'},models),/disponible/)
+  const exhausted=catalogue(raw,{...usage,subscriptions:[{...usage.subscriptions[0],windows:[{label:'5h',remaining_percent:0}]}]})
+  assert.throws(()=>missionArgs(base,{account:'compte'},exhausted),/quota/i)
+  assert.throws(()=>missionArgs(base,{access:'edit',workspace:'shared'},models,{readOnly:true}),/autorisé/)
+})
+
+test('une adresse ne provient jamais d’un autre projet ou d’un préfixe',()=>{
+  const a={agent_id:randomUUID(),display_name:'alice',communication_project:{root:'/projet',host:'poste'}}
+  assert.equal(projectAgents([a,{...a,agent_id:'préfixe'},{...a,communication_project:{root:'/autre'}}],['/projet'],'poste').length,1)
+  assert.deepEqual(projectAgents([a],['/projet'],'autre'),[])
+})
+
+test('journal borné au message et aux événements publics, le résultat reste séparé',()=>{
+  const values=[
+    ['thought','secret'],['reasoning','ne pas afficher'],['text','Message public'],['text',' en cours'],['tool_call','git status']
+  ].map(([kind,content],i)=>({message_id:'m',event:'update',payload:{kind,content},ts:now+i,seq:i+1}))
+  values.push({...values[2],message_id:'other',payload:{kind:'text',content:'autre fil'}})
+  const events=publicEvents(values,'m')
+  assert.ok(!/secret|autre fil|ne pas afficher/.test(JSON.stringify(events)))
+  assert.equal(events[0].text,'Message public en cours')
+  assert.equal(events[1].type,'tool')
+  assert.equal(taskProgress({status:'working',summary:'en cours'}).phase,'working')
+  assert.equal(taskProgress({status:'result_available',result:'terminé'}).body,'terminé')
+  assert.equal(taskProgress({status:'starting',pending_requests:[{request_id:'x'}]}).phase,'decision')
+  assert.notEqual(taskProgress({status:'in_flight'}).phase,'finished')
+})
+
+test('seules les décisions offertes peuvent être transmises',()=>{
+  const job={task:'m',details:{pending:[{request_id:'r',offered:['decline'],verdict:'parent'}]}}
+  assert.throws(()=>respondArgs(job,'r','accept'),/proposée/)
+  assert.equal(respondArgs(job,'r','decline').decision,'decline')
+  job.details.pending[0].verdict='human'
+  assert.throws(()=>respondArgs(job,'r','decline'),/humaine/)
+})
+
+test('admission sans réponse, une actualisation reste une lecture et ne crée rien',async t=>{
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const p=store.project('/projet')
+  store.editProject(p.id,{settings:{bridget:true}})
+  const a=store.agent(p.id,{kind:'auto',name:'Contrôle'})
+  const f=store.newThread(a.id)
+  const calls=[]
+  const b={catalogue:async()=>catalogue(raw,usage),call:async(_p,name)=>{
+    calls.push(name)
+    if(name==='bridget_auto_delegate') throw Error('Connexion interrompue')
+    return {messages:[]}
+  }}
+  const actions=new Actions({store,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
+  const q={key:randomUUID(),thread:f.id,text:'Vérifier',version:0,target:f.target}
+  await actions.send(q)
+  assert.equal(store.job(q.key).phase,'unknown')
+  await actions.inspect(q.key)
+  await assert.rejects(actions.send(q))
+  assert.equal(calls.filter(n=>n==='bridget_auto_delegate').length,1)
+  assert.equal(store.job(q.key).phase,'unknown')
+})
+
+test('un sous-plafond épuisé ne bloque pas un autre modèle du même abonnement',()=>{
+  for(const [engine,model,other,window] of [['claude','opus','fable','seven_day_fable'],['antigravity','gemini','claude','3p-5h']]){
+    const subscriptions=[{...usage.subscriptions[0],engine,windows:[{window,label:'7j',remaining_percent:0}]}]
+    const rows=catalogue({options:[{...row,engine,model},{...row,engine,model:other}]},{subscriptions})
+    assert.equal(rows[0].exhausted,false)
+    assert.equal(rows[1].exhausted,true)
+  }
+})
+
+test('un renfort appartient au donneur d’ordre vérifié, jamais à son homonyme',()=>{
+  const id=randomUUID,agent=id(),address=id(),child=id(),task=id(),other=id(),nested=id()
+  const contacts=[{id:agent,address}]
+  const active=[{owner:agent,task,child}]
+  const present=[{address,name:'Direction'},{address:nested,name:'Bureau des mesures'}]
+  const job={task_id:id(),parent_task_id:task,owner:child,child:nested,state:'running',age_secs:20}
+  const sibling={task_id:id(),owner:address,child:id(),state:'queued',age_secs:0}
+  const invalid=[
+    {...job,owner:id(),child:id(),task_id:id()},
+    {...job,parent_task_id:other,child:id(),task_id:id()},
+    {...sibling,state:'cancelled',task_id:id()},
+    {...sibling,task_id:task},
+    {...sibling,owner:other,task_id:id()},
+  ]
+  const rows=childLinks([job,job,sibling,...invalid],contacts,active,present)
+  assert.equal(rows.length,2)
+  assert.equal(rows[0].agent,agent)
+  assert.equal(rows[0].name,'Bureau des mesures')
+  assert.equal(rows[0].address,nested)
+  assert.ok(!rows[1].address)
+  assert.deepEqual(childLinks([sibling],contacts,[],[]),[])
+  assert.deepEqual(childLinks([job],[],[...active,{...active[0],owner:other}],present),[])
+})
+
+test('un premier retour partiel ou un dossier non vérifié ne clôt pas la mission',()=>{
+  const task_id=randomUUID()
+  const report={status:'result_available',task_id,summary:'Extrait',summary_truncated:true}
+  assert.equal(taskProgress(report).phase,'working')
+  assert.equal(taskProgress(report).body,undefined)
+  const pending=taskProgress({...report,status:'failed',work_state:'waiting_for_children'})
+  assert.equal(pending.phase,'working')
+  assert.ok(pending.details.waiting)
+  const done=taskProgress({...report,result:'Extrait complet',quota_switch_report:{kind:'connection_relaxed',relaxed_axes:['connection_id']}})
+  assert.equal(done.phase,'finished')
+  assert.equal(done.body,'Extrait complet')
+  assert.equal(done.details.switched,'connection_relaxed')
+  assert.equal(taskProgress({status:'refused'}).phase,'refused')
+  assert.match(bridgeProblem('task_unavailable {"field":"task_id"}'),/mission/)
+  assert.doesNotMatch(bridgeProblem('erreur '+task_id),/erreur|[0-9]/)
+})
+
+test('le résultat du tour suivant ne réinsère pas sa notification abrégée dans le fil',()=>{
+  const s=new Store(':memory:'),p=s.project('/projet'),a=s.agent(p.id,{name:'Pilote'}),f=s.newThread(a.id)
+  const task=randomUUID(),child=randomUUID(),notify=[]
+  const b=new Bridge({store:s,emit:e=>notify.push(e)})
+  const keys=[randomUUID(),randomUUID()]
+  keys.forEach((key,i)=>{
+    s.begin({key,thread:f.id,kind:'mission',payload:{target:a.id},text:'Message '+i,version:i})
+    s.claim(key)
+    s.progress(key,i?'working':'finished',{task,child,body:i?null:'Première réponse',details:{round:i+1}})
+  })
+  b.incoming(p,{id:'native-result-'+task+'-r2',from:child,body:'Résumé'})
+  assert.equal(notify[0].type,'refresh-job')
+  assert.equal(notify[0].key,keys[1])
+  assert.equal(s.inbox(p.id).length,0)
+  assert.equal(s.job(keys[1]).phase,'working')
+  b.incoming(p,{id:'native-result-'+task,from:child,body:'Premier tour'})
+  assert.equal(s.inbox(p.id).length,0)
+  assert.equal(s.thread(f.id).messages.length,3)
+  s.close()
+})
+
+test('un reçu durable rétablit la mission après coupure, sans recommencer ni changer de tour',async t=>{
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  store.editProject(p.id,{settings:{bridget:true}})
+  const f=store.newThread(store.agent(p.id,{kind:'auto',name:'Pilote'}).id)
+  const task_id=randomUUID(),key=randomUUID(),calls=[],events=[]
+  let round=2,finish=false
+  const b={catalogue:async()=>catalogue(raw,usage),call:async(_p,name,args)=>{
+    calls.push(name)
+    if(name==='bridget_auto_delegate')throw Error('Connexion interrompue')
+    if(name==='admission_receipt'){
+      assert.equal(args.request_id,key)
+      return {task_id,round:1}
+    }
+    assert.equal(name,'bridget_task_status')
+    assert.deepEqual(args,{task_id})
+    return {status:finish?'result_available':'running',task_id,round,result:finish?'Vérifié':null}
+  }}
+  const actions=new Actions({store,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:e=>events.push(e)})
+  const j=await actions.send({key,thread:f.id,text:'Vérifier',version:0,target:f.target})
+  assert.equal(j.phase,'unknown')
+  await assert.rejects(actions.inspect(key),/tour/)
+  assert.equal(store.job(key).task,task_id)
+  assert.equal(store.job(key).details.round,1)
+  round=1
+  assert.equal((await actions.inspect(key)).phase,'working')
+  const count=events.length
+  await actions.inspect(key)
+  assert.equal(events.length,count,'une lecture identique ne réaffiche pas la conversation')
+  finish=true
+  await Promise.all([actions.inspect(key),actions.inspect(key)])
+  assert.equal(store.job(key).phase,'finished')
+  assert.deepEqual(store.thread(f.id).messages.map(m=>m.body),['Vérifier','Vérifié'])
+  assert.equal(calls.filter(n=>n==='bridget_auto_delegate').length,1)
+  assert.equal(calls.filter(n=>n==='admission_receipt').length,1)
+})
+
+test('une précision du sous-agent ne remplace jamais le résultat, une réponse directe se termine une seule fois',t=>{
+  const s=new Store(':memory:'),p=s.project('/projet'),a=s.agent(p.id,{name:'Pilote'}),f=s.newThread(a.id)
+  t.after(()=>s.close())
+  const child=randomUUID(),task=randomUUID(),key=randomUUID(),notification=[]
+  const b=new Bridge({store:s,emit:e=>notification.push(e)})
+  s.begin({key,thread:f.id,kind:'mission',payload:{target:a.id},text:'Comparer',version:0})
+  s.claim(key)
+  s.progress(key,'working',{child,task})
+  b.incoming(p,{id:randomUUID(),in_reply_to:key,from:child,body:'Je vérifie.'})
+  assert.equal(s.job(key).phase,'working')
+  assert.equal(s.thread(f.id).messages.at(-1).body,'Je vérifie.')
+  const direct=randomUUID()
+  s.begin({key:direct,thread:f.id,kind:'message',payload:{target:a.id,address:child},text:'Terminée ?',version:1})
+  s.claim(direct)
+  const r={id:randomUUID(),in_reply_to:direct,from:child,body:'Oui'}
+  b.incoming(p,{...r,id:randomUUID(),from:randomUUID()})
+  assert.equal(s.inbox(p.id).length,1)
+  b.incoming(p,r)
+  b.incoming(p,r)
+  assert.equal(s.job(direct).phase,'finished')
+  assert.equal(notification.filter(e=>e.key===direct).length,1)
+  assert.equal(s.thread(f.id).messages.filter(m=>m.body==='Oui').length,1)
+})
+
+test('un quota inclus vide avec des crédits signalés ne bloque pas la consultation du compte',()=>{
+  const baseSub={...usage.subscriptions[0],windows:[{label:'5h',remaining_percent:0}]}
+  const choice=sub=>catalogue(raw,{subscriptions:[{...baseSub,...sub}]})[0]
+  assert.equal(choice({credits_balance:'0'}).exhausted,true)
+  assert.equal(choice({credits_balance:'0.3'}).exhausted,false)
+  assert.equal(choice({credits_balance:'inconnu'}).exhausted,true)
+  assert.equal(choice({credits_unlimited:true}).hasCredits,true)
+  assert.equal(choice({observed_at:now-600,credits_balance:'1'}).hasCredits,false)
+  const outdated=choice({windows:[{label:'5h',remaining_percent:0,resets_at:now-5}]})
+  assert.equal(outdated.stale,true)
+  assert.equal(outdated.exhausted,false)
+  const args=missionArgs(base,{account:'compte'},[choice({credits_balance:'1'})])
+  assert.equal(args.quota_fallback_authorized,false)
+  assert.equal(args.connection_id,'compte')
+})
+
+test('journal natif au format daté du transport, commande, fichier et réponse publique',()=>{
+  const ts='2026-08-22T00:00:00Z'
+  const entries=[
+    {kind:'command',text:'git status',output_tail:'OK',state:'completed',exit_code:0},
+    {kind:'tool',text:'Lecture du projet',state:'completed'},
+    {kind:'file',text:'/projet/dossier.txt',write_confirmed:true},
+    {kind:'reasoning',text:'Information privée'},
+    {kind:'text',content:'Voici le résultat'}
+  ].map((payload,i)=>({v:1,ts,session_id:'s',message_id:'m',seq:i+1,event:'update',payload}))
+  const events=publicEvents(entries,'m')
+  assert.deepEqual(events.map(x=>x.text),['git status','Lecture du projet','/projet/dossier.txt','Voici le résultat'])
+  assert.ok(events.every(e=>e.time===Date.parse(ts)))
+  assert.equal(events[0].output,'OK')
+  assert.equal(events[2].type,'file')
+  assert.equal(publicEvents([{...entries[0],ts:'inconnu'}],'m')[0].time,undefined)
+})
+
+test('un refus avant admission et une attestation incertaine ne se traitent pas de la même façon',async t=>{
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  store.editProject(p.id,{settings:{bridget:true}})
+  const f=store.newThread(store.agent(p.id,{kind:'auto',name:'Pilote'}).id)
+  const bridge={catalogue:async()=>[],call:async(_p,_name,args)=>{
+    const cause=args.task.split('\n').at(-1)
+    const err=Object.assign(Error(bridgeProblem(cause)),{code:'native_delegation_refused',refusal:cause})
+    throw err
+  }}
+  const a=new Actions({store,bridge,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
+  const send=(text,version)=>a.send({text,thread:f.id,version,target:f.target,key:randomUUID()})
+  const first=await send('development_grant_required',0)
+  assert.equal(first.phase,'refused')
+  assert.match(first.details.reason,/autorisation/i)
+  assert.match(first.details.reason,/Répertoire/)
+  const next=await send('permission_attestation_unavailable',1)
+  assert.equal(next.phase,'unknown')
+  await assert.rejects(send('Troisième mission',2),/reçu/)
+})
+
+test('les droits consultés proviennent du bureau du projet et ne révèlent aucune connexion',async t=>{
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  const b=new Bridge({store})
+  await assert.rejects(b.rights(p),/Activez/)
+  store.editProject(p.id,{settings:{bridget:true}})
+  b.call=async(_p,operation,options)=>{
+    assert.equal(operation,'bridget_capabilities')
+    assert.deepEqual(options,{compact:false})
+    return {cwd_scope:'root',cwd_root:'/projet',providers:[
+      {agent_type:'A',development:true,connection_id:'secret'},
+      {agent_type:'B',development:false},
+      {agent_type:'C',development:true,can_run:false}
+    ]}
+  }
+  const access=await b.rights(p)
+  assert.equal(access.scope,'root')
+  assert.equal(access.root,'/projet')
+  assert.deepEqual(access.editors,['A'])
+  assert.ok(!JSON.stringify(access).includes('secret'))
+  assert.match(bridgeProblem('provider_quota_exhausted:...'),/quota/i)
+})
+
+test('une limite de lecture du projet interdit de continuer une ancienne mission en modification',async t=>{
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  const a=store.agent(p.id,{kind:'auto',lifetime:'persistent',name:'Pilote',options:{access:'edit'}})
+  const f=store.newThread(a.id)
+  const previous=randomUUID(),task=randomUUID()
+  store.begin({key:previous,thread:f.id,kind:'mission',payload:{target:a.id,options:{access:'edit'},mandate:a.mandate},text:'Avant',version:0})
+  store.claim(previous)
+  store.progress(previous,'finished',{task,body:'Première réponse',details:{available:true}})
+  store.editProject(p.id,{settings:{bridget:true,readOnly:true}})
+  const calls=[]
+  const b={catalogue:async()=>[],call:async(_p,name,args)=>{
+    calls.push([name,args])
+    return {task_id:randomUUID(),status:'running',round:1}
+  }}
+  const actions=new Actions({store,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
+  await actions.send({thread:f.id,target:a.id,text:'Suite',version:1,key:randomUUID()})
+  assert.equal(calls.length,1)
+  assert.equal(calls[0][0],'bridget_auto_delegate')
+  assert.equal(calls[0][1].posture,'discovery')
+  assert.equal(calls[0][1].quota_fallback_authorized,false)
+})
+
+test('journal de la réponse directe, lecture tardive sans doublon et sans autre opération du même agent',async t=>{
+  const s=new Store(':memory:'),p=s.project('/projet'),address=randomUUID()
+  t.after(()=>s.close())
+  const a=s.agent(p.id,{name:'Pilote',kind:'contact',address}),f=s.newThread(a.id)
+  s.editProject(p.id,{settings:{bridget:true}})
+  const key=randomUUID(),reads=[],emissions=[]
+  const b=new Bridge({store:s,emit:()=>{}})
+  b.read=async(project,args)=>{
+    assert.equal(project.id,p.id)
+    reads.push(args)
+    return {agent:address,entries:[
+      {seq:1,event:'command',message_id:randomUUID(),payload:{text:'Autre mission'}},
+      {seq:2,event:'command',message_id:key,payload:{text:'Vérification'}},
+      {seq:3,event:'text',message_id:key,payload:{text:'Terminé.'}}
+    ],through_seq:3,next_seq:4,complete:true}
+  }
+  const actions=new Actions({store:s,bridge:b,emit:e=>emissions.push(e)})
+  s.begin({key,thread:f.id,kind:'message',payload:{target:a.id,address},text:'Comparer',version:0})
+  s.claim(key)
+  s.progress(key,'accepted',{remoteId:key})
+  b.incoming(p,{id:randomUUID(),in_reply_to:key,from:address,body:'Terminé.'})
+  const done=s.job(key)
+  assert.equal(done.phase,'finished')
+  await Promise.all([actions.activity(done),actions.activity(done)])
+  assert.deepEqual(reads,[['journal',address,'--tail','200']])
+  assert.equal(emissions.length,1)
+  await actions.activity(s.job(key))
+  assert.deepEqual(reads[1],['journal',address,'--from-seq','4'])
+  assert.deepEqual(s.job(key).events.map(e=>e.text),['Vérification'])
+  assert.equal(s.job(key).ended,done.ended)
+  assert.equal(s.job(key).result,done.result)
+  assert.equal(emissions.length,1)
+  assert.equal(s.thread(f.id).messages.length,2)
+  b.read=async()=>({agent:randomUUID(),entries:[{seq:5,event:'command',message_id:key,payload:{text:'Autre agent'}}]})
+  await actions.activity(s.job(key))
+  assert.deepEqual(s.job(key).events.map(e=>e.text),['Vérification'])
+  assert.equal(s.job(key).details.journalUnavailable,true)
+})
+
+test('une nouvelle réponse de transport inconnue reste à vérifier',async t=>{
+  const store=new Store(':memory:'),p=store.project('/projet'),address=randomUUID()
+  t.after(()=>store.close())
+  store.editProject(p.id,{settings:{bridget:true}})
+  const a=store.agent(p.id,{name:'Pilote',kind:'contact',address}),f=store.newThread(a.id)
+  const bridge={call:async()=>({status:'reconciliation_pending'})}
+  const actions=new Actions({store,bridge,workspace:{content:async()=>[]},emit:()=>{}})
+  const j=await actions.send({key:randomUUID(),thread:f.id,text:'Vérifier',version:0,target:f.target})
+  assert.equal(j.phase,'unknown')
+})
+
+test('un extrait décoché ne réapparaît ni au tour suivant ni après un retour tardif du même agent',async t=>{
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  store.editProject(p.id,{settings:{bridget:true}})
+  const a=store.agent(p.id,{name:'Pilote',kind:'auto',lifetime:'persistent'}),f=store.newThread(a.id)
+  const late=randomUUID()
+  store.begin({key:late,thread:f.id,kind:'mission',payload:{target:a.id,options:{}},text:'Secret avant le changement',version:0})
+  store.claim(late)
+  store.progress(late,'working',{task:randomUUID()})
+  store.changeTarget(f.id,a.id,{access:'read'},'')
+  const sends=[]
+  const b={catalogue:async()=>[],call:async(_,action,args)=>{
+    sends.push([action,args])
+    return {task_id:randomUUID(),status:'result_available',result:'Après le changement'}
+  }}
+  const actions=new Actions({store,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
+  const send=(text,version)=>actions.send({thread:f.id,target:a.id,text,version,key:randomUUID()})
+  await send('Nouvelle demande',1)
+  store.progress(late,'finished',{body:'Ancienne réponse tardive'})
+  await send('Suite',2)
+  assert.equal(sends[0][1].task,'Nouvelle demande')
+  assert.match(sends[1][1].task,/Nouvelle demande/)
+  assert.doesNotMatch(sends[1][1].task,/Secret|Ancienne/)
+  assert.equal(store.thread(f.id).messages.length,6)
+  store.changeTarget(f.id,a.id,{access:'read'},'Seulement cette phrase')
+  await send('Troisième demande',3)
+  assert.match(sends[2][1].task,/Seulement cette phrase/)
+  assert.doesNotMatch(sends[2][1].task,/Secret|Ancienne|Nouvelle demande/)
+})
+
+test('changer de tâche liée ou retirer son partage laisse la mission précédente dans son périmètre',async t=>{
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  store.editProject(p.id,{settings:{bridget:true,kairn:true}})
+  const a=store.agent(p.id,{name:'Pilote',kind:'auto',lifetime:'persistent'}),f=store.newThread(a.id)
+  const calls=[]
+  const b={catalogue:async()=>[],call:async(_,action,args)=>{
+    calls.push([action,args])
+    return {task_id:args.task_id||randomUUID(),status:'result_available',result:'Contrôle',continuable:true,round:args.task_id?2:1}
+  }}
+  const actions=new Actions({store,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
+  for(const [version,item] of ['A','A','B','B',''].entries()){
+    store.editThread(f.id,{kairn:item?{item,project:'projet',share:true}:null})
+    await actions.send({thread:f.id,target:a.id,text:'Suite',version,key:randomUUID()})
+  }
+  assert.deepEqual(calls.map(c=>c[0]),['bridget_auto_delegate','bridget_task_continue','bridget_auto_delegate','bridget_task_continue','bridget_auto_delegate'])
+  assert.deepEqual(calls.map(c=>c[1].roadmap_ref?.item_id),['A',undefined,'B',undefined,undefined])
+})
+
+test('un refus de quota fait foi sans imposer un faux pourcentage et sans bloquer le choix automatique',()=>{
+  const read=w=>catalogue(raw,{...usage,subscriptions:[{...usage.subscriptions[0],windows:[w]}]})[0]
+  for(const status of ['rejected','rate_limit_reached']){
+    const option=read({window:'five_hour',label:'5h',status,remaining_percent:null})
+    assert.equal(option.exhausted,true)
+    assert.equal(option.windows[0].percent,null)
+    assert.equal(option.windows[0].blocked,true)
+    assert.throws(()=>missionArgs(base,{account:'compte'},[option]),/quota/i)
+    assert.equal(missionArgs(base,{},[option]).connection_id,undefined)
+    assert.equal(read({window:'five_hour',status,remaining_percent:48,resets_at:now-5}).exhausted,false)
+  }
+  assert.equal(read({window:'unknown',status:'allowed',remaining_percent:0}).exhausted,false)
+})
+
+test('chaque plafond indépendant reste associé aux modèles concernés',()=>{
+  for(const [engine,model,other,window,pool] of [
+    ['claude','opus','sonnet','seven_day_sonnet','sonnet'],['claude','sonnet','opus','seven_day_opus','opus'],
+    ['claude','sonnet','fable','weekly','fable'],['antigravity','gemini','claude','weekly','3p'],
+    ['antigravity','claude','gemini','weekly','gemini']
+  ]){
+    const subscriptions=[{...usage.subscriptions[0],engine,windows:[{window,pool,label:'7j',remaining_percent:0}]}]
+    const rows=catalogue({options:[{...row,engine,model},{...row,engine,model:other}]},{subscriptions})
+    assert.equal(rows[0].windows.length,0,model)
+    assert.equal(rows[1].windows[0].percent,0,other)
+    assert.equal(rows[0].exhausted,false,model)
+  }
+})
+
+function intervention(t,reply) {
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  store.editProject(p.id,{settings:{bridget:true}})
+  const a=store.agent(p.id,{kind:'auto',name:'Contrôle'}),f=store.newThread(a.id)
+  const key=randomUUID(),task=randomUUID(),child=randomUUID(),calls=[]
+  store.begin({key,thread:f.id,kind:'mission',payload:{target:a.id},text:'Comparer',version:0})
+  store.claim(key)
+  store.progress(key,'working',{task,child,details:{round:1}})
+  const status={task_id:task,child_agent_id:child,status:'working',round:1}
+  const bridge={call:async(_p,name,args)=>{
+    if(name==='bridget_task_status')return status
+    calls.push(name)
+    return reply(args,{store,key,task,child,status})
+  }}
+  return {store,key,calls,status,actions:new Actions({store,bridge,emit:()=>{}})}
+}
+
+test('la remise d’une précision ne peut ni effacer une question ni tronquer le journal arrivé entre-temps',async t=>{
+  const {actions,key,calls}=intervention(t,(args,{store,key,child,status})=>{
+    assert.equal(args.to,child)
+    status.pending_requests=[{request_id:'question',verdict:'human'}]
+    store.progress(key,'decision',{events:[{type:'tool',seq:7,text:'Lecture'}],details:{pending:status.pending_requests}})
+    return {id:args.id,status:'accepted'}
+  })
+  const j=await actions.intervene(key,'guide',{text:'Vérifiez aussi le seuil.'})
+  assert.equal(j.phase,'decision')
+  assert.equal(j.events[0].seq,7)
+  assert.deepEqual(calls,['bridget_send'])
+})
+
+test('une précision refusée ou sans confirmation ne peut pas être annoncée comme transmise',async t=>{
+  for(const [status,diagnostic] of [['queue_full',/refus/i],['outcome_unknown',/incertain/i],['accepted',/incertain/i]]){
+    const {actions,key,calls,store}=intervention(t,args=>({id:status==='accepted'?randomUUID():args.id,status}))
+    const guide=()=>actions.intervene(key,'guide',{text:'Vérifiez aussi le seuil.'})
+    await assert.rejects(guide(),diagnostic)
+    assert.equal(store.job(key).events.some(e=>/transmise/i.test(e.text)),false)
+    assert.match(store.job(key).details.actionReceipt.text,diagnostic)
+    if(status!=='queue_full'){
+      await assert.rejects(guide(),/incertaine/)
+      assert.equal(calls.length,1)
+    }
+  }
+})
+
+test('une intervention tardive ne touche jamais le tour suivant ni une mission achevée',async t=>{
+  for(const change of [{round:2},{status:'result_available',result:'Terminé.'},{child_agent_id:randomUUID()}]){
+    const {actions,key,calls,status}=intervention(t,()=>({status:'accepted'}))
+    Object.assign(status,change)
+    await assert.rejects(actions.intervene(key,'guide',{text:'Précision'}))
+    assert.deepEqual(calls,[])
+  }
+})
+
+test('un arrêt demandé n’est pas une preuve de fin et une décision exige le bon reçu',async t=>{
+  const a=intervention(t,(_args,{task})=>({status:'cancelling',task_id:task,round:1}))
+  const job=await a.actions.intervene(a.key,'cancel')
+  assert.match(job.details.actionReceipt.text,/Arrêt demandé/)
+  assert.equal(job.phase,'working')
+  await assert.rejects(a.actions.intervene(a.key,'cancel'),/déjà demandé/)
+  assert.equal(a.calls.length,1)
+  const b=intervention(t,()=>({state:'answered',request_id:'autre',decision:'decline'}))
+  b.status.pending_requests=[{request_id:'q',verdict:'parent'}]
+  await assert.rejects(b.actions.intervene(b.key,'respond',{id:'q',decision:'decline'}),/incertain/i)
+})
+
+test('un arrêt établi non transmis reste possible, un délai après écriture reste incertain',async t=>{
+  for(const neverSent of [true,false]){
+    let count=0
+    const a=intervention(t,(_args,{task})=>{
+      if(!count++)throw Object.assign(Error('Liaison indisponible.'),{notWritten:neverSent})
+      return {task_id:task,round:1,status:'cancelling'}
+    })
+    await assert.rejects(a.actions.intervene(a.key,'cancel'),neverSent?/avant transmission/:/incertain/)
+    if(neverSent){
+      await a.actions.intervene(a.key,'cancel')
+      assert.equal(a.calls.length,2)
+      await assert.rejects(a.actions.intervene(a.key,'cancel'),/déjà demandé/)
+    }else{
+      await assert.rejects(a.actions.intervene(a.key,'cancel'),/incertaine/)
+      assert.equal(a.calls.length,1)
+    }
+  }
+})
+
+test('une décision incertaine bloque uniquement la même demande du même travail',async t=>{
+  const a=intervention(t,args=>{
+    if(args.request_id==='question1')throw Error('Réponse perdue.')
+    return {...args,state:'answered'}
+  })
+  a.status.pending_requests=['question1','question2'].map(request_id=>({request_id,verdict:'parent'}))
+  const refuse=id=>a.actions.intervene(a.key,'respond',{id,decision:'decline'})
+  await assert.rejects(refuse('question1'),/incertain/)
+  await refuse('question2')
+  await assert.rejects(refuse('question1'),/incertain/)
+  await assert.rejects(refuse('question2'),/déjà envoyée/)
+  assert.equal(a.calls.length,2)
+})
+
+test('deux dossiers du même dépôt ne se prennent pas la liaison avant l’écriture',async t=>{
+  const s=new Store(':memory:'),first=s.project('/a','/g'),other=s.project('/b','/g')
+  t.after(()=>s.close())
+  for(const p of [first,other])s.editProject(p.id,{settings:{bridget:true}})
+  const bridge=new Bridge({store:s})
+  let entered,release
+  const started=new Promise(resolve=>{entered=resolve}),gate=new Promise(resolve=>{release=resolve})
+  let switched=false
+  bridge.links.set(first.identity,{project:first,waiters:new Map(),ready:Promise.resolve(),close(){switched=true},
+    child:{once(){throw Error('Aucun changement de session attendu.')}},call:async()=>{entered();await gate;return {ok:true}}})
+  const result=bridge.call(first,'bridget_status')
+  await started
+  await assert.rejects(bridge.call(other,'bridget_status'),error=>error.notWritten&&/autre dossier/.test(error.message))
+  assert.equal(switched,false)
+  release()
+  assert.equal((await result).ok,true)
+})
+
+test('la panne de démarrage avant écriture se distingue de la perte de réponse',async t=>{
+  const s=new Store(':memory:'),p=s.project('/absence')
+  t.after(()=>s.close())
+  const bridge=new Bridge({store:s})
+  const shared=Error('Canal fermé.')
+  bridge.session=()=>Promise.reject(shared)
+  await assert.rejects(bridge.call(p,'bridget_status'),e=>e.notWritten===true)
+  bridge.session=async()=>({call:()=>Promise.reject(shared)})
+  await assert.rejects(bridge.call(p,'bridget_status'),e=>!e.notWritten)
+})
+
+test('une décision reste visible et fermée à tout accord si la boîte est incomplète ou illisible',async t=>{
+  const a=intervention(t,()=>{throw Error('Aucun envoi permis.')})
+  a.status.pending_requests=[{request_id:'question',verdict:'human',summary:'Revoir ce fichier'}]
+  a.actions.bridge.attention=async()=>({rows:[],truncated:true})
+  const partial=await a.actions.inspect(a.key)
+  assert.equal(partial.phase,'decision')
+  assert.match(partial.details.attentionWarning,/500/)
+  a.actions.bridge.attention=async()=>{throw Error('Service indisponible.')}
+  const failed=await a.actions.inspect(a.key)
+  assert.equal(failed.details.pending[0].request_id,'question')
+  assert.deepEqual(failed.details.human,[])
+  assert.match(failed.details.attentionWarning,/indisponible/)
+  a.actions.bridge.attention=async()=>({rows:[{request:'autre'},{request:'question'}],truncated:false})
+  const ok=await a.actions.inspect(a.key)
+  assert.deepEqual(ok.details.human,[{request:'question'}])
+  assert.equal(ok.details.attentionWarning,'')
+  assert.equal(a.calls.length,0)
+})
+
+test('une délégation indique le partage Kairn proposé et n’utilise jamais un lien changé',async t=>{
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  store.editProject(p.id,{settings:{bridget:true,kairn:true}})
+  const agent=store.agent(p.id,{kind:'auto',name:'Maîtrise'}),f=store.newThread(agent.id)
+  const sent=[]
+  const a=new Actions({store,bridge:{catalogue:async()=>[],call:async(_p,name,args)=>{
+    sent.push(args)
+    return {task_id:randomUUID(),status:'working'}
+  }},workspace:{content:async()=>[],head:async()=>null},emit:()=>{}})
+  const request=reference=>a.send({key:randomUUID(),delegate:true,thread:f.id,target:f.target,version:0,text:'Vérifiez',reference})
+  store.editThread(f.id,{kairn:{share:true,project:'ville',item:'T1'}})
+  await assert.rejects(request({project_id:'ville',item_id:'ancien'}),/Kairn/)
+  await request(null)
+  await request({project_id:'ville',item_id:'T1'})
+  assert.equal(sent.length,2)
+  assert.equal(sent[0].roadmap_ref,undefined)
+  assert.deepEqual(sent[1].roadmap_ref,{project_id:'ville',item_id:'T1'})
+  store.editThread(f.id,{kairn:null})
+  await assert.rejects(request({project_id:'ville',item_id:'T1'}),/Kairn/)
+  assert.equal(sent.length,2)
+})
+
+test('un délai de lecture précise la source et la suite sans exposer de diagnostic ni demander un renvoi',async t=>{
+  const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs')
+  const {tmpdir}=await import('node:os')
+  const {join}=await import('node:path')
+  const root=mkdtempSync(join(tmpdir(),'bridget-indisponible-'))
+  const cli=join(root,'lectures')
+  const s=new Store(':memory:')
+  const p=s.editProject(s.project(root).id,{settings:{bridget:true}})
+  const b=new Bridge({store:s,cli,binary:cli})
+  t.after(()=>{b.close();s.close();rmSync(root,{recursive:true,force:true})})
+  writeFileSync(cli,'#!'+process.execPath+'\n'+
+    "if(process.argv[2]==='agents')console.error('bridget_client_transport_failed stage=read io_kind=TimedOut observed_at=1');"+
+    "else console.log(JSON.stringify({code:'capability_unavailable',message:'daemon_unreachable: délai de lecture JSONL dépassé'}));process.exitCode=1;\n",{mode:0o700})
+  for(const [request,subject] of [[()=>b.directory(p),/répertoire/],[()=>b.catalogue(p),/modèles/],
+     [()=>b.attention(p,randomUUID()),/décisions/],[()=>b.questions(p,randomUUID()),/questions/]]){
+    await assert.rejects(request(),error=>{
+      assert.match(error.message,subject)
+      assert.match(error.message,/temps/)
+      assert.match(error.message,/actualis/i)
+      assert.doesNotMatch(error.message,/_|JSONL|reçu|renvoi|renvoyer/)
+      return true
+    })
+  }
+})
+
+test('la panne du relevé ne masque pas les modèles et une actualisation retrouve le quota',async t=>{
+  const s=new Store(':memory:')
+  const p=s.editProject(s.project('/dossier').id,{settings:{bridget:true}})
+  const b=new Bridge({store:s})
+  t.after(()=>{b.close();s.close()})
+  let fail=true
+  b.read=async(_,args)=>{
+    if(args[0]==='delegate')return raw
+    if(fail)throw Error('délai de test')
+    return usage
+  }
+  const [unread]=await b.catalogue(p)
+  assert.equal(unread.model,'m')
+  assert.equal(unread.usageUnavailable,true)
+  assert.equal(unread.exhausted,false)
+  assert.deepEqual(unread.windows,[])
+  fail=false
+  const [current]=await b.catalogue(p,true)
+  assert.equal(current.usageUnavailable,false)
+  assert.equal(current.windows[0].percent,64)
+})
+
+test('une lecture en retard ne remplace ni ne supprime le relevé actualisé',async t=>{
+  const s=new Store(':memory:')
+  const p=s.editProject(s.project('/dossier').id,{settings:{bridget:true}})
+  const b=new Bridge({store:s})
+  t.after(()=>{b.close();s.close()})
+  let rejectOld,reads=0
+  b.read=async(_,args)=>{
+    if(args[0]==='usage')return usage
+    if(++reads===1)return new Promise((_,reject)=>{rejectOld=reject})
+    return raw
+  }
+  const slow=b.catalogue(p)
+  const fresh=await b.catalogue(p,true)
+  rejectOld(Error('Lecture précédente'))
+  await assert.rejects(slow)
+  assert.equal(await b.catalogue(p),fresh)
+  assert.equal(reads,2)
+})

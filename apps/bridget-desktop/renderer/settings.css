@@ -1,0 +1,41 @@
+#desktop .sk-overlay{z-index:210;background:#1015264a}
+#desktop .sk-modal{font-family:InterLocal,system-ui,sans-serif;letter-spacing:-.012em;border-radius:16px;box-shadow:0 20px 82px #0e132b42;border:var(--line)}
+#desktop .sk-nav{background:var(--rail)}
+#desktop .sk-nav-title{font-size:16px;letter-spacing:-.03em}
+#desktop .sk-head h2,#desktop .sk-head-title{font-size:19px;letter-spacing:-.03em}
+#desktop .sk-body{padding:21px 24px;overflow-x:hidden;user-select:text;scrollbar-width:thin}
+.preferences{font-size:13px;gap:17px}
+.preferences .bt{align-self:flex-start;max-width:100%}
+.preferences .field>span,.switchRow>span,.linkSetting strong{font-weight:550}
+.preferences .prefBlock{margin-top:5px}
+.prefBlock h3{margin-bottom:5px}
+.switchRow,.linkSetting{display:flex;align-items:center;justify-content:space-between;gap:25px;padding:3px 0;font-size:13px;line-height:1.55}
+.switchRow{cursor:pointer}
+.switchRow small,.linkSetting small{font-weight:430;margin-top:3px}
+.switchRow input{appearance:none;flex:none;width:33px;height:20px;position:relative;background:var(--border-strong);border-radius:10px;cursor:pointer;margin:0}
+.switchRow input:checked{background:var(--accent)}
+.switchRow input:before{content:"";position:absolute;inset:3px auto auto 3px;width:14px;height:14px;background:white;border-radius:100%;box-shadow:0 1px 3px #02021738}
+.switchRow input:checked:before{left:16px}
+.linkSetting select,.preferences select{background:var(--panel);color:var(--text);border:var(--line);border-radius:8px;font-size:12.5px;padding:7px;min-height:32px}
+.linkSetting select{flex:none}
+.linkSetting{border-bottom:var(--line);padding:11px 0}
+.linkSetting:first-child{padding-top:0}
+.preferences .formEnd{padding-top:6px}
+.preferences .speed{display:flex;align-items:center;font-size:12px;gap:18px}
+.speed input{flex:1}
+.instructions summary{font-weight:540;cursor:pointer}
+.instructions .stack{margin-top:12px}
+#desktop .nk-stack{margin-top:18px}
+#desktop .nk-title{font-weight:575}
+#desktop .nk-item .nk-title{font-weight:485}
+.usageRows{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(255px,100%),1fr));gap:12px}
+.subscription{background:var(--panel);border:var(--line);border-radius:10px;padding:15px;display:flex;flex-direction:column;gap:11px;font-size:13px;overflow-wrap:anywhere;min-width:0}
+.subscription .meter{flex-wrap:wrap;gap:6px}
+.subscription .line{font-size:13px}
+.subscription .wrap{gap:12px}
+#desktop .sk-modal .field textarea{min-height:68px}
+@media (max-width:880px){
+  #desktop .sk-modal{grid-template-columns:204px minmax(0,1fr)}
+  #desktop .sk-body{padding:15px}
+  .linkSetting{gap:10px}
+}
