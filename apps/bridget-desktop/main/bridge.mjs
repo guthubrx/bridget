@@ -52,15 +52,47 @@ function relevantWindow(engine,model,window){
   return true
 }
 
-export function quotaWindows(sub,engine,model){
+const quotaTime=value=>Number.isSafeInteger(value)&&value>0&&value<=253402300799?value:null
+
+// Les deux vues lisent le même relevé. Seuls les faits numériques du quota
+// et la date renseignée du forfait doivent sortir de la lecture privée.
+export function quotaRenewal(data,sub){
+  if(!sub)return null
+  const key=sub.account_email||sub.account_id||sub.id
+  if(!key)return null
+  const matches=list(data?.arbitrage).filter(pool=>pool.engine===sub.engine)
+    .flatMap(pool=>list(pool.ranking)).filter(r=>r.account_key===key)
+  const first=matches[0]
+  const at=quotaTime(first?.renewal_at)
+  if(!at||!matches.every(row=>row.renewal_at===at&&row.subscription_cancelled===first.subscription_cancelled))return null
+  return {at,cancelled:first.subscription_cancelled===true}
+}
+
+function quotaDuration(window){
+  const key=String(window||'').toLowerCase()
+  if(/^(gemini|3p)-5h$|^five_hour$|^(primary|secondary)\/300m$/.test(key))return 18000
+  if(/^(gemini|3p)-weekly$|^seven_day(?:_\w+)?$|^(primary|secondary)\/10080m$/.test(key))return 604800
+  return 0
+}
+
+export function quotaWindows(sub,engine,model,usage){
   const windows=list(sub?.windows).flatMap((w,i)=>{
     const blocked=['rejected','rate_limit_reached'].includes(w.status)
-    const percent=Number.isFinite(w.remaining_percent)?w.remaining_percent:null
+    const percent=Number.isFinite(w.remaining_percent)&&w.remaining_percent>=0&&w.remaining_percent<=100?w.remaining_percent:null
     // Même cas de relevé invalide que dans usage_quotas::is_corrupted_unknown_allowed.
-    if(!blocked&&(percent===null||w.window==='unknown'&&percent<=0))return []
+    const passed=w.status==='reset_elapsed'
+    if(!blocked&&!passed&&(percent===null||w.window==='unknown'&&percent<=0))return []
     const name=cut(w.label,60).trim()
     const label=!name||/^unknown$/i.test(name)?'Période non précisée':name
-    return [{i,label,percent,resets:w.resets_at,blocked}]
+    const resets=quotaTime(w.resets_at)
+    const matches=sub.id&&w.window?list(usage?.trajectories).filter(t=>t.engine===engine&&
+      t.subscription_id===sub.id&&t.window===w.window&&quotaTime(t.resets_at)===resets&&t.remaining_percent===percent):[]
+    const track=matches.length===1?matches[0]:null
+    const rate=track?.rate_recent_pct_per_h
+    return [{i,label,percent:passed?null:percent,resets,blocked:blocked&&!passed,
+      passed,observed:quotaTime(w.observed_at??sub.observed_at),duration:quotaDuration(w.window),
+      recentRate:Number.isFinite(rate)&&rate>=0&&rate<=400?rate:null,
+      projectionAt:track?quotaTime(usage.generated_at):null}]
   })
   // Une fenêtre principale et une secondaire peuvent toutes deux durer sept jours.
   for(const win of windows){
@@ -102,11 +134,12 @@ export function catalogue(raw,usage={}) {
     const at=seconds()
     const expires=observed?observed+(usage.cache_ttl_secs||300):0
     const old=!observed||at>=expires||sub?.source_state!=='live_probe'
-    const windows=quotaWindows(sub,engine,model)
+    const windows=quotaWindows(sub,engine,model,usage)
     // Valable uniquement dans cette réponse. Ne pas exposer l'identité privée
     // ou l'adresse du titulaire pour regrouper ses connexions.
     const quotaGroup=sub?subscriptions.indexOf(sub)+1:null
-    const validUntil=windows.reduce((expiry,w)=>w.resets?Math.min(expiry,w.resets):expiry,expires)
+    const activeWindows=windows.filter(w=>!w.passed)
+    const validUntil=activeWindows.reduce((expiry,w)=>w.resets?Math.min(expiry,w.resets):expiry,expires)
     const stale=old||validUntil<=at
     const hasCredits=!old&&engine==='codex'&&(sub?.credits_unlimited===true||
       (Number.isFinite(Number(sub?.credits_balance))&&Number(sub.credits_balance)>0))
@@ -117,6 +150,7 @@ export function catalogue(raw,usage={}) {
     return {account,model,engine,machine,quotaGroup,usageUnavailable:usage===null,efforts:list(option.supported_efforts),defaultEffort:option.default_effort,
       services:list(cap?.authorized_service_tiers),disabled,observed,stale,windows,
       label:label && !label.includes('@')?label:account.replace(/^account-/,''),
+      renewal:quotaRenewal(usage,sub),observationsStale:old,ttl:usage?.cache_ttl_secs||300,
       exhausted:empty&&!hasCredits,hasCredits,empty,
       recommended:!!sub&&!disabled&&!stale&&recommended(usage,engine,model,machine,account),
       fresh:source?.auth==='reported_present' && source.age_secs<=source.ttl_secs,validUntil}

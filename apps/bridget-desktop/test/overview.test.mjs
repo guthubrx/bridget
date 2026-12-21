@@ -310,6 +310,34 @@ test('le relevé général ne diffuse pas les noms personnels des abonnements',(
   assert.equal(data.accounts.length,3)
 })
 
+test('les fenêtres gardent le rythme et l’échéance du bon abonnement sans exposer les clés privées',()=>{
+  const sub={id:'secret-interne',engine:'antigravity',account_email:'personne@example.invalid',
+    connection_ids:['antigravity-berges'],machines:['berges'],observed_at:now,source_state:'live_probe',
+    windows:[
+      {window:'gemini-5h',label:'Gemini · 5h',status:'reset_elapsed',resets_at:now-5},
+      {window:'gemini-weekly',label:'Gemini · 7j',remaining_percent:85,resets_at:now+432000}
+    ]}
+  const revision={account_key:sub.account_email,renewal_at:now+654321,subscription_cancelled:true}
+  const track={subscription_id:sub.id,engine:sub.engine,window:'gemini-weekly',remaining_percent:85,
+    resets_at:now+432000,rate_recent_pct_per_h:2.45}
+  const report={generated_at:now,subscriptions:[sub],arbitrage:[
+    {engine:sub.engine,ranking:[revision]},{engine:sub.engine,ranking:[revision]}
+  ],trajectories:[{...track,resets_at:now-1},track]}
+  const [account]=publicLimits(report,now).accounts
+  assert.equal(account.label,'antigravity-berges')
+  assert.equal(account.stale,false)
+  assert.equal(account.windows[0].passed,true)
+  assert.equal(account.windows[0].percent,null)
+  assert.equal(account.windows[1].recentRate,2.45)
+  assert.deepEqual(account.renewal,{at:now+654321,cancelled:true})
+  assert.doesNotMatch(JSON.stringify(account),/secret-interne|@/)
+  const ambiguous={...report,trajectories:[track,track],arbitrage:[
+    ...report.arbitrage,{engine:sub.engine,ranking:[{...revision,subscription_cancelled:false}]}]}
+  const [conflict]=publicLimits(ambiguous,now).accounts
+  assert.equal(conflict.windows[1].recentRate,null)
+  assert.equal(conflict.renewal,null)
+})
+
 test('seules les étapes des tours propres aux fils concernés sortent de la base',t=>{
   const {s,f,a,add}=journal(t)
   const target=add('origine')

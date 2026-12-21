@@ -1,6 +1,6 @@
-import { $,state as s,api,esc,agent,enabled,defaults,button,note,select,waiting,empty,errorHtml,go,register } from './ui.mjs'
+import { $,state as s,api,esc,agent,enabled,defaults,button,note,select,waiting,empty,errorHtml,go,register,stamp } from './ui.mjs'
 import { stations,remote,current } from './client.mjs'
-import { provider,connections,allowance,rememberQuota } from './picker.mjs'
+import { provider,connections,rememberQuota } from './picker.mjs'
 import { accountName,subscriptionSummary,suggestion,activeRows } from './subscriptions.mjs'
 import { actionable as blocked } from './worklist.mjs'
 import { blockedRow,draftChecks } from './activity.mjs'
@@ -33,7 +33,53 @@ function quotaIdentity(r,i){
 export function reserveInfo(r){
   return r.disabled?'Connexion indisponible':r.exhausted?'Quota épuisé':r.stale?'Relevé à actualiser':!r.fresh?'Connexion à vérifier':''
 }
-function balance(r,i,project,entries,preview){
+const quotaDate=at=>stamp(at*1000)
+const percentFormat=new Intl.NumberFormat('fr-FR',{maximumFractionDigits:1})
+
+export function quotaPace(w,row,now){
+  const past=w.passed||w.resets&&w.resets<=now
+  const stale=row.disabled||row.observationsStale||!w.observed||now-w.observed>(row.ttl||300)||w.observed>now+60
+  if(past||stale||w.blocked||!Number.isFinite(w.percent)||w.percent<=0||!w.resets)return {past,stale}
+
+  const elapsed=w.duration?Math.max(0,Math.min(w.duration,w.observed-(w.resets-w.duration))):0
+  const used=100-w.percent
+  // Le repère de l’ancienne console compare la part utilisée à la part
+  // écoulée du cycle. On le calcule à la date du relevé affiché.
+  const gap=w.duration?Math.round(used-100*elapsed/w.duration):null
+  const recent=Number.isFinite(w.recentRate)&&w.projectionAt&&
+    Math.abs(w.projectionAt-w.observed)<=(row.ttl||300)&&w.projectionAt<=now+60
+  const rate=recent?w.recentRate:elapsed>=1800&&used>=3?used*3600/elapsed:null
+  const eta=rate>0?(recent?w.projectionAt:w.observed)+3600*w.percent/rate:null
+  return {past,stale,gap,recent,rate,eta,atRisk:eta!==null&&eta<w.resets}
+}
+
+export function quotaDetails(row,now=Date.now()/1000){
+  if(!row.windows?.length)return '<div class="ovQuiet">Quota non communiqué</div>'
+  return '<div class="ovQuotaWindows">'+row.windows.map(w=>{
+    const label=String(w.label||'').replace(/(\d)([hj])\b/g,'$1 $2')
+    const {past,stale,gap,recent,rate,eta,atRisk}=quotaPace(w,row,now)
+    const remaining=past?'En attente d’un relevé':
+      w.blocked?(stale?'Épuisé au dernier relevé':'Quota épuisé'):!Number.isFinite(w.percent)?'Quota non communiqué':
+      percentFormat.format(w.percent)+' % '+(stale?'au dernier relevé':'restants')
+    const date=w.resets?(past?'Remise à zéro passée le ':'Remise à zéro le ')+quotaDate(w.resets):''
+    const observed=w.observed?'Relevé du '+quotaDate(w.observed):''
+    const pace=!Number.isFinite(gap)?'':gap>=2?'Consommation en avance de '+gap+' pts':
+      gap<=-2?'Consommation en retard de '+(-gap)+' pts':'Consommation au rythme du cycle'
+    const forecast=rate===0?'Aucune baisse au rythme observé':!eta?'':
+      (atRisk?'Épuisement estimé '+(eta<=now?'imminent':'le '+quotaDate(eta)):'Marge estimée jusqu’à la remise à zéro')+
+      (recent?' · rythme récent':' · moyenne du cycle')
+    const meter=!past&&!w.blocked&&Number.isFinite(w.percent)?
+      '<div class="meter '+(stale?'stale':w.percent<=10?'low':'')+'"><meter min="0" max="100" value="'+w.percent+
+      '" aria-label="'+esc(label+' restant')+'"></meter></div>':''
+    return '<div class="ovQuotaWindow"><div class="ovQuotaValue"><span>'+esc(label)+'</span><strong'+
+      (!past&&(w.blocked||!stale&&w.percent===0)?' class="quotaAlert"':'')+'>'+esc(remaining)+'</strong></div>'+meter+
+      '<div class="ovQuiet">'+esc([date,observed].filter(Boolean).join(' · ')||'Date du relevé non communiquée')+'</div>'+
+      (pace?'<div class="ovQuiet" data-tip="Écart en points entre la consommation et le temps écoulé dans cette fenêtre. Une avance signifie que le quota se vide plus vite que le cycle.">'+esc(pace)+'</div>':'')+
+      (forecast?'<div class="ovQuiet'+(atRisk?' quotaAlert':'')+'">'+esc(forecast)+'</div>':'')+'</div>'
+  }).join('')+(row.empty&&row.hasCredits?note('Des crédits sont signalés en plus du quota inclus.'):'')+'</div>'
+}
+
+function balance(r,i,project,entries,preview,now){
   const machines=r.machines||[...new Set(r.connections.map(c=>c.machine))]
   const reserve=reserveInfo(r)
   const linked=entries.filter(e=>e.options.account&&r.connections?.some(c=>c.account===e.options.account&&
@@ -42,12 +88,15 @@ function balance(r,i,project,entries,preview){
   const summary=proposed?'<span class="status" data-tip="Cette recommandation concerne la sélection en cours, avant admission.">'+
     (preview.type==='manual'?'Choisi':'Recommandé')+'</span>':''
   const detail=project&&r.connections?.length>1?connections(r):machines.length?'<div class="ovQuiet">'+esc(machines.map(labelOfMachine).join(' · '))+'</div>':''
+  const renewal=r.renewal
+  const billing=renewal?(renewal.cancelled?(renewal.at<=now?'Fin notée le ':'Fin prévue le '):
+    renewal.at<=now?'Échéance passée à vérifier · ':'Renouvellement prévu le ')+quotaDate(renewal.at):''
   const next=linked.length?'<details class="ovImpacted"><summary>'+plural(linked.length,'profil avec ce compte','profils avec ce compte')+
     '</summary>'+linked.map(impacted).join('')+'</details>':''
   return '<div class="ovAccount"><div class="ovIdentity">'+provider(r.engine,21)+'<div class="grow"><div class="ovFlex"><strong>'+
-    esc(quotaIdentity(r,i))+'</strong>'+summary+'</div>'+detail+
+    esc(quotaIdentity(r,i))+'</strong>'+summary+'</div>'+detail+(billing?'<div class="ovQuiet">'+esc(billing)+'</div>':'')+
     (reserve?'<div class="ovQuiet '+(r.disabled||r.exhausted?'quotaAlert':'')+'">'+esc(reserve)+'</div>':'')+'</div></div>'+
-    allowance(r)+next+'</div>'
+    quotaDetails(r,now)+next+'</div>'
 }
 function projectSummary(p,entries){
   const contacts=s.agents.filter(a=>a.project===p?.id&&a.kind==='contact')
@@ -110,11 +159,12 @@ async function drawLimits({put,area,active,refresh,tabs}){
     return
   }
   const visible=accounts.filter(r=>!r.disabled),hidden=accounts.filter(r=>r.disabled)
+  const now=Date.now()/1000
   const all=visible.concat(hidden)
   const group=Map.groupBy(all,r=>r.engine)
   const blocks=Array.from(group,([id,rows])=>{
     const active=rows.filter(r=>!r.disabled),other=rows.filter(r=>r.disabled)
-    const display=r=>balance(r,all.indexOf(r),p,entries,preview)
+    const display=r=>balance(r,all.indexOf(r),p,entries,preview,now)
     return '<section class="ovPool"><div class="ovTop"><h3>'+esc(labelOfEngine(id))+'</h3></div>'+active.map(display).join('')+
       (other.length?'<details class="ovImpacted"><summary>'+plural(other.length,'connexion indisponible','connexions indisponibles')+'</summary>'+
         other.map(display).join('')+'</details>':'')+'</section>'

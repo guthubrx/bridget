@@ -48,9 +48,17 @@ export async function measures(owner,relay,p,ids){
   relay.config.tools=true
   const source={mode:'active',refusals:0,tracked:missions.find(m=>m.id===remote)}
   relay.measure=async({days,fleet,limits})=>{
-    if(limits)return {now,accounts:[{engine:'codex',label:'Studio',machines:['atelier','maison'],fresh:true,
-      windows:[{i:0,label:'5h',percent:64},{i:1,label:'7j',percent:82}]},
-      {engine:'claude',label:'Production',machines:['maison'],fresh:true,exhausted:true,windows:[{i:0,label:'5h',percent:0}]}]}
+    if(limits){
+      const observed=Math.floor(Date.now()/1000)-10
+      return {now:observed,accounts:[{engine:'codex',label:'Studio',machines:['atelier','maison'],fresh:true,
+        renewal:{at:observed+8*86400,cancelled:false},windows:[
+          {i:0,label:'5h',percent:64,observed,resets:observed+4*3600,duration:18000},
+          {i:1,label:'7j',percent:82,observed,resets:observed+5*86400,duration:604800,
+            recentRate:5,projectionAt:observed}]},
+        {engine:'claude',label:'Production',machines:['maison'],fresh:true,exhausted:true,windows:[
+          {i:0,label:'5h',percent:0,observed,resets:observed+400},
+          {i:1,label:'Fable · 7j (50 %)',percent:84,observed:observed-600,resets:observed+4*86400,duration:604800}]}]}
+    }
     if(fleet)return {now,machines:[{id:'atelier',reachable:true,master:false,system:'macOS',engines:['codex','claude'],version:'1.0'},
       {id:'maison',reachable:false,master:true,system:'Linux',engines:[]}],
       incidents:[{id:'local',title:'Vérifier la liaison du poste',state:'open',count:3,at:now-580,human:true}]}
@@ -185,6 +193,16 @@ export async function journey(page,owner,ids,output,source){
   await page.selectOption('.ovQuotaScope select','all')
   await page.waitForSelector('.ovAccount:has-text("Studio")')
   assert.equal(await page.locator('.ovAccount').count(),2)
+  const studio=page.locator('.ovAccount').filter({hasText:'Studio'})
+  assert.match(await studio.innerText(),/64 % restants/)
+  assert.match(await studio.innerText(),/Renouvellement prévu le/)
+  assert.match(await studio.innerText(),/Remise à zéro le.+Relevé du/)
+  assert.match(await studio.innerText(),/Consommation en avance de 16 pts/)
+  assert.match(await studio.innerText(),/Consommation en retard de 11 pts/)
+  assert.match(await studio.innerText(),/Épuisement estimé.+rythme récent/)
+  const production=page.locator('.ovAccount').filter({hasText:'Production'})
+  assert.match(await production.innerText(),/84 % au dernier relevé/)
+  assert.doesNotMatch(await production.innerText(),/Consommation en (avance|retard)|Épuisement estimé/)
   await save('unifie-09-parc')
   await act('returnToWork')
   await page.waitForSelector('.modelOption')

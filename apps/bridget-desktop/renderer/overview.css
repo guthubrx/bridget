@@ -168,7 +168,11 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
 .ovPool> .ovTop{padding-bottom:10px;border-bottom:var(--line)}
 .ovAccount{display:grid;grid-template-columns:minmax(0,39fr) minmax(0,61fr);gap:10px 24px;padding:16px 0;align-items:start}
 .ovAccount+.ovAccount{border-top:var(--line)}
-.ovAccount .meter span{min-width:80px;max-width:45%}
+.ovQuotaWindows,.ovQuotaWindow{display:grid;min-width:0;gap:4px}
+.ovQuotaWindows{gap:12px}
+.ovQuotaValue{display:flex;justify-content:space-between;align-items:baseline;gap:4px 12px;flex-wrap:wrap;font-size:13px}
+.ovQuotaValue .quotaAlert{color:var(--warn)}
+.ovQuotaWindow .meter meter{height:8px}
 .ovAccount .meter.stale meter{opacity:.68}
 .ovIdentity{display:flex;gap:11px;align-items:flex-start;overflow-wrap:anywhere}
 .ovIdentity .ovQuiet,.ovIdentity .sharedQuota{margin-top:5px}
