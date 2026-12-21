@@ -106,6 +106,21 @@ pub struct ClaudeStreamJsonOptions {
     pub agent_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BackgroundWaitPolicy {
+    diagnostic_after: Duration,
+    poll_interval: Duration,
+}
+
+impl Default for BackgroundWaitPolicy {
+    fn default() -> Self {
+        Self {
+            diagnostic_after: Duration::from_secs(120),
+            poll_interval: Duration::from_secs(1),
+        }
+    }
+}
+
 #[derive(Default)]
 struct BackgroundTasks {
     live: HashSet<String>,
@@ -113,23 +128,23 @@ struct BackgroundTasks {
 }
 
 impl BackgroundTasks {
-    fn observe(&mut self, value: &Value) {
+    fn observe(&mut self, value: &Value) -> bool {
         if value["type"] != "system" {
-            return;
+            return false;
         }
         let subtype = value["subtype"].as_str().unwrap_or_default();
         if !matches!(
             subtype,
             "task_started" | "task_updated" | "task_notification"
         ) {
-            return;
+            return false;
         }
         let Some(id) = value["task_id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
         else {
             self.unconfirmed = true;
-            return;
+            return true;
         };
         let terminal = match subtype {
             "task_notification" => matches!(
@@ -154,10 +169,18 @@ impl BackgroundTasks {
                 self.unconfirmed = true;
             }
         }
+        true
     }
 
     fn pending(&self) -> bool {
         self.unconfirmed || !self.live.is_empty()
+    }
+
+    fn sample_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.live.iter().cloned().collect();
+        ids.sort();
+        ids.truncate(8);
+        ids
     }
 }
 
@@ -186,6 +209,11 @@ struct ActiveTurn {
     latest_assistant_server_error: bool,
     structured_rate_limit_observed: bool,
     background_tasks: BackgroundTasks,
+    /// Horodatage de début d'attente silencieuse après un `result` `Completed`
+    /// retenu uniquement pour des tâches de fond fournisseur.
+    waiting_background_since: Option<Instant>,
+    /// Un seul diagnostic `waiting_background_tasks_silent` par période de silence.
+    waiting_background_diagnosed: bool,
     /// Issue déjà signalée au fil de la mission : sa réponse lui appartient.
     /// Une fin de flux ou un arrêt qui suit ne doit plus reprendre ce tour.
     terminal_sent: bool,
@@ -235,9 +263,31 @@ impl ClaudeStreamJsonTransport {
     }
 
     pub fn spawn_with_environment(
+        options: ClaudeStreamJsonOptions,
+        environment: &[(String, String)],
+        inherit_stderr: bool,
+    ) -> Result<Self, TransportError> {
+        Self::spawn_with_environment_and_policy(
+            options,
+            environment,
+            inherit_stderr,
+            BackgroundWaitPolicy::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn spawn_with_background_policy(
+        options: ClaudeStreamJsonOptions,
+        policy: BackgroundWaitPolicy,
+    ) -> Result<Self, TransportError> {
+        Self::spawn_with_environment_and_policy(options, &[], false, policy)
+    }
+
+    fn spawn_with_environment_and_policy(
         mut options: ClaudeStreamJsonOptions,
         environment: &[(String, String)],
         inherit_stderr: bool,
+        background_policy: BackgroundWaitPolicy,
     ) -> Result<Self, TransportError> {
         if options.queue_capacity == 0 {
             return Err(TransportError::DeliveryFailed(
@@ -315,6 +365,7 @@ impl ClaudeStreamJsonTransport {
             busy.clone(),
             private_profile_instructions.clone(),
             Duration::from_secs(options.notify_timeout_secs),
+            background_policy,
         );
         push_internal(
             &events,
@@ -1242,6 +1293,7 @@ fn spawn_worker(
     busy: Arc<AtomicBool>,
     private_profile_instructions: Arc<Mutex<Option<String>>>,
     notify_timeout: Duration,
+    background_policy: BackgroundWaitPolicy,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         loop {
@@ -1283,6 +1335,8 @@ fn spawn_worker(
                 latest_assistant_server_error: false,
                 structured_rate_limit_observed: false,
                 background_tasks: BackgroundTasks::default(),
+                waiting_background_since: None,
+                waiting_background_diagnosed: false,
                 terminal_sent: false,
             });
             busy.store(true, Ordering::SeqCst);
@@ -1328,23 +1382,80 @@ fn spawn_worker(
                     let remaining = deadline
                         .duration_since(SystemTime::now())
                         .unwrap_or(Duration::ZERO);
-                    wait_for_turn(&receiver, remaining, Duration::from_secs(30), || {
-                        let silent = queue.0.lock().recover_poison().active.as_ref()
-                            .is_some_and(|active| !active.client_frame_observed);
-                        if silent {
-                            record_or_terminal(&journal, &events, "diagnostic", Some(&message.id),
-                                json!({"code":"provider_output_unobserved", "stage":"stdin_written",
-                                    "message":"Aucune trame JSON du programme observée après 30 secondes. La consigne est écrite dans son entrée locale ; sa réception par le fournisseur et le début du travail ne sont pas attestés.",
-                                    "action":"Consultez le diagnostic du lanceur et du client pour cette exécution. La mission reste en attente jusqu’à son échéance ; ne créez pas de doublon et ne déduisez pas un quota."}));
+                    wait_for_turn_with_background_guard(
+                        &receiver,
+                        remaining,
+                        Duration::from_secs(30),
+                        background_policy,
+                        &queue,
+                        &journal,
+                        &events,
+                        &message.id,
+                    )
+                    .unwrap_or_else(|error| {
+                        // Contrat spec174 : une tâche de fond non close à l'échéance
+                        // reste un échec (jamais promue en Completed à l'aveugle),
+                        // mais on journalise explicitement la réponse retenue et les
+                        // identifiants des tâches de fond encore ouvertes.
+                        let retained_bg = {
+                            let state = queue.0.lock().recover_poison();
+                            state.active.as_ref().and_then(|active| {
+                                if !active.preceding_responses.is_empty()
+                                    && active.background_tasks.pending()
+                                {
+                                    let bytes: usize =
+                                        active.preceding_responses.iter().map(String::len).sum();
+                                    Some((
+                                        active.background_tasks.live.len(),
+                                        active.background_tasks.unconfirmed,
+                                        active.background_tasks.sample_ids(),
+                                        active.preceding_responses.len(),
+                                        bytes,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some((live_count, unconfirmed, sample_ids, count, bytes)) =
+                            retained_bg
+                        {
+                            record_or_terminal(
+                                &journal,
+                                &events,
+                                "diagnostic",
+                                Some(&message.id),
+                                json!({
+                                    "code": "background_tasks_unfinished_at_terminal",
+                                    "live_count": live_count,
+                                    "unconfirmed": unconfirmed,
+                                    "task_ids": sample_ids,
+                                    "retained_responses_count": count,
+                                    "retained_bytes": bytes,
+                                    "message": "Le tour a expiré alors que des tâches de fond fournisseur restaient ouvertes après un résultat intermédiaire ou final. Le texte déjà produit reste consultable dans le journal de la tâche.",
+                                }),
+                            );
                         }
-                    }).unwrap_or_else(|error| {
-                        let silent = queue.0.lock().recover_poison().active.as_ref()
+                        let silent = queue
+                            .0
+                            .lock()
+                            .recover_poison()
+                            .active
+                            .as_ref()
                             .is_some_and(|active| !active.client_frame_observed);
-                        ManagedTerminal::Failed { detail: match error {
-                            mpsc::RecvTimeoutError::Disconnected => "canal de fin du tour fermé sans résultat".into(),
-                            mpsc::RecvTimeoutError::Timeout if silent => "échéance du tour dépassée:provider_output_unobserved".into(),
-                            mpsc::RecvTimeoutError::Timeout => "échéance du tour dépassée".into(),
-                        }}
+                        ManagedTerminal::Failed {
+                            detail: match error {
+                                mpsc::RecvTimeoutError::Disconnected => {
+                                    "canal de fin du tour fermé sans résultat".into()
+                                }
+                                mpsc::RecvTimeoutError::Timeout if silent => {
+                                    "échéance du tour dépassée:provider_output_unobserved".into()
+                                }
+                                mpsc::RecvTimeoutError::Timeout => {
+                                    "échéance du tour dépassée".into()
+                                }
+                            },
+                        }
                     })
                 }
                 Err(error) => ManagedTerminal::Failed {
@@ -1357,7 +1468,9 @@ fn spawn_worker(
                     Some(mut active) => {
                         // Une seule concaténation, O(total des textes), sans
                         // recopier tout l'historique à chaque notification.
-                        active.preceding_responses.push(active.response);
+                        if !active.response.is_empty() {
+                            active.preceding_responses.push(active.response);
+                        }
                         (active.preceding_responses.join("\n\n"), active.stop_reason)
                     }
                     None => (String::new(), None),
@@ -1406,6 +1519,7 @@ fn spawn_worker(
 }
 
 /// Un seul avertissement, sans changer l’échéance ni produire de fin de tour.
+#[cfg(test)]
 fn wait_for_turn(
     receiver: &mpsc::Receiver<ManagedTerminal>,
     remaining: Duration,
@@ -1419,6 +1533,113 @@ fn wait_for_turn(
             receiver.recv_timeout(remaining.saturating_sub(started.elapsed()))
         }
         result => result,
+    }
+}
+
+/// Attend la fin du tour jusqu'à `remaining`, émet l'avertissement de silence
+/// initial après `warning_after`, et journalise un diagnostic précis si une
+/// réponse déjà rendue reste retenue en silence par des tâches de fond.
+#[allow(clippy::too_many_arguments)]
+fn wait_for_turn_with_background_guard(
+    receiver: &mpsc::Receiver<ManagedTerminal>,
+    remaining: Duration,
+    warning_after: Duration,
+    policy: BackgroundWaitPolicy,
+    queue: &Arc<(Mutex<QueueState>, Condvar)>,
+    journal: &Journal,
+    events: &Arc<Mutex<VecDeque<ManagedEvent>>>,
+    message_id: &str,
+) -> Result<ManagedTerminal, mpsc::RecvTimeoutError> {
+    let started = Instant::now();
+    let mut initial_warned = false;
+    loop {
+        let elapsed = started.elapsed();
+        let left = remaining.saturating_sub(elapsed);
+        if !initial_warned && elapsed >= warning_after {
+            initial_warned = true;
+            let silent = queue
+                .0
+                .lock()
+                .recover_poison()
+                .active
+                .as_ref()
+                .is_some_and(|active| !active.client_frame_observed);
+            if silent {
+                record_or_terminal(
+                    journal,
+                    events,
+                    "diagnostic",
+                    Some(message_id),
+                    json!({
+                        "code": "provider_output_unobserved",
+                        "stage": "stdin_written",
+                        "message": "Aucune trame JSON du programme observée après 30 secondes. La consigne est écrite dans son entrée locale ; sa réception par le fournisseur et le début du travail ne sont pas attestés.",
+                        "action": "Consultez le diagnostic du lanceur et du client pour cette exécution. La mission reste en attente jusqu’à son échéance ; ne créez pas de doublon et ne déduisez pas un quota."
+                    }),
+                );
+            }
+        }
+        let (diag_payload, next_bg_wait) = {
+            let mut state = queue.0.lock().recover_poison();
+            if let Some(active) = state.active.as_mut()
+                && !active.terminal_sent
+                && !active.preceding_responses.is_empty()
+                && active.background_tasks.pending()
+                && active.pending_steers.is_empty()
+                && !active.waiting_background_diagnosed
+                && let Some(since) = active.waiting_background_since
+            {
+                let silent_for = since.elapsed();
+                if silent_for >= policy.diagnostic_after {
+                    active.waiting_background_diagnosed = true;
+                    let retained_bytes: usize =
+                        active.preceding_responses.iter().map(String::len).sum();
+                    (
+                        Some(json!({
+                            "code": "waiting_background_tasks_silent",
+                            "live_count": active.background_tasks.live.len(),
+                            "unconfirmed": active.background_tasks.unconfirmed,
+                            "task_ids": active.background_tasks.sample_ids(),
+                            "silent_secs": silent_for.as_secs(),
+                            "retained_responses_count": active.preceding_responses.len(),
+                            "retained_bytes": retained_bytes,
+                            "message": "Le fournisseur a déjà rendu un texte de fin, retenu par une ou plusieurs tâches de fond silencieuses. Lisez ce texte dans le journal de la tâche ; si une commande de fond attend son entrée standard sans progresser, vous pouvez annuler la mission ou laisser courir jusqu'à son échéance.",
+                        })),
+                        None,
+                    )
+                } else {
+                    (
+                        None,
+                        Some(policy.diagnostic_after.saturating_sub(silent_for)),
+                    )
+                }
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(payload) = diag_payload {
+            record_or_terminal(journal, events, "diagnostic", Some(message_id), payload);
+        }
+        if left.is_zero() {
+            return receiver.try_recv().map_err(|err| match err {
+                mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+            });
+        }
+        let mut step = left.min(policy.poll_interval);
+        if !initial_warned {
+            step = step.min(warning_after.saturating_sub(elapsed));
+        }
+        if let Some(bg_wait) = next_bg_wait {
+            step = step.min(bg_wait);
+        }
+        match receiver.recv_timeout(step) {
+            Ok(terminal) => return Ok(terminal),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        }
     }
 }
 
@@ -1909,7 +2130,20 @@ fn spawn_reader(
                 .and_then(Value::as_str)
                 .unwrap_or("inconnu");
             if let Some(active) = queue.0.lock().recover_poison().active.as_mut() {
-                active.background_tasks.observe(&value);
+                let bg_event = active.background_tasks.observe(&value);
+                if active.waiting_background_since.is_some() {
+                    if matches!(kind, "assistant" | "stream_event") {
+                        // Un tour de suite actif démarre : lever le chronomètre
+                        // de silence jusqu'à son éventuel résultat retenu.
+                        active.waiting_background_since = None;
+                        active.waiting_background_diagnosed = false;
+                    } else if bg_event {
+                        // Une tâche de fond progresse encore : réinitialiser
+                        // l'horodatage de silence.
+                        active.waiting_background_since = Some(Instant::now());
+                        active.waiting_background_diagnosed = false;
+                    }
+                }
             }
             if kind == "user" && value.get("isReplay").and_then(Value::as_bool) == Some(true) {
                 // Écho d'une entrée reprise par Claude : la consigne du tour, puis
@@ -2335,6 +2569,13 @@ fn spawn_reader(
                                 .preceding_responses
                                 .push(std::mem::take(&mut active.response));
                         }
+                        if active.background_tasks.pending()
+                            && active.pending_steers.is_empty()
+                            && !active.preceding_responses.is_empty()
+                        {
+                            active.waiting_background_since = Some(Instant::now());
+                            active.waiting_background_diagnosed = false;
+                        }
                         active.text_updates = 0;
                         active.stop_reason = None;
                     } else {
@@ -2385,6 +2626,25 @@ fn spawn_reader(
             .is_some_and(|active| !active.terminal_sent)
             && let Some(active) = state.active.take()
         {
+            if !active.preceding_responses.is_empty() && active.background_tasks.pending() {
+                let retained_bytes: usize =
+                    active.preceding_responses.iter().map(String::len).sum();
+                record_or_terminal(
+                    &journal,
+                    &events,
+                    "diagnostic",
+                    Some(&active.message_id),
+                    json!({
+                        "code": "background_tasks_unfinished_at_terminal",
+                        "live_count": active.background_tasks.live.len(),
+                        "unconfirmed": active.background_tasks.unconfirmed,
+                        "task_ids": active.background_tasks.sample_ids(),
+                        "retained_responses_count": active.preceding_responses.len(),
+                        "retained_bytes": retained_bytes,
+                        "message": "stdout Claude fermé alors que des tâches de fond fournisseur restaient ouvertes après un résultat déjà produit. Le texte déjà rendu reste consultable dans le journal.",
+                    }),
+                );
+            }
             let _ = active.completion.send(ManagedTerminal::Failed {
                 detail: "stdout Claude fermé".to_string(),
             });

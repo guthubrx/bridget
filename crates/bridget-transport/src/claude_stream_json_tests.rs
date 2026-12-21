@@ -295,6 +295,102 @@ sys.stdin.readline()
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn spec337_claude_diagnostique_le_silence_de_tache_de_fond_bloquee_sans_fausse_completion() {
+    let root = std::env::temp_dir().join(format!(
+        "bridget-bg-stuck-{}-{}",
+        std::process::id(),
+        FIXTURE_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let script = r#"
+import json, sys, time
+def emit(value):
+    print(json.dumps(value), flush=True)
+sys.stdin.readline()
+emit({'type':'system','subtype':'task_started','task_id':'bwixr14ma','task_type':'local_bash','is_backgrounded':True})
+emit({'type':'result','is_error':False,'terminal_reason':'completed','result':'rapport complet deja termine'})
+time.sleep(10)
+"#;
+    let mut configured = options();
+    configured.command = "python3".into();
+    configured.args = vec!["-u".into(), "-c".into(), script.into()];
+    configured.notify_timeout_secs = 1;
+    let policy = BackgroundWaitPolicy {
+        diagnostic_after: Duration::from_millis(80),
+        poll_interval: Duration::from_millis(20),
+    };
+    let mut transport =
+        ClaudeStreamJsonTransport::spawn_with_background_policy(configured, policy).unwrap();
+    transport
+        .activate_journal(&root, "bg-stuck-337", None)
+        .unwrap();
+    transport.deliver(&message("stuck-bg-mission")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut events = Vec::new();
+    loop {
+        events.extend(transport.drain_events());
+        if events.iter().any(|e| {
+            matches!(
+                e.kind,
+                ManagedEventKind::TurnFinished { .. } | ManagedEventKind::DeliveryRejected { .. }
+            )
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "échéance attendue");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Contrat spec174 préservé : une tâche de fond non close reste un échec à l'échéance.
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        ManagedEventKind::DeliveryRejected { reason, .. } if reason == "échéance du tour dépassée"
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, ManagedEventKind::TurnFinished { .. })),
+        "ne doit pas promouvoir un résultat retenu en Completed à l'aveugle"
+    );
+    transport.stop();
+    let path = fs::read_dir(root.join("bg-stuck-337"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let records = crate::journal::valid_events(&path);
+    // Le texte déjà rendu est conservé dans le journal (update).
+    assert!(
+        records
+            .iter()
+            .any(|r| r["event"] == "update"
+                && r["payload"]["content"] == "rapport complet deja termine"),
+        "texte déjà rendu attendu dans le journal"
+    );
+    // Diagnostic de silence émis avec le task_id exact avant l'échéance.
+    let silent_diag = records
+        .iter()
+        .find(|r| {
+            r["event"] == "diagnostic" && r["payload"]["code"] == "waiting_background_tasks_silent"
+        })
+        .expect("diagnostic waiting_background_tasks_silent attendu");
+    assert_eq!(silent_diag["payload"]["live_count"], 1);
+    assert_eq!(silent_diag["payload"]["task_ids"], json!(["bwixr14ma"]));
+    assert_eq!(silent_diag["payload"]["retained_responses_count"], 1);
+    // Diagnostic terminal émis à l'échéance avec les mêmes références.
+    let terminal_diag = records
+        .iter()
+        .find(|r| {
+            r["event"] == "diagnostic"
+                && r["payload"]["code"] == "background_tasks_unfinished_at_terminal"
+        })
+        .expect("diagnostic background_tasks_unfinished_at_terminal attendu");
+    assert_eq!(terminal_diag["payload"]["task_ids"], json!(["bwixr14ma"]));
+    assert_eq!(terminal_diag["payload"]["retained_responses_count"], 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn options() -> ClaudeStreamJsonOptions {
     ClaudeStreamJsonOptions {
             command: "sh".to_string(),
