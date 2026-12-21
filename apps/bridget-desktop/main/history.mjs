@@ -130,8 +130,10 @@ export class History {
     const args=[id]
     let filter=humans?" AND m.role='user'":''
     if(q.length>=3){
-      filter+=' AND m.id IN (SELECT rowid FROM search WHERE thread=? AND search MATCH ?)'
-      args.push(id,'"'+q.replaceAll('"','""')+'"')
+      // Le fil est déjà imposé par m.thread. Le moteur de recherche ne doit
+      // pas relire le corps de chaque occurrence des autres conversations.
+      filter+=' AND m.id IN (SELECT rowid FROM search WHERE search MATCH ?)'
+      args.push('"'+q.replaceAll('"','""')+'"')
     }
     const start=offsetOf(offset)
     const rows=this.s.all(`SELECT m.id,m.role,m.time,substr(m.body,max(1,instr(fold(m.body),fold(?))-45),180) AS snippet

@@ -62,22 +62,51 @@ function hit(f){
     icon(f.archived?'Archive':f.favorite?'Star':'MessageSquareText')+'<span class="grow"><strong>'+esc(f.title)+'</strong><small>'+
     esc([f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
 }
-let searchEpoch=0,shownQuery='',shownOffset=0
-async function paintSearch(query,offset=query===shownQuery?shownOffset:0){
-  const epoch=++searchEpoch
-  const page=await api.list({query,archived:null,offset})
-  if(epoch!==searchEpoch||$('#find').value.trim()!==query)return
-  const matches=s.agents.filter(a=>fold(a.name+' '+a.mandate+' '+path(group(a.groupId))+' '+project(a.project).name).includes(fold(query)))
-  const hasAgents=matches.length&&!offset
-  const content=page.rows.length?'<div class="menuTitle">Conversations</div>'+page.rows.map(hit).join(''):
-    offset?note('Les résultats ont changé. Revenez à la page précédente.'):hasAgents?'':note('Aucun agent ou message trouvé.')
-  const panel=nav()
-  const top=query===shownQuery&&offset===shownOffset?panel.scrollTop:0
-  shownQuery=query
-  shownOffset=offset
-  panel.innerHTML=(hasAgents?'<div class="menuTitle">Agents</div>'+matches.map(a=>person(a,true)).join(''):'')+
-    content+pages('searchPage',page)+button('clear','X','Effacer','Revenir aux projets sans changer de fil.','navTool fill')
-  panel.scrollTop=top
+let searchTask,shownQuery='',shownOffset=0
+const firstHit=()=>$('.person[data-act=agent],.hit[data-act=open]',nav())
+function cancelSearch(){
+  clearTimeout(searchTask?.timer)
+  searchTask=null
+}
+function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
+  if(searchTask?.query===query&&searchTask.offset===offset)return
+  cancelSearch()
+  const field=$('#find'),panel=nav()
+  const task=searchTask={query,offset}
+  const current=()=>searchTask===task&&field.value.trim()===query
+  const changed=query!==shownQuery||offset!==shownOffset
+  // Ne laisser aucun résultat de la saisie précédente sous le pointeur.
+  if(changed){
+    shownQuery=query
+    shownOffset=offset
+    panel.innerHTML=waiting('Recherche…')
+    panel.scrollTop=0
+  }
+  task.run=async()=>{
+    if(task.started||!current())return
+    task.started=true
+    clearTimeout(task.timer)
+    try{
+      const q=fold(query)
+      const matches=offset?[]:s.agents.filter(a=>fold(a.name+' '+a.mandate+' '+path(group(a.groupId))+' '+project(a.project).name).includes(q))
+      const people=matches.length?'<div class="menuTitle">Agents</div>'+matches.map(a=>person(a,true)).join(''):''
+      if(changed&&people)panel.innerHTML=people+waiting('Recherche dans les conversations…')
+      const page=await api.list({query,archived:null,offset})
+      if(!current())return
+      const content=page.rows.length?'<div class="menuTitle">Conversations</div>'+page.rows.map(hit).join(''):
+        offset?note('Les résultats ont changé. Revenez à la page précédente.'):people?'':note('Aucun agent ou message trouvé.')
+      const top=panel.scrollTop
+      panel.innerHTML=people+content+pages('searchPage',page)+button('clear','X','Effacer','Revenir aux projets sans changer de fil.','navTool fill')
+      panel.scrollTop=top
+      if(task.open&&document.activeElement===field)firstHit()?.click()
+    }catch(error){
+      if(current())panel.innerHTML=errorHtml(error)
+    }finally{
+      if(searchTask===task)searchTask=null
+    }
+  }
+  if(defer)task.timer=setTimeout(task.run,180)
+  else return task.run()
 }
 function pages(action,{previous,next}){
   if(previous===null&&next===null)return ''
@@ -87,9 +116,9 @@ function pages(action,{previous,next}){
 export function navigation(){
   const q=$('#find').value.trim()
   const fav=s.agents.filter(a=>a.favorite)
-  if(q)paintSearch(q).catch(fail)
+  if(q)paintSearch(q)
   else{
-    searchEpoch++
+    cancelSearch()
     const scroll=shownQuery?0:nav().scrollTop
     shownQuery=''
     shownOffset=0
@@ -203,7 +232,7 @@ function groupForm(p,parent,g){
       await go('refresh')
     })
 }
-async function reveal(p,id){
+export async function reveal(p,id){
   if(remote()){
     s.view.expanded??={}
     s.view.expanded[p.id]=true
@@ -469,9 +498,23 @@ export function startNavigation(){
     e.preventDefault()
     doAction('context',row.dataset.context,row,e)
   })
-  $('#find').oninput=navigation
+  $('#find').oninput=e=>{
+    const query=e.target.value.trim()
+    if(query)paintSearch(query,undefined,true)
+    else navigation()
+  }
+  $('#find').onblur=()=>{if(searchTask)searchTask.open=false}
   $('#find').onkeydown=e=>{
+    if(e.isComposing)return
     if(e.key==='Escape'){e.preventDefault();doAction('clear')}
-    if(e.key==='Enter')$('button:not(.ctx)',nav())?.click()
+    if(e.key==='Enter'&&!e.repeat&&e.target.value.trim()){
+      e.preventDefault()
+      const hit=firstHit()
+      if(hit)hit.click()
+      else if(searchTask){
+        searchTask.open=true
+        searchTask.run()
+      }
+    }
   }
 }

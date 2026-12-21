@@ -1,7 +1,7 @@
-import { $,api,state as s,project,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done } from './ui.mjs'
+import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done } from './ui.mjs'
 import { initialize,browser,current,stations,changeStation,firstThread,setReadOnly } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
-import { navigation,header,homeScreen,startNavigation } from './navigation.mjs'
+import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
 import { mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
 import { startPicker } from './picker.mjs'
 import { startConversation,renderConversation,chunk,stopVoice } from './conversation.mjs'
@@ -73,6 +73,11 @@ async function selectView({id,index,home}){
   const f=id?await api.thread({id}):null
   if(ticket!==viewEpoch)return
   const next=project(f?.project||home)
+  // Un passage retrouvé dans les messages peut appartenir à un agent caché
+  // dans plusieurs groupes repliés. Ouvrir seulement son chemin.
+  const found=f&&$('#find').value.trim()&&agent(f.agent)
+  if(found&&next)await reveal(next,found.groupId)
+  if(ticket!==viewEpoch)return
   if(s.p?.id!==next?.id)await changeProject(next)
   if(ticket!==viewEpoch)return
   if(s.f?.id!==f?.id){
@@ -102,6 +107,11 @@ async function selectView({id,index,home}){
   }else homeScreen()
   await refresh()
   if(ticket!==viewEpoch)return
+  if(f&&!$('#find').value){
+    const list=$('.as-nav-stack'),row=$('[aria-current="true"]',list)?.getBoundingClientRect()
+    const area=list.getBoundingClientRect()
+    if(row&&(row.top<area.top||row.bottom>area.bottom))list.scrollTop+=row.top-area.top-(area.height-row.height)/2
+  }
   if(s.panel&&['kairn','files','receipts','alerts'].includes(s.panel.type))renderPanel().catch(fail)
   await saveView()
   $('#msg')?.focus()

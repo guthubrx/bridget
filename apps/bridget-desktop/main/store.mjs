@@ -254,7 +254,11 @@ export class Store {
       sql+=' AND (instr(fold(t.title),fold(?)) OR t.agent IN (SELECT id FROM agents WHERE instr(fold(name),fold(?)))'
       args.push(q,q)
       if(q.length>=3){
-        sql+=' OR t.id IN (SELECT thread FROM search WHERE search MATCH ?)'
+        // La colonne thread du moteur de recherche n’est pas indexée. Demander
+        // uniquement les identifiants, puis s’arrêter à la première occurrence
+        // dans chaque fil. Le + unaire évite que SQLite essaie chaque paire
+        // (fil, résultat) au lieu de parcourir les seuls index des messages.
+        sql+=' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread=t.id AND +m.id IN (SELECT rowid FROM search WHERE search MATCH ?))'
         args.push('"'+q.replaceAll('"','""')+'"')
       }
       sql+=')'

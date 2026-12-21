@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { mkdirSync,writeFileSync,rmSync } from 'node:fs'
 import { windowTest,profile,dir } from './window.mjs'
 import { stations } from './stations.mjs'
-import { attachSample,visibleHistory,visibleUpdate } from './archive-sample.mjs'
+import { attachSample,visibleHistory,visibleUpdate,visibleSearch } from './archive-sample.mjs'
 import { configuration } from '../main/connection.mjs'
 
 const output=process.env.DESKTOP_EVIDENCE
@@ -137,6 +137,7 @@ try{
     assert.equal(a.store.one("SELECT count(*) AS n FROM messages WHERE body='Question posée pendant la pause.'").n,1)
     await visibleUpdate(ui,a,source)
     await visibleHistory(ui,a,source,()=>shot('08-historique'))
+    await visibleSearch(ui,a,result=>shot(result?'10-resultat':'09-recherche'))
   }finally{await a.call('syncControl',{action:'pause'});source.db.close()}
   await close()
   console.log('Fenêtre, service, préparation, annulation, aller-retour, brouillon et association vérifiés sans envoi.')

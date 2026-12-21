@@ -74,6 +74,70 @@ export async function visibleHistory(ui,post,sample,capture){
   assert.equal(await ui.locator('.feed .emptyHome').count(),0)
 }
 
+// Un résultat de la requête précédente est déjà à l’écran. La frappe suivante
+// et Entrée précèdent la réponse du service, comme sur une liaison distante.
+export async function visibleSearch(ui,post,capture){
+  const field=ui.locator('#find')
+  const group=ui.locator('.as-nav-stack [data-act="foldGroup"][aria-expanded="true"]').filter({hasText:'Études'}).first()
+  await group.click()
+  await ui.locator('.as-nav-stack [data-act="foldGroup"][aria-expanded="false"]').filter({hasText:'Études'}).first().waitFor()
+  await field.fill('Contrôle des plans')
+  await ui.locator('.as-nav-stack .hit').first().waitFor()
+  const query='Message publié pendant'
+  const {commands}=post.station.service
+  const list=commands.list,requests=[]
+  const gate=Promise.withResolvers()
+  const sent=Promise.withResolvers()
+  const timeout=setTimeout(()=>sent.reject(Error('La demande de recherche manque.')),7000)
+  const state=()=>post.store.one('SELECT (SELECT count(*) FROM jobs) missions,(SELECT count(*) FROM threads) fils')
+  const before=state()
+  commands.list=async params=>{
+    if(params?.query){
+      requests.push(params.query)
+      if(params.query===query)sent.resolve()
+      await gate.promise
+    }
+    return list(params)
+  }
+  try{
+    await field.evaluate((input,term)=>{
+      input.focus()
+      input.value=''
+      for(const char of term){
+        input.value+=char
+        input.dispatchEvent(new Event('input',{bubbles:true}))
+      }
+      input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))
+    },query)
+    await sent.promise
+    await capture(false)
+    assert.equal(await field.inputValue(),query)
+    assert.equal(await ui.locator('.as-nav-stack .hit').count(),0)
+  }finally{
+    gate.resolve()
+    clearTimeout(timeout)
+    commands.list=list
+  }
+  await ui.getByText('Message publié pendant la consultation.',{exact:true}).first().waitFor()
+  assert.equal(await field.inputValue(),'')
+  assert.deepEqual(requests,[query])
+  assert.deepEqual(state(),before)
+  await ui.locator('.as-nav-stack [data-act="foldProject"]').first().waitFor()
+  const selected=ui.locator('.as-nav-stack [aria-current="true"]').first()
+  await selected.waitFor()
+  assert.ok(await selected.evaluate(el=>{
+    const stack=el.closest('.as-nav-stack').getBoundingClientRect()
+    const box=el.getBoundingClientRect()
+    return box.top>=stack.top-1&&box.bottom<=stack.bottom+1
+  }),'L’agent retrouvé doit être visible après le dépliage.')
+  await capture(true)
+  // Changer d’avis pendant la recherche ne doit jamais rouvrir le fil précédent.
+  await field.fill('Contrôle des plans')
+  await field.press('Escape')
+  assert.equal(await field.inputValue(),'')
+  assert.equal(await ui.getByText('Message publié pendant la consultation.',{exact:true}).count(),1)
+}
+
 export function archiveSample(dir){
   const source=join(dir,'statev2.sqlite')
   const db=new DatabaseSync(source)

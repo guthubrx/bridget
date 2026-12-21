@@ -79,6 +79,29 @@ test('recherche paginée dans les archives et dans les messages',t=>{
   assert.deepEqual(s.list({query:"' OR 1 = 1"}).rows,[])
 })
 
+test('une expression très fréquente ne mélange ni les fils ni les projets',t=>{
+  const {s,p,f,agent}=setup(t)
+  const old=s.newThread(agent.id,'Ancien dossier')
+  const other=s.project('/ailleurs')
+  const person=s.agent(other.id,{name:'Voirie',kind:'auto'})
+  const external=s.newThread(person.id)
+  s.transaction(()=>{
+    for(let i=0;i<180;i++)s.message(external.id,'user','Rapport commun '+i)
+    s.message(f.id,'assistant','Rapport commun local')
+    s.message(f.id,'user','Rapport commun demandé')
+    s.message(old.id,'assistant','Rapport commun conservé')
+    s.editThread(old.id,{archived:true})
+  })
+  const query='commun'
+  assert.deepEqual(s.list({query,project:p.id}).rows.map(row=>row.id),[f.id])
+  assert.deepEqual(s.list({query,project:p.id,archived:true}).rows.map(row=>row.id),[old.id])
+  assert.equal(s.list({query,archived:null}).rows.length,3)
+  assert.equal(s.history.find({id:f.id,query}).rows.length,2)
+  assert.deepEqual(s.history.find({id:f.id,query,humans:true}).rows.map(row=>row.snippet),['Rapport commun demandé'])
+  assert.deepEqual(s.history.find({id:f.id,query:'commun conservé'}).rows,[])
+  assert.equal(s.history.find({id:external.id,query,offset:175}).rows.length,5)
+})
+
 test('une dernière page pleine clôt la recherche et conserve le retour aux résultats',t=>{
   const {s,agent}=setup(t)
   s.transaction(()=>{
