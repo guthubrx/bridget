@@ -145,7 +145,8 @@ fn execute(args: &[String]) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({"valid":true}))
         }
         ["policy", "--json"] => Ok(serde_json::json!({"version":1,"required_reads":FORMATS,
-            "scope":"all_formats_this_controller_can_persist","inventory_scanned":false})),
+            "scope":"all_formats_this_controller_can_persist","inventory_scanned":false,
+            "operator_recovery":cfg!(feature = "operator-recovery")})),
         _ => Err("storage_compatibility_arguments_invalid".into()),
     }
 }
@@ -372,6 +373,10 @@ mod tests {
         );
         let value = execute(&["policy".into(), "--json".into()]).unwrap();
         assert_eq!(value["inventory_scanned"], false);
+        assert_eq!(
+            value["operator_recovery"],
+            cfg!(feature = "operator-recovery")
+        );
         for retained in [
             WORKTREE,
             COMMIT_VIEW,

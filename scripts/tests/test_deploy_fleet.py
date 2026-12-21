@@ -298,6 +298,118 @@ echo """))
             calls = (home / "calls").read_text()
             self.assertIn("restart bridget-core.service", calls)
 
+    def test_return_never_restores_an_incompatible_coordinator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            bindir = home / ".local/bin"
+            bindir.mkdir(parents=True)
+            link = bindir / "bridget"
+            old, new, recovery = (home / path for path in ("old", "new", "recovery"))
+            old.write_text("""#!/bin/sh
+case "$2" in
+  prepare) echo '{"code":"update_missions_active_or_unconfirmed","status":"refused"}'; exit 1 ;;
+  prepare-protected) echo reservation >> "$HOME/calls"; echo '{"status":"ok","expires_at":4102444800}' ;;
+  report) echo '{"reads":["original"]}' ;;
+  *) echo '{"status":"ok"}' ;;
+esac
+""")
+            new.write_text("""#!/bin/sh
+case "$2" in
+  validate-report) cat >/dev/null; [ -z "$INVALID" ] || exit 1; echo '{"valid":true}' ;;
+  status) exit 1 ;;
+  *) echo '{"status":"ok"}' ;;
+esac
+""")
+            recovery.write_text("""#!/bin/sh
+case "$2" in
+  policy) echo '{"operator_recovery":true}' ;;
+  report) echo '{"reads":["delegation.operator_grant.v1"]}' ;;
+  status) echo 'verified' >> "$HOME/calls" ;;
+  *) echo '{"status":"ok"}' ;;
+esac
+""")
+            systemctl = bindir / "systemctl"
+            systemctl.write_text("""#!/bin/sh
+case "$2" in
+  is-active) echo active ;;
+  show) if [ "$4" = MainPID ]; then echo 123; else
+          echo "KillMode=process"; echo "SendSIGKILL=no"
+        fi ;;
+  restart) readlink "$HOME/.local/bin/bridget" >> "$HOME/calls" ;;
+esac
+""")
+            for program in (old, new, recovery, systemctl):
+                program.chmod(0o700)
+            proc = home / "proc/123"
+            proc.mkdir(parents=True)
+            (proc / "exe").symlink_to(link)
+            link.symlink_to(old)
+            state = home / ".cache/bridget-core/update-host-state.json"
+            state.parent.mkdir(parents=True)
+            previous = {"rollback": str(old), "counter": 9}
+            state.write_text(json.dumps(previous))
+            calls = home / "calls"
+            env = dict(os.environ, HOME=tmp, PATH=str(bindir) + ":" + os.environ["PATH"])
+
+            def attempt(extra=None, digest=None, fallback=recovery):
+                script = deploy_fleet.build_activation_script(
+                    os_name="Linux", remote_bin=str(new), previous_bin=str(old),
+                    services=["bridget-core.service"], rollback_target=str(fallback) if fallback else None,
+                    preserve_existing_rollback=False, is_master=True,
+                    allow_active_restart=True, drain_timeout_secs=0,
+                    expected_bin_sha=deploy_fleet.sha256_file(new),
+                    recovery_sha=digest or (deploy_fleet.sha256_file(fallback) if fallback else None),
+                ).replace('/proc/{pid}/exe', str(home) + '/proc/{pid}/exe')
+                return subprocess.run(["sh"], input=script, text=True, capture_output=True,
+                                      env={**env, **(extra or {})})
+
+            for error in ({"extra": {"INVALID": "1"}}, {"digest": "1" * 64}):
+                failure = attempt(**error)
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertEqual(link.resolve(), old)
+                self.assertFalse(calls.exists())
+                self.assertEqual(json.loads(state.read_bytes()), previous)
+            self.assertNotEqual(attempt(digest="0" * 64, fallback=old).returncode, 0)
+            recovery.chmod(0o722)
+            self.assertNotEqual(attempt().returncode, 0)
+            self.assertFalse(calls.exists())
+            recovery.chmod(0o700)
+            state.write_text("{")
+            self.assertNotEqual(attempt().returncode, 0)
+            self.assertEqual(state.read_text(), "{")
+            self.assertEqual(calls.read_text().splitlines(), ["reservation"])
+            calls.unlink()
+            state.write_text(json.dumps(previous))
+            result = attempt()
+            self.assertEqual(result.returncode, 21, result.stderr)
+            self.assertIn("ROLLBACK_PERFORMED:", result.stderr)
+            self.assertEqual(link.resolve(), recovery)
+            self.assertIn("GATE:protected_active_restart", result.stdout)
+            self.assertEqual(calls.read_text().splitlines(), ["reservation", str(new), str(recovery), "verified"])
+            self.assertEqual(json.loads(state.read_bytes()), {"counter": 9, "rollback": None})
+            self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+
+            # À vide sans lecteur qualifié, l'échec laisse le candidat en place.
+            link.unlink()
+            link.symlink_to(old)
+            calls.unlink()
+            old.write_text("#!/bin/sh\necho '{\"status\":\"ok\"}'\n")
+            result = attempt(fallback=None)
+            self.assertEqual(result.returncode, 21, result.stderr)
+            self.assertIn("Aucun retour automatique tenté", result.stderr)
+            self.assertEqual(calls.read_text().splitlines(), [str(new)])
+            self.assertEqual(link.resolve(), new)
+
+    def test_only_master_receives_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recovery = Path(tmp) / "alternate"
+            recovery.write_bytes(b"recovery")
+            rc, _, calls = self.run_inventory(
+                {"cartae":"Linux", "ksstore":"Linux"}, "--master-recovery-bin", str(recovery))
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls["cartae"]["recovery_bin"], recovery)
+            self.assertIsNone(calls["ksstore"].get("recovery_bin"))
+
     def test_activation_script_darwin_app_bundle_swaps_and_verifies(self):
         script = deploy_fleet.build_activation_script(
             os_name="Darwin",
