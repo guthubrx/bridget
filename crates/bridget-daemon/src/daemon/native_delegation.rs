@@ -22512,6 +22512,24 @@ pub(super) fn result_suppresses_reminders(st: &DaemonState, mission: &str) -> bo
             }))
 }
 
+/// Supprime les rappels (paliers 1 et 2, y compris différés) pendant le transit
+/// d'un résultat distant déjà produit par le wrapper : l'exécution courante a
+/// atteint `completed`, le blob est publié sur le worker et attend le relais
+/// `FinalResult`. Le palier 3 (`Timeout`) reste actif.
+pub(super) fn execution_completed_awaiting_result(st: &DaemonState, mission: &str) -> bool {
+    let Ok(Some(task)) = st.delegation_store.for_mission(mission) else {
+        return false;
+    };
+    if task.remote_placement.is_none() || task.result.is_some() {
+        return false;
+    }
+    st.execution_store
+        .latest_in_chain(&format!("execution-{}", task.mission))
+        .ok()
+        .flatten()
+        .is_some_and(|snapshot| snapshot.state == "completed")
+}
+
 /// Purge les arbres de tâches soldés, sous le verrou du daemon (R2, R6, R10).
 /// Le contrôle de vivacité est refait ici, au moment de la suppression : un
 /// sous-agent connecté, en cours de lancement ou désiré `Running` conserve son

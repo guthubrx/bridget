@@ -8816,14 +8816,6 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                     warn!("terminal fournisseur ignoré: message hors exécution active");
                     continue;
                 }
-                if automatic_reply {
-                    send_wrapper_message(
-                        writer,
-                        WrapperToDaemon::TurnState {
-                            in_progress: current_turn_in_progress.unwrap_or(false),
-                        },
-                    );
-                }
 
                 if message.reply && message.origin != Some(bridget_core::MessageOrigin::System) {
                     match &terminal {
@@ -8917,6 +8909,18 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                 if let Some(rejection) = rejection {
                     send_wrapper_message(writer, rejection);
                 }
+                // Toujours annoncer la fin de tour après la transition
+                // d'exécution et le dépôt de réponse/refus : évite une fenêtre
+                // où le démon déclenche un rappel différé avant de recevoir le
+                // résultat ou l'état terminal sur la même connexion ordonnée.
+                if automatic_reply {
+                    send_wrapper_message(
+                        writer,
+                        WrapperToDaemon::TurnState {
+                            in_progress: current_turn_in_progress.unwrap_or(false),
+                        },
+                    );
+                }
                 idempotent_deliveries.finish_ordinary(&message_id);
             }
             ManagedEventKind::DeliveryRejected { message_id, reason } => {
@@ -8943,12 +8947,6 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                     warn!("refus fournisseur ignoré: message hors exécution active");
                     continue;
                 }
-                send_wrapper_message(
-                    writer,
-                    WrapperToDaemon::TurnState {
-                        in_progress: current_turn_in_progress.unwrap_or(false),
-                    },
-                );
                 let rejection =
                     bound_delivery_rejection(bindings, message_id.clone(), reason.clone());
                 let execution_reason = if reason.ends_with("pleine") {
@@ -8981,6 +8979,12 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                     send_wrapper_message(writer, report);
                 }
                 send_wrapper_message(writer, rejection);
+                send_wrapper_message(
+                    writer,
+                    WrapperToDaemon::TurnState {
+                        in_progress: current_turn_in_progress.unwrap_or(false),
+                    },
+                );
                 idempotent_deliveries.finish_ordinary(&message_id);
             }
             ManagedEventKind::JournalFailed { detail } => {

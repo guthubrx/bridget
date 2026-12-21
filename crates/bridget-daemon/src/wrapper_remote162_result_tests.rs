@@ -467,3 +467,97 @@ fn remote162_wrapper_contexte_et_generation_etrangers_refuses() {
         .is_err()
     );
 }
+
+#[test]
+fn spec336_turn_finished_emits_execution_and_reply_before_turn_state_false() {
+    let fixture = Fixture::new();
+    let state = fixture.root.join("receipts");
+    // 1) Mission distante : ExecutionStateChanged(completed) doit précéder TurnState(false).
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let writer = Arc::new(Mutex::new(Some(BufWriter::new(stream))));
+    let mut tracker = IdempotentDeliveryTracker::open_at(&state, "instance162").unwrap();
+    tracker.requires_binding = true;
+    tracker.modern_reply_core = true;
+    let mut bindings = HashMap::from([("mission162".into(), fixture.binding())]);
+    let event = ManagedEvent::internal(
+        bridget_transport::ManagedEventSource::ClaudeStreamJson,
+        vec![],
+        ManagedEventKind::TurnFinished {
+            message: fixture.message(),
+            response: "résultat distant complet".into(),
+            terminal: ManagedTerminal::Completed,
+        },
+    );
+    assert!(!forward_managed_events(
+        &writer,
+        "child",
+        vec![event],
+        &mut tracker,
+        &mut bindings
+    ));
+    drop(writer);
+    let remote_frames: Vec<_> = BufReader::new(peer)
+        .lines()
+        .map(|line| decode(&line.unwrap()).unwrap())
+        .collect();
+    let exec_pos = remote_frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                WrapperToDaemon::ExecutionStateChanged { transition }
+                    if transition.next_state == "completed"
+            )
+        })
+        .expect("ExecutionStateChanged(completed) attendu");
+    let turn_pos = remote_frames
+        .iter()
+        .position(|f| matches!(f, WrapperToDaemon::TurnState { in_progress: false }))
+        .expect("TurnState(false) attendu");
+    assert!(
+        exec_pos < turn_pos,
+        "ExecutionStateChanged(completed) doit arriver avant TurnState(false) : {remote_frames:?}"
+    );
+
+    // 2) Réponse locale : Send(reply) doit précéder TurnState(false).
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let writer = Arc::new(Mutex::new(Some(BufWriter::new(stream))));
+    let mut direct = fixture.message();
+    direct.id = "direct336-local".into();
+    direct.intent = None;
+    tracker.admit_ordinary(&direct);
+    let mut local_bindings = HashMap::new();
+    let local_event = ManagedEvent::internal(
+        bridget_transport::ManagedEventSource::ClaudeStreamJson,
+        vec![],
+        ManagedEventKind::TurnFinished {
+            message: direct,
+            response: "résultat local complet".into(),
+            terminal: ManagedTerminal::Completed,
+        },
+    );
+    assert!(!forward_managed_events(
+        &writer,
+        "child",
+        vec![local_event],
+        &mut tracker,
+        &mut local_bindings
+    ));
+    drop(writer);
+    let local_frames: Vec<_> = BufReader::new(peer)
+        .lines()
+        .map(|line| decode(&line.unwrap()).unwrap())
+        .collect();
+    let send_pos = local_frames
+        .iter()
+        .position(|f| matches!(f, WrapperToDaemon::Send(_)))
+        .expect("Send(reply) attendu");
+    let turn_pos = local_frames
+        .iter()
+        .position(|f| matches!(f, WrapperToDaemon::TurnState { in_progress: false }))
+        .expect("TurnState(false) attendu");
+    assert!(
+        send_pos < turn_pos,
+        "Send(reply) doit arriver avant TurnState(false) : {local_frames:?}"
+    );
+}

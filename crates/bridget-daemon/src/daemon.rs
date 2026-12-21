@@ -10248,6 +10248,14 @@ fn collect_reminder_actions(state: &mut DaemonState, now: Instant) -> Vec<Remind
         .filter(|pending| native_delegation::result_suppresses_reminders(state, &pending.msg_id))
         .map(|pending| pending.msg_id.clone())
         .collect();
+    let completed_awaiting_remote_result: HashSet<String> = state
+        .pending_replies
+        .iter()
+        .filter(|pending| {
+            native_delegation::execution_completed_awaiting_result(state, &pending.msg_id)
+        })
+        .map(|pending| pending.msg_id.clone())
+        .collect();
     for pending in state.pending_replies.iter_mut() {
         // Un résultat distant accepté est déjà canonique, même si la clôture
         // SQL du guichet a échoué. Le tick natif réessaie cette clôture ; entre
@@ -10301,6 +10309,12 @@ fn collect_reminder_actions(state: &mut DaemonState, now: Instant) -> Vec<Remind
         // au CLI deviendrait ici un nouveau travail fournisseur indépendant,
         // capable de démarrer après l'expiration de la demande originale.
         if t3_connections.contains(&pending.target_conn) {
+            continue;
+        }
+        // Le wrapper distant a déjà terminé son tour et publié son résultat
+        // dans le slot worker : éviter de réveiller un tour fini par un rappel
+        // différé pendant le relais. Le palier 3 (timeout) ci-dessus reste actif.
+        if completed_awaiting_remote_result.contains(&pending.msg_id) {
             continue;
         }
         if !should_remind(undisturbed.contains(&pending.to), pending.escalation_level) {

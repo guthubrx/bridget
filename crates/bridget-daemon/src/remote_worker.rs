@@ -1593,7 +1593,7 @@ impl WorkerStore {
     fn pending_results_with_next_retry(
         &self,
         now: i64,
-    ) -> Result<(Vec<RemoteResultEnvelope>, Option<i64>), WorkerStoreError> {
+    ) -> Result<(Vec<RemoteResultEnvelope>, Option<i64>, Vec<PathBuf>), WorkerStoreError> {
         let _guard = self
             .transition
             .lock()
@@ -1605,6 +1605,7 @@ impl WorkerStore {
         let slots = self.slot_receipts_with_commands(Some(&known_commands))?;
         let mut results = Vec::new();
         let mut next_retry: Option<i64> = None;
+        let mut open_blob_paths = Vec::new();
         for slot in slots {
             if let Some(record) = slot.disposition.as_ref() {
                 if record.disposition.is_final() {
@@ -1622,9 +1623,16 @@ impl WorkerStore {
             }
             if let Some(result) = self.read_blob(&slot)? {
                 results.push(result);
+            } else if slot.closed.is_none() && !slot.producer_terminal {
+                let blob_path = self
+                    .slot_dir(&slot.slot.identity)?
+                    .join("payload/blob.json");
+                if !blob_path.exists() {
+                    open_blob_paths.push(blob_path);
+                }
             }
         }
-        Ok((results, next_retry))
+        Ok((results, next_retry, open_blob_paths))
     }
 
     /// Attestation fournie par le runtime après observation terminale du
@@ -11697,7 +11705,13 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
             }
         });
         let mut last_relay = Instant::now() - Duration::from_secs(2);
-        let mut relay_idle_state: Option<(u64, Option<i64>)> = None;
+        struct RelayIdleState {
+            mutation_seq: u64,
+            next_retry: Option<i64>,
+            open_blob_paths: Vec<PathBuf>,
+            last_blob_probe: Instant,
+        }
+        let mut relay_idle_state: Option<RelayIdleState> = None;
         let mut observed: BTreeMap<String, (WorkerCommandPhase, bool)> = BTreeMap::new();
         let mut fatal = None;
         while !disconnected.load(Ordering::Acquire) {
@@ -11707,9 +11721,23 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
             }
             let relay_now = worker_now();
             let relay_seq = runtime.store.mutation_seq();
-            let relay_interval = match relay_idle_state {
-                Some((seq, retry_at))
-                    if seq == relay_seq && retry_at.is_none_or(|at| relay_now < at) =>
+            // Un wrapper séparé écrit payload/blob.json sans incrémenter
+            // mutation_seq en mémoire dans le worker. Un stat léger toutes les
+            // 250 ms sur les seuls slots ouverts détecte immédiatement la
+            // publication tout en gardant la veille 30 s au repos complet.
+            let mut blob_published = false;
+            if let Some(idle) = relay_idle_state.as_mut()
+                && !idle.open_blob_paths.is_empty()
+                && idle.last_blob_probe.elapsed() >= Duration::from_millis(250)
+            {
+                idle.last_blob_probe = Instant::now();
+                blob_published = idle.open_blob_paths.iter().any(|path| path.exists());
+            }
+            let relay_interval = match &relay_idle_state {
+                _ if blob_published => Duration::ZERO,
+                Some(idle)
+                    if idle.mutation_seq == relay_seq
+                        && idle.next_retry.is_none_or(|at| relay_now < at) =>
                 {
                     Duration::from_secs(30)
                 }
@@ -11718,9 +11746,11 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
             if last_relay.elapsed() >= relay_interval {
                 let mut sent_any = false;
                 let next_retry_after;
+                let open_blob_paths;
                 match runtime.store.pending_results_with_next_retry(relay_now) {
-                    Ok((results, retry_at)) => {
+                    Ok((results, retry_at, open_paths)) => {
                         next_retry_after = retry_at;
+                        open_blob_paths = open_paths;
                         for result in results {
                             sent_any = true;
                             let response = WorkerResponse {
@@ -11795,7 +11825,12 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
                     }
                 }
                 relay_idle_state = if !sent_any && !disconnected.load(Ordering::Acquire) {
-                    Some((runtime.store.mutation_seq(), next_retry_after))
+                    Some(RelayIdleState {
+                        mutation_seq: runtime.store.mutation_seq(),
+                        next_retry: next_retry_after,
+                        open_blob_paths,
+                        last_blob_probe: Instant::now(),
+                    })
                 } else {
                     None
                 };

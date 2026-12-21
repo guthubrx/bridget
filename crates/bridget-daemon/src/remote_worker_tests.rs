@@ -12718,14 +12718,56 @@ fn spec353_worker_idle_reconcile_and_mutation_seq_avoid_repeated_store_scans() {
     assert_eq!(runtime.idle_reconciled_seq, Some(seq2));
 
     // pending_results_with_next_retry reste vide et cohérent sans relecture redondante.
-    let (pending, retry_at) = runtime.store.pending_results_with_next_retry(200).unwrap();
+    let (pending, retry_at, open_paths) =
+        runtime.store.pending_results_with_next_retry(200).unwrap();
     assert!(pending.is_empty());
     assert_eq!(retry_at, None);
+    assert!(open_paths.is_empty());
 
     // collect sans expiration laisse mutation_seq stable et arme idle_collected_seq.
     let removed = runtime.store.collect(200).unwrap();
     assert_eq!(removed, 0);
     assert_eq!(runtime.store.mutation_seq(), seq2);
+}
+
+#[test]
+fn spec336_pending_results_tracks_open_blob_paths_until_published_or_closed() {
+    let fixture = Fixture::new();
+    let runtime = runtime_fixture(&fixture);
+    reserve(&runtime.store);
+    let reserved = slot(336);
+    let reservation = runtime.store.reserve_result_slot(&reserved, 101).unwrap();
+    let seq_before_publish = runtime.store.mutation_seq();
+
+    // Tant que le wrapper n'a pas encore publié payload/blob.json, le worker
+    // connaît le chemin ouvert pour détecter l'apparition sans attendre 30 s.
+    let (pending, retry_at, open_paths) =
+        runtime.store.pending_results_with_next_retry(102).unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(retry_at, None);
+    assert_eq!(open_paths, vec![reservation.blob_path.clone()]);
+    assert!(!reservation.blob_path.exists());
+
+    // Le wrapper (processus séparé) publie blob.json : mutation_seq ne bouge
+    // pas, mais open_paths[0].exists() devient immédiatement vrai.
+    let mut envelope = RemoteResultEnvelope {
+        worker: reservation.worker.clone(),
+        identity: reservation.slot.identity.clone(),
+        message_id: format!("worker-result-{}", reservation.slot_id),
+        body: "rapport final distant".into(),
+        digest: String::new(),
+    };
+    envelope.digest = envelope.canonical_digest().unwrap();
+    publish_result_blob(&reservation, &envelope).unwrap();
+    assert_eq!(runtime.store.mutation_seq(), seq_before_publish);
+    assert!(open_paths[0].exists());
+
+    // Le passage déclenché lit le résultat et n'ajoute plus le slot aux chemins ouverts.
+    let (pending, _, open_paths_after) =
+        runtime.store.pending_results_with_next_retry(103).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].body, "rapport final distant");
+    assert!(open_paths_after.is_empty());
 }
 
 #[test]
