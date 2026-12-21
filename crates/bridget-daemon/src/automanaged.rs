@@ -1081,6 +1081,35 @@ fn resolve_local_antigravity_home(
 }
 
 fn probe_local_agy_models(command: &str, antigravity_home: Option<&str>) -> Vec<DiscoveredModel> {
+    if let Some(dir) = antigravity_home {
+        let env: BTreeMap<String, String> = std::env::vars()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "GEMINI_API_KEY" | "GOOGLE_API_KEY" | "AGY_ADC_AUTH"
+                )
+            })
+            .collect();
+        let stopping = std::sync::atomic::AtomicBool::new(false);
+        return match crate::provider_catalogue::probe_antigravity_acp_models(
+            command,
+            dir,
+            &env,
+            std::time::Duration::from_secs(MODEL_PROBE_TIMEOUT_SECS),
+            &stopping,
+        ) {
+            crate::provider_catalogue::AntigravityAcpProbe::Models(models) => models
+                .into_iter()
+                .map(|m| DiscoveredModel {
+                    model: m.model,
+                    supported_efforts: m.supported_efforts,
+                    default_effort: m.default_effort,
+                })
+                .collect(),
+            crate::provider_catalogue::AntigravityAcpProbe::SignInRequired
+            | crate::provider_catalogue::AntigravityAcpProbe::Unavailable(_) => Vec::new(),
+        };
+    }
     let mut cmd = Command::new(command);
     cmd.arg("models")
         .env_remove("GEMINI_API_KEY")
@@ -1089,9 +1118,6 @@ fn probe_local_agy_models(command: &str, antigravity_home: Option<&str>) -> Vec<
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(dir) = antigravity_home {
-        cmd.env("ANTIGRAVITY_CLI_HOME", dir);
-    }
     let Ok(child) = cmd.spawn() else {
         return Vec::new();
     };
@@ -2399,7 +2425,28 @@ mod tests {
             let script_path = dir.join("fake-agy.sh");
             fs::write(
                 &script_path,
-                "#!/bin/sh\nif [ \"$ANTIGRAVITY_CLI_HOME\" = \"$1_unused\" ]; then exit 1; fi\nif [ -n \"$ANTIGRAVITY_CLI_HOME\" ]; then\n  printf 'gemini-helium-high\\tGemini Helium (High)\\n'\nelse\n  printf 'gemini-4-neon-high\\tGemini Neon (High)\\n'\nfi\n",
+                r#"#!/bin/sh
+if [ "$1" = "acp" ]; then
+  profile=""
+  app_dir=""
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --gemini-dir) profile="$2"; shift 2 ;;
+      --app-data-dir) app_dir="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  [ -n "$profile" ] && [ "$app_dir" = "antigravity-bridget" ] || exit 1
+  IFS= read -r _init
+  printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+  IFS= read -r _new
+  printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","models":{"availableModels":[{"modelId":"gemini-helium-high"}]}}}\n'
+  IFS= read -r _close || true
+else
+  printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+fi
+"#,
             )
             .unwrap();
             fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();

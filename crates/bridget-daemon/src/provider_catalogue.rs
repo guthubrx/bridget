@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 pub(crate) const MODEL_OPTIONS_LAUNCH_ENABLED: bool = true;
 
 const REFRESH: Duration = Duration::from_secs(120);
+const REFRESH_ISOLATED_ANTIGRAVITY: Duration = Duration::from_secs(900);
 const RETRY: Duration = Duration::from_secs(30);
 const MIN_REFRESH: Duration = Duration::from_secs(5);
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
@@ -411,8 +412,13 @@ impl CatalogueService {
                     continue;
                 }
                 let stamp = config_stamp(def, &resolved.digest, &source);
+                let refresh_period = if is_antigravity && def.antigravity_home.is_some() {
+                    REFRESH_ISOLATED_ANTIGRAVITY
+                } else {
+                    REFRESH
+                };
                 let due = entries.get(&connection.connection_id).is_none_or(|e| {
-                    e.checked.elapsed() >= if e.success { REFRESH } else { RETRY }
+                    e.checked.elapsed() >= if e.success { refresh_period } else { RETRY }
                         || (e.stamp != stamp || e.generation != generation)
                             && e.checked.elapsed() >= MIN_REFRESH
                 });
@@ -1116,6 +1122,200 @@ pub(crate) fn parse_antigravity_models(raw: &str) -> Vec<CatalogueModel> {
 
 /// Vérifie la session et les modèles annoncés par Google Antigravity (`agy models`,
 /// métadonnées uniquement, aucun tour de modèle, variables interdites nettoyées).
+pub(crate) enum AntigravityAcpProbe {
+    Models(Vec<CatalogueModel>),
+    SignInRequired,
+    Unavailable(CatalogueCause),
+}
+
+pub(crate) fn parse_antigravity_acp_session_response(
+    value: &Value,
+) -> Option<Result<Vec<CatalogueModel>, bool>> {
+    if value.get("id").and_then(Value::as_i64) != Some(2) {
+        return None;
+    }
+    if let Some(err) = value.get("error") {
+        let code = err.get("code").and_then(Value::as_i64);
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let sign_in = code == Some(-32000)
+            || msg.contains("authentication required")
+            || msg.contains("not authenticated")
+            || msg.contains("login");
+        return Some(Err(sign_in));
+    }
+    let available = value
+        .pointer("/result/models/availableModels")
+        .and_then(Value::as_array)?;
+    let mut seen = BTreeSet::new();
+    let mut models = Vec::new();
+    for entry in available {
+        let Some(id) = entry.get("modelId").and_then(Value::as_str) else {
+            continue;
+        };
+        let id = id.trim();
+        if !catalogue_token(id) || !seen.insert(id.to_owned()) {
+            continue;
+        }
+        models.push(CatalogueModel {
+            service_tiers_unavailable: false,
+            model: id.to_owned(),
+            supported_efforts: Vec::new(),
+            default_effort: None,
+            service_tiers: Vec::new(),
+            default_service_tier: None,
+        });
+    }
+    models.sort_by(|a, b| a.model.cmp(&b.model));
+    Some(Ok(models))
+}
+
+/// Sonde les modèles réellement exposés par un profil Antigravity isolé via
+/// `agy acp --gemini-dir <profile> --app-data-dir antigravity-bridget`
+/// (`initialize` + `session/new` -> `result.models.availableModels`), borné par
+/// `budget` avec arrêt propre du processus enfant.
+pub(crate) fn probe_antigravity_acp_models(
+    command: &str,
+    profile: &str,
+    env: &BTreeMap<String, String>,
+    budget: Duration,
+    stopping: &AtomicBool,
+) -> AntigravityAcpProbe {
+    let mut cmd = std::process::Command::new(command);
+    cmd.args([
+        "acp",
+        "--gemini-dir",
+        profile,
+        "--app-data-dir",
+        "antigravity-bridget",
+        "--dangerously-skip-permissions",
+    ])
+    .env_clear()
+    .envs(env)
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return AntigravityAcpProbe::Unavailable(CatalogueCause::ProgramUnavailable);
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return AntigravityAcpProbe::Unavailable(CatalogueCause::SourceUnavailable);
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return AntigravityAcpProbe::Unavailable(CatalogueCause::SourceUnavailable);
+    };
+    let (tx, rx) =
+        std::sync::mpsc::channel::<(Option<String>, Result<Vec<CatalogueModel>, bool>)>();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let mut bytes_read = 0usize;
+        while bytes_read < MAX_PAGE_BYTES {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes_read = bytes_read.saturating_add(n);
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if let Some(parsed) = parse_antigravity_acp_session_response(&value) {
+                        let session_id = value
+                            .pointer("/result/sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let _ = tx.send((session_id, parsed));
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": { "name": "bridget-catalogue", "version": "1" }
+        }
+    });
+    let new_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+            "cwd": std::env::temp_dir().to_string_lossy(),
+            "mcpServers": []
+        }
+    });
+    let write_ok = writeln!(stdin, "{init_req}")
+        .and_then(|_| writeln!(stdin, "{new_req}"))
+        .and_then(|_| stdin.flush())
+        .is_ok();
+    let deadline = Instant::now() + budget;
+    let outcome = if !write_ok {
+        AntigravityAcpProbe::Unavailable(CatalogueCause::SourceUnavailable)
+    } else {
+        loop {
+            if stopping.load(Ordering::Acquire) || Instant::now() >= deadline {
+                break AntigravityAcpProbe::Unavailable(CatalogueCause::TimedOut);
+            }
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            match rx.recv_timeout(wait) {
+                Ok((session_id, Ok(models))) => {
+                    if let Some(sid) = session_id {
+                        let close_req = json!({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "session/close",
+                            "params": { "sessionId": sid }
+                        });
+                        let _ = writeln!(stdin, "{close_req}");
+                        let _ = stdin.flush();
+                    }
+                    break if models.is_empty() {
+                        AntigravityAcpProbe::Unavailable(CatalogueCause::SourceUnavailable)
+                    } else {
+                        AntigravityAcpProbe::Models(models)
+                    };
+                }
+                Ok((_, Err(true))) => break AntigravityAcpProbe::SignInRequired,
+                Ok((_, Err(false))) => {
+                    break AntigravityAcpProbe::Unavailable(CatalogueCause::SourceUnavailable);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break AntigravityAcpProbe::Unavailable(CatalogueCause::SourceUnavailable);
+                }
+            }
+        }
+    };
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    outcome
+}
+
 fn probe_antigravity(
     def: &crate::registry::AgentDefinition,
     source: &crate::lifecycle::SourceEnvironment,
@@ -1128,8 +1328,9 @@ fn probe_antigravity(
         .map_err(|_| plain(CatalogueCause::SourceUnavailable))?;
     let mut cmd = std::process::Command::new(&def.command);
     if let Some(profile) = def.antigravity_home.as_deref() {
-        // Pour un profil isolé, `agy models` ne prend pas `--gemini-dir` : on
-        // vérifie la présence d'identifiants privés puis on ne sonde pas le compte principal.
+        // Pour un profil isolé, `agy models` ne prend pas `--gemini-dir`, mais
+        // `agy acp --gemini-dir <profile> --app-data-dir antigravity-bridget`
+        // retourne la liste exacte des modèles autorisés pour ce compte.
         let p = Path::new(profile);
         let has_creds = [
             "oauth_creds.json",
@@ -1149,36 +1350,27 @@ fn probe_antigravity(
         if !has_creds {
             return Ok((Vec::new(), None));
         }
-        let mut models: Vec<CatalogueModel> = def
-            .capabilities
-            .models
-            .keys()
-            .filter(|m| catalogue_token(m))
-            .map(|m| CatalogueModel {
-                service_tiers_unavailable: false,
-                model: m.clone(),
-                supported_efforts: Vec::new(),
-                default_effort: None,
-                service_tiers: Vec::new(),
-                default_service_tier: None,
-            })
+        let env_map: BTreeMap<String, String> = env
+            .iter()
+            .filter_map(|(k, v)| v.to_str().map(|s| (k.clone(), s.to_owned())))
             .collect();
-        if models.is_empty() {
-            models.push(CatalogueModel {
-                service_tiers_unavailable: false,
-                model: "gemini-4-neon-high".into(),
-                supported_efforts: Vec::new(),
-                default_effort: None,
-                service_tiers: Vec::new(),
-                default_service_tier: None,
-            });
-        }
-        models.sort_by(|a, b| a.model.cmp(&b.model));
-        let mut hasher = Sha256::new();
-        hasher.update(salt);
-        hasher.update(b":antigravity-isolated:");
-        hasher.update(profile.as_bytes());
-        return Ok((models, Some(format!("{:x}", hasher.finalize()))));
+        return match probe_antigravity_acp_models(
+            &def.command,
+            profile,
+            &env_map,
+            PROBE_BUDGET,
+            stopping,
+        ) {
+            AntigravityAcpProbe::Models(models) => {
+                let mut hasher = Sha256::new();
+                hasher.update(salt);
+                hasher.update(b":antigravity-isolated:");
+                hasher.update(profile.as_bytes());
+                Ok((models, Some(format!("{:x}", hasher.finalize()))))
+            }
+            AntigravityAcpProbe::SignInRequired => Ok((Vec::new(), None)),
+            AntigravityAcpProbe::Unavailable(cause) => Err(plain(cause)),
+        };
     }
     cmd.arg("models")
         .env_clear()

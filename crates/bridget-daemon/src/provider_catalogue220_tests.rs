@@ -589,3 +589,82 @@ fn antigravity_models_parser_strips_spinner_and_deduplicates() {
         ]
     );
 }
+
+#[test]
+fn spec338_antigravity_isolated_acp_probe_discovers_account_subset_and_sign_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("bridget-agy-acp-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-agy.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+# Vérifie que --gemini-dir et --app-data-dir antigravity-bridget sont transmis.
+profile=""
+app_dir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --gemini-dir) profile="$2"; shift 2 ;;
+    --app-data-dir) app_dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ "$app_dir" = "antigravity-bridget" ] || exit 2
+IFS= read -r _init
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+IFS= read -r _new
+case "$profile" in
+  *free-profile*)
+    printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-free","models":{"availableModels":[{"modelId":"gemini-helium-high"},{"modelId":"gemini-4-hydrogen-high"},{"modelId":"gemini-helium-high"},{"modelId":"bad model!"}]}}}\n'
+    ;;
+  *signed-out*)
+    printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}\n'
+    ;;
+  *)
+    printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"unexpected profile"}}\n'
+    ;;
+esac
+IFS= read -r _close || true
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let stopping = std::sync::atomic::AtomicBool::new(false);
+    let env = std::collections::BTreeMap::from([(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+    )]);
+    // 1) Compte gratuit / expiré : retourne uniquement son vrai sous-ensemble (sans gemini-4-neon-high).
+    let free = probe_antigravity_acp_models(
+        script.to_str().unwrap(),
+        dir.join("free-profile").to_str().unwrap(),
+        &env,
+        Duration::from_secs(5),
+        &stopping,
+    );
+    match free {
+        AntigravityAcpProbe::Models(models) => {
+            let names: Vec<&str> = models.iter().map(|m| m.model.as_str()).collect();
+            assert_eq!(names, vec!["gemini-4-hydrogen-high", "gemini-helium-high"]);
+        }
+        other => panic!(
+            "attendu Models, obtenu {}",
+            matches!(other, AntigravityAcpProbe::SignInRequired)
+        ),
+    }
+
+    // 2) Compte non connecté : retourne SignInRequired.
+    let signed_out = probe_antigravity_acp_models(
+        script.to_str().unwrap(),
+        dir.join("signed-out").to_str().unwrap(),
+        &env,
+        Duration::from_secs(5),
+        &stopping,
+    );
+    assert!(matches!(signed_out, AntigravityAcpProbe::SignInRequired));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
