@@ -108,7 +108,7 @@ export function definition(platform,node,entry,dir){
 <key>Label</key><string>`+label+`</string>
 <key>ProgramArguments</key><array>`+args.map(v=>'<string>'+xml(v)+'</string>').join('')+`</array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-<key>ThrottleInterval</key><integer>15</integer><key>ProcessType</key><string>Background</string>
+<key>ThrottleInterval</key><integer>15</integer><key>ProcessType</key><string>Standard</string>
 <key>EnvironmentVariables</key><dict><key>PATH</key><string>`+xml(path)+`</string></dict>
 <key>StandardErrorPath</key><string>`+xml(join(dir,'service.log'))+`</string>
 <key>Umask</key><integer>63</integer>

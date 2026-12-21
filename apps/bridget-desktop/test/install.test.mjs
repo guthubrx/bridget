@@ -117,3 +117,9 @@ test('les chemins du gestionnaire de services sont protégés sans interpréteur
   assert.match(linux,/KillMode=mixed\nSendSIGKILL=no\nTimeoutStopSec=150\n/)
   assert.throws(()=>definition('linux','/bin/node','/tmp/app\nExecStart=autre','/tmp'),/Chemin/)
 })
+
+test('le service qui répond à la fenêtre et aux autres postes garde la priorité standard du Mac',()=>{
+  const text=definition('darwin','/usr/bin/node','/app/serveur.mjs','/profil')
+  assert.match(text,/<key>ProcessType<\/key><string>Standard<\/string>/)
+  assert.doesNotMatch(text,/Background|Interactive|<key>Nice<\/key>/)
+})

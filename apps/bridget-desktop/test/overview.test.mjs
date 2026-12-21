@@ -309,3 +309,28 @@ test('le relevé général ne diffuse pas les noms personnels des abonnements',(
   assert.doesNotMatch(JSON.stringify(data),/Camille|@/)
   assert.equal(data.accounts.length,3)
 })
+
+test('seules les étapes des tours propres aux fils concernés sortent de la base',t=>{
+  const {s,f,a,add}=journal(t)
+  const target=add('origine')
+  add('copie',{inherited:true})
+  add('sans-tour')
+  s.run("DELETE FROM turns WHERE turn='sans-tour'")
+  const autre=s.newThread(a.id)
+  s.run("INSERT INTO turns VALUES(?, 'origine', 'signature', '{}')",autre.id)
+  s.history.saveStep(autre.id,'origine',{ref:'x',kind:'dynamic_tool',label:'bridget_auto_delegate',
+    position:1,time:now,detail:{toolName:'bridget_auto_delegate',input:{request_id:request}}})
+  const lectures=[]
+  const trace={prepare(sql){
+    const stmt=s.db.prepare(sql)
+    if(!/\bFROM steps\b/i.test(sql))return stmt
+    return {*iterate(...params){
+      for(const row of stmt.iterate(...params)){
+        lectures.push([row.thread,row.turn])
+        yield row
+      }
+    }}
+  }}
+  assert.equal(readAnchors(trace,[mission])[0].message,target)
+  assert.deepEqual(lectures,[[f.id,'origine']])
+})

@@ -78,14 +78,17 @@ function imported(db,missions,byOwner){
     }
   }
   if(!wanted.size)return seen
+  // Écarter les copies et les autres fils dès la lecture de l’index.
+  // Une deuxième demande du même fil peut être plus ancienne que la période.
   const steps=db.prepare(`SELECT s.thread,s.turn,s.detail FROM steps s
-    WHERE s.kind='dynamic_tool' AND instr(lower(s.label),'bridget')>0 AND instr(lower(s.label),'delegat')>0`)
-  const meta=db.prepare("SELECT coalesce(json_extract(meta,'$.inherited'),0) AS copied FROM turns WHERE thread=? AND turn=?")
+    JOIN turns t ON t.thread=s.thread AND t.turn=s.turn
+    WHERE s.kind='dynamic_tool' AND instr(lower(s.label),'bridget')>0 AND instr(lower(s.label),'delegat')>0
+    AND s.thread IN (SELECT value FROM json_each(?))
+    AND coalesce(json_extract(t.meta,'$.inherited'),0)=0`)
   const data=db.prepare('SELECT bytes FROM outputs WHERE hash=?')
   const cache=new Map()
-  for(const s of steps.iterate()){
+  for(const s of steps.iterate(JSON.stringify([...wanted.keys()]))){
     const row=wanted.get(s.thread)
-    if(!row||meta.get(s.thread,s.turn)?.copied!==0)continue
     let x=cache.get(s.detail)
     if(x===undefined){
       try{x=call(data.get(s.detail).bytes)}catch{unreadable.add(s.thread);continue}

@@ -142,3 +142,7 @@ Aucune. Le calcul du prix, le lancement d'une tâche, le lecteur de l'historique
 ## Après la contre-revue du code
 
 Les sept observations sont traitées dans le même lot. Le lecteur du journal sert également à contrôler une ancienne référence au clic. Les échanges entre postes gardent l'authentification existante, la file de lecture est bornée à quatre sélections et reste en mémoire. La lecture des mesures ne relance aucun travail. Les seuls ajouts de contrat concernent les références de consultation, leur contrôle et le droit de lecture explicite accordé à la source de mesure. Aucun mécanisme parallèle de comptes, de prix ou d'authentification.
+
+## Lecture sous charge pendant l’installation
+
+Le contrôle de la livraison a rouvert le point FR05. La définition de service existante dans scripts/install.mjs fournit le réglage de priorité des deux Mac. L’index partiel by_delegation et la clé composée des tours de main/history.mjs suffisent pour regrouper la lecture de main/anchors.mjs. Aucune nouvelle table de références, copie de contenu, dépendance, clé calculée ou seconde file. Les lecteurs conservent leurs délais et vérifient la preuve à chaque sélection.
