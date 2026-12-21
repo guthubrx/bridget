@@ -608,7 +608,16 @@ pub(crate) fn yield_inputs_for_connections(
         return Vec::new();
     };
     let target_engine = engine.to_ascii_lowercase();
-    let mut grouped: BTreeMap<String, crate::account_yield::AccountYieldInput> = BTreeMap::new();
+    struct YieldAccountAcc<'a> {
+        account_key: String,
+        account_label: String,
+        account_email: Option<String>,
+        connection_ids: Vec<String>,
+        machines: Vec<String>,
+        entries: Vec<&'a CachedQuotaEntry>,
+    }
+
+    let mut grouped: BTreeMap<String, YieldAccountAcc<'_>> = BTreeMap::new();
 
     for (cid, machine_id, profile_dir) in candidate_connections {
         let slot_key = isolated_account_slot_key(cid, machine_id);
@@ -628,7 +637,6 @@ pub(crate) fn yield_inputs_for_connections(
                 .then_with(|| b.observed_at.cmp(&a.observed_at))
         });
 
-        let primary = matched_entries.first().copied();
         let account_email = matched_entries.iter().find_map(|e| {
             e.account_email
                 .as_deref()
@@ -650,13 +658,49 @@ pub(crate) fn yield_inputs_for_connections(
             .or_else(|| slot_key.clone())
             .unwrap_or_else(|| cid.clone());
 
-        let slot = grouped.entry(account_key.clone()).or_insert_with(|| {
+        let acc = grouped
+            .entry(account_key.clone())
+            .or_insert_with(|| YieldAccountAcc {
+                account_key: account_key.clone(),
+                account_label: account_email
+                    .clone()
+                    .unwrap_or_else(|| slot_key.clone().unwrap_or_else(|| cid.clone())),
+                account_email: account_email.clone(),
+                connection_ids: Vec::new(),
+                machines: Vec::new(),
+                entries: Vec::new(),
+            });
+        if acc.account_email.is_none() && account_email.is_some() {
+            acc.account_email = account_email.clone();
+            if let Some(em) = account_email {
+                acc.account_label = em;
+            }
+        }
+        if !acc.connection_ids.contains(cid) {
+            acc.connection_ids.push(cid.clone());
+        }
+        if !acc.machines.contains(machine_id) {
+            acc.machines.push(machine_id.clone());
+        }
+        acc.entries.extend(matched_entries);
+    }
+
+    grouped
+        .into_values()
+        .map(|mut acc| {
+            acc.entries.sort_by(|a, b| {
+                let a_att = a.account_email.is_some() || a.account_id.is_some();
+                let b_att = b.account_email.is_some() || b.account_id.is_some();
+                b_att
+                    .cmp(&a_att)
+                    .then_with(|| b.observed_at.cmp(&a.observed_at))
+            });
             let mut best_wins: BTreeMap<&str, &CachedWindow> = BTreeMap::new();
-            for e in &matched_entries {
+            for e in &acc.entries {
                 for (wkey, win) in &e.windows {
                     if win.observed_at <= 0
                         || win.observed_at > now + 60
-                        || win.resets_at.is_some_and(|at| at <= now)
+                        || is_cached_window_expired(win, now)
                         || is_corrupted_unknown_allowed(wkey, win)
                     {
                         continue;
@@ -699,44 +743,38 @@ pub(crate) fn yield_inputs_for_connections(
                     status: win.status.clone(),
                 });
             }
-            let logged_in = if matched_entries.is_empty() {
+            let logged_in = if acc.entries.is_empty() {
                 true
             } else {
-                !matched_entries.iter().all(|e| e.logged_in == Some(false))
+                !acc.entries.iter().all(|e| e.logged_in == Some(false))
             };
+            let freshest_resets_entry = acc
+                .entries
+                .iter()
+                .find(|e| e.manual_resets_available.is_some());
+            let manual_resets_available = freshest_resets_entry
+                .and_then(|e| e.manual_resets_available)
+                .unwrap_or(0);
+            let manual_reset_expirations = freshest_resets_entry
+                .map(|e| e.manual_reset_expirations.clone())
+                .unwrap_or_default();
             crate::account_yield::AccountYieldInput {
-                account_key: account_key.clone(),
-                account_label: account_email
-                    .clone()
-                    .unwrap_or_else(|| slot_key.clone().unwrap_or_else(|| cid.clone())),
-                account_email: account_email.clone(),
-                connection_ids: Vec::new(),
-                machines: Vec::new(),
+                account_key: acc.account_key,
+                account_label: acc.account_label,
+                account_email: acc.account_email,
+                connection_ids: acc.connection_ids,
+                machines: acc.machines,
                 logged_in,
                 enabled: true,
-                plan_type: matched_entries.iter().find_map(|e| e.plan_type.clone()),
+                plan_type: acc.entries.iter().find_map(|e| e.plan_type.clone()),
                 monthly_price: None,
-                credits_unlimited: matched_entries.iter().any(|e| e.credits_unlimited),
-                manual_resets_available: matched_entries
-                    .iter()
-                    .filter_map(|e| e.manual_resets_available)
-                    .max()
-                    .unwrap_or(0),
-                manual_reset_expirations: primary
-                    .map(|e| e.manual_reset_expirations.clone())
-                    .unwrap_or_default(),
+                credits_unlimited: acc.entries.iter().any(|e| e.credits_unlimited),
+                manual_resets_available,
+                manual_reset_expirations,
                 windows,
             }
-        });
-        if !slot.connection_ids.contains(cid) {
-            slot.connection_ids.push(cid.clone());
-        }
-        if !slot.machines.contains(machine_id) {
-            slot.machines.push(machine_id.clone());
-        }
-    }
-
-    grouped.into_values().collect()
+        })
+        .collect()
 }
 
 /// Rafraîchit `usage-quotas.json` en arrière-plan (0 jeton LLM, cadence `USAGE_CACHE_TTL_SECS`)
@@ -818,6 +856,10 @@ pub(crate) struct QuotaWindow {
     /// Compteur propre du sous-plafond chez le fournisseur, s'il diffère de l'usage effectif.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_used_percent: Option<u8>,
+    /// Horodatage d'observation propre à cette fenêtre (évite qu'un rafraîchissement
+    /// d'entrée masque une fenêtre périmée lors d'une fusion multi-machines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1697,12 +1739,23 @@ fn entry_switched_account(dst: &CachedQuotaEntry, src: &CachedQuotaEntry) -> boo
 /// `observed_at`, tout en remplaçant integralement l'entree si le compte actif de cette
 /// machine a change (ex. bascule Trousseau macOS).
 fn merge_cached_entry(dst: &mut CachedQuotaEntry, src: &CachedQuotaEntry) -> bool {
+    let is_undated_zombie = |w: &CachedWindow, ref_now: i64| -> bool {
+        ref_now > 0
+            && w.resets_at.filter(|&at| at > 0).is_none()
+            && is_cached_window_expired(w, ref_now)
+    };
     if entry_switched_account(dst, src) {
         *dst = src.clone();
+        let ref_now = dst.observed_at;
+        dst.windows.retain(|_, w| !is_undated_zombie(w, ref_now));
         return true;
     }
+    let merge_ref_now = dst.observed_at.max(src.observed_at);
     let mut changed = false;
     for (wkey, sw) in &src.windows {
+        if is_undated_zombie(sw, merge_ref_now) {
+            continue;
+        }
         let take = match dst.windows.get(wkey) {
             None => true,
             Some(dw) => {
@@ -1714,6 +1767,16 @@ fn merge_cached_entry(dst: &mut CachedQuotaEntry, src: &CachedQuotaEntry) -> boo
         };
         if take {
             dst.windows.insert(wkey.clone(), sw.clone());
+            changed = true;
+        }
+    }
+    // Purger les fenêtres zombies sans `resets_at` dont l'observation dépasse déjà
+    // la durée naturelle de la fenêtre (ex. vieux `rate_limit_reached` de plusieurs jours).
+    if merge_ref_now > 0 {
+        let before_len = dst.windows.len();
+        dst.windows
+            .retain(|_, w| !is_undated_zombie(w, merge_ref_now));
+        if dst.windows.len() != before_len {
             changed = true;
         }
     }
@@ -4540,6 +4603,29 @@ fn collect_live_daemon_rate_limits(now: i64) -> Vec<(String, String, Vec<CachedW
     out
 }
 
+/// Indique si une fenêtre mise en cache est expirée à l'instant `now` :
+/// - `resets_at <= now` (remise à zéro dépassée) ;
+/// - ou absence de `resets_at` alors que `observed_at` dépasse la durée naturelle
+///   de la fenêtre (5 h, 7 j, 30 j ; 24 h pour `unknown`).
+fn is_cached_window_expired(w: &CachedWindow, now: i64) -> bool {
+    let valid_resets_at = w.resets_at.filter(|&at| at > 0);
+    if valid_resets_at.is_some_and(|at| at <= now) {
+        return true;
+    }
+    if valid_resets_at.is_none() && w.observed_at > 0 && now > w.observed_at {
+        let age = now.saturating_sub(w.observed_at);
+        let max_age = if w.window == "unknown" {
+            24 * 3600
+        } else {
+            inferred_window_duration_secs(&w.window, &format_window_label(&w.window))
+        };
+        if age >= max_age {
+            return true;
+        }
+    }
+    false
+}
+
 fn materialize_windows(
     windows: &BTreeMap<String, CachedWindow>,
     now: i64,
@@ -4553,7 +4639,8 @@ fn materialize_windows(
         {
             continue;
         }
-        let expired = w.resets_at.is_some_and(|at| at > 0 && at <= now);
+        let expired = is_cached_window_expired(w, now);
+        let win_obs = (w.observed_at > 0).then_some(w.observed_at);
         if expired {
             out.push(QuotaWindow {
                 window: w.window.clone(),
@@ -4565,6 +4652,7 @@ fn materialize_windows(
                 status: "reset_elapsed".to_string(),
                 delta_1h: None,
                 own_used_percent: None,
+                observed_at: win_obs,
             });
         } else {
             any_live = true;
@@ -4581,6 +4669,7 @@ fn materialize_windows(
                 own_used_percent: w
                     .own_used_percent
                     .filter(|own| Some(*own) != w.used_percent),
+                observed_at: win_obs,
             });
         }
     }
@@ -4601,7 +4690,8 @@ fn materialize_remembered_windows(
         {
             continue;
         }
-        let expired = w.resets_at.is_some_and(|at| at > 0 && at <= now);
+        let expired = is_cached_window_expired(w, now);
+        let win_obs = (w.observed_at > 0).then_some(w.observed_at);
         if expired {
             out.push(QuotaWindow {
                 window: w.window.clone(),
@@ -4613,6 +4703,7 @@ fn materialize_remembered_windows(
                 status: "reset_elapsed".to_string(),
                 delta_1h: None,
                 own_used_percent: None,
+                observed_at: win_obs,
             });
         } else {
             let remaining = w.used_percent.map(|u| 100u8.saturating_sub(u.min(100)));
@@ -4628,6 +4719,7 @@ fn materialize_remembered_windows(
                 own_used_percent: w
                     .own_used_percent
                     .filter(|own| Some(*own) != w.used_percent),
+                observed_at: win_obs,
             });
         }
     }
@@ -4660,6 +4752,9 @@ fn update_remembered_accounts(
         let obs = s.observed_at.unwrap_or(now);
         let mut wmap = BTreeMap::new();
         for w in &s.windows {
+            if w.status == "reset_elapsed" && w.resets_at.filter(|&at| at > 0).is_none() {
+                continue;
+            }
             let used = w.used_percent.or_else(|| {
                 w.remaining_percent
                     .map(|r| 100u8.saturating_sub(r.min(100)))
@@ -4672,7 +4767,7 @@ fn update_remembered_accounts(
                     used_percent: used,
                     resets_at: w.resets_at,
                     status: w.status.clone(),
-                    observed_at: obs,
+                    observed_at: w.observed_at.unwrap_or(obs),
                     own_used_percent: None,
                 },
             );
@@ -4998,8 +5093,10 @@ fn merge_quota_windows_with_obs(
             } else if let (Some(w_rem), Some(e_rem)) =
                 (w.remaining_percent, existing.remaining_percent)
             {
-                let obs_delta = match (incoming_obs, existing_obs) {
-                    (Some(io), Some(eo)) => Some(io - eo),
+                let w_obs = w.observed_at.or(incoming_obs);
+                let e_obs = existing.observed_at.or(existing_obs);
+                let obs_delta = match (w_obs, e_obs) {
+                    (Some(io), Some(eo)) => Some(io.saturating_sub(eo)),
                     _ => None,
                 };
                 match (w.resets_at, existing.resets_at) {
@@ -5010,10 +5107,10 @@ fn merge_quota_windows_with_obs(
                     _ if obs_delta.is_some_and(|d| d > STALE_OBS_GAP_SECS) => true,
                     _ if obs_delta.is_some_and(|d| d < -STALE_OBS_GAP_SECS) => false,
                     // Quand resets_at manque d'un seul cote sur deux releves contemporains,
-                    // si l'un est frais apres reset (> 60 s plus recent), la fraicheur departage ;
+                    // si l'un est frais apres reset (> 300 s plus recent), la fraicheur departage ;
                     // sinon le plus restrictif gagne de facon commutative.
                     (Some(_), None) | (None, Some(_))
-                        if obs_delta.is_some_and(|d| d.abs() > 300) =>
+                        if obs_delta.is_some_and(|d| d.saturating_abs() > 300) =>
                     {
                         obs_delta.unwrap_or(0) > 0
                     }
@@ -5025,8 +5122,10 @@ fn merge_quota_windows_with_obs(
                             w_rem < e_rem
                         } else if w_rej != e_rej {
                             w_rej
+                        } else if w.resets_at.is_some() != existing.resets_at.is_some() {
+                            w.resets_at.is_some()
                         } else {
-                            w.resets_at.is_some() && existing.resets_at.is_none()
+                            w_obs > e_obs
                         }
                     }
                 }
@@ -8535,6 +8634,7 @@ mod tests {
                     status: "allowed".into(),
                     delta_1h: None,
                     own_used_percent: None,
+                    observed_at: Some(now - 60),
                 }],
                 credits_balance: None,
                 credits_unlimited: false,
@@ -10068,6 +10168,7 @@ mod tests {
                         status: if rem_5h == 0 { "rejected" } else { "available" }.into(),
                         delta_1h: None,
                         own_used_percent: None,
+                        observed_at: Some(now - 300),
                     },
                     QuotaWindow {
                         window: "gemini-weekly".into(),
@@ -10079,6 +10180,7 @@ mod tests {
                         status: "available".into(),
                         delta_1h: None,
                         own_used_percent: None,
+                        observed_at: Some(now - 300),
                     },
                 ],
                 credits_balance: None,
@@ -10208,6 +10310,7 @@ __BRIDGET_AGY_RC__0
                         status: "available".into(),
                         delta_1h: None,
                         own_used_percent: None,
+                        observed_at: Some(now),
                     },
                     QuotaWindow {
                         window: "3p-weekly".into(),
@@ -10219,6 +10322,7 @@ __BRIDGET_AGY_RC__0
                         status: "available".into(),
                         delta_1h: None,
                         own_used_percent: None,
+                        observed_at: Some(now),
                     },
                 ],
                 credits_balance: None,
@@ -10252,6 +10356,7 @@ __BRIDGET_AGY_RC__0
                     status: "available".into(),
                     delta_1h: None,
                     own_used_percent: None,
+                    observed_at: Some(now),
                 }],
                 credits_balance: None,
                 credits_unlimited: false,
@@ -10339,6 +10444,7 @@ __BRIDGET_AGY_RC__0
                 status: "available".into(),
                 delta_1h: None,
                 own_used_percent: None,
+                observed_at: Some(now),
             }],
             credits_balance: None,
             credits_unlimited: false,
@@ -10634,6 +10740,7 @@ __BRIDGET_AGY_RC__0
                     status: "idle".into(),
                     delta_1h: None,
                     own_used_percent: None,
+                    observed_at: Some(now),
                 },
                 QuotaWindow {
                     window: "seven_day".into(),
@@ -10645,6 +10752,7 @@ __BRIDGET_AGY_RC__0
                     status: "active".into(),
                     delta_1h: Some(-4),
                     own_used_percent: None,
+                    observed_at: Some(now),
                 },
             ],
             credits_balance: None,
@@ -10678,6 +10786,7 @@ __BRIDGET_AGY_RC__0
                 status: "active".into(),
                 delta_1h: None,
                 own_used_percent: None,
+                observed_at: Some(now),
             }],
             credits_balance: None,
             credits_unlimited: false,
@@ -11439,6 +11548,7 @@ __BRIDGET_AGY_RC__0
             status: "available".into(),
             delta_1h: None,
             own_used_percent: None,
+            observed_at: Some(now),
         }];
         merge_quota_windows(
             &mut merged_wins,
@@ -11452,6 +11562,7 @@ __BRIDGET_AGY_RC__0
                 status: "rejected".into(),
                 delta_1h: None,
                 own_used_percent: None,
+                observed_at: Some(now),
             }],
             "claude",
         );
@@ -11631,6 +11742,7 @@ __BRIDGET_AGY_RC__0
                 delta_1h: None,
                 pool: None,
                 own_used_percent: None,
+                observed_at: Some(obs),
             }],
             credits_balance: None,
             credits_unlimited: false,
@@ -11664,5 +11776,409 @@ __BRIDGET_AGY_RC__0
         let m2 = deduplicate_shared_accounts(vec![s_fresh_reset, s_stale_offline], "cartae");
         assert_eq!(m1[0].windows[0].remaining_percent, Some(100));
         assert_eq!(m2[0].windows[0].remaining_percent, Some(100));
+    }
+
+    #[test]
+    fn antigravity_stale_window_under_fresh_entry_never_overrides_fresh_host_probe() {
+        let now = 1_797_885_000_i64;
+        // Reproduit le cas réel : un poste (macbook-m1) a un `entry.observed_at` frais (86 s)
+        // mais sa fenêtre `gemini-weekly` date d'il y a 2 h (ou 10 j) sans `resets_at`.
+        let stale_2h_window = SubscriptionQuota {
+            id: "antigravity:macbook-m1:profile".into(),
+            engine: "antigravity".into(),
+            provider_label: "Antigravity".into(),
+            machine_id: "macbook-m1".into(),
+            machines: vec!["macbook-m1".into()],
+            connection_ids: vec!["account-antigravity-invitee-macbook-m1".into()],
+            account_id: Some("agy:gmail".into()),
+            account_email: Some("compte-a@example.com".into()),
+            account_label: "compte-a@example.com".into(),
+            plan_type: None,
+            logged_in: Some(true),
+            source_state: "live_probe".into(),
+            source_label: "Sonde Antigravity".into(),
+            observed_at: Some(now - 86),
+            windows: vec![QuotaWindow {
+                window: "gemini-weekly".into(),
+                label: "Gemini · 7j".into(),
+                pool: Some("Gemini".into()),
+                used_percent: Some(100),
+                remaining_percent: Some(0),
+                resets_at: None,
+                status: "rate_limit_reached".into(),
+                delta_1h: None,
+                own_used_percent: None,
+                observed_at: Some(now - 7200),
+            }],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            detail: None,
+        };
+        let fresh_ksstore = SubscriptionQuota {
+            id: "antigravity:ksstore:profile".into(),
+            engine: "antigravity".into(),
+            provider_label: "Antigravity".into(),
+            machine_id: "ksstore".into(),
+            machines: vec!["ksstore".into()],
+            connection_ids: vec!["account-antigravity-gmail-ksstore".into()],
+            account_id: Some("agy:gmail".into()),
+            account_email: Some("compte-a@example.com".into()),
+            account_label: "compte-a@example.com".into(),
+            plan_type: None,
+            logged_in: Some(true),
+            source_state: "live_probe".into(),
+            source_label: "Sonde Antigravity".into(),
+            observed_at: Some(now - 21),
+            windows: vec![QuotaWindow {
+                window: "gemini-weekly".into(),
+                label: "Gemini · 7j".into(),
+                pool: Some("Gemini".into()),
+                used_percent: Some(37),
+                remaining_percent: Some(63),
+                resets_at: Some(now + 500_000),
+                status: "available".into(),
+                delta_1h: None,
+                own_used_percent: None,
+                observed_at: Some(now - 21),
+            }],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            detail: None,
+        };
+
+        let ab = deduplicate_shared_accounts(
+            vec![stale_2h_window.clone(), fresh_ksstore.clone()],
+            "cartae",
+        );
+        let ba = deduplicate_shared_accounts(vec![fresh_ksstore, stale_2h_window], "cartae");
+        assert_eq!(ab[0].windows[0].remaining_percent, Some(63));
+        assert_eq!(ba[0].windows[0].remaining_percent, Some(63));
+        assert_eq!(ab[0].windows[0].status, "available");
+        assert_eq!(ba[0].windows[0].status, "available");
+
+        // Une fenêtre sans `resets_at` vieille de 10 jours est expirée dans `materialize_windows`
+        // et purgée dans `merge_cached_entry`.
+        let mut stale_entry = CachedQuotaEntry {
+            engine: "antigravity".into(),
+            machine_id: "macbook-m1".into(),
+            agent_type: "account-antigravity-invitee-macbook-m1".into(),
+            connection_id: Some("account-antigravity-invitee-macbook-m1".into()),
+            profile_dir: Some("/tmp/prof-mac".into()),
+            account_id: None,
+            account_email: Some("compte-a@example.com".into()),
+            logged_in: Some(true),
+            plan_type: None,
+            source: "antigravity_cli_usage".into(),
+            windows: BTreeMap::from([(
+                "gemini-weekly".to_string(),
+                CachedWindow {
+                    window: "gemini-weekly".into(),
+                    pool: Some("Gemini".into()),
+                    used_percent: Some(100),
+                    resets_at: None,
+                    status: "rate_limit_reached".into(),
+                    observed_at: now - 10 * 86_400,
+                    own_used_percent: None,
+                },
+            )]),
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            auth_checked_at: Some(now - 86),
+            observed_at: now - 86,
+        };
+        let (mat, any_live) = materialize_windows(&stale_entry.windows, now);
+        assert!(!any_live);
+        assert_eq!(mat[0].status, "reset_elapsed");
+        assert_eq!(mat[0].remaining_percent, None);
+
+        let mut incoming_empty = stale_entry.clone();
+        incoming_empty.windows.clear();
+        incoming_empty.observed_at = now;
+        assert!(merge_cached_entry(&mut stale_entry, &incoming_empty));
+        assert!(
+            !stale_entry.windows.contains_key("gemini-weekly"),
+            "la fenêtre zombie sans resets_at de 10 jours doit être purgée lors de la fusion"
+        );
+
+        // Idempotence : recevoir une fenêtre zombie entrante sur un `dst` sain ne doit ni l'insérer
+        // ni retourner `changed = true`.
+        let mut clean_dst = incoming_empty.clone();
+        let mut zombie_src = incoming_empty.clone();
+        zombie_src.windows.insert(
+            "gemini-weekly".to_string(),
+            CachedWindow {
+                window: "gemini-weekly".into(),
+                pool: Some("Gemini".into()),
+                used_percent: Some(100),
+                resets_at: Some(0),
+                status: "rate_limit_reached".into(),
+                observed_at: now - 10 * 86_400,
+                own_used_percent: None,
+            },
+        );
+        assert!(
+            !merge_cached_entry(&mut clean_dst, &zombie_src),
+            "un zombie entrant sans resets_at valide ne doit pas déclencher d'écriture disque"
+        );
+        assert!(clean_dst.windows.is_empty());
+
+        // `is_cached_window_expired` couvre 5h, unknown (24h), 7j, 30j, resets_at=Some(0), futur et <= 0.
+        let mk_cw = |win: &str, resets: Option<i64>, obs: i64| CachedWindow {
+            window: win.into(),
+            pool: None,
+            used_percent: Some(100),
+            resets_at: resets,
+            status: "rate_limit_reached".into(),
+            observed_at: obs,
+            own_used_percent: None,
+        };
+        assert!(is_cached_window_expired(
+            &mk_cw("five_hour", None, now - 5 * 3600),
+            now
+        ));
+        assert!(!is_cached_window_expired(
+            &mk_cw("five_hour", None, now - 4 * 3600),
+            now
+        ));
+        assert!(is_cached_window_expired(
+            &mk_cw("unknown", Some(0), now - 24 * 3600),
+            now
+        ));
+        assert!(is_cached_window_expired(
+            &mk_cw("seven_day_fable", None, now - 7 * 86_400),
+            now
+        ));
+        assert!(!is_cached_window_expired(
+            &mk_cw("monthly", None, now - 10 * 86_400),
+            now
+        ));
+        assert!(is_cached_window_expired(
+            &mk_cw("monthly", None, now - 30 * 86_400),
+            now
+        ));
+        assert!(!is_cached_window_expired(
+            &mk_cw("gemini-weekly", None, now + 60),
+            now
+        ));
+        assert!(!is_cached_window_expired(
+            &mk_cw("gemini-weekly", None, 0),
+            now
+        ));
+
+        // Commutativité sur 3 machines à `remaining_percent` égal : la plus fraîche sur `observed_at` gagne.
+        let mk_eq = |machine: &str, rem: u8, obs: i64| SubscriptionQuota {
+            id: format!("antigravity:{machine}:eq"),
+            engine: "antigravity".into(),
+            provider_label: "Antigravity".into(),
+            machine_id: machine.into(),
+            machines: vec![machine.into()],
+            connection_ids: vec![format!("conn-{machine}")],
+            account_id: Some("agy:eq".into()),
+            account_email: Some("eq@example.com".into()),
+            account_label: "eq@example.com".into(),
+            plan_type: None,
+            logged_in: Some(true),
+            source_state: "live_probe".into(),
+            source_label: "Sonde".into(),
+            observed_at: Some(obs),
+            windows: vec![QuotaWindow {
+                window: "gemini-weekly".into(),
+                label: "Gemini · 7j".into(),
+                pool: Some("Gemini".into()),
+                used_percent: Some(100 - rem),
+                remaining_percent: Some(rem),
+                resets_at: Some(now + 400_000),
+                status: "available".into(),
+                delta_1h: None,
+                own_used_percent: None,
+                observed_at: Some(obs),
+            }],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            detail: None,
+        };
+        let m1 = mk_eq("m1", 50, now - 2000);
+        let m2 = mk_eq("m2", 50, now - 500);
+        let m3 = mk_eq("m3", 80, now);
+        let ord_123 = deduplicate_shared_accounts(vec![m1.clone(), m2.clone(), m3.clone()], "m1");
+        let ord_213 = deduplicate_shared_accounts(vec![m2, m1, m3], "m1");
+        assert_eq!(
+            ord_123[0].windows[0].remaining_percent,
+            ord_213[0].windows[0].remaining_percent
+        );
+        assert_eq!(ord_123[0].windows[0].remaining_percent, Some(50));
+
+        // `update_remembered_accounts` préserve le `w.observed_at` de chaque fenêtre au lieu de le
+        // rajeunir avec `s.observed_at`.
+        let mut mem_cache = UsageCacheFile {
+            version: 1,
+            ..Default::default()
+        };
+        let sub_with_old_win = SubscriptionQuota {
+            id: "antigravity:cartae:rem".into(),
+            engine: "antigravity".into(),
+            provider_label: "Antigravity".into(),
+            machine_id: "cartae".into(),
+            machines: vec!["cartae".into()],
+            connection_ids: vec!["antigravity-cartae".into()],
+            account_id: Some("agy:rem".into()),
+            account_email: Some("rem@example.com".into()),
+            account_label: "rem@example.com".into(),
+            plan_type: None,
+            logged_in: Some(true),
+            source_state: "live_probe".into(),
+            source_label: "Sonde".into(),
+            observed_at: Some(now),
+            windows: vec![QuotaWindow {
+                window: "gemini-weekly".into(),
+                label: "Gemini · 7j".into(),
+                pool: Some("Gemini".into()),
+                used_percent: Some(100),
+                remaining_percent: Some(0),
+                resets_at: None,
+                status: "rate_limit_reached".into(),
+                delta_1h: None,
+                own_used_percent: None,
+                observed_at: Some(now - 6 * 86_400),
+            }],
+            credits_balance: None,
+            credits_unlimited: false,
+            manual_resets_available: None,
+            manual_reset_expirations: Vec::new(),
+            detail: None,
+        };
+        assert!(update_remembered_accounts(
+            &mut mem_cache,
+            &[sub_with_old_win],
+            now
+        ));
+        let rem_entry = mem_cache
+            .remembered_accounts
+            .get("antigravity:rem@example.com")
+            .expect("compte mémorisé");
+        assert_eq!(
+            rem_entry.windows["gemini-weekly"].observed_at,
+            now - 6 * 86_400
+        );
+    }
+
+    #[test]
+    fn yield_inputs_merges_windows_across_multiple_connections_of_same_account() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridget-yield-multi-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("usage-quotas.json");
+        let now = 1_797_885_000_i64;
+        let mut cache = UsageCacheFile {
+            version: 1,
+            ..Default::default()
+        };
+        cache.entries.insert(
+            "antigravity:monordinateur:profile:/tmp/prof-mon".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "monordinateur".into(),
+                agent_type: "account-antigravity-gmail-monordinateur".into(),
+                connection_id: Some("account-antigravity-gmail-monordinateur".into()),
+                profile_dir: Some("/tmp/prof-mon".into()),
+                account_id: None,
+                account_email: Some("compte-b@example.com".into()),
+                logged_in: Some(true),
+                plan_type: None,
+                source: "antigravity_cli_usage".into(),
+                windows: BTreeMap::from([(
+                    "gemini-weekly".to_string(),
+                    CachedWindow {
+                        window: "gemini-weekly".into(),
+                        pool: Some("Gemini".into()),
+                        used_percent: Some(100),
+                        resets_at: None,
+                        status: "rate_limit_reached".into(),
+                        observed_at: now - 9 * 86_400,
+                        own_used_percent: None,
+                    },
+                )]),
+                credits_balance: None,
+                credits_unlimited: false,
+                manual_resets_available: None,
+                manual_reset_expirations: Vec::new(),
+                auth_checked_at: Some(now - 100),
+                observed_at: now - 100,
+            },
+        );
+        cache.entries.insert(
+            "antigravity:ksstore:default".into(),
+            CachedQuotaEntry {
+                engine: "antigravity".into(),
+                machine_id: "ksstore".into(),
+                agent_type: "antigravity".into(),
+                connection_id: Some("antigravity-ksstore".into()),
+                profile_dir: None,
+                account_id: None,
+                account_email: Some("compte-b@example.com".into()),
+                logged_in: Some(true),
+                plan_type: None,
+                source: "antigravity_cli_usage".into(),
+                windows: BTreeMap::from([(
+                    "gemini-weekly".to_string(),
+                    CachedWindow {
+                        window: "gemini-weekly".into(),
+                        pool: Some("Gemini".into()),
+                        used_percent: Some(37),
+                        resets_at: Some(now + 500_000),
+                        status: "available".into(),
+                        observed_at: now - 20,
+                        own_used_percent: None,
+                    },
+                )]),
+                credits_balance: None,
+                credits_unlimited: false,
+                manual_resets_available: None,
+                manual_reset_expirations: Vec::new(),
+                auth_checked_at: Some(now - 20),
+                observed_at: now - 20,
+            },
+        );
+        save_cache_to(&path, &cache).unwrap();
+
+        // Même quand la connexion périmée apparaît en premier, la fenêtre fraîche de ksstore prime.
+        let inputs = yield_inputs_for_connections(
+            &path,
+            "antigravity",
+            &[
+                (
+                    "account-antigravity-gmail-monordinateur".into(),
+                    "monordinateur".into(),
+                    Some("/tmp/prof-mon".into()),
+                ),
+                ("antigravity-ksstore".into(), "ksstore".into(), None),
+            ],
+            now,
+        );
+        assert_eq!(inputs.len(), 1);
+        let gem = inputs[0]
+            .windows
+            .iter()
+            .find(|w| w.window == "gemini-weekly")
+            .expect("fenêtre gemini-weekly fusionnée");
+        assert_eq!(gem.remaining_percent, 63);
+        assert_eq!(gem.status, "available");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

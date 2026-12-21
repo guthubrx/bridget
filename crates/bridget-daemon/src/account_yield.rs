@@ -1301,27 +1301,81 @@ pub(crate) fn score_account_snapshots(
                         0.0
                     };
 
-                    // 4. Pression des banked resets et de leur date d'expiration.
-                    let mut banked_pts = 0.0_f64;
-                    if ex.input.manual_resets_available > 0 {
-                        let days_to_exp = ex
-                            .next_banked_exp
-                            .map(|exp| ((exp - now).max(3600) as f64) / 86400.0)
-                            .unwrap_or(30.0);
-                        let resets_f = (ex.input.manual_resets_available.min(4)) as f64;
-                        let exp_urgency = (14.0 / days_to_exp.max(3.5)).min(3.5);
-                        if rem7 > 5.0 {
-                            // Il faut vider la fenêtre courante pour pouvoir consommer le reset avant expiration.
-                            banked_pts = (resets_f * exp_urgency * 95.0).min(340.0);
+                    // 3b. Pression d'expiration hebdomadaire imminente :
+                    //     si un compte sain en 5h risque de perdre >= 15 % de son quota 7j dans les
+                    //     36 h (rythme requis > 1,5 %/h), il obtient un bonus dédié pour ne jamais
+                    //     être étouffé par un compte ayant des resets en banque à plusieurs jours.
+                    let imminent_waste_pts = if !apply_5h_penalty
+                        && let (Some(at), Some(rate)) = (ex.reset_7d, burn_rate_pct_h)
+                        && at > now
+                        && rem7 >= 15.0
+                        && rate > 1.5
+                    {
+                        let hours_left = ((at - now).max(3600) as f64) / 3600.0;
+                        if hours_left <= 36.0 {
+                            let urgency = (1.0 - (hours_left / 36.0)).clamp(0.0, 1.0);
+                            let volume = ((rem7 - 10.0) / 50.0).clamp(0.1, 1.0);
+                            (urgency * volume * 220.0 * plan_boost).min(220.0)
                         } else {
-                            // Quasi vide : finir les derniers % pour rendre le reset déclenchable.
-                            banked_pts = (resets_f * exp_urgency * 40.0).min(140.0);
+                            0.0
                         }
+                    } else {
+                        0.0
+                    };
+
+                    // 4. Pression des banked resets, évaluée individuellement par date d'expiration.
+                    //    Un reset lointain (ex. 77 jours) ne doit jamais multiplier l'urgence d'un
+                    //    reset plus proche, et un reset à plusieurs jours ne doit pas dépasser un
+                    //    quota hebdomadaire sur le point d'expirer.
+                    let mut banked_pts = 0.0_f64;
+                    let mut urgent_banked_48h = false;
+                    if ex.input.manual_resets_available > 0 {
+                        let count = (ex.input.manual_resets_available.min(4)) as usize;
+                        let mut future_days: Vec<f64> = ex
+                            .input
+                            .manual_reset_expirations
+                            .iter()
+                            .copied()
+                            .filter(|exp| *exp > now)
+                            .map(|exp| ((exp - now).max(3600) as f64) / 86_400.0)
+                            .collect();
+                        future_days.sort_by(|a, b| a.total_cmp(b));
+                        future_days.truncate(count);
+                        while future_days.len() < count {
+                            future_days.push(30.0);
+                        }
+                        let min_days = future_days.first().copied().unwrap_or(30.0);
+                        urgent_banked_48h = min_days <= 2.0 && rem7 > 5.0;
+                        let weighted_urgency: f64 = future_days
+                            .iter()
+                            .map(|&d| (7.0 / d.max(1.0)).min(4.5))
+                            .sum();
+                        let cap = if rem7 <= 5.0 {
+                            110.0
+                        } else if min_days <= 2.0 {
+                            280.0
+                        } else {
+                            180.0
+                        };
+                        let factor = if rem7 > 5.0 { 65.0 } else { 30.0 };
+                        banked_pts = (weighted_urgency * factor).min(cap);
                     }
 
-                    let mut total =
-                        (pacing_pts + burn_rate_score + headroom + five_hour_bonus + banked_pts)
-                            .round() as i32;
+                    // Si un reset en banque expire sous 48 h, ne pas freiner le compte pour
+                    // « avance 7j » : il doit vider sa fenêtre courante pour ne pas perdre le reset.
+                    let effective_pacing_pts = if urgent_banked_48h {
+                        pacing_pts.max(0.0)
+                    } else {
+                        pacing_pts
+                    };
+
+                    let mut total = (effective_pacing_pts
+                        + burn_rate_score
+                        + headroom
+                        + five_hour_bonus
+                        + imminent_waste_pts
+                        + banked_pts)
+                        .round() as i32;
                     if apply_5h_penalty {
                         total -= 420;
                     } else if is_last {
@@ -2291,6 +2345,7 @@ mod tests {
                 status: "available".into(),
                 delta_1h: None,
                 own_used_percent: None,
+                observed_at: Some(now),
             }],
         };
         let mut sub_ultra = sub_pro.clone();
@@ -2450,6 +2505,7 @@ mod tests {
                     status: "idle".into(),
                     delta_1h: None,
                     own_used_percent: None,
+                    observed_at: Some(now),
                 },
                 QuotaWindow {
                     window: "seven_day".into(),
@@ -2461,6 +2517,7 @@ mod tests {
                     status: "available".into(),
                     delta_1h: None,
                     own_used_percent: None,
+                    observed_at: Some(now),
                 },
                 QuotaWindow {
                     window: "seven_day_fable".into(),
@@ -2472,6 +2529,7 @@ mod tests {
                     status: "rejected".into(),
                     delta_1h: None,
                     own_used_percent: None,
+                    observed_at: Some(now),
                 },
             ],
             credits_balance: None,
@@ -2501,5 +2559,135 @@ mod tests {
             "Claude Fable doit être épuisé (0 %)"
         );
         assert_eq!(rec_fable.ranking[0].remaining_7d_percent, Some(0));
+    }
+
+    #[test]
+    fn spec321_imminent_weekly_reset_beats_multi_day_banked_resets() {
+        let now = 1_800_000_000;
+        // Compte A : 51 % restants, remise à zéro 7j dans 12 h -> risque élevé de gaspillage.
+        let expiring_7d = mk_account(
+            "compte-b@example.com",
+            51,
+            12,
+            100,
+            0,
+            None,
+            Some("Ultra"),
+            now,
+        );
+        // Compte B : 41 % restants, reset 7j dans 28 h, 2 resets en banque (3,5 j et 77 j).
+        let mut with_banked =
+            mk_account("compte-e@example.com", 41, 28, 100, 2, None, Some("Ultra"), now);
+        with_banked.manual_reset_expirations = vec![now + 84 * 3600, now + 77 * 86_400];
+        let last = LastAccountChoice {
+            account_key: "compte-e@example.com".into(),
+            connection_id: "conn-compte-e@example.com".into(),
+            chosen_at: now - 120,
+            score: 500,
+            reason: "prev".into(),
+        };
+        let rec = score_account_snapshots(
+            "claude",
+            "default",
+            &[expiring_7d, with_banked],
+            &EngineArbitragePolicy::default(),
+            Some(&last),
+            now,
+        );
+        assert_eq!(
+            rec.recommended_account_key.as_deref(),
+            Some("compte-b@example.com"),
+            "le quota 7j expirant dans 12 h doit passer devant des resets en banque à 3,5 j / 77 j"
+        );
+
+        // En revanche, quand compte-ab vient de réinitialiser (86 %, reset dans 160 h),
+        // compte-e@example.com (41 %, reset dans 28 h + reset en banque dans 3,5 j) garde la priorité.
+        let fresh_7d = mk_account(
+            "compte-b@example.com",
+            86,
+            160,
+            100,
+            0,
+            None,
+            Some("Ultra"),
+            now,
+        );
+        let mut moi_near = mk_account("compte-e@example.com", 41, 28, 100, 2, None, Some("Ultra"), now);
+        moi_near.manual_reset_expirations = vec![now + 84 * 3600, now + 77 * 86_400];
+        let rec_fresh = score_account_snapshots(
+            "claude",
+            "default",
+            &[fresh_7d, moi_near],
+            &EngineArbitragePolicy::default(),
+            None,
+            now,
+        );
+        assert_eq!(
+            rec_fresh.recommended_account_key.as_deref(),
+            Some("compte-e@example.com")
+        );
+
+        // Et un reset en banque expirant sous 24 h prime toujours devant un compte à 60 h du reset.
+        let non_imminent = mk_account(
+            "compte-b@example.com",
+            55,
+            60,
+            100,
+            0,
+            None,
+            Some("Ultra"),
+            now,
+        );
+        let mut urgent_banked =
+            mk_account("compte-e@example.com", 35, 80, 100, 1, None, Some("Ultra"), now);
+        urgent_banked.manual_reset_expirations = vec![now + 18 * 3600];
+        let rec_urgent_banked = score_account_snapshots(
+            "claude",
+            "default",
+            &[non_imminent, urgent_banked],
+            &EngineArbitragePolicy::default(),
+            None,
+            now,
+        );
+        assert_eq!(
+            rec_urgent_banked.recommended_account_key.as_deref(),
+            Some("compte-e@example.com")
+        );
+
+        // Un compte à reset 7j imminent mais saturé sur sa fenêtre 5h (2 %) ne doit PAS
+        // bénéficier d'imminent_waste_pts ni dépasser un compte sain en 5h.
+        let saturated_imminent = mk_account(
+            "saturated-imminent@ex.com",
+            51,
+            12,
+            2,
+            0,
+            None,
+            Some("Ultra"),
+            now,
+        );
+        let healthy_other = mk_account(
+            "healthy-other@ex.com",
+            65,
+            96,
+            95,
+            0,
+            None,
+            Some("Ultra"),
+            now,
+        );
+        let rec_sat = score_account_snapshots(
+            "claude",
+            "default",
+            &[saturated_imminent, healthy_other],
+            &EngineArbitragePolicy::default(),
+            None,
+            now,
+        );
+        assert_eq!(
+            rec_sat.recommended_account_key.as_deref(),
+            Some("healthy-other@ex.com"),
+            "la pénalité 5h doit aussi désactiver imminent_waste_pts"
+        );
     }
 }

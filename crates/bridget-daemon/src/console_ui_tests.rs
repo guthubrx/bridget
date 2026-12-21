@@ -1498,6 +1498,7 @@ async fn spec412_modele_b_backend_features_and_routes() {
             status: "ok".into(),
             delta_1h: None,
             own_used_percent: None,
+            observed_at: Some(now),
         }],
         observed_at: Some(now),
         detail: None,
