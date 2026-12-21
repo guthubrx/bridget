@@ -337,6 +337,11 @@ test('les fenêtres gardent le rythme et l’échéance du bon abonnement sans e
   assert.equal(account.windows[1].recentRate,2.45)
   assert.deepEqual(account.renewal,{at:now+654321,cancelled:true})
   assert.doesNotMatch(JSON.stringify(account),/secret-interne|@/)
+  const [management]=publicLimits(report,now,true).accounts
+  assert.equal(management.email,sub.account_email)
+  assert.doesNotMatch(JSON.stringify(management),/secret-interne/)
+  const [invalid]=publicLimits({subscriptions:[{...sub,account_email:'<img>@example.invalid'}]},now,true).accounts
+  assert.equal(invalid.email,undefined)
   const ambiguous={...report,trajectories:[track,track],arbitrage:[
     ...report.arbitrage,{engine:sub.engine,ranking:[{...revision,subscription_cancelled:false}]}]}
   const [conflict]=publicLimits(ambiguous,now).accounts

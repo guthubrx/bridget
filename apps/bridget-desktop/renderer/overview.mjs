@@ -13,6 +13,9 @@ import { navigation,header } from './navigation.mjs'
 
 const titles={usage:'Consommation',activity:'Activité',attention:'À traiter',tools:'Outils'}
 const loading=new Map()
+const periods=new Map()
+const revisitDelay=90000
+let generation=0
 let revision=0,work
 const viewport=()=>$('#overview')
 function locate(){
@@ -65,12 +68,28 @@ function indexReport(report){
   }
   return {...report,byId,byThread,byGroup}
 }
-// Une seule lecture pour une même période, même si les destinations changent
-// pendant la réponse. Une mesure n'est jamais conservée dans le navigateur.
+export function clearReports(){
+  generation++
+  loading.clear()
+  periods.clear()
+  s.report=s.fleet=s.quotas=null
+}
+
+export function invalidateThreadReports(id){
+  if([s.report,...periods.values()].some(report=>report?.byThread.has(id)))clearReports()
+}
+
+// Les quatre périodes restent en mémoire dans la fenêtre du poste courant.
+// Une demande concurrente pour la même période partage la même réponse.
 async function readReport({days=s.period,fleet=false,limits=false,refresh=false}={}){
   const name=fleet?'fleet':limits?'quotas':'report'
-  const previous=s[name]
-  if(!refresh&&previous&&(fleet||limits||previous.days===days)&&Date.now()-previous.loaded<45000)return previous
+  const previous=fleet||limits?s[name]:periods.get(days)
+  const deadline=fleet||limits?45000:revisitDelay
+  if(!refresh&&previous?.loaded&&Date.now()-previous.loaded<deadline){
+    if(name==='report'&&s.period===days)s.report=previous
+    return previous
+  }
+  const epoch=generation
   const key=fleet||limits?name:days
   if(!loading.has(key)){
     const request=api.overview({days,fleet,refresh,...(limits?{limits:true}:{})}).then(data=>{
@@ -78,12 +97,20 @@ async function readReport({days=s.period,fleet=false,limits=false,refresh=false}
         throw Error('Mettez à jour le service de mesures de Bridget pour consulter cette vue.')
       const result=fleet||limits?data:indexReport(data)
       result.loaded=result.linksAvailable===false?0:Date.now()
-      if(fleet||limits||s.period===days)s[name]=result
+      if(epoch!==generation)throw Error('Le poste a changé d’état. Actualisez le relevé.')
+      if(name==='report'){
+        if(result.loaded)periods.set(days,result)
+        else periods.delete(days)
+      }
+      if(name!=='report'||s.period===days)s[name]=result
       return result
     }).catch(error=>{
-      if(s[name]===previous)s[name]=null
+      if(epoch===generation){
+        if(periods.get(days)===previous&&name==='report')periods.delete(days)
+        if(s[name]===previous)s[name]=null
+      }
       throw error
-    }).finally(()=>loading.delete(key))
+    }).finally(()=>{if(loading.get(key)===request)loading.delete(key)})
     loading.set(key,request)
   }
   return loading.get(key)
@@ -206,6 +233,7 @@ function openFavorite(){
   if(dest.screen==='tools')return manage(p)
   if(dest.days)s.period=dest.days
   if(dest.tab)s[dest.screen].tab=dest.tab
+  if(dest.screen==='usage'&&dest.tab==='limits'&&stations?.measurements)s.usage.scope='all'
   return destination(dest.screen)
 }
 export function restoreDestination(){

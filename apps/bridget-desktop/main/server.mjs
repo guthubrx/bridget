@@ -113,12 +113,17 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       if(q.action==='measures'){
         requireThat(control&&id===config.measurements,'Lecture réservée au poste de contrôle.')
         checkOverview(q.params)
-        const key=q.params.fleet?'fleet':q.params.limits?'limits':q.params.days
+        const kind=q.params.fleet?'fleet':q.params.limits?'limits':'measures'
+        const withAccountEmail=kind==='limits'&&q.withAccountEmail===true
+        const key=kind==='limits'&&withAccountEmail?'limits-management':kind==='measures'?q.params.days:kind
         const saved=reports.get(key)
         if(saved&&(!saved.done||!q.params.refresh&&Date.now()-saved.at<45000))return saved.promise
         const entry={at:Date.now(),done:false}
         entry.promise=Promise.resolve().then(()=>measure?measure(q.params):
-          readIsolated(typeof key==='string'?key:'measures',q.params)).then(data=>{
+          readIsolated(kind,q.params,undefined,undefined,withAccountEmail)).then(data=>{
+          if(kind==='limits'&&!withAccountEmail&&Array.isArray(data?.accounts)){
+            data={...data,accounts:data.accounts.map(({email:_email,...account})=>account)}
+          }
           entry.done=true
           return data
         },e=>{reports.delete(key);throw e})
@@ -177,17 +182,23 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     }
     // Seule l'entrée utilisateur orchestre les deux consultations. Le pair
     // sollicité ne redirige jamais l'appel vers un autre poste.
-    async function overview(station,params){
+    async function overview(station,params,device){
       checkOverview(params)
       requireThat(stationId(config.measurements),'Mesures indisponibles. Ce bureau ne possède pas de source de mesure.')
       requireThat(!station||list().some(p=>p.id===station),'Poste inconnu.')
       active++
       try{
         let report
-        try{report=await manage(config.measurements,{action:'measures',params})}
+        // Le portail de gestion exige à la fois l’identité du site et un
+        // appareil associé. Un navigateur pairé en accès simple n’y accède pas.
+        const withAccountEmail=params.limits===true&&(!device||config.tools===true&&portal?.requireSSO===true)
+        try{report=await manage(config.measurements,{action:'measures',params,withAccountEmail})}
         catch{throw Error('Mesures indisponibles. Vérifiez la connexion et les droits sur le poste de mesure.')}
         const outdated='Mettez à jour le service de mesures de Bridget pour consulter cette vue.'
         requireThat(Number.isFinite(report?.now),outdated)
+        if(params.limits&&!withAccountEmail&&Array.isArray(report.accounts)){
+          return {...report,accounts:report.accounts.map(({email:_email,...account})=>account)}
+        }
         if(params.fleet||params.limits)return report
         requireThat(Array.isArray(report.missions)&&Array.isArray(report.samples)&&
           report.missions.every(m=>typeof m?.id==='string')&&new Set(report.missions.map(m=>m.id)).size===report.missions.length,outdated)
@@ -210,7 +221,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     function invoke(q,device){
       checkRequest(q)
       if(q.name==='stations')return info()
-      if(q.name==='overview')return overview(q.station,q.params)
+      if(q.name==='overview')return overview(q.station,q.params,device)
       if(q.station&&q.station!==id){
         requireThat(mesh,'Poste inaccessible.')
         if(!device&&transferCommands.includes(q.name))return mesh.manage(q.station,{action:'control',name:q.name,params:q.params})

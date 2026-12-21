@@ -242,7 +242,7 @@ export async function fleetStatus(read){
   return {now:seconds(),machines,incidents}
 }
 
-export function publicLimits(data,now=seconds()){
+export function publicLimits(data,now=seconds(),withAccountEmail=false){
   requireThat(Array.isArray(data?.subscriptions)&&data.subscriptions.length<=1000,'Quotas indisponibles.')
   const accounts=data.subscriptions.map(r=>{
     const listed=list(r.machines)
@@ -261,8 +261,11 @@ export function publicLimits(data,now=seconds()){
     const aliases=new Set(machines.map(machine=>clean(r.engine)+'-'+machine))
     const alias=list(r.connection_ids).find(id=>aliases.has(id))
     const label=/^(principal|personnel|travail|secours|renfort|studio|production|test|pro|équipe)$/iu.test(name)?name:alias||''
+    const email=r.account_email
+    const identity=withAccountEmail&&typeof email==='string'&&email.length<=254&&
+      /^[a-z0-9.!#$%&'*+=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email)?{email}:{}
     return {engine:clean(r.engine),label,observed,machines,windows,stale,ttl,observationsStale,renewal:quotaRenewal(data,r),disabled:r.logged_in===false,
-      fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits}
+      fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits,...identity}
   })
   return {accounts,now}
 }
@@ -283,10 +286,10 @@ async function consoleRead(home,name){
 }
 
 async function obtain(settings){
-  const {path,kind,args}=settings
+  const {path,kind,args,withAccountEmail}=settings
   const read=name=>consoleRead(path,name)
   if(kind==='fleet')return fleetStatus(read)
-  if(kind==='limits')return publicLimits(await read('usage'))
+  if(kind==='limits')return publicLimits(await read('usage'),seconds(),withAccountEmail)
   let analytics
   if(kind==='measures'){
     checkOverview(args)
@@ -312,10 +315,10 @@ if(workerData?.job==='bureau-mesures'){
 
 // Un lecteur court n'a aucun accès en écriture. Sa fin ferme le cliché même
 // si l'appelant se déconnecte. Le contenu d'une erreur SQL n'est pas publié.
-export function readIsolated(kind,args,dir,memo){
+export function readIsolated(kind,args,dir,memo,withAccountEmail=false){
   const path=kind==='anchors'?dir:join(homedir(),'.cache','bridget-core')
   return new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL(import.meta.url),{workerData:{job:'bureau-mesures',kind,args,path,memo},execArgv:[]})
+    const worker=new Worker(new URL(import.meta.url),{workerData:{job:'bureau-mesures',kind,args,path,memo,withAccountEmail},execArgv:[]})
     // Le lecteur a reçu une copie. En cas d’échec, repartir sans empreintes.
     if(memo)delete memo.calls
     const failed=()=>reject(Error('Mesures indisponibles. Vérifiez le poste de mesure ou réduisez la période.'))

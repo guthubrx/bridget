@@ -35,6 +35,7 @@ export function reserveInfo(r){
 }
 const quotaDate=at=>stamp(at*1000)
 const percentFormat=new Intl.NumberFormat('fr-FR',{maximumFractionDigits:1})
+const quotaPercent=value=>Math.max(0,Math.min(100,value))
 
 export function quotaPace(w,row,now){
   const past=w.passed||w.resets&&w.resets<=now
@@ -53,11 +54,27 @@ export function quotaPace(w,row,now){
   return {past,stale,gap,recent,rate,eta,atRisk:eta!==null&&eta<w.resets}
 }
 
+function quotaMeter(label,value,state,gap){
+  if(state==='stop')return '<div class="ovQuotaTrack quotaStop" aria-hidden="true"></div>'
+  if(!Number.isFinite(value))return ''
+  const actual=quotaPercent(value)
+  const reference=Number.isFinite(gap)?quotaPercent(actual+gap):actual
+  const delta=Math.abs(reference-actual)
+  const pattern=delta>=2?'<span class="ovQuotaGap" style="inset-inline-start:'+Math.min(actual,reference)+'%;width:'+delta+'%"></span>':''
+  return '<div class="ovQuotaTrack '+state+'" role="meter" aria-label="'+esc(label+' restant')+
+    '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+actual+'"'+
+    (pattern?' data-tip="Les hachures montrent l’écart entre le quota restant et le rythme régulier du cycle."':'')+
+    '><span class="ovQuotaFill" style="width:'+actual+'%"></span>'+pattern+'</div>'
+}
+
 export function quotaDetails(row,now=Date.now()/1000){
   if(!row.windows?.length)return '<div class="ovQuiet">Quota non communiqué</div>'
   return '<div class="ovQuotaWindows">'+row.windows.map(w=>{
     const label=String(w.label||'').replace(/(\d)([hj])\b/g,'$1 $2')
     const {past,stale,gap,recent,rate,eta,atRisk}=quotaPace(w,row,now)
+    const stopped=!past&&!stale&&(w.blocked||w.percent===0)
+    const alert=!past&&!stale&&!stopped&&(atRisk||Number.isFinite(w.percent)&&w.percent<=10)
+    const state=stopped?'quotaStop':alert?'quotaWarn':stale?'quotaStale':''
     const remaining=past?'En attente d’un relevé':
       w.blocked?(stale?'Épuisé au dernier relevé':'Quota épuisé'):!Number.isFinite(w.percent)?'Quota non communiqué':
       percentFormat.format(w.percent)+' % '+(stale?'au dernier relevé':'restants')
@@ -68,11 +85,10 @@ export function quotaDetails(row,now=Date.now()/1000){
     const forecast=rate===0?'Aucune baisse au rythme observé':!eta?'':
       (atRisk?'Épuisement estimé '+(eta<=now?'imminent':'le '+quotaDate(eta)):'Marge estimée jusqu’à la remise à zéro')+
       (recent?' · rythme récent':' · moyenne du cycle')
-    const meter=!past&&!w.blocked&&Number.isFinite(w.percent)?
-      '<div class="meter '+(stale?'stale':w.percent<=10?'low':'')+'"><meter min="0" max="100" value="'+w.percent+
-      '" aria-label="'+esc(label+' restant')+'"></meter></div>':''
-    return '<div class="ovQuotaWindow"><div class="ovQuotaValue"><span>'+esc(label)+'</span><strong'+
-      (!past&&(w.blocked||!stale&&w.percent===0)?' class="quotaAlert"':'')+'>'+esc(remaining)+'</strong></div>'+meter+
+    const meter=past||w.blocked&&!stopped?'':quotaMeter(label,w.percent,state,gap)
+    const badge=stopped?'Arrêt':alert?(w.percent<=10?'Quota bas':'Alerte'):''
+    return '<div class="ovQuotaWindow '+state+'"><div class="ovQuotaValue"><span>'+esc(label)+'</span><span class="ovQuotaRemaining">'+
+      (badge?'<span class="ovQuotaBadge">'+badge+'</span>':'')+'<strong>'+esc(remaining)+'</strong></span></div>'+meter+
       '<div class="ovQuiet">'+esc([date,observed].filter(Boolean).join(' · ')||'Date du relevé non communiquée')+'</div>'+
       (pace?'<div class="ovQuiet" data-tip="Écart en points entre la consommation et le temps écoulé dans cette fenêtre. Une avance signifie que le quota se vide plus vite que le cycle.">'+esc(pace)+'</div>':'')+
       (forecast?'<div class="ovQuiet'+(atRisk?' quotaAlert':'')+'">'+esc(forecast)+'</div>':'')+'</div>'
@@ -81,20 +97,25 @@ export function quotaDetails(row,now=Date.now()/1000){
 
 function balance(r,i,project,entries,preview,now){
   const machines=r.machines||[...new Set(r.connections.map(c=>c.machine))]
-  const reserve=reserveInfo(r)
+  const live=r.windows.some(w=>{
+    const {past,stale}=quotaPace(w,r,now)
+    return !past&&!stale&&(w.blocked||w.percent===0)
+  })
+  const reserve=reserveInfo(r.exhausted&&!live?{...r,exhausted:false,stale:true}:r)
   const linked=entries.filter(e=>e.options.account&&r.connections?.some(c=>c.account===e.options.account&&
     (!e.options.machine||c.machine===e.options.machine)&&(!e.options.engine||e.options.engine===c.engine)))
   const proposed=preview?.row?.quotaGroup&&preview.row.quotaGroup===r.quotaGroup&&preview.row.engine===r.engine
   const summary=proposed?'<span class="status" data-tip="Cette recommandation concerne la sélection en cours, avant admission.">'+
     (preview.type==='manual'?'Choisi':'Recommandé')+'</span>':''
   const detail=project&&r.connections?.length>1?connections(r):machines.length?'<div class="ovQuiet">'+esc(machines.map(labelOfMachine).join(' · '))+'</div>':''
+  const email=r.email?'<div class="ovQuotaEmail">'+esc(r.email)+'</div>':''
   const renewal=r.renewal
   const billing=renewal?(renewal.cancelled?(renewal.at<=now?'Fin notée le ':'Fin prévue le '):
     renewal.at<=now?'Échéance passée à vérifier · ':'Renouvellement prévu le ')+quotaDate(renewal.at):''
   const next=linked.length?'<details class="ovImpacted"><summary>'+plural(linked.length,'profil avec ce compte','profils avec ce compte')+
     '</summary>'+linked.map(impacted).join('')+'</details>':''
   return '<div class="ovAccount"><div class="ovIdentity">'+provider(r.engine,21)+'<div class="grow"><div class="ovFlex"><strong>'+
-    esc(quotaIdentity(r,i))+'</strong>'+summary+'</div>'+detail+(billing?'<div class="ovQuiet">'+esc(billing)+'</div>':'')+
+    esc(quotaIdentity(r,i))+'</strong>'+summary+'</div>'+email+detail+(billing?'<div class="ovQuiet">'+esc(billing)+'</div>':'')+
     (reserve?'<div class="ovQuiet '+(r.disabled||r.exhausted?'quotaAlert':'')+'">'+esc(reserve)+'</div>':'')+'</div></div>'+
     quotaDetails(r,now)+next+'</div>'
 }

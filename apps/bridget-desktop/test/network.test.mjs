@@ -349,6 +349,42 @@ test('mesures réservées au contrôle, sans relais et sans effet sur les échan
   assert.ok((await viewer.call('tree')).agents)
 })
 
+test('les adresses de quota restent réservées à la fenêtre locale et au portail de gestion associé',async t=>{
+  const [source,management,guest]=await stations(t,['centre','gestion','simple'])
+  for(const node of [source,management,guest])node.config.measurements=source.id
+  for(const node of [management,guest])node.config.portal={origin,port:0,requireSSO:true}
+  management.config.tools=true
+  source.measure=async()=>({now:1234,accounts:[{email:'compte@example.test',label:'Studio'}]})
+  const params={days:7,limits:true}
+  async function web(node){
+    const url='http://127.0.0.1:'+node.station.portal.address().port+'/bureau/'
+    const {code}=await node.call('deviceCode',{})
+    const response=await fetch(url+'pair',{method:'POST',redirect:'manual',body:new URLSearchParams({code,name:'Téléphone'}),
+      headers:{origin,'x-authenticated-sub':'titulaire'}})
+    assert.equal(response.status,303)
+    const cookie=response.headers.get('set-cookie').split(';')[0]
+    return async (principal='titulaire',extra={})=>fetch(url+'api',{method:'POST',headers:{origin,cookie,
+      'x-authenticated-sub':principal,'content-type':'application/json'},
+      body:JSON.stringify({name:'overview',params,withAccountEmail:true,...extra})})
+  }
+  await source.open()
+  await management.open()
+  await guest.open()
+  const owner=await web(management),simple=await web(guest)
+  // Vérifier aussi l'ordre des lectures dans les deux sens : aucun relevé
+  // réutilisé côté source ne doit franchir la frontière d'accès.
+  for(const get of [simple,owner,owner,simple]){
+    const response=await get()
+    assert.equal(response.status,200)
+    assert.match(response.headers.get('cache-control'),/no-store/)
+    const {value}=await response.json()
+    assert.equal(value.accounts[0].email,get===owner?'compte@example.test':undefined)
+  }
+  assert.equal((await owner('autre')).status,401)
+  assert.equal((await simple('titulaire',{params:{...params,withAccountEmail:true}})).status,400)
+  assert.equal((await guest.call('overview',params)).accounts[0].email,'compte@example.test')
+})
+
 test('un lecteur ancien ne masque pas les mesures et les références restent dans le service',async t=>{
   const [source,viewer,older]=await stations(t,['centre','poste','ancien'])
   source.config.measurements=source.id

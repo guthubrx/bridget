@@ -171,9 +171,21 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
 .ovQuotaWindows,.ovQuotaWindow{display:grid;min-width:0;gap:4px}
 .ovQuotaWindows{gap:12px}
 .ovQuotaValue{display:flex;justify-content:space-between;align-items:baseline;gap:4px 12px;flex-wrap:wrap;font-size:13px}
-.ovQuotaValue .quotaAlert{color:var(--warn)}
-.ovQuotaWindow .meter meter{height:8px}
-.ovAccount .meter.stale meter{opacity:.68}
+.ovQuotaRemaining{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 9px}
+.ovQuotaBadge{font-size:11px;font-weight:650;border:1px solid currentColor;border-radius:4px;padding:0 5px}
+.ovQuotaWindows{--quota-default-ink:#3669b1;--quota-default-bar:#4c79ba}
+html[data-mode=dark] .ovQuotaWindows{--quota-default-ink:#a6c8ff;--quota-default-bar:#76a9fa}
+.ovQuotaWindow{--quota-ink:var(--quota-default-ink);--quota-bar:var(--quota-default-bar)}
+.ovQuotaWindow.quotaWarn{--quota-ink:var(--warn);--quota-bar:#d58326}
+.ovQuotaWindow.quotaStop{--quota-ink:var(--err);--quota-bar:var(--err)}
+.ovQuotaWindow.quotaStale{--quota-ink:var(--muted);--quota-bar:var(--muted)}
+.ovQuotaWindow:is(.quotaWarn,.quotaStop) :is(.ovQuotaBadge,.ovQuotaRemaining strong){color:var(--quota-ink)}
+.ovQuotaTrack{position:relative;background:var(--border);height:7px;overflow:hidden;border-radius:6px}
+.ovQuotaFill,.ovQuotaGap{position:absolute;inset-block:0;inset-inline-start:0}
+.ovQuotaFill{background:var(--quota-bar);border-radius:6px}
+.ovQuotaGap{background:repeating-linear-gradient(130deg,var(--quota-ink) 0 1px,var(--panel) 1px 3px,var(--quota-ink) 3px 4px);opacity:.85}
+.ovQuotaTrack.quotaStop{background:repeating-linear-gradient(130deg,var(--quota-bar) 0 2px,color-mix(in srgb,var(--quota-bar) 18%,var(--panel)) 2px 6px)}
+.ovQuotaEmail{color:var(--text-2);font-size:12px;overflow-wrap:anywhere;user-select:text;margin-top:3px}
 .ovIdentity{display:flex;gap:11px;align-items:flex-start;overflow-wrap:anywhere}
 .ovIdentity .ovQuiet,.ovIdentity .sharedQuota{margin-top:5px}
 .ovIdentity strong{font-size:13px;font-weight:595}

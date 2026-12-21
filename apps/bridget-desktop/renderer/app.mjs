@@ -10,14 +10,14 @@ import { startTransfers } from './transfer.mjs'
 import { startHistory } from './history.mjs'
 import { startSettings } from './settings.mjs'
 import { prepareWork,startMissions } from './mission.mjs'
-import { startOverview,restoreDestination,leaveOverview } from './overview.mjs'
+import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateThreadReports } from './overview.mjs'
 import { createReceiptReader } from './checks.mjs'
 
 let viewEpoch=0, refreshEpoch=0, reloadEpoch=0
 let lastContact=Date.now()
 function availability(time){
   if(!!time!==!!s.offline){
-    s.report=null
+    clearReports()
     s.pendingIssues=null
     s.quota=null
   }
@@ -60,12 +60,12 @@ async function reload({resetDraft=false,end=false,background=false}={}){
     f.jobs=f.jobs.concat(before.jobs.filter(j=>keys.has(j.key)&&!f.jobs.some(other=>other.key===j.key)))
     f.hasOlder=before.hasOlder
   }
-  const changed=before.origin&&s.report?.byThread.has(f.id)&&
+  const changed=before.origin&&
     (before.messages.length!==f.messages.length||before.messages.some((m,i)=>{
       const next=f.messages[i]
       return m.id!==next.id||m.role!==next.role||m.meta?.turn!==next.meta?.turn||m.meta?.steps!==next.meta?.steps
     }))
-  if(changed)s.report.loaded=0
+  if(changed)invalidateThreadReports(f.id)
   s.f=f
   availability(f.offline)
   if(resetDraft)mountComposer()

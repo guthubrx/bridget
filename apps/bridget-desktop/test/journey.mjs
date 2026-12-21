@@ -50,7 +50,7 @@ export async function measures(owner,relay,p,ids){
   relay.measure=async({days,fleet,limits})=>{
     if(limits){
       const observed=Math.floor(Date.now()/1000)-10
-      return {now:observed,accounts:[{engine:'codex',label:'Studio',machines:['atelier','maison'],fresh:true,
+      return {now:observed,accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',machines:['atelier','maison'],fresh:true,
         renewal:{at:observed+8*86400,cancelled:false},windows:[
           {i:0,label:'5h',percent:64,observed,resets:observed+4*3600,duration:18000},
           {i:1,label:'7j',percent:82,observed,resets:observed+5*86400,duration:604800,
@@ -100,8 +100,23 @@ export async function journey(page,owner,ids,output,source){
   await page.waitForSelector('.ovExplore[max="24"]')
   await act('period','90')
   await page.waitForSelector('.ovExplore[max="90"]')
-  await act('period','7')
-  await page.waitForSelector('.ovExplore[max="7"]')
+  const calls=[]
+  const watchMeasure=req=>{
+    if(req.url().endsWith('/bureau/api')&&req.method()==='POST'){
+      const {name,params}=req.postDataJSON()
+      if(name==='overview')calls.push(params.days)
+    }
+  }
+  page.on('request',watchMeasure)
+  try{
+    for(const period of ['7','1','90','7']){
+      const start=performance.now()
+      await act('period',period)
+      await page.waitForSelector('.ovExplore[max="'+(period==='1'?24:period)+'"]')
+      console.log('Retour au relevé en',Math.round(performance.now()-start),'ms pour',period,'jour(s)')
+    }
+    assert.deepEqual(calls,[],'Les périodes déjà consultées restent disponibles sans requête.')
+  }finally{page.off('request',watchMeasure)}
   await act('usageFilters')
   await page.selectOption('#modal [name=project]',{label:'Twinz'})
   await page.selectOption('#modal [name=machine]',{label:'Mac de l’atelier'})
@@ -194,6 +209,9 @@ export async function journey(page,owner,ids,output,source){
   await page.waitForSelector('.ovAccount:has-text("Studio")')
   assert.equal(await page.locator('.ovAccount').count(),2)
   const studio=page.locator('.ovAccount').filter({hasText:'Studio'})
+  assert.equal(await studio.locator('.ovQuotaEmail').innerText(),'studio@example.test')
+  assert.equal(await studio.locator('.ovQuotaGap').count(),2)
+  assert.equal(await studio.locator('.ovQuotaWindow.quotaWarn').count(),2,'Deux fenêtres sont en alerte.')
   assert.match(await studio.innerText(),/64 % restants/)
   assert.match(await studio.innerText(),/Renouvellement prévu le/)
   assert.match(await studio.innerText(),/Remise à zéro le.+Relevé du/)
@@ -201,9 +219,17 @@ export async function journey(page,owner,ids,output,source){
   assert.match(await studio.innerText(),/Consommation en retard de 11 pts/)
   assert.match(await studio.innerText(),/Épuisement estimé.+rythme récent/)
   const production=page.locator('.ovAccount').filter({hasText:'Production'})
+  assert.equal(await production.locator('.ovQuotaWindow.quotaStop').count(),1)
+  assert.equal(await production.locator('.ovQuotaWindow.quotaStale').count(),1)
   assert.match(await production.innerText(),/84 % au dernier relevé/)
   assert.doesNotMatch(await production.innerText(),/Consommation en (avance|retard)|Épuisement estimé/)
   await save('unifie-09-parc')
+  await act('theme')
+  await save('unifie-09-parc-sombre')
+  await page.setViewportSize({width:390,height:844})
+  await save('unifie-09-parc-mobile')
+  await page.setViewportSize({width:1420,height:900})
+  await act('theme')
   await act('returnToWork')
   await page.waitForSelector('.modelOption')
   assert.equal(await page.inputValue('.picker [name=account]'),'codex-Travail')

@@ -57,7 +57,8 @@ function hero(d,rows,graph,total,chosen,cost){
   const missions=new Set(rows.map(r=>r.task).filter(Boolean))
   const value=metric(total,cost)
   const name=cost?'Coût estimé':'Jetons traités'
-  const source=cost?dollarNote:'Entrée hors cache, cache lu, cache écrit et sortie, d’après les mesures reçues par Bridget. Les réponses sans mesure ne sont pas estimées.'
+  const source=(cost?dollarNote:'Entrée hors cache, cache lu, cache écrit et sortie, d’après les mesures reçues par Bridget. Les réponses sans mesure ne sont pas estimées.')+
+    ' Relevé du '+stamp(d.now*1000)+'.'
   const timeRange=periodLabel(d,points[0].key,true)+' au '+periodLabel(d,points.at(-1).key,true)
   const legend=engines.map(t=>'<button type="button" class="ovEngine" data-act="isolateEngine" data-id="'+esc(t.key)+
     '" data-tip="'+esc('Filtrer sur '+labelOfEngine(t.key)+'. '+(share(amount(t,cost),amount(total,cost))||'Part inconnue')+(cost?' du coût chiffré.':' des jetons.'))+'">'+
@@ -161,7 +162,11 @@ function reset(){
 export function startUsage(){
   register({
     drawUsage,usageFilters:filters,clearUsage:reset,
-    usageTab(tab){s.usage.tab=tab;return go('paintOverview')},
+    usageTab(tab){
+      s.usage.tab=tab
+      if(tab==='limits'&&s.usage.scope==null&&stations?.measurements)s.usage.scope='all'
+      return go('paintOverview')
+    },
     period(id){
       s.period=Number(id)
       s.usage.day=''
