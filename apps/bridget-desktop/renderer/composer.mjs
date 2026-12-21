@@ -72,7 +72,8 @@ export function controls(){
     locked()?'<div class="line wrap">'+icon('LockKeyhole')+'<span>Lecture seule · '+(moved?'Transfert vers ':'Préparation pour ')+esc(peer?.label||'l’autre poste')+'</span>'+
       (!browser?button('transfer','ArrowRightLeft','Voir le transfert','Vérifier le poste responsable et reprendre la même passation.','small outlined',owner.id):
         moved&&peer?button('follow','ArrowRight','Ouvrir','Retrouver le fil sur son nouveau poste.','small outlined',owner.id):'')+'</div>':
-    disconnected&&remote()?'<span>Bridget désactivé sur le poste de cet agent.</span>':disconnected?button('settings','Unplug','Bridget désactivé · Régler la liaison','Votre texte reste sur ce Mac. Activez Bridget ou choisissez un agent local.','textlink','project'):''
+    disconnected&&remote()?'<span>Envoi à cet agent désactivé dans les réglages du projet.</span>':
+    disconnected?button('settings','Unplug','Envoi à cet agent désactivé · Régler la liaison','Ouvrir Projet et liaisons pour activer la messagerie. La lecture de l’historique reste disponible.','textlink','project'):''
   updateButtons()
   fit()
 }

@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, realpathSync, readFileSync } from 'node:fs'
 import { isolated } from './daemon.mjs'
 import { join,resolve } from 'node:path'
 import { stations } from './stations.mjs'
-import { attachSample,visibleUpdate } from './archive-sample.mjs'
+import { attachSample,visibleHistory,visibleUpdate } from './archive-sample.mjs'
 import { strict as assert } from 'node:assert'
 import { chromium } from 'playwright-core'
 import { listen } from '../main/server.mjs'
@@ -247,6 +247,7 @@ try{
   await page.waitForSelector('.person')
   await owner.call('syncControl',{action:'start'})
   await visibleUpdate(page,owner,source)
+  await visibleHistory(page,owner,source,()=>capture('web-13-historique'))
   await owner.call('syncControl',{action:'pause'})
   const {devices}=await call('devices')
   disconnecting=true

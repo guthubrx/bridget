@@ -191,6 +191,64 @@ test('deux demandes en file après une réponse en cours, puis achèvement de la
   assert.equal(ms[3].meta.partial,false)
 })
 
+test('pendant la première copie, ouvrir un fil fait passer son passé avant les autres historiques',async t=>{
+  const {sync,threadOf,thread,turn,user,final}=sample(t)
+  // Le dernier tour ne contient encore aucune réponse ni question visible.
+  thread('e')
+  turn('e',1,[user,final])
+  turn('e',2,[])
+  await sync.control('start')
+  await sync.scan()
+  while(sync.priority.size)await sync.copy(sync.priority.values().next().value)
+  const e=threadOf('e')
+  assert.equal(e.messages.length,0)
+  assert.equal(sync.opening(e),true)
+  assert.equal(sync.opening({id:e.id}),false)
+  turn('a',3,[{...user,text:'Question urgente'}])
+  await sync.scan()
+  const order=[]
+  const copy=sync.copy.bind(sync)
+  sync.copy=async entry=>{
+    order.push(entry.row.thread_id)
+    await copy(entry)
+  }
+  await drain(sync)
+  assert.deepEqual(order.slice(0,3),['a','a','e'])
+  assert.equal(threadOf('e').messages.length,2)
+  assert.equal(threadOf('a').messages.at(-1).body,'Question urgente')
+  assert.equal(sync.opening(threadOf('e')),false)
+  assert.equal(sync.preferred,null)
+})
+
+test('un fil déjà repris reste compté pendant les lectures suivantes de la réponse en cours',async t=>{
+  const {sync,turn,final,db}=sample(t)
+  turn('a',3,[{...final,streaming:true}],'running')
+  await sync.control('start')
+  assert.equal((await drain(sync)).copied,2)
+  db.exec("UPDATE "+prefix+"turn_items SET updated_at='2026-01-03' WHERE run_id='a3'")
+  await sync.scan()
+  assert.ok(sync.priority.size>0)
+  assert.equal(sync.status().copied,2)
+})
+
+test('une page ancienne sans autre tour est complète dès sa première lecture',async t=>{
+  const {sync,thread,db,threadOf}=sample(t)
+  thread('e',{historyOrigin:'v1_import'})
+  db.exec('CREATE TABLE '+prefix+'messages(message_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT,role TEXT,created_at TEXT,updated_at TEXT,payload_json TEXT)')
+  for(let i=0;i<48;i++){
+    db.prepare('INSERT INTO '+prefix+'messages VALUES (?,?,NULL,?,?,?,?)').run('m'+i,'e','user','2020-01-01','2020-01-01',
+      JSON.stringify({role:'user',createdBy:'user',text:'Question '+i}))
+  }
+  await sync.control('start')
+  await sync.scan()
+  while(sync.priority.size)await sync.copy(sync.priority.values().next().value)
+  assert.equal(threadOf('e').messages.length,48)
+  assert.equal(sync.status().copied,1)
+  assert.equal(sync.backlog.has(sync.entries.get('e')),false)
+  await drain(sync)
+  assert.equal(threadOf('e').messages.length,48)
+})
+
 test('ancien format, deux réponses sans tour et plusieurs niveaux de bifurcations',async t=>{
   const {sync,db,thread,threadOf,turn,user}=sample(t)
   db.exec("UPDATE "+prefix+"threads SET payload_json=json_set(payload_json,'$.historyOrigin','v1_import') WHERE thread_id='a'")

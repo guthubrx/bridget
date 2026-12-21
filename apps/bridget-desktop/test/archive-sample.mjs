@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { mkdirSync, writeFileSync } from 'node:fs'
+import assert from 'node:assert/strict'
 
 // Brancher seulement un profil d'essai vide. Aucun accès à la source du compte.
 export function attachSample(post){
@@ -29,6 +30,50 @@ export async function visibleUpdate(ui,post,sample){
 }
 
 export const prefix='orchestration_v2_projection_'
+
+// Suspendre uniquement la lecture du premier tour de cette source fictive.
+// La fenêtre doit indiquer la première copie et afficher le texte dès son arrivée.
+export async function visibleHistory(ui,post,sample,capture){
+  const {archive}=post.station.service
+  const original=archive.copyTurn
+  const gate=Promise.withResolvers(),waiting=Promise.withResolvers()
+  const timeout=setTimeout(()=>waiting.reject(Error('Le rattrapage du fil ne démarre pas.')),12000)
+  archive.copyTurn=async function(reader,p,f,run,...args){
+    if(run.run_id==='e1'){
+      waiting.resolve(f)
+      await gate.promise
+    }
+    return original.call(this,reader,p,f,run,...args)
+  }
+  const text='Le contrôle a bien été effectué hier.'
+  try{
+    sample.thread('e')
+    sample.db.exec("UPDATE "+prefix+"threads SET project_id='one',title='Contrôle des plans' WHERE thread_id='e'")
+    sample.turn('e',1,[{...sample.user,text:'Où en est le contrôle des plans ?'},{...sample.final,text}])
+    sample.turn('e',2,[])
+    const f=await waiting.promise
+    await ui.reload({waitUntil:'domcontentloaded'})
+    const section=ui.locator('[data-act=foldProject][data-id="'+f.project+'"]')
+    await section.waitFor()
+    if(await section.getAttribute('aria-expanded')==='false')await section.click()
+    await ui.click('[data-act=agent][data-id="'+f.agent+'"]')
+    const state=ui.locator('.feed .emptyHome')
+    await state.waitFor()
+    await capture()
+    assert.match(await state.innerText(),/Récupération des messages/)
+    assert.doesNotMatch(await state.innerText(),/premier message/)
+    assert.match(await ui.locator('.connectionNote').innerText(),/Envoi à cet agent désactivé/)
+    assert.equal(await ui.locator('#send').isDisabled(),true)
+  }finally{
+    clearTimeout(timeout)
+    archive.copyTurn=original
+    gate.resolve()
+  }
+  await ui.getByText(text,{exact:true}).first().waitFor({timeout:9500})
+  assert.equal(await ui.getByText(text,{exact:true}).count(),1)
+  assert.equal(await ui.locator('.feed .emptyHome').count(),0)
+}
+
 export function archiveSample(dir){
   const source=join(dir,'statev2.sqlite')
   const db=new DatabaseSync(source)

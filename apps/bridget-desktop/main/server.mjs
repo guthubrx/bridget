@@ -88,6 +88,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
           if(remote)emit({type:'remote-change',thread:params.thread||params.id})
         }
         if(name==='tree')return {...result,station:{id,label,version},revision}
+        if(name==='thread'&&sync?.opening(result))return {...result,recovering:true}
         return result
       }finally{active--}
     }

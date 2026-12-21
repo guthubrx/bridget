@@ -37,6 +37,20 @@ export class ArchiveSync {
     this.schedule(0)
   }
   get pending(){return this.priority.size+this.backlog.size>0}
+  // La lecture d’un fil déjà retenu peut changer l’ordre du rattrapage,
+  // jamais son périmètre ni le droit d’activer la copie depuis un navigateur.
+  opening(thread){
+    if(this.mode!=='on'||this.error||!this.backlog.size||thread.origin?.source!=='t3')return false
+    const source=this.s.one("SELECT remote FROM origins WHERE thread=? AND source='t3'",thread.id)
+    const entry=this.entries.get(source?.remote)
+    if(!this.backlog.has(entry)||entry.onlyMissing)return false
+    if(thread.hasOlder){
+      if(this.preferred===entry)this.preferred=null
+      return false
+    }
+    this.preferred=entry
+    return true
+  }
   status(){
     let copied=0,available=0,missing=0
     let present=false
@@ -71,7 +85,10 @@ export class ArchiveSync {
       this.mode=this.s.setPref(pref,'paused')
       clearTimeout(this.timer)
       await this.task
-      if(this.mode==='paused')this.disconnect()
+      if(this.mode==='paused'){
+        this.disconnect()
+        this.notify()
+      }
     }else{
       if(action==='start')this.mode=this.s.setPref(pref,'on')
       requireThat(this.mode==='on','Reprenez la synchronisation pour actualiser les fils.')
@@ -126,6 +143,7 @@ export class ArchiveSync {
     const visible=new Set(rows.map(r=>r.thread_id))
     for(const [id,entry] of this.entries){
       if(!index.has(id)||(!replacing||replacing.has(id))&&!visible.has(id)){
+        if(this.preferred===entry)this.preferred=null
         this.backlog.delete(entry)
         this.priority.delete(entry)
         this.entries.delete(id)
@@ -156,6 +174,7 @@ export class ArchiveSync {
       const initial=entry.stamp===undefined||!this.index&&entry.stamp!==stamp
       if(initial||repair||reset&&this.backlog.has(entry)){
         entry.onlyMissing=!initial&&!entry.problem&&entry.done&&entry.missing>0
+        if(!entry.onlyMissing)entry.done=false
         entry.runs=null
         entry.recent=null
         entry.problem=null
@@ -163,13 +182,16 @@ export class ArchiveSync {
         this.backlog.add(entry)
       }
       if(initial||repair||entry.stamp!==stamp||head.floor!=null||active(head.status)||reset){
-        entry.done=false
         entry.stamp=stamp
         entry.head=head
         entry.refresh=true
         this.priority.add(entry)
       }
     }
+    // Traiter les historiques courts avant les longues branches.
+    // Les nouvelles réponses et le fil consulté restent prioritaires.
+    if(!this.index)this.backlog=new Set([...this.backlog].sort((a,b)=>
+      Number(!!a.row.forkedFrom)-Number(!!b.row.forkedFrom)||(a.head.ordinal??0)-(b.head.ordinal??0)))
     if(retryDue||reset||rows.length)this.archive.paths=null
     if(retryDue||reset){
       this.retryAt=now+5*60000
@@ -197,7 +219,15 @@ export class ArchiveSync {
       // Ne pas sauter les tours intervenus pendant la veille, même si plusieurs
       // se terminent entre deux lectures. Relire aussi le dernier tour connu.
       const next=head.floor??head.ordinal
-      const recent=await reader.since({thread_id:row.thread_id,historyOrigin:row.historyOrigin},next==null?null:Math.min(entry.ordinal??next,next))
+      let recent
+      if(next==null&&!row.forkedFrom&&this.backlog.has(entry)&&!entry.runs&&!entry.onlyMissing){
+        // La dernière page est souvent la seule. Conserver les pages plus
+        // anciennes pour la suite au lieu de recommencer la même lecture.
+        entry.runs=await reader.turns(row)
+        recent=entry.runs.splice(-1)
+      }else{
+        recent=await reader.since({thread_id:row.thread_id,historyOrigin:row.historyOrigin},next==null?null:Math.min(entry.ordinal??next,next))
+      }
       entry.recent=[...new Map([...(entry.recent||[]),...recent].map(r=>[r.run_id,r])).values()]
       entry.refresh=false
       entry.ordinal=next??0
@@ -225,7 +255,7 @@ export class ArchiveSync {
       this.priority.add(entry)
       return
     }
-    if(urgent&&this.backlog.has(entry)||!urgent&&entry.runs.length)return
+    if(this.backlog.has(entry)&&(!entry.runs||entry.runs.length))return
     this.backlog.delete(entry)
     entry.runs=null
     entry.onlyMissing=false
@@ -252,7 +282,7 @@ export class ArchiveSync {
     }
     const end=performance.now()+26
     while(this.pending&&!this.stopped&&this.mode==='on'&&!this.reset&&performance.now()<end){
-      const entry=first(this.priority)||first(this.backlog)
+      const entry=first(this.priority)||this.preferred||first(this.backlog)
       this.archive.busy=true
       try{
         await this.copy(entry)
@@ -264,7 +294,13 @@ export class ArchiveSync {
         entry.problem=failure(error)
         entry.done=false
         if(entry.problem===space)throw error
-      }finally{this.archive.busy=false}
+      }finally{
+        this.archive.busy=false
+        if(this.preferred===entry&&!this.backlog.has(entry)){
+          this.preferred=null
+          this.dirty=true
+        }
+      }
     }
     if(this.dirty&&(!this.pending||!this.published||now-this.published>1600)){
       this.published=now

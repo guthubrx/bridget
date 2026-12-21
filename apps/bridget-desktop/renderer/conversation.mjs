@@ -157,7 +157,8 @@ export function renderConversation({end=false,earlier=false}={}){
     (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')+
     f.messages.map(display).join('')+
     (f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')+'</div>':
-    '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
+    f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
+    '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
   wiredSteps(host,f)
   for(const d of all('details[data-collapse]',host))d.addEventListener('toggle',()=>{
