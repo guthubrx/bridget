@@ -50,14 +50,18 @@ export async function measures(owner,relay,p,ids){
   relay.measure=async({days,fleet,limits})=>{
     if(limits){
       const observed=Math.floor(Date.now()/1000)-10
-      return {now:observed,accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',machines:['atelier','maison'],fresh:true,
+      return {now:observed,routing:[
+        {engine:'codex',family:'Codex',mode:'auto',account:0},
+        {engine:'claude',family:'Claude',mode:'relay',account:null}
+      ],accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',machines:['atelier','maison'],fresh:true,
         renewal:{at:observed+8*86400,cancelled:false},windows:[
           {i:0,label:'5h',percent:64,observed,resets:observed+4*3600,duration:18000},
           {i:1,label:'7j',percent:82,observed,resets:observed+5*86400,duration:604800,
             recentRate:5,projectionAt:observed}]},
         {engine:'claude',label:'Production',machines:['maison'],fresh:true,exhausted:true,windows:[
           {i:0,label:'5h',percent:0,observed,resets:observed+400},
-          {i:1,label:'Fable · 7j (50 %)',percent:84,observed:observed-600,resets:observed+4*86400,duration:604800}]}]}
+          {i:1,label:'Fable · 7j (50 %)',percent:84,observed:observed-600,resets:observed+4*86400,duration:604800}]},
+        {engine:'codex',label:'',machines:['atelier'],windows:[]}]}
     }
     if(fleet)return {now,machines:[{id:'atelier',reachable:true,master:false,system:'macOS',engines:['codex','claude'],version:'1.0'},
       {id:'maison',reachable:false,master:true,system:'Linux',engines:[]}],
@@ -206,10 +210,16 @@ export async function journey(page,owner,ids,output,source){
   assert.equal(await page.locator('.ovAccount').count(),3)
   await save('unifie-08-limites')
   await page.selectOption('.ovQuotaScope select','all')
-  await page.waitForSelector('.ovAccount:has-text("Studio")')
+  await page.waitForSelector('.ovAccount:has-text("studio@example.test")')
   assert.equal(await page.locator('.ovAccount').count(),2)
-  const studio=page.locator('.ovAccount').filter({hasText:'Studio'})
-  assert.equal(await studio.locator('.ovQuotaEmail').innerText(),'studio@example.test')
+  const studio=page.locator('.ovAccount').filter({hasText:'studio@example.test'})
+  assert.equal(await studio.locator('.ovQuotaName').innerText(),'studio@example.test')
+  assert.match(await studio.innerText(),/En tête · Codex/)
+  assert.match(await studio.innerText(),/Connexions sur Mac de l’atelier · Poste maison/)
+  assert.match(await page.innerText('.ovBalances'),/Automatique · Zéro gâchis/)
+  assert.match(await page.innerText('.ovBalances'),/Relais/)
+  assert.match(await page.innerText('.ovBalances'),/1 entrée sans relevé/)
+  assert.doesNotMatch(await page.innerText('.ovBalances'),/Quota non communiqué|Abonnement \d+/)
   assert.equal(await studio.locator('.ovQuotaGap').count(),2)
   assert.equal(await studio.locator('.ovQuotaWindow.quotaWarn').count(),2,'Deux fenêtres sont en alerte.')
   assert.match(await studio.innerText(),/64 % restants/)

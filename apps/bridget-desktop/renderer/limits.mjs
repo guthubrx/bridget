@@ -26,10 +26,12 @@ function impacted(entry){
   return '<div class="ovLine"><div class="grow"><strong>'+esc(labelOfAgent(a.id))+'</strong><div class="ovQuiet '+
     (restricted?'quotaAlert':'')+'">'+esc(description)+'</div></div><div class="ovButtons">'+open+profile+'</div></div>'
 }
-function quotaIdentity(r,i){
+function quotaIdentity(r){
+  if(r.email)return r.email
   const raw=accountName(r)
-  return raw==='Compte demandé'?'Abonnement '+(i+1):raw
+  return raw==='Compte demandé'?'Compte sans adresse':raw
 }
+const routingMode={auto:'Automatique · Zéro gâchis',relay:'Relais',manual:'Manuel'}
 export function reserveInfo(r){
   return r.disabled?'Connexion indisponible':r.exhausted?'Quota épuisé':r.stale?'Relevé à actualiser':!r.fresh?'Connexion à vérifier':''
 }
@@ -95,7 +97,7 @@ export function quotaDetails(row,now=Date.now()/1000){
   }).join('')+(row.empty&&row.hasCredits?note('Des crédits sont signalés en plus du quota inclus.'):'')+'</div>'
 }
 
-function balance(r,i,project,entries,preview,now){
+function balance(r,project,entries,preview,now,preferred=[]){
   const machines=r.machines||[...new Set(r.connections.map(c=>c.machine))]
   const live=r.windows.some(w=>{
     const {past,stale}=quotaPace(w,r,now)
@@ -107,15 +109,16 @@ function balance(r,i,project,entries,preview,now){
   const proposed=preview?.row?.quotaGroup&&preview.row.quotaGroup===r.quotaGroup&&preview.row.engine===r.engine
   const summary=proposed?'<span class="status" data-tip="Cette recommandation concerne la sélection en cours, avant admission.">'+
     (preview.type==='manual'?'Choisi':'Recommandé')+'</span>':''
-  const detail=project&&r.connections?.length>1?connections(r):machines.length?'<div class="ovQuiet">'+esc(machines.map(labelOfMachine).join(' · '))+'</div>':''
-  const email=r.email?'<div class="ovQuotaEmail">'+esc(r.email)+'</div>':''
+  const preference=preferred.length?'<div class="ovQuotaPriority"><span class="status" data-tip="Premier compte du classement du parc pour cette famille. Bridget vérifie les comptes compatibles à chaque envoi.">En tête · '+
+    esc(preferred.join(' et '))+'</span></div>':''
+  const detail=project&&r.connections?.length>1?connections(r):machines.length?'<div class="ovQuiet">Connexions sur '+esc(machines.map(labelOfMachine).join(' · '))+'</div>':''
   const renewal=r.renewal
   const billing=renewal?(renewal.cancelled?(renewal.at<=now?'Fin notée le ':'Fin prévue le '):
     renewal.at<=now?'Échéance passée à vérifier · ':'Renouvellement prévu le ')+quotaDate(renewal.at):''
   const next=linked.length?'<details class="ovImpacted"><summary>'+plural(linked.length,'profil avec ce compte','profils avec ce compte')+
     '</summary>'+linked.map(impacted).join('')+'</details>':''
-  return '<div class="ovAccount"><div class="ovIdentity">'+provider(r.engine,21)+'<div class="grow"><div class="ovFlex"><strong>'+
-    esc(quotaIdentity(r,i))+'</strong>'+summary+'</div>'+email+detail+(billing?'<div class="ovQuiet">'+esc(billing)+'</div>':'')+
+  return '<div class="ovAccount"><div class="ovIdentity">'+provider(r.engine,21)+'<div class="grow"><div class="ovFlex"><strong class="ovQuotaName">'+
+    esc(quotaIdentity(r))+'</strong>'+summary+'</div>'+preference+detail+(billing?'<div class="ovQuiet">'+esc(billing)+'</div>':'')+
     (reserve?'<div class="ovQuiet '+(r.disabled||r.exhausted?'quotaAlert':'')+'">'+esc(reserve)+'</div>':'')+'</div></div>'+
     quotaDetails(r,now)+next+'</div>'
 }
@@ -155,7 +158,7 @@ async function drawLimits({put,area,active,refresh,tabs}){
       (!remote()&&s.p?button('settings','Plug','Liaisons du projet','Voir les intégrations actives.','outlined','project'):'')
     return
   }
-  let accounts,entries=[],preview,subtitle,projectRows
+  let accounts,entries=[],preview,subtitle,projectRows,routing=[]
   try{
     if(p){
       const selection=s.limitSelection&&p.id===s.p?.id?s.limitSelection.options:null
@@ -173,20 +176,32 @@ async function drawLimits({put,area,active,refresh,tabs}){
       const data=await go('readReport',{limits:true,refresh})
       if(!active())return
       accounts=data.accounts
-      subtitle='Relevé de tous les abonnements connus du service. La disponibilité pour un envoi dépend du projet et du modèle.'
+      routing=Array.isArray(data.routing)?data.routing:[]
+      subtitle=routing.length?
+        'Le classement du parc donne le compte en tête par famille. À l’envoi, Bridget reclasse les comptes compatibles avec le projet, le modèle et la machine. Le reçu indique le compte retenu.':
+        'Les comptes sont regroupés par fournisseur. La disponibilité pour un envoi dépend du projet, du modèle et de la machine.'
     }
   }catch(e){
     if(active())host.innerHTML=errorHtml(e)+button('refreshOverview','RefreshCw','Réessayer','Actualiser les relevés. Aucun travail ne sera lancé.','outlined')
     return
   }
-  const visible=accounts.filter(r=>!r.disabled),hidden=accounts.filter(r=>r.disabled)
   const now=Date.now()/1000
-  const all=visible.concat(hidden)
-  const group=Map.groupBy(all,r=>r.engine)
+  const shown=accounts.map((r,index)=>({r,index})).filter(({r})=>r.windows.length||r.hasCredits)
+  const withoutReading=accounts.length-shown.length
+  const group=Map.groupBy(shown,({r})=>r.engine)
   const blocks=Array.from(group,([id,rows])=>{
-    const active=rows.filter(r=>!r.disabled),other=rows.filter(r=>r.disabled)
-    const display=r=>balance(r,all.indexOf(r),p,entries,preview,now)
-    return '<section class="ovPool"><div class="ovTop"><h3>'+esc(labelOfEngine(id))+'</h3></div>'+active.map(display).join('')+
+    const active=rows.filter(({r})=>!r.disabled),other=rows.filter(({r})=>r.disabled)
+    const modes=routing.filter(route=>route.engine===id&&Object.hasOwn(routingMode,route.mode))
+    const distinct=[...new Set(modes.map(route=>route.mode))]
+    const mode=distinct.length===1?routingMode[distinct[0]]:
+      modes.map(route=>route.family+' · '+routingMode[route.mode]).join(' / ')
+    const display=({r,index})=>balance(r,p,entries,preview,now,
+      modes.filter(route=>route.account===index).map(route=>route.family))
+    const missing=modes.filter(route=>!rows.some(({index})=>route.account===index))
+    return '<section class="ovPool"><div class="ovTop"><h3>'+esc(labelOfEngine(id))+'</h3>'+
+      (mode?'<span class="ovQuiet">'+esc(mode)+'</span>':'')+'</div>'+
+      (missing.length?'<div class="ovQuiet ovQuotaMissing">'+esc(missing.map(route=>route.family+
+        (route.account===null?' · aucun compte en tête identifié':' · priorité sur un compte sans relevé')).join(' / '))+'</div>':'')+active.map(display).join('')+
       (other.length?'<details class="ovImpacted"><summary>'+plural(other.length,'connexion indisponible','connexions indisponibles')+'</summary>'+
         other.map(display).join('')+'</details>':'')+'</section>'
   })
@@ -194,7 +209,9 @@ async function drawLimits({put,area,active,refresh,tabs}){
     '<div class="ovIntro"><h2>Quota restant</h2>'+note(subtitle)+'</div>':
     empty('Aucune connexion pour cette sélection','Vérifiez les réglages du projet, le modèle et la machine.'))+
     (preview&&blocked(preview)?note(titleFor[preview.type]+'. Revenez au choix pour retirer une contrainte ou sélectionner un autre compte.'):'')+
-    blocks.join('')+(p?'<section class="ovDrafts" hidden></section>'+projectSummary(p,entries):'')
+    (accounts.length&&!shown.length?empty('Aucun quota communiqué','Actualisez les relevés ou vérifiez les connexions dans Gérer les abonnements.'):'')+
+    blocks.join('')+(withoutReading?'<div class="ovQuiet">'+esc(plural(withoutReading,'entrée sans relevé','entrées sans relevé'))+' · voir Gérer les abonnements</div>':'')+
+    (p?'<section class="ovDrafts" hidden></section>'+projectSummary(p,entries):'')
   if(!p||s.offline||s.noTree)return
   const {hits,issues}=await draftChecks({active,scope:p,known:projectRows})||{}
   if(!active()||!hits)return

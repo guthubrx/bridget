@@ -242,6 +242,30 @@ export async function fleetStatus(read){
   return {now:seconds(),machines,incidents}
 }
 
+const quotaPools={
+  antigravity:{gemini:'Gemini','3p':'Claude/GPT'},
+  claude:{default:'Claude',fable:'Fable'},
+  codex:{default:'Codex'},
+  cursor:{default:'Cursor'}
+}
+
+function quotaRouting(data){
+  const groups=Map.groupBy(list(data.arbitrage).filter(r=>r&&Object.hasOwn(quotaPools,r.engine)&&
+    Object.hasOwn(quotaPools[r.engine],r.pool)&&['auto','relay','manual'].includes(r.mode)),r=>r.engine+'/'+r.pool)
+  return [...groups.values()].flatMap(rows=>{
+    if(rows.length!==1)return []
+    const [row]=rows
+    const preferred=list(row.ranking).filter(r=>r.is_recommended===true)
+    const winner=preferred.length===1?preferred[0]:null
+    const matches=winner?.account_key&&winner.account_key===row.recommended_account_key&&
+      winner.eligible===true&&winner.enabled===true&&winner.logged_in===true?
+      data.subscriptions.flatMap((s,i)=>s.engine===row.engine&&(s.account_email||s.account_id||s.id)===winner.account_key&&
+        s.logged_in!==false?[i]:[]):[]
+    const index=matches.length===1?matches[0]:null
+    return [{engine:row.engine,family:quotaPools[row.engine][row.pool],mode:row.mode,account:index}]
+  })
+}
+
 export function publicLimits(data,now=seconds(),withAccountEmail=false){
   requireThat(Array.isArray(data?.subscriptions)&&data.subscriptions.length<=1000,'Quotas indisponibles.')
   const accounts=data.subscriptions.map(r=>{
@@ -258,16 +282,14 @@ export function publicLimits(data,now=seconds(),withAccountEmail=false){
     const hasCredits=r.engine==='codex'&&(r.credits_unlimited===true||Number(r.credits_balance)>0)
     // Les surnoms libres restent sur le poste du projet.
     const name=clean(r.account_label,80)
-    const aliases=new Set(machines.map(machine=>clean(r.engine)+'-'+machine))
-    const alias=list(r.connection_ids).find(id=>aliases.has(id))
-    const label=/^(principal|personnel|travail|secours|renfort|studio|production|test|pro|équipe)$/iu.test(name)?name:alias||''
+    const label=/^(principal|personnel|travail|secours|renfort|studio|production|test|pro|équipe|cursor|glm)$/iu.test(name)?name:''
     const email=r.account_email
     const identity=withAccountEmail&&typeof email==='string'&&email.length<=254&&
       /^[a-z0-9.!#$%&'*+=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email)?{email}:{}
     return {engine:clean(r.engine),label,observed,machines,windows,stale,ttl,observationsStale,renewal:quotaRenewal(data,r),disabled:r.logged_in===false,
       fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits,...identity}
   })
-  return {accounts,now}
+  return {accounts,now,routing:quotaRouting(data)}
 }
 function privateFile(path){
   const st=lstatSync(path)

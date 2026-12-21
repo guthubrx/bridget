@@ -327,7 +327,7 @@ test('les fenêtres gardent le rythme et l’échéance du bon abonnement sans e
     {engine:sub.engine,ranking:[revision]},{engine:sub.engine,ranking:[revision]}
   ],trajectories:[{...track,resets_at:now-1},track]}
   const [account]=publicLimits(report,now).accounts
-  assert.equal(account.label,'antigravity-berges')
+  assert.equal(account.label,'')
   assert.deepEqual(account.machines,['cartae','berges'])
   assert.equal(account.windows[2].label,'Claude/GPT · 7j')
   assert.equal(account.windows[3].label,'Durée non précisée')
@@ -347,6 +347,22 @@ test('les fenêtres gardent le rythme et l’échéance du bon abonnement sans e
   const [conflict]=publicLimits(ambiguous,now).accounts
   assert.equal(conflict.windows[1].recentRate,null)
   assert.equal(conflict.renewal,null)
+})
+
+test('la priorité par famille pointe uniquement vers un compte vérifié sans divulguer son identifiant',()=>{
+  const subs=['moi','autre'].map(local=>({engine:'antigravity',account_email:local+'@example.invalid',logged_in:true}))
+  const preferred=account_key=>({account_key,is_recommended:true,eligible:true,enabled:true,logged_in:true})
+  const pool=(name,index)=>({engine:'antigravity',pool:name,mode:'auto',
+    recommended_account_key:subs[index].account_email,ranking:[preferred(subs[index].account_email)]})
+  const arbitrage=[pool('gemini',0),pool('3p',1),pool('mauvaise-famille',0)]
+  const report=publicLimits({subscriptions:subs,arbitrage},now)
+  assert.deepEqual(report.routing,[
+    {engine:'antigravity',family:'Gemini',mode:'auto',account:0},
+    {engine:'antigravity',family:'Claude/GPT',mode:'auto',account:1}
+  ])
+  assert.doesNotMatch(JSON.stringify(report),/@example|mauvaise-famille/)
+  const conflict=publicLimits({subscriptions:[...subs,subs[0]],arbitrage:[...arbitrage,pool('3p',0)]},now)
+  assert.deepEqual(conflict.routing,[{engine:'antigravity',family:'Gemini',mode:'auto',account:null}])
 })
 
 test('seules les étapes des tours propres aux fils concernés sortent de la base',t=>{
