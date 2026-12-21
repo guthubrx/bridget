@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { chmodSync, lstatSync, mkdirSync, existsSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { custody,installCustody,writable } from './custody.mjs'
+import { History } from './history.mjs'
 
 export const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
 export function requireThat(condition,message) {
@@ -72,11 +74,13 @@ export class Store {
       CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, name TEXT NOT NULL,
         mime TEXT NOT NULL, size INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, thread TEXT REFERENCES threads, body TEXT NOT NULL, time INTEGER NOT NULL, seen INTEGER DEFAULT 0);
-      UPDATE jobs SET phase='failed',ended=unixepoch()*1000,details='{"error":"Réponse interrompue sur ce Mac. Votre question reste dans le fil."}' WHERE kind='local' AND phase IN ('working','emitted');
+      UPDATE jobs SET phase='failed',ended=unixepoch()*1000,details='{"error":"Réponse interrompue sur ce poste. Votre question reste dans le fil."}' WHERE kind='local' AND phase IN ('working','emitted');
       UPDATE jobs SET phase='unknown' WHERE phase='emitted';
       UPDATE jobs SET phase='refused', details='{"error":"Fermeture avant transmission. Le texte est récupérable."}' WHERE phase='prepared';
-      PRAGMA user_version=1;
     `)
+    this.history=new History(this)
+    installCustody(this)
+    this.db.exec('PRAGMA user_version=2')
   }
   close(){if(this.db.isOpen) this.db.close()}
   transaction(fn) {
@@ -165,19 +169,23 @@ export class Store {
     return {
       projects:this.all('SELECT * FROM projects ORDER BY rowid'),
       groups:this.all('SELECT * FROM groups_local ORDER BY rowid'),
-      agents:this.all(`SELECT a.*,(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY updated DESC,rowid DESC LIMIT 1) AS latest,
+      agents:this.all(`SELECT a.*,COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY updated DESC,rowid DESC LIMIT 1) AS latest,
         EXISTS(SELECT 1 FROM threads d WHERE d.agent=a.id AND archived=0 AND
-          (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a ORDER BY pilot DESC,favorite DESC,rowid`),
+          (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a LEFT JOIN custody c ON c.agent=a.id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`),
       alerts:this.all('SELECT * FROM alerts ORDER BY time DESC LIMIT 80'),
-      jobs:this.all(`SELECT key,thread,project,kind,phase,child,task,started,
-       (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,
-       substr(json_extract(payload,'$.question'),1,160) AS question FROM jobs
-       WHERE phase NOT IN ('finished','cancelled','failed','refused') ORDER BY started DESC LIMIT 200`),
+      jobs:this.pendingJobs(),
       prefs:this.pref('prefs'),view:this.pref('view')
     }
   }
+  pendingJobs(){
+    return this.all(`SELECT key,thread,project,kind,phase,child,task,started,
+       (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,
+       substr(json_extract(payload,'$.question'),1,160) AS question FROM jobs
+       WHERE phase NOT IN ('finished','cancelled','failed','refused') ORDER BY started DESC LIMIT 200`)
+  }
   newThread(agent,title='Nouvel échange') {
     const id=randomUUID(),a=this.must('agents',agent)
+    writable(this,agent)
     this.run('INSERT INTO threads(id,project,agent,target,title,updated,draft) VALUES(?,?,?,?,?,?,?)',id,a.project,agent,agent,line(title),Date.now(),json(empty()))
     return this.getThread(id)
   }
@@ -191,6 +199,7 @@ export class Store {
   }
   changeTarget(id,target,options={},context=''){
     const f=this.getThread(id),a=this.must('agents',target)
+    writable(this,target)
     requireThat(a.project===f.project,'Choisissez un agent du même projet.')
     requireThat(typeof context==='string' && context.length<=12000,'Contexte trop long.')
     const history=f.history.concat({target:f.target,options:f.options,handoff:f.handoff}).slice(-10)
@@ -221,7 +230,7 @@ export class Store {
     draft={files:[],...draft}
     requireThat(typeof draft.text==='string' && draft.text.length<=150000 && Array.isArray(draft.files) && draft.files.length<=12,'Brouillon trop volumineux.')
     const change=this.run('UPDATE threads SET draft=?, version=version+1 WHERE id=? AND version=?',json(draft),id,version)
-    requireThat(change.changes===1,'Brouillon modifié ailleurs. Conservez votre texte et rechargez cet échange.')
+    if(change.changes!==1)throw Object.assign(Error('Brouillon modifié ailleurs. Choisissez la version à conserver.'),{status:409})
     return {version:version+1}
   }
   list({project,agent,archived=false,query='',offset=0,favorites=false}={}) {
@@ -255,18 +264,29 @@ export class Store {
     this.run('UPDATE threads SET updated=? WHERE id=?',Date.now(),thread)
     return r.lastInsertRowid
   }
-  thread(id,before=Number.MAX_SAFE_INTEGER) {
+  thread(id,before,around) {
     const f=this.getThread(id)
-    const messages=this.all('SELECT * FROM messages WHERE thread=? AND id<? ORDER BY id DESC LIMIT 60',id,before).reverse()
+    const anchor=(before||around)?this.one('SELECT id,time FROM messages WHERE thread=? AND id=?',id,before||around):null
+    if(before||around)requireThat(anchor,'Le point de lecture n’appartient pas à ce fil.')
+    const messages=anchor?this.all('SELECT * FROM messages WHERE thread=? AND (time,id)<(?,?) ORDER BY time DESC,id DESC LIMIT ?',
+      id,anchor.time,anchor.id,around?20:60).reverse():
+      this.all('SELECT * FROM messages WHERE thread=? ORDER BY time DESC,id DESC LIMIT 60',id).reverse()
+    if(around)messages.push(...this.all('SELECT * FROM messages WHERE thread=? AND (time,id)>=(?,?) ORDER BY time,id LIMIT 40',id,anchor.time,anchor.id))
     const keys=[...new Set(messages.map(m=>m.job).filter(Boolean))]
     const jobs=keys.length?this.all('SELECT * FROM jobs WHERE thread=? AND key IN ('+keys.map(()=>'?').join(',')+') ORDER BY started',id,...keys):[]
-    return {...f,messages,jobs,hasOlder:Boolean(messages.length&&this.one('SELECT 1 FROM messages WHERE thread=? AND id<? LIMIT 1',id,messages[0].id))}
+    const first=messages[0],last=messages.at(-1)
+    const lease=custody(this,f.agent)
+    return {...f,messages,jobs,generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
+      hasOlder:Boolean(first&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)<(?,?) LIMIT 1',id,first.time,first.id)),
+      hasNewer:Boolean(around&&last&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)>(?,?) LIMIT 1',id,last.time,last.id))}
   }
   job(key){return this.one('SELECT * FROM jobs WHERE key=?',key)}
   begin({key,thread,kind,payload,text,version,consume=true,files=[]}){
     return this.transaction(()=>{
       requireThat(uuid(key) && !this.job(key),'Cette demande est déjà enregistrée.')
       const f=this.getThread(thread)
+      writable(this,f.agent)
+      writable(this,f.target)
       requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
       requireThat(!consume || (version===f.version && f.target===payload.target),'La saisie ou le destinataire a changé. Vérifiez le message.')
       requireThat(!consume || !this.one(`SELECT key FROM jobs WHERE thread=? AND kind<>'delegate' AND phase IN ('prepared','emitted','unknown') LIMIT 1`,thread),'Vérifiez d’abord le reçu de la demande en attente.')
@@ -316,19 +336,31 @@ export class Store {
   // Un journal complète la réponse, sans toucher à son reçu, à son état ni à sa date.
   recordJournal(source,page){
     if(!this.db.isOpen)return false
+    return this.transaction(()=>this.writeJournal(source,page))
+  }
+  writeJournal(source,page){
     const j=this.job(source.key)
     if(!j||j.child!==source.child||j.remoteId!==source.remoteId||j.task!==source.task)return false
     const details={...j.details,journalUnavailable:!page}
     let events=j.events
     if(page){
-      details.next=page.next
-      details.journalPartial=Boolean(details.journalPartial||page.partial)
+      details.next=Math.max(details.next||0,page.next)
+      details.journalPartial=Boolean(details.journalPartial||page.partial||page.events.some(e=>e.partial))
+      const body=j.result?this.must('messages',j.result).body.trim():null
       const seen=new Set(events.map(e=>e.seq))
-      events=events.concat(page.events.filter(e=>!seen.has(e.seq))).slice(-120)
-      if(j.result){
-        const body=this.must('messages',j.result).body.trim()
-        events=events.filter(e=>e.type!=='note'||e.text.trim()!==body)
+      const additions=[]
+      for(const e of page.events){
+        if(!Number.isSafeInteger(e.seq)||e.type==='note'&&e.text.trim()===body)continue
+        this.history.saveStep(j.thread,j.key,{ref:String(e.seq),position:e.seq,time:e.time||j.started,kind:e.type,
+          status:e.failed?'failed':'completed',label:e.text,detail:{text:e.text,input:e.input,output:e.output}})
+        if(seen.has(e.seq))continue
+        seen.add(e.seq)
+        const text=e.text.slice(0,e.type==='note'?6000:800),output=e.output?.slice(0,2500)
+        if(text!==e.text||output!==e.output||e.input)details.more=true
+        additions.push({type:e.type,kind:e.kind,text,output,seq:e.seq,time:e.time,failed:e.failed})
       }
+      events=events.concat(additions).filter(e=>e.type!=='note'||e.text.trim()!==body).sort((a,b)=>a.seq-b.seq).slice(-120)
+      details.steps=this.one('SELECT count(*) AS n FROM steps WHERE thread=? AND turn=?',j.thread,j.key).n
     }
     const changed=json(events)!==json(j.events)
     if(!changed&&json(details)===json(j.details))return false
@@ -344,8 +376,20 @@ export class Store {
   inbox(project){
     return this.all('SELECT id,payload,time FROM incoming WHERE project=? AND thread IS NULL ORDER BY time DESC LIMIT 100',project)
   }
-  resolveWaiting(project){
-    for(const entry of this.inbox(project)) this.route(project,entry.payload)
+  resolveWaiting(project,after){
+    if(after===undefined){
+      for(const entry of this.inbox(project))this.route(project,entry.payload)
+      return
+    }
+    // À l’annulation, traiter toute la période gelée, sans relire la boîte historique.
+    let cursor=after
+    for(;;){
+      const rows=this.all('SELECT rowid,payload FROM incoming WHERE project=? AND thread IS NULL AND rowid>? ORDER BY rowid LIMIT 100',
+        project,cursor)
+      for(const entry of rows)this.route(project,entry.payload)
+      if(rows.length<100)return
+      cursor=rows.at(-1).rowid
+    }
   }
   route(project,m){
     const ref=m.replyTo||null
@@ -355,9 +399,10 @@ export class Store {
       project,ref,ref,ref,m.task||null,m.task||null)
     if(matches.length!==1) return null
     const job=matches[0]
+    if(job.payload.transferred||custody(this,this.getThread(job.thread).agent).state!=='active')return null
     if(m.task && job.task && job.task!==m.task) return null
     if(m.from && (job.payload.address||job.child) && m.from!==(job.payload.address||job.child)) return null
-    this.run('UPDATE incoming SET thread=? WHERE project=? AND id=?',job.thread,project,m.id)
+    if(!this.run('UPDATE incoming SET thread=? WHERE project=? AND id=? AND thread IS NULL',job.thread,project,m.id).changes)return null
     if(!terminal.has(job.phase) && !m.notice && (job.kind==='message'||(m.task&&m.task===job.task))){
       this.progress(job.key,'finished',{body:m.text,meta:{sender:m.from,receipt:m.id}})
     }else if(!m.task || m.notice){

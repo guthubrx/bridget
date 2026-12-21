@@ -15,7 +15,9 @@ export function fit(){
   const root=$('#appShell')
   const rail=s.rail.etat()
   const w=root.clientWidth,h=root.clientHeight
-  const shrunk=rail.railCompact||!!(s.panel&&w<1030&&!s.wide)
+  const mobile=document.body.classList.contains('browser')&&w<=760
+  $('.as-main-col').inert=mobile&&$('#appSidebar').classList.contains('is-mobile-open')
+  const shrunk=!mobile&&(rail.railCompact||!!(s.panel&&w<1030&&!s.wide))
   const room=w-(shrunk?66:rail.largeurPx+6)
   const maxPanel=Math.max(290,room-390)
   const right=clamp(s.view.right||Math.round(w*.31),290,maxPanel)
@@ -92,6 +94,9 @@ export function mount(){
     voletDroitHtml:divider('rightResize','Largeur du volet droit')+
       '<section id="right" aria-label="Volet de travail"><div id="tabs"></div><div id="page"></div></section>'
   })
+  const station=document.createElement('div')
+  station.id='station'
+  $('.find').before(station)
   const settings=$('#btnSettings')
   settings.dataset.act='settings'
   settings.dataset.tip='Paramètres du bureau et du projet. ⌘ ,'
@@ -104,7 +109,7 @@ export function mount(){
     stockage:storage('nav'),surChangement:fit})
   theme.abonner(()=>{doAction('header');document.dispatchEvent(new CustomEvent('appearance'));fit()})
   register({theme:()=>theme.basculerClairSombre(),
-    menu:()=>{if(s.compact&&!s.rail.etat().railCompact)doAction('closePanel');else s.rail.basculerRail();fit()},
+    menu:()=>{if(innerWidth<=760&&document.body.classList.contains('browser')){s.rail.basculerMobile(false);return}if(s.compact&&!s.rail.etat().railCompact)doAction('closePanel');else s.rail.basculerRail();fit()},
     resetLayout:()=>{delete s.view.bottom;delete s.view.right;s.rail.basculerRail(false);s.rail.definirLargeur(280);fit();return saveView()}})
   resize()
   fit()

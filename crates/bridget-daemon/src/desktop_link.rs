@@ -218,6 +218,7 @@ fn allowed(name: &str, a: &Value) -> bool {
                     "reply_timeout",
                     "in_reply_to",
                     "intent",
+                    "cross_project_reason",
                 ],
             ) && a["to"]
                 .as_str()
@@ -230,6 +231,12 @@ fn allowed(name: &str, a: &Value) -> bool {
                 && a.get("reply_timeout")
                     .is_none_or(|v| v == 3600 && a["reply"] == true)
                 && a.get("in_reply_to").is_none_or(text_input)
+                && a.get("cross_project_reason").is_none_or(|v| {
+                    a.get("intent").is_none()
+                        && v.as_str().is_some_and(|s| {
+                            crate::communication::validate_cross_project_reason(Some(s)).is_ok()
+                        })
+                })
         }
         "bridget_auto_delegate" => allowed_delegation(a),
         "bridget_capabilities" => a == &json!({"compact":false}),
@@ -498,7 +505,28 @@ fn attention(
     json!({"items":entries,"truncated":truncated})
 }
 
+// Pour une migration, calculer les identités sans ouvrir de boîte ni
+// enregistrer une présence. La conversion reste celle de l'adaptateur.
+fn history_identities(input: impl Read) -> Result<Value, Failure> {
+    let ids: Vec<String> = serde_json::from_reader(input.take(INPUT_LIMIT))?;
+    if ids.len() > 4096
+        || ids
+            .iter()
+            .any(|id| id.is_empty() || id.len() > 512 || id.chars().any(char::is_control))
+    {
+        return Err("Liste de conversations invalide.".into());
+    }
+    Ok(Value::Array(
+        ids.iter()
+            .map(|id| Value::String(crate::t3code::stable_uuid(id)))
+            .collect(),
+    ))
+}
+
 pub fn run() -> Result<(), Failure> {
+    if std::env::args().nth(1).as_deref() == Some("--history-identities") {
+        return reply(&history_identities(std::io::stdin().lock())?);
+    }
     if std::env::args().nth(1).as_deref() == Some("--attention") {
         use bridget_transport::protocol::{HUMAN_INBOX_CONTRACT_VERSION, HumanInboxListFilter};
         let task = std::env::args().nth(2).ok_or("Mission manquante.")?;
@@ -538,10 +566,10 @@ pub fn run() -> Result<(), Failure> {
     let (mut reader, mut writer, registered) =
         wrapper::connect_and_register_with_domain_at(ConnectAndRegisterWithDomainAtArgs {
             socket: &namespace.socket,
-            agent_type: "desktop",
+            agent_type: "operator",
             agent_id: Some(&agent),
             host: &wrapper::host_name(),
-            protocol: "desktop",
+            protocol: "operator",
             channel: None,
             mode: PresenceMode::Cli,
             location: None,

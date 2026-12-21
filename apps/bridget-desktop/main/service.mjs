@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { Store, line, requireThat, uuid } from './store.mjs'
 import { Bridge, enabled } from './bridge.mjs'
+import { Archive } from './archive.mjs'
 import { Workspace,humanTerminal } from './workspace.mjs'
 import { Local } from './local.mjs'
 import { Actions, recentContext } from './actions.mjs'
@@ -68,9 +69,10 @@ export function permission(job,id,choice,shown) {
   return {...h,kind:'permission',choice}
 }
 
-export function desktopService({dir,binary,emit,pick,confirm,env,cli}) {
+export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabel}) {
   const s=new Store(join(dir,'desktop.db'))
   const workspace=new Workspace(s,join(dir,'pieces'))
+  const archive=new Archive({store:s,workspace,binary})
   const local=new Local(workspace)
   const links=new Links(s)
   let stopping=false,prompt=null
@@ -82,10 +84,10 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli}) {
       safeEmit({...msg,type:'job',phase:'finished'})
     }else safeEmit(msg)
   }})
-  const actions=new Actions({store:s,bridge,workspace,local,emit:safeEmit})
+  const actions=new Actions({store:s,bridge,workspace,local,emit:safeEmit,stationLabel})
   const project=id=>s.must('projects',id)
-  const thread=(id,before)=>{
-    const row=s.thread(id,before)
+  const thread=(id,before,around)=>{
+    const row=s.thread(id,before,around)
     return {...row,jobs:row.jobs.map(publicJob)}
   }
   const disconnect=()=>{
@@ -162,14 +164,23 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli}) {
     agent:async({project:projectId,data})=>{
       const cleaned=agentData(data)
       if(!data.id&&data.kind==='contact'){
-        const rows=await bridge.directory(project(projectId))
+        const rows=await bridge.directory(project(projectId),data.external===true)
         requireThat(rows.some(a=>a.address===data.address),'Cet agent n’est plus annoncé dans le projet. Actualisez le répertoire.')
       }
       return s.agent(projectId,cleaned)
     },
     newThread:({agent,title})=>s.newThread(agent,title),
     list:query=>s.list(query),
-    thread:({id,before})=>thread(id,before),
+    thread:({id,before,around})=>thread(id,before,around),
+    findMessages:q=>s.history.find(q),
+    steps:q=>s.history.steps(q),
+    stepDetail:q=>s.history.detail(q),
+    archiveList:q=>archive.list(q),
+    archiveImport:async q=>{
+      const result=await archive.import(q,progress=>safeEmit({type:'migration',progress}))
+      safeEmit({type:'incoming'})
+      return result
+    },
     editThread:({id,patch})=>{
       const {title,archived,favorite}=patch
       return s.editThread(id,{title,archived,favorite})
@@ -190,6 +201,12 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli}) {
       if(operation==='respond'&&args?.decision==='accept'&&!await confirm('Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser'))return null
       return publicJob(await actions.intervene(key,operation,args))
     },
+    upload:({id,name,data})=>{
+      requireThat(typeof data==='string'&&data.length<=16*1024*1024&&/^[A-Za-z0-9+/]*={0,2}$/.test(data),'Contenu de la pièce invalide.')
+      const bytes=Buffer.from(data,'base64')
+      requireThat(bytes.toString('base64')===data,'Pièce incomplète.')
+      return workspace.saveBytes(project(id),name,bytes)
+    },
     openFiles:async({id})=>{
       const p=project(id),chosen=await pick('files')
       requireThat(chosen.length<=12,'Choisissez jusqu’à douze fichiers.')
@@ -209,7 +226,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli}) {
     seen:({id})=>s.markSeen(id),
     alertsRead:()=>{s.run('UPDATE alerts SET seen=1')},
     catalogue:({id,force})=>bridge.catalogue(project(id),force),
-    directory:({id})=>bridge.directory(project(id)),
+    directory:({id,all})=>bridge.directory(project(id),all===true),
     subagents:({id})=>bridge.subagents(project(id)),
     rights:({id})=>bridge.rights(project(id)),
     types:({id})=>bridge.types(project(id)),
@@ -276,13 +293,15 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli}) {
     iris:({id})=>links.iris(id),
   }
   return {
-    commands,
+    commands,store:s,bridge,workspace,actions,
     close(){
       stopping=true
       if(prompt&&!prompt.sent)prompt.answer('Escape')
       bridge.close();workspace.close();local.close()
       s.close()
     },
+    importing:()=>archive.busy,
+    busy:()=>!!prompt||actions.running.size>0||archive.busy||workspace.terminals.size>0,
     hasTerminal:()=>workspace.terminals.size>0
   }
 }

@@ -1,6 +1,6 @@
-# Bridget Desktop sur le Mac
+# Bridget Desktop
 
-L’application conserve les conversations sur le Mac. On peut travailler avec un modèle local dès qu’Ollama répond. Les trois liaisons facultatives se règlent ensuite, projet par projet. Le programme ne lance ni installation de modèle ni mission à l’ouverture.
+Chaque agent a un poste qui conserve ses conversations et reçoit les modifications. La fenêtre Mac et le navigateur accèdent au même service. En mode autonome, une seule fenêtre peut ouvrir le profil sans service permanent. L’ouverture du bureau ne lance ni mission ni installation de modèle. Le modèle local, Bridget, Kairn et Iris s’activent selon les besoins du projet.
 
 ## Premier échange
 
@@ -28,7 +28,7 @@ Les valeurs générales d’**Exécution** s’appliquent aux projets qui en hé
 
 Les droits de déléguer se consultent dans **Répertoire Bridget** ou **Paramètres > Projet et liaisons > Autorisations du bureau**. Vérifier le dossier et la portée. Pour demander un changement ou un retrait, lire la confirmation séparée de Bridget. Entrée confirme et Échap annule. Le dernier accord enregistré sur ce Mac et les capacités que le service annonce actuellement sont présentés séparément. La restriction de lecture du projet reste prioritaire.
 
-La passation présente l’extrait modifiable et les pièces prévues. Si l’extrait est décoché, le bureau ne transmet pas les anciens messages, même quand seul le moteur change. Un agent rattaché peut déjà avoir son propre historique. Confirmer la passation n’envoie rien. Le prochain envoi reste à votre initiative. Les fichiers non joints et le terminal restent sur le Mac. Le retour ne relance aucun ancien message. Le canal de message distant reçoit du texte. Les images nécessitent un modèle local acceptant les images.
+La passation présente l’extrait modifiable et les pièces prévues. Si l’extrait est décoché, le bureau ne transmet pas les anciens messages, même quand seul le moteur change. Un agent rattaché peut déjà avoir son propre historique. Confirmer la passation n’envoie rien. Le prochain envoi reste à votre initiative. Les fichiers non joints et le terminal restent sur leur poste. Le retour ne relance aucun ancien message. Le canal de message distant reçoit du texte. Les images nécessitent un modèle local acceptant les images.
 
 ## Suivi et reprise
 
@@ -50,7 +50,31 @@ Dans **Réponses et écoute**, choisir un modèle local, les consignes et une vo
 - **Kairn** fournit les tâches, les connaissances, les décisions et les pièces disponibles. Un rapprochement par les mots du titre est une proposition à confirmer. Actualiser relit la source. Les livrables attendus et les preuves déjà déposées apparaissent séparément. Cliquer sur **Avant** ou **Après** charge une image depuis le projet. Un second clic sur l’image passe en taille réelle. Chaque pièce est vérifiée puis son fichier temporaire retiré. Le message reste inchangé. Délier retire la référence locale. Seule l’option de partage joint la référence à une nouvelle mission. Changer la tâche partagée ou retirer le partage empêche de poursuivre une session qui avait reçu une autre référence. Le bureau n’écrit pas de compte rendu dans Kairn.
 - **Iris** indique la branche et l’état de publication du dossier. Les actions de livraison et leurs conditions restent sous le contrôle d’Iris.
 
-Désactiver une liaison conserve ses références locales et les autres fonctions du bureau. Les échanges, les pièces et les réglages sont dans `~/Library/Application Support/Bridget Desktop`. Avec la liaison active, les identités et reçus privés complémentaires sont dans `~/.cache/bridget-core/desktop-inbox` dans la configuration standard. Ne pas effacer ces dossiers pour rétablir une connexion. Pour une sauvegarde, quitter le bureau, préserver les permissions et conserver les deux ensembles. Les copies contiennent des données de travail.
+Désactiver une liaison conserve ses références locales et les autres fonctions du bureau. Les échanges, les pièces et les réglages sont dans `/Users/moi/Library/Application Support/Bridget Desktop`. Avec la liaison active, les identités et reçus privés complémentaires sont dans `/Users/moi/.cache/bridget-core/desktop-inbox` dans la configuration standard. Ne pas effacer ces dossiers pour rétablir une connexion. Pour une sauvegarde, quitter le bureau, arrêter son service si celui-ci est actif, préserver les permissions et conserver les deux ensembles. Les copies contiennent des données de travail.
+
+## Reprendre les échanges
+
+Dans les paramètres d’un projet ou par le clic droit sur le projet, choisir **Récupérer des conversations**. L’adaptateur lit la source locale sans y écrire. Vérifier les correspondances par identité et prendre en compte le dossier indiqué pour chaque agent. Un nom identique ne suffit jamais. Les résultats d’un import peuvent être complétés par une deuxième lecture de la source. Il n’existe pas de synchronisation continue avec cette source.
+
+Les messages récupérés restent consultables après déconnexion de la source. Cliquer sur la durée d’un tour pour ouvrir ses étapes publiées. La loupe recherche les textes de la conversation. Les pièces appartiennent au poste qui détient le fil. Une pièce restée indisponible à la lecture de la source ne peut pas être reconstituée à partir de son seul nom. Un contact reste une adresse de messagerie. Un message à ce contact ne recrée pas sa session ni sa mémoire de travail.
+
+## Utiliser plusieurs postes
+
+Le sélecteur au-dessus des agents ouvre le bureau d’un autre poste. Le poste indiqué reçoit les modifications. Le choix **Machine** près de la saisie concerne uniquement la prochaine mission. Il ne déplace aucun historique. Le terminal, les droits et le choix de nouveaux dossiers sont réservés au poste local. En déplacement, il reste possible d’écrire, de joindre un fichier, d’ouvrir les résultats et de donner une consigne dans les limites du poste propriétaire.
+
+Dans **Paramètres > Appareils**, choisir l’adresse privée à utiliser et demander **Afficher un code**. Ouvrir cette adresse dans le navigateur, s’identifier si demandé, saisir le nom de l’appareil et le code à neuf chiffres. Un code fonctionne une seule fois pendant cinq minutes. Un nouveau code remplace le précédent pour cette adresse. Le navigateur est associé au plus trente jours. On peut le révoquer dans cette liste ou se déconnecter dans **Cet appareil**. Garder les codes pour soi.
+
+Si un poste devient inaccessible, une copie récemment consultée peut rester en mémoire du relais, en lecture seule, au plus huit heures et dans la limite de taille prévue. La date affichée est celle de cette lecture. Aucune commande ne partira au retour du réseau sans action de votre part. En cas de conflit, reprendre le brouillon enregistré ou rapprocher les deux textes avant l’envoi.
+
+## Transférer un agent
+
+Dans le menu de l’agent, choisir **Transférer sur un autre poste**. Sélectionner une machine déjà associée et un dossier autorisé sur celle-ci. Une commande en cours ou de résultat incertain doit être clarifiée avant le transfert. Le poste d’arrivée vérifie les droits ou les modèles locaux requis.
+
+1. Lire le contenu prévu. La copie inclut les échanges, les pièces, les brouillons, les consignes et les reçus. Ces contenus peuvent être sensibles. Le dossier de travail, les sessions de terminal, les comptes et les autorisations restent au départ.
+2. Pour un contact, garder le même interlocuteur implique que sa machine reste joignable. Pour travailler indépendamment de cette machine, choisir une autre exécution disponible à destination. Le contenu d’un dépôt et la mémoire interne d’une session extérieure ne voyagent pas avec la conversation.
+3. **Préparer la copie** suspend l’écriture pour cet agent. Vérifier le résultat avant de confirmer. On peut encore annuler tant que le premier poste n’a pas cédé le droit d’écriture.
+4. Confirmer retire ce droit au départ. L’arrivée vérifie le retrait avant de pouvoir écrire. En cas de coupure, utiliser **Voir le transfert** sur le même agent et reprendre l’opération existante. Ne pas supprimer d’état de transfert, réactiver une ancienne base ou créer un homonyme pour contourner l’attente.
+5. Ouvrir la conversation à l’arrivée. Pour revenir, refaire le transfert depuis le nouveau poste propriétaire. L’ancienne copie ne peut pas être utilisée comme une deuxième version modifiable.
 
 ## Construction locale
 
@@ -60,7 +84,7 @@ Depuis le dossier de l’application, avec les chemins locaux adaptés au poste,
 
 ```sh
 export BRIDGET_MODULES="/Users/moi/Nextcloud/10.Scripts/77.modules-prives"
-cd "/Users/moi/Nextcloud/10.Scripts/64.bridget/apps/bridget-desktop"
+cd "/Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-334-multiposte/apps/bridget-desktop"
 npm ci --ignore-scripts --no-audit --no-fund
 node node_modules/electron/install.js
 npm run lint
@@ -81,6 +105,10 @@ BUNDLE="$PWD/dist/Bridget Desktop.app"
 codesign --verify --deep --strict "$BUNDLE"
 node test/native.mjs "$BUNDLE/Contents/Resources/bridget-desktop-link"
 DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" npm run e2e
+DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/history.mjs
+DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/multipost.mjs
+node test/browser.mjs
+# Facultatif, avec un modèle déjà installé
 DESKTOP_TEST_LOCAL="qwen2.5:7b" DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" npm run e2e
 ```
 
@@ -96,8 +124,29 @@ test ! -e "$DEST" && ditto "$BUNDLE" "$DEST" &&
 Après vérification de l’exécutable installé, déclarer l’installation à l’outil d’entretien depuis la racine du dépôt.
 
 ```sh
-cd "/Users/moi/Nextcloud/10.Scripts/64.bridget"
+cd "/Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-334-multiposte"
 python3 scripts/build.py installed --target "$PWD/target" --binary "$HOME/Applications/Bridget Desktop.app/Contents/Resources/bridget-desktop-link"
 ```
 
-Pour le retrait, quitter l’application et déplacer uniquement le paquet **Bridget Desktop.app** dans la Corbeille. Les conversations restent sur le Mac. Le retrait n’annule aucune mission déjà admise.
+## Installation du service privé
+
+Le paquet Mac contient le service, le client et la liaison native. Le service utilise une installation locale de Node compatible, même quand la fenêtre est fermée. Sur Linux, la commande `assembler` prend un dossier de destination inédit et le chemin de la liaison native compilée pour Linux. Le paquet obtenu n’inclut ni Electron ni le terminal du Mac. Garder toutes les distributions et les sauvegardes dans les dossiers privés du compte.
+
+Exécuter le programme `app/scripts/install.mjs` du paquet avec Node. Les paramètres de chemin sont absolus.
+
+- `identite PROFIL POSTE` génère la clé sur cette machine. Échanger exclusivement les certificats publics nommés d’après les postes et vérifier leurs empreintes. Garder chaque clé privée sur son poste.
+- Mettre le paquet et le profil à leur emplacement définitif avant de créer le service. Sa définition contient ces chemins. Garder la clé et le profil accessibles au seul propriétaire.
+- `service PROFIL CONFIGURATION CERTIFICATS DEFINITION` crée le fichier de configuration et la définition du service pour le système local. Il refuse un écrasement. Le contrôle par un autre poste (`control`) lui permet de gérer les appareils et de commander une passation. Pour recevoir uniquement ses transferts, indiquer `control` faux et `receiveTransfers` vrai. Ce second droit lui permet de voir les destinations disponibles. Ces options ne limitent pas la lecture ordinaire des projets exposés aux postes associés. N’associer que des postes de confiance. Pour chaque voisin, renseigner l’adresse privée, le port, l’empreinte vérifiée et la décision sur ce droit. Garder les permissions du dossier à 0700. Voir les exemples sans secrets dans les essais d’installation.
+- Activer le service de la session sur Mac ou l’unité utilisateur sur Linux. Vérifier `verifier PROFIL` sur chaque poste, puis une lecture depuis un poste associé. Une écoute en attente ne bloque pas la consultation locale. Pour le Web, limiter le service HTTP à la boucle locale, l’accès externe au réseau privé et l’origine au nom HTTPS configuré. Le portail avec connexion centralisée exige une identité transmise par la passerelle. Celle-ci doit retirer tout en-tête d’identité envoyé par le navigateur. Ne pas exposer le port interne.
+- `dossier PROFIL RACINE` enregistre un projet et consulte les droits. Cette étape ne donne aucun mandat. Un propriétaire doit décider des autorisations sur la machine qui les exerce.
+- `sauvegarder PROFIL DESTINATION` requiert le service arrêté proprement et un dossier de destination inédit. Protéger la sauvegarde comme le profil. Ne jamais restaurer une copie antérieure à une passation sans vérifier le dernier propriétaire, y compris les retraits postérieurs à la copie.
+
+## Reprendre après une coupure
+
+Lors d’une annulation avant retrait, le poste d’origine change la version qui autorise les écritures. Rouvrir le fil pour saisir la suite. Les réponses reçues pendant la pause sont rapprochées des demandes connues. Consulter la boîte du projet pour celles qui ne peuvent pas être attribuées avec certitude. Après retrait, reprendre la même passation depuis son état enregistré.
+
+Lors du retour d’un agent sur un ancien poste, celui-ci garde dans le profil, sous `transferts`, une copie privée des lignes précédentes du seul agent. Ce fichier porte son identifiant et le suffixe `.avant-retour`. Il conserve les références aux pièces stockées sur le poste. Cette copie est remplacée au prochain retour. Elle ne sert jamais à réactiver automatiquement l’agent. Si la préparation de la copie échoue, le poste de départ garde la main.
+
+Le service conserve les preuves de retrait dans un dossier voisin du profil dont le nom se termine par `.retraits`. Le service refuse de démarrer si le registre ne correspond plus. Conserver ce registre lors d’une restauration du profil. La copie incluse dans une sauvegarde sert au contrôle. Restaurer ensemble un ancien profil et son ancien registre peut effacer la preuve d’un départ plus récent. Si les deux ont été perdus, laisser le service arrêté et vérifier le propriétaire actuel sur les autres postes avant toute reprise.
+
+Avant de retirer le logiciel, vérifier les opérations en cours, les transferts et les appareils à révoquer. Retirer d’abord le point d’accès, puis décharger le service et quitter la fenêtre. Garder le profil et les reçus. Une désinstallation n’annule aucune mission déjà admise. Pour un retour logiciel incompatible, conserver le dernier état en lecture seule et revenir à un exécutable qui sait le lire. Ne jamais réouvrir en écriture un ancien profil pendant qu’un autre poste en est propriétaire.

@@ -11,7 +11,7 @@ const instruction={
   summary:'Formule la réponse orale en français comme si tu parlais directement à la personne que tu tutoies. Deux phrases, trente mots au maximum. Donne uniquement la conclusion et ce que tu attends de la personne. Conserve les mesures décisives en chiffres, les négations et les réserves. Si une personne doit donner son accord, formule clairement la demande à la première personne, par exemple « J’ai besoin de ton accord pour continuer. » N’utilise ni impératif ni abréviation. Oublie les détails secondaires et les titres. Ne confirme jamais une action qui attend un accord.'
 }
 // Conserver les deux côtés d'une comparaison courte. Un chiffre isolé peut inverser la conclusion.
-export function pairedMeasures(answer){
+function pairedMeasures(answer){
   const values=[...answer.matchAll(/(\d+(?:[.,]\d+)?)\s*(mm|cm|km|kg|m|g|%|°C|h|min|s)(?!\p{L})/gu)]
   if(values.length<2 || values.length>4)return []
   return [...new Set(values.filter(m=>values.some(n=>n[2]===m[2]&&n[1]!==m[1])).map(m=>m[0]))]
@@ -35,14 +35,14 @@ async function request(path,body,signal){
       body:body?JSON.stringify(body):undefined,signal,redirect:'error'})
   }catch(e){
     if(signal?.aborted)throw signal.reason
-    throw Error('Ollama ne répond pas sur ce Mac. Lancez-le puis actualisez les modèles locaux.',{cause:e})
+    throw Error('Ollama ne répond pas sur ce poste. Lancez-le puis actualisez les modèles locaux.',{cause:e})
   }
   if(!response.ok){
     const reason=(await response.text()).slice(0,500)
     if(path==='tags'||path==='show'){
       const modelFolder=/mkdir|path elements|directory|no such file|permission denied/i.test(reason)
       throw Error(modelFolder?'Ollama ne peut pas ouvrir son dossier de modèles. Vérifiez le disque et les droits d’accès, puis rouvrez le sélecteur.':
-        'Ollama ne peut pas charger les modèles du Mac. Vérifiez le moteur ou choisissez un autre agent.')
+        'Ollama ne peut pas charger les modèles du poste. Vérifiez le moteur ou choisissez un autre agent.')
     }
     let message
     try{message=JSON.parse(reason).error}catch{message=reason}
@@ -59,7 +59,7 @@ export class Local {
     return models.filter(v=>v.name && !v.remote_model && !v.remote_host && !/cloud|embed/i.test(v.name) && v.size>0).map(v=>v.name)
   }
   async assert(model,vision=false){
-    requireThat(typeof model==='string' && model.length>0 && (await this.models()).includes(model),'Choisissez un modèle installé sur ce Mac.')
+    requireThat(typeof model==='string' && model.length>0 && (await this.models()).includes(model),'Choisissez un modèle installé sur ce poste.')
     const response=await request('show',{model},AbortSignal.timeout(10000))
     const detail=await response.json()
     requireThat(!detail.remote_model&&!detail.remote_host,'Le modèle indiqué nécessite un service distant.')

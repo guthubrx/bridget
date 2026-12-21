@@ -11,9 +11,14 @@ fn permissions_and_routing_are_closed() {
     let id = Uuid::new_v4().to_string();
     let message = json!({"id":id,"to":Uuid::new_v4().to_string(),"body":"Bonjour","issued_at":4,"reply":true,"reply_timeout":3600});
     assert!(allowed("bridget_send", &message));
+    let mut other = message.clone();
+    other["cross_project_reason"] = json!("Demande du projet de plans");
+    assert!(allowed("bridget_send", &other));
     for (field, value) in [
         ("intent", json!("interrupt")),
-        ("cross_project_reason", json!("test")),
+        ("cross_project_reason", json!(" ")),
+        ("cross_project_reason", json!("essai\n")),
+        ("cross_project_reason", json!("é".repeat(257))),
         ("reply_timeout", json!(9999)),
         ("to", json!("Paul")),
     ] {
@@ -284,4 +289,13 @@ fn human_choices_are_scoped_to_the_requested_task_and_signal_an_incomplete_page(
         json!([{"id":"d134","context":"{}","options":["decline"]}])
     );
     assert_eq!(attention(&task, entries, 135)["truncated"], false);
+}
+
+#[test]
+fn historical_mapping_is_the_existing_identity_without_registration() {
+    let ids = history_identities(br#"["local","mcp:launch:ref"]"#.as_slice()).unwrap();
+    assert_eq!(ids[0], crate::t3code::stable_uuid("local"));
+    assert_eq!(ids[1], crate::t3code::stable_uuid("mcp:launch:ref"));
+    assert!(history_identities(br#"[""]"#.as_slice()).is_err());
+    assert!(history_identities(br#"["bad\nname"]"#.as_slice()).is_err());
 }

@@ -6,7 +6,7 @@ const closed=new Set(['failed','refused','finished','cancelled'])
 const clean=text=>String(text||'').trim()
 const now=()=>Math.floor(Date.now()/1000)
 
-export function runtime(store,thread) {
+function runtime(store,thread) {
   const agent=store.must('agents',thread.target)
   const project=store.must('projects',thread.project)
   const prefs=store.pref('prefs')
@@ -46,14 +46,14 @@ function interventionReceipt(operation,payload,value,j) {
 }
 
 export function recentContext(store,id) {
-  const rows=store.all('SELECT role,body FROM messages WHERE thread=? AND role IN (?,?) ORDER BY id DESC LIMIT 8',id,'user','assistant')
+  const rows=store.all('SELECT role,body FROM messages WHERE thread=? AND role IN (?,?) ORDER BY time DESC,id DESC LIMIT 8',id,'user','assistant')
   return rows.reverse().map(m=>(m.role==='user'?'Demande':'Réponse')+'\n'+m.body).join('\n\n').slice(-10000)
 }
 
 function nextTask(store,thread,agent,options,reference) {
   if(agent.lifetime!=='persistent' || thread.handoff!=null || Object.keys(thread.options).length)return null
-  const last=store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC LIMIT 1",thread.id)
-  if(!last||last.phase!=='finished'||!last.task||!last.details.available||last.payload.target!==agent.id)return null
+  const last=store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",thread.id)
+  if(!last||last.payload.transferred||last.phase!=='finished'||!last.task||!last.details.available||last.payload.target!==agent.id)return null
   if(JSON.stringify(options)!==JSON.stringify(last.payload.options)||agent.mandate!==last.payload.mandate)return null
   if(JSON.stringify(last.payload.reference??null)!==JSON.stringify(reference))return null
   return last.task
@@ -69,7 +69,8 @@ function compose(text,agent,context,parts) {
 }
 
 export class Actions {
-  constructor({store,bridge,workspace,local,emit}) {
+  constructor({store,bridge,workspace,local,emit,stationLabel='Ce poste'}) {
+    this.stationLabel=stationLabel
     this.store=store;this.bridge=bridge;this.workspace=workspace;this.local=local;this.emit=emit
     this.running=new Map();this.checks=new Map();this.decisions=new Set();this.journals=new Map()
   }
@@ -107,11 +108,24 @@ export class Actions {
       requireThat(enabled(store,project,'bridget'),'Bridget est désactivé pour ce projet. Votre texte est conservé.')
       if(kind==='message'){
         requireThat(uuid(agent.address),'Adresse complète requise.')
+        const recipient=(await this.bridge.directory(project,true)).find(a=>a.address===agent.address)
+        requireThat(recipient,'Bridget ne confirme plus ce destinataire. Actualisez le répertoire. Votre message est conservé.')
         const body=compose(text,agent,f.handoff,parts)
         requireThat(Buffer.byteLength(body)<=65536,'Le message est trop long. Réduisez le texte ou les pièces.')
         payload.call='bridget_send'
         payload.args={to:agent.address,body,reply:true,reply_timeout:3600,id:key,issued_at:now()}
+        if(recipient.external){
+          requireThat(recipient.root&&recipient.projectHost,'Le projet de cet agent est inconnu. Vérifiez le répertoire avant d’écrire.')
+          requireThat(q.scope,'Cet agent travaille dans un autre projet. Vérifiez le dossier et indiquez le motif de cet envoi.')
+          const {address,root,projectHost,reason}=q.scope
+          requireThat(address===recipient.address&&root===recipient.root&&projectHost===recipient.projectHost,
+            'Le projet de cet agent a changé. Vérifiez le destinataire avant d’envoyer.')
+          requireThat(typeof reason==='string'&&reason.trim()&&!/\p{Cc}/u.test(reason)&&Buffer.byteLength(reason.trim())<=512,
+            'Indiquez le motif de cet envoi sur une ligne courte.')
+          payload.args.cross_project_reason=reason.trim()
+        }else requireThat(!q.scope,'Le projet de cet agent a changé. Vérifiez le destinataire avant d’envoyer.')
       }else{
+        await this.bridge.authorize?.(project,opts)
         const linked=f.kairn?.share&&enabled(store,project,'kairn')
         const share=delegating?Boolean(q.reference):linked
         if(share){
@@ -135,6 +149,7 @@ export class Actions {
         }
       }
       if(this.bridge.session) await this.bridge.session(project)
+      if(kind==='message'&&this.bridge.cursor)payload.cursor=await this.bridge.cursor(project,agent.address).catch(()=>null)
     }
     const fresh=store.getThread(f.id)
     requireThat(f.handoff===fresh.handoff&&JSON.stringify(f.kairn)===JSON.stringify(fresh.kairn),'Le contexte a changé. Vérifiez le destinataire et la tâche liée avant d’envoyer.')
@@ -157,7 +172,7 @@ export class Actions {
     const {key,payload,kind}=job
     try {
       if(kind==='local'){
-        this.update(key,'working',{details:{model:payload.local.model,machine:'Mac',engine:'Ollama'}})
+        this.update(key,'working',{details:{model:payload.local.model,machine:this.stationLabel,engine:'Ollama'}})
         const body=await this.local.chat(key,payload.local,payload.files,partial=>{
           this.emit({type:'chunk',key,thread:job.thread,text:partial})
         })
@@ -213,16 +228,25 @@ export class Actions {
     if(!enabled(this.store,project,'bridget'))return
     const entry={phase:job.phase}
     this.journals.set(job.key,entry)
-    entry.promise=this.bridge.journal(project,address,ref,job.details.next)
-      .catch(()=>null)
-      .then(page=>{
-        if(this.store.recordJournal(job,page))this.emit({type:'text',thread:job.thread})
-      }).finally(()=>{
+    entry.promise=this.collectJournal(project,job,address,ref).finally(()=>{
         this.journals.delete(job.key)
         if(entry.final&&this.store.db.isOpen)return this.activity(this.store.job(job.key))
       })
     entry.promise.catch(()=>this.emit({type:'issue',message:'Le détail des opérations n’a pas pu être enregistré.'}))
     return entry.promise
+  }
+  async collectJournal(project,job,address,ref){
+    // Chaque page validée avance le curseur durable. Un extrait bloqué sur
+    // une seule entrée ne doit provoquer ni boucle ni relance de mission.
+    let from=job.details.next||job.payload.cursor
+    for(let i=0;i<128&&this.store.db.isOpen;i++){
+      const page=await this.bridge.journal(project,address,ref,from).catch(()=>null)
+      const more=page?.more&&i<127&&page.next>(from||0)
+      if(page?.more&&!more)page.partial=true
+      if(this.store.recordJournal(job,page))this.emit({type:'text',thread:job.thread})
+      if(!more)return
+      from=page.next
+    }
   }
   async inspect(key){
     if(this.checks.has(key))return this.checks.get(key)

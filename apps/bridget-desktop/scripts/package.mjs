@@ -56,7 +56,7 @@ try{
     CFBundleExecutable:product,CFBundleShortVersionString:manifest.version,CFBundleVersion:manifest.version}))set(k,v)
   icon()
   mkdirSync(app)
-  for(const item of ['main','renderer','preload.cjs','package.json','modules.json'])cpSync(join(root,item),join(app,item),{recursive:true})
+  for(const item of ['main','renderer','preload.cjs','package.json','modules.json','scripts/install.mjs'])cpSync(join(root,item),join(app,item),{recursive:true})
   for(const item of ['LICENSE','LICENSES.chromium.html'])cpSync(join(distribution,item),join(resources,item))
   const pty='node_modules/node-pty'
   for(const item of ['package.json','LICENSE','lib','prebuilds/darwin-'+process.arch]){

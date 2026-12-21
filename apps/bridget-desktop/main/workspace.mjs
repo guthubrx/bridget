@@ -39,7 +39,7 @@ function describe(name,data){
   if(text!==null)return {name,mime:'text/plain',text}
   return {name,mime:'application/octet-stream',size:data.length}
 }
-export function git(cwd,args) {
+function git(cwd,args) {
   return run('/usr/bin/git',['--no-pager','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','color.ui=false',
     '-c','core.quotePath=false',...args],{cwd,env:{...environment(),GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'}})
 }
@@ -94,12 +94,25 @@ export class Workspace {
     const file=fromProject?await this.inside(p,path):path
     requireThat((await lstat(file)).isFile(),'Choisissez un fichier ordinaire.')
     const bytes=await bounded(file)
-    const name=basename(file),id=randomUUID(),size=bytes.length
+    return this.saveBytes(p,basename(file),bytes)
+  }
+  async saveBytes(p,name,bytes,source){
+    requireThat(typeof name==='string'&&name.length>0&&name.length<=512&&basename(name)===name&&!/[\p{Cc}\\]/u.test(name),'Nom de pièce invalide.')
+    requireThat(Buffer.isBuffer(bytes)&&bytes.length<=fileLimit,'Cette pièce dépasse 12 Mio.')
+    const id=randomUUID(),size=bytes.length
     const mime=describe(name,bytes).mime
     await mkdir(this.dir,{recursive:true,mode:0o700})
     await writeFile(join(this.dir,id),bytes,{flag:'wx',mode:0o600})
-    this.store.run('INSERT INTO files(id,project,name,mime,size) VALUES(?,?,?,?,?)',id,p.id,name,mime,size)
-    return {id,name,mime,size}
+    try{
+      this.store.transaction(()=>{
+        this.store.run('INSERT INTO files(id,project,name,mime,size) VALUES(?,?,?,?,?)',id,p.id,name,mime,size)
+        if(source)this.store.run('INSERT INTO file_sources(project,source,file) VALUES(?,?,?)',p.id,source,id)
+      })
+      return {id,name,mime,size}
+    }catch(error){
+      await rm(join(this.dir,id),{force:true})
+      throw error
+    }
   }
   file(p,id){
     requireThat(uuid(id),'Pièce non reconnue.')
@@ -120,7 +133,7 @@ export class Workspace {
       size+=f.size
       requireThat(size<=(local?fileLimit:64000),local?'Les pièces dépassent 12 Mio.':'Bridget reçoit du texte dans la limite de 64 Ko. Réduisez les pièces.')
       requireThat(f.mime==='text/plain'||(local&&f.mime.startsWith('image/')),
-        local?'Le modèle local reçoit du texte ou des images.':'Le canal de message Bridget reçoit du texte. La pièce reste sur le Mac.')
+        local?'Le modèle local reçoit du texte ou des images.':'Le canal de message Bridget reçoit du texte. La pièce reste sur le poste du fil.')
       if(f.mime==='text/plain')out.push({name:f.name,text:asText(await bounded(join(this.dir,f.id)))})
     }
     return out
@@ -165,7 +178,7 @@ export async function humanTerminal(p,decision,emit) {
     requireThat(uuid(decision.address)&&decision.root===p.root,'Identité ou dossier du bureau inconnu.')
     requireThat(['read','edit','revoke'].includes(decision.choice)&&!(decision.choice==='edit'&&p.settings.readOnly),'Ce niveau de délégation est interdit dans ce projet.')
     args=['delegate-grant',decision.address,'--cwd',p.root,'--posture',decision.choice==='edit'?'development':'discovery']
-    if(decision.choice==='revoke')args.push('--revoke')
+    args.push(decision.choice==='revoke'?'--revoke':'--operator')
   }else if(decision.kind==='permission'){
     requireThat(decision.options.includes(decision.choice)&&['accept','decline'].includes(decision.choice),'Choix non proposé.')
     args=['inbox','resolve',decision.id,decision.choice]

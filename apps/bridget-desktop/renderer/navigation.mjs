@@ -1,6 +1,8 @@
 import { $, all, api, state as s, project, group, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
   popup, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
+import { browser,stations,current as stationNow,remote } from './client.mjs'
+import { moving,canTransfer,transferText } from './transfer.mjs'
 import { mark } from './mark.mjs'
 
 const nav=()=>$('.as-nav-stack')
@@ -20,9 +22,9 @@ function person(a,short=false){
   const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
   const tasks=jobs.filter(j=>j.kind==='delegate').concat(observed)
   const active=jobs.find(j=>j.phase==='decision')||jobs.find(j=>j.kind!=='delegate')
-  const badge=active?status(active):a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',14)+'</i>':''
+  const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':active?status(active):a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',14)+'</i>':''
   const flags=(a.favorite?'<span class="pin" aria-label="Favori">'+icon('Star',12)+'</span>':'')+
-    (a.hasDraft?'<span class="hasdraft" data-tip="Un brouillon est enregistré sur le Mac.">'+icon('PencilLine',12)+'</span>':'')
+    (a.hasDraft?'<span class="hasdraft" data-tip="Cette conversation contient un brouillon.">'+icon('PencilLine',12)+'</span>':'')
   let result='<div class="aRow '+(current?'on':'')+'"'+rightMenu('agent',a.id)+'>'+
     '<button class="person" data-act="agent" data-id="'+a.id+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
     ' data-tip="'+esc(hint)+'. Ouvrir le dernier fil pour écrire. Clic droit pour les autres conversations et les réglages.">'+
@@ -42,7 +44,7 @@ function person(a,short=false){
 function branch(p,g=null){
   const node=g||p
   const type=g?'group':'project'
-  const open=!node.collapsed
+  const open=remote()?(s.view.expanded?.[node.id]??!node.collapsed):!node.collapsed
   const name=g?path(g):p.name+' · '+p.root
   const children=s.groups.filter(v=>v.project===p.id&&v.parent===(g?.id||null))
   const profiles=agents(p).filter(a=>a.groupId===(g?.id||null))
@@ -56,7 +58,7 @@ function branch(p,g=null){
     (open?'<div class="branch">'+(childrenHtml||button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||'')))+'</div>':'')+'</div>'
 }
 function hit(f){
-  return '<button class="hit '+(s.f?.id===f.id?'on':'')+'" data-act="open" data-id="'+f.id+'"'+rightMenu('thread',f.id)+' data-tip="Ouvrir cette conversation enregistrée sur le Mac. Clic droit pour la classer.">'+
+  return '<button class="hit '+(s.f?.id===f.id?'on':'')+'" data-act="open" data-id="'+f.id+'"'+rightMenu('thread',f.id)+' data-tip="Ouvrir cette conversation. Clic droit pour la classer.">'+
     icon(f.archived?'Archive':f.favorite?'Star':'MessageSquareText')+'<span class="grow"><strong>'+esc(f.title)+'</strong><small>'+
     esc([f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
 }
@@ -100,9 +102,12 @@ export function navigation(){
   const available=s.p!=null
   const link=(name,symbol,label,tip,n)=>button('panel',symbol,label,tip,'fill',name)
     .replace('</button>',n?'<span class="linkCount">'+n+'</span></button>':'</button>')
+  const station=$('#station')
+  if(station&&stationNow)station.innerHTML=button('stations',s.offline?'WifiOff':'Monitor',stationNow.label+(s.offline?' · Hors ligne':''),'Poste qui conserve vos conversations. Ouvrir un autre poste sans déplacer les agents.','fill')
+    .replace('</button>','<span class="gap"></span>'+icon('ChevronsUpDown',13)+'</button>')
   $('#links').innerHTML=(enabled('kairn')?link('kairn','Compass','Kairn','Voir la tâche du fil et consulter la mémoire de ce projet. Une liaison se confirme avant tout partage.'):'')+
     (enabled('iris')?link('iris','GitPullRequest','Iris','Lire l’état du dossier et de sa livraison dans Iris. Aucune publication.'):'')+
-    (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget','Agents annoncés dans ce projet et messages sans fil identifié.'):'')+
+    (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget','Retrouver un agent du projet ou d’un autre dossier, consulter les messages à classer.'):'')+
     (available?button('history','History','Conversations','Retrouver les fils, les favoris et les archives de tous les projets.','fill'):'')+
     (s.alerts.length?link('alerts','Bell','Notifications','Décisions, réponses et incidents enregistrés par le bureau.',unseen):'')
 }
@@ -111,21 +116,32 @@ export function header(){
   const skip=(next,off)=>button(next?'forward':'previous',next?'ArrowRight':'ArrowLeft','','Revenir à la conversation '+(next?'suivante':'précédente')+'.','',null,off?'disabled':'')
   $('#heading').innerHTML=(s.trail.length>1?'<div class="line hist">'+skip(false,s.index<1)+skip(true,s.index>=s.trail.length-1)+'</div>':'')+
     (a?'<button class="name" data-act="profile" data-id="'+a.id+'" data-tip="Modifier le rôle, les consignes et les réglages de cet agent.">'+esc(a.name)+'</button>'+
-      button('context','',f.title,'Titre et actions de cette conversation. Renommer, ajouter aux favoris, classer ou retrouver un autre fil.','topic','thread:'+f.id)
-      .replace('</button>',icon('ChevronDown',13)+'</button>'):
+      (f.title===a.name?
+        button('context','ChevronDown','','Actions de cette conversation. Renommer, ajouter aux favoris ou retrouver un autre fil.','compactTopic','thread:'+f.id):
+        button('context','',f.title,'Titre et actions de cette conversation. Renommer, ajouter aux favoris, classer ou retrouver un autre fil.','topic','thread:'+f.id)
+        .replace('</button>',icon('ChevronDown',13)+'</button>')):
       (s.p?'<button class="name" data-act="settings" data-id="project" data-tip="Paramètres du dossier '+esc(s.p.root)+'">'+esc(s.p.name)+'</button>':''))
   const tool=(id,i,tip)=>button('panel',i,'',tip,s.panel?.type===id?'isOn':'',id)
   const sep='<i class="split"></i>'
-  $('#tools').innerHTML=(s.p?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
+  $('#tools').innerHTML=(f?button('findMessages','Search','','Rechercher dans cette conversation. Retrouver mes messages et ouvrir le passage correspondant.'):'')+(s.p&&!remote()?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
     tool('diff','GitCompare','Changements Git dans le dossier du Mac. Aucun changement de branche.')+
     tool('web','Globe','Ouvrir une page web isolée dans le volet droit.')+sep+
     button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':''))+
     button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':'')+sep:'')+
+    (remote()&&s.p?button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':''):'')+
     button('theme',theme.etat().estSombre?'Sun':'Moon','','Passer au thème '+(theme.etat().estSombre?'clair.':'sombre.'))
 }
 export function homeScreen(){
   const p=s.p
   $('.foot').replaceChildren()
+  if(remote()){
+    $('.feed').innerHTML='<div class="emptyHome">'+mark+'<h1>'+esc(p?.name||stationNow?.label)+'</h1>'+
+      (p&&agents(p).length?note('Choisissez un agent pour reprendre votre conversation.')+
+      button('history','History','Conversations','Afficher les échanges de ce poste.','primary'):
+      note('Aucune conversation sur ce poste. Ouvrez la machine qui conserve votre fil.'))+
+      button('stations','Monitor','Ouvrir un poste','Voir les postes associés et accéder à leurs conversations.','outlined')+'</div>'
+    return
+  }
   $('.feed').innerHTML='<div class="emptyHome">'+mark+'<h1>'+esc(p?p.name:'Bridget Desktop')+'</h1>'+
     (p?'<p>'+(agents(p).length?'Choisissez un agent à gauche pour reprendre sa conversation.':'Ajoutez votre premier agent. Vous pourrez ensuite lui écrire dans ce projet.')+'</p>'+
       '<div class="line wrap">'+button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil local, confier des missions à Bridget ou rattacher un agent.','primary',p.id)+
@@ -142,27 +158,35 @@ async function context(value,el,event){
   const head=title=>'<span class="menuTitle">'+esc(title)+'</span>'
   const p=project(id),a=agent(id),g=group(id)
   let html
-  if(type==='agent'&&a)html=head(a.name)+
+  const move=a&&canTransfer()?item('transfer','ArrowRightLeft',transferText(a),'Déplacer les fils, les pièces et les brouillons. La session et le dossier restent sur leur machine.',id):''
+  if(type==='agent'&&a&&(moving(a)||remote()))html=head(a.name)+
+    item('profile','Contact','Voir la fiche','Consulter le rôle et les consignes.',id)+move+
+    item('history','History','Ses conversations','Retrouver ses fils et ses archives.',id)+
+    (moving(a)?'':item('new','MessageSquarePlus','Nouveau fil','Conversation vide sans créer un autre agent.',id))
+  else if(type==='agent'&&a)html=head(a.name)+move+
     item('profile','Contact','Modifier la fiche','Nom, consignes, groupe et réglages par défaut de cet agent.',id)+
+    (api.archiveList&&a.kind==='contact'?item('agentArchive','History','Retrouver son historique','Chercher l’identité exacte de ce contact dans les archives locales.',id):'')+
     item('history','History','Ses conversations','Retrouver les autres fils de cet agent. Les archives restent consultables.',id)+
     item('new','MessageSquarePlus','Nouveau fil','Conversation vide avec cet agent. Aucun agent supplémentaire ne sera lancé.',id)+
     '<hr>'+item('pinAgent','Star',a.favorite?'Retirer des favoris':'Ajouter aux favoris','Modifier le raccourci de cet agent dans la colonne de gauche.',id)+
     item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id)
-  if(type==='project'&&p)html=head(p.name)+
+  if(type==='project'&&p&&!remote())html=head(p.name)+
     item('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent du projet existant.',id)+
     item('newGroup','FolderPlus','Créer un groupe','Ranger vos agents. Vous pourrez imbriquer les groupes.',id)+
+    (api.archiveList?item('archiveList','History','Récupérer des conversations','Choisir les échanges à importer depuis une archive locale.',id):'')+
     (enabled('bridget',p)?item('directory','ContactRound','Répertoire Bridget','Rattacher un agent déjà connu de Bridget.',id):'')+
     '<hr>'+item('projectSettings','Settings','Paramètres du projet','Changer les liaisons et les réglages de ce dossier.',id)
-  if(type==='group'&&g)html=head(g.name)+
+  if(type==='group'&&g&&!remote())html=head(g.name)+
     item('newAgent','UserRoundPlus','Ajouter un agent','Ajouter un profil dans ce groupe.',g.project+':'+id)+
     item('newGroup','FolderPlus','Créer un sous-groupe','Ajouter un groupe dans ce groupe.',g.project+':'+id)+
     item('editGroup','Pencil','Renommer ou déplacer','Changer le nom ou le groupe parent.',id)+
     item('ungroup','FolderMinus','Dissoudre le groupe','Conserver les agents et les sous-groupes au niveau supérieur.',id)
   if(type==='thread'){
     const f=id===s.f?.id?s.f:await api.thread({id})
-    html=head(f.title)+item('rename','Pencil','Renommer','Choisir le titre. Le renommage automatique ne le remplacera plus.',id)+
+    if(moving(agent(f.agent)))html=head(f.title)+item('history','History','Ses conversations','Consulter les autres fils de cet agent.',f.agent)
+    else html=head(f.title)+item('rename','Pencil','Renommer','Choisir le titre. Le renommage automatique ne le remplacera plus.',id)+
       item('pinThread','Star',f.favorite?'Retirer des favoris':'Ajouter aux favoris','Classer ce fil dans les conversations favorites.',id)+
-      item('archive',f.archived?'ArchiveRestore':'Archive',f.archived?'Rouvrir le fil':'Archiver le fil','Conserver les messages, pièces et reçus sur le Mac.',id)+
+      item('archive',f.archived?'ArchiveRestore':'Archive',f.archived?'Rouvrir le fil':'Archiver le fil','Conserver les messages, les pièces et les reçus de cette conversation.',id)+
       '<hr>'+item('history','History','Autres conversations','Afficher les conversations de cet agent, archives comprises.',f.agent)+
       item('new','MessageSquarePlus','Nouveau fil','Nouvel échange avec cet agent, sans créer de sous-agent.',f.agent)
   }
@@ -180,6 +204,12 @@ function groupForm(p,parent,g){
     })
 }
 async function reveal(p,id){
+  if(remote()){
+    s.view.expanded??={}
+    s.view.expanded[p.id]=true
+    for(let g=group(id);g;g=group(g.parent))s.view.expanded[g.id]=true
+    return
+  }
   if(p.collapsed)await api.editProject({id:p.id,collapsed:false})
   for(let parent=group(id);parent;parent=group(parent.parent)){
     if(parent.collapsed)await api.group({project:p.id,data:{id:parent.id,collapsed:false}})
@@ -281,11 +311,18 @@ export async function profile(host,id){
   const a=agent(id)
   if(!a)throw Error('Ce profil ne figure plus dans le projet.')
   const p=project(a.project)
+  const transfer=canTransfer()?button('transfer','ArrowRightLeft',transferText(a),'Consulter la passation et les dossiers autorisés.','outlined',a.id):''
+  if(moving(a)||remote()){
+    host.innerHTML='<div class="stack profile"><h2>'+esc(a.name)+'</h2>'+note(p.name+' · '+labels[a.kind])+
+      (a.mandate?'<h3>Rôle et consignes</h3><div class="copyable">'+esc(a.mandate)+'</div>':'')+
+      (a.groupId?note(path(group(a.groupId))):'')+note(moving(a)?'Cette copie est en lecture seule.':'Les réglages permanents se modifient sur le poste de cet agent.')+transfer+'</div>'
+    return
+  }
   let opts={...a.options}
   host.innerHTML='<form class="stack profile"><div class="line">'+avatar(a)+'<div class="grow"><h2>'+esc(a.name)+'</h2><small>'+esc(p.name)+' · '+esc(labels[a.kind])+'</small></div></div>'+
     basicFields(p,a)+(a.kind==='auto'?lifetime(a):note(describe(a.kind)))+
     (a.kind==='contact'?'':'<div id="agentDefaults" class="stack"></div>')+
-    '<div class="line end formEnd">'+button('profileReset','','Annuler','Reprendre les valeurs enregistrées.','outlined',a.id)+submit('Enregistrer la fiche')+'</div></form>'
+    '<div class="line end formEnd">'+button('profileReset','','Annuler','Reprendre les valeurs enregistrées.','outlined',a.id)+submit('Enregistrer la fiche')+'</div></form>'+transfer
   const form=$('form',host)
   const area=$('#agentDefaults',form)
   if(a.kind==='local')await fillLocal(area,opts.localModel,v=>{opts.localModel=v})
@@ -361,11 +398,17 @@ async function openAgent(id,force){
     await reveal(project(a.project),a.groupId)
     await go('refresh')
     const previous=force?null:agent(a.id).latest
+    if(!previous&&moving(a))return history(a.id)
     const threadId=previous||(await api.newThread({agent:a.id})).id
     await go('open',threadId)
   }finally{creating=false}
 }
 
+function foldHere(row){
+  s.view.expanded??={}
+  s.view.expanded[row.id]=!(s.view.expanded[row.id]??!row.collapsed)
+  navigation()
+}
 export function startNavigation(){
   register({
     async subagent(id){
@@ -374,6 +417,14 @@ export function startNavigation(){
       if(!owner)throw Error('Cette mission n’est plus annoncée par Bridget.')
       if(s.p?.id!==owner.project)await go('agent',owner.id)
       await go('panel',{type:'subagent',id,label:record.name})
+    },
+    stations(){
+      if(!stations)return
+      const d=dialog('Ouvrir un poste',note('Vous consultez ses agents et reprenez le travail sur place. Aucun fil ne change de machine.')+
+        '<div class="historyHits">'+stations.stations.map(item=>button('station',item.id===stationNow.id?'Check':'Monitor',item.label,
+          'Consulter les agents et les conversations de '+item.label+'.','fill',item.id)).join('')+'</div>'+
+        (browser?'<form action="./logout" method="post"><button type="submit" class="bt outlined">Déconnecter cet appareil</button></form>':''))
+      $('[data-act="station"]',d)?.focus()
     },
     context,project:pickProject,newAgent:addAgent,history,profileReset:()=>go('renderPanel'),
     directory:id=>editScope(id,'directory'),projectSettings:id=>editScope(id,'project'),
@@ -395,8 +446,8 @@ export function startNavigation(){
         await go('refresh')
       })
     },
-    async foldGroup(id){const g=group(id);await api.group({project:g.project,data:{id,collapsed:!g.collapsed}});await go('refresh')},
-    async foldProject(id){await api.editProject({id,collapsed:!project(id).collapsed});await go('refresh')},
+    async foldGroup(id){const g=group(id);if(remote())return foldHere(g);await api.group({project:g.project,data:{id,collapsed:!g.collapsed}});await go('refresh')},
+    async foldProject(id){if(remote())return foldHere(project(id));await api.editProject({id,collapsed:!project(id).collapsed});await go('refresh')},
     foldTasks(id){const ids=new Set(s.view.folded||[]);if(ids.has(id))ids.delete(id);else ids.add(id);s.view.folded=[...ids];navigation();return saveView()},
     newGroup(id){const [p,g]=id.split(':');groupForm(project(p),g)},
     editGroup(id){const g=group(id);groupForm(project(g.project),g.parent,g)},

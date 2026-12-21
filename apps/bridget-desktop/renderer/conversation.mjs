@@ -1,6 +1,8 @@
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
   done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
+import { otherMessage,priorActivity,sourceNotice,wiredSteps } from './history.mjs'
 import { engineName } from './picker.mjs'
+import { remote } from './client.mjs'
 
 const versions=new Map()
 let player=null,preparing=null
@@ -8,7 +10,7 @@ const openStates=new Set()
 const message=id=>s.f?.messages.find(m=>m.id===Number(id))
 const job=id=>s.f?.jobs.find(j=>j.key===id)
 const pendingText={
-  prepared:'Enregistré sur ce Mac, en attente d’envoi.',emitted:'Envoi en cours. Aucun reçu pour l’instant.',
+  prepared:'Enregistré sur le poste du fil, en attente d’envoi.',emitted:'Envoi en cours. Aucun reçu pour l’instant.',
   unknown:'Issue inconnue. Vérifiez le reçu sans renvoyer la demande.',delivered:'Message remis. La réponse n’est pas encore arrivée.',
   accepted:'Demande admise. Le travail n’est pas encore terminé.',working:'Travail en cours',decision:'Une décision est attendue.',
   paused:'Travail suspendu. Vérifiez le compte ou la machine dans le reçu.',failed:'Travail interrompu.',refused:'La demande a été refusée.',
@@ -74,17 +76,20 @@ function publicActivity(j){
     }
   }
   const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Depuis '+dt
-  const body=(reported?note(reported):'')+publicLines+segments+
+  const full=j.details.steps&&(j.details.more||j.details.steps>events.length)
+  const details=full?'<details class="ops" data-record="'+esc(j.key)+'"><summary data-tip="Ouvrir les opérations conservées par Bridget, par pages de cinquante.">'+
+    icon('ChevronRight',14)+'Détail des opérations · '+j.details.steps+'</summary><div class="activityBody"></div></details>':''
+  const body=(reported?note(reported):'')+publicLines+segments+details+
     (j.details.journalPartial?note('Bridget a signalé un extrait incomplet. Seules les opérations reçues figurent ici.'):'')+
     (j.details.journalUnavailable?note('Le journal de cet agent n’est pas accessible. Les éléments déjà reçus sont conservés.'):'')
-  const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur ce Mac.':'Durée entre l’envoi et le dernier état observé sur ce Mac.')+
+  const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur le poste du fil.':'Durée entre l’envoi et le dernier état observé sur le poste du fil.')+
     ' Déplier pour lire les messages d’avancement et les outils publiés pour cette demande.'
   const clock=!j.ended?' data-since="'+Number(j.started)+'"':''
   const summary='<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
   return body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>'
 }
 function files(list=[]){
-  return list.length?'<div class="line wrap filesInMessage">'+list.map(file=>button('attachment','FileText',file.name,'Copie conservée avec ce message. Consulter dans le volet droit.','small outlined',file.id)).join('')+'</div>':''
+  return list.length?'<div class="line wrap filesInMessage">'+list.map(file=>file.missing?'<small class="sourceStatus">'+esc(file.name)+' · pièce indisponible</small>':button('attachment','FileText',file.name,'Copie conservée avec ce message. Consulter dans le volet droit.','small outlined',file.id)).join('')+'</div>':''
 }
 const activeVersion=m=>m.summary&&(versions.get(m.id)??s.prefs.brief)
 function playerControls(m){
@@ -106,9 +111,9 @@ function assistant(m,j){
   const text=brief?m.summary:m.body
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   return '<article data-message="'+m.id+'"><div class="by">'+avatar({...a,name})+'<b>'+esc(name)+'</b><time data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time></div>'+
-    '<div class="answer">'+publicActivity(j)+scope+'<div class="responseText">'+prose(text)+'</div>'+
+    '<div class="answer">'+publicActivity(j)+priorActivity(m)+sourceNotice(m)+scope+'<div class="responseText">'+prose(text)+'</div>'+files(m.files)+
     '<div class="line wrap answerActions">'+playerControls(m)+
-    (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur ce Mac.','small',m.id):
+    (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial?button('shorten','AlignLeft','Résumer',canWrite?'Demander au modèle local une réponse brève à partir de la question et de la réponse finale.':'Choisir un modèle de rédaction dans les paramètres.','small',m.id):'')+
     (j?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',j.key):'')+
     '<span class="gap"></span>'+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
@@ -119,7 +124,7 @@ function active(j){
   const reason=j.details.reason||j.details.error||j.details.quota||''
   const intervention=j.phase==='decision'
   const canInspect=j.kind!=='local'&&!done(j)&&enabled('bridget')
-  const canCancel=!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending
+  const canCancel=!remote()&&!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending
   const show=j.kind==='delegate'?'Sous-agent · ':''
   const problem=['failed','refused','unknown','paused','decision'].includes(j.phase)
   return '<article class="job" data-job="'+esc(j.key)+'"><div class="line wrap jobLine '+(problem?'issue':'')+'">'+
@@ -137,8 +142,9 @@ function active(j){
 function display(m){
   const j=job(m.job)
   if(m.role==='assistant')return assistant(m,j)
+  if(m.role!=='user')return otherMessage(m,files(m.files))
   return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
-    (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+esc(m.body)+files(m.files)+'</div>'+
+    (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+esc(m.body)+files(m.files)+'</div>'+priorActivity(m)+
     (j&&!j.result?active(j):'')
 }
 const follow=host=>host.scrollHeight-host.scrollTop-host.clientHeight<70
@@ -148,10 +154,12 @@ export function renderConversation({end=false,earlier=false}={}){
   const near=follow(host),previous=host.scrollTop,old=host.scrollHeight
   const a=target()
   host.innerHTML=f.messages.length?'<div class="transcript">'+
-    (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis la base du Mac.','textlink')+'</div>':'')+
-    f.messages.map(display).join('')+'</div>':
+    (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')+
+    f.messages.map(display).join('')+
+    (f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')+'</div>':
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
+  wiredSteps(host,f)
   for(const d of all('details[data-collapse]',host))d.addEventListener('toggle',()=>{
     if(!d.isConnected)return
     if(d.open)openStates.add(d.dataset.collapse)
@@ -276,6 +284,15 @@ export function startConversation(){
     }
   },1000)
   register({
+    showPassage(id){
+      renderConversation()
+      const m=$('[data-message="'+id+'"]')
+      if(!m)return
+      const collapsed=$('.autoMessage[data-message="'+id+'"]>details')
+      if(collapsed)collapsed.open=true
+      m.classList.add('foundMessage')
+      m.scrollIntoView({block:'center'})
+    },
     async earlier(){
       const f=s.f
       const page=await api.thread({id:f.id,before:f.messages[0].id})

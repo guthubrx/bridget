@@ -3,11 +3,24 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { configuration, connectWindow, retirementDirectory } from './connection.mjs'
+import { exclusive } from './network.mjs'
 import { desktopService } from './service.mjs'
 import { cleanUrl } from './links.mjs'
 
 process.umask(0o077)
 const checking=process.argv.includes('--verification')
+// En recette uniquement, tout incident du processus principal arrête
+// l'essai avec sa trace. Aucune boîte système ne doit sortir du banc.
+if(checking){
+  const failed=error=>{
+    console.error('Échec du processus principal en vérification',error)
+    app.exit(1)
+  }
+  dialog.showErrorBox=(title,detail)=>failed(title+' '+detail)
+  process.on('uncaughtException',failed)
+  process.on('unhandledRejection',failed)
+}
 const root=app.getAppPath()
 app.setName('Bridget Desktop')
 function profile(){
@@ -106,14 +119,14 @@ function openDesktop(){
   let closing=false,ending=false,ready=false,service
   const activate=()=>{if(!checking&&!win.isDestroyed()){if(win.isMinimized())win.restore();win.show();win.focus()}}
   const notifications=new Set()
-  const emit=data=>{
+  const emit=async data=>{
     if(win.isDestroyed())return
     win.webContents.send('desktop:change',data)
-    if(data.type==='job'&&!checking&&!win.isFocused()&&['decision','finished','failed'].includes(data.phase)
-        &&service?.commands.tree().prefs.desktopNotifications&&Notification.isSupported()){
+    if(data.type==='job'&&!checking&&!win.isFocused()&&['decision','finished','failed'].includes(data.phase)&&Notification.isSupported()){
       const category=({decision:'permission',finished:'resultat',failed:'incident'})[data.phase]
       const key=data.key+':'+category
-      if(notifications.has(key)||service.commands.tree().prefs.channels?.[category]==='coupe')return
+      const prefs=await Promise.resolve(shared?service.call('tree'):service.commands.tree()).then(t=>t.prefs).catch(()=>null)
+      if(!prefs?.desktopNotifications||notifications.has(key)||prefs.channels?.[category]==='coupe')return
       notifications.add(key)
       const n=new Notification({title:'Bridget Desktop',body:({decision:'Une décision est attendue.',finished:'Une réponse est disponible.',failed:'Une tâche a échoué.'})[data.phase],silent:true})
       n.on('click',()=>{activate();emit({type:'open-thread',id:data.thread})})
@@ -125,7 +138,9 @@ function openDesktop(){
   const confirm=async(message,detail,action)=>(await dialog.showMessageBox(win,{message,detail,buttons:['Annuler',action],defaultId:0,cancelId:0,
     type:'question',noLink:true})).response===1
   const web=webPanel(win,emit)
-  service=desktopService({dir,binary,emit,pick,confirm})
+  const shared=existsSync(configuration(dir))||existsSync(retirementDirectory(dir))
+  const release=shared?null:exclusive(dir)
+  service=shared?connectWindow({dir,emit,pick,confirm}):desktopService({dir,binary,emit,pick,confirm})
   const closeReady=({error})=>{
     if(!closing)return
     if(error){closing=false;return}
@@ -134,16 +149,26 @@ function openDesktop(){
   }
   const methods={...service.commands,ready:()=>{ready=true},copy:({text})=>{if(typeof text==='string'&&text.length<=1000000)clipboard.writeText(text)},version:()=>app.getVersion(),page:web.page,pageBounds:web.pageBounds,
     external:({url})=>shell.openExternal(cleanUrl(url)),closeReady}
-  ipcMain.handle('desktop:call',async(e,name,payload)=>{
+  ipcMain.handle('desktop:call',async(e,name,payload,station)=>{
     if(ending||e.sender!==win.webContents||!e.senderFrame||e.senderFrame!==win.webContents.mainFrame||
-       e.senderFrame.url!==entry||typeof name!=='string'||!Object.hasOwn(methods,name)||!payload||typeof payload!=='object'){
+       e.senderFrame.url!==entry||typeof name!=='string'||!payload||typeof payload!=='object'||Array.isArray(payload)){
       throw Error('Commande indisponible dans cette fenêtre.')
     }
-    try{return {ok:true,value:await methods[name](payload)}}
+    try{
+      if(station&&shared)return {ok:true,value:await service.remote(name,payload,station)}
+      if(Object.hasOwn(methods,name))return {ok:true,value:await methods[name](payload)}
+      if(shared)return {ok:true,value:await service.call(name,payload)}
+      if(name==='stations')return {ok:true,value:null}
+      throw Error('Commande indisponible dans cette fenêtre.')
+    }
     catch(e){return {ok:false,error:String(e.message||'La commande a échoué.').slice(0,2000)}}
   })
   desktopMenu(emit)
-  win.webContents.on('will-navigate',event=>event.preventDefault())
+  win.webContents.on('will-navigate',(event,url)=>{
+    if(url!==entry||closing)return event.preventDefault()
+    ready=false
+    web.close()
+  })
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-attach-webview',event=>event.preventDefault())
   win.once('ready-to-show',activate)
@@ -154,7 +179,7 @@ function openDesktop(){
     event.preventDefault()
     if(closing)return
     closing=true
-    if(service.hasTerminal()&&!checking&&!await confirm('Fermer les terminaux ouverts ?','Leur fermeture peut interrompre des commandes en cours sur ce Mac.','Fermer')){
+    if(!checking&&await Promise.resolve(service.hasTerminal()).catch(()=>true)&&!await confirm('Fermer les terminaux ouverts ?','Leur fermeture peut interrompre des commandes en cours sur ce Mac.','Fermer')){
       closing=false
       return
     }
@@ -166,6 +191,7 @@ function openDesktop(){
     ipcMain.removeHandler('desktop:call')
     web.close()
     service.close()
+    release?.()
   })
   win.loadURL(entry).catch(error=>{console.error(error);ending=true;win.close()})
 }

@@ -1,5 +1,5 @@
 // Commandes communes. Les contenus reçus sont toujours rendus comme du texte.
-export const api=window.desktop
+export {client as api} from './client.mjs'
 export const $=(selector,parent=document)=>parent.querySelector(selector)
 export const all=(selector,parent=document)=>[...parent.querySelectorAll(selector)]
 export const esc=v=>String(v??'').replace(/[<>&"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c])
@@ -94,7 +94,7 @@ export async function go(action,id='',el,event){
   return fn(id,el,event)
 }
 export function doAction(...args){go(...args).catch(fail)}
-export function busy(form,fn){
+function busy(form,fn){
   if(form.dataset.busy)return
   form.dataset.busy='1'
   const controls=all('[type=submit]',form)
@@ -201,6 +201,7 @@ function showHint(el){
 export function events(){
   register({dismissDialog:closeDialog,dismiss})
   document.addEventListener('pointerover',e=>{
+    if(e.pointerType==='touch'||matchMedia('(hover: none)').matches)return
     const help=e.target.closest('[data-tip]')
     if(help!==hintFor)showHint(help)
   })
@@ -231,7 +232,13 @@ export function events(){
       else $('#msg')?.focus()
     }
   },true)
-  window.addEventListener('resize',()=>{hideHint();dismiss();webVisibility()})
+  window.addEventListener('resize',()=>{
+    hideHint()
+    const menu=$('#popup')
+    if(menu?.reposition&&menu.trigger?.isConnected)menu.reposition()
+    else dismiss()
+    webVisibility()
+  })
   window.addEventListener('blur',hideHint)
   window.addEventListener('unhandledrejection',event=>fail(event.reason))
 }

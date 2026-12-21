@@ -12,6 +12,10 @@ export async function windowTest(){
   const args=[...bin?[]:['.'],'--verification','--profil-essai='+profile,'--lang=fr']
   const app=await electron.launch({executablePath:bin||join(process.cwd(),'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron'),args,
     env:{...process.env,HOME:dir,ELECTRON_RUN_AS_NODE:undefined},timeout:25000})
+  const proc=app.process()
+  proc.once('exit',(code,signal)=>{
+    if(code!==0)errors.push('Arrêt inattendu du processus principal ('+(signal||code)+')')
+  })
   const page=await app.firstWindow()
   page.on('pageerror',err=>{errors.push(err.message);console.error(err.message,err.stack)})
   page.on('console',m=>{if(m.type()==='error'||debug)console.error(m.text().slice(0,200))})

@@ -428,7 +428,7 @@ test('une nouvelle réponse de transport inconnue reste à vérifier',async t=>{
   t.after(()=>store.close())
   store.editProject(p.id,{settings:{bridget:true}})
   const a=store.agent(p.id,{name:'Pilote',kind:'contact',address}),f=store.newThread(a.id)
-  const bridge={call:async()=>({status:'reconciliation_pending'})}
+  const bridge={directory:async()=>[{address}],call:async()=>({status:'reconciliation_pending'})}
   const actions=new Actions({store,bridge,workspace:{content:async()=>[]},emit:()=>{}})
   const j=await actions.send({key:randomUUID(),thread:f.id,text:'Vérifier',version:0,target:f.target})
   assert.equal(j.phase,'unknown')
@@ -475,6 +475,8 @@ test('changer de tâche liée ou retirer son partage laisse la mission précéde
     return {task_id:args.task_id||randomUUID(),status:'result_available',result:'Contrôle',continuable:true,round:args.task_id?2:1}
   }}
   const actions=new Actions({store,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
+  // Le service peut rendre deux réponses dans la même milliseconde.
+  t.mock.method(Date,'now',()=>1700000000000)
   for(const [version,item] of ['A','A','B','B',''].entries()){
     store.editThread(f.id,{kairn:item?{item,project:'projet',share:true}:null})
     await actions.send({thread:f.id,target:a.id,text:'Suite',version,key:randomUUID()})
@@ -745,4 +747,101 @@ test('une lecture en retard ne remplace ni ne supprime le relevé actualisé',as
   await assert.rejects(slow)
   assert.equal(await b.catalogue(p),fresh)
   assert.equal(reads,2)
+})
+
+test('répertoire étendu, homonymes dans deux projets et filtres de sécurité',()=>{
+  const a={agent_id:randomUUID(),display_name:'Responsable',communication_project:{root:'/atelier',host:'poste'}}
+  const b={...a,agent_id:randomUUID(),communication_project:{root:'/plans/.git',host:'portable'}}
+  const list=projectAgents([a,b,{...b,agent_id:'préfixe'},{...a,agent_type:'desktop',agent_id:randomUUID()}],['/atelier'],'poste',true)
+  assert.deepEqual(list.map(r=>[r.address,r.external,r.root,r.projectHost]),[[a.agent_id,false,'/atelier','poste'],[b.agent_id,true,'/plans/.git','portable']])
+  assert.equal(projectAgents([a,b],['/atelier'],'poste').length,1)
+  assert.deepEqual(projectAgents([b,{...b,communication_project:a.communication_project}],['/atelier'],'poste',true),[])
+})
+
+test('relire le périmètre avant émission, y compris si le contact a changé de projet',async t=>{
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const p=store.project('/atelier')
+  store.editProject(p.id,{settings:{bridget:true}})
+  const a=store.agent(p.id,{kind:'contact',name:'Responsable',address:randomUUID()})
+  const f=store.newThread(a.id)
+  const target={address:a.address,external:true,root:'/plans',projectHost:'portable'}
+  const calls=[]
+  const bridge={directory:async()=>[target],call:async(_p,name,args)=>{
+    calls.push({name,args})
+    return {id:args.id,status:'stored'}
+  }}
+  const actions=new Actions({store,bridge,workspace:{content:async()=>[]},emit:()=>{}})
+  const q={key:randomUUID(),thread:f.id,target:a.id,version:0,text:'Vérifiez le plan.'}
+  await assert.rejects(actions.send(q),/autre projet/)
+  const scope={...target,reason:'Utiliser le relevé pour la revue'}
+  await assert.rejects(actions.send({...q,scope:{...scope,root:'/inconnu'}}),/changé/)
+  await assert.rejects(actions.send({...q,scope:{...scope,reason:'\n'}}),/motif/)
+  assert.equal(store.job(q.key),undefined)
+  await actions.send({...q,scope})
+  const sent=calls.filter(c=>c.name==='bridget_send')
+  assert.equal(sent.length,1)
+  assert.equal(sent[0].args.cross_project_reason,scope.reason)
+  assert.equal(sent[0].args.to,a.address)
+})
+
+test('un extrait borné se poursuit depuis la dernière entrée, y compris au dernier reçu',async t=>{
+  const s=new Store(':memory:'),p=s.project('/projet'),address=randomUUID()
+  t.after(()=>s.close())
+  const a=s.agent(p.id,{name:'Pilote',kind:'contact',address}),f=s.newThread(a.id)
+  s.editProject(p.id,{settings:{bridget:true}})
+  const key=randomUUID(),reads=[]
+  const b=new Bridge({store:s,emit:()=>{}})
+  b.read=async(_,args)=>{
+    const seq=Number(args.at(-1))
+    reads.push(args.slice(2))
+    if(args[2]==='--tail'&&seq===1)return {agent:address,through_seq:700,next_seq:701,entries:[]}
+    return {agent:address,entries:[{seq,event:'command',message_id:key,payload:{text:'Contrôle '+seq}}],
+      through_seq:703,next_seq:seq+1,complete:seq===703,notices:seq===703?[]:['excerpt_limit: suite disponible']}
+  }
+  const actions=new Actions({store:s,bridge:b,emit:()=>{}})
+  const cursor=await b.cursor(p,address)
+  s.begin({key,thread:f.id,kind:'message',payload:{target:a.id,address,cursor},text:'Comparer',version:0})
+  s.claim(key)
+  s.progress(key,'finished',{body:'Travail achevé.',remoteId:key})
+  await actions.activity(s.job(key))
+  assert.deepEqual(reads,[['--tail','1'],['--from-seq','701'],['--from-seq','702'],['--from-seq','703']])
+  assert.equal(s.job(key).details.steps,3)
+  assert.equal(s.job(key).details.journalPartial,false)
+  assert.equal(s.job(key).details.next,704)
+  b.read=async()=>({agent:address,entries:[],next_seq:704,complete:false,notices:['excerpt_limit: entrée trop grande']})
+  await actions.activity(s.job(key))
+  assert.equal(s.job(key).details.journalPartial,true)
+})
+
+test('un dossier accordé seul ne vaut pas autorisation du moteur et le brouillon reste disponible',async t=>{
+  const s=new Store(':memory:'),p=s.project('/projet')
+  t.after(()=>s.close())
+  s.editProject(p.id,{settings:{bridget:true}})
+  const f=s.newThread(s.agent(p.id,{kind:'auto',name:'Études'}).id)
+  s.draft(f.id,0,{text:'Conserver',files:[]})
+  const b=new Bridge({store:s,emit:()=>{}})
+  const receipts=[]
+  let scope='none',mandate
+  b.session=async()=>({})
+  b.catalogue=async()=>[]
+  b.call=async(_p,name)=>{
+    if(name==='bridget_capabilities')return {cwd_scope:scope,cwd_root:p.root,operator_grant:mandate,providers:[]}
+    receipts.push(name)
+    return {status:'running',task_id:randomUUID()}
+  }
+  const act=new Actions({store:s,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
+  const ask=()=>act.send({text:'Conserver',thread:f.id,version:1,target:f.target,key:randomUUID()})
+  await assert.rejects(ask(),/autorisation/i)
+  scope='root'
+  await assert.rejects(ask(),/dossier/i)
+  assert.equal(s.getThread(f.id).draft.text,'Conserver')
+  assert.deepEqual(receipts,[])
+  assert.equal(s.one('select count(*) n from jobs').n,0)
+  scope='project'
+  await assert.rejects(ask(),/mandat/i)
+  mandate='discovery'
+  await assert.rejects(b.authorize(p,{access:'edit'}),/lecture seule/)
+  await ask()
+  assert.deepEqual(receipts,['bridget_auto_delegate'])
 })

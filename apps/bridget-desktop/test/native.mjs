@@ -1,6 +1,8 @@
 // Deux clients du paquet parlent au vrai daemon dans un environnement privé et vide.
 import { isolated } from './daemon.mjs'
 import { createServer } from 'node:net'
+import { execFileSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdtempSync, rmSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -94,6 +96,7 @@ try {
   finally{stored.close()}
   console.log('Retour différé, reprise après fermeture, acquittement et refus d’une interruption vérifiés.')
   await a.close()
+  execFileSync('/usr/bin/git',['init','-q',dir],{cwd:dir,env})
   const store=new Store(join(dir,'app.sqlite'))
   const project=store.project(dir)
   store.editProject(project.id,{settings:{bridget:true}})
@@ -107,9 +110,42 @@ try {
     assert.equal(rights.pending,false)
     assert.equal(rights.record,null)
     assert.equal(Object.hasOwn(rights,'providers'),false)
-    console.log('Périmètre de délégation interrogé sans accorder de droit.',rights.scope)
+    assert.equal(rights.mandate,null)
+    await assert.rejects(bridge.authorize(project,{access:'read'}),/aucune autorisation|pas de mandat/)
+    const authority=(await bridge.session(project)).address
+    async function authorize(change,level){
+      assert.ok(env.HOME===dir&&dir.startsWith('/private/tmp/desktop-')&&env.BRIDGET_HOME.startsWith(dir+'/'))
+      const args=['delegate-grant',authority,'--cwd',dir,'--posture',change==='edit'?'development':'discovery',change==='revoke'?'--revoke':'--operator']
+      const terminal=createRequire(import.meta.url)('node-pty').spawn(bin,args,{cwd:dir,env,cols:130,rows:30})
+      let out=''
+      terminal.onData(v=>{out+=v})
+      const status=await new Promise(resolve=>terminal.onExit(resolve))
+      assert.equal(status.exitCode,0,out.slice(0,480))
+      const readback=await bridge.rights(project)
+      assert.equal(readback.mandate,level,out.slice(0,480))
+      if(level){
+        assert.equal(readback.root,dir)
+        await bridge.authorize(project,{access:'read'})
+      }
+    }
+    await authorize('edit','edit')
+    await bridge.authorize(project,{access:'edit'})
+    await authorize('read','read')
+    await assert.rejects(bridge.authorize(project,{access:'edit'}),/lecture seule/)
+    await authorize('revoke',null)
+    await assert.rejects(bridge.authorize(project,{access:'read'}),/aucune autorisation|pas de mandat/)
+    console.log('Autorisation sur le dépôt temporaire, lecture, réduction et révocation vérifiées.')
     const target=client()
     const address=(await target.read(x=>x.ready)).ready
+    // Une seconde fenêtre est un destinataire volontairement caché de l’annuaire.
+    // Sur ce banc, vérifier son adresse réelle et la faire apparaître comme agent
+    // de test. L’envoi et l’accusé passent par les deux vraies liaisons.
+    const realDirectory=bridge.directory.bind(bridge)
+    assert.ok(!(await realDirectory(project,true)).some(a=>a.address===address))
+    bridge.directory=async p=>{
+      const list=await bridge.read(p,['agents','--global','--json'])
+      return list.filter(a=>a.agent_type==='operator'&&a.agent_id===address).map(a=>({address:a.agent_id,external:false}))
+    }
     const f=store.newThread(store.agent(project.id,{name:'Réception',kind:'contact',address}).id)
     const actions=new Actions({store,bridge,workspace:{content:async()=>[]},emit:()=>{}})
     const key=randomUUID()

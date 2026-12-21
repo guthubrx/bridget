@@ -3,6 +3,7 @@ import { $,all,state as s,api,esc,icon,button,go,register,toast,formDialog,dialo
 import { heading } from './integrations.mjs'
 import { effortName,engineName } from './picker.mjs'
 import { accountName } from './subscriptions.mjs'
+import { remote,current } from './client.mjs'
 
 const verdicts={decision:'Décision attendue',unknown:'Issue à vérifier',accepted:'Admis par Bridget',delivered:'Message remis',finished:'Fin confirmée',
   working:'En cours',failed:'Interruption confirmée',cancelled:'Annulation confirmée',refused:'Demande refusée',paused:'Travail suspendu',emitted:'Envoi en cours',prepared:'Préparation'}
@@ -72,12 +73,13 @@ function permissions(j){
   return list(j.details.pending).map((r,i)=>{
     const h=list(j.details.human).find(v=>v.request===r.request_id)
     const buttons=[]
-    if(h?.canAccept&&h.options.includes('accept'))buttons.push(cmd('allow','Autoriser une fois',i))
-    if(h?.options.includes('decline')||r.verdict==='parent')buttons.push(cmd('decline','Refuser',i,'X'))
+    if(!remote()&&h?.canAccept&&h.options.includes('accept'))buttons.push(cmd('allow','Autoriser une fois',i))
+    if(h?!remote()&&h.options.includes('decline'):r.verdict==='parent')buttons.push(cmd('decline','Refuser',i,'X'))
     return '<section class="askSection"><h3>'+esc(r.summary||'Demande de permission')+'</h3>'+
       (r.deadline_at?note('Avant le '+stamp(r.deadline_at*1000)):'')+
       (h?facts(h):note(j.details.attentionWarning||'Le reçu ne précise pas tous les effets. Consultez la demande complète dans la console avant tout accord.'))+
-      '<div class="line wrap">'+buttons.join('')+button('console','ExternalLink','Console','Ouvrir les missions et les demandes dans la console Bridget.','small','activity')+'</div></section>'
+      (remote()?note('Pour donner votre accord, ouvrez ce reçu dans l’application sur '+current.label+'.'):'')+
+      '<div class="line wrap">'+buttons.join('')+(remote()?'':button('console','ExternalLink','Console','Ouvrir les missions et les demandes dans la console Bridget.','small','activity'))+'</div></section>'
   }).join('')
 }
 
@@ -107,6 +109,11 @@ async function questions(container,source){
     const requests=await api.questions(source)
     if(!container.isConnected||!requests.length){container.replaceChildren();return}
     const title=source.key?'Questions de l’agent':'Questions adressées à ce bureau'
+    if(remote()){
+      container.innerHTML='<h3>'+title+'</h3>'+note('Pour répondre à ces questions, ouvrez l’application sur '+current.label+'.')+
+        requests.flatMap(r=>list(r.questions)).map(q=>'<p>'+esc(q.question)+'</p>').join('')
+      return
+    }
     container.innerHTML='<h3>'+title+'</h3>'+note(source.key?'Ces demandes viennent de la session de cet agent. Vérifiez le sujet avant de répondre.':'Vérifiez le sujet de la mission avant de choisir une reprise.')+
       requests.map(q=>'<button type="button" class="hit question" '+(!q.can_respond?'disabled':'')+' data-tip="Voir le texte et les choix de la question en attente.">'+icon('MessageCircleQuestion')+
         '<span class="grow"><strong>'+esc(q.questions?.[0]?.header||'Question')+'</strong><small>'+
@@ -146,7 +153,7 @@ function details(j){
       note('Pour un autre travail, ouvrez un fil vide. Cette demande reste suivie ici.')+
       button('new','SquarePen','Ouvrir un autre fil','Ouvrir un fil vide avec le même agent. Aucun message ne sera transmis.','small outlined',b.target):'')+
     (!done(j)&&j.task?'<div class="line wrap">'+(j.child?button('guide','MessageCircle','Intervenir','Donner une précision au sous-agent chargé de cette mission.','small outlined',j.key):'')+
-    button('cancelWork','Square','Arrêter','Demander un arrêt explicite puis attendre son reçu.','small danger',j.key)+'</div>':'')
+    (remote()?'':button('cancelWork','Square','Arrêter','Demander un arrêt explicite puis attendre son reçu.','small danger',j.key))+'</div>':'')
 }
 async function receipts({host,t,p,f}){
   const j=await api.receipt({key:t.id})
@@ -189,13 +196,14 @@ async function showRights(id){
   try{
     const rights=await api.rights({id})
     if(!d.isConnected||s.p?.id!==id)return
-    const scope={none:'Aucune délégation confirmée',same_project:'Lecture dans ce projet',project:'Projet de la session',root:'Dossier autorisé par Bridget'}[rights.scope]
+    const scope=rights.root&&rights.root!==p.root?'Autre dossier':grantLabels[rights.mandate]||'Aucune délégation confirmée'
     const latest=rights.record
     host.innerHTML='<h3>'+esc(p.name)+'</h3>'+note(p.root)+
       '<div>'+row('Périmètre actuel',scope)+(rights.root?row('Racine',rights.root):'')+
       (rights.editors.length?row('Modification prise en charge',rights.editors.map(engineName).join(', ')):'')+
       (latest?row('Dernier accord du bureau',grantLabels[latest.choice]+' · '+stamp(latest.time)):'')+'</div>'+
-      note('La demande concerne la délégation depuis ce bureau. Chaque lancement reste soumis aux contrôles de Bridget. Le terminal et les agents déjà rattachés gardent leurs propres droits.')+
+      note(rights.mandate?'Le mandat concerne les missions confiées par ce bureau. Les agents du répertoire conservent leurs propres droits.':
+        'Pour confier de nouvelles missions à Bridget, choisissez les droits sur ce dépôt Git puis confirmez au clavier. Vous pouvez déjà écrire aux agents rattachés.')+
       (rights.pending?errorHtml('Le dernier changement reste à vérifier. Consultez le reçu avant toute autre action.'):
         '<div class="line wrap">'+button('setRights','BookOpen','Limiter à la lecture','Préparer un accord de lecture pour ce dossier.','outlined','read')+
         (p.settings.readOnly?note('Le projet impose la lecture.'):button('setRights','FilePenLine','Autoriser les modifications','Préparer l’accord nécessaire pour déléguer une modification dans ce dossier. Une confirmation au clavier sera demandée.','outlined','edit'))+
@@ -211,41 +219,60 @@ async function showRights(id){
     }
   }catch(error){if(d.isConnected)host.innerHTML=errorHtml(error)}
 }
+function contact(p,address){
+  return address&&s.agents.find(a=>a.project===p.id&&a.address===address)
+}
+async function openContact(p,entry,groupId){
+  if(p.id!==s.p?.id)throw Error('Le projet a changé. Rouvrez le répertoire.')
+  const linked=contact(p,entry.address)
+  if(linked)return go('agent',linked.id)
+  if(remote())throw Error('Rattachez d’abord cet agent sur '+current.label+'.')
+  const a=await api.agent({project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,external:entry.external,
+    groupId,lifetime:entry.persistent?'persistent':'temporary'}})
+  await go('refresh')
+  await go('agent',a.id)
+}
 async function directory({host,p,f}){
   if(!enabled('bridget',p))throw Error('La liaison Bridget est coupée pour ce projet.')
-  const [roster,inbox]=await Promise.allSettled([api.directory({id:p.id}),api.inbox({id:p.id})])
-  host.innerHTML=heading('Répertoire Bridget','Relire les agents présents dans ce projet et les messages non rattachés.')+
+  const [roster,inbox]=await Promise.allSettled([api.directory({id:p.id,all:true}),api.inbox({id:p.id})])
+  host.innerHTML=heading('Répertoire Bridget','Bridget indique les agents annoncés et leur projet. Le rattachement ne donne aucun droit d’envoi supplémentaire.')+
+    (remote()?note('Les agents déjà rattachés s’ouvrent ici. Pour en ajouter, utilisez l’application sur '+current.label+'.'):
     '<div class="line wrap">'+button('console','ExternalLink','Console Bridget','Ouvrir les missions et les graphes dans la console web locale.','small outlined','activity')+
+      (api.archiveList?button('archiveList','History','Récupérer des conversations','Choisir des agents et leurs échanges dans les archives du poste.','small outlined',p.id):'')+
       button('newAgent','UserRoundPlus','Ajouter','Rattacher un agent ou préparer un nouveau profil dans ce projet.','small outlined',p.id)+'</div>'+
-    button('rights','ShieldCheck','Autorisations du bureau','Consulter le droit de déléguer pour ce dossier, le changer ou le retirer après confirmation.','small',p.id)+
+    button('rights','ShieldCheck','Autorisations du bureau','Consulter le droit de déléguer pour ce dossier, le changer ou le retirer après confirmation.','small',p.id))+
     '<div class="questionList"></div>'+
     (inbox.value?.length?'<h3>Messages à classer</h3>'+note('Aucun fil d’origine n’a pu être confirmé.')+
       inbox.value.map(m=>messageRow(m,p,f)).join(''):inbox.reason?errorHtml(inbox.reason):'')+
     (roster.reason?errorHtml(roster.reason):!roster.value.length?empty('Aucun agent annoncé pour ce dossier'):
-      '<input type="search" class="textBox" aria-label="Filtrer les agents" placeholder="Nom, moteur ou machine"><div class="roster"></div>')
+      '<div class="line wrap"><select aria-label="Projets des agents" class="textBox projectsFilter"><option value="all">Tous les projets</option><option value="here">Ce projet</option></select></div>'+
+      '<input type="search" class="textBox" aria-label="Filtrer les agents" placeholder="Nom, projet, moteur ou machine"><div class="roster"></div>')
   const field=$('input',host)
   if(field){
     const show=()=>{
+      const here=$('.projectsFilter',host).value==='here'
       const rows=roster.value
       const filter=fold(field.value)
       $('.roster',host).innerHTML=rows.map((entry,i)=>{
-        if(!fold([entry.name,entry.type,entry.host,entry.model].join(' ')).includes(filter))return ''
-        const linked=s.agents.find(a=>a.project===p.id&&a.address===entry.address)
-        const hint=linked?'Ouvrir la conversation de cet agent.':'Ajouter ce profil à gauche en gardant la session existante. Aucun nouveau lancement.'
-        return '<button class="hit connectProfile" data-index="'+i+'" data-tip="'+esc(hint)+'">'+icon(linked?'MessagesSquare':'UserRoundPlus')+
-          '<span class="grow"><strong>'+esc(entry.name)+'</strong><small>'+esc([engineName(entry.type),entry.host,entry.model].filter(Boolean).join(' · '))+'</small></span></button>'
+        if(here&&entry.external||!fold([entry.name,entry.type,entry.host,entry.model,entry.root].join(' ')).includes(filter))return ''
+        const linked=contact(p,entry.address)
+        const readOnly=remote()&&!linked
+        const hint=(linked?'Ouvrir la conversation de cet agent.':readOnly?'Pour écrire à cet agent, rattachez-le dans l’application sur '+current.label+'.':'Ajouter ce profil à gauche en gardant la session existante. Aucun nouveau lancement.')+
+          ' Projet déclaré par Bridget sur '+entry.projectHost+' · '+entry.root
+        const tag=readOnly?'div class="hit"':'button class="hit connectProfile" data-index="'+i+'"'
+        return '<'+tag+' data-tip="'+esc(hint)+'">'+icon(linked?'MessagesSquare':readOnly?'UserRound':'UserRoundPlus')+
+          '<span class="grow"><strong>'+esc(entry.name)+'</strong><small>'+esc([entry.external?entry.root.replace(/\/\.git$/,'').split('/').pop():'Ce projet',entry.host,engineName(entry.type)].filter(Boolean).join(' · '))+'</small></span>'+(readOnly?'</div>':'</button>')
       }).join('')||empty('Aucune correspondance')
       for(const b of all('.connectProfile',host))b.onclick=async()=>{
         b.disabled=true
         const entry=rows[Number(b.dataset.index)]
         try{
-          const a=await api.agent({project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,lifetime:entry.persistent?'persistent':'temporary'}})
-          await go('refresh')
-          await go('agent',a.id)
+          await openContact(p,entry)
         }catch(e){fail(e)}finally{b.disabled=false}
       }
     }
     field.oninput=show
+    $('.projectsFilter',host).onchange=show
     show()
   }
   await questions($('.questionList',host),{project:p.id})
@@ -259,7 +286,8 @@ async function subagent({host,p,t}){
   host.innerHTML+='<div>'+row('Confiée par',found.by||parent.name)+(found.by?row('Dans le fil de',parent.name):'')+row('État',verdicts[found.phase])+row('Machine',found.machine)+row('Modèle',found.model)+
     (Number.isFinite(found.age)?row('Depuis',duration(found.age*1000)):'')+'</div>'+
     note('L’agent qui a délégué reçoit le résultat et les décisions de cette mission. Un message direct ouvre un fil séparé.')+
-    (found.address?button('openChild','MessageSquareText','Écrire au sous-agent','Rattacher la session existante sans nouvel agent ni message automatique.','primary',found.id):'')+
+    (found.address&&remote()&&!contact(p,found.address)?note('Pour écrire directement à ce sous-agent, rattachez-le sur '+current.label+'.'):
+      found.address?button('openChild','MessageSquareText','Écrire au sous-agent','Rattacher la session existante sans nouvel agent ni message automatique.','primary',found.id):'')+
     button('agent','MessagesSquare','Ouvrir le fil de '+parent.name,'Retrouver votre dernier échange avec cet agent.','outlined',parent.id)+
     button('console','ExternalLink','Missions dans la console','Consulter le détail dans la console Bridget du poste.','small','activity')
 }
@@ -273,9 +301,7 @@ export function startReceipts(){
       const child=(await api.subagents({id:p.id})).find(row=>row.id===id)
       const owner=s.agents.find(a=>a.id===child?.agent&&a.project===p.id)
       if(!child?.address||!owner||p.id!==s.p?.id)throw Error('Actualisez la mission. Ce sous-agent n’est plus annoncé dans le projet.')
-      const a=await api.agent({project:p.id,data:{kind:'contact',name:child.name,address:child.address,groupId:owner.groupId,lifetime:'temporary'}})
-      await go('refresh')
-      await go('agent',a.id)
+      await openContact(p,child,owner.groupId)
     },
     async finishConfirmation(){closeDialog();await go('reload');if(s.panel?.type==='directory')await go('renderPanel')},
     async copyReceipt(key){

@@ -180,6 +180,8 @@ Ne pas décrire le produit par comparaison avec un client externe.
 
 <!-- SPECKIT START -->
 
+Bureau privé, travail multiposte. Suivre le plan de la session 334 dans /Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-334-multiposte/specs/334-bureau-multiposte/plan.md. Les sources de cette branche restent privées.
+
 ## Règles permanentes issues des reçus
 
 Ces huit consignes figurent dans les reçus de `specs/recus-de-session.md` et restent valables. Chacune cite sa source.

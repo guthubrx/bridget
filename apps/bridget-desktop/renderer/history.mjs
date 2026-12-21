@@ -1,0 +1,222 @@
+import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,closeDialog,note,stamp,
+  duration,errorHtml,empty,waiting,fail } from './ui.mjs'
+
+const overview={queued:'En attente à la copie',running:'En cours à la copie',pending:'En attente à la copie',
+  cancelled:'Annulé',failed:'En échec',interrupted:'Interrompu',rolled_back:'Annulé dans la source'}
+const kinds={thread_created:'Conversation créée',secret_request:'Demande de secret (contenu exclu)',command_execution:'Commande',file_change:'Fichier modifié',file_search:'Recherche de fichiers',dynamic_tool:'Outil',
+  assistant_message:'Point d’étape',notification:'Notification',approval_request:'Autorisation',user_input_request:'Question',
+  web_search:'Recherche web',handoff:'Passation',checkpoint:'État des fichiers',subagent:'Sous-agent',system_notice:'Information',
+  todo_list:'Plan',error:'Erreur',compaction:'Contexte condensé',run_interrupt_request:'Demande d’arrêt',run_interrupt_result:'Arrêt',
+  note:'Point d’étape',file:'Fichier',tool:'Outil'}
+const captions={input:'Demande',output:'Sortie',exitCode:'Code de retour',fileName:'Fichier',diffStr:'Changements',
+  changes:'Modifications',questions:'Questions',questionAnswer:'Réponse',failure:'Erreur',summary:'Synthèse',detail:'Détail',files:'Fichiers',
+  prompt:'Demande',strategy:'Méthode',decision:'Décision',requestKind:'Type de demande',toolName:'Outil',results:'Résultats',plan:'Plan'}
+const authors={user:'Vous',assistant:'Réponse',agent:'Message d’agent',integration:'Message automatique',event:'Activité'}
+const byline=m=>authors[m.role]||'Message'
+const pages=(off,next,size)=>'<div class="line end pager">'+
+  (off?'<button type="button" class="bt small" data-page="'+Math.max(0,off-size)+'">'+icon('ChevronLeft')+'Précédents</button>':'')+
+  (next!=null?'<button type="button" class="bt small" data-page="'+next+'">Suivants'+icon('ChevronRight')+'</button>':'')+'</div>'
+function paginate(host,show){
+  for(const el of all('[data-page]',host))el.onclick=()=>show(Number(el.dataset.page))
+}
+
+async function migrate(projectId,address){
+  if(s.settingsOpen)s.settings.fermer()
+  await go('save')
+  const p=project(projectId)
+  if(!p)throw Error('Choisissez le projet qui accueillera les conversations.')
+  const d=dialog('Récupérer des conversations',
+    '<div class="stack">'+note('Depuis T3 sur ce poste vers '+p.name+'. Les agents sont identifiés par leur adresse. Les échanges et les pièces disponibles sont copiés sans envoi.')+
+    '<div class="line wrap archiveFilters">'+(address?'':'<input class="textBox grow" type="search" aria-label="Rechercher dans les archives" placeholder="Nom, groupe ou projet">')+
+    '<select class="textBox" aria-label="Source des conversations"><option value="active">Agents</option><option value="archived">Archives</option>'+
+    '<option value="children">Sous-agents</option><option value="oldChildren">Sous-agents archivés</option></select></div>'+
+    '<div id="archiveRows" class="historyHits"></div><div class="line wrap away"><span class="note grow" role="status"></span>'+
+    '<button type="button" id="recover" class="bt primary" disabled>Récupérer</button></div></div>','wide')
+  const el=$('#archiveRows',d),field=$('input',d),mode=$('select',d),submit=$('#recover',d),summary=$('[role=status]',d)
+  const picked=new Set()
+  let epoch=0,timer,total=0
+  const filters=()=>({project:p.id,archived:['archived','oldChildren'].includes(mode.value),children:['children','oldChildren'].includes(mode.value)})
+  const selection=()=>{
+    summary.textContent=picked.size?picked.size+(picked.size>1?' conversations choisies':' conversation choisie'):
+      total?total+(total>1?' conversations disponibles':' conversation disponible'):''
+    submit.disabled=!picked.size||picked.size>100
+  }
+  async function show(offset=0){
+    const token=++epoch
+    el.innerHTML=waiting('Recherche des correspondances')
+    try{
+      const data=await api.archiveList({...filters(),query:field?.value||'',addresses:address?[address]:undefined,offset})
+      if(token!==epoch||!d.isConnected)return
+      if(!data.total&&address&&mode.value==='active'){
+        mode.value='archived'
+        return show()
+      }
+      total=data.total
+      el.innerHTML=!total?empty('Aucun fil correspondant',address?'Consultez les archives ou les sous-agents. La recherche ne se fie jamais au nom.':'Vérifiez les filtres ou le nom du projet.'):
+        data.rows.map((r,i)=>{
+          const state=r.imported?'Compléter':r.existing?'Rattacher au contact':'Ajouter'
+          const where=[r.group,r.root.split('/').pop(),r.forked?'Fil issu d’une bifurcation':'',stamp(r.updated)].filter(Boolean)
+          const hint=r.root+(r.fetched?' · Dernière copie le '+stamp(r.fetched):'')
+          return '<label class="hit archiveRow" data-tip="'+esc(hint)+'"><input type="checkbox" value="'+i+'" '+(picked.has(r.address)?'checked':'')+'>'+
+            '<span class="grow"><strong>'+esc(r.title)+'</strong><small>'+esc(where.join(' · '))+'</small></span><small>'+state+'</small></label>'
+        }).join('')+pages(offset,data.next,60)
+      for(const check of all('input',el))check.onchange=()=>{
+        picked[check.checked?'add':'delete'](data.rows[Number(check.value)].address)
+        selection()
+      }
+      paginate(el,show)
+      selection()
+      el.scrollTop=0
+    }catch(error){el.innerHTML=errorHtml(error)}
+  }
+  mode.onchange=()=>{picked.clear();selection();show()}
+  if(field)field.oninput=()=>{
+    ++epoch
+    clearTimeout(timer)
+    el.replaceChildren()
+    timer=setTimeout(show,200)
+  }
+  submit.onclick=async()=>{
+    if(!picked.size||submit.disabled)return
+    const q={...filters(),addresses:[...picked]}
+    ++epoch
+    clearTimeout(timer)
+    submit.disabled=mode.disabled=true
+    if(field)field.disabled=true
+    el.innerHTML=waiting('Lecture des conversations')
+    const report=({detail:e})=>{
+      if(e.type!=='migration')return
+      const {title,current,total,done,count}=e.progress
+      el.innerHTML='<strong>'+esc(title)+'</strong><progress value="'+current+'" max="'+total+'"></progress>'
+      summary.textContent='Conversation '+(done+1)+' sur '+count
+    }
+    document.addEventListener('native',report)
+    try{
+      const result=await api.archiveImport(q)
+      await go('refresh')
+      if(!d.isConnected){toast('Récupération terminée.');return}
+      const count=result.messages
+      el.innerHTML='<strong>'+(count?count+(count>1?' messages ajoutés':' message ajouté'):'Aucun nouveau message')+'</strong>'+
+        (result.missing?note('Pièces indisponibles dans la source · '+result.missing):'')+
+        note('Vos brouillons et les échanges d’origine sont conservés.')
+      summary.textContent=''
+      submit.textContent='Ouvrir'
+      submit.disabled=false
+      submit.onclick=()=>go('open',result.threads[0].id).catch(fail)
+    }catch(error){
+      if(d.isConnected){
+        el.innerHTML=errorHtml(error)+note('Les échanges déjà copiés sont conservés. Une nouvelle lecture complétera la même conversation.')
+        submit.textContent='Continuer'
+        submit.disabled=false
+      }else fail(error)
+    }finally{document.removeEventListener('native',report)}
+  }
+  await show()
+}
+
+function findMessages(){
+  if(!s.f)return
+  const id=s.f.id
+  const d=dialog('Rechercher dans la conversation',
+    '<div class="stack"><input class="textBox" type="search" placeholder="Rechercher une phrase" aria-label="Texte des messages">'+
+    '<label class="check"><input type="checkbox" checked>Mes messages</label><div class="historyHits"></div></div>','wide')
+  const field=$('[type=search]',d),toggle=$('[type=checkbox]',d),host=$('.historyHits',d)
+  let timer,epoch=0
+  async function show(offset=0){
+    const token=++epoch
+    const query=field.value.trim()
+    if((!toggle.checked||query)&&query.length<3){host.innerHTML=note('Saisissez au moins trois caractères.');return}
+    try{
+      const data=await api.findMessages({id,query,humans:toggle.checked,offset})
+      if(!d.isConnected||token!==epoch)return
+      host.innerHTML=data.rows.length?data.rows.map((m,i)=>
+        '<button class="hit" data-row="'+i+'">'+icon('MessageSquareText')+'<span class="grow"><strong>'+esc(m.snippet||'Pièce jointe')+
+        '</strong><small>'+byline(m)+' · '+esc(stamp(m.time))+'</small></span>'+icon('ChevronRight')+'</button>').join('')+
+        pages(offset,data.next,25):empty('Aucun message trouvé',toggle.checked?'Décochez « Mes messages » pour inclure les réponses et les notifications.':'Essayez un autre mot.')
+      paginate(host,show)
+      for(const b of all('[data-row]',host))b.onclick=async()=>{
+        try{
+          const around=data.rows[Number(b.dataset.row)].id
+          const page=await api.thread({id,around})
+          if(!d.isConnected||token!==epoch||s.f?.id!==id)return
+          closeDialog()
+          Object.assign(s.f,{messages:page.messages,jobs:page.jobs,hasOlder:page.hasOlder,hasNewer:page.hasNewer})
+          await go('showPassage',around)
+        }catch(error){fail(error)}
+      }
+      host.scrollTop=0
+    }catch(e){if(token===epoch)host.innerHTML=errorHtml(e)}
+  }
+  field.oninput=()=>{
+    ++epoch
+    clearTimeout(timer)
+    host.replaceChildren()
+    toggle.checked=!field.value
+    timer=setTimeout(show,200)
+  }
+  toggle.onchange=()=>{clearTimeout(timer);show()}
+  field.focus()
+  show()
+}
+
+export function priorActivity(m){
+  if(!m.meta.steps)return ''
+  const {started,ended,status}=m.meta
+  const text=ended&&started&&ended>=started?'Travail effectué en '+duration(ended-started):
+    overview[status]||'Voir le travail'
+  const hint='Déplier les messages d’avancement et les opérations publiées. Les heures proviennent de l’historique conservé. Aucune commande ne sera relancée.'
+  return '<details class="activity" data-journal="'+m.id+'"><summary data-tip="'+hint+'">'+icon('ChevronRight',14)+
+    '<span>'+esc(text)+'</span><i></i><time>'+esc(stamp(ended||started))+'</time></summary><div class="activityBody"></div></details>'
+}
+export function otherMessage(m,files){
+  const text=esc(m.body)
+  return '<section class="autoMessage" data-message="'+m.id+'">'+(m.role==='event'?'':
+    '<details><summary data-tip="Message reçu par une intégration. Déplier le contenu conservé.">'+icon('ChevronRight',14)+
+    '<b>'+byline(m)+'</b><span>'+esc(m.body.slice(0,120))+'</span><time>'+esc(stamp(m.time))+'</time></summary>'+
+    '<div class="autoBody">'+text+files+'</div></details>')+priorActivity(m)+'</section>'
+}
+export function sourceNotice(m){
+  const label=overview[m.meta.status]
+  return label?'<small class="sourceStatus">'+esc(label)+'</small>':''
+}
+async function showStep(details,id,event,offset=0){
+  const host=$('.stepText',details)
+  try{
+    const {next,...part}=await api.stepDetail({id,event,offset})
+    if(!details.isConnected)return
+    host.innerHTML=Object.entries(part).map(([field,text])=>(captions[field]?'<strong>'+captions[field]+'</strong>':'')+
+      '<pre>'+esc(text)+'</pre>').join('')+pages(offset,next,128*1024)
+    paginate(host,page=>showStep(details,id,event,page))
+  }catch(error){host.innerHTML=errorHtml(error)}
+}
+async function loadSteps(box,id,turn,offset=0){
+  const host=$('.activityBody',box)
+  host.innerHTML=waiting('Lecture des étapes')
+  try{
+    const {rows,next}=await api.steps({id,turn,offset})
+    if(!box.isConnected)return
+    host.innerHTML=rows.map((r,i)=>{
+      const label=kinds[r.kind]||'Opération'
+      const state=overview[r.status]?' · '+overview[r.status]:''
+      return '<details class="archivedStep" data-index="'+i+'"><summary data-tip="Afficher le détail conservé. Cette lecture ne relance rien.">'+
+        icon('ChevronRight',13)+'<b>'+esc(label+state)+'</b><span>'+esc(r.label)+'</span><time>'+timeLabel(r.time)+'</time></summary><div class="stepText"></div></details>'
+    }).join('')+pages(offset,next,50)
+    for(const entry of all('.archivedStep',host))entry.ontoggle=()=>{
+      if(entry.open&&!$('.stepText',entry).childElementCount)showStep(entry,id,rows[Number(entry.dataset.index)].id)
+    }
+    paginate(host,page=>loadSteps(box,id,turn,page))
+  }catch(error){host.innerHTML=errorHtml(error)}
+}
+const timeLabel=ts=>ts?new Date(ts).toLocaleTimeString('fr-FR'):''
+export function wiredSteps(host,f){
+  for(const box of all('[data-journal],[data-record]',host)){
+    const row=f.messages.find(m=>m.id===Number(box.dataset.journal))
+    box.ontoggle=()=>{
+      if(box.open&&!$('.activityBody',box).childElementCount)loadSteps(box,f.id,box.dataset.record||row.meta.turn)
+    }
+  }
+}
+export function startHistory(){
+  register({findMessages,archiveList:id=>migrate(id),agentArchive:id=>migrate(agent(id).project,agent(id).address),
+    latestMessages:()=>go('reload',{end:true})})
+}

@@ -1,19 +1,29 @@
 import { $,api,state as s,project,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done } from './ui.mjs'
+import { initialize,browser,current,stations,changeStation,firstThread,setReadOnly } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
 import { navigation,header,homeScreen,startNavigation } from './navigation.mjs'
-import { mountComposer,clearEditor,controls,startComposer } from './composer.mjs'
+import { mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
 import { startPicker } from './picker.mjs'
 import { startConversation,renderConversation,chunk,stopVoice } from './conversation.mjs'
 import { startPanels,changeProject,leaveThread,renderPanel,restorePanels } from './panels.mjs'
+import { startTransfers } from './transfer.mjs'
+import { startHistory } from './history.mjs'
 import { startSettings } from './settings.mjs'
 import { createReceiptReader } from './checks.mjs'
 
 let viewEpoch=0, refreshEpoch=0, reloadEpoch=0
+let lastContact=Date.now()
+function availability(time){
+  s.offline=time||null
+  setReadOnly(s.offline)
+  if(!s.offline)lastContact=Date.now()
+}
 async function refresh(){
   const rev=++refreshEpoch
   const {view:_view,...tree}=await api.tree()
   if(rev!==refreshEpoch)return
   Object.assign(s,tree)
+  availability(s.f?.offline||tree.offline)
   s.p=project(s.p?.id)||null
   for(const p of s.projects)if(!enabled('bridget',p)){s.children.delete(p.id);observed.delete(p.id)}
   refreshChildren()
@@ -28,15 +38,25 @@ async function reload({resetDraft=false,end=false,background=false}={}){
   if(!before)return refresh()
   const f=await api.thread({id:before.id})
   if(epoch!==viewEpoch||token!==reloadEpoch&&!resetDraft)return
-  if(before.messages.length>60&&f.messages[0]){
-    const older=before.messages.filter(m=>m.id<f.messages[0].id)
+  if(before.generation!==f.generation){
+    s.streams.clear()
+  }else if(before.hasNewer&&!end&&!resetDraft){
+    f.messages=before.messages
+    f.jobs=before.jobs
+    f.hasOlder=before.hasOlder
+    f.hasNewer=true
+  }else if(!end&&before.messages.length>60&&f.messages[0]){
+    const first=f.messages[0]
+    const older=before.messages.filter(m=>m.time<first.time||m.time===first.time&&m.id<first.id)
     const keys=new Set(older.map(m=>m.job))
     f.messages=older.concat(f.messages)
     f.jobs=f.jobs.concat(before.jobs.filter(j=>keys.has(j.key)&&!f.jobs.some(other=>other.key===j.key)))
     f.hasOlder=before.hasOlder
   }
   s.f=f
+  availability(f.offline)
   if(resetDraft)mountComposer()
+  else reconcileDraft(f)
   if(!document.hidden||end)await api.seen({id:f.id})
   await refresh()
   if(epoch!==viewEpoch||s.f?.id!==f.id)return
@@ -61,9 +81,11 @@ async function selectView({id,index,home}){
   }
   closeDialog()
   dismiss()
+  s.rail.basculerMobile(false)
   clearEditor()
   s.p=next||null
   s.f=f
+  availability(f?.offline||s.offline)
   s.termFull=false
   s.wide=false
   $('#find').value=''
@@ -89,7 +111,7 @@ async function selectView({id,index,home}){
 const observed=new Map()
 async function refreshChildren(){
   const p=s.p
-  if(!enabled('bridget',p)||!p||s.stopping)return
+  if(!enabled('bridget',p)||!p||s.stopping||s.offline)return
   const time=Date.now()
   if(time-(observed.get(p.id)||0)<20000)return
   observed.set(p.id,time)
@@ -102,7 +124,7 @@ async function refreshChildren(){
 }
 const checking=new Set()
 function connect(p){
-  if(checking.has(p.id)||s.online.get(p.id)===true||!enabled('bridget',p))return
+  if(s.offline||checking.has(p.id)||s.online.get(p.id)===true||!enabled('bridget',p))return
   checking.add(p.id)
   api.connect({id:p.id}).then(r=>s.online.set(p.id,r.connected)).catch(e=>s.online.set(p.id,e.message)).finally(()=>checking.delete(p.id))
 }
@@ -110,6 +132,19 @@ const readReceipts=createReceiptReader()
 function poll(){
   if(s.stopping)return
   refreshChildren()
+  if(stations){
+    if(!document.hidden&&!s.sending)api.changes().then(v=>{
+      if(v.revision!==s.revision||s.offline)changed({type:'remote-change'})
+      else lastContact=Date.now()
+    }).catch(()=>{
+      if(s.offline)return
+      availability(lastContact)
+      controls()
+      navigation()
+    })
+    setTimeout(poll,document.hidden?6000:2500)
+    return
+  }
   const jobs=s.jobs.filter(j=>j.kind!=='local'&&enabled('bridget',project(j.project))&&j.phase!=='emitted')
   readReceipts(jobs,async j=>{
     if(s.stopping||!enabled('bridget',project(j.project)))return false
@@ -130,6 +165,7 @@ function changed(e){
   },100)
 }
 async function incoming(e){
+  if(current&&!current.local&&!['closing','shortcut','service-ready','confirmed','terminal','terminal-exit','url'].includes(e.type))return
   if(e.type==='closing'){
     s.stopping=true
     try{
@@ -142,16 +178,24 @@ async function incoming(e){
     if(['files','diff'].includes(e.action))doAction('panel',e.action)
     else doAction(e.action)
   }else if(e.type==='chunk')chunk(e)
-  else if(['job','incoming','text'].includes(e.type))changed(e)
+  else if(['job','incoming','text','remote-change','service-ready'].includes(e.type))changed(e)
   else if(e.type==='open-thread')await go('open',e.id)
   else if(e.type==='issue')fail(e.message)
   else document.dispatchEvent(new CustomEvent('native',{detail:e}))
 }
 async function start(){
+  await initialize()
   Object.assign(s,await api.tree())
+  availability(s.offline)
   const initial={...s.view}
   events()
-  register({header,refresh,reload,open:q=>selectView(typeof q==='string'?{id:q}:q),home:home=>selectView({home})})
+  register({header,refresh,reload,async station(id){
+    if(s.sending)throw Error('Attendez la confirmation de cette demande.')
+    if(current?.id===id){closeDialog();return}
+    await go('save')
+    if(!s.offline)await saveView()
+    changeStation(id)
+  },open:q=>selectView(typeof q==='string'?{id:q}:q),home:home=>selectView({home})})
   startPicker()
   startComposer()
   startConversation()
@@ -159,8 +203,10 @@ async function start(){
   startNavigation()
   startPanels()
   startSettings()
+  startHistory()
+  startTransfers()
   api.listen(e=>incoming(e).catch(fail))
-  const id=initial.thread
+  const id=firstThread()||initial.thread
   if(id)await selectView({id})
   else await selectView({home:initial.project||s.projects[0]?.id})
   await restorePanels(initial)
@@ -172,9 +218,30 @@ async function start(){
     }
   })
   document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden&&s.f)api.seen({id:s.f.id}).then(refresh).catch(fail)
+    if(!document.hidden&&s.f&&!s.offline)api.seen({id:s.f.id}).then(()=>reload({background:true})).catch(fail)
   })
+  if(browser){
+    window.addEventListener('offline',()=>{availability(lastContact);controls();navigation()})
+    window.addEventListener('pagehide',()=>go('save').catch(fail))
+    window.addEventListener('online',()=>changed({type:'remote-change'}))
+  }
   await api.ready()
   setTimeout(poll,1200)
 }
-start().catch(e=>{console.error(e);fail(e)})
+start().catch(e=>{
+  console.error(e)
+  const root=$('#app')
+  root.className='lockedScreen'
+  const title=document.createElement('h1'),message=document.createElement('p'),reload=document.createElement('button')
+  title.textContent='Bureau inaccessible'
+  message.textContent=e.message
+  reload.textContent='Actualiser'
+  reload.onclick=()=>location.reload()
+  root.replaceChildren(title,message,reload)
+  for(const item of stations?.stations||[])if(current?.id!==item.id){
+    const button=document.createElement('button')
+    button.textContent='Ouvrir '+item.label
+    button.onclick=()=>changeStation(item.id)
+    root.append(button)
+  }
+})

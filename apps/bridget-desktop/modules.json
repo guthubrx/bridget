@@ -1,4 +1,8 @@
 {
+  "http-guard-kit": {
+    "version": "1.0.1",
+    "serveur": "187ebe718577e744dd8824ab7d5aaf01339630a8e280e4994c1dfb839c5653bf"
+  },
   "app-shell-kit": {
     "version": "0.2.1",
     "css": "34cf89532617130b67d0577a6345dc6e8291f1d29c18645c58a57d3b0647ae3e",

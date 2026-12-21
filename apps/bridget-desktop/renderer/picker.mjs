@@ -48,7 +48,7 @@ function machineSelect(rows,o){
   return select('machine','Machine',[['','Automatique'],...machines.map(m=>{
     const any=candidates.some(r=>r.machine===m&&!r.disabled)
     return [m,displayMachine(m)+(any?'':' · indisponible'),!any]
-  })],o.machine,'data-tip="Choisir la machine de la prochaine mission. Vos fichiers et le terminal restent sur le Mac."')
+  })],o.machine,'data-tip="Choisir la machine de la prochaine mission. Vos fichiers et le terminal restent sur le poste du fil."')
 }
 function accountSelect(rows,o){
   const candidates=activeRows(rows,o,['account'])
@@ -135,7 +135,7 @@ function selectButton(action,value,body,on,tip,disabled=false,cls=''){
   return '<button type="button" class="pickRow '+cls+(on?' selected':'')+'" data-pick="'+action+'" data-value="'+esc(value)+'" aria-pressed="'+on+
     '" aria-label="'+esc(tip.split('.')[0])+'" data-tip="'+esc(tip)+'" '+(disabled?'disabled':'')+'>'+body+(on&&action!=='engine'?icon('Check',15):'')+'</button>'
 }
-function modelLabel(name){
+export function modelLabel(name){
   return String(name).replace(/^gpt-/i,'GPT-').replace(/-([a-z])/g,(_match,l)=>'-'+l.toUpperCase())
 }
 function modelList(rows,o,query,pinned){
@@ -160,7 +160,7 @@ function modelList(rows,o,query,pinned){
     entries.join('')+(!entries.length&&(pinned||query)?note('Aucun modèle correspondant.'):'')
 }
 function agentLine(chosen){
-  const items=s.agents.filter(a=>a.project===s.p.id)
+  const items=s.agents.filter(a=>a.project===s.p.id&&(!a.custody||a.custody==='active'))
   return items.length>1?'<label class="inlineSelect">'+icon('UserRound',15)+'<select name="target" aria-label="Destinataire" data-tip="Changer de destinataire dans ce fil. Vous pourrez choisir le contexte avant le prochain envoi.">'+
     options(items.map(a=>[a.id,a.id===chosen.id&&a.id===s.f.target?'Changer d’agent':a.name]),chosen.id)+'</select></label>':
     button('newAgent','UserRoundPlus','Ajouter un agent','Créer ou rattacher un autre agent pour ce projet.','small',s.p.id)
@@ -168,7 +168,7 @@ function agentLine(chosen){
 
 function localOptions(models,o){
   return '<div class="localList">'+(models.length?models.map(name=>selectButton('localModel',name,provider('ollama')+'<span>'+esc(name)+'</span>',
-    o.localModel===name,name+'. Utiliser ce modèle installé sur le Mac.')).join(''):note('Aucun modèle conversationnel installé dans Ollama.'))+'</div>'
+    o.localModel===name,name+'. Utiliser ce modèle installé sur le poste du fil.')).join(''):note('Aucun modèle conversationnel installé dans Ollama.'))+'</div>'
 }
 
 async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=false}){
@@ -186,7 +186,8 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
   root.setAttribute('aria-label',direct?'Choisir le destinataire et le modèle':'Réglages d’exécution')
   const parent=trigger.closest('dialog')
   if(parent&&!parent.contains(root))parent.append(root)
-  anchorPicker(root,trigger,!direct)
+  root.reposition=()=>anchorPicker(root,trigger,!direct)
+  root.reposition()
   const isLive=()=>root.isConnected&&(!direct||s.f?.id===thread.id)
   const currentBase=()=>direct?defaults(chosen,p):base
   function report(message){
@@ -201,7 +202,7 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     loading=false
     if(chosen.kind==='contact'){draw();return}
     if(chosen.kind==='auto'&&!enabled('bridget',p)){
-      failed='La liaison Bridget est coupée. Vous pouvez encore régler les autorisations et le dossier.'
+      failed='Bridget est désactivé pour ce projet. Choisissez un agent local ou activez Bridget sur le poste du projet.'
       draw()
       return
     }
@@ -240,7 +241,7 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
         const levels=available.length?'<div class="effortGroup"><span>Effort</span><div class="effortList">'+[['','Auto'],...available.map(k=>[k,effortName(k)])].map(([value,label])=>
           selectButton('effort',value,esc(label),(!value&&!o.effort)||value===o.effort,'Effort '+label+'. Les niveaux proviennent du catalogue pour ce modèle.')).join('')+'</div></div>':''
         html+='<div class="pickBody"><div class="providers">'+
-          selectButton('pinned','',icon('Star',19),pinned,'Modèles favoris. Afficher uniquement les favoris enregistrés sur le Mac.')+
+          selectButton('pinned','',icon('Star',19),pinned,'Modèles favoris. Afficher uniquement les favoris enregistrés sur le poste du fil.')+
           selectButton('engine','',icon('Layers',19),!o.engine&&!pinned,'Tous les moteurs. Laisser Bridget choisir le moteur.')+
           names.map(id=>selectButton('engine',id,provider(id,21),o.engine===id&&!pinned,engineName(id)+'. Filtrer les modèles de ce moteur.')).join('')+
           '</div><div class="modelList">'+modelList(rows,o,query,pinned)+'</div><div class="pickOptions">'+levels+
@@ -257,7 +258,7 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     if($('.modelList',root))$('.modelList',root).scrollTop=oldList
     if($('.pickOptions',root))$('.pickOptions',root).scrollTop=oldOpts
     if(current==='query')$('[name=query]',root)?.focus()
-    anchorPicker(root,trigger,!direct)
+    root.reposition()
     webVisibility()
   }
   function ensureCompatible(){
@@ -358,7 +359,7 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
 }
 
 function description(a,o){
-  return a.kind==='local'?o.localModel||'Modèle à choisir sur le Mac':a.kind==='contact'?'Session existante sur Bridget':
+  return a.kind==='local'?o.localModel||'Modèle à choisir sur le poste du fil':a.kind==='contact'?'Session existante sur Bridget':
     [engineName(o.engine),o.model,effortName(o.effort),o.machine&&displayMachine(o.machine),o.account?'Compte demandé':'Abonnement automatique',o.access==='edit'?'Modification':'Lecture'].filter(Boolean).join(' · ')
 }
 async function change(f,a,opts,context){
@@ -382,7 +383,7 @@ async function handoff(f,a,opts){
     (excerpt?check('include','Transmettre cet extrait au prochain envoi',!!f.handoff,'Seul le texte coché et relu sera joint comme contexte au prochain message.')+
     '<div class="excerpt" '+(f.handoff?'':'hidden')+'>'+area('context','Extrait modifiable',excerpt,'maxlength="12000"')+'</div>':'')+
     (f.draft.files.length?note('Pièces prévues pour le prochain envoi · '+f.draft.files.map(x=>x.name).join(', ')):'')+
-    note('Le titre, le groupe, les messages et le brouillon restent ici. Les fichiers non joints et le terminal restent sur le Mac. La prochaine demande ne partira qu’avec le bouton d’envoi.')+
+    note('Le titre, le groupe, les messages et le brouillon restent ici. Les fichiers non joints et le terminal restent sur le poste du fil. La prochaine demande ne partira qu’avec le bouton d’envoi.')+
     (updating&&a.kind!=='contact'?note('Sans extrait, ce profil peut retrouver ses propres échanges récents. Les choix ponctuels expirent après le prochain envoi.'):
       note('Seul le destinataire de la suite change. Il peut déjà connaître ses propres échanges.')),
     'Appliquer sans envoyer',v=>change(f,a,opts,v.include?v.context.trim():''),'wide')

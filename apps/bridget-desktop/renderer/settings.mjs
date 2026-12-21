@@ -3,6 +3,7 @@ import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,we
 import { allowance,connections,engineName,provider } from './picker.mjs'
 import { accountName,displayMachine,subscriptionSummary } from './subscriptions.mjs'
 import { stopVoice } from './conversation.mjs'
+import { browser,current,stations,remote } from './client.mjs'
 import { fit } from './layout.mjs'
 
 const names={bridget:'Bridget',kairn:'Kairn',iris:'Iris'}
@@ -71,6 +72,7 @@ async function project(host,ctx){
     input('kairnUrl','Adresse web de Kairn',p.settings.kairnUrl,'type="url" placeholder="Facultatif, sans identifiant ni mot de passe"')+
     '</div>'+check('readOnly','Limiter les nouvelles missions à la lecture',p.settings.readOnly,'Cette restriction s’applique aux missions demandées depuis ce bureau. Elle ne modifie pas le terminal ni les sessions existantes.')+
     footer('Enregistrer le projet')+'</form>'+
+    (api.archiveList?button('archiveList','History','Récupérer des conversations','Lire une archive locale et choisir les agents à reprendre. Aucune commande ne sera envoyée.','outlined',p.id):'')+
     (enabled('bridget',p)?button('rights','ShieldCheck','Autorisations du bureau',
       'Vérifier auprès de Bridget le droit de déléguer dans le dossier enregistré. Une modification nécessite une confirmation séparée.','outlined',p.id):'')
   const form=$('form',host)
@@ -209,6 +211,34 @@ async function accountView(host,machines=false,force=false){
       allowance(r)+'</div>').join('')
   }catch(e){list.innerHTML=errorHtml(e)}
 }
+async function devices(host){
+  const data=await api.devices()
+  const portals=data.stations.filter(row=>row.origin)
+  host.innerHTML=head('Associer un navigateur','Ouvrez l’adresse privée sur votre appareil. Le code est utilisable une seule fois pendant cinq minutes.')+
+    (data.incoming===false?note('Votre poste reste accessible ici. Les autres postes pourront le joindre dès que la connexion privée sera disponible.'):'')+
+    portals.map((r,i)=>'<div class="device block"><div class="line wrap"><strong>'+esc(r.label)+'</strong><span class="gap"></span>'+
+      '<button class="bt outlined" data-code="'+i+'">Afficher un code</button></div><p class="copyable">'+esc(r.origin)+'/bureau/</p><div class="pairCode" role="status"></div></div>').join('')+
+    '<div class="stack"><h3>Appareils associés</h3>'+(data.devices.length?data.devices.map((r,i)=>
+      '<div class="line wrap device"><span class="grow"><b>'+esc(r.name)+'</b><small>'+esc(r.stationLabel||current.label)+' · '+esc(stamp(r.last))+'</small></span>'+
+      '<button class="bt danger" data-revoke="'+i+'">Retirer</button></div>').join(''):note('Aucun navigateur associé.'))+'</div>'+
+    (data.unavailable?.length?note('Appareils non vérifiés sur '+data.unavailable.join(', ')+'.'):'')
+  for(const el of host.querySelectorAll('[data-code]'))el.onclick=async()=>{
+    el.disabled=true
+    const box=$('.pairCode',el.closest('.device'))
+    try{
+      const data=await api.deviceCode({station:portals[Number(el.dataset.code)].id})
+      box.innerHTML='<strong class="copyable">'+esc(data.code.match(/.{3}/g).join(' '))+'</strong>'+note('Expire à '+new Date(data.expires).toLocaleTimeString('fr-FR'))
+      setTimeout(()=>{if(box.dataset.expires===String(data.expires))box.replaceChildren()},Math.max(1,data.expires-Date.now()))
+      box.dataset.expires=String(data.expires)
+    }catch(error){box.innerHTML=errorHtml(error)}finally{el.disabled=false}
+  }
+  for(const el of host.querySelectorAll('[data-revoke]'))el.onclick=async()=>{
+    el.disabled=true
+    const row=data.devices[Number(el.dataset.revoke)]
+    try{await api.deviceRevoke({id:row.id,station:row.station});await devices(host)}
+    catch(error){fail(error);el.disabled=false}
+  }
+}
 function settings(id=''){
   if(s.settingsOpen)return s.settings.selectionner(id||'general')
   dismiss()
@@ -217,8 +247,14 @@ function settings(id=''){
   const focus=document.activeElement
   const p=()=>!!s.p
   const appearance=window.ThemeKit.creerSectionApparence(theme,{groupe:'Bureau',ordre:2,description:'Choisir les thèmes clair et sombre et la présentation des icônes.'})
-  const sections=[
+  let sections=[
     section('general','Général','Bureau','gear',1,['liens','dossiers','ouverture','survol','liaisons'],general),appearance,
+    ...(stations?[section('devices',browser?'Cet appareil':'Appareils','Bureau','key',5,
+      ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],browser?host=>{
+        host.innerHTML=note('Ce navigateur ouvre votre bureau par '+window.location.host+'.')+
+          note('Après déconnexion, il faudra un nouveau code depuis l’application. Vos fils et les brouillons enregistrés restent sur leurs postes.')+
+          '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form>'
+      }:devices)]:[]),
     section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','titres','audio'],generation),
     notices(),
     section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
@@ -227,14 +263,17 @@ function settings(id=''){
     section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
     section('about','À propos','Bridget','info',30,['version','données','stockage'],async host=>{
       host.innerHTML='<h3>Bridget Desktop '+esc(await api.version())+'</h3>'+
-        note('Les profils, conversations, pièces et brouillons sont conservés dans le compte macOS. Les dossiers de projet restent à leur emplacement.')+
-        note('Une mission utilise la session du bureau. Une conversation locale et une lecture vocale restent sur le Mac.')+
-        (enabled('bridget')?button('console','ExternalLink','Console Bridget','Ouvrir les activités et graphes dans la console web de Bridget.','outlined','activity'):'')
+        note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')+
+        (enabled('bridget')&&!remote()?button('console','ExternalLink','Console Bridget','Ouvrir les activités et graphes dans la console web de Bridget.','outlined','activity'):'')
     })
   ]
+  if(remote()){
+    sections=sections.filter(x=>x===appearance||['accounts','machines','about','devices'].includes(x.id))
+    if(!sections.some(x=>x.id===id))id=appearance.id
+  }
   s.settings?.detruire()
   s.settings=window.SettingsKit.creerModaleParametres({
-    hote:$('#desktop'),titre:'Paramètres',sections,sectionInitiale:'general',raccourciClavier:false,afficherRecherche:true,
+    hote:$('#desktop'),titre:'Paramètres',sections,sectionInitiale:remote()?appearance.id:'general',raccourciClavier:false,afficherRecherche:true,
     surOuverture(){
       s.settingsOpen=true
       $('#app').inert=true

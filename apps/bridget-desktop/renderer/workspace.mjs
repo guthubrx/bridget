@@ -71,7 +71,7 @@ function web({host,t}){
   bounds()
 }
 async function webLink(url){
-  if(s.prefs.externalLinks)return api.external({url})
+  if(s.prefs.externalLinks||s.remote)return api.external({url})
   const existing=s.tabs.find(v=>v.type==='web')
   if(existing)existing.url=url
   return go('panel',{type:'web',url})

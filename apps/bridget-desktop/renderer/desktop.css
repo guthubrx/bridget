@@ -36,7 +36,8 @@ button:active:not(:disabled){filter:brightness(.95)}
 .stack,.field{display:flex;flex-direction:column;min-width:0;gap:15px}
 .field{font-size:13px;font-weight:575;gap:6px;max-width:100%}
 .field input,.field select,.field textarea,.textBox{font-size:13.5px;font-weight:430;display:block;width:100%;background:var(--panel);color:var(--text);border:var(--line);border-radius:8px;line-height:1.55;padding:7px 10px;min-height:36px}
-.field select{padding:5px 8px}
+.field select,select.textBox{padding:5px 8px}
+.line>select.textBox{width:auto;max-width:100%}
 .field textarea{resize:vertical;min-height:74px}
 .field:focus-within>span{color:var(--accent)}
 .field:has(select:disabled){opacity:.7}
@@ -146,3 +147,71 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
 #appShell.is-navrail .as-nav-stack .sub{display:none}
 #appShell.is-navrail .as-topbar{padding-left:22px}
 #appShell .as-topbar-left{flex:1;min-width:0;overflow:hidden}
+
+#station:not(:empty){padding:0 10px 6px}
+#station .bt{color:var(--text-2);background:var(--panel);border:var(--line)}
+#appShell.is-navrail #station span{display:none}
+#appShell.is-navrail #station svg:last-child{display:none}
+.device{padding:10px 0;border-bottom:var(--line);overflow-wrap:anywhere}
+.device p{font-size:13px;color:var(--muted)}
+.pairCode:not(:empty){margin-top:13px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.pairCode strong{font-size:24px;letter-spacing:1px;font-variant-numeric:tabular-nums}
+.draftConflict:not(:empty){text-align:center;margin-bottom:8px;color:var(--warn)}
+.lockedScreen{min-height:100dvh;background:var(--panel);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px}
+.lockedScreen h1{font-size:20px}
+.lockedScreen :is(button,a){color:var(--accent);background:none;border:0;text-decoration:underline}
+.browser #appShell .as-brand-row{padding-left:14px}
+.browser #appShell.is-navrail .as-brand-row{margin-top:4px;padding-left:0}
+.remote :is([data-act=project],[data-act=newAgent],[data-act=rights],[data-act=setRights],[data-act=console],.gRow .plus,.gRow .ctx){display:none!important}
+@media(max-width:760px){
+ .browser #appShell,.browser #appShell.is-navrail{grid-template-columns:minmax(0,1fr);height:100dvh}
+ .browser #appShell #appSidebar{position:fixed;inset:0 auto 0 0;width:min(84vw,315px);height:100dvh;z-index:101;transform:translateX(-104%);visibility:hidden}
+ .browser #appShell #appSidebar.is-mobile-open{transform:none;visibility:visible}
+ .browser #appShell #mobileMenuBtn{display:inline-flex;min-width:34px;min-height:36px}
+ .browser #appShell #mobileNavBackdrop.is-open{display:block;position:fixed;inset:0;z-index:100}
+ .browser #appShell #sidebarResizer{display:none}
+ .browser #appShell .as-topbar{min-height:48px;padding-inline:5px;gap:3px}
+ .browser #appShell .as-topbar-left{gap:4px}
+ .browser #appShell #heading{gap:2px;min-width:0}
+ .browser #appShell .as-topbar .name{max-width:45vw;font-size:14px}
+ .browser .as-topbar #tools .bt{min-width:36px;min-height:36px}
+ /* En navigation mobile, seule la feuille du dessus reste visible et interactive. */
+ .browser #appShell .as-main-col[inert],.browser #app[inert],.browser #app[inert] #appShell #appSidebar{visibility:hidden}
+ .browser #desktop input:not([type=checkbox]),.browser #desktop textarea,.browser select{font-size:16px}
+ .browser .foot{padding-bottom:max(8px,env(safe-area-inset-bottom))}
+ .browser .transcript,.browser .foot{width:calc(100% - 24px)}
+ .browser .person,.browser .fold,.browser .bt.fill{min-height:36px}
+ .browser #desktop .footbar .routebox{max-width:calc(100% - 126px)}
+ .browser #desktop .footbar .bt.ico,.browser #desktop #delegate{width:36px;height:36px}
+ .browser .desktopModal .modalBody{padding-inline:15px}
+ .browser .desktopModal>header{padding:14px}
+ .browser .menu.picker{overflow:auto;overscroll-behavior:contain}
+ .browser .picker .pickTop,.browser .picker .pickEnd{flex-wrap:wrap;position:sticky;z-index:2;background:var(--panel)}
+ .browser .picker .pickTop{top:0}
+ .browser .picker .pickEnd{bottom:0}
+ .browser .picker .pickBody{display:grid;grid-template-columns:46px minmax(0,1fr);grid-template-rows:minmax(130px,24dvh) auto;overflow:visible;min-height:auto;flex:none;height:auto}
+ .browser .picker .pickOptions{grid-column:1/-1;border-left:0;border-top:var(--line);overflow:visible}
+ .browser .picker .localList{grid-template-columns:minmax(0,1fr)}
+ .browser .picker .fixedTarget{padding:12px}
+ .browser .picker .inlineSelect,.browser .picker .pickEnd .bt{max-width:100%}
+ .browser .picker .pickTop .modelSearch{min-width:0;flex:0 0 100%;order:1;border-top:var(--line);padding-top:6px}
+ .browser .picker .pickTop .inlineSelect{margin-right:auto;max-width:calc(100% - 92px)}
+ .browser .picker .pickTop .inlineSelect select,.browser .picker .pickTop .modelSearch input{min-width:0}
+ .browser #appShell #mainSearch kbd,.browser #appShell .bt kbd{display:none}
+}
+@media(max-width:374px){
+ .browser .picker .pairFields{grid-template-columns:minmax(0,1fr)}
+ .browser .picker .pairFields>.field:nth-child(3){grid-column:auto}
+}
+#desktop .tk-swatch-btn{width:36px;height:36px}
+@media(max-width:480px){
+ .browser #appShell #heading .topic{display:none}
+ .browser #appShell .as-topbar .name{max-width:49vw}
+}
+
+.offlineStatus{display:flex;align-items:center;gap:6px;min-height:32px;color:var(--text);font-size:13px}
+.offline .composer{box-shadow:none}
+.offline :is([data-act=send],[data-act=archive],[data-act=new],[data-act=guide],[data-act=cancelWork],[data-act=inspect],[data-act=quote],[data-act=receipt]){pointer-events:none;opacity:.5}
+
+.destinationPath{overflow-wrap:anywhere;white-space:pre-wrap;color:var(--muted);font-size:13px;line-height:1.55}
+#location>.destinationPath{margin-top:-10px}

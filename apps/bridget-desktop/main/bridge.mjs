@@ -108,11 +108,20 @@ export function catalogue(raw,usage={}) {
   return rows.filter(Boolean)
 }
 
-export function projectAgents(entries,roots,host) {
-  return list(entries).filter(a=>uuid(a.agent_id)&&a.agent_type!=='desktop' &&
-    roots.includes(a.communication_project?.root) && a.communication_project?.host===host)
-    .map(a=>({address:a.agent_id,name:cut(a.display_name,160)||'Agent sans nom',host:a.host,
-      type:a.agent_type,model:a.model,effort:a.effort,state:a.state,persistent:a.persistent,transport:a.transport}))
+export function projectAgents(entries,roots,host,all=false) {
+  const unique=new Map()
+  for(const a of list(entries)){
+    if(!uuid(a.agent_id)||['desktop','operator'].includes(a.agent_type))continue
+    // Ne jamais choisir arbitrairement entre deux annonces contradictoires.
+    const {root,host:projectHost}=a.communication_project||{}
+    if(!root||!projectHost)continue
+    const external=!roots.includes(root)||projectHost!==host
+    unique.set(a.agent_id,unique.has(a.agent_id)?null:{
+      address:a.agent_id,name:cut(a.display_name,160)||'Agent sans nom',host:a.host,
+      type:a.agent_type,model:a.model,effort:a.effort,state:a.state,persistent:a.persistent,transport:a.transport,
+      root,projectHost,external})
+  }
+  return [...unique.values()].filter(a=>a&&(all||!a.external))
 }
 
 // Le relevé du service est global. On ne garde que les filiations prouvées
@@ -179,24 +188,28 @@ export function publicEvents(entries,ref) {
     const date=typeof entry.ts==='number'?(entry.ts>1e12?entry.ts:entry.ts*1000):Date.parse(entry.ts)
     const time=Number.isFinite(date)?date:undefined
     const kind=entry.event==='update'?p.kind:entry.event
-    let type,text,output
+    let type,text,output,input
+    const raw=value=>typeof value==='string'?value:''
     if(['text','commentary','progress','assistant_message'].includes(kind)) {
-      type='note';text=cut(p.content??p.text)
+      type='note';text=raw(p.content??p.text)
     }else if(['tool','tool_call','tool_result','command','command_execution'].includes(kind)){
-      type='tool';text=cut(p.text||p.title||p.command||p.name||p.tool_type||p.content||'Outil',600)
-      output=cut(p.output_tail??p.output??p.result??p.description,2500)
+      type='tool';text=raw(p.text||p.title||p.command||p.name||p.tool_type||p.content||'Outil')
+      input=raw(p.input??p.command)
+      output=raw(p.output??p.result??p.output_tail??p.description)
     }else if(['file','file_change','file_edit','artifact'].includes(kind)){
-      type='file';text=cut(p.text||p.path||p.title||p.content,800)
+      type='file';text=raw(p.text||p.path||p.title||p.content)
+      output=raw(p.diff??p.output)
     }else if(kind==='refusal'&&p.text){
-      type='note';text='Action refusée · '+cut(p.text,800)
+      type='note';text='Action refusée · '+raw(p.text)
     }else continue
     if(!text)continue
     const last=events.at(-1)
     if(type==='note'&&kind==='text'&&last?.kind==='text'){
-      last.text=(last.text+text).slice(0,20000)
-    }else events.push({type,kind,text,output,seq:entry.seq,time,failed:p.state==='failed'||p.status==='declined'})
+      last.text+=text
+    }else events.push({type,kind,text,input,output,seq:entry.seq,time,failed:p.state==='failed'||['failed','declined'].includes(p.status),
+      partial:!!(p.output_omitted||p.details_truncated||p.output_tail&&!p.output)})
   }
-  return events.slice(-100)
+  return events
 }
 
 export function taskProgress(v) {
@@ -266,7 +279,10 @@ class Link {
       child.once('error',closed)
       child.once('close',closed)
       child.stdin.on('error',closed)
-      createInterface({input:child.stdout}).on('line',line=>{
+      child.stderr.on('error',closed)
+      const frames=createInterface({input:child.stdout})
+      frames.on('error',()=>{frames.close();this.close();closed()})
+      frames.on('line',line=>{
         try{
           const frame=JSON.parse(line)
           if(frame.ready) {
@@ -338,10 +354,10 @@ export class Bridge {
     requireThat(enabled(this.store,this.store.must('projects',p.id),'bridget'),'Activez Bridget pour ce projet dans les paramètres.')
     requireThat(uuid(p.identity),'Identité de projet absente. Rétablissez le profil.')
   }
-  async read(p,args) {
+  async read(p,args,timeout=24000) {
     this.assert(p)
     const data=await readService('Bridget',sourceLabels[args[0]]||'les données du projet',()=>
-      run(this.cli||program('bridget'),args,{cwd:p.root,structured:true,env:this.env,timeout:24000,maxBuffer:12*1024*1024}))
+      run(this.cli||program('bridget'),args,{cwd:p.root,structured:true,env:this.env,timeout,maxBuffer:12*1024*1024}))
     this.assert(p)
     return data
   }
@@ -362,10 +378,10 @@ export class Bridge {
       throw e
     }
   }
-  async directory(p) {
+  async directory(p,all=false) {
     const rows=await this.read(p,['agents','--global','--json'])
     const roots=[p.root,p.common,p.common?.replace(/\/\.git$/,'')].filter(Boolean)
-    return projectAgents(rows,roots,hostname().split('.')[0])
+    return projectAgents(rows,roots,hostname().split('.')[0],all)
   }
   async rights(p){
     this.assert(p)
@@ -374,8 +390,17 @@ export class Bridge {
     const last=this.store.pref('rights:'+p.identity,null)
     const scope=['same_project','project','root'].includes(v?.cwd_scope)?v.cwd_scope:'none'
     const editors=list(v?.providers).filter(r=>r.development===true&&r.can_run!==false).map(r=>r.agent_type).filter(Boolean)
-    return {scope,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
+    const mandate=({discovery:'read',development:'edit'})[v?.operator_grant]||null
+    return {scope,mandate,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
       record:last?.record||null,pending:Boolean(last&&['preparing','unknown'].includes(last.stage))}
+  }
+  async authorize(p,options){
+    const rights=await this.rights(p)
+    requireThat(!rights.pending,'Une autorisation reste à vérifier. Consultez le reçu. Le brouillon est conservé.')
+    requireThat(rights.scope!=='none','Bridget ne confirme aucune autorisation de déléguer sur ce poste. Ouvrez Répertoire Bridget puis Autorisations du bureau. Votre texte est conservé.')
+    requireThat(rights.scope==='project'&&rights.root===p.root&&['read','edit'].includes(rights.mandate),
+      'Le bureau n’a pas de mandat pour ce dossier. Vérifiez Autorisations du bureau dans le répertoire Bridget. Le brouillon est conservé. Vous pouvez écrire aux agents rattachés.')
+    if(options.access==='edit')requireThat(rights.mandate==='edit','Ce mandat autorise la lecture seule. Choisissez Lecture ou vérifiez les autorisations du bureau.')
   }
   async subagents(p){
     this.assert(p)
@@ -434,9 +459,18 @@ export class Bridge {
     return [...new Set(list(rows).filter(a=>a.host===hostname().split('.')[0] &&
       ['codex_app_server','claude_stream_json','acp'].includes(a.transport)).map(a=>a.agent_type))]
   }
-  async questions(p,agent){
+  async questions(p,agent,{unresolved=false}={}){
     requireThat(uuid(agent),'Cible de la question inconnue.')
-    return list((await this.read(p,['questions','list',agent])).items).filter(row=>row.owner===agent&&row.state==='pending')
+    const result=await this.read(p,['questions','list',agent])
+    requireThat(Array.isArray(result?.items)&&(!result.status||result.status==='ok')&&(!unresolved||
+      (result.status==='ok'&&!result.has_more&&!result.next_cursor&&result.items.every(row=>row?.owner===agent))),
+      'Bridget n’a pas confirmé la liste des questions de cet agent. Actualisez le fil.')
+    return unresolved?result.items:result.items.filter(row=>row.owner===agent&&row.state==='pending')
+  }
+  async cursor(p,address){
+    const value=await this.read(p,['journal',address,'--tail','1'],2000)
+    const next=value.through_seq!=null?value.through_seq+1:value.next_seq
+    return value.agent===address&&Number.isSafeInteger(next)&&next>0?next:null
   }
   async journal(p,address,ref,from) {
     requireThat(uuid(address)&&ref,'Agent ou reçu du journal absent.')
@@ -445,8 +479,12 @@ export class Bridge {
     requireThat(result.agent===address&&Array.isArray(result.entries),'La source du journal ne correspond pas à cet agent.')
     const next=result.next_seq??((result.through_seq??result.last_seq??0)+1)
     requireThat(Number.isSafeInteger(next)&&next>0,'Impossible de déterminer la suite du journal.')
-    return {events:publicEvents(result.entries,ref),next:Math.max(from||1,next),
-      partial:result.complete===false||Boolean(result.notices?.length)}
+    const notices=list(result.notices)
+    const limited=notices.length>0&&notices.every(n=>String(n).startsWith('excerpt_limit:'))
+    const more=limited&&result.entries.length>0&&next>(from||0)
+    const skipped=!from&&(result.first_seq||result.entries[0]?.seq)>1
+    return {events:publicEvents(result.entries,ref),next:Math.max(from||1,next),more,
+      partial:skipped||(!more&&(result.complete===false||notices.length>0))}
   }
   incoming(p,m) {
     requireThat(m&&typeof m.id==='string' && typeof m.body==='string','Retour de Bridget invalide.')

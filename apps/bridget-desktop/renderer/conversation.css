@@ -3,6 +3,11 @@
 #desktop .route{max-width:100%;font-size:12px;gap:6px;min-width:0;padding:0 7px}
 #desktop .route span{flex-shrink:1;min-width:0}
 #desktop .route[aria-expanded=true]{background:var(--tint)}
+#desktop .route .routeShort{display:none}
+@media (max-width:480px){
+ #desktop .route .routeShort{display:block}
+ #desktop .route .routeFull{display:none}
+}
 #desktop .footbar .ico{flex:none}
 #desktop .footbar #delegate{flex:none}
 #msg{min-height:54px}
@@ -71,3 +76,21 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
  #desktop .footbar .routebox{max-width:calc(100% - 112px)}
 }
 @container(max-width:390px){.answerActions .gap{display:none}.transcript .activity summary time{font-size:10px}.answerActions .bt{padding:0 5px}}
+
+.autoMessage,.archivedStep{margin:8px 0;color:var(--muted);font-size:12px}
+.autoMessage{margin:16px 0}
+.autoMessage>details>summary,.archivedStep>summary{min-width:0;min-height:24px}
+.transcript .autoMessage summary span,.transcript .archivedStep summary span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.autoMessage b,.archivedStep b{font-weight:560}
+.autoBody{white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 0 10px 19px;font-size:13px;color:var(--text);user-select:text}
+.stepText{margin:5px 0 12px 19px}
+.stepText pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;tab-size:2;margin:5px 0 9px}
+.sourceStatus{display:block;color:var(--warn);font-size:12px;margin:6px 0}
+.foundMessage{outline:2px solid var(--accent);outline-offset:4px;border-radius:10px}
+.historyHits{max-height:min(53dvh,520px);overflow:auto}
+.historyHits progress{display:block;margin:10px 0;width:100%;accent-color:var(--accent)}
+.historyHits .hit{cursor:pointer}
+.historyHits .archiveRow{min-height:50px;gap:12px}
+.historyHits .archiveRow input{flex:none}
+.pager:empty{display:none}
+.pager{margin:7px 0}
