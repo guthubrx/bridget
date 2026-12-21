@@ -7,6 +7,14 @@ import { moving,canTransfer,transferText } from './transfer.mjs'
 import { mark } from './mark.mjs'
 
 const nav=()=>$('.as-nav-stack')
+// Un rafraîchissement entre l’appui et le relâchement annulerait le clic
+// en remplaçant le bouton. Conserver chaque zone tant qu’elle reste identique.
+const rendered=new WeakMap()
+function draw(host,html){
+  if(rendered.get(host)===html)return
+  host.innerHTML=html
+  rendered.set(host,html)
+}
 const agents=p=>s.agents.filter(a=>a.project===p.id)
 const labels={local:'Modèle sur ce Mac',auto:'Exécution par Bridget',contact:'Agent du répertoire Bridget'}
 const contextButton=(type,id,name)=>button('context','ChevronDown','','Actions de '+name+'. Également par clic droit.','ctx',type+':'+id)
@@ -80,7 +88,7 @@ function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
   if(changed){
     shownQuery=query
     shownOffset=offset
-    panel.innerHTML=waiting('Recherche…')
+    draw(panel,waiting('Recherche…'))
     panel.scrollTop=0
   }
   task.run=async()=>{
@@ -91,17 +99,17 @@ function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
       const q=fold(query)
       const matches=offset?[]:s.agents.filter(a=>fold(a.name+' '+a.mandate+' '+path(group(a.groupId))+' '+project(a.project).name).includes(q))
       const people=matches.length?'<div class="menuTitle">Agents</div>'+matches.map(a=>person(a,true)).join(''):''
-      if(changed&&people)panel.innerHTML=people+waiting('Recherche dans les conversations…')
+      if(changed&&people)draw(panel,people+waiting('Recherche dans les conversations…'))
       const page=await api.list({query,archived:null,offset})
       if(!current())return
       const content=page.rows.length?'<div class="menuTitle">Conversations</div>'+page.rows.map(hit).join(''):
         offset?note('Les résultats ont changé. Revenez à la page précédente.'):people?'':note('Aucun agent ou message trouvé.')
       const top=panel.scrollTop
-      panel.innerHTML=people+content+pages('searchPage',page)+button('clear','X','Effacer','Revenir aux projets sans changer de fil.','navTool fill')
+      draw(panel,people+content+pages('searchPage',page)+button('clear','X','Effacer','Revenir aux projets sans changer de fil.','navTool fill'))
       panel.scrollTop=top
       if(task.open&&document.activeElement===field)firstHit()?.click()
     }catch(error){
-      if(current())panel.innerHTML=errorHtml(error)
+      if(current())draw(panel,errorHtml(error))
     }finally{
       if(searchTask===task)searchTask=null
     }
@@ -123,9 +131,9 @@ export function navigation(){
     const scroll=shownQuery?0:nav().scrollTop
     shownQuery=''
     shownOffset=0
-    nav().innerHTML=(fav.length?'<div class="menuTitle">Favoris</div>'+fav.map(a=>person(a,true)).join(''):'')+
+    draw(nav(),(fav.length?'<div class="menuTitle">Favoris</div>'+fav.map(a=>person(a,true)).join(''):'')+
       s.projects.map(p=>branch(p)).join('')+
-      button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur le Mac. Les documents restent à cet emplacement.','fill navTool')
+      button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur le Mac. Les documents restent à cet emplacement.','fill navTool'))
     nav().scrollTop=scroll
   }
   const unseen=s.alerts.filter(a=>!a.seen).length
@@ -133,8 +141,8 @@ export function navigation(){
   const link=(name,symbol,label,tip,n)=>button('panel',symbol,'',label+'. '+tip,s.panel?.type===name&&!s.screen?'isOn':'',name)
     .replace('</button>',n?'<span class="linkCount">'+n+'</span></button>':'</button>')
   const station=$('#station')
-  if(station&&stationNow)station.innerHTML=button('stations',s.offline?'WifiOff':'Monitor',stationNow.label+(s.offline?' · Hors ligne':''),'Poste qui conserve vos conversations. Ouvrir un autre poste sans déplacer les agents.','fill')
-    .replace('</button>','<span class="gap"></span>'+icon('ChevronsUpDown',13)+'</button>')
+  if(station&&stationNow)draw(station,button('stations',s.offline?'WifiOff':'Monitor',stationNow.label+(s.offline?' · Hors ligne':''),'Poste qui conserve vos conversations. Ouvrir un autre poste sans déplacer les agents.','fill')
+    .replace('</button>','<span class="gap"></span>'+icon('ChevronsUpDown',13)+'</button>'))
   const aux=(enabled('kairn')?link('kairn','Compass','Kairn','Voir la tâche du fil et consulter la mémoire de ce projet. Une liaison se confirme avant tout partage.'):'')+
     (enabled('iris')?link('iris','GitPullRequest','Iris','Lire l’état du dossier et de sa livraison dans Iris. Aucune publication.'):'')+
     (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget','Retrouver un agent du projet ou d’un autre dossier, consulter les messages à classer.'):'')+
@@ -143,43 +151,43 @@ export function navigation(){
     id===s.screen?'aria-current="page"':'').replace('</button>',n?'<span class="needCount">'+n+'</span></button>':'</button>')
   const known=s.pendingIssues&&Date.now()-s.pendingIssues.at<45000&&!s.offline
   const pending=attentionJobs(s.jobs).length+(known?s.pendingIssues.count:0)
-  $('#links').innerHTML=(aux?'<div class="supportLinks" aria-label="Outils du projet">'+aux+'</div>':'')+
+  draw($('#links'),(aux?'<div class="supportLinks" aria-label="Outils du projet">'+aux+'</div>':'')+
     (available||s.screen?button(s.screen?'returnToWork':'history','MessagesSquare','Conversations',
       s.screen?'Revenir au travail et au brouillon.':'Retrouver les fils, les favoris et les archives de tous les projets.','fill destination'):'')+
     entry('attention','Inbox','À traiter',known?'Demandes et blocages relevés sur ce poste et dans le service.':
       'Le nombre indique les demandes du poste. Ouvrir pour vérifier aussi les brouillons et les signalements.',pending)+
     entry('activity','Network','Activité','Retrouver une mission, ses dépendances et la machine qui travaille. Consulter les incidents.')+
-    entry('usage','ChartNoAxesCombined','Consommation','Jetons mesurés par Bridget, coût estimé et abonnements partagés. Ouvre tous les projets.')
+    entry('usage','ChartNoAxesCombined','Consommation','Jetons mesurés par Bridget, coût estimé et abonnements partagés. Ouvre tous les projets.'))
 }
 export function header(){
   const themeButton=button('theme',theme.etat().estSombre?'Sun':'Moon','','Passer au thème '+(theme.etat().estSombre?'clair.':'sombre.'))
   if(s.screen){
-    $('#heading').innerHTML='<strong class="screenTitle">'+esc(s.screenTitle)+'</strong>'
-    $('#tools').innerHTML=button('returnToWork','MessagesSquare',s.pickerReturn?'Revenir au choix':s.f?'Revenir au fil':'Revenir au bureau',
+    draw($('#heading'),'<strong class="screenTitle">'+esc(s.screenTitle)+'</strong>')
+    draw($('#tools'),button('returnToWork','MessagesSquare',s.pickerReturn?'Revenir au choix':s.f?'Revenir au fil':'Revenir au bureau',
       'Retrouver la conversation, le brouillon et les outils ouverts.','workBack')+
-      (s.screen==='tools'?'':button('refreshOverview','RefreshCw','','Actualiser les mesures sans renvoyer de message.','updateOverview'))+themeButton
+      (s.screen==='tools'?'':button('refreshOverview','RefreshCw','','Actualiser les mesures sans renvoyer de message.','updateOverview'))+themeButton)
     return
   }
   const f=s.f,a=agent(f?.agent)
   const skip=(next,off)=>button(next?'forward':'previous',next?'ArrowRight':'ArrowLeft','','Revenir à la conversation '+(next?'suivante':'précédente')+'.','',null,off?'disabled':'')
-  $('#heading').innerHTML=(s.returnScreen?button('returnScreen','ArrowLeft',s.returnScreen.title,
+  draw($('#heading'),(s.returnScreen?button('returnScreen','ArrowLeft',s.returnScreen.title,
     'Revenir à la vue précédente avec les filtres et la date sélectionnée.','returnScreen'):'')+(s.trail.length>1&&!s.returnScreen?'<div class="line hist">'+skip(false,s.index<1)+skip(true,s.index>=s.trail.length-1)+'</div>':'')+
     (a?'<button class="name" data-act="profile" data-id="'+a.id+'" data-tip="Modifier le rôle, les consignes et les réglages de cet agent.">'+esc(a.name)+'</button>'+
       (f.title===a.name?
         button('context','ChevronDown','','Actions de cette conversation. Renommer, ajouter aux favoris ou retrouver un autre fil.','compactTopic','thread:'+f.id):
         button('context','',f.title,'Titre et actions de cette conversation. Renommer, ajouter aux favoris, classer ou retrouver un autre fil.','topic','thread:'+f.id)
         .replace('</button>',icon('ChevronDown',13)+'</button>')):
-      (s.p?'<button class="name" data-act="settings" data-id="project" data-tip="Paramètres du dossier '+esc(s.p.root)+'">'+esc(s.p.name)+'</button>':''))
+      (s.p?'<button class="name" data-act="settings" data-id="project" data-tip="Paramètres du dossier '+esc(s.p.root)+'">'+esc(s.p.name)+'</button>':'')))
   const tool=(id,i,tip)=>button('panel',i,'',tip,s.panel?.type===id?'isOn':'',id)
   const sep='<i class="split"></i>'
-  $('#tools').innerHTML=(f?button('agentUsage','ChartNoAxesCombined','','Consommation liée à cet agent. Seules les mesures prouvées sur ce poste sont attribuées.')+
+  draw($('#tools'),(f?button('agentUsage','ChartNoAxesCombined','','Consommation liée à cet agent. Seules les mesures prouvées sur ce poste sont attribuées.')+
     button('findMessages','Search','','Rechercher dans cette conversation. Retrouver mes messages et ouvrir le passage correspondant.'):'')+(s.p&&!remote()?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
     tool('diff','GitCompare','Changements Git dans le dossier du Mac. Aucun changement de branche.')+
     tool('web','Globe','Ouvrir une page web isolée dans le volet droit.')+sep+
     button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':''))+
     button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':'')+sep:'')+
     (remote()&&s.p?button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':''):'')+
-    themeButton
+    themeButton)
 }
 export function homeScreen(){
   const p=s.p

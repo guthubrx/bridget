@@ -106,12 +106,32 @@ export async function journey(page,owner,ids,output,source){
   await save('unifie-03-point')
   await page.keyboard.press('Enter')
   await page.waitForSelector('.ovInsight [data-act=reachMission]')
+  let receipts=0
+  const countReceipt=req=>{
+    if(req.url().endsWith('/bureau/api')&&req.method()==='POST'&&req.postDataJSON()?.name==='receipt')console.log('Lecture du reçu par le navigateur',++receipts)
+  }
+  page.on('request',countReceipt)
   for(let i=0;i<3;i++){
     assert.match(await page.innerText('.ovInsight'),/Sélection du 18 décembre/)
     assert.equal(await page.locator('.ovChips [data-act=removeUsageFilter]').count(),2)
     assert.match(await page.innerText('.ovInsight [data-act=reachMission]'),/Voir la demande/)
+    const previous=await page.evaluateHandle(()=>{
+      const previous=document.querySelector('#right .missionReceipt')
+      const screen=document.querySelector('#overview')
+      const check={visible:null}
+      const watch=new MutationObserver(()=>{
+        if(!screen.hidden)return
+        watch.disconnect()
+        check.visible=!!previous?.getClientRects().length
+      })
+      watch.observe(screen,{attributes:true,attributeFilter:['hidden']})
+      return check
+    })
+    console.log('Ouverture du reçu depuis la consommation',i+1)
     await page.click('.ovInsight [data-act=reachMission]')
     await page.waitForSelector('.foundMessage')
+    assert.equal(await previous.evaluate(check=>check.visible),false,'L’ancien reçu ne doit pas réapparaître en quittant les mesures.')
+    await previous.dispose()
     await page.waitForSelector('#right .receiptsPage h2')
     assert.equal(await page.inputValue('#msg'),draft)
     await page.waitForSelector('#right .missionReceipt')
@@ -120,7 +140,9 @@ export async function journey(page,owner,ids,output,source){
     if(!i)await save('unifie-04-recu')
     await act('returnScreen')
     await page.waitForSelector('.ovInsight')
+    assert.equal(receipts,i+1,'Chaque visite lit le reçu une fois, même si son onglet est déjà ouvert.')
   }
+  page.off('request',countReceipt)
   await page.setViewportSize({width:390,height:844})
   await save('unifie-05-mobile')
   await page.setViewportSize({width:1420,height:900})

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
-import { readMeasures,fleetStatus,publicLimits } from '../main/overview.mjs'
+import { readMeasures,fleetStatus,publicLimits,readIsolated } from '../main/overview.mjs'
 import { readAnchors } from '../main/anchors.mjs'
 
 const now=Date.UTC(2027,0,1)/1000+3600
@@ -103,7 +103,7 @@ function journal(t){
     return s.one('select max(id) as id from messages').id
   }
   const link=(m=mission)=>readAnchors(s.db,[m])[0]
-  return {s,f,a,add,link}
+  return {s,f,a,add,link,dir}
 }
 
 test('la référence prouvée conduit au passage. La copie héritée et les textes ne comptent pas',t=>{
@@ -333,4 +333,80 @@ test('seules les étapes des tours propres aux fils concernés sortent de la bas
   }}
   assert.equal(readAnchors(trace,[mission])[0].message,target)
   assert.deepEqual(lectures,[[f.id,'origine']])
+})
+
+test('deux périodes réutilisent le décodage, jamais les liens ni le contenu',async t=>{
+  const {s,f,a,dir,add}=journal(t)
+  const message=add('original')
+  const memo={}
+  const first=await readIsolated('anchors',[mission],dir,memo)
+  assert.equal(first[0].message,message)
+  assert.equal(memo.calls.size,1)
+  const [[hash,x]]=memo.calls
+  for(const key of [hash,x.request,...x.result])assert.match(key,/^[0-9a-f]{64}$/)
+  assert.deepEqual(Object.keys(x).sort(),['group','request','result'])
+  assert.deepEqual(Object.keys(first[0]).sort(),['agent','focus','generation','message','proof','thread','turn','why'])
+  let reads=0
+  const trace={prepare(sql){
+    const stmt=s.db.prepare(sql)
+    if(!sql.includes('FROM outputs'))return stmt
+    return {get(...args){reads++;return stmt.get(...args)}}
+  }}
+  assert.deepEqual(readAnchors(trace,[mission],memo),first)
+  assert.equal(reads,0)
+  assert.equal(readAnchors(trace,[{...mission,request:'référence différente'}],memo)[0].why,'conflict')
+  add('copie')
+  assert.equal(readAnchors(trace,[mission],memo)[0].why,'multiple')
+  assert.equal(reads,0)
+  s.run("UPDATE turns SET meta=? WHERE thread=? AND turn='copie'",JSON.stringify({inherited:true}),f.id)
+  assert.equal((await readIsolated('anchors',[mission],dir,memo))[0].message,message)
+  s.run("INSERT INTO custody VALUES(?,2,'retired','ailleurs','transfert')",a.id)
+  assert.deepEqual(await readIsolated('anchors',[mission],dir,memo),[null])
+  assert.equal(memo.calls.size,0)
+})
+
+test('un reçu remplacé ou devenu illisible ne réemploie pas la preuve précédente',t=>{
+  const {s,f,add}=journal(t)
+  const memo={}
+  const link=()=>readAnchors(s.db,[mission],memo)[0]
+  const message=add('tour')
+  assert.equal(link().message,message)
+  const replace=output=>s.history.saveStep(f.id,'tour',{ref:'tour',kind:'dynamic_tool',label:'bridget_auto_delegate',position:1,time:now,
+    detail:{toolName:'bridget_auto_delegate',input:{request_id:request},output}})
+  replace({task_id:randomUUID()})
+  assert.equal(link().why,'conflict')
+  replace({isError:true,task_id:id})
+  assert.ok(!link().message)
+  assert.equal(memo.calls.size,0)
+  replace({task_id:id})
+  assert.equal(link().message,message)
+  replace({task_id:id,note:'x'.repeat(2*1024*1024)})
+  assert.ok(!link().message)
+  assert.equal(memo.calls.size,0)
+  replace({task_id:id})
+  assert.equal(link().message,message)
+  s.run('DELETE FROM steps WHERE thread=?',f.id)
+  assert.ok(!link().message)
+  assert.equal(memo.calls.size,0)
+})
+
+test('un détail incohérent, une réponse trop large ou une lecture interrompue ne restent pas en mémoire',async t=>{
+  const {s,f,dir,add}=journal(t)
+  const memo={}
+  add('test',{output:[id,...Array.from({length:4},()=>randomUUID())].map(task_id=>({task_id}))})
+  const read=()=>readIsolated('anchors',[mission],dir,memo)
+  assert.equal((await read())[0].why,'conflict')
+  assert.equal(memo.calls.size,0)
+  s.history.saveStep(f.id,'test',{ref:'test',kind:'dynamic_tool',label:'bridget_delegate',position:1,time:now,
+    detail:{toolName:'bridget_delegate',input:{request_id:request},output:{task_id:id}}})
+  assert.equal((await read())[0].proof,'both')
+  assert.equal(memo.calls.size,1)
+  await assert.rejects(readIsolated('anchors',[mission],join(dir,'absent'),memo),/indisponibles/)
+  assert.equal(memo.calls,undefined)
+  const other=journal(t)
+  other.add('autre',{output:{task_id:randomUUID()}})
+  const wrong=other.s.one('SELECT bytes FROM outputs')
+  s.run('UPDATE outputs SET bytes=?',wrong.bytes)
+  assert.ok(!(await read())[0].message)
+  assert.equal(memo.calls.size,0)
 })

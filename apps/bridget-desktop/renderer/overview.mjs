@@ -156,11 +156,10 @@ async function visit({link,id,receipt,choose=false}){
   const previous=s.returnScreen
   if(last)s.returnScreen=last
   try{
-    await go('open',{id:link?.thread||id,link,keepReturn:true})
+    await go('open',{id:link?.thread||id,link,keepReturn:true,receipt})
   }catch(e){s.returnScreen=previous;throw e}
   if(s.screen||s.f?.id!==(link?.thread||id))return
-  if(receipt)await go('panel',receipt)
-  else if(choose)await go('picker')
+  if(!receipt&&choose)await go('picker')
 }
 const toolLabels={fleet:'Gestion des machines',settings:'Réglages du service',activity:'Détail des missions',
   actions:'Vérifications du service',incidents:'Suivi des incidents',energy:'Routage et abonnements'}

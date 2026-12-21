@@ -36,3 +36,19 @@ Appliquer les articles I, III, IV, VII, XV, XVI, XIX, XX et XXII. La couche util
 ## Contrôle après installation sous charge
 
 Le 21 décembre, les trois accès ont fourni les volumes, mais le délai de lecture des références a été dépassé sur le Mac chargé. Une lecture des mêmes références a rendu les 1 513 destinations attendues en priorité standard. Le service traite les saisies des fenêtres et des navigateurs. La priorité de fond réservée aux travaux différables pénalise aussi les actions directes. Employer le niveau standard sur Mac, conserver les limites du lecteur et le refus prudent du lien si une vérification échoue. Réduire les lectures avec les index existants. Vérifier la copie héritée, le tour absent, le travail d’un autre fil, la répétition de demande, puis les trois postes. La charge varie, distinguer les essais comparables des observations en exploitation.
+
+## Nouvelle lecture d’une période sous charge
+
+Le 21 décembre, une consultation répétée de la version 1.3.1 a retrouvé toutes ses cibles, mais a pris plusieurs dizaines de secondes sur un Mac chargé. Sur la copie de travail, la lecture de 5 733 sorties a occupé 19,03 des 29,28 secondes. La répétition du décodage coûte aussi du temps quand le système a déjà lu les fichiers.
+
+Réutiliser exclusivement le résultat du décodage des identifiants de délégation, à partir de l’empreinte immuable du détail que le poste conserve déjà. Garder en mémoire du service local uniquement des empreintes et le type de délégation pour la dernière lecture terminée. Borner le nombre et la taille des éléments, sans disque, texte de travail, résultat complet, décision de destination ou nouvel appel au service. Les entrées absentes de la nouvelle sélection sortent de la mémoire. Une forme trop grande ou illisible reste à relire.
+
+À chaque période recalculer les destinataires, les éventuels doublons et conflits, les transferts, les tours hérités et le message sur la base de l’état courant. Conserver le contrôle au clic et à la remise. Comparer les cibles au témoin avec des données identiques. Vérifier la première lecture, la lecture suivante et la perte d’une preuve ou d’un droit. La première lecture reste tributaire des ressources du Mac.
+
+## Contrôle du retour vers le reçu
+
+Le parcours du navigateur a rencontré le texte de chargement entre deux lectures du même reçu. Trois ouvertures ont provoqué cinq lectures. En revenant dans le fil, la sélection rafraîchit l’ancien volet puis le lien demande à nouveau le reçu. Faire connaître le volet demandé lors de la sélection du fil afin qu’il remplace directement l’ancien. Conserver les vérifications du fil et du passage. Refaire le trajet à partir des mesures avec un onglet absent puis déjà ouvert. Vérifier la navigation habituelle sans reçu et l’accès mobile.
+
+## Sélection d’un agent pendant la synchronisation
+
+Une consultation des deux postes a laissé l’ancienne conversation visible après un clic. Le témoin impose l’actualisation de la liste entre l’appui et le relâchement. Malgré un contenu identique, la ligne disparaît et le navigateur ne transmet aucun clic. Remplacer les seules zones dont le contenu a changé et conserver les actions déléguées au document. Vérifier la recherche, le retour aux groupes, le clic droit et la conservation des données. Ne jamais fabriquer de clic ni reprendre une commande.

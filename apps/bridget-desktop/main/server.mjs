@@ -99,6 +99,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     let transfer
     const reports=new Map()
     const resolving=new Map()
+    const journalMemo={} // Local à ce profil, jamais transmis au poste demandeur.
     const canLink=peer=>peer?.control===true||peer?.id===config.measurements&&peer?.readLinks===true
     function administration(from,q){
       requireThat(q&&typeof q==='object','Opération inconnue.')
@@ -132,7 +133,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         const previous=[...resolving.values()].at(-1)
         const promise=(async()=>{
           if(previous)await previous.catch(()=>{})
-          const links=await readIsolated('anchors',q.refs,dir)
+          const links=await readIsolated('anchors',q.refs,dir,journalMemo)
           return links.map((link,i)=>({id:q.refs[i].id,link}))
         })().finally(()=>resolving.delete(selection))
         resolving.set(selection,promise)

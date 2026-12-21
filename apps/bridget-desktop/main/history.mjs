@@ -7,7 +7,11 @@ import { requireThat } from './store.mjs'
 const pageSize=50
 const maxPart=128*1024
 export const digest=bytes=>createHash('sha256').update(bytes).digest('hex')
-export const unpack=(bytes,limit)=>JSON.parse(inflateRawSync(bytes,limit?{maxOutputLength:limit}:{}).toString())
+export function unpack(bytes,limit,expected){
+  const raw=inflateRawSync(bytes,limit?{maxOutputLength:limit}:{})
+  if(expected!==undefined)requireThat(digest(raw)===expected,'Le détail du journal ne correspond plus à son empreinte.')
+  return JSON.parse(raw.toString())
+}
 const offsetOf=n=>Number.isSafeInteger(n)&&n>=0?n:0
 const json=JSON.stringify
 // Le détail d'origine reste disponible, le journal présente l'action.

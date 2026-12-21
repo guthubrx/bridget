@@ -24,14 +24,17 @@ function receipt(out,field,ids=new Set(),depth=0){
   }
   return ids
 }
-function call(bytes){
-  const step=unpack(bytes,2*1024*1024)
+// Les valeurs conservées entre deux lecteurs ne contiennent aucun identifiant en clair.
+const mark=id=>id?digest('admission',id):null
+function call(bytes,hash){
+  const step=unpack(bytes,2*1024*1024,hash)
   const tool=delegation(step.toolName)
   if(!tool)return null
   const group=tool==='delegate_graph'
   const input=decode(step.input)
   const result=receipt(decode(step.output),group?'graph_id':'task_id')
-  return result.failed?null:{group,request:typeof input?.request_id==='string'?input.request_id:null,result}
+  return result.failed?null:{group,request:typeof input?.request_id==='string'?mark(input.request_id):null,
+    result:[...result].map(mark)}
 }
 const key=(owner,group,id)=>JSON.stringify([owner,Boolean(group),id])
 const threadOnly=(row,why)=>({thread:row.thread,agent:row.agent,generation:row.generation,proof:'thread',why})
@@ -63,17 +66,21 @@ function nativeJobs(db){
 
 // Les preuves d'un même appel peuvent être présentes dans deux tours.
 // Regrouper sur toute la durée du fil, indépendamment de la période choisie.
-function imported(db,missions,byOwner){
+function imported(db,missions,byOwner,memo){
+  // Le contenu associé à une empreinte est immuable. Une modification change
+  // la clé de l’étape. Les tours, les droits et les conflits restent relus.
+  const previous=memo?.calls
+  if(memo)memo.calls=new Map()
   const wanted=new Map()
   const ids=new Map(),requests=new Map(),seen=new Map(),unreadable=new Set()
   for(const m of missions){
     const row=byOwner.get(m.owner)
     if(!row||m.parent)continue
     wanted.set(row.thread,row)
-    const token=key(m.owner,m.group,m.group||m.id)
+    const token=key(m.owner,m.group,mark(m.group||m.id))
     ids.set(token,m)
     if(m.request){
-      const k=key(m.owner,m.group,m.request)
+      const k=key(m.owner,m.group,mark(m.request))
       requests.set(k,requests.has(k)&&requests.get(k)!==token?null:token)
     }
   }
@@ -91,19 +98,21 @@ function imported(db,missions,byOwner){
     const row=wanted.get(s.thread)
     let x=cache.get(s.detail)
     if(x===undefined){
-      try{x=call(data.get(s.detail).bytes)}catch{unreadable.add(s.thread);continue}
+      try{x=previous?.get(s.detail)??call(data.get(s.detail).bytes,s.detail)}catch{unreadable.add(s.thread);continue}
       cache.set(s.detail,x)
+      // Borner la mémoire sans tronquer la lecture des réponses inhabituelles.
+      if(memo&&x&&x.result.length<=4&&memo.calls.size<8192)memo.calls.set(s.detail,x)
     }
     if(!x)continue
     const asked=x.request&&requests.get(key(row.owner,x.group,x.request))
-    const found=[...x.result].map(id=>key(row.owner,x.group,id))
+    const found=x.result.map(id=>key(row.owner,x.group,id))
     for(const k of new Set([asked,...found])){
       if(!k||!ids.has(k))continue
       const m=ids.get(k)
       if(!seen.has(k))seen.set(k,{turn:s.turn})
       const v=seen.get(k)
       if(s.turn!==v.turn)v.multiple=true
-      if(found.some(id=>id!==k)||x.request&&m.request&&x.request!==m.request)v.conflict=true
+      if(found.some(id=>id!==k)||x.request&&m.request&&x.request!==mark(m.request))v.conflict=true
       if(asked===k)v.asked=true
       if(found.includes(k))v.received=true
     }
@@ -124,9 +133,9 @@ function imported(db,missions,byOwner){
   return seen
 }
 
-export function readAnchors(db,missions){
+export function readAnchors(db,missions,memo){
   const byOwner=owned(db),jobs=nativeJobs(db)
-  const links=imported(db,missions,byOwner)
+  const links=imported(db,missions,byOwner,memo)
   const tasks=new Map()
   for(const m of missions)tasks.set(m.id,tasks.has(m.id)?null:m)
   function resolve(m,chain){
@@ -148,7 +157,7 @@ export function readAnchors(db,missions){
     }
     const row=byOwner.get(m.owner)
     if(!row)return null
-    return links.get(key(m.owner,m.group,m.group||m.id))||threadOnly(row,'owner')
+    return links.get(key(m.owner,m.group,mark(m.group||m.id)))||threadOnly(row,'owner')
   }
   return missions.map(m=>resolve(m,new Set()))
 }

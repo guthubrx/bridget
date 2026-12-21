@@ -146,3 +146,15 @@ Les sept observations sont traitées dans le même lot. Le lecteur du journal se
 ## Lecture sous charge pendant l’installation
 
 Le contrôle de la livraison a rouvert le point FR05. La définition de service existante dans scripts/install.mjs fournit le réglage de priorité des deux Mac. L’index partiel by_delegation et la clé composée des tours de main/history.mjs suffisent pour regrouper la lecture de main/anchors.mjs. Aucune nouvelle table de références, copie de contenu, dépendance, clé calculée ou seconde file. Les lecteurs conservent leurs délais et vérifient la preuve à chaque sélection.
+
+## Lecture suivante
+
+L’empreinte de chaque étape est calculée lors de son enregistrement et vérifiée à la réception d’un transfert. Une modification de contenu remplace la référence, sans modifier la sortie à cette clé. Le lecteur de main/anchors.mjs décode déjà les sorties identiques une fois par consultation. Étendre cette réutilisation aux appels consécutifs du lecteur isolé de main/overview.mjs. Sa durée de vie reste limitée à une consultation. Seules des empreintes locales déjà contrôlées passent d’un lecteur à l’autre par le service du poste. Le regroupement des quatre périodes de main/server.mjs sérialise déjà ces lectures. La circulation des données entre machines, le format de stockage et les contrats avec la fenêtre restent identiques.
+
+## Ouverture d’un reçu déjà affiché
+
+Dans renderer/app.mjs, la sélection du fil vérifie déjà la cible et sait quel volet rafraîchir. Dans renderer/panels.mjs, l’ouverture du volet enregistre déjà l’état et relit le reçu. Utiliser cette ouverture une seule fois lorsque renderer/overview.mjs indique une cible. Aucun délai supplémentaire, aucun reçu gardé en mémoire et aucune suppression des vérifications.
+
+## Navigation pendant une actualisation
+
+Les fonctions de renderer/navigation.mjs produisent déjà le contenu complet de chaque zone et renderer/ui.mjs reçoit les clics sur le document. Conserver la zone en place quand le même contenu est rendu à nouveau. L’aide et la recherche suivent les mêmes règles, la vue redessinée en cas de changement reste la seule cible. Aucun gestionnaire de geste ni système de navigation supplémentaire.

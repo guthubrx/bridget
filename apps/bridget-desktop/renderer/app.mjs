@@ -80,7 +80,7 @@ async function reload({resetDraft=false,end=false,background=false}={}){
     if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
   }
 }
-async function selectView({id,index,home,link,keepReturn}){
+async function selectView({id,index,home,link,keepReturn,receipt}){
   if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
   await go('save')
   const ticket=++viewEpoch
@@ -92,6 +92,12 @@ async function selectView({id,index,home,link,keepReturn}){
       (!link.turn||m.meta?.turn===link.turn&&!m.meta?.inherited)&&(!link.job||m.job===link.job)&&
       (link.focus!=='work'||m.meta?.steps>0)&&(link.focus!=='question'||m.role==='user'))))
     throw Error('Ce passage n’est plus disponible sur ce poste. Actualisez les mesures.')
+  // Un lien ouvre le passage vérifié. Retirer le reçu précédent avant de
+  // réafficher le fil, même si les deux demandes partagent un onglet.
+  if(receipt||link&&['receipts','measure'].includes(s.panel?.type)){
+    s.panel=null
+    $('#page').replaceChildren()
+  }
   if(s.screen)leaveOverview()
   if(!keepReturn)s.returnScreen=null
   const next=project(f?.project||home)
@@ -136,8 +142,14 @@ async function selectView({id,index,home,link,keepReturn}){
     const area=list.getBoundingClientRect()
     if(row&&(row.top<area.top||row.bottom>area.bottom))list.scrollTop+=row.top-area.top-(area.height-row.height)/2
   }
-  if(s.panel&&['kairn','files','receipts','alerts'].includes(s.panel.type))renderPanel().catch(fail)
-  await saveView()
+  // Le volet demandé enregistre déjà la vue et relit le reçu. Rafraîchir
+  // aussi l’onglet précédent remplacerait brièvement le reçu déjà affiché.
+  if(receipt&&!s.screen)await go('panel',receipt)
+  else{
+    if(s.panel&&['kairn','files','receipts','alerts'].includes(s.panel.type))renderPanel().catch(fail)
+    await saveView()
+  }
+  if(ticket!==viewEpoch||s.screen)return
   $('#msg')?.focus()
   if(enabled('bridget')&&s.p)connect(s.p)
 }

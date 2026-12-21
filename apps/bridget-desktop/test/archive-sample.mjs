@@ -19,7 +19,19 @@ export async function visibleUpdate(ui,post,sample){
   const section=ui.locator('[data-act=foldProject][data-id="'+a.project+'"]')
   await section.waitFor()
   if(await section.getAttribute('aria-expanded')==='false')await section.click()
-  await ui.click('[data-act=agent][data-id="'+a.id+'"]')
+  // Un changement sur le poste peut être signalé pendant un clic. La liste
+  // reste identique, le bouton doit survivre jusqu’au relâchement.
+  const target=ui.locator('[data-act=agent][data-id="'+a.id+'"]')
+  await target.hover()
+  await ui.mouse.down()
+  try{
+    const attached=await target.evaluate(async el=>{
+      const {go}=await import(new URL('ui.mjs',location.href).href)
+      await go('refresh')
+      return el.isConnected
+    })
+    assert.equal(attached,true,'La lecture a remplacé la ligne de l’agent pendant le clic.')
+  }finally{await ui.mouse.up()}
   await ui.getByText('Après la séparation',{exact:true}).first().waitFor()
   const start=performance.now()
   const text='Message publié pendant la consultation.'

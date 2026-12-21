@@ -292,7 +292,7 @@ async function obtain(settings){
   const db=new DatabaseSync(file,{readOnly:true,allowExtension:false})
   try{
     db.exec('PRAGMA query_only=ON;PRAGMA trusted_schema=OFF;PRAGMA busy_timeout=1000;PRAGMA cache_size=-32768;BEGIN')
-    if(kind==='anchors')return readAnchors(db,args)
+    if(kind==='anchors')return readAnchors(db,args,settings.memo)
     const at=seconds()
     const now=analytics?.now&&Math.abs(analytics.now-at)<60?analytics.now:at
     return readMeasures(db,{days:args.days,now,analytics})
@@ -300,19 +300,26 @@ async function obtain(settings){
 }
 
 if(workerData?.job==='bureau-mesures'){
-  obtain(workerData).then(data=>parentPort.postMessage({data}),()=>parentPort.postMessage({error:true}))
+  obtain(workerData).then(data=>parentPort.postMessage({data,calls:workerData.memo?.calls}),
+    ()=>parentPort.postMessage({error:true}))
 }
 
 // Un lecteur court n'a aucun accès en écriture. Sa fin ferme le cliché même
 // si l'appelant se déconnecte. Le contenu d'une erreur SQL n'est pas publié.
-export function readIsolated(kind,args,dir){
+export function readIsolated(kind,args,dir,memo){
   const path=kind==='anchors'?dir:join(homedir(),'.cache','bridget-core')
   return new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL(import.meta.url),{workerData:{job:'bureau-mesures',kind,args,path},execArgv:[]})
+    const worker=new Worker(new URL(import.meta.url),{workerData:{job:'bureau-mesures',kind,args,path,memo},execArgv:[]})
+    // Le lecteur a reçu une copie. En cas d’échec, repartir sans empreintes.
+    if(memo)delete memo.calls
     const failed=()=>reject(Error('Mesures indisponibles. Vérifiez le poste de mesure ou réduisez la période.'))
     const timer=setTimeout(()=>worker.terminate(),45000)
     worker.once('error',failed)
-    worker.once('message',m=>m.error?failed():resolve(m.data))
+    worker.once('message',m=>{
+      if(m.error)return failed()
+      if(memo)memo.calls=m.calls
+      resolve(m.data)
+    })
     worker.once('exit',()=>{clearTimeout(timer);failed()})
   })
 }
