@@ -4,7 +4,7 @@ import { mkdtempSync,renameSync,rmSync,writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { archiveSample,prefix } from './archive-sample.mjs'
-import { Archive } from '../main/archive.mjs'
+import { Archive,Reader } from '../main/archive.mjs'
 import { Store } from '../main/store.mjs'
 import { Workspace } from '../main/workspace.mjs'
 import { allowedRemote } from '../main/network.mjs'
@@ -28,6 +28,20 @@ async function drain(sync){
   }
   assert.fail('Le suivi ne termine pas le rattrapage')
 }
+
+test('la détection des réponses en cours utilise l’index des seuls tours actifs',t=>{
+  const {db,source}=sample(t)
+  db.exec('CREATE UNIQUE INDEX par_fil ON '+prefix+'runs(thread_id,ordinal)')
+  db.exec('CREATE INDEX actifs ON '+prefix+"runs(status,thread_id) WHERE status IN ('queued','preparing','starting','running','waiting')")
+  const r=new Reader(source)
+  try{
+    const read=r.read.bind(r)
+    r.read=(sql,...args)=>read('EXPLAIN QUERY PLAN '+sql,...args)
+    const plan=r.heads(['a','b']).map(q=>q.detail)
+    assert.ok(plan.some(q=>q.includes('USING INDEX actifs')),plan.join('\n'))
+    assert.ok(!plan.some(q=>q.startsWith('SCAN '+prefix+'runs ')),plan.join('\n'))
+  }finally{r.close()}
+})
 
 test('désactivé par défaut, lecture à distance, mise en route et reprise sur place',async t=>{
   const {s,sync,archive,ids,open,threadOf,turn,final}=sample(t)

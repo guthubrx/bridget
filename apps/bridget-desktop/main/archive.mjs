@@ -55,7 +55,7 @@ export class Reader {
     requireThat(lstatSync(source,{throwIfNoEntry:false})?.isFile(),'Aucune archive locale sur ce poste.')
     this.db=new DatabaseSync(source,{readOnly:true,allowExtension:false})
     try{
-      this.db.exec('PRAGMA query_only=ON;PRAGMA trusted_schema=OFF;PRAGMA busy_timeout=1000')
+      this.db.exec('PRAGMA query_only=ON;PRAGMA trusted_schema=OFF;PRAGMA busy_timeout=1000;PRAGMA cache_size=-32768')
       const tables=new Set(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name))
       requireThat(tables.has('projection_projects')&&['threads','runs','turn_items'].every(key=>tables.has(prefix+key)),
         'La structure de cette archive ne permet pas une reprise sûre.')
@@ -79,20 +79,23 @@ export class Reader {
       json_extract(t.payload_json,'$.pinnedAt') AS pin,json_extract(t.payload_json,'$.forkedFrom') AS fork
       FROM @pthreads t JOIN projection_projects p ON p.project_id=t.project_id AND p.deleted_at IS NULL
       WHERE t.deleted_at IS NULL AND (t.archived_at IS NOT NULL)=?
-      AND ifnull(json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent',0)=?`+
+      AND ((CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent') END) IS 'subagent')=?`+
       (ids?' AND t.thread_id IN (SELECT value FROM json_each(?))':'')+
       ' ORDER BY t.updated_at DESC,t.thread_id',Number(archived===true),Number(children===true),...(ids?[JSON.stringify(ids)]:[]))
   }
   close(){this.db.close()}
+  version(){return this.read('PRAGMA data_version')[0].data_version}
   index(){
     return this.read(`SELECT t.thread_id,t.updated_at,t.project_id FROM @pthreads t
       JOIN projection_projects p ON p.project_id=t.project_id
-      WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL`)
+      WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL
+      AND (CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent') END) IS NOT 'subagent'`)
   }
   heads(ids){
-    // Une lecture des index suffit, sans les sorties d’outils ni le contenu.
+    // Conserver le prédicat exact de l’index partiel des tours actifs. Une valeur
+    // supplémentaire force la relecture de toute la table à chaque passage.
     return this.read(`WITH live AS (SELECT thread_id,min(ordinal) AS floor FROM @pruns
-      WHERE status IN ('queued','preparing','starting','running','waiting','pending') GROUP BY thread_id)
+      WHERE status IN ('queued','preparing','starting','running','waiting') GROUP BY thread_id)
       SELECT j.value AS id,r.run_id,r.ordinal,r.status,r.completed_at,live.floor`+
       (this.hasCounts?',c.item_count':'')+` FROM json_each(?) j
       LEFT JOIN @pruns r ON r.run_id=(SELECT run_id FROM @pruns
@@ -100,7 +103,9 @@ export class Reader {
       LEFT JOIN live ON live.thread_id=j.value`+
       (this.hasCounts?' LEFT JOIN @pthread_item_counts c ON c.thread_id=j.value':''),JSON.stringify(ids))
   }
+  current(id,thread){return this.read('SELECT * FROM @pruns WHERE run_id=? AND thread_id=?',id,thread)[0]}
   since(row,floor){
+    if(floor==null)return this.legacy(row).slice(-1)
     return this.read('SELECT * FROM @pruns WHERE thread_id=? AND ordinal>=? ORDER BY ordinal DESC',row.thread_id,floor)
   }
   // Les anciennes conversations précèdent les identifiants de tour. Conserver
@@ -202,7 +207,7 @@ export class Archive {
   }
   async catalog(reader,project,{archived=false,children=false,query='',addresses,ids:only,known}={}){
     const p=project&&this.s.must('projects',project)
-    const rows=reader.rows({archived,children,ids:only})
+    const rows=await reader.rows({archived,children,ids:only})
     const existing=new Map(p?this.s.all("SELECT address,id FROM agents WHERE project=? AND kind='contact'",p.id).map(a=>[a.address,a.id]):[])
     const taken=new Map(p?this.s.all('SELECT o.remote,o.thread,o.fetched FROM origins o JOIN threads t ON t.id=o.thread WHERE t.project=? AND o.source=?',p.id,origin).map(r=>[r.remote,r]):[])
     const wanted=addresses&&new Set(addresses)
@@ -324,7 +329,7 @@ export class Archive {
   async copyTurn(reader,project,f,r,source,{deep=false}={}){
     const s=this.s,turn=origin+':'+r.run_id
     const saved=s.one('SELECT stamp FROM turns WHERE thread=? AND turn=?',f.id,turn)
-    const signature=reader.stamp(r,deep)
+    const signature=await reader.stamp(r,deep)
     // Un tour en cours ou une pièce absente reste à compléter à la prochaine lecture.
     const same=saved?.stamp===signature||!deep&&saved?.stamp.startsWith(signature+'|')
     const closed=r.completed_at&&['completed','interrupted','cancelled','failed','rolled_back'].includes(r.status)
@@ -347,7 +352,7 @@ export class Archive {
       const reused=s.history.copyImported(ref.thread,f,turn,signature,inherited)
       if(reused)return reused
     }
-    const items=reader.items(r)
+    const items=await reader.items(r)
     const response=items.filter(p=>p.type==='assistant_message')
     const explicit=response.some(p=>p.phase==='final_answer')
     const last=response.at(-1)

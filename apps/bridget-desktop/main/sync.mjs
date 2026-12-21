@@ -1,7 +1,7 @@
 // Un seul écrivain, celui du bureau. Les lots rendent la main entre les tours.
 // Le navigateur voit l’avancement mais n’ouvre jamais la source du poste.
 import { lstatSync,statfsSync } from 'node:fs'
-import { Reader } from './archive.mjs'
+import { SourceReader } from './source-reader.mjs'
 import { writable } from './custody.mjs'
 import { requireThat } from './store.mjs'
 
@@ -108,8 +108,8 @@ export class ArchiveSync {
       this.disconnect()
       this.file=key
     }
-    const reader=this.reader??=new Reader(this.archive.source)
-    const version=reader.read('PRAGMA data_version')[0].data_version
+    const reader=this.reader??=new SourceReader(this.archive.source)
+    const version=await reader.version()
     const reset=this.reset
     this.reset=false
     const now=Date.now()
@@ -118,7 +118,7 @@ export class ArchiveSync {
       this.checked=now
       return
     }
-    const index=new Map(reader.index().map(r=>[r.thread_id,r.updated_at+'|'+r.project_id]))
+    const index=new Map((await reader.index()).map(r=>[r.thread_id,r.updated_at+'|'+r.project_id]))
     const ids=this.index&&!reset?[...index.keys()].filter(id=>this.index.get(id)!==index.get(id)):undefined
     const rows=ids?.length===0?[]:await this.archive.catalog(reader,null,{ids,known:this.entries})
     const replacing=ids?new Set(ids):null
@@ -137,7 +137,7 @@ export class ArchiveSync {
       if(previous)previous.row=row
       else this.entries.set(id,{row,missing:0})
     }
-    const heads=reader.heads([...this.entries.keys()])
+    const heads=await reader.heads([...this.entries.keys()])
     for(const head of heads){
       const entry=this.entries.get(head.id)
       const stamp=JSON.stringify([index.get(head.id),head.run_id,head.status,head.completed_at,head.item_count,head.floor])
@@ -152,16 +152,17 @@ export class ArchiveSync {
           entry.available=true
         }
       }
-      const repair=(reset||retryDue)&&(entry.problem||entry.missing)
+      const repair=(reset||retryDue)&&(entry.problem||entry.missing)||entry.problem&&entry.stamp!==stamp
       const initial=entry.stamp===undefined||!this.index&&entry.stamp!==stamp
       if(initial||repair||reset&&this.backlog.has(entry)){
+        entry.onlyMissing=!initial&&!entry.problem&&entry.done&&entry.missing>0
         entry.runs=null
         entry.recent=null
         entry.problem=null
         entry.target=null
         this.backlog.add(entry)
       }
-      if(initial||repair||entry.stamp!==stamp||head.floor!=null||reset){
+      if(initial||repair||entry.stamp!==stamp||head.floor!=null||active(head.status)||reset){
         entry.done=false
         entry.stamp=stamp
         entry.head=head
@@ -174,7 +175,7 @@ export class ArchiveSync {
       this.retryAt=now+5*60000
     }
     this.index=index
-    this.checked=now
+    this.checked=Date.now()
     this.version=version
     this.error=''
   }
@@ -196,17 +197,21 @@ export class ArchiveSync {
       // Ne pas sauter les tours intervenus pendant la veille, même si plusieurs
       // se terminent entre deux lectures. Relire aussi le dernier tour connu.
       const next=head.floor??head.ordinal
-      const recent=next==null?reader.legacy(row).slice(-1):reader.since(row,Math.min(entry.ordinal??next,next))
+      const recent=await reader.since({thread_id:row.thread_id,historyOrigin:row.historyOrigin},next==null?null:Math.min(entry.ordinal??next,next))
       entry.recent=[...new Map([...(entry.recent||[]),...recent].map(r=>[r.run_id,r])).values()]
       entry.refresh=false
       entry.ordinal=next??0
     }else if(!urgent&&!entry.runs){
-      entry.runs=reader.turns(row)
+      entry.runs=await reader.turns(row)
+      if(entry.onlyMissing){
+        const missing=new Set(this.s.all("SELECT turn FROM turns WHERE thread=? AND stamp=''",f.id).map(r=>r.turn))
+        entry.runs=entry.runs.filter(r=>missing.has('t3:'+r.run_id))
+      }
     }
     const run=urgent?entry.recent.shift():entry.runs.pop()
     if(run){
       const current=run.thread_id===row.thread_id&&!run.legacy&&active(run.status)?
-        reader.read('SELECT * FROM @pruns WHERE run_id=? AND thread_id=?',run.run_id,run.thread_id)[0]:run
+        await reader.current(run.run_id,run.thread_id):run
       if(current){
         const update=await this.archive.copyTurn(reader,p,f,current,row,{deep:urgent||active(current.status)})
         if(update){
@@ -223,6 +228,7 @@ export class ArchiveSync {
     if(urgent&&this.backlog.has(entry)||!urgent&&entry.runs.length)return
     this.backlog.delete(entry)
     entry.runs=null
+    entry.onlyMissing=false
     entry.done=true
     entry.problem=null
     const missing=this.s.one("SELECT sum(json_extract(meta,'$.missing')) n FROM turns WHERE thread=? AND stamp=''",f.id).n||0
