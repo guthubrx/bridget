@@ -312,10 +312,13 @@ test('le relevé général ne diffuse pas les noms personnels des abonnements',(
 
 test('les fenêtres gardent le rythme et l’échéance du bon abonnement sans exposer les clés privées',()=>{
   const sub={id:'secret-interne',engine:'antigravity',account_email:'personne@example.invalid',
-    connection_ids:['antigravity-berges'],machines:['berges'],observed_at:now,source_state:'live_probe',
+    connection_ids:['antigravity-berges','antigravity-cartae'],machine_id:'cartae, berges',
+    machines:['cartae','berges'],observed_at:now,source_state:'live_probe',
     windows:[
       {window:'gemini-5h',label:'Gemini · 5h',status:'reset_elapsed',resets_at:now-5},
-      {window:'gemini-weekly',label:'Gemini · 7j',remaining_percent:85,resets_at:now+432000}
+      {window:'gemini-weekly',label:'Gemini · 7j',remaining_percent:85,resets_at:now+432000},
+      {window:'3p-weekly',label:'Claude/GPT · 7j',remaining_percent:100},
+      {window:'unknown',label:'externe/privé',remaining_percent:30}
     ]}
   const revision={account_key:sub.account_email,renewal_at:now+654321,subscription_cancelled:true}
   const track={subscription_id:sub.id,engine:sub.engine,window:'gemini-weekly',remaining_percent:85,
@@ -325,6 +328,9 @@ test('les fenêtres gardent le rythme et l’échéance du bon abonnement sans e
   ],trajectories:[{...track,resets_at:now-1},track]}
   const [account]=publicLimits(report,now).accounts
   assert.equal(account.label,'antigravity-berges')
+  assert.deepEqual(account.machines,['cartae','berges'])
+  assert.equal(account.windows[2].label,'Claude/GPT · 7j')
+  assert.equal(account.windows[3].label,'Durée non précisée')
   assert.equal(account.stale,false)
   assert.equal(account.windows[0].passed,true)
   assert.equal(account.windows[0].percent,null)

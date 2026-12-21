@@ -245,8 +245,10 @@ export async function fleetStatus(read){
 export function publicLimits(data,now=seconds()){
   requireThat(Array.isArray(data?.subscriptions)&&data.subscriptions.length<=1000,'Quotas indisponibles.')
   const accounts=data.subscriptions.map(r=>{
-    const machines=[...new Set([r.machine_id,...list(r.machines)].map(m=>clean(m)).filter(Boolean))]
-    const windows=quotaWindows(r,r.engine,undefined,data).map(w=>({...w,label:clean(w.label,60)||'Durée non précisée'}))
+    const listed=list(r.machines)
+    const machines=[...new Set((listed.length?listed:[r.machine_id]).map(m=>clean(m)).filter(Boolean))]
+    const windows=quotaWindows(r,r.engine,undefined,data).map(w=>({...w,
+      label:r.engine==='antigravity'&&/^Claude\/GPT · (5h|7j)$/.test(w.label)?w.label:clean(w.label,60)||'Durée non précisée'}))
     const observed=count(r.observed_at)
     const ttl=data.cache_ttl_secs||300
     const observationsStale=!observed||now-observed>ttl||r.source_state!=='live_probe'
@@ -256,7 +258,8 @@ export function publicLimits(data,now=seconds()){
     const hasCredits=r.engine==='codex'&&(r.credits_unlimited===true||Number(r.credits_balance)>0)
     // Les surnoms libres restent sur le poste du projet.
     const name=clean(r.account_label,80)
-    const alias=machines.map(machine=>r.engine+'-'+machine).find(id=>list(r.connection_ids).includes(id))
+    const aliases=new Set(machines.map(machine=>clean(r.engine)+'-'+machine))
+    const alias=list(r.connection_ids).find(id=>aliases.has(id))
     const label=/^(principal|personnel|travail|secours|renfort|studio|production|test|pro|équipe)$/iu.test(name)?name:alias||''
     return {engine:clean(r.engine),label,observed,machines,windows,stale,ttl,observationsStale,renewal:quotaRenewal(data,r),disabled:r.logged_in===false,
       fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits}
