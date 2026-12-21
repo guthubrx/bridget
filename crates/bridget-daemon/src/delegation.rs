@@ -1497,6 +1497,13 @@ impl DelegationStore {
             CREATE TABLE IF NOT EXISTS native_delegation_grants (
             owner_instance TEXT PRIMARY KEY, cwd TEXT NOT NULL, posture TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS native_delegation_revocations (agent_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS native_operator_mandates (
+                agent TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE,
+                project TEXT NOT NULL, mandate TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS clear_mandate_on_grant_update AFTER UPDATE ON native_delegation_grants
+            BEGIN DELETE FROM native_operator_mandates WHERE instance=OLD.owner_instance; END;
+            CREATE TRIGGER IF NOT EXISTS clear_mandate_on_grant_delete AFTER DELETE ON native_delegation_grants
+            BEGIN DELETE FROM native_operator_mandates WHERE instance=OLD.owner_instance; END;
             CREATE TABLE IF NOT EXISTS native_delegation_refusals (
             owner TEXT NOT NULL, request_id TEXT NOT NULL, canonical BLOB NOT NULL,
             code TEXT NOT NULL, refused_at INTEGER NOT NULL, PRIMARY KEY(owner, request_id));
@@ -3510,6 +3517,14 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         posture: SpawnPosture,
         revoke: bool,
     ) -> Result<(), String> {
+        // Un ancien mandat ne doit jamais redevenir applicable si le même
+        // agent revient avec une instance différente. Retrait avant réoctroi.
+        self.conn
+            .execute(
+                "DELETE FROM native_operator_mandates WHERE agent=?1",
+                [agent],
+            )
+            .map_err(|e| e.to_string())?;
         if revoke {
             // Fermer d'abord le droit stable. Une panne ultérieure reste fermée.
             self.conn
@@ -3529,6 +3544,66 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
                 .map_err(|error| error.to_string())?;
             Ok(())
         }
+    }
+
+    pub(super) fn set_mandate(
+        &self,
+        mandate: &bridget_transport::protocol::ProviderPermissions,
+        project: &bridget_transport::protocol::CommunicationProject,
+        posture: SpawnPosture,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let agent = &mandate.provider_session_id;
+        let instance = &mandate.provider_instance_id;
+        self.grant_agent(agent, instance, Path::new(&mandate.cwd), posture, false)?;
+        tx.execute(
+            "INSERT INTO native_operator_mandates(agent,instance,project,mandate)
+                    VALUES(?1,?2,?3,?4)",
+            params![
+                agent,
+                instance,
+                serde_json::to_string(project).map_err(|e| e.to_string())?,
+                serde_json::to_string(mandate).map_err(|e| e.to_string())?
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub(super) fn operator_mandate(
+        &self,
+        agent: &str,
+        instance: &str,
+    ) -> Result<
+        Option<(
+            bridget_transport::protocol::CommunicationProject,
+            bridget_transport::protocol::ProviderPermissions,
+        )>,
+        String,
+    > {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT m.project,m.mandate FROM native_operator_mandates m
+             JOIN native_delegation_grants g ON g.owner_instance=m.instance
+             WHERE m.agent=?1 AND m.instance=?2 AND g.cwd=json_extract(m.mandate,'$.cwd')
+             AND g.posture=CASE json_extract(m.mandate,'$.provider_policy.write')
+                 WHEN 1 THEN 'development' WHEN 0 THEN 'discovery' END",
+                params![agent, instance],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        row.map(|(project, mandate)| {
+            Ok((
+                serde_json::from_str(&project).map_err(|_| "operator_grant_invalid")?,
+                serde_json::from_str(&mandate).map_err(|_| "operator_grant_invalid")?,
+            ))
+        })
+        .transpose()
     }
 
     pub fn revoked_agent(&self, agent: &str) -> Result<bool, String> {

@@ -116,12 +116,12 @@ pub fn validate_permissions(fact: &ProviderPermissions, t3: bool) -> Result<(), 
     if fact.version != 1
         || fact.revision == 0
         || fact.revision > super::HUMAN_LINEAGE_MAX_SEQ
-        || fact.source
-            != if t3 {
-                "provider_turn"
-            } else {
-                "native_wrapper"
-            }
+        || (match (t3, fact.source.as_str(), fact.driver.as_str()) {
+            (false, "operator_grant", "operator") => false,
+            (_, _, "operator") => true,
+            (true, "provider_turn", _) | (false, "native_wrapper", _) => false,
+            _ => true,
+        })
         || [
             &fact.run_id,
             &fact.provider_session_id,
@@ -159,6 +159,19 @@ pub fn validate_permissions(fact: &ProviderPermissions, t3: bool) -> Result<(), 
         })
     };
     match fact.driver.as_str() {
+        "operator" => {
+            if fact.runtime_mode != "approval-required"
+                || fact.revision != 1
+                || policy
+                    != &serde_json::json!({"kind":"project","write":fact.interaction_mode=="default","network":false})
+                || fact.cwd == "/"
+                || std::path::Path::new(&fact.cwd)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(fail());
+            }
+        }
         "codex_app_server" => {
             if policy["kind"] != "codex"
                 || !keys(

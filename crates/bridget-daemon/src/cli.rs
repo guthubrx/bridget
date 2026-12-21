@@ -1203,7 +1203,7 @@ fn print_usage() {
            thread <OP>            Fils partagés : create | add-members | list | show | post | read | ack | history | close (thread --help)\n  \
            handoff <OP>           Dossier de passation : preview | send, objet JSON sur stdin (--json-stdin [--json])\n  \
            spawn <TYPE>           Lance un équipier géré (--persistent | --no-persistent) [--agent-id UUID] [--posture discovery|development]\n  \
-           delegate-grant <N>     Autorise la délégation dans une racine (--cwd CHEMIN --posture discovery|development) [--revoke]\n  \
+           delegate-grant <N>     Autorise la délégation dans une racine (--cwd CHEMIN --posture discovery|development) [--revoke | --operator]\n  \
            auto-delegate <OPTS>   Admission configurée native (auto-delegate --help)\n  \
            delegate <MISSION>     Choisit un profil, crée un agent et confie la mission (delegate --help)\n  \
            clients check         Vérifie les versions locales avant installation (--json)\n  \\
@@ -2697,6 +2697,7 @@ fn parse_delegate_grant(
         String,
         bridget_transport::protocol::SpawnPosture,
         bool,
+        bool,
     ),
     String,
 > {
@@ -2708,6 +2709,7 @@ fn parse_delegate_grant(
     let mut cwd = None;
     let mut posture = None;
     let mut revoke = false;
+    let mut operator = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -2721,7 +2723,8 @@ fn parse_delegate_grant(
                     },
                 );
             }
-            "--revoke" if !revoke => revoke = true,
+            "--revoke" if !revoke && !operator => revoke = true,
+            "--operator" if !operator && !revoke => operator = true,
             other => return Err(unknown_argument("delegate-grant", other)),
         }
         index += 1;
@@ -2735,6 +2738,7 @@ fn parse_delegate_grant(
         cwd,
         posture.ok_or("--posture est obligatoire")?,
         revoke,
+        operator,
     ))
 }
 
@@ -3142,7 +3146,8 @@ fn cmd_graphs(args: &[String]) {
 }
 
 fn cmd_delegate_grant(args: &[String]) {
-    let (target, cwd, posture, revoke) =
+    use bridget_transport::protocol::NativeDelegationRequest;
+    let (target, cwd, posture, revoke, operator) =
         parse_delegate_grant(args).unwrap_or_else(|error| exit_argument_error(&error));
     if !require_interactive_terminal("delegate-grant") {
         crate::cli_table::exit(1);
@@ -3153,11 +3158,28 @@ fn cmd_delegate_grant(args: &[String]) {
         resolve_thread_name(&target).unwrap_or_else(|error| exit_argument_error(&error))
     };
     let request = WrapperToDaemon::NativeDelegation {
-        request: bridget_transport::protocol::NativeDelegationRequest::Grant {
-            agent_id,
-            cwd,
-            posture,
-            revoke,
+        request: if operator {
+            if std::fs::canonicalize(&cwd).ok().as_deref() != Some(Path::new(&cwd))
+                || !Path::new(&cwd).is_dir()
+                || Path::new(&cwd).parent().is_none()
+            {
+                exit_argument_error(
+                    "Utilisez le chemin réel et complet du dossier du projet sur ce poste.",
+                );
+            }
+            NativeDelegationRequest::OperatorGrant {
+                agent_id,
+                cwd,
+                posture,
+                host: crate::wrapper::host_name(),
+            }
+        } else {
+            NativeDelegationRequest::Grant {
+                agent_id,
+                cwd,
+                posture,
+                revoke,
+            }
         },
     };
     match send_control_request(request) {

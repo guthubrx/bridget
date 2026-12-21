@@ -2033,6 +2033,14 @@ pub enum NativeDelegationRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quality_reason: Option<String>,
     },
+    /// Mandat de projet pour un client de commande, distinct du droit historique.
+    /// Une ancienne implémentation doit refuser cette trame entière.
+    OperatorGrant {
+        agent_id: String,
+        host: String,
+        cwd: String,
+        posture: SpawnPosture,
+    },
     /// Réservé au contrôle humain local ; jamais exposé comme outil d'agent.
     Grant {
         agent_id: String,

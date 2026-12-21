@@ -17829,34 +17829,7 @@ fn native_foreign_git_project_fixture(reported_host: &str) {
     let (writer, peer) = UnixStream::pair().unwrap();
     {
         let mut st = shared.lock().unwrap();
-        let machine = json!({"enabled":true,"worker_id":"worker-cartae","provisioning_revision":1,
-            "credential_fingerprint":"a".repeat(64),"mappings":{}});
-        let mut other_machine = machine.clone();
-        other_machine["worker_id"] = json!("worker-other");
-        st.registry = AgentRegistry::from_json(
-            &json!({"machines":{"cartae":machine,"other":other_machine}}).to_string(),
-            "/tmp/registry253.json",
-        )
-        .unwrap();
-        st.connections.insert(
-            "worker253".into(),
-            Arc::new(Mutex::new(BufWriter::new(writer))),
-        );
-        st.remote_workers.insert(
-            "cartae".into(),
-            super::super::RemoteWorkerConnection {
-                identity: result.worker.clone(),
-                conn_id: "worker253".into(),
-                epoch: "epoch253".into(),
-                capabilities: vec![WorkerCapability::OriginProofV1],
-                catalogues: HashMap::new(),
-                catalogue_refresh_id: "epoch253".into(),
-                catalogue_refresh_at: None,
-                last_contact: Instant::now(),
-                last_contact_at: unix_timestamp(),
-                contact: WorkerContactState::Connected,
-            },
-        );
+        install_origin_worker(&mut st, writer, result.worker.clone());
     }
     {
         let mut st = shared.lock().unwrap();
@@ -31434,6 +31407,475 @@ fn incident626_invalid_prompt_keeps_the_mission_and_explains_the_refusal() {
     assert_eq!(
         current_task_view(&st, &task, true).unwrap()["detail"]["provider_failure"]["cause"],
         "unobserved"
+    );
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
+fn mandate335_operator_requires_explicit_human_and_rechecks_project_and_revocation() {
+    use bridget_transport::protocol::{CommunicationProjectSource, PresenceMode};
+    let (shared, config, rx, _reader, mut auto, _root) = routing168_fixture(1);
+    let mut st = shared.lock().unwrap();
+    let repo = PathBuf::from(&auto.cwd);
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let cwd = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+    let host = st.host.clone();
+    negotiate_operator_control(&mut st);
+    let grant = |posture| NativeDelegationRequest::OperatorGrant {
+        agent_id: OWNER.into(),
+        cwd: cwd.clone(),
+        host: host.clone(),
+        posture,
+    };
+    let current = |shared: &Arc<Mutex<DaemonState>>| {
+        let st = shared.lock().unwrap();
+        parent_fact(&st, OWNER, "instance-1", None, None)
+    };
+    drop(st);
+    let ask = |conn: &str, request| {
+        let DaemonToWrapper::NativeDelegationResult { result } = handle(conn, request, &shared)
+        else {
+            panic!()
+        };
+        result
+    };
+    assert_ne!(
+        ask("human", grant(SpawnPosture::Discovery))["status"],
+        "granted"
+    );
+    {
+        let mut st = shared.lock().unwrap();
+        let p = st.presences.get_mut("instance-1").unwrap();
+        p.host = host.clone();
+        p.transport = "operator".into();
+        p.agent_type = "operator".into();
+        p.mode = Some(PresenceMode::Cli);
+        st.conn_hosts.insert("conn-1".into(), host.clone());
+        st.native_permission_facts.clear();
+    }
+    assert!(current(&shared).unwrap().is_none());
+    assert_ne!(
+        ask("human", grant(SpawnPosture::Discovery))["status"],
+        "granted"
+    );
+    let announced = announce_communication_project(
+        &shared,
+        "conn-1",
+        &cwd,
+        CommunicationProjectSource::Git,
+        &host,
+        None,
+    );
+    assert!(matches!(
+        announced,
+        DaemonToWrapper::ProjectContextResult {
+            project: Some(_),
+            ..
+        }
+    ));
+    assert_ne!(
+        ask("conn-1", grant(SpawnPosture::Development))["status"],
+        "granted"
+    );
+    let mut wrong = grant(SpawnPosture::Discovery);
+    if let NativeDelegationRequest::OperatorGrant { host, .. } = &mut wrong {
+        *host = "ailleurs".into();
+    }
+    assert_ne!(ask("human", wrong)["status"], "granted");
+    assert!(current(&shared).unwrap().is_none());
+    let before = ask("conn-1", NativeDelegationRequest::Catalogue);
+    assert_eq!(before["operator_grant"], "none");
+    let answer = ask("human", grant(SpawnPosture::Development));
+    assert_eq!(answer["status"], "granted", "{answer:?}");
+    let first = current(&shared).unwrap().unwrap();
+    assert_eq!(first.source, "operator_grant");
+    assert!(!crate::native_permissions::unrestricted_source_scope(
+        &first
+    ));
+    assert!(crate::lifecycle::source_root(&first, Path::new("/")).is_err());
+    let policy = |fact: &bridget_transport::protocol::ProviderPermissions, posture| {
+        let st = shared.lock().unwrap();
+        crate::native_permissions::child_policy(
+            fact,
+            st.registry.get("native-test").unwrap(),
+            &repo,
+            &st.source_env,
+            Some(posture),
+        )
+    };
+    let (edit, _) = policy(&first, SpawnPosture::Development).unwrap();
+    assert_eq!(edit["sandbox_policy"]["type"], "workspaceWrite");
+    assert_eq!(edit["sandbox_policy"]["networkAccess"], false);
+    assert_eq!(edit["sandbox_policy"]["writableRoots"], json!([]));
+    let rights = ask("conn-1", NativeDelegationRequest::Catalogue);
+    assert_eq!(rights["operator_grant"], "development");
+    assert_eq!(rights["cwd_root"], cwd);
+    auto.cwd = cwd.clone();
+    auto.task = "Examiner les fichiers du projet".into();
+    auto.request_id = "controle-335-autorise".into();
+    routing168_service(&shared, "http://127.0.0.1:1/v1/systemone");
+    let admit = || admit_auto_routing("conn-1", &auto, None, None, None, None, &shared);
+    assert!(
+        admit()
+            .unwrap_err()
+            .starts_with("workspace_base_unavailable:source_head:")
+    );
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .delegation_store
+            .tasks()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "test(mandat): Créer une base de vérification"
+            ])
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        validate_routing_source(&auto).unwrap_err(),
+        "expected_base_commit_required"
+    );
+    auto.expected_base_commit = Some(
+        String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .into(),
+    );
+    auto.request_id = "controle-335-versionne".into();
+    let admit = || admit_auto_routing("conn-1", &auto, None, None, None, None, &shared).unwrap();
+    let accepted = admit();
+    assert!(accepted["task_id"].is_string(), "{accepted:?}");
+    assert_eq!(admit()["task_id"], accepted["task_id"]);
+    let pending = {
+        let st = shared.lock().unwrap();
+        let mut tasks = st.delegation_store.tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        let task = tasks.pop().unwrap();
+        assert_eq!(task.permission_snapshot.as_ref().unwrap().parent, first);
+        operator_grant::recheck(&st, &task).unwrap();
+        assert!(rx.try_recv().is_err());
+        task
+    };
+    let mut other = auto.clone();
+    other.request_id = "controle-335-suivi".into();
+    let accepted2 = admit_auto_routing("conn-1", &other, None, None, None, None, &shared).unwrap();
+    let mut tracked = {
+        let mut st = shared.lock().unwrap();
+        let mut missing = pending.clone();
+        missing.permission_snapshot = None;
+        assert_eq!(
+            operator_grant::recheck(&st, &missing).unwrap_err(),
+            "permission_not_inherited"
+        );
+        let project = st.communication_projects.remove("conn-1").unwrap();
+        assert_eq!(
+            operator_grant::recheck(&st, &pending).unwrap_err(),
+            "operator_project_required"
+        );
+        st.communication_projects.insert("conn-1".into(), project);
+        operator_grant::recheck(&st, &pending).unwrap();
+        let mut recorded = st
+            .delegation_store
+            .get(accepted2["task_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_ne!(recorded.task_id, pending.task_id);
+        recorded.mission_issued_at = Some(unix_timestamp());
+        recorded.state = "mission_pending".into();
+        st.delegation_store.save(&recorded).unwrap();
+        st.store
+            .create_request(&recorded.mission, &recorded.owner, &recorded.child, 60)
+            .unwrap();
+        recorded
+    };
+    let lowered = ask("human", grant(SpawnPosture::Discovery));
+    assert_eq!(lowered["status"], "granted");
+    let second = current(&shared).unwrap().unwrap();
+    assert_ne!(first.run_id, second.run_id);
+    assert!(operator_grant::recheck(&shared.lock().unwrap(), &pending).is_err());
+    assert!(!continuation_parent_matches(Some(&first), Some(&second)));
+    {
+        let mut st = shared.lock().unwrap();
+        let now = unix_timestamp();
+        let mut unconfirmed = pending.clone();
+        unconfirmed.state = "mission_pending".into();
+        unconfirmed.mission_issued_at = Some(now);
+        let code = operator_grant::recheck(&st, &unconfirmed).unwrap_err();
+        operator_grant::prevent_delivery(&mut st, &mut unconfirmed, &code, now).unwrap();
+        assert_eq!(unconfirmed.state, "failed");
+        assert_eq!(
+            unconfirmed.error.as_deref(),
+            Some("permission_not_inherited")
+        );
+        assert!(
+            st.store
+                .get_request(&unconfirmed.mission)
+                .unwrap()
+                .is_none()
+        );
+        let code = operator_grant::recheck(&st, &tracked).unwrap_err();
+        operator_grant::prevent_delivery(&mut st, &mut tracked, &code, now).unwrap();
+        assert_eq!(tracked.state, "working");
+        let req = st.store.get_request(&tracked.mission).unwrap().unwrap();
+        assert_eq!(
+            tracked.mission_deadline_at,
+            Some(req.created_at + tracked.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS))
+        );
+        assert_eq!(req.state, "open");
+        assert!(rx.try_recv().is_err());
+    }
+    assert!(policy(&second, SpawnPosture::Development).is_err());
+    assert_eq!(
+        policy(&second, SpawnPosture::Discovery).unwrap().0["sandbox_policy"]["type"],
+        "readOnly"
+    );
+    let mut forged = second.clone();
+    forged.provider_policy["network"] = json!(true);
+    assert!(policy(&forged, SpawnPosture::Discovery).is_err());
+    assert!(bridget_transport::protocol::validate_permissions(&second, true).is_err());
+    {
+        let mut st = shared.lock().unwrap();
+        st.presences.get_mut("instance-1").unwrap().host = "ailleurs".into();
+        assert!(
+            parent_fact(&st, OWNER, "instance-1", None, None)
+                .ok()
+                .flatten()
+                .is_none()
+        );
+        st.presences.get_mut("instance-1").unwrap().host = host.clone();
+    }
+    let revoke = ask(
+        "human",
+        NativeDelegationRequest::Grant {
+            agent_id: OWNER.into(),
+            cwd: cwd.clone(),
+            posture: SpawnPosture::Discovery,
+            revoke: true,
+        },
+    );
+    assert_eq!(revoke["status"], "revoked");
+    assert_eq!(current(&shared).unwrap_err(), "delegation_grant_required");
+    assert_eq!(
+        ask("conn-1", NativeDelegationRequest::Catalogue)["operator_grant"],
+        "none"
+    );
+    let ordinary = ask(
+        "human",
+        NativeDelegationRequest::Grant {
+            agent_id: OWNER.into(),
+            cwd: cwd.clone(),
+            posture: SpawnPosture::Development,
+            revoke: false,
+        },
+    );
+    assert_eq!(ordinary["status"], "granted");
+    assert!(current(&shared).unwrap().is_none());
+    cleanup(&config);
+}
+
+fn install_origin_worker(
+    st: &mut DaemonState,
+    writer: UnixStream,
+    identity: bridget_transport::protocol::WorkerIdentity,
+) {
+    use bridget_transport::protocol::*;
+    let machine = json!({"enabled":true,"worker_id":"worker-cartae","provisioning_revision":1,
+            "credential_fingerprint":"a".repeat(64),"mappings":{}});
+    let mut other_machine = machine.clone();
+    other_machine["worker_id"] = json!("worker-other");
+    st.registry = AgentRegistry::from_json(
+        &json!({"machines":{"cartae":machine,"other":other_machine}}).to_string(),
+        "/tmp/registry253.json",
+    )
+    .unwrap();
+    st.connections.insert(
+        "worker253".into(),
+        Arc::new(Mutex::new(BufWriter::new(writer))),
+    );
+    st.remote_workers.insert(
+        "cartae".into(),
+        super::super::RemoteWorkerConnection {
+            identity,
+            conn_id: "worker253".into(),
+            epoch: "epoch253".into(),
+            capabilities: vec![WorkerCapability::OriginProofV1],
+            catalogues: HashMap::new(),
+            catalogue_refresh_id: "epoch253".into(),
+            catalogue_refresh_at: None,
+            last_contact: Instant::now(),
+            last_contact_at: unix_timestamp(),
+            contact: WorkerContactState::Connected,
+        },
+    );
+}
+fn negotiate_operator_control(st: &mut DaemonState) {
+    st.connection_roles
+        .insert("human".into(), ConnectionRole::Client);
+    st.client_negotiations.insert(
+        "human".into(),
+        NegotiatedClient {
+            version: CLIENT_CONTRACT_VERSION,
+            issuer_scope: crate::communication::issuer_scope("bridget-control-cli"),
+            capabilities: vec![ClientCapability::ControlStateV1],
+        },
+    );
+}
+
+#[test]
+fn mandate335_foreign_project_grant_does_not_override_a_concurrent_revocation() {
+    use bridget_transport::protocol::*;
+    use std::io::BufRead;
+    let (shared, config, _rx, _reader, _auto, _root) = routing168_fixture(1);
+    let (writer, peer) = UnixStream::pair().unwrap();
+    let host = "cartae";
+    let cwd = "/espace-sur-le-poste/projet";
+    {
+        let mut st = shared.lock().unwrap();
+        st.host = "central".into();
+        negotiate_operator_control(&mut st);
+        let p = st.presences.get_mut("instance-1").unwrap();
+        p.host = host.into();
+        p.transport = "operator".into();
+        p.agent_type = "operator".into();
+        p.mode = Some(PresenceMode::Cli);
+        st.conn_hosts.insert("conn-1".into(), host.into());
+        st.native_permission_facts.clear();
+        install_origin_worker(
+            &mut st,
+            writer,
+            WorkerIdentity {
+                machine_id: host.into(),
+                worker_id: "worker-cartae".into(),
+                provisioning_revision: 1,
+            },
+        );
+    }
+    let other = shared.clone();
+    let worker = std::thread::spawn(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let mut reader = std::io::BufReader::new(peer);
+        for i in 0..3 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let DaemonToWrapper::OriginProofRequest { request } =
+                serde_json::from_str(&line).unwrap()
+            else {
+                panic!()
+            };
+            assert!(
+                matches!(&request.request,OriginProofOperation::CommunicationProject{root,source:CommunicationProjectSource::Git,..} if root==cwd)
+            );
+            if i == 2 {
+                let revoked = handle(
+                    "human",
+                    NativeDelegationRequest::Grant {
+                        agent_id: OWNER.into(),
+                        cwd: cwd.into(),
+                        posture: SpawnPosture::Discovery,
+                        revoke: true,
+                    },
+                    &other,
+                );
+                assert!(
+                    matches!(revoked,DaemonToWrapper::NativeDelegationResult{result} if result["status"]=="revoked")
+                );
+            }
+            super::super::origin_proof::receive(
+                &mut other.lock().unwrap(),
+                "worker253",
+                OriginProofResponse {
+                    version: 1,
+                    correlation_id: request.correlation_id,
+                    connection_epoch: request.connection_epoch,
+                    worker: request.worker,
+                    response: OriginProofResult::CommunicationProject {
+                        project: Some(CommunicationProject {
+                            host: host.into(),
+                            root: format!("{cwd}/.git"),
+                        }),
+                    },
+                },
+            );
+        }
+    });
+    let announced = announce_communication_project(
+        &shared,
+        "conn-1",
+        cwd,
+        CommunicationProjectSource::Git,
+        host,
+        None,
+    );
+    assert!(
+        matches!(
+            announced,
+            DaemonToWrapper::ProjectContextResult {
+                project: Some(_),
+                ..
+            }
+        ),
+        "{announced:?}"
+    );
+    let grant = || {
+        let DaemonToWrapper::NativeDelegationResult { result } = handle(
+            "human",
+            NativeDelegationRequest::OperatorGrant {
+                agent_id: OWNER.into(),
+                cwd: cwd.into(),
+                host: host.into(),
+                posture: SpawnPosture::Discovery,
+            },
+            &shared,
+        ) else {
+            panic!()
+        };
+        result
+    };
+    let confirmed = grant();
+    assert_eq!(confirmed["status"], "granted", "{confirmed}");
+    let raced = grant();
+    worker.join().unwrap();
+    assert_eq!(raced["code"], "operator_grant_changed", "{raced}");
+    let st = shared.lock().unwrap();
+    assert!(st.delegation_store.revoked_agent(OWNER).unwrap());
+    assert!(
+        st.delegation_store
+            .operator_mandate(OWNER, "instance-1")
+            .unwrap()
+            .is_none()
     );
     drop(st);
     cleanup(&config);

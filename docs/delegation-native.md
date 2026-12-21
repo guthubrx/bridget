@@ -143,6 +143,15 @@ Legacy unproved discovery may require `bridget delegate-grant` from a human
 terminal. Attested inherited delegation does not require an additional grant.
 MCP never creates human grants, and revocation remains authoritative.
 
+A registered operator client needs an explicit project mandate on its own host.
+Verify its identity and the canonical repository path in a human terminal.
+Run `bridget delegate-grant "$CLIENT" --cwd "$REPO" --posture discovery --operator`
+for read access or use `development` for changes within the project. The catalogue
+reports `operator_grant`. Network access and unrestricted execution are excluded.
+Use `--revoke` in place of `--operator` to revoke. A replacement invalidates pending
+dispatches tied to the previous decision. Admitted requests keep their original receipts.
+After a disconnect, verify the grant and the receipt before taking another action.
+
 ## Fleet selection and accounts
 
 Five constraints are independent: engine, model, machine, connection and effort.

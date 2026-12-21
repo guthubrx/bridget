@@ -30,6 +30,8 @@ const FORMATS: &[&str] = &[
     "wrapper.delivery_spool.v1",
     "wrapper.reply_outbox.v1",
     "delegation.admission_authority.v1",
+    // Savoir relire le mandat ne suffit pas sans contrôler sa révocation avant remise.
+    "delegation.operator_grant.v1",
     "workspace.commit_view.resource_bound.v3",
     "worker.workload_tools.v1",
     "workspace.commit_view.notice.v2",
@@ -189,6 +191,7 @@ mod tests {
     fn spec241_return_requires_authority_resource_and_tool_contracts() {
         for format in [
             "delegation.admission_authority.v1",
+            "delegation.operator_grant.v1",
             "workspace.commit_view.resource_bound.v3",
             "worker.workload_tools.v1",
         ] {

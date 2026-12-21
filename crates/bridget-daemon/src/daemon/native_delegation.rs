@@ -1,6 +1,8 @@
 //! Effets de la saga native, sous les mêmes gardes que la flotte et les remises.
 #[path = "native_admission_guidance.rs"]
 mod admission_guidance;
+#[path = "operator_grant.rs"]
+mod operator_grant;
 #[path = "native_permission_change.rs"]
 mod permission_change;
 #[path = "native_quota_questions.rs"]
@@ -7608,6 +7610,19 @@ mod incident240_tests {
 }
 
 fn failure(code: &str) -> Value {
+    if matches!(
+        code,
+        "operator_binding_required" | "operator_project_required" | "operator_grant_changed"
+    ) {
+        let message = if code == "operator_grant_changed" {
+            "Relisez les droits du client. Une décision plus récente a remplacé cette demande pendant la vérification du dossier. Cette demande ne modifie aucun droit."
+        } else if code == "operator_binding_required" {
+            "Vérifiez sur le poste concerné que le client de commande est connecté avec sa propre identité. Une session de modèle ne peut recevoir ce mandat. Aucun changement de droit."
+        } else {
+            "Ouvrez le dépôt Git sur la machine du client et vérifiez sa liaison au projet avant de confirmer l’autorisation. Le dossier demandé n’a pas été vérifié pour ce client. Les autres projets restent inchangés."
+        };
+        return json!({"version":1,"status":"refused","code":code,"message":message,"detail":{"scope":"this_request","stage":"operator_grant"}});
+    }
     if code == "tier_confirmation_required" {
         return json!({"version":1,"status":"refused","code":code,
             "message":GEMINI_CLASS_S_REASON,"detail":{"scope":"this_request","stage":"catalogue_selection"}});
@@ -8695,7 +8710,17 @@ fn parent_fact(
             }));
         }
     }
+    if st
+        .presences
+        .get(instance)
+        .is_some_and(|p| p.transport == "operator")
+    {
+        return operator_grant::current(st, owner, instance);
+    }
     if let Some(fact) = attested {
+        if fact.source == "operator_grant" {
+            return Err("permission_attestation_unavailable".into());
+        }
         return Ok(Some(fact.clone()));
     }
     let mut facts = st
@@ -11623,6 +11648,16 @@ fn handle_with_fact_inner(
     check_imposed_model: bool,
 ) -> DaemonToWrapper {
     match request {
+        NativeDelegationRequest::OperatorGrant {
+            agent_id,
+            host,
+            cwd,
+            posture,
+        } => {
+            let result = operator_grant::grant(state, conn, &agent_id, &host, &cwd, posture)
+                .unwrap_or_else(|code| failure(&code));
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
         NativeDelegationRequest::DelegateGraph(graph_req) => {
             let result = super::native_graphs::handle_submit(
                 conn,
@@ -11872,6 +11907,32 @@ fn handle_with_fact_inner_core(
         };
     }
     if matches!(&request, NativeDelegationRequest::Catalogue) {
+        // Avant la première autorisation ou après un retrait, l'absence de
+        // mandat est un état consultable. Ne pas interroger les fournisseurs.
+        {
+            let st = state.lock().recover_poison();
+            if let Some((owner, instance)) = live_connection_identity(&st, conn)
+                && st
+                    .presences
+                    .get(&instance)
+                    .is_some_and(|p| p.transport == "operator")
+                && (match parent_fact(&st, &owner, &instance, None, None) {
+                    Ok(None) => true,
+                    Err(code) => code == "delegation_grant_required",
+                    _ => false,
+                })
+            {
+                let Ok(control) = st.delegation_store.delegation_halt() else {
+                    return DaemonToWrapper::NativeDelegationResult {
+                        result: failure("control_state_unavailable"),
+                    };
+                };
+                let mut result =
+                    catalogue_projection177(vec![], false, control.halted, None, None, None);
+                result["operator_grant"] = json!("none");
+                return DaemonToWrapper::NativeDelegationResult { result };
+            }
+        }
         match foreign_catalogue177(conn, fact.as_ref(), thread, state) {
             Ok(Some(result)) => return DaemonToWrapper::NativeDelegationResult { result },
             Err(code) => {
@@ -13209,6 +13270,7 @@ pub(super) fn recheck_remote_dispatch(
     task: &Task,
     proof: &Task,
 ) -> Result<(), String> {
+    operator_grant::recheck(st, task)?;
     let NativeDelegationRequest::Delegate { agent_type, .. } = &task.request else {
         return Err("invalid_record".into());
     };
@@ -14621,7 +14683,15 @@ fn catalogue_projection177(
     permission: Option<&ParentPermission>,
     verdict_cwd: Option<&Path>,
 ) -> Value {
-    json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8})
+    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
+    if let Some(operator) = fact.filter(|f| f.source == "operator_grant") {
+        result["operator_grant"] = json!(if operator.provider_policy["write"] == true {
+            "development"
+        } else {
+            "discovery"
+        });
+    }
+    result
 }
 
 // O(P+O), P entrées locales et O options déclarées. Aucun accès fournisseur,
@@ -15811,17 +15881,7 @@ fn handle_locked_with_remote_proof(
         revoke,
     } = request
     {
-        if st.connection_roles.get(conn) != Some(&ConnectionRole::Client)
-            || control_client_actor(st, conn).is_none()
-            || st.conn_names.contains_key(conn)
-            || !st.client_negotiations.get(conn).is_some_and(|client| {
-                client
-                    .capabilities
-                    .contains(&ClientCapability::ControlStateV1)
-            })
-        {
-            return Err("human_principal_required".into());
-        }
+        operator_grant::require_human(st, conn)?;
         let route = st.router.get_agent(&agent_id).ok_or("agent_unavailable")?;
         let (_, instance) =
             live_connection_identity(st, &route.connection_id).ok_or("agent_unavailable")?;
@@ -15833,6 +15893,7 @@ fn handle_locked_with_remote_proof(
         if !revoke && !path.is_dir() {
             return Err("cwd_unavailable".into());
         }
+        st.operator_grants_in_progress.remove(&agent_id);
         st.delegation_store
             .grant_agent(&agent_id, &instance, &path, posture, revoke)?;
         return Ok(
@@ -16406,6 +16467,7 @@ fn handle_locked_with_remote_proof(
             Err("workspace_repair_requires_coordinator".into())
         }
         NativeDelegationRequest::Grant { .. }
+        | NativeDelegationRequest::OperatorGrant { .. }
         | NativeDelegationRequest::Specialists { .. }
         | NativeDelegationRequest::DelegateGraph(_)
         | NativeDelegationRequest::GraphStatus { .. }
@@ -16425,6 +16487,7 @@ fn handle_locked_with_remote_proof(
 /// historique, le modèle, les droits et la tâche ne sont jamais réécrits.
 /// Sans option, le chemin historique n'effectue aucune nouvelle lecture.
 pub(super) fn recheck_task_model_option(st: &DaemonState, task: &Task) -> Result<(), String> {
+    operator_grant::recheck(st, task)?;
     if task.service_tier.is_none() {
         return Ok(());
     }
@@ -16473,6 +16536,7 @@ pub(super) fn native_launch_registry(
     task: &Task,
 ) -> Result<AgentRegistry, String> {
     task.admitted_parent()?;
+    operator_grant::recheck(st, task)?;
     if st.delegation_store.revoked_agent(&task.owner)?
         || st
             .delegation_store
@@ -20840,6 +20904,19 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             }
             if task.state == "mission_pending" {
                 use super::dispatch_diagnostics::{Stage, record_locked};
+                if let Err(code) = operator_grant::recheck(&st, &task) {
+                    if let Err(error) = operator_grant::prevent_delivery(
+                        &mut st,
+                        &mut task,
+                        &code,
+                        unix_timestamp(),
+                    ) {
+                        warn!(
+                            "suivi avant la remise d'une mission sans mandat indisponible: {error}"
+                        );
+                    }
+                    continue;
+                }
                 if task.mission_issued_at.is_none()
                     && let NativeDelegationRequest::Delegate { agent_type, .. } = &task.request
                     && let Some(child_instance) = task.child_instance.as_deref()

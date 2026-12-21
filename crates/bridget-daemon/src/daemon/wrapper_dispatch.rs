@@ -3760,20 +3760,28 @@ pub(super) fn on_native_permission_fact(
         return None;
     }
     let allowed = fact.as_ref().is_some_and(|fact| {
-        live_connection_identity(&st, conn_id).is_some_and(|(_, instance)| {
-            fact.provider_instance_id == instance
-                && st.presences.get(&instance).is_some_and(|p| {
-                    matches!(
-                        p.transport.as_str(),
-                        "codex_app_server" | "claude_stream_json" | "stdio" | "claude_pty" | "tmux"
-                    ) && st
-                        .registry
-                        .get(&p.agent_type)
-                        .is_ok_and(|definition| definition.protocol == fact.driver)
-                })
-        }) && request_id
-            .as_ref()
-            .is_none_or(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
+        // Un mandat humain se relit dans le service, jamais dans une
+        // déclaration de l'agent sur ses propres droits.
+        fact.source == "native_wrapper"
+            && live_connection_identity(&st, conn_id).is_some_and(|(_, instance)| {
+                fact.provider_instance_id == instance
+                    && st.presences.get(&instance).is_some_and(|p| {
+                        matches!(
+                            p.transport.as_str(),
+                            "codex_app_server"
+                                | "claude_stream_json"
+                                | "stdio"
+                                | "claude_pty"
+                                | "tmux"
+                        ) && st
+                            .registry
+                            .get(&p.agent_type)
+                            .is_ok_and(|definition| definition.protocol == fact.driver)
+                    })
+            })
+            && request_id.as_ref().is_none_or(|id| {
+                !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+            })
             && st
                 .native_permission_facts
                 .get(conn_id)
