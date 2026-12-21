@@ -1,0 +1,115 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { Store } from '../main/store.mjs'
+import { Workspace } from '../main/workspace.mjs'
+import { exclusive } from '../main/network.mjs'
+import { identify,assemble,definition,prepare,saveProfile,inspect } from '../scripts/install.mjs'
+import { stations } from './stations.mjs'
+import { startStation } from '../main/server.mjs'
+
+const tmp=t=>{
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'paquet-')))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  return dir
+}
+test('sauvegarde à l’arrêt, contrôle des pièces et relecture depuis un profil distinct',async t=>{
+  const root=tmp(t),dir=join(root,'origine'),copy=join(root,'retour')
+  mkdirSync(dir,{mode:0o700})
+  const s=new Store(join(dir,'desktop.db'))
+  const p=s.project(root)
+  const f=s.newThread(s.agent(p.id,{name:'Atelier',kind:'local'}).id)
+  const w=new Workspace(s,join(dir,'pieces'))
+  const item=await w.saveBytes(p,'controle.txt',Buffer.from('preuve'))
+  s.draft(f.id,0,{text:'conserver',files:[item]})
+  s.close()
+  const release=exclusive(dir)
+  try{assert.throws(()=>saveProfile(dir,copy),/déjà actif/)}finally{release()}
+  assert.equal(saveProfile(dir,copy).sauvegarde,copy)
+  assert.equal(lstatSync(copy).mode&0o077,0)
+  assert.throws(()=>saveProfile(dir,copy),/déjà utilisée/)
+  const check=new Store(join(copy,'desktop.db'))
+  try{
+    assert.equal(check.thread(f.id).draft.text,'conserver')
+    assert.equal(readFileSync(join(copy,'pieces',item.id),'utf8'),'preuve')
+  }finally{check.close()}
+  const other=join(root,'essai')
+  symlinkSync(join(dir,'desktop.db'),join(dir,'pieces','raccourci'))
+  assert.throws(()=>saveProfile(dir,other),/lien symbolique/)
+  assert.equal(existsSync(other),false)
+})
+test('préparer un poste sans fenêtre exige le bon certificat et préserve le service installé',async t=>{
+  const root=tmp(t),target=join(root,'version')
+  const [a,b]=await stations(t)
+  const trust=join(root,'public')
+  const service=join(root,'service.plist')
+  mkdirSync(trust,{mode:0o700})
+  const who=identify(b.dir,b.id)
+  copyFileSync(who.path,join(trust,b.id+'.pem'))
+  const config={...a.config,initial:b.id,portal:{origin:'https://test.example',port:9365,requireSSO:false}}
+  const release=assemble(target,process.execPath)
+  assert.equal(release.version,'1.1.0')
+  for(const name of ['test','.git','node_modules','desktop.db','pairs','poste.json'])
+    assert.equal(existsSync(join(target,'app',name)),false)
+  assert.ok(existsSync(join(target,'app/scripts/install.mjs')))
+  assert.throws(()=>prepare(a.dir,config,trust,service,target),/Identification/)
+  config.portal.requireSSO=true
+  assert.throws(()=>prepare(a.dir,config,trust,service,target),/certificat/)
+  config.peers[0].fingerprint=who.empreinte
+  delete config.portal
+  const outside=a.dir+'.retraits'
+  t.after(()=>rmSync(outside,{recursive:true,force:true}))
+  const result=prepare(a.dir,config,trust,service,target)
+  assert.equal(result.poste,a.id)
+  assert.equal(lstatSync(service).mode&0o077,0)
+  if(process.platform==='darwin')execFileSync('/usr/bin/plutil',['-lint',service])
+  assert.throws(()=>prepare(a.dir,config,trust,service,target),/déjà utilisée/)
+  assert.equal(lstatSync(outside).mode&0o777,0o700)
+  a.station=await startStation({dir:a.dir})
+  const status=await inspect(a.dir)
+  assert.equal(status.version,release.version)
+  assert.equal(status.ecoute,true)
+  assert.equal(status.occupe,false)
+  await b.open()
+  const id=randomUUID()
+  const p=a.store.project(a.dir),dest=b.store.project(b.dir)
+  const agent=a.store.agent(p.id,{kind:'local',name:'Mobilité'})
+  a.store.newThread(agent.id,'Avant la copie')
+  await a.close()
+  const before=join(root,'avant')
+  saveProfile(a.dir,before)
+  a.station=await startStation({dir:a.dir})
+  const plan={id,agent:agent.id,generation:0,station:b.id,destination:dest.id}
+  await a.call('prepareTransfer',plan)
+  await a.call('commitTransfer',plan)
+  assert.equal((await b.call('transferInfo',{agent:agent.id})).custody,'active')
+  await a.close()
+  const backup=join(root,'sauvegarde')
+  saveProfile(a.dir,backup)
+  assert.ok(existsSync(join(backup,'retraits',id)))
+  assert.ok(!existsSync(join(before,'retraits',id)))
+  // Une ancienne copie complète du profil ne contient pas la preuve du retrait.
+  // Le registre à côté du profil doit tout de même bloquer son démarrage.
+  const newer=join(root,'après')
+  renameSync(a.dir,newer)
+  renameSync(before,a.dir)
+  await assert.rejects(startStation({dir:a.dir}),/sauvegarde précède/)
+  assert.equal((await b.call('transferInfo',{agent:agent.id})).custody,'active')
+  rmSync(outside,{recursive:true})
+  await assert.rejects(startStation({dir:a.dir}),/registre/)
+  assert.throws(()=>saveProfile(a.dir,join(root,'autre')),/registre/)
+})
+test('les chemins du gestionnaire de services sont protégés sans interpréteur de commandes',()=>{
+  const entry='/Users/nom & test/Bridget Desktop/serveur.mjs'
+  const mac=definition('darwin','/usr/bin/node',entry,'/profil')
+  assert.match(mac,/nom &amp; test/)
+  assert.doesNotMatch(mac,/bin\/sh/)
+  const linux=definition('linux','/usr/bin/node',entry,'/100% $HOME')
+  assert.ok(linux.includes('"/100%% $$HOME"'))
+  assert.match(linux,/UMask=0077/)
+  assert.throws(()=>definition('linux','/bin/node','/tmp/app\nExecStart=autre','/tmp'),/Chemin/)
+})

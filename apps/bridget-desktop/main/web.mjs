@@ -1,0 +1,156 @@
+import { createServer } from 'node:http'
+import { randomBytes, randomUUID, createHash, randomInt } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { extname, join } from 'node:path'
+import guard from './vendor/http-guard-kit.cjs'
+import { line, requireThat, uuid } from './store.mjs'
+import { bytes, json, Problem, readRequest, replyFailure } from './network.mjs'
+
+const renderer=fileURLToPath(new URL('../renderer/',import.meta.url))
+const types={'.html':'text/html; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.js':'text/javascript; charset=utf-8',
+  '.css':'text/css; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml','.txt':'text/plain; charset=utf-8'}
+const sum=token=>createHash('sha256').update(token).digest('hex')
+const cookie='__Secure-BridgetBureau'
+const lifetime=30*24*60*60
+const scope='; Path=/bureau/; HttpOnly; Secure; SameSite=Strict'
+const denied=()=>new Problem(403,'Accès refusé. Ouvrez l’adresse privée et vérifiez le code sur le poste.')
+export class Devices {
+  constructor(store){
+    this.s=store
+    this.current=null
+    store.db.exec(`CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,hash TEXT NOT NULL UNIQUE,
+       principal TEXT NOT NULL,name TEXT NOT NULL,created INTEGER NOT NULL,expires INTEGER NOT NULL,last INTEGER NOT NULL)`)
+    store.run('DELETE FROM devices WHERE expires<=?',Date.now())
+  }
+  issue(){
+    const code=String(randomInt(1000000000)).padStart(9,'0')
+    const expires=Date.now()+5*60000
+    this.current={hash:sum(code),expires}
+    return {code,expires}
+  }
+  use(value,name,principal,time=Date.now()){
+    const code=String(value||'').replaceAll(' ','')
+    const current=this.current
+    if(!current||time>=current.expires||current.hash!==sum(code)||!principal)throw denied()
+    const label=line(name,64)
+    this.current=null
+    const token=randomBytes(32).toString('base64url')
+    this.s.run('INSERT INTO devices(id,hash,principal,name,created,expires,last) VALUES(?,?,?,?,?,?,?)',
+      randomUUID(),sum(token),sum(principal),label,time,time+lifetime*1000,time)
+    return token
+  }
+  lookup(headers,principal){
+    const value=(headers.cookie||'').split(';').map(x=>x.trim()).find(v=>v.startsWith(cookie+'='))?.slice(cookie.length+1)
+    if(!value||value.length!==43)return null
+    const now=Date.now()
+    const device=this.s.one('SELECT id,last FROM devices WHERE hash=? AND principal=? AND expires>?',sum(value),sum(principal),now)
+    if(device&&now-device.last>60000)this.s.run('UPDATE devices SET last=? WHERE id=?',now,device.id)
+    return device?.id
+  }
+  list(){return this.s.all('SELECT id,name,created,last,expires FROM devices WHERE expires>? ORDER BY last DESC',Date.now())}
+  revoke(id){
+    requireThat(uuid(id),'Appareil inconnu.')
+    this.s.run('DELETE FROM devices WHERE id=?',id)
+    this.onRevoke?.(id)
+  }
+}
+
+const policy="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
+const page=`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Accès au bureau Bridget</title>
+<style>html{font:16px/1.5 system-ui;color-scheme:light dark}body{display:grid;place-items:center;margin:0;min-height:100dvh;background:light-dark(#f5f6fb,#161722);color:light-dark(#25283b,#fafaff)}
+main{margin:18px;padding:clamp(20px,5vw,36px);max-width:350px;border:1px solid #878aa440;background:light-dark(white,#202230);border-radius:20px;box-shadow:0 12px 40px #1312320c}
+h1{font-size:23px;margin:0}p{font-size:15px;opacity:.82}label{display:block;font-size:14px;font-weight:550;margin-top:18px}
+input,button{box-sizing:border-box;width:100%;border:1px solid #8585a456;border-radius:10px;padding:12px 14px;font:inherit;margin-top:6px}button{background:#5546ce;color:white;cursor:pointer;margin-top:22px;font-weight:600;padding:5px 14px;min-height:36px}
+input[name=code]{font-variant-numeric:tabular-nums;letter-spacing:3px}input:focus{outline:2px solid #8678eb;outline-offset:1px}</style>
+</head><body><main><h1>Ouvrir mon bureau Bridget</h1><p>Dans Bridget Desktop, ouvrez Paramètres puis Appareils. Demandez un code pour cette adresse.</p>
+<form method="post" action="./pair"><label>Nom de cet appareil<input name="name" required maxlength="64" placeholder="Mon téléphone" autocomplete="off"></label>
+<label>Code à neuf chiffres<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="11" required></label><button type="submit">Autoriser cet appareil</button></form></main></body></html>`
+const send=(res,type,data,status=200)=>{
+  res.writeHead(status,{'Content-Type':type})
+  res.end(data)
+}
+export function createPortal({origin,devices,invoke,requireSSO=true}){
+  const url=new URL(origin)
+  requireThat(url.protocol==='https:'&&url.origin===origin,'Adresse sécurisée du bureau invalide.')
+  const limiter=new guard.LimiteurDebit(guard.creerCompteurDebitMemoire())
+  const limit=(nom,valeur,max)=>limiter.verifier([{nom,valeur,max,fenetreSecondes:60}])
+  async function handle(req,res){
+    for(const [key,value] of Object.entries(guard.enTetesSecuriteApi()))res.setHeader(key,value)
+    // Le navigateur doit pouvoir indiquer son origine sur les POST de formulaire.
+    // Ne jamais accepter une origine opaque ou communiquer l'adresse à un autre site.
+    res.setHeader('Referrer-Policy','same-origin')
+    res.setHeader('Cache-Control','private, no-store')
+    res.setHeader('Content-Security-Policy',policy)
+    res.setHeader('Cross-Origin-Resource-Policy','same-origin')
+    res.setHeader('Permissions-Policy','camera=(), microphone=(), geolocation=()')
+    const principal=requireSSO?req.headers['x-authenticated-sub']:'private-device'
+    if(!principal||typeof principal!=='string'||principal.length>512)throw denied()
+    const base='/bureau/'
+    if(!req.url.startsWith(base))throw new Problem(404,'Page introuvable.')
+    const path=req.url.slice(base.length)
+    const {method,headers}=req
+    const writing=method==='POST'
+    if(method!=='GET'&&!writing)throw new Problem(405,'Méthode refusée.')
+    if(writing){
+      if(headers.origin!==origin||headers['sec-fetch-site']&&headers['sec-fetch-site']!=='same-origin'||
+        !guard.ecritureAutorisee({methode:method,origine:headers.origin,secFetchSite:headers['sec-fetch-site']},[origin],{exigerOrigine:true}))throw denied()
+    }
+    if(!writing&&path==='deconnecte'){
+      const locked=page.slice(0,page.indexOf('<main>'))+
+        '<main class="lockedScreen"><h1>Accès expiré</h1><p>Le bureau a fermé cette session. Les données restent sur leurs postes.</p>'+
+        '<a href="./">Associer de nouveau ce navigateur</a></main></body></html>'
+      return send(res,types['.html'],locked)
+    }
+    const id=devices.lookup(headers,principal)
+    if(writing&&path==='pair'){
+      let token
+      try{
+        await limit('association',principal,8)
+        if(headers['content-type']?.split(';')[0]!=='application/x-www-form-urlencoded')throw new Problem(415,'Formulaire requis.')
+        const form=new URLSearchParams((await bytes(req,1024)).toString())
+        token=devices.use(form.get('code'),form.get('name'),principal)
+      }catch(error){
+        const status=error.status||error.statutHttp
+        if(![403,429].includes(status))throw error
+        const msg=status===429?'Trop de tentatives. Attendez une minute avant de demander un autre code.':
+          'Code incorrect, déjà utilisé ou expiré. Vérifiez le dernier code affiché pour cette adresse.'
+        return send(res,types['.html'],page.replace('<form ','<p role="alert"><strong>'+msg+'</strong></p><form '),status)
+      }
+      res.writeHead(303,{'Set-Cookie':cookie+'='+token+'; Max-Age='+lifetime+scope,Location:base})
+      return res.end()
+    }
+    if(!id){
+      if(!writing&&!path)return send(res,types['.html'],page)
+      throw new Problem(401,'Cet appareil doit être associé depuis les paramètres du bureau.')
+    }
+    if(writing){
+      if(path==='logout'){
+        devices.revoke(id)
+        res.writeHead(303,{'Set-Cookie':cookie+'=; Max-Age=0'+scope,Location:base})
+        return res.end()
+      }
+      await limit('appels',id,600)
+      let q
+      if(path==='api')q=await readRequest(req)
+      else if(path==='upload'){
+        if(headers['content-type']!=='application/octet-stream')throw new Problem(415,'Pièce attendue.')
+        const content=await bytes(req,12*1024*1024)
+        q={name:'upload',params:{id:headers['x-project'],name:decodeURIComponent(headers['x-filename']||''),data:content.toString('base64')},
+          station:headers['x-station']||''}
+      }else throw new Problem(404,'Opération inconnue.')
+      if(id!==devices.lookup(headers,principal))throw new Problem(401,'Cet appareil n’est plus associé.')
+      const value=await invoke(q,id)
+      if(id!==devices.lookup(headers,principal))throw new Problem(401,'Cet appareil n’est plus associé.')
+      return json(res,200,{ok:true,value})
+    }
+    const file=path||'index.html'
+    const type=types[extname(file)]
+    if(!type||! /^(?:vendor\/)?[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(file))throw new Problem(404,'Ressource introuvable.')
+    let data=await readFile(join(renderer,file)).catch(()=>null)
+    if(!data)throw new Problem(404,'Ressource introuvable.')
+    if(file==='index.html')data=data.toString().replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
+    send(res,type,data)
+  }
+  return createServer({requestTimeout:30000,headersTimeout:12000},(req,res)=>handle(req,res).catch(e=>replyFailure(res,e)))
+}

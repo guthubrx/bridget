@@ -1,0 +1,83 @@
+import { DatabaseSync } from 'node:sqlite'
+import { join } from 'node:path'
+import { chmodSync } from 'node:fs'
+import { requireThat } from './store.mjs'
+
+// Les opérations locales (ex. choix de dossier et de terminal) ne sont jamais
+// enregistrées sur l'écoute HTTP. Un pair n'offre aucun deuxième saut.
+const remote=new Set([
+  'tree','thread','list','findMessages','steps','stepDetail','receipt','inspect','context','piece',
+  'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
+  'newThread','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
+  'models','voices','transform','speak','upload','changes','view'
+])
+export function allowedRemote(name,params){
+  if(name==='intervene')return params?.operation==='guide'||params?.operation==='respond'&&params.args?.decision==='decline'
+  return remote.has(name)
+}
+export function checkRequest(q){
+  requireThat(q&&Object.getPrototypeOf(q)===Object.prototype&&typeof q.name==='string'&&q.params&&
+    Object.getPrototypeOf(q.params)===Object.prototype,'Demande incomplète.')
+}
+export async function handleRemote(service,q,device=''){
+  checkRequest(q)
+  requireThat(!q.station,'Le relais entre plusieurs postes est interdit.')
+  const {name,params}=q
+  requireThat(allowedRemote(name,params)&&Object.hasOwn(service.commands,name),
+    'Cette action requiert la fenêtre du poste propriétaire. Aucune commande n’a été transmise.')
+  const key='view:'+device
+  if(name==='view')return service.store.setPref(key,{thread:params.thread,project:params.project})
+  const result=await service.commands[name](params)
+  if(name==='tree')return {...result,view:service.store?.pref(key)||{},remote:true}
+  return result
+}
+
+// Le verrou SQLite est libéré par le système même en cas d'arrêt brutal.
+// Son fichier est distinct de la base métier pour ne pas bloquer ses lecteurs.
+export function exclusive(dir){
+  const path=join(dir,'service.lock')
+  const lease=new DatabaseSync(path)
+  try{
+    chmodSync(path,0o600)
+    lease.exec('BEGIN EXCLUSIVE')
+  }catch(e){
+    lease.close()
+    if(e.code==='ERR_SQLITE_ERROR'&&e.errcode===5)throw Error('Le bureau est déjà actif sur ce profil.')
+    throw e
+  }
+  return ()=>lease.close()
+}
+export class Problem extends Error {
+  constructor(status,message){super(message);this.status=status}
+}
+export async function bytes(req,max){
+  const data=[]
+  let total=0
+  if(Number(req.headers['content-length'])>max)throw new Problem(413,'Envoi trop volumineux.')
+  for await(const part of req){
+    total+=part.length
+    if(total>max)throw new Problem(413,'Envoi trop volumineux.')
+    data.push(part)
+  }
+  return Buffer.concat(data,total)
+}
+export async function readRequest(req,max=1024*1024){
+  if(req.headers['content-type']?.split(';')[0]!=='application/json')throw new Problem(415,'Utilisez le format de la commande.')
+  const body=await bytes(req,max)
+  try{return JSON.parse(body.toString('utf8'))}
+  catch{throw new Problem(400,'La demande n’est pas lisible.')}
+}
+export function json(res,status,body){
+  const text=JSON.stringify(body)
+  res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Length':Buffer.byteLength(text)})
+  res.end(text)
+}
+function errorText(error){
+  if(error.code==='ERR_SQLITE_ERROR'||error.syscall||error.name==='TypeError'||error.name==='SyntaxError')
+    return 'Lecture ou enregistrement impossible sur ce poste. Vérifiez son état et le reçu avant de poursuivre.'
+  return String(error.message||'La commande a échoué.').slice(0,2000)
+}
+export function replyFailure(res,error){
+  if(res.headersSent){res.end();return}
+  json(res,error.status||error.statutHttp||400,{ok:false,error:errorText(error)})
+}

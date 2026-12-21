@@ -1,0 +1,296 @@
+import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,webVisibility,dismiss,hideHint,
+  input,area,actForm,select,check,submit,options,note,waiting,errorHtml,fail,stamp,unique } from './ui.mjs'
+import { allowance,connections,engineName,provider } from './picker.mjs'
+import { accountName,displayMachine,subscriptionSummary } from './subscriptions.mjs'
+import { stopVoice } from './conversation.mjs'
+import { browser,current,stations,remote } from './client.mjs'
+import { fit } from './layout.mjs'
+
+const names={bridget:'Bridget',kairn:'Kairn',iris:'Iris'}
+const captions={bridget:'Agents, messages, abonnements et missions. La connexion présente le bureau sous sa propre identité.',
+  kairn:'Tâches, décisions, connaissances et livrables. Chaque partage de référence se règle dans le fil.',
+  iris:'État du dossier de travail et de sa livraison. La consultation ne publie rien.'}
+const categories=[{cle:'permission',libelle:'Décisions',description:'Un agent a besoin de votre accord.'},
+  {cle:'incident',libelle:'Incidents',description:'Une opération a échoué ou s’est interrompue.'},
+  {cle:'resultat',libelle:'Réponses',description:'Un résultat est disponible dans une conversation.'}]
+const footer=label=>'<div class="line end formEnd">'+submit(label)+'</div>'
+const head=(name,body)=>'<div class="prefBlock"><h3>'+esc(name)+'</h3>'+note(body)+'</div>'
+const section=(id,titre,groupe,icone,ordre,motsCles,render,visible)=>({id,titre,groupe,icone,ordre,motsCles,visible,
+  monter(host,ctx){
+    const stack=document.createElement('div')
+    stack.className='preferences stack'
+    host.append(stack)
+    Promise.resolve().then(()=>render(stack,ctx)).catch(e=>{if(stack.isConnected)stack.innerHTML=errorHtml(e)})
+  }})
+let pending=Promise.resolve()
+function write(patch){
+  const next=pending.then(async()=>{
+    s.prefs=await api.settings({prefs:{...s.prefs,...patch}})
+    await go('refresh')
+  })
+  pending=next.catch(()=>{})
+  return next
+}
+function switcher(host,label,help,checked,onChange){
+  const block=document.createElement('label')
+  block.className='switchRow'
+  block.innerHTML='<span>'+esc(label)+'<small>'+esc(help)+'</small></span><input type="checkbox" role="switch" aria-label="'+esc(label)+'" '+(checked?'checked':'')+'>'
+  const field=$('input',block)
+  field.onchange=async()=>{
+    field.disabled=true
+    try{await onChange(field.checked)}catch(e){field.checked=!field.checked;fail(e)}
+    finally{field.disabled=false}
+  }
+  host.append(block)
+}
+function clearOffline(){
+  s.online.clear()
+  const linked={directory:'bridget',subagent:'bridget',kairn:'kairn',iris:'iris'}
+  s.tabs=s.tabs.filter(t=>!linked[t.type]||enabled(linked[t.type]))
+  if(s.panel&&!s.tabs.includes(s.panel))go('closePanel').catch(fail)
+  if(enabled('bridget'))api.connect({id:s.p.id}).then(r=>s.online.set(s.p?.id,r.connected)).catch(e=>toast(e.message,true))
+}
+function general(host){
+  switcher(host,'Aide au survol','Afficher la source et l’effet des commandes lorsque la souris s’arrête dessus.',s.prefs.hints!==false,v=>write({hints:v}))
+  switcher(host,'Ouvrir les liens dans le navigateur habituel','Sinon les liens web s’ouvrent dans le volet droit isolé. La console Bridget gère elle-même sa connexion.',!!s.prefs.externalLinks,v=>write({externalLinks:v}))
+  host.insertAdjacentHTML('beforeend',head('Liaisons par défaut','Les projets qui ont leur propre réglage le conservent. Le modèle local reste disponible indépendamment des liaisons.'))
+  for(const [key,name] of Object.entries(names))switcher(host,name,captions[key],!!s.prefs[key],async v=>{
+    await write({[key]:v})
+    clearOffline()
+  })
+  host.append(window.GrammaireKit.creerBoutonAction(document,{libelle:'Rétablir les dimensions des volets',famille:'modifier',portee:'page',onAction:()=>go('resetLayout').then(()=>toast('Dimensions initiales rétablies.')).catch(fail)}))
+}
+async function project(host,ctx){
+  const p=s.p
+  if(!p)return
+  const forms=Object.entries(names).map(([key,label])=>'<div class="linkSetting"><div><strong>'+esc(label)+'</strong><small>'+esc(captions[key])+'</small></div>'+
+    '<select aria-label="'+esc(label)+' pour ce projet" name="'+key+'">'+options([
+      ['','Par défaut · '+(s.prefs[key]?'actif':'inactif')],['on','Activer'],['off','Désactiver']],p.settings[key]==null?'':p.settings[key]?'on':'off')+'</select></div>').join('')
+  host.innerHTML='<form class="stack">'+input('name','Nom du projet',p.name,'required maxlength="180"')+note(p.root)+
+    '<div class="linkRows">'+forms+'</div><div class="stack" id="kairnPrefs">'+
+    input('kairnProject','Projet Kairn',p.settings.kairnProject,'placeholder="Détecté dans le dossier du projet" maxlength="160"')+
+    input('kairnUrl','Adresse web de Kairn',p.settings.kairnUrl,'type="url" placeholder="Facultatif, sans identifiant ni mot de passe"')+
+    '</div>'+check('readOnly','Limiter les nouvelles missions à la lecture',p.settings.readOnly,'Cette restriction s’applique aux missions demandées depuis ce bureau. Elle ne modifie pas le terminal ni les sessions existantes.')+
+    footer('Enregistrer le projet')+'</form>'+
+    (api.archiveList?button('archiveList','History','Récupérer des conversations','Lire une archive locale et choisir les agents à reprendre. Aucune commande ne sera envoyée.','outlined',p.id):'')+
+    (enabled('bridget',p)?button('rights','ShieldCheck','Autorisations du bureau',
+      'Vérifier auprès de Bridget le droit de déléguer dans le dossier enregistré. Une modification nécessite une confirmation séparée.','outlined',p.id):'')
+  const form=$('form',host)
+  const more=()=>{$('#kairnPrefs',host).hidden=!(form.elements.kairn.value==='on'||!form.elements.kairn.value&&s.prefs.kairn)}
+  form.elements.kairn.onchange=more
+  more()
+  actForm(form,async v=>{
+    const settings={...s.p.settings,kairnProject:v.kairnProject,kairnUrl:v.kairnUrl,readOnly:!!v.readOnly}
+    for(const k of Object.keys(names)){
+      if(v[k])settings[k]=v[k]==='on'
+      else delete settings[k]
+    }
+    await api.editProject({id:p.id,name:v.name,settings})
+    await go('refresh')
+    ctx.rafraichirNavigation()
+    clearOffline()
+    toast('Projet enregistré. Les conversations sont conservées sur le Mac.')
+  })
+}
+
+function choiceField(name,label,automatic,current,loading){
+  const preserved=current?[[current,current]]:[]
+  return select(name,label,[['',automatic],...preserved],current)+'<div class="sources" aria-live="polite" aria-busy="true">'+waiting(loading)+'</div>'
+}
+
+async function refreshChoices(control,read,empty){
+  const info=$('.sources',control.closest('label').parentElement)
+  try{
+    const rows=await read()
+    if(!control.isConnected)return
+    const value=control.value
+    const choices=unique([value,...rows]).map(m=>[m,m+(rows.includes(m)?'':' · indisponible')])
+    control.innerHTML=options([['',control.options[0].text],...choices],value)
+    info.innerHTML=rows.length?'':note(empty)
+  }catch(error){
+    if(control.isConnected)info.innerHTML=errorHtml(error)
+  }finally{info.setAttribute('aria-busy','false')}
+}
+
+function generation(host){
+  const prefs=s.prefs
+  host.innerHTML='<form class="stack">'+head('Rédaction locale','Seules la question et la réponse finale sont fournies au modèle installé sur le Mac. La version courte reste distincte de l’original.')+
+    '<div class="models">'+choiceField('writer','Modèle de rédaction','Utiliser celui du fil local',prefs.writer,'Lecture des modèles locaux')+'</div>'+
+    check('autoTitle','Proposer automatiquement un titre au premier résultat',prefs.autoTitle,'Un titre saisi à la main ne sera pas remplacé.')+
+    check('autoSummary','Préparer une réponse courte à chaque résultat',prefs.autoSummary,'La génération utilise le Mac. Aucun son n’est joué automatiquement.')+
+    check('brief','Afficher la version courte en premier',prefs.brief,'La réponse complète reste dépliable dans le fil.')+
+    '<details class="instructions"><summary>Consignes de rédaction</summary><div class="stack">'+
+      area('summaryInstructions','Pour la réponse orale',prefs.summaryInstructions,'maxlength="800" placeholder="Phrases courtes, tutoiement, préserver les réserves…"')+
+      area('titleInstructions','Pour les titres',prefs.titleInstructions,'maxlength="800" placeholder="Six mots au maximum…"')+'</div></details>'+
+    '<div class="bar"><h3>Lecture sur le Mac</h3>'+icon('Volume2')+'</div><div class="voices">'+choiceField('voice','Voix française','Par défaut',prefs.voice,'Lecture des voix françaises')+'</div>'+
+    '<label class="speed">Débit <input type="range" min="100" max="240" step="5" name="speed" value="'+esc(prefs.speed||175)+'"><output></output></label>'+
+    footer('Appliquer au bureau')+'</form>'
+  const form=$('form',host)
+  const speed=()=>{$('output',form).textContent=form.elements.speed.value+' mots par minute'}
+  form.elements.speed.oninput=speed
+  speed()
+  refreshChoices(form.elements.writer,()=>api.models(),'Aucun modèle conversationnel dans Ollama.')
+  refreshChoices(form.elements.voice,()=>api.voices(),'Aucune voix française installée dans macOS.')
+  actForm(form,async v=>{
+    await write({...v,autoTitle:!!v.autoTitle,autoSummary:!!v.autoSummary,brief:!!v.brief,speed:Number(v.speed)})
+    toast('Réglages de rédaction et de lecture enregistrés.')
+  })
+}
+
+function notices(){
+  const source=window.NotificationsKit.creerSectionNotifications({
+    categories:()=>categories,
+    lirePreferences:()=>({relaisEmailGlobalActif:false,parCategorie:s.prefs.channels||{}}),
+    enregistrerPreferences:v=>write({channels:v.parCategorie}),
+    listerRecentes:()=>s.alerts.slice(0,12).map(a=>({titre:a.body,message:stamp(a.time),creeLe:new Date(a.time).toISOString(),nonLue:!a.seen})),
+    marquerToutesLues:async()=>{await api.alertsRead();await go('refresh')}
+  },{estAdmin:false,groupe:'Bureau',ordre:4,surNotification:toast})
+  return {...source,description:'Les décisions restent visibles dans les fils, y compris si leur notification est coupée.',
+    monter(host,ctx){
+      const switches=document.createElement('div'),target=document.createElement('div')
+      host.append(switches,target)
+      switcher(switches,'Bannières macOS','Quand le bureau est en arrière-plan, afficher une alerte sans le contenu du message.',s.prefs.desktopNotifications,v=>write({desktopNotifications:v}))
+      const mounted=source.monter(target,ctx)
+      const supported=()=>all('option[value=email_immediat], option[value=resume_quotidien]',target).forEach(n=>n.remove())
+      const observer=new MutationObserver(supported)
+      observer.observe(target,{subtree:true,childList:true})
+      supported()
+      return {detruire(){observer.disconnect();mounted.detruire()}}
+    }}
+}
+
+async function execution(host){
+  const p=s.p
+  host.innerHTML=select('scope','Appliquer aux nouvelles missions',[['all','Tous les projets'],...(p?[['project',p.name]]:[])],p?'project':'all')+
+    note('Un agent peut avoir ses propres valeurs dans sa fiche. Le choix au-dessus de la saisie ne s’applique qu’au prochain envoi.')+
+    '<div class="stack defaults"></div>'
+  async function draw(){
+    const scope=$('select',host).value
+    const global=scope==='all'
+    await go('defaultsEditor',{host:$('.defaults',host),options:(global?s.prefs.runtime:s.p?.settings.runtime)||{},
+      base:global?{}:s.prefs.runtime||{},project:p?{...s.p,settings:global?{bridget:enabled('bridget')}:s.p.settings}:null,
+      onChange:async runtime=>{
+        if(global)await write({runtime})
+        else{
+          await api.editProject({id:p.id,settings:{...s.p.settings,runtime}})
+          await go('refresh')
+        }
+        await draw()
+        toast('Choix par défaut enregistré.')
+      }})
+  }
+  $('select',host).onchange=()=>draw().catch(fail)
+  await draw()
+}
+async function accountView(host,machines=false,force=false){
+  if(!enabled('bridget')){
+    host.innerHTML=note('Activez la liaison Bridget dans les paramètres du projet pour lire les comptes et les machines disponibles.')+
+      button('settings','Plug','Liaisons du projet','Voir les liaisons et leur portée.','outlined','project')
+    return
+  }
+  host.innerHTML='<div class="bar">'+button('console','ExternalLink',machines?'Gérer les machines':'Gérer les comptes','Ouvrir la console locale de Bridget dans le navigateur habituel pour gérer les connexions.','outlined',machines?'machines':'accounts')+
+    '<button type="button" class="bt small refresh">'+icon('RefreshCw',15)+'Actualiser</button></div>'+
+    note(machines?'Machines et moteurs signalés à Bridget. La disponibilité est revérifiée au lancement.':
+      'Part restante par abonnement. Les relevés anciens sont indiqués. Avec le choix automatique, Bridget sélectionne le compte à l’admission de la mission.')+
+    '<div class="usageRows">'+waiting('Lecture des données de Bridget')+'</div>'
+  const list=$('.usageRows',host)
+  $('.refresh',host).onclick=()=>accountView(host,machines,true).catch(fail)
+  try{
+    const rows=await api.catalogue({id:s.p.id,force})
+    const accounts=subscriptionSummary(rows)
+    const groups=unique(rows.map(a=>a.machine)).sort()
+    if(!accounts.length){list.innerHTML=note('Aucun compte annoncé. Ouvrez la console pour vérifier les connexions.');return}
+    if(machines)list.innerHTML=groups.map(m=>{
+      const services=unique(rows.filter(r=>r.machine===m&&!r.disabled).map(r=>r.engine))
+      return '<div class="subscription"><h3 class="line">'+icon(m==='monordinateur'?'Laptop':'Server')+esc(m)+'</h3>'+
+        (services.length?'<div class="line wrap">'+services.map(id=>'<span class="line">'+provider(id)+esc(engineName(id))+'</span>').join('')+'</div>':note('Aucune connexion disponible.'))+'</div>'
+    }).join('')
+    else list.innerHTML=accounts.map(r=>'<div class="subscription"><div class="line">'+provider(r.engine)+
+      '<strong>'+esc(engineName(r.engine))+'</strong><span class="gap"></span>'+(r.connections.length===1?'<small>'+esc(displayMachine(r.machine))+'</small>':'')+'</div>'+
+      '<span>'+esc(accountName(r))+'</span>'+connections(r)+(r.disabled?note('Connexion indisponible.'):r.exhausted?note('Quota épuisé.'):r.fresh?'':note('Connexion à vérifier au lancement.'))+
+      allowance(r)+'</div>').join('')
+  }catch(e){list.innerHTML=errorHtml(e)}
+}
+async function devices(host){
+  const data=await api.devices()
+  const portals=data.stations.filter(row=>row.origin)
+  host.innerHTML=head('Associer un navigateur','Ouvrez l’adresse privée sur votre appareil. Le code est utilisable une seule fois pendant cinq minutes.')+
+    (data.incoming===false?note('Votre poste reste accessible ici. Les autres postes pourront le joindre dès que la connexion privée sera disponible.'):'')+
+    portals.map((r,i)=>'<div class="device block"><div class="line wrap"><strong>'+esc(r.label)+'</strong><span class="gap"></span>'+
+      '<button class="bt outlined" data-code="'+i+'">Afficher un code</button></div><p class="copyable">'+esc(r.origin)+'/bureau/</p><div class="pairCode" role="status"></div></div>').join('')+
+    '<div class="stack"><h3>Appareils associés</h3>'+(data.devices.length?data.devices.map((r,i)=>
+      '<div class="line wrap device"><span class="grow"><b>'+esc(r.name)+'</b><small>'+esc(r.stationLabel||current.label)+' · '+esc(stamp(r.last))+'</small></span>'+
+      '<button class="bt danger" data-revoke="'+i+'">Retirer</button></div>').join(''):note('Aucun navigateur associé.'))+'</div>'+
+    (data.unavailable?.length?note('Appareils non vérifiés sur '+data.unavailable.join(', ')+'.'):'')
+  for(const el of host.querySelectorAll('[data-code]'))el.onclick=async()=>{
+    el.disabled=true
+    const box=$('.pairCode',el.closest('.device'))
+    try{
+      const data=await api.deviceCode({station:portals[Number(el.dataset.code)].id})
+      box.innerHTML='<strong class="copyable">'+esc(data.code.match(/.{3}/g).join(' '))+'</strong>'+note('Expire à '+new Date(data.expires).toLocaleTimeString('fr-FR'))
+      setTimeout(()=>{if(box.dataset.expires===String(data.expires))box.replaceChildren()},Math.max(1,data.expires-Date.now()))
+      box.dataset.expires=String(data.expires)
+    }catch(error){box.innerHTML=errorHtml(error)}finally{el.disabled=false}
+  }
+  for(const el of host.querySelectorAll('[data-revoke]'))el.onclick=async()=>{
+    el.disabled=true
+    const row=data.devices[Number(el.dataset.revoke)]
+    try{await api.deviceRevoke({id:row.id,station:row.station});await devices(host)}
+    catch(error){fail(error);el.disabled=false}
+  }
+}
+function settings(id=''){
+  if(s.settingsOpen)return s.settings.selectionner(id||'general')
+  dismiss()
+  hideHint()
+  stopVoice()
+  const focus=document.activeElement
+  const p=()=>!!s.p
+  const appearance=window.ThemeKit.creerSectionApparence(theme,{groupe:'Bureau',ordre:2,description:'Choisir les thèmes clair et sombre et la présentation des icônes.'})
+  let sections=[
+    section('general','Général','Bureau','gear',1,['liens','dossiers','ouverture','survol','liaisons'],general),appearance,
+    ...(stations?[section('devices',browser?'Cet appareil':'Appareils','Bureau','key',5,
+      ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],browser?host=>{
+        host.innerHTML=note('Ce navigateur ouvre votre bureau par '+window.location.host+'.')+
+          note('Après déconnexion, il faudra un nouveau code depuis l’application. Vos fils et les brouillons enregistrés restent sur leurs postes.')+
+          '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form>'
+      }:devices)]:[]),
+    section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','titres','audio'],generation),
+    notices(),
+    section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
+    section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation'],execution),
+    section('accounts','Comptes et quotas','Bridget','key',20,['abonnements','limites','usage'],host=>accountView(host),p),
+    section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
+    section('about','À propos','Bridget','info',30,['version','données','stockage'],async host=>{
+      host.innerHTML='<h3>Bridget Desktop '+esc(await api.version())+'</h3>'+
+        note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')+
+        (enabled('bridget')&&!remote()?button('console','ExternalLink','Console Bridget','Ouvrir les activités et graphes dans la console web de Bridget.','outlined','activity'):'')
+    })
+  ]
+  if(remote()){
+    sections=sections.filter(x=>x===appearance||['accounts','machines','about','devices'].includes(x.id))
+    if(!sections.some(x=>x.id===id))id=appearance.id
+  }
+  s.settings?.detruire()
+  s.settings=window.SettingsKit.creerModaleParametres({
+    hote:$('#desktop'),titre:'Paramètres',sections,sectionInitiale:remote()?appearance.id:'general',raccourciClavier:false,afficherRecherche:true,
+    surOuverture(){
+      s.settingsOpen=true
+      $('#app').inert=true
+      webVisibility()
+    },
+    surFermeture(){
+      s.settingsOpen=false
+      $('#app').inert=false
+      hideHint()
+      dismiss()
+      go('reload').catch(fail)
+      if(focus?.isConnected)focus.focus({preventScroll:true})
+      fit()
+    }
+  })
+  s.settings.ouvrir(id||'general')
+}
+export function startSettings(){
+  register({settings,console:tab=>api.console({id:s.p.id,tab})})
+}

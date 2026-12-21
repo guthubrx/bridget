@@ -1,0 +1,47 @@
+import { DatabaseSync } from 'node:sqlite'
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { mkdirSync, writeFileSync } from 'node:fs'
+
+export const prefix='orchestration_v2_projection_'
+export function archiveSample(dir){
+  const source=join(dir,'statev2.sqlite')
+  const db=new DatabaseSync(source)
+  db.exec(`CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY,workspace_root TEXT,deleted_at TEXT);
+    INSERT INTO projection_projects VALUES('one','/atelier',NULL),('two','/plans',NULL);
+    CREATE TABLE `+prefix+`threads(thread_id TEXT PRIMARY KEY,project_id TEXT,title TEXT,archived_at TEXT,deleted_at TEXT,
+      created_at TEXT,updated_at TEXT,payload_json TEXT,fork_run_ids_json TEXT);
+    CREATE TABLE `+prefix+`runs(run_id TEXT PRIMARY KEY,thread_id TEXT,ordinal INTEGER,provider TEXT,status TEXT,
+      requested_at TEXT,completed_at TEXT,payload_json TEXT);
+    CREATE TABLE `+prefix+`turn_items(turn_item_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT,ordinal INTEGER,type TEXT,status TEXT,
+      updated_at TEXT,payload_json TEXT,inline_work_output INTEGER)`)
+  const ids={},stamp=n=>new Date(1600000000000+n*1000).toISOString()
+  function thread(id,p={},runs=null,archived=null){
+    ids[id]=randomUUID()
+    db.prepare('INSERT INTO '+prefix+'threads VALUES(?,?,?,?,?,?,?,?,?)').run(id,id==='a'?'one':'two','Pilote',archived,null,
+      stamp(0),stamp(200),JSON.stringify({group:{name:'Études / Plans'},...p}),JSON.stringify(runs))
+  }
+  function turn(thread,n,items,status='completed'){
+    const run=thread+n
+    db.prepare('INSERT INTO '+prefix+'runs VALUES(?,?,?,?,?,?,?,?)').run(run,thread,n,'moteur',status,stamp(n*10),stamp(n*10+9),JSON.stringify({startedAt:stamp(n*10)}))
+    items.forEach((v,i)=>{
+      const p={id:run+'-'+i,threadId:thread,runId:run,startedAt:stamp(n*10+i),status:'completed',...v}
+      db.prepare('INSERT INTO '+prefix+'turn_items VALUES(?,?,?,?,?,?,?,?,?)').run(p.id,thread,run,i,p.type,p.status,p.startedAt,JSON.stringify(p),0)
+    })
+  }
+  const user={type:'user_message',createdBy:'user',creationSource:'web',text:'Question initiale'}
+  const final={type:'assistant_message',text:'Réponse complète',phase:'final_answer'}
+  thread('a')
+  thread('b',{forkedFrom:{type:'run',threadId:'a',runId:'a1'}},['a1'])
+  thread('c',{forkedFrom:{type:'run',threadId:'a',runId:'a1'}},null,stamp(400))
+  thread('d',{lineage:{relationshipToParent:'subagent'}})
+  const file={id:randomUUID(),name:'Plan.txt',sizeBytes:4,mimeType:'text/plain'}
+  const path=join(dir,'attachments',file.id+'.txt')
+  mkdirSync(join(dir,'attachments'))
+  writeFileSync(path,'PLAN')
+  turn('a',1,[{...user,attachments:[file]},{type:'reasoning',text:'hors périmètre'},
+    {...final,phase:'commentary',text:'Je compare les fichiers.'},{type:'command_execution',input:'lire',output:'A'.repeat(22000)+'xyz'},final])
+  turn('a',2,[{...user,text:'Après la séparation'}])
+  turn('b',3,[{...user,text:'Question suivante'},final])
+  return {source,db,ids,path,file,thread,turn,user,final}
+}

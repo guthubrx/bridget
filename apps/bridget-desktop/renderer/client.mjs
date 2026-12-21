@@ -1,0 +1,137 @@
+// Une seule interface. L'adresse réseau et les certificats des postes restent
+// dans le service. Un changement de poste ouvre une nouvelle vue sans rejouer.
+// L’identifiant HTML desktop est également exposé par le navigateur.
+const native=typeof window.desktop?.stations==='function'?window.desktop:null
+export const browser=!native
+if(browser)window.addEventListener('pageshow',event=>{if(event.persisted)window.location.reload()})
+export let stations=null
+export let current=null
+export const remote=()=>browser||!!current&&!current.local
+const key='bridget.poste'
+const generations=new Map(),threads=new Map(),jobs=new Map(),messages=new Map()
+const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','attachIncoming','intervene','decision'])
+function remember(name,data){
+  if(name==='tree')for(const a of data.agents)generations.set(a.id,a.generation||0)
+  if(name==='thread'||name==='newThread'){
+    threads.set(data.id,data.agent)
+    for(const job of data.jobs||[])jobs.set(job.key,data.agent)
+    for(const m of data.messages||[])messages.set(m.id,data.agent)
+  }
+  if(name==='list')for(const row of data.rows)threads.set(row.id,row.agent)
+  return data
+}
+function scoped(name,params){
+  if(!critical.has(name)||params.generation!=null)return params
+  const owner=name==='agent'?params.data?.id:name==='newThread'?params.agent:name==='transform'?messages.get(params.id):
+    name==='intervene'||name==='decision'?jobs.get(params.key):threads.get(params.thread||params.id)
+  return generations.has(owner)?{...params,generation:generations.get(owner)}:params
+}
+const localOnly=new Set(['stations','devices','deviceCode','deviceRevoke','ready','copy','version','closeReady','listen',
+  'pageBounds','page','external'])
+const forbidden=new Set(['project','archiveList','archiveImport','input','terminal','preview','folder','spawn','attach','diff','settings',
+  'editProject','group','ungroup','agent','types','console','deviceCode','deviceRevoke','devices','decision','confirm','link'])
+const safeURL=address=>{
+  const u=new URL(address)
+  if(!['https:','http:'].includes(u.protocol)||u.username||u.password)throw Error('Adresse web non autorisée.')
+  return u.href
+}
+const denied=()=>{throw Error('Cette action se confirme sur le poste qui détient le fil.')}
+async function post(path,body,headers){
+  const res=await fetch('./'+path,{method:'POST',credentials:'same-origin',redirect:'error',headers:{...headers,Accept:'application/json'},body,cache:'no-store'})
+    .catch(()=>{throw Error('Liaison interrompue. Vérifiez le reçu avant toute nouvelle demande.')})
+  if(res.status===401){
+    // Une navigation ferme aussi les lectures, délais et composants de la session.
+    // Ne pas retirer les nœuds pendant que ses autres réponses sont encore en vol.
+    document.body.inert=true
+    document.documentElement.style.visibility='hidden'
+    location.replace('./deconnecte')
+    throw Error('Cet appareil n’est plus autorisé.')
+  }
+  if(!res.headers.get('content-type')?.startsWith('application/json'))throw Error('Réponse incomplète du poste. Vérifiez le reçu avant de poursuivre.')
+  const result=await res.json()
+  if(!res.ok||!result.ok)throw Error(result.error||'Demande refusée par le poste.')
+  return result.value
+}
+const call=(name,params={},station='')=>native?
+  (station?native.remote(name,params,station):native[name](params)):
+  post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'})
+export async function initialize(){
+  stations=await call('stations')
+  if(stations){
+    const id=sessionStorage.getItem(key)||(browser?stations.initial:null)
+    current=stations.stations.find(r=>id?r.id===id:r.local)
+    if(!current)throw Error('Le poste sélectionné n’est plus associé. Sélectionnez un poste pour continuer.')
+  }
+  document.body.classList.toggle('browser',browser)
+  document.body.classList.toggle('remote',remote())
+}
+function upload({id}){
+  return new Promise((resolve,reject)=>{
+    const input=document.createElement('input')
+    input.type='file'
+    input.multiple=true
+    input.oncancel=()=>resolve([])
+    input.onchange=async()=>{
+      try{
+        const list=Array.from(input.files)
+        if(list.length>12||list.some(f=>f.size>12*1024*1024))throw Error('Choisissez au plus douze pièces de 12 Mio chacune.')
+        const files=[]
+        const station=current?.local?'':current?.id||''
+        for(const file of list){
+          if(browser)files.push(await post('upload',file,{'Content-Type':'application/octet-stream',
+            'X-Filename':encodeURIComponent(file.name),'X-Project':id,'X-Station':station}))
+          else{
+            const data=await new Promise((ok,fail)=>{
+              const reader=new FileReader()
+              reader.onload=()=>ok(reader.result.split(',')[1])
+              reader.onerror=()=>fail(Error('Impossible de lire la pièce.'))
+              reader.readAsDataURL(file)
+            })
+            files.push(await call('upload',{id,name:file.name,data},station))
+          }
+        }
+        resolve(files)
+      }catch(error){reject(error)}
+    }
+    input.click()
+  })
+}
+export function firstThread(){
+  const target=sessionStorage.getItem('bridget.ouvrir')
+  sessionStorage.removeItem('bridget.ouvrir')
+  return target
+}
+export function changeStation(id,thread){
+  if(!stations?.stations.some(row=>row.id===id))throw Error('Poste indisponible.')
+  sessionStorage.setItem(key,id)
+  if(thread)sessionStorage.setItem('bridget.ouvrir',thread)
+  location.reload()
+}
+let readOnly=false
+export function setReadOnly(value){
+  readOnly=Boolean(value)
+  document.body.classList.toggle('offline',readOnly)
+}
+const unavailable=async()=>{throw Error('Poste hors ligne. Aucune action transmise.')}
+const web={
+  copy:({text})=>navigator.clipboard.writeText(text),version:async()=>stations?.version,
+  external:async({url})=>window.open(safeURL(url),'_blank','noopener,noreferrer'),
+  ready:async()=>{},listen:()=>()=>{},pageBounds:async()=>{},
+  page:async({url})=>{if(url)await web.external({url})}
+}
+export const client=new Proxy({},{
+  get(_t,name){
+    if(typeof name!=='string'||name==='then')return undefined
+    if(browser&&Object.hasOwn(web,name))return web[name]
+    if(readOnly&&!localOnly.has(name)&&!['tree','thread','changes'].includes(name)){
+      return ['seen','view'].includes(name)?async()=>{}:unavailable
+    }
+    if(remote()){
+      if(name==='openFiles')return upload
+      if(name==='archiveList'||name==='archiveImport')return undefined
+      if(forbidden.has(name)&&!(native&&localOnly.has(name)))return denied
+    }
+    if(localOnly.has(name))return native?.[name]
+    return async(args={})=>remember(name,await call(name,scoped(name,args),current&&!current.local?current.id:''))
+  }
+})

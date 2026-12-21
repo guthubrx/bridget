@@ -1,0 +1,334 @@
+import { $,all,state as s,api,esc,icon,button,go,register,toast,formDialog,dialog,closeDialog,actForm,enabled,
+  note,row,waiting,errorHtml,empty,fail,stamp,statusNames,done,submit,fold,duration } from './ui.mjs'
+import { heading } from './integrations.mjs'
+import { effortName,engineName } from './picker.mjs'
+import { accountName } from './subscriptions.mjs'
+import { remote,current } from './client.mjs'
+
+const verdicts={decision:'Décision attendue',unknown:'Issue à vérifier',accepted:'Admis par Bridget',delivered:'Message remis',finished:'Fin confirmée',
+  working:'En cours',failed:'Interruption confirmée',cancelled:'Annulation confirmée',refused:'Demande refusée',paused:'Travail suspendu',emitted:'Envoi en cours',prepared:'Préparation'}
+const explain={
+  unknown:'Un délai a expiré ou la liaison a été interrompue. Vérifier ne crée aucune seconde demande.',
+  accepted:'Le service a enregistré la demande. Le travail peut ne pas avoir commencé.',
+  delivered:'Le destinataire a reçu le message. Une réponse reste attendue.',
+  working:'Les étapes apparaissent dans le détail repliable du message.',
+  decision:'Examinez la demande avant de répondre. Un accord est limité à la portée affichée.',
+  paused:'Le travail est conservé. Consulter la question de reprise avant de changer de compte ou de machine.'
+}
+const yes=v=>v===true?'Oui':v===false?'Non':'Non communiqué'
+const cmd=(act,label,id,symbol='Check')=>button(act,symbol,label,'Vérifier cette réponse avant de la transmettre à Bridget.','outlined small',id)
+const list=v=>Array.isArray(v)?v:[]
+let confirming=null
+async function nativeConfirmation(request,description){
+  if(confirming)throw Error('Une confirmation est déjà ouverte.')
+  const d=dialog(request.kind==='rights'?'Confirmer les droits du bureau':'Confirmer la réponse','<div class="stack"><div class="copyable verbatim">'+esc(description)+'</div><div class="prompt">'+
+    waiting('Vérification de la demande')+'</div></div>','wide',()=>{
+      if(confirming?.id&&!confirming.sent)api.confirm({id:confirming.id,key:'Escape'}).catch(fail)
+      confirming=null
+    })
+  const info=$('.prompt',d)
+  const prompt={d,info,request}
+  confirming=prompt
+  try{
+    const reply=await api.decision(request)
+    if(!d.isConnected)return api.confirm({id:reply.id,key:'Escape'})
+    prompt.id=reply.id
+    info.innerHTML='<div class="line wrap">'+icon('Keyboard')+'Appuyez sur <kbd>Entrée</kbd> pour confirmer ou <kbd>Échap</kbd> pour annuler.</div>'
+    d.tabIndex=-1
+    d.focus()
+    d.onkeydown=e=>{
+      if(!['Enter','Escape'].includes(e.key)||!e.isTrusted||e.repeat||prompt.sent)return
+      e.preventDefault()
+      e.stopPropagation()
+      prompt.sent=true
+      info.innerHTML=waiting('Vérification du reçu')
+      api.confirm({id:prompt.id,key:e.key}).catch(fail)
+    }
+  }catch(e){if(d.isConnected)info.innerHTML=errorHtml(e);else fail(e)}
+}
+function confirmed(e){
+  if(e.type!=='confirmed'||e.id!==confirming?.id)return
+  const prompt=confirming
+  prompt.sent=true
+  if(e.exitCode===125){
+    closeDialog()
+    return toast('Décision annulée avant envoi.')
+  }
+  const message=prompt.request.kind==='rights'?'Changement confirmé par Bridget. Aucune mission lancée.':'Réponse transmise. La fin du travail sera confirmée séparément.'
+  prompt.info.innerHTML=e.exitCode===0?note(message)+
+    button('finishConfirmation','Check','Fermer','Relire le reçu sans demander de nouvelle action.','primary'):
+    errorHtml('Remise non confirmée. Ouvrez le reçu dans Bridget avant toute autre action.')
+  if(prompt.request.key)api.inspect({key:prompt.request.key}).catch(fail)
+}
+function facts(h){
+  const f=h.facts||{}
+  return '<div class="decisionFacts">'+(h.explanation?'<h3>Explication de l’agent</h3><p>'+esc(h.explanation)+'</p>':'')+
+    (f.command?'<h3>Commande demandée</h3><pre>'+esc(f.command)+'</pre>':'')+
+    row('Dossier annoncé',f.cwd)+row('Chemins cités',list(f.paths_cited).join(', '))+
+    row('Exécution',yes(f.effects?.command))+row('Écriture',yes(f.effects?.file_write))+row('Réseau',yes(f.effects?.network))+
+    row('Portée',f.duration==='once'?'Une fois':'À vérifier')+
+    (!h.canAccept?note('Les effets, le dossier ou la portée ne sont pas assez détaillés pour autoriser depuis ce bureau.'):note('Vérifiez vous-même les chemins annoncés par l’agent.'))+'</div>'
+}
+function permissions(j){
+  return list(j.details.pending).map((r,i)=>{
+    const h=list(j.details.human).find(v=>v.request===r.request_id)
+    const buttons=[]
+    if(!remote()&&h?.canAccept&&h.options.includes('accept'))buttons.push(cmd('allow','Autoriser une fois',i))
+    if(h?!remote()&&h.options.includes('decline'):r.verdict==='parent')buttons.push(cmd('decline','Refuser',i,'X'))
+    return '<section class="askSection"><h3>'+esc(r.summary||'Demande de permission')+'</h3>'+
+      (r.deadline_at?note('Avant le '+stamp(r.deadline_at*1000)):'')+
+      (h?facts(h):note(j.details.attentionWarning||'Le reçu ne précise pas tous les effets. Consultez la demande complète dans la console avant tout accord.'))+
+      (remote()?note('Pour donner votre accord, ouvrez ce reçu dans l’application sur '+current.label+'.'):'')+
+      '<div class="line wrap">'+buttons.join('')+(remote()?'':button('console','ExternalLink','Console','Ouvrir les missions et les demandes dans la console Bridget.','small','activity'))+'</div></section>'
+  }).join('')
+}
+
+function questionForm(q,source){
+  const d=dialog('Question de Bridget','<form class="stack"><div class="promptFields">'+list(q.questions).map((field,i)=>
+    '<fieldset><legend>'+esc(field.header)+'</legend><p>'+esc(field.question)+'</p>'+
+    list(field.options).map((v,k)=>'<label class="answerOption"><input type="'+(field.multiSelect?'checkbox':'radio')+
+      '" name="selection'+i+'" value="'+k+'"><span>'+esc(v.label)+(v.description?'<small>'+esc(v.description)+'</small>':'')+'</span></label>').join('')+
+    (field.allowCustomAnswer===false?'':'<textarea class="textBox" name="text'+i+'" rows="3" maxlength="10000" aria-label="Réponse libre" placeholder="Réponse libre"></textarea>')+
+    '</fieldset>').join('')+'</div><div class="line end formEnd">'+button('dismissDialog','','Fermer','Fermer sans transmettre.','outlined')+submit('Vérifier la réponse')+'</div></form>','wide')
+  const form=$('form',d)
+  actForm(form,()=>{
+    const values=new FormData(form)
+    const lines=[]
+    const answers=Object.fromEntries(q.questions.map((field,i)=>{
+      const selected=values.getAll('selection'+i).map(k=>field.options[Number(k)])
+      const text=String(values.get('text'+i)||'').trim()
+      if(field.required!==false&&!text&&!selected.length)throw Error('Répondez à « '+field.header+' ».')
+      lines.push(field.question+'\n'+[...selected.map(e=>e.label),text].filter(Boolean).join('\n'))
+      return [field.id,{selected:selected.map(v=>v.value??v.label),text}]
+    }))
+    return nativeConfirmation({...source,id:q.request_id,kind:'answer',revision:q.revision,answers},lines.join('\n\n'))
+  })
+}
+async function questions(container,source){
+  try{
+    const requests=await api.questions(source)
+    if(!container.isConnected||!requests.length){container.replaceChildren();return}
+    const title=source.key?'Questions de l’agent':'Questions adressées à ce bureau'
+    if(remote()){
+      container.innerHTML='<h3>'+title+'</h3>'+note('Pour répondre à ces questions, ouvrez l’application sur '+current.label+'.')+
+        requests.flatMap(r=>list(r.questions)).map(q=>'<p>'+esc(q.question)+'</p>').join('')
+      return
+    }
+    container.innerHTML='<h3>'+title+'</h3>'+note(source.key?'Ces demandes viennent de la session de cet agent. Vérifiez le sujet avant de répondre.':'Vérifiez le sujet de la mission avant de choisir une reprise.')+
+      requests.map(q=>'<button type="button" class="hit question" '+(!q.can_respond?'disabled':'')+' data-tip="Voir le texte et les choix de la question en attente.">'+icon('MessageCircleQuestion')+
+        '<span class="grow"><strong>'+esc(q.questions?.[0]?.header||'Question')+'</strong><small>'+
+        esc(q.can_respond?q.questions?.[0]?.question:'Session absente ou demande expirée')+'</small></span></button>').join('')
+    all('.question',container).forEach((el,i)=>{el.onclick=()=>questionForm(requests[i],source)})
+  }catch(e){container.innerHTML=errorHtml(e)}
+}
+function quotaChange(kind){
+  if(!kind)return ''
+  return ({connection_relaxed:'Choix de compte élargi',machine_relaxed:'Choix de machine élargi',
+    provider_or_model_switched:'Fournisseur ou modèle remplacé'})[kind]||'Changement signalé par Bridget'
+}
+function details(j){
+  const {details:d,payload:b}=j
+  const who=j.kind==='delegate'?'Sous-agent':b.name
+  const direct=j.kind==='message'&&j.phase==='finished'
+  const state=direct?'Réponse reçue':d.notWritten?'Non transmis':verdicts[j.phase]||statusNames[j.phase]
+  const explanation=direct?'Ce reçu confirme une réponse au message. Seul le reçu d’une mission atteste sa fin.':explain[j.phase]
+  return '<div class="receiptState"><span class="status '+esc(j.phase)+'">'+esc(state)+'</span>'+
+    (explanation?note(explanation):'')+(d.reason||d.error?errorHtml(d.reason||d.error):'')+'</div>'+
+    '<div class="summaryBox"><h3>Demande</h3><p class="verbatim">'+esc(b.question||'Pièce jointe')+'</p></div>'+
+    '<div>'+row('Destinataire',who)+row('Envoi',stamp(j.started))+row(direct?'Réception':'Fin observée',stamp(j.ended))+
+    (b.reference?row('Référence Kairn',b.reference.project_id+' / '+b.reference.item_id):'')+
+    row('Durée mesurée par Bridget',d.duration!=null?duration(d.duration*1000):'')+
+    row('Moteur',d.engine?engineName(d.engine):'')+row('Modèle',d.model)+row('Effort',effortName(d.effort))+row('Machine',d.machine)+
+    row('Abonnement demandé',j.kind==='local'||j.kind==='message'?'':b.options?.account?accountName({label:b.options.account}):'Automatique')+
+    row('Changement signalé',quotaChange(d.switched))+
+    row('Dossier',b.workspace==='worktree'?'Isolé avec Git':b.workspace==='shared'?'Partagé':'')+
+    row('Révision de départ',b.base?.slice(0,12))+row('Repli signalé',d.fallback?'Oui':'')+
+    row('Poursuite',d.available?'Possible selon Bridget':'')+'</div>'+
+    (d.quota?note(d.quota):'')+
+    (d.actionReceipt?.text?(d.actionReceipt.problem?errorHtml(d.actionReceipt.text):note(d.actionReceipt.text)):'')+
+    (j.result?button('result','MessageSquareText','Retrouver la réponse','Revenir au message reçu dans ce fil.','outlined',j.result):'')+
+    '<div class="line wrap">'+button('copyReceipt','Copy','Copier les références','Copier la clé de demande et les références confirmées pour un diagnostic.','small',j.key)+
+    (j.kind!=='local'&&!done(j)?button('inspect','RefreshCw','Vérifier','Relire le reçu sans nouvelle demande.','small outlined',j.key):'')+'</div>'+
+    (j.phase==='unknown'&&j.kind!=='delegate'?
+      note('Pour un autre travail, ouvrez un fil vide. Cette demande reste suivie ici.')+
+      button('new','SquarePen','Ouvrir un autre fil','Ouvrir un fil vide avec le même agent. Aucun message ne sera transmis.','small outlined',b.target):'')+
+    (!done(j)&&j.task?'<div class="line wrap">'+(j.child?button('guide','MessageCircle','Intervenir','Donner une précision au sous-agent chargé de cette mission.','small outlined',j.key):'')+
+    (remote()?'':button('cancelWork','Square','Arrêter','Demander un arrêt explicite puis attendre son reçu.','small danger',j.key))+'</div>':'')
+}
+async function receipts({host,t,p,f}){
+  const j=await api.receipt({key:t.id})
+  if(!j||j.thread!==f?.id||j.project!==p.id)throw Error('Ouvrez le fil auquel appartient ce reçu.')
+  host.innerHTML=heading('Reçu du travail','Actualiser les données enregistrées. Utilisez Vérifier pour interroger Bridget.')+
+    permissions(j)+'<div class="questionList"></div>'+details(j)
+  const permission=async el=>{
+    const r=j.details.pending[Number(el.dataset.id)]
+    const h=list(j.details.human).find(v=>v.request===r.request_id)
+    const choice=el.dataset.act==='allow'?'accept':'decline'
+    if(h){
+      const f=h.facts||{}
+      const effects=['Exécution · '+yes(f.effects?.command),'Écriture · '+yes(f.effects?.file_write),'Réseau · '+yes(f.effects?.network)]
+      return nativeConfirmation({key:j.key,kind:'permission',id:h.id,choice,shown:{request:h.request,facts:h.facts}},
+        (choice==='accept'?'Autoriser une seule fois':'Refuser')+'\n'+
+        [r.summary,f.command,f.cwd,...list(f.paths_cited),...effects].filter(Boolean).join('\n'))
+    }
+    if(choice!=='decline')throw Error('Preuves insuffisantes pour cette décision.')
+    formDialog('Refuser cette demande ?',note(r.summary),'Refuser',()=>go('intervene',{key:j.key,operation:'respond',args:{id:r.request_id,decision:'decline'}}))
+  }
+  for(const el of all('[data-act=allow],[data-act=decline]',host)){
+    el.onclick=event=>{event.stopPropagation();permission(el).catch(fail)}
+  }
+  if(j.kind!=='local'&&enabled('bridget',p)&&(j.child||j.payload.address)&&!done(j))await questions($('.questionList',host),{key:j.key})
+}
+
+function messageRow(entry,p,f){
+  const who=s.agents.find(a=>a.project===p.id&&a.address===entry.payload.from)
+  const name=who?.name||entry.payload.name||'Expéditeur non rattaché'
+  return '<details class="record"><summary>'+icon('Mail')+'<span>'+esc(name)+'</span><time>'+esc(stamp(entry.time))+'</time></summary>'+
+    '<p class="verbatim">'+esc(entry.payload.text)+'</p>'+
+    (f?button('attachIncoming','Link','Classer dans ce fil','Associer le message à la conversation ouverte. Ce classement ne confirme pas la fin d’une mission.','small outlined',entry.id):note('Ouvrez une conversation de ce projet pour y rattacher le message.'))+'</details>'
+}
+const grantLabels={read:'Lecture',edit:'Lecture et modification',revoke:'Droit de déléguer retiré'}
+async function showRights(id){
+  const p=s.p
+  if(p?.id!==id||!enabled('bridget',p))throw Error('Activez Bridget et vérifiez le projet.')
+  const d=dialog('Autorisations du bureau','<div class="stack scopeBody">'+waiting('Consultation des droits auprès de Bridget')+'</div>','wide')
+  const host=$('.scopeBody',d)
+  try{
+    const rights=await api.rights({id})
+    if(!d.isConnected||s.p?.id!==id)return
+    const scope=rights.root&&rights.root!==p.root?'Autre dossier':grantLabels[rights.mandate]||'Aucune délégation confirmée'
+    const latest=rights.record
+    host.innerHTML='<h3>'+esc(p.name)+'</h3>'+note(p.root)+
+      '<div>'+row('Périmètre actuel',scope)+(rights.root?row('Racine',rights.root):'')+
+      (rights.editors.length?row('Modification prise en charge',rights.editors.map(engineName).join(', ')):'')+
+      (latest?row('Dernier accord du bureau',grantLabels[latest.choice]+' · '+stamp(latest.time)):'')+'</div>'+
+      note(rights.mandate?'Le mandat concerne les missions confiées par ce bureau. Les agents du répertoire conservent leurs propres droits.':
+        'Pour confier de nouvelles missions à Bridget, choisissez les droits sur ce dépôt Git puis confirmez au clavier. Vous pouvez déjà écrire aux agents rattachés.')+
+      (rights.pending?errorHtml('Le dernier changement reste à vérifier. Consultez le reçu avant toute autre action.'):
+        '<div class="line wrap">'+button('setRights','BookOpen','Limiter à la lecture','Préparer un accord de lecture pour ce dossier.','outlined','read')+
+        (p.settings.readOnly?note('Le projet impose la lecture.'):button('setRights','FilePenLine','Autoriser les modifications','Préparer l’accord nécessaire pour déléguer une modification dans ce dossier. Une confirmation au clavier sera demandée.','outlined','edit'))+
+        button('setRights','ShieldOff','Retirer la délégation','Préparer le retrait du droit de déléguer de cette identité.','danger small','revoke')+'</div>')
+    for(const el of all('[data-act=setRights]',host))el.onclick=event=>{
+      event.stopPropagation()
+      const choice=el.dataset.id
+      const title=choice==='revoke'?'Retirer la délégation de cette identité':grantLabels[choice]
+      const warning=choice==='revoke'?'Le bureau ne pourra plus lancer de mission avec cette identité. Ce geste ne demande pas l’arrêt des travaux en cours.':
+        'Ce droit s’applique à ce dossier et à ses sous-dossiers. Il remplace l’accord précédent du bureau pour ce dépôt.'
+      if(p.id!==s.p?.id)return closeDialog()
+      nativeConfirmation({kind:'rights',project:p.id,choice},[title,p.root,warning,'Aucune mission ne sera envoyée.'].join('\n\n')).catch(fail)
+    }
+  }catch(error){if(d.isConnected)host.innerHTML=errorHtml(error)}
+}
+function contact(p,address){
+  return address&&s.agents.find(a=>a.project===p.id&&a.address===address)
+}
+async function openContact(p,entry,groupId){
+  if(p.id!==s.p?.id)throw Error('Le projet a changé. Rouvrez le répertoire.')
+  const linked=contact(p,entry.address)
+  if(linked)return go('agent',linked.id)
+  if(remote())throw Error('Rattachez d’abord cet agent sur '+current.label+'.')
+  const a=await api.agent({project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,external:entry.external,
+    groupId,lifetime:entry.persistent?'persistent':'temporary'}})
+  await go('refresh')
+  await go('agent',a.id)
+}
+async function directory({host,p,f}){
+  if(!enabled('bridget',p))throw Error('La liaison Bridget est coupée pour ce projet.')
+  const [roster,inbox]=await Promise.allSettled([api.directory({id:p.id,all:true}),api.inbox({id:p.id})])
+  host.innerHTML=heading('Répertoire Bridget','Bridget indique les agents annoncés et leur projet. Le rattachement ne donne aucun droit d’envoi supplémentaire.')+
+    (remote()?note('Les agents déjà rattachés s’ouvrent ici. Pour en ajouter, utilisez l’application sur '+current.label+'.'):
+    '<div class="line wrap">'+button('console','ExternalLink','Console Bridget','Ouvrir les missions et les graphes dans la console web locale.','small outlined','activity')+
+      (api.archiveList?button('archiveList','History','Récupérer des conversations','Choisir des agents et leurs échanges dans les archives du poste.','small outlined',p.id):'')+
+      button('newAgent','UserRoundPlus','Ajouter','Rattacher un agent ou préparer un nouveau profil dans ce projet.','small outlined',p.id)+'</div>'+
+    button('rights','ShieldCheck','Autorisations du bureau','Consulter le droit de déléguer pour ce dossier, le changer ou le retirer après confirmation.','small',p.id))+
+    '<div class="questionList"></div>'+
+    (inbox.value?.length?'<h3>Messages à classer</h3>'+note('Aucun fil d’origine n’a pu être confirmé.')+
+      inbox.value.map(m=>messageRow(m,p,f)).join(''):inbox.reason?errorHtml(inbox.reason):'')+
+    (roster.reason?errorHtml(roster.reason):!roster.value.length?empty('Aucun agent annoncé pour ce dossier'):
+      '<div class="line wrap"><select aria-label="Projets des agents" class="textBox projectsFilter"><option value="all">Tous les projets</option><option value="here">Ce projet</option></select></div>'+
+      '<input type="search" class="textBox" aria-label="Filtrer les agents" placeholder="Nom, projet, moteur ou machine"><div class="roster"></div>')
+  const field=$('input',host)
+  if(field){
+    const show=()=>{
+      const here=$('.projectsFilter',host).value==='here'
+      const rows=roster.value
+      const filter=fold(field.value)
+      $('.roster',host).innerHTML=rows.map((entry,i)=>{
+        if(here&&entry.external||!fold([entry.name,entry.type,entry.host,entry.model,entry.root].join(' ')).includes(filter))return ''
+        const linked=contact(p,entry.address)
+        const readOnly=remote()&&!linked
+        const hint=(linked?'Ouvrir la conversation de cet agent.':readOnly?'Pour écrire à cet agent, rattachez-le dans l’application sur '+current.label+'.':'Ajouter ce profil à gauche en gardant la session existante. Aucun nouveau lancement.')+
+          ' Projet déclaré par Bridget sur '+entry.projectHost+' · '+entry.root
+        const tag=readOnly?'div class="hit"':'button class="hit connectProfile" data-index="'+i+'"'
+        return '<'+tag+' data-tip="'+esc(hint)+'">'+icon(linked?'MessagesSquare':readOnly?'UserRound':'UserRoundPlus')+
+          '<span class="grow"><strong>'+esc(entry.name)+'</strong><small>'+esc([entry.external?entry.root.replace(/\/\.git$/,'').split('/').pop():'Ce projet',entry.host,engineName(entry.type)].filter(Boolean).join(' · '))+'</small></span>'+(readOnly?'</div>':'</button>')
+      }).join('')||empty('Aucune correspondance')
+      for(const b of all('.connectProfile',host))b.onclick=async()=>{
+        b.disabled=true
+        const entry=rows[Number(b.dataset.index)]
+        try{
+          await openContact(p,entry)
+        }catch(e){fail(e)}finally{b.disabled=false}
+      }
+    }
+    field.oninput=show
+    $('.projectsFilter',host).onchange=show
+    show()
+  }
+  await questions($('.questionList',host),{project:p.id})
+}
+async function subagent({host,p,t}){
+  const found=(await api.subagents({id:p.id})).find(v=>v.id===t.id)
+  if(!host.isConnected)return
+  const parent=s.agents.find(a=>a.id===found?.agent&&a.project===p.id)
+  host.innerHTML=heading(t.label,'Relire les missions actives et le répertoire de ce projet dans Bridget.')
+  if(!parent){host.innerHTML+=note('Cette mission n’apparaît plus dans les travaux récents de ce projet. Son résultat reste à vérifier auprès du pilote.');return}
+  host.innerHTML+='<div>'+row('Confiée par',found.by||parent.name)+(found.by?row('Dans le fil de',parent.name):'')+row('État',verdicts[found.phase])+row('Machine',found.machine)+row('Modèle',found.model)+
+    (Number.isFinite(found.age)?row('Depuis',duration(found.age*1000)):'')+'</div>'+
+    note('L’agent qui a délégué reçoit le résultat et les décisions de cette mission. Un message direct ouvre un fil séparé.')+
+    (found.address&&remote()&&!contact(p,found.address)?note('Pour écrire directement à ce sous-agent, rattachez-le sur '+current.label+'.'):
+      found.address?button('openChild','MessageSquareText','Écrire au sous-agent','Rattacher la session existante sans nouvel agent ni message automatique.','primary',found.id):'')+
+    button('agent','MessagesSquare','Ouvrir le fil de '+parent.name,'Retrouver votre dernier échange avec cet agent.','outlined',parent.id)+
+    button('console','ExternalLink','Missions dans la console','Consulter le détail dans la console Bridget du poste.','small','activity')
+}
+export function startReceipts(){
+  document.addEventListener('native',event=>confirmed(event.detail))
+  register({
+    rights:showRights,
+    'paint-receipts':receipts,'paint-directory':directory,'paint-subagent':subagent,
+    async openChild(id){
+      const p=s.p
+      const child=(await api.subagents({id:p.id})).find(row=>row.id===id)
+      const owner=s.agents.find(a=>a.id===child?.agent&&a.project===p.id)
+      if(!child?.address||!owner||p.id!==s.p?.id)throw Error('Actualisez la mission. Ce sous-agent n’est plus annoncé dans le projet.')
+      await openContact(p,child,owner.groupId)
+    },
+    async finishConfirmation(){closeDialog();await go('reload');if(s.panel?.type==='directory')await go('renderPanel')},
+    async copyReceipt(key){
+      const j=await api.receipt({key})
+      const refs=[['Demande',j.key],['Mission',j.task],['Message',j.remoteId],['Sous-agent',j.child],['Code',j.details.code]]
+      await api.copy({text:refs.filter(([,v])=>v).map(([label,v])=>label+' '+v).join('\n')})
+      toast('Références copiées.')
+    },
+    async result(id){
+      let el=$('[data-message="'+Number(id)+'"]')
+      while(!el&&s.f?.hasOlder){
+        await go('earlier')
+        el=$('[data-message="'+Number(id)+'"]')
+      }
+      if(!el)return toast('La réponse ne se trouve pas dans ce fil.',true)
+      if(s.wide)await go('wide')
+      el.scrollIntoView({block:'center'})
+      el.classList.add('located')
+      setTimeout(()=>el.classList.remove('located'),1800)
+    },
+    attachIncoming(message){
+      const f=s.f
+      formDialog('Classer le message dans « '+f.title+' » ?',note('Le texte sera visible dans ce fil. Ce classement ne changera aucun reçu de mission.'),'Classer',async()=>{
+        await api.attachIncoming({id:f.project,message,thread:f.id})
+        await go('reload')
+        await go('renderPanel')
+      })
+    }
+  })
+}
