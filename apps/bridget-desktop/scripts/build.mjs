@@ -10,6 +10,7 @@ const sibling = resolve(root, '../../../77.modules-prives')
 const repo = resolve(process.env.BRIDGET_MODULES || (existsSync(sibling) ? sibling : join(homedir(),'Nextcloud/10.Scripts/77.modules-prives')))
 const vendor = join(root, 'renderer/vendor')
 mkdirSync(vendor, { recursive: true })
+copyFileSync(resolve(root, '../../assets/branding/bridget-logo.svg'),join(vendor,'bridget-logo.svg'))
 const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex')
 
 for (const [name, expected] of Object.entries(releases)) {

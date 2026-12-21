@@ -7,6 +7,7 @@ import guard from './vendor/http-guard-kit.cjs'
 import { line, requireThat, uuid } from './store.mjs'
 import { bytes, json, Problem, readRequest, replyFailure } from './network.mjs'
 import { esc } from '../renderer/escape.mjs'
+import { logoPath, mark } from '../renderer/mark.mjs'
 
 const renderer=fileURLToPath(new URL('../renderer/',import.meta.url))
 const types={'.html':'text/html; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.js':'text/javascript; charset=utf-8',
@@ -59,12 +60,13 @@ export class Devices {
 
 const policy="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
 const pairingPage=label=>`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Accès au bureau Bridget</title>
+<link rel="icon" type="image/svg+xml" href="${logoPath}">
 <style>html{font:16px/1.5 system-ui;color-scheme:light dark}body{display:grid;place-items:center;margin:0;min-height:100dvh;background:light-dark(#f5f6fb,#161722);color:light-dark(#25283b,#fafaff)}
 main{margin:18px;padding:clamp(20px,5vw,36px);max-width:350px;border:1px solid #878aa440;background:light-dark(white,#202230);border-radius:20px;box-shadow:0 12px 40px #1312320c}
-h1{font-size:23px;margin:0}p{font-size:15px;overflow-wrap:anywhere}p[role=alert]{color:light-dark(#a32331,#ffb6b6)}label{display:block;font-size:14px;font-weight:550;margin-top:18px}
+h1{display:flex;align-items:center;gap:6px;font-size:clamp(20px,5.1vw,23px);margin:0}h1 img{flex:none}p{font-size:15px;overflow-wrap:anywhere}p[role=alert]{color:light-dark(#a32331,#ffb6b6)}label{display:block;font-size:14px;font-weight:550;margin-top:18px}
 input,button{box-sizing:border-box;width:100%;border:1px solid #8585a456;border-radius:10px;padding:12px 14px;font:inherit;margin-top:6px}button{background:#5546ce;color:white;cursor:pointer;margin-top:22px;font-weight:600;padding:5px 14px;min-height:36px}
 input::placeholder{color:light-dark(#65677a,#c7c7d4);opacity:1}input[name=code]{font-variant-numeric:tabular-nums;letter-spacing:3px}input:focus{outline:2px solid #8678eb;outline-offset:1px}</style>
-</head><body><main><h1>Ouvrir mon bureau Bridget</h1><p>Sur le Mac, ouvrez <strong>Bridget Desktop</strong>, puis <strong>Paramètres › Appareils</strong>.</p>
+</head><body><main><h1>${mark}Ouvrir mon bureau Bridget</h1><p>Sur le Mac, ouvrez <strong>Bridget Desktop</strong>, puis <strong>Paramètres › Appareils</strong>.</p>
 <p>Sur la ligne <strong>${esc(label)}</strong>, cliquez sur <strong>Afficher un code</strong>. Saisissez ici les neuf chiffres dans les cinq minutes.</p>
 <form method="post" action="./pair"><label>Nom au choix pour cet appareil<input name="name" required maxlength="64" placeholder="Mon téléphone" autocomplete="off"></label>
 <label>Code à neuf chiffres<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="11" required></label><button type="submit">Autoriser cet appareil</button></form></main></body></html>`
@@ -126,6 +128,7 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true}){
     }
     if(!id){
       if(!writing&&!path)return send(res,types['.html'],page)
+      if(!writing&&path===logoPath)return send(res,types['.svg'],await readFile(join(renderer,logoPath)))
       throw new Problem(401,'Cet appareil doit être associé depuis les paramètres du bureau.')
     }
     if(writing){

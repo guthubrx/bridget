@@ -1,1 +1,2 @@
-export const mark='<svg width="29" height="29" viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="#584bd3"/><g stroke="white" fill="none" stroke-width="2.1" stroke-linecap="round"><path d="M5 22h22M9 10v12m14-12v12M5 17l4-5q7 12 14 0l4 5M16 18v4"/></g></svg>'
+export const logoPath='vendor/bridget-logo.svg'
+export const mark='<img src="'+logoPath+'" alt="" width="34" height="34">'

@@ -146,6 +146,11 @@ async function addGroup(name,parent){
 }
 async function localScenario(){
   await launch()
+  for(const area of ['.as-brand-logo','.emptyHome']){
+    const logo=page.locator(area+' img[src="vendor/bridget-logo.svg"]')
+    await logo.evaluate(el=>el.decode())
+    assert.ok(await logo.evaluate(el=>el.naturalWidth>0&&el.naturalWidth===el.naturalHeight))
+  }
   await shot('01-accueil')
   await choose(root)
   await click('project',undefined,'.emptyHome ')

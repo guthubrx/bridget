@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
 import { setTimeout as wait } from 'node:timers/promises'
-import { mkdtempSync, rmSync, realpathSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -49,6 +49,24 @@ test('la fenêtre fermée ne permet pas une seconde ouverture de la même base',
   assert.throws(()=>exclusive(dir),/déjà/)
   release()
   exclusive(dir)()
+})
+
+test('le logo officiel identifie le bureau avant et après association sans exposer les autres actifs',async t=>{
+  const {request,pair}=await portal(t)
+  const file='vendor/bridget-logo.svg'
+  const source=readFileSync(new URL('../../../assets/branding/bridget-logo.svg',import.meta.url),'utf8')
+  const check=async (headers={})=>{
+    const page=await request('',{},headers)
+    assert.ok((await page.text()).includes('rel="icon" type="image/svg+xml" href="'+file+'"'))
+    const logo=await request(file,{},headers)
+    assert.equal(logo.status,200)
+    assert.equal(logo.headers.get('content-type'),'image/svg+xml')
+    assert.equal(await logo.text(),source)
+  }
+  assert.equal((await request(file,{},{'X-Authenticated-Sub':''})).status,403)
+  assert.equal((await request('vendor/openai.svg')).status,401)
+  await check()
+  await check({cookie:(await pair()).cookie})
 })
 
 test('portail, accès aux ressources et aux données, code à usage unique et révocation immédiate',async t=>{

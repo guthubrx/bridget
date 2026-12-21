@@ -1,9 +1,8 @@
 // Construit un paquet privé local. Aucun exemplaire compilé n’entre dans Git.
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join,resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mark } from '../renderer/mark.mjs'
 
 const root=fileURLToPath(new URL('../',import.meta.url))
 const repo=resolve(root,'../..')
@@ -35,10 +34,11 @@ const app=join(resources,'app')
 const set=(key,value)=>run('/usr/bin/plutil',['-replace',key,'-string',value,info])
 function icon(){
   const folder=join(staging,'Bridget.iconset')
-  const svg=join(staging,'Bridget.svg')
+  const svg=join(repo,'assets/branding/bridget-logo.svg')
   mkdirSync(folder)
-  const id='xmlns="http://www.w3.org/2000/svg"'
-  writeFileSync(svg,mark.replace('<svg ','<svg '+id+' ').replace('0 0 32 32','-3 -3 38 38'))
+  if(!readFileSync(svg).equals(readFileSync(join(root,'renderer/vendor/bridget-logo.svg')))){
+    throw Error('Le logo du bureau diffère de la marque Bridget. Relancer npm run assets.')
+  }
   for(const n of [16,32,128,256,512])for(const scale of [1,2]){
     const size=String(n*scale),out='icon_'+n+'x'+n+(scale===2?'@2x':'')+'.png'
     run('rsvg-convert',['--width',size,'--height',size,'-o',join(folder,out),svg])

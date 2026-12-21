@@ -124,7 +124,7 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
 .emptyHome>.ava{width:45px;height:45px;font-size:16px;border-radius:13px}
 .emptyHome .line{justify-content:center}
 .emptyHome .bt{height:37px}
-.emptyHome>svg{width:54px;height:54px;margin-bottom:5px}
+.emptyHome>img{width:72px;height:72px}
 #appShell .as-sidebar .as-nav-stack{overflow-x:hidden}
 @media(max-width:1020px){#tools .tool span,#heading .hist{display:none}#tools .tool{width:31px}}
 @media(max-width:870px){#tools .split{display:none}#tools{gap:0}#appShell .as-topbar{padding-right:7px}#tools .ico{width:28px}}
