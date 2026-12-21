@@ -155,6 +155,10 @@ export function prepare(dir,config,trust,service,resources=dirname(app)){
   requireThat(stationId(id)&&config.label?.trim()&&Array.isArray(peers),'Vérifiez les identifiants du poste.')
   requireThat(!config.initial||[id,...peers.map(p=>p.id)].includes(config.initial),'Poste de départ inconnu.')
   validatePortal(config.portal)
+  requireThat(config.measurements===undefined||[id,...peers.map(p=>p.id)].includes(config.measurements),
+    'Le poste de mesure doit être ce poste ou un de ses voisins.')
+  requireThat(config.tools===undefined||config.tools===false||config.tools===true&&config.portal?.requireSSO===true,
+    'Les outils de gestion exigent le portail avec connexion centralisée.')
   const pairs=join(dir,'pairs')
   folder(pairs)
   const own=join(pairs,id+'.pem')
@@ -162,6 +166,7 @@ export function prepare(dir,config,trust,service,resources=dirname(app)){
   const install=[]
   for(const p of peers){
     requireThat(stationId(p.id)&&p.id!==id&&typeof p.control==='boolean'&&
+      (p.readLinks===undefined||p.readLinks===false||p.readLinks===true&&p.id===config.measurements)&&
       (p.receiveTransfers===undefined||typeof p.receiveTransfers==='boolean'),'Vérifiez le poste et son droit de contrôle.')
     const name=p.id+'.pem',source=join(trust,name),dest=join(pairs,name)
     const st=lstatSync(source)

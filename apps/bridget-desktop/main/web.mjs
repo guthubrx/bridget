@@ -7,6 +7,7 @@ import guard from './vendor/http-guard-kit.cjs'
 import { line, requireThat, uuid } from './store.mjs'
 import { bytes, json, Problem, readRequest, replyFailure, whileListening } from './network.mjs'
 import { esc } from '../renderer/escape.mjs'
+import { returnPath,toolPath } from '../renderer/routes.mjs'
 import { logoPath, mark } from '../renderer/mark.mjs'
 
 const renderer=fileURLToPath(new URL('../renderer/',import.meta.url))
@@ -74,11 +75,20 @@ const send=(res,type,data,status=200)=>{
   res.writeHead(status,{'Content-Type':type})
   res.end(data)
 }
-export function createPortal({origin,label,devices,invoke,requireSSO=true}){
+export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=false}){
   const url=new URL(origin)
   requireThat(url.protocol==='https:'&&url.origin===origin,'Adresse sécurisée du bureau invalide.')
   const station=label?.trim()||url.host
-  const page=pairingPage(station)
+  const shared=requireSSO&&tools===true
+  const redirect=shared?'<script src="./portal-entry.js"></script>':''
+  const page=pairingPage(station).replace('</head>',redirect+'</head>')
+  function access(query){
+    const p=new URLSearchParams(query)
+    const value=returnPath(p).split('?')[1]||''
+    const hidden=value?'<input type="hidden" name="favorite" value="'+esc(value)+'">':''
+    const help=shared?'<p><a href="'+esc(toolPath(p))+'">Accéder aux outils de gestion</a> sans associer ce navigateur aux conversations.</p>':''
+    return page.replace('<label>Nom',()=>hidden+'<label>Nom').replace('</main>',()=>help+'</main>')
+  }
   const limiter=new guard.LimiteurDebit(guard.creerCompteurDebitMemoire())
   const limit=(nom,valeur,max)=>limiter.verifier([{nom,valeur,max,fenetreSecondes:60}])
   async function handle(req,res){
@@ -87,15 +97,18 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true}){
     // Ne jamais accepter une origine opaque ou communiquer l'adresse à un autre site.
     res.setHeader('Referrer-Policy','same-origin')
     res.setHeader('Cache-Control','private, no-store')
-    res.setHeader('Content-Security-Policy',policy)
+    res.setHeader('Content-Security-Policy',shared?policy+'; frame-src '+origin+'/outils':policy)
     res.setHeader('Cross-Origin-Resource-Policy','same-origin')
     res.setHeader('Permissions-Policy','camera=(), microphone=(), geolocation=()')
     const principal=requireSSO?req.headers['x-authenticated-sub']:'private-device'
     if(!principal||typeof principal!=='string'||principal.length>512)throw denied()
     const base='/bureau/'
     if(!req.url.startsWith(base))throw new Problem(404,'Page introuvable.')
-    const path=req.url.slice(base.length)
-    const {method,headers}=req
+    const raw=req.url.slice(base.length)
+    const {headers}=req
+    const method=req.method==='HEAD'?'GET':req.method
+    const index=method==='GET'&&raw.startsWith('?')
+    const path=index?'':raw
     const writing=method==='POST'
     if(method!=='GET'&&!writing)throw new Problem(405,'Méthode refusée.')
     if(writing){
@@ -109,25 +122,27 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true}){
       return send(res,types['.html'],locked)
     }
     const id=devices.lookup(headers,principal)
+    if(shared&&!writing&&path==='portal-entry.js')return send(res,types['.js'],await readFile(join(renderer,path)))
     if(writing&&path==='pair'){
-      let token
+      let token,target=''
       try{
         await limit('association',principal,8)
         if(headers['content-type']?.split(';')[0]!=='application/x-www-form-urlencoded')throw new Problem(415,'Formulaire requis.')
         const form=new URLSearchParams((await bytes(req,1024)).toString())
+        target=form.get('favorite')||''
         token=devices.use(form.get('code'),form.get('name'),principal)
       }catch(error){
         const status=error.status||error.statutHttp
         if(![403,429].includes(status))throw error
         const msg=status===429?'Trop de tentatives. Attendez une minute avant de demander un autre code.':
           'Code refusé. Demandez un nouveau code sur la ligne '+esc(station)+' et utilisez-le une seule fois.'
-        return send(res,types['.html'],page.replace('<form ',()=>'<p role="alert"><strong>'+msg+'</strong></p><form '),status)
+        return send(res,types['.html'],access(target).replace('<form ',()=>'<p role="alert"><strong>'+msg+'</strong></p><form '),status)
       }
-      res.writeHead(303,{'Set-Cookie':cookie+'='+token+'; Max-Age='+lifetime+scope,Location:base})
+      res.writeHead(303,{'Set-Cookie':cookie+'='+token+'; Max-Age='+lifetime+scope,Location:returnPath(new URLSearchParams(target))})
       return res.end()
     }
     if(!id){
-      if(!writing&&!path)return send(res,types['.html'],page)
+      if(!writing&&!path)return send(res,types['.html'],access(raw))
       if(!writing&&path===logoPath)return send(res,types['.svg'],await readFile(join(renderer,logoPath)))
       throw new Problem(401,'Cet appareil doit être associé depuis les paramètres du bureau.')
     }
@@ -157,6 +172,7 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true}){
     let data=await readFile(join(renderer,file)).catch(()=>null)
     if(!data)throw new Problem(404,'Ressource introuvable.')
     if(file==='index.html')data=data.toString().replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
+      .replace("frame-src 'none'",shared?"frame-src "+origin+"/outils":"frame-src 'none'").replace('</head>',redirect+'</head>')
     send(res,type,data)
   }
   return createServer({requestTimeout:30000,headersTimeout:12000},whileListening((req,res)=>handle(req,res).catch(e=>replyFailure(res,e))))

@@ -271,6 +271,7 @@ try{
   await daemon.ready()
   await managedScenario(ids)
 } catch(e){
+  console.error('Échec du scénario',e)
   if(page&&!page.isClosed()){
     console.error((await page.locator('#toast').textContent()).slice(0,250))
     console.error('Éléments visibles',await page.locator('.problem:visible, .error:visible,#modal h2,.sk-modal h2').allTextContents())
@@ -452,6 +453,12 @@ async function managedScenario(ids){
 }
 
 async function permissionScenario(thread,calls){
+  await click('destination','attention')
+  await page.waitForSelector('.ovJob [data-act=jobSource]')
+  assert.match(await page.innerText('#overview'),/Mesure des pentes/)
+  await click('jobSource')
+  await page.waitForSelector('[data-act=allow]')
+  await click('closePanel')
   await page.locator('.sub [data-act=job]').filter({hasText:'Mesure des pentes'}).first().click()
   await page.waitForSelector('.receiptState .decision')
   assert.match(await page.innerText('.decisionFacts'),/mesures\.csv/)
@@ -643,12 +650,20 @@ async function workScenario(){
 
 async function settingsScenario(ids,calls){
   await settings('Comptes et quotas')
-  await page.getByText(/64\s*%/).first().waitFor()
+  await page.locator('.sk-modal .usageRows').getByText(/64\s*%/).first().waitFor()
   const shared=page.locator('.usageRows .subscription').filter({hasText:'Studio'})
   assert.equal(await shared.count(),1)
   assert.equal(await shared.locator('meter').count(),1)
   assert.match(await shared.innerText(),/Quota commun · 3 machines/)
   await shot('19-comptes')
+  await click('settingsOverview','accounts')
+  await page.waitForSelector('.ovAccount')
+  assert.equal(await page.locator('.sk-overlay:visible').count(),0)
+  const studio=page.locator('.ovAccount').filter({hasText:'Studio'})
+  assert.equal(await studio.count(),1)
+  assert.match(await studio.innerText(),/Quota commun · 3 machines/)
+  await shot('23-limites')
+  await click('returnToWork')
   await settings('Machines')
   await shot('20-machines')
   await settings('Exécution')

@@ -2,7 +2,8 @@ import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,
   area,actForm,submit,dialog,closeDialog,note,check,fail,clamp } from './ui.mjs'
 import { browser,remote,stations } from './client.mjs'
 import { fit } from './layout.mjs'
-import { engineName,effortName,provider,modelLabel } from './picker.mjs'
+import { displayMachine } from './subscriptions.mjs'
+import { engineName,effortName,provider,modelLabel,prepareQuota } from './picker.mjs'
 
 let editor=null
 export function clearEditor(){
@@ -22,8 +23,8 @@ function label(compact=false){
   if(a.kind==='contact')return a.id===f.agent?'Changer d’agent':a.name
   if(compact&&opts.model)
     return [modelLabel(opts.model),effortName(opts.effort)].filter(Boolean).join(' · ')
-  return [a.id===f.agent?'':a.name,opts.engine?engineName(opts.engine):'',opts.model,effortName(opts.effort),
-    opts.machine,opts.account?'Compte demandé':'',opts.access==='edit'?'Modification':'',!opts.engine&&!opts.model?'Automatique':''].filter(Boolean).join(' · ')
+  return [a.id===f.agent?'':a.name,opts.engine?engineName(opts.engine):'',opts.model&&modelLabel(opts.model),effortName(opts.effort),
+    opts.machine&&displayMachine(opts.machine),opts.access==='edit'?'Modification':'',!opts.engine&&!opts.model?'Automatique':''].filter(Boolean).join(' · ')
 }
 function route(){
   const a=target()
@@ -31,10 +32,11 @@ function route(){
   const help=a.kind==='local'?'Choisir le modèle installé ou passer la suite à un autre agent.':
     a.kind==='contact'?'Cet agent utilise sa session. Choisir un autre destinataire ou transmettre le contexte à un profil géré par Bridget.':
     'Choisir le moteur, le modèle, l’effort, la machine, l’abonnement et les autorisations du prochain envoi. Un choix automatique revient à Bridget.'
-  const full=label(),short=browser?label(true):full
+  const full=label(),short=label(true)
   const name=short===full?'<span>'+esc(full)+'</span>':'<span class="routeFull">'+esc(full)+'</span><span class="routeShort">'+esc(short)+'</span>'
-  return '<button class="bt route" type="button" aria-haspopup="true" data-act="picker" data-popup="true" data-tip="'+esc(help)+'" aria-label="Choisir le destinataire et le modèle">'+
-    provider(a.kind==='local'?'ollama':a.kind==='contact'?'contact':opts.engine,16)+name+icon('ChevronDown',13)+'</button>'
+  return '<button class="bt route" type="button" aria-haspopup="true" data-act="picker" data-popup="true" data-tip="'+esc(a.kind==='auto'?full+'\n'+help:help)+'" aria-label="Choisir le destinataire et le modèle">'+
+    provider(a.kind==='local'?'ollama':a.kind==='contact'?'contact':opts.engine,16)+name+
+    (a.kind==='auto'?'<span class="routeQuota" hidden></span>':'')+icon('ChevronDown',13)+'</button>'
 }
 function attachment(f){
   return '<div class="line chip">'+button('attachment','File',f.name,'Voir la copie locale jointe au prochain message.','small',f.id)+button('detach','X','','Retirer '+f.name+' du brouillon. Le fichier d’origine est conservé.','small',f.id)+'</div>'
@@ -56,6 +58,7 @@ export function controls(){
   if(!editor||editor.id!==s.f?.id)return
   const f=s.f
   $('.routebox').innerHTML=route()
+  prepareQuota()
   const delegate=$('#delegate')
   delegate.hidden=!enabled('bridget')
   $('.attachments').innerHTML=editor.files.map(attachment).join('')

@@ -1,0 +1,311 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { mkdtempSync,rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { Store } from '../main/store.mjs'
+import { readMeasures,fleetStatus,publicLimits } from '../main/overview.mjs'
+import { readAnchors } from '../main/anchors.mjs'
+
+const now=Date.UTC(2027,0,1)/1000+3600
+const owner=randomUUID(),child=randomUUID(),id=randomUUID(),request='q-test'
+const mission={id,owner,child,request}
+const forbidden='NE-PAS-TRANSMETTRE'
+function core(t){
+  const db=new DatabaseSync(':memory:')
+  t.after(()=>db.close())
+  db.exec(`
+   CREATE TABLE usage_samples(id INTEGER PRIMARY KEY,agent,observed_at,input_tokens,output_tokens,cache_creation_input_tokens,cache_read_input_tokens,source,provider_kind,model);
+   CREATE TABLE usage_attribution(agent_id PRIMARY KEY,task_id,project,machine,graph_id,step_id,roadmap_item,task_state);
+   CREATE TABLE native_delegations(task_id PRIMARY KEY,owner_instance,request_id,payload);
+   CREATE TABLE native_delegation_graphs(graph_id PRIMARY KEY,owner,owner_instance,request_id,payload);
+   CREATE TABLE native_delegation_graph_tasks(task_id PRIMARY KEY,graph_id,step_id);
+   CREATE TABLE auto_admission_receipts(task_id,owner,request_id,metadata);
+  `)
+  const payload={task_id:id,child,owner,owner_instance:'one',cwd:'/private/'+forbidden+'/atelier',state:'result_available',
+    created_at:now-120,completed_at:now-30,request:{model:'gpt-test',task:forbidden},result:forbidden,
+    remote_placement:{machine_id:'atelier'},definition:{args:[forbidden]},quota_waits:[{}],round:2}
+  db.prepare('INSERT INTO native_delegations VALUES(?,?,?,?)').run(id,'one',request,JSON.stringify(payload))
+  db.prepare('INSERT INTO auto_admission_receipts VALUES(?,?,?,?)').run(id,owner,request,JSON.stringify({
+    decision:{connection_id:'principal',machine_id:'atelier',engine:'codex',reason:forbidden},observations:[forbidden]}))
+  db.prepare('INSERT INTO usage_attribution VALUES(?,?,?,?,?,?,?,?)').run(child,id,'atelier','atelier','','','','finished')
+  const insert=db.prepare('INSERT INTO usage_samples VALUES(?,?,?,?,?,?,?,?,?,?)')
+  for(const [i,age] of [1,86400,86401,7*86400,30*86400,90*86400,90*86400+1].entries())
+    insert.run(i+1,child,now-age,60,8,2,30,'codex','account-codex-'+forbidden,'gpt-test')
+  insert.run(8,'inconnu',now-1,4,0,-1,0,'local',null,'modèle libre')
+  return db
+}
+const pricing={now,since_ts:now-86400,samples_count:3,totals:{processed_tokens:204,total_usd:0.005,unpriced_tokens:4},
+  buckets:[{day_utc:'2026-12-31',samples:1,model:'modèle libre',priced:false,input_tokens:4},{day_utc:'2027-01-01',samples:2,total_usd:0.005,model:'gpt-test',speed:'standard',priced:true,input_tokens:120,output_tokens:16,cache_creation_tokens:4,cache_read_tokens:60,
+    input_usd:0.001,output_usd:0.002,cache_write_usd:0.001,cache_read_usd:0.001,cache_savings_usd:0.001}]}
+
+test('quatre périodes glissantes, prix par type, modèle absent, aucun contenu de travail',t=>{
+  const db=core(t)
+  for(const [days,count] of [[1,3],[7,5],[30,6],[90,7]]){
+    const data=readMeasures(db,{now,days,analytics:days===1?pricing:null})
+    assert.equal(data.samples.length,count)
+    assert.equal(data.missions.length,1)
+    assert.equal(data.missions[0].admission.account,'principal')
+    assert.equal(data.missions[0].round,2)
+    assert.equal(data.samples.filter(s=>s.task===id).length,count-1)
+    assert.equal(data.samples.filter(s=>!s.task).length,1)
+    assert.equal(data.samples.reduce((a,s)=>a+s.input+s.output+s.write+s.read,0),100*(count-1)+4)
+    assert.equal(data.samples.find(s=>!s.task).cost,null)
+    assert.equal(data.samples.find(s=>s.task).cost,days===1?0.0025:null)
+    assert.doesNotMatch(JSON.stringify(data),new RegExp(forbidden))
+  }
+  assert.throws(()=>readMeasures(db,{days:365,now}),/période/i)
+  const limited=readMeasures(db,{now,days:1,analytics:pricing,limit:1})
+  assert.ok(limited.limited)
+  assert.equal(limited.samples.reduce((a,s)=>a+s.input+s.output+s.write+s.read,0),204)
+  assert.equal(limited.missions.length,0)
+  assert.throws(()=>readMeasures(db,{now,days:7,limit:1}),/période|détail|mesures/i)
+})
+
+test('incohérence de prix ou de propriétaire, aucune ligne comptée deux fois',t=>{
+  const db=core(t)
+  db.exec("INSERT INTO auto_admission_receipts SELECT * FROM auto_admission_receipts")
+  const r=readMeasures(db,{now,days:1,analytics:{...pricing,samples_count:0}})
+  assert.equal(r.samples.length,3)
+  assert.equal(r.samples[0].cost,null)
+  assert.ok(!r.missions[0].admission)
+  db.prepare('UPDATE native_delegations SET payload=json_set(payload,\'$.child\',?)').run(randomUUID())
+  const conflict=readMeasures(db,{now,days:1})
+  assert.ok(conflict.samples.every(s=>!s.task))
+})
+
+test('machine et incident sont indépendants, seuls les champs autorisés sortent',async()=>{
+  const read=async r=>r==='machines'?{machines:[{machine_id:'mac',reachable:false,ssh_error:forbidden,local_ssh_pubkey:forbidden}]}:
+    {incidents:[{incident_id:'inc-01',title:'Vérification',status:'open',occurrences:2,summary:forbidden,reporters:[forbidden]}]}
+  const v=await fleetStatus(read)
+  assert.equal(v.machines[0].reachable,false)
+  assert.equal(v.incidents[0].count,2)
+  assert.doesNotMatch(JSON.stringify(v),new RegExp(forbidden))
+  assert.equal((await fleetStatus(async r=>{if(r==='machines')throw Error(forbidden);return read(r)})).machines,null)
+})
+
+function journal(t){
+  const dir=mkdtempSync(join(tmpdir(),'bridget-indices-'))
+  const s=new Store(join(dir,'desktop.db'))
+  t.after(()=>{s.close();rmSync(dir,{recursive:true,force:true})})
+  const p=s.project('/projet')
+  const a=s.agent(p.id,{name:'Atelier',address:owner,kind:'contact'})
+  const f=s.newThread(a.id)
+  s.run("INSERT INTO origins(thread,source,remote,address,originRoot) VALUES(?,'t3',?,?,'/projet')",f.id,randomUUID(),owner)
+  function add(turn,{inherited=false,time=now,input=request,output={task_id:id},tool='bridget_auto_delegate'}={}){
+    s.run('INSERT INTO turns VALUES(?,?,?,?)',f.id,turn,'empreinte',JSON.stringify({inherited}))
+    s.history.saveStep(f.id,turn,{ref:turn,kind:'dynamic_tool',label:tool,position:1,time:time*1000,detail:{
+      toolName:'mcp__bridget__'+tool,input:JSON.stringify({request_id:input,task:forbidden}),
+      output:JSON.stringify({content:[{type:'text',text:JSON.stringify(output)}]})}})
+    s.history.saveMessage(f.id,{role:'user',body:forbidden,time:time*1000,files:[],meta:{origin:'t3',turn,sourceId:turn,inherited}})
+    return s.one('select max(id) as id from messages').id
+  }
+  const link=(m=mission)=>readAnchors(s.db,[m])[0]
+  return {s,f,a,add,link}
+}
+
+test('la référence prouvée conduit au passage. La copie héritée et les textes ne comptent pas',t=>{
+  const {f,add,link}=journal(t)
+  const message=add('1')
+  add('2',{inherited:true})
+  add('3',{tool:'bridget_task_status'})
+  assert.equal(link().thread,f.id)
+  assert.equal(link().message,message)
+  assert.equal(link().proof,'both')
+  assert.doesNotMatch(JSON.stringify(link()),new RegExp(forbidden))
+  assert.ok(!link({...mission,owner:randomUUID()})?.thread)
+  add('4',{time:now-110*86400})
+  assert.equal(link().proof,'thread')
+  assert.ok(!link().message)
+})
+
+test('une admission suffit pour la demande, un conflit ou une garde retirée interdit un lien fin',t=>{
+  const {s,a,add,link}=journal(t)
+  const message=add('une',{output:null})
+  assert.equal(link().message,message)
+  assert.equal(link().proof,'request')
+  add('bis',{output:{task_id:randomUUID()}})
+  assert.ok(!link().message)
+  s.run("INSERT INTO custody VALUES(?,2,'retired','ailleurs','transfert')",a.id)
+  assert.ok(!link()?.thread)
+})
+
+test('groupe, parent attesté, cycle et doublon de fil',t=>{
+  const {s,f,a,add}=journal(t)
+  const group=randomUUID(),message=add('g',{output:{graph_id:group},tool:'bridget_delegate_graph'})
+  const items=[{...mission,group},{id:randomUUID(),owner:child,parent:id,child:randomUUID()}]
+  let rows=readAnchors(s.db,items)
+  assert.equal(rows[0].message,message)
+  assert.equal(rows[1].thread,f.id)
+  assert.equal(rows[1].proof,'parent')
+  assert.ok(!readAnchors(s.db,[{...mission,parent:id}])[0]?.message)
+  s.run("INSERT INTO origins(thread,source,remote,address,originRoot) VALUES(?,'t3',?,?,'/projet')",s.newThread(a.id).id,randomUUID(),owner)
+  rows=readAnchors(s.db,items)
+  assert.ok(rows.every(v=>!v?.thread))
+})
+
+test('un remplacement conserve les anciennes tentatives du graphe, avec ou sans dossier actif',t=>{
+  const db=core(t),group=randomUUID(),current=randomUUID()
+  const step={task_id:current,step_id:'lecture',depends_on:['collecte'],state:'result_available'}
+  db.prepare('INSERT INTO native_delegation_graphs VALUES(?,?,?,?,?)').run(group,owner,'one','groupe',JSON.stringify({steps:[step]}))
+  db.prepare('INSERT INTO native_delegation_graph_tasks VALUES(?,?,?)').run(id,group,'lecture')
+  db.prepare('UPDATE usage_attribution SET graph_id=?, step_id=?').run(group,'lecture')
+  for(const retained of [false,true]){
+    if(retained)db.exec('DELETE FROM native_delegations')
+    const data=readMeasures(db,{now,days:1})
+    assert.equal(data.samples.length,3)
+    const task=data.missions[0]
+    assert.equal(task.earlier,true)
+    assert.equal(!!task.retained,retained)
+    assert.equal(task.group,group)
+    assert.equal(task.request,'groupe')
+    assert.deepEqual(task.depends,['collecte'])
+  }
+  db.exec('DELETE FROM native_delegation_graph_tasks')
+  assert.equal(readMeasures(db,{now,days:1}).missions[0].owner,null)
+})
+
+test('dans un long tour, seule la ligne de journal unique sert de point de lecture',t=>{
+  const {s,f,add,link}=journal(t)
+  const a=add('long')
+  s.run("UPDATE messages SET role='integration' WHERE id=?",a)
+  for(let i=0;i<124;i++)s.history.saveMessage(f.id,{role:'integration',time:now*1000,files:[],body:'Autre avis',
+    meta:{origin:'t3',turn:'long',sourceId:'longue'+i}})
+  s.history.saveMessage(f.id,{role:'assistant',time:now*1000,files:[],body:'Fin',
+    meta:{origin:'t3',turn:'long',sourceId:'fin',steps:1}})
+  assert.equal(link().message,s.one("SELECT id FROM messages WHERE body='Fin'").id)
+})
+
+test('une mission du bureau requiert le propriétaire du projet et le bon exécutant',t=>{
+  const {s,f}=journal(t)
+  const project=s.must('projects',f.project)
+  const key=randomUUID()
+  s.setPref('owner:'+project.identity,owner)
+  s.run("INSERT INTO jobs(key,thread,project,kind,phase,payload,started,task,child) VALUES(?,?,?,'mission','finished','{}',?,?,?)",
+    key,f.id,project.id,now,id,child)
+  s.run("INSERT INTO messages(thread,role,body,time,job) VALUES(?,'user','message',?,?)",f.id,now,key)
+  assert.equal(readAnchors(s.db,[mission])[0].proof,'native')
+  s.run("UPDATE jobs SET kind='delegate' WHERE key=?",key)
+  assert.equal(readAnchors(s.db,[mission])[0]?.proof,'native')
+  s.run("UPDATE jobs SET kind='message' WHERE key=?",key)
+  // Le propriétaire possède aussi un fil importé. Aucun reçu de mission
+  // ne doit provenir d'un simple message portant la même référence.
+  assert.equal(readAnchors(s.db,[mission])[0].proof,'thread')
+  assert.equal(readAnchors(s.db,[mission])[0].message,undefined)
+  s.run("UPDATE jobs SET kind='mission' WHERE key=?",key)
+  assert.equal(readAnchors(s.db,[{...mission,child:randomUUID()}])[0],null)
+  s.setPref('owner:'+project.identity,randomUUID())
+  assert.equal(readAnchors(s.db,[mission])[0],null)
+})
+
+test('les quotas du parc restent distincts des comptes du projet, sans nom personnel ni adresse',()=>{
+  const sub={engine:'codex',id:forbidden,account_label:'prive@example.invalid',connection_ids:['account-'+forbidden],
+    machines:['local','autre','local'],logged_in:true,observed_at:now,source_state:'live_probe',
+    windows:[{label:'5h',remaining_percent:64},{label:'7j',remaining_percent:32}]}
+  const res=publicLimits({subscriptions:[sub,{...sub,logged_in:false}],cache_ttl_secs:300},now)
+  assert.equal(res.accounts.length,2)
+  assert.deepEqual(res.accounts[0].machines,['local','autre'])
+  assert.deepEqual(res.accounts[0].windows.map(w=>w.percent),[64,32])
+  assert.equal(res.accounts[1].disabled,true)
+  assert.doesNotMatch(JSON.stringify(res),new RegExp(forbidden+'|@|[.]invalid'))
+  assert.throws(()=>publicLimits(null,now))
+})
+
+test('un reçu contradictoire après le 24e bloc interdit de désigner une demande',t=>{
+  const {add,link}=journal(t)
+  add('a',{output:[{task_id:id},...Array(24).fill({note:'Étape'}),{task_id:randomUUID()}]})
+  assert.equal(link().proof,'thread')
+  assert.equal(link().why,'conflict')
+})
+
+test('le reçu natif pointe seulement vers une demande unique et jamais vers la réponse',t=>{
+  const {s,f}=journal(t)
+  const project=s.must('projects',f.project)
+  const key=randomUUID()
+  s.setPref('owner:'+project.identity,owner)
+  s.run("INSERT INTO jobs(key,thread,project,kind,phase,payload,started,task,child) VALUES(?,?,?,'delegate','finished','{}',?,?,?)",
+    key,f.id,project.id,now,id,child)
+  const put=role=>s.run("INSERT INTO messages(thread,role,body,time,job) VALUES(?,?,'message',?,?)",f.id,role,now,key)
+  const ref=()=>readAnchors(s.db,[mission])[0]
+  put('assistant')
+  assert.equal(ref().proof,'thread')
+  const ask=put('user')
+  assert.equal(ref().message,Number(ask.lastInsertRowid))
+  put('user')
+  assert.equal(ref().proof,'thread')
+})
+
+test('le plafond concerne la sélection et jamais les anciennes missions sans rapport',t=>{
+  const db=core(t)
+  function more(at){
+    const row=db.prepare('SELECT * FROM native_delegations WHERE task_id=?').get(id)
+    db.prepare('INSERT INTO native_delegations VALUES(?,?,?,?)').run(randomUUID(),row.owner_instance,randomUUID(),
+      JSON.stringify({...JSON.parse(row.payload),child:randomUUID(),created_at:at-15,completed_at:at}))
+  }
+  for(let i=0;i<5;i++)more(now-86401)
+  const read=()=>readMeasures(db,{now,days:1,analytics:pricing,limit:3})
+  assert.equal(read().missions[0].id,id)
+  assert.equal(read().missions.length,1)
+  for(let i=0;i<3;i++)more(now-1)
+  const all=read()
+  assert.equal(all.limited,true)
+  assert.equal(all.missions.length,0)
+  assert.equal(all.samples.reduce((a,s)=>a+s.input+s.output+s.write+s.read,0),204)
+})
+
+test('un total en jetons identique ne masque pas un changement de tarif ou de répartition',t=>{
+  const db=core(t)
+  const changed=structuredClone(pricing)
+  changed.buckets[1].input_tokens+=1
+  changed.buckets[1].output_tokens-=1
+  const report=readMeasures(db,{now,days:1,analytics:changed})
+  assert.equal(report.priced,false)
+  assert.ok(report.samples.every(r=>r.cost===null))
+  assert.equal(report.totalCost,null)
+})
+
+test('un journal unique ne transforme ni deux questions ni une intégration en demande unique',t=>{
+  const {s,f,add,link}=journal(t)
+  const first=add('partagé')
+  const fresh=id=>s.thread(f.id,null,id).passage
+  assert.equal(fresh(first),'question')
+  assert.equal(link().focus,'question')
+  const insert=(role,sourceId,steps=0)=>s.history.saveMessage(f.id,{role,body:'Autre avis',time:now*1000,files:[],
+    meta:{origin:'t3',turn:'partagé',sourceId,steps}})
+  insert('user','deuxième')
+  assert.equal(fresh(first),null)
+  assert.equal(link().proof,'thread')
+  insert('assistant','sortie',3)
+  const end=s.one('SELECT max(id) AS id FROM messages').id
+  assert.equal(link().focus,'work')
+  assert.equal(link().message,end)
+  assert.equal(fresh(first),null)
+  assert.equal(fresh(end),'work')
+  s.run("UPDATE messages SET role='integration' WHERE thread=?",f.id)
+  assert.equal(link().focus,'work')
+  s.run("UPDATE messages SET meta=json_set(meta,'$.steps',2) WHERE id=?",first)
+  assert.equal(fresh(end),null)
+  assert.equal(link().proof,'thread')
+  s.run('DELETE FROM messages WHERE thread=? AND id<>?',f.id,end)
+  s.run("UPDATE messages SET meta=json_set(meta,'$.steps',0) WHERE id=?",end)
+  assert.equal(link().proof,'thread')
+})
+
+test('un refus ne prouve pas une admission et ne déplace pas la demande réussie',t=>{
+  const {add,link}=journal(t)
+  add('refus',{output:{isError:true}})
+  assert.equal(link().proof,'thread')
+  const message=add('admis')
+  assert.equal(link().proof,'both')
+  assert.equal(link().message,message)
+})
+
+test('le relevé général ne diffuse pas les noms personnels des abonnements',()=>{
+  const data=publicLimits({subscriptions:['Compte de Camille','Principal','compte@example.invalid'].map(account_label=>({
+    engine:'codex',account_label,observed_at:now
+  }))},now)
+  assert.doesNotMatch(JSON.stringify(data),/Camille|@/)
+  assert.equal(data.accounts.length,3)
+})

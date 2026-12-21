@@ -9,11 +9,18 @@ import { startPanels,changeProject,leaveThread,renderPanel,restorePanels } from 
 import { startTransfers } from './transfer.mjs'
 import { startHistory } from './history.mjs'
 import { startSettings } from './settings.mjs'
+import { prepareWork,startMissions } from './mission.mjs'
+import { startOverview,restoreDestination,leaveOverview } from './overview.mjs'
 import { createReceiptReader } from './checks.mjs'
 
 let viewEpoch=0, refreshEpoch=0, reloadEpoch=0
 let lastContact=Date.now()
 function availability(time){
+  if(!!time!==!!s.offline){
+    s.report=null
+    s.pendingIssues=null
+    s.quota=null
+  }
   s.offline=time||null
   setReadOnly(s.offline)
   if(!s.offline)lastContact=Date.now()
@@ -53,29 +60,44 @@ async function reload({resetDraft=false,end=false,background=false}={}){
     f.jobs=f.jobs.concat(before.jobs.filter(j=>keys.has(j.key)&&!f.jobs.some(other=>other.key===j.key)))
     f.hasOlder=before.hasOlder
   }
+  const changed=before.origin&&s.report?.byThread.has(f.id)&&
+    (before.messages.length!==f.messages.length||before.messages.some((m,i)=>{
+      const next=f.messages[i]
+      return m.id!==next.id||m.role!==next.role||m.meta?.turn!==next.meta?.turn||m.meta?.steps!==next.meta?.steps
+    }))
+  if(changed)s.report.loaded=0
   s.f=f
   availability(f.offline)
   if(resetDraft)mountComposer()
   else reconcileDraft(f)
-  if(!document.hidden||end)await api.seen({id:f.id})
+  if((!document.hidden&&!s.screen)||end)await api.seen({id:f.id})
   await refresh()
   if(epoch!==viewEpoch||s.f?.id!==f.id)return
   renderConversation({end})
+  if(!background||changed||f.jobs.some(j=>j.task&&done(j)&&!before.jobs.some(k=>k.key===j.key&&done(k))))prepareWork()
   if(s.panel?.type==='receipts'){
     const current=j=>j.key===s.panel.id
     if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
   }
 }
-async function selectView({id,index,home}){
+async function selectView({id,index,home,link,keepReturn}){
   if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
   await go('save')
   const ticket=++viewEpoch
-  const f=id?await api.thread({id}):null
+  const f=id?await api.thread({id,...(link?{around:link.message||null}:{})}):null
   if(ticket!==viewEpoch)return
+  if(link&&(!f||f.offline||f.id!==link.thread||f.agent!==link.agent||f.archived||f.custody!=='active'||
+    f.generation!==link.generation||link.target&&f.target!==link.target||
+    link.version!=null&&f.version!==link.version||link.turn&&link.focus!==f.passage||link.message&&!f.messages.some(m=>m.id===link.message&&
+      (!link.turn||m.meta?.turn===link.turn&&!m.meta?.inherited)&&(!link.job||m.job===link.job)&&
+      (link.focus!=='work'||m.meta?.steps>0)&&(link.focus!=='question'||m.role==='user'))))
+    throw Error('Ce passage n’est plus disponible sur ce poste. Actualisez les mesures.')
+  if(s.screen)leaveOverview()
+  if(!keepReturn)s.returnScreen=null
   const next=project(f?.project||home)
   // Un passage retrouvé dans les messages peut appartenir à un agent caché
   // dans plusieurs groupes repliés. Ouvrir seulement son chemin.
-  const found=f&&$('#find').value.trim()&&agent(f.agent)
+  const found=f&&(link||$('#find').value.trim())&&agent(f.agent)
   if(found&&next)await reveal(next,found.groupId)
   if(ticket!==viewEpoch)return
   if(s.p?.id!==next?.id)await changeProject(next)
@@ -103,7 +125,9 @@ async function selectView({id,index,home}){
     await api.seen({id})
     if(ticket!==viewEpoch)return
     mountComposer()
-    renderConversation({end:true})
+    if(link?.message)await go('showPassage',link.message,link.focus)
+    else renderConversation({end:true})
+    prepareWork()
   }else homeScreen()
   await refresh()
   if(ticket!==viewEpoch)return
@@ -144,6 +168,7 @@ function poll(){
   refreshChildren()
   if(stations){
     if(!document.hidden&&!s.sending)api.changes().then(v=>{
+      if(s.noTree){location.reload();return}
       if(v.revision!==s.revision||s.offline)changed({type:'remote-change'})
       else lastContact=Date.now()
     }).catch(()=>{
@@ -151,6 +176,7 @@ function poll(){
       availability(lastContact)
       controls()
       navigation()
+      if(s.screen&&s.screen!=='tools')doAction('paintOverview',{top:$('#overview').scrollTop})
     })
     setTimeout(poll,document.hidden?6000:2500)
     return
@@ -171,7 +197,13 @@ function changed(e){
   scheduled=setTimeout(()=>{
     if(s.stopping)return
     if(s.sending){changed(e);return}
-    reload({background:true}).catch(fail)
+    const pending=JSON.stringify(s.jobs),wasOffline=!!s.offline
+    reload({background:true}).then(()=>{
+      const retry=wasOffline&&!s.offline&&s.screen&&s.screen!=='tools'
+      const live=s.screen==='attention'||s.screen==='activity'&&s.activity.tab==='missions'
+      if(!s.settingsOpen&&!$('#modal')&&!$('#popup')&&(retry||live&&pending!==JSON.stringify(s.jobs)))
+        return go('paintOverview',{top:$('#overview').scrollTop})
+    }).catch(fail)
   },100)
 }
 async function incoming(e){
@@ -195,7 +227,12 @@ async function incoming(e){
 }
 async function start(){
   await initialize()
-  Object.assign(s,await api.tree())
+  try{Object.assign(s,await api.tree())}
+  catch(e){
+    if(!stations?.measurements||current?.local)throw e
+    s.noTree=true
+    s.offline=Date.now()
+  }
   availability(s.offline)
   const initial={...s.view}
   events()
@@ -215,20 +252,28 @@ async function start(){
   startSettings()
   startHistory()
   startTransfers()
+  startMissions()
+  startOverview()
   api.listen(e=>incoming(e).catch(fail))
   const id=firstThread()||initial.thread
-  if(id)await selectView({id})
-  else await selectView({home:initial.project||s.projects[0]?.id})
-  await restorePanels(initial)
+  if(s.noTree){navigation();header();homeScreen();fit()}
+  else{
+    if(id)await selectView({id})
+    else await selectView({home:initial.project||s.projects[0]?.id})
+    await restorePanels(initial)
+  }
+  restoreDestination()
   document.addEventListener('keydown',e=>{
     if(!e.defaultPrevented&&e.key==='Escape'&&!s.settingsOpen&&!$('#modal')&&!$('#popup')){
-      if(s.termFull)doAction('expandTerminal')
+      if(s.screen)doAction('returnToWork')
+      else if(s.returnScreen)doAction('returnScreen')
+      else if(s.termFull)doAction('expandTerminal')
       else if(s.panel)doAction('closePanel')
       else $('#msg')?.focus()
     }
   })
   document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden&&s.f&&!s.offline)api.seen({id:s.f.id}).then(()=>reload({background:true})).catch(fail)
+    if(!document.hidden&&!s.screen&&s.f&&!s.offline)api.seen({id:s.f.id}).then(()=>reload({background:true})).catch(fail)
   })
   if(browser){
     window.addEventListener('offline',()=>{availability(lastContact);controls();navigation()})

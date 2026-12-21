@@ -52,7 +52,7 @@ function relevantWindow(engine,model,window){
   return true
 }
 
-function quotaWindows(sub,engine,model){
+export function quotaWindows(sub,engine,model){
   const windows=list(sub?.windows).flatMap((w,i)=>{
     const blocked=['rejected','rate_limit_reached'].includes(w.status)
     const percent=Number.isFinite(w.remaining_percent)?w.remaining_percent:null
@@ -72,7 +72,20 @@ function quotaWindows(sub,engine,model){
       v.label+=' · '+name
     }
   }
-  return windows.filter(w=>relevantWindow(engine,model,sub.windows[w.i]))
+  return model?windows.filter(w=>relevantWindow(engine,model,sub.windows[w.i])):windows
+}
+// Le classement vient du service. Le bureau n'en reproduit pas le calcul.
+// Les clés d'arbitrage peuvent être des courriels et restent ici.
+function recommended(usage,engine,model,machine,account){
+  const pool=engine==='antigravity'?(/claude|sonnet|opus|haiku|gpt|o3|o4/i.test(model)?'3p':'gemini'):
+    engine==='claude'&&/fable/i.test(model)?'fable':'default'
+  const matches=list(usage?.arbitrage).filter(r=>r.engine===engine&&r.pool===pool)
+  const d=matches[0]
+  if(matches.length!==1||d.mode!=='auto'||!d.recommended_account_key)return false
+  const winner=list(d.ranking).filter(r=>r.is_recommended)
+  const r=winner[0]
+  return winner.length===1&&r.account_key===d.recommended_account_key&&r.eligible===true&&r.enabled===true&&r.logged_in===true&&
+    list(r.connection_ids).includes(account)&&list(r.machines).includes(machine)
 }
 export function catalogue(raw,usage={}) {
   const subscriptions=list(usage?.subscriptions)
@@ -87,12 +100,14 @@ export function catalogue(raw,usage={}) {
     const sub=matching.length===1?matching[0]:null
     const observed=sub?.observed_at
     const at=seconds()
-    const old=!observed || at-observed>(usage.cache_ttl_secs||300) || sub?.source_state!=='live_probe'
+    const expires=observed?observed+(usage.cache_ttl_secs||300):0
+    const old=!observed||at>=expires||sub?.source_state!=='live_probe'
     const windows=quotaWindows(sub,engine,model)
     // Valable uniquement dans cette réponse. Ne pas exposer l'identité privée
     // ou l'adresse du titulaire pour regrouper ses connexions.
     const quotaGroup=sub?subscriptions.indexOf(sub)+1:null
-    const stale=old||windows.some(w=>w.resets&&w.resets<=at)
+    const validUntil=windows.reduce((expiry,w)=>w.resets?Math.min(expiry,w.resets):expiry,expires)
+    const stale=old||validUntil<=at
     const hasCredits=!old&&engine==='codex'&&(sub?.credits_unlimited===true||
       (Number.isFinite(Number(sub?.credits_balance))&&Number(sub.credits_balance)>0))
     const empty=!old&&windows.some(w=>(w.blocked||w.percent===0) && (!w.resets||w.resets>at))
@@ -103,7 +118,8 @@ export function catalogue(raw,usage={}) {
       services:list(cap?.authorized_service_tiers),disabled,observed,stale,windows,
       label:label && !label.includes('@')?label:account.replace(/^account-/,''),
       exhausted:empty&&!hasCredits,hasCredits,empty,
-      fresh:source?.auth==='reported_present' && source.age_secs<=source.ttl_secs}
+      recommended:!!sub&&!disabled&&!stale&&recommended(usage,engine,model,machine,account),
+      fresh:source?.auth==='reported_present' && source.age_secs<=source.ttl_secs,validUntil}
   })
   return rows.filter(Boolean)
 }
@@ -364,15 +380,19 @@ export class Bridge {
   async catalogue(p,force=false) {
     this.assert(p)
     const saved=this.cache.get(p.id)
-    if(!force && saved && Date.now()-saved.at<45000)return saved.data
+    if(!force && saved && Date.now()<saved.until)return saved.data
     const data=Promise.all([this.read(p,['delegate','--catalogue','--observed','--json']),
       this.read(p,['usage','--json']).catch(()=>null)]).then(([models,usage])=>{
         this.assert(p)
         return catalogue(models,usage)
       })
-    const entry={data,at:Date.now()}
+    const entry={data,until:Date.now()+45000}
     this.cache.set(p.id,entry)
-    try {return await data}
+    try {
+      const rows=await data
+      for(const row of rows)if(!row.stale&&row.validUntil)entry.until=Math.min(entry.until,row.validUntil*1000)
+      return rows
+    }
     catch(e){
       if(this.cache.get(p.id)===entry)this.cache.delete(p.id)
       throw e

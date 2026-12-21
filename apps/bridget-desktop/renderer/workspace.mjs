@@ -45,7 +45,7 @@ async function diff({host,p}){
 let webAddress='',webSize,webConnected=false
 function bounds(){
   const target=$('.webMount')
-  const visible=!!target&&s.panel?.type==='web'&&!$('#modal')&&!$('#popup')&&!s.settingsOpen
+  const visible=!!target&&!s.screen&&s.panel?.type==='web'&&!$('#modal')&&!$('#popup')&&!s.settingsOpen
   if(!webConnected&&!visible)return
   const r=target?.getBoundingClientRect()
   if(visible)webConnected=true

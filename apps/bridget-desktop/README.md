@@ -9,6 +9,18 @@ Chaque agent a un poste qui conserve ses conversations et reçoit les modificati
 3. Le clic droit sur l’agent et le clic sur son nom en tête de conversation ouvrent sa fiche. On peut y modifier son nom, son groupe, son mandat et ses réglages locaux. Un rattachement conserve l’identité de la session distante. La fiche du bureau ne change pas les réglages d’une session préexistante.
 4. Chercher avec ⌘K. Les conversations archivées restent accessibles dans **Conversations**. Rouvrir un échange avant d’y écrire. La recherche d’anciens messages utilise un index local et renvoie quarante lignes à la fois.
 
+## Retrouver un travail et sa consommation
+
+- **À traiter** regroupe les questions, les autorisations, les interventions signalées par le service et les brouillons pour lesquels un blocage de compte a été constaté. Vérifier le projet et la mission sur le reçu avant de décider. Les décisions réservées au propriétaire restent disponibles sur son Mac.
+- **Activité** regroupe une mission et ses étapes, y compris les tentatives précédentes connues. Ouvrir un reçu pour distinguer l'admission du résultat. Le journal complet reste accessible dans les outils du service. Depuis une machine, on peut retrouver ses missions ou sa consommation.
+- **Consommation** ouvre les jetons, le coût estimé et les limites. Choisir la période, filtrer puis sélectionner un point de la courbe au clavier ou à la souris. Ouvrir le travail qui l'explique. Le bouton de retour au-dessus de la conversation retrouve la sélection sans envoyer le brouillon. Une mesure sans lien reste dans le total. Selon les preuves du poste, on peut revenir au message, à la demande ou au fil. Un fil absent ou retiré ne donne aucun raccourci.
+- **Limites** montre les réserves du parc ou celles du projet connecté. En partant du sélecteur au bas de la conversation, le retour conserve les choix non appliqués. La prévision vaut pour le prochain envoi. Seul le reçu confirme les choix effectifs. Un changement de compte ne répète aucune demande.
+- **Paramètres** conserve les préférences du bureau. Les réglages du service, les outils de comparaison du routage et les demandes au support s'ouvrent à partir des vues concernées, dans la limite des droits de connexion.
+
+Les périodes de 24 heures, 7, 30 ou 90 jours sont glissantes. La courbe découpe les jours en UTC. Les jetons lus en cache, inscrits en cache, fournis hors cache et produits sont déjà inclus dans le total. Les prix proviennent du barème disponible au moment de la lecture. Une ligne sans prix reste visible et ne contribue pas au montant estimé. La facture de l'abonnement peut différer.
+
+Les relevés sont réutilisés pendant 45 secondes au plus dans la vue. La flèche de mise à jour redemande une lecture. Si les conversations sont inaccessibles, les chiffres disponibles restent consultables sans lien incertain. Quand la mesure échoue, l'écran explique comment reprendre. Sans poste de mesure configuré, le bureau et la saisie restent utilisables.
+
 ## Choisir une exécution
 
 Le bouton en bas à droite de la saisie ou ⌘⇧M ouvre le sélecteur. Laisser l’abonnement automatique pour que Bridget choisisse à l’admission. Le bureau affiche les fenêtres de quota connues et la date du relevé. Un quota inclus à zéro peut coexister avec des crédits. Le bureau n’accorde aucune dépense supplémentaire.
@@ -94,7 +106,7 @@ Depuis le dossier de l’application, avec les chemins locaux adaptés au poste,
 
 ```sh
 export BRIDGET_MODULES="/Users/moi/Nextcloud/10.Scripts/77.modules-prives"
-cd "/Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-334-multiposte/apps/bridget-desktop"
+cd "/Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-338-bureau-unifie/apps/bridget-desktop"
 npm ci --ignore-scripts --no-audit --no-fund
 node node_modules/electron/install.js
 npm run lint
@@ -134,7 +146,7 @@ test ! -e "$DEST" && ditto "$BUNDLE" "$DEST" &&
 Après vérification de l’exécutable installé, déclarer l’installation à l’outil d’entretien depuis la racine du dépôt.
 
 ```sh
-cd "/Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-334-multiposte"
+cd "/Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-338-bureau-unifie"
 python3 scripts/build.py installed --target "$PWD/target" --binary "$HOME/Applications/Bridget Desktop.app/Contents/Resources/bridget-desktop-link"
 ```
 
@@ -150,6 +162,18 @@ Exécuter le programme `app/scripts/install.mjs` du paquet avec Node. Les param�
 - Activer le service de la session sur Mac ou l’unité utilisateur sur Linux. Vérifier `verifier PROFIL` sur chaque poste, puis une lecture depuis un poste associé. Une écoute en attente ne bloque pas la consultation locale. Pour le Web, limiter le service HTTP à la boucle locale, l’accès externe au réseau privé et l’origine au nom HTTPS configuré. Le portail avec connexion centralisée exige une identité transmise par la passerelle. Celle-ci doit retirer tout en-tête d’identité envoyé par le navigateur. Ne pas exposer le port interne.
 - `dossier PROFIL RACINE` enregistre un projet et consulte les droits. Cette étape ne donne aucun mandat. Un propriétaire doit décider des autorisations sur la machine qui les exerce.
 - `sauvegarder PROFIL DESTINATION` requiert le service arrêté proprement et un dossier de destination inédit. Protéger la sauvegarde comme le profil. Ne jamais restaurer une copie antérieure à une passation sans vérifier le dernier propriétaire, y compris les retraits postérieurs à la copie.
+
+## Relier le poste de mesure et les outils
+
+La version 1.3.0 conserve le profil de la version 1.2.6. Avant le changement, fermer les terminaux dans la fenêtre prévue, vérifier les brouillons, les transferts et les opérations actives. Arrêter normalement le service et sauvegarder le profil, sa configuration et la version installée. Le premier démarrage construit un index supplémentaire sur les appels de délégation. Attendre la fin de la création avant de se reconnecter.
+
+Dans la configuration de chaque service, indiquer comme `measurements` l'identifiant du poste de mesure, sur lui-même et sur les postes autorisés. Ce poste doit reconnaître le droit de contrôle de l'appelant. Dans les deux sens, un rapprochement n'est accepté qu'avec un voisin de contrôle ou le poste de mesure explicitement autorisé. Si ce dernier ne possède pas le contrôle, fixer uniquement `readLinks` à vrai sur son entrée dans `peers` du poste des fils. Ce droit ne permet ni l'association, ni l'accord à distance, ni le transfert. Le poste des échanges garde son propre historique et identifie les références des missions. Une lecture de mesure n'ouvre aucun accès à un fichier de travail. Seul le poste qui sert les outils avec connexion centralisée reçoit `tools` à vrai. Son adresse HTTPS doit figurer dans la configuration des postes qui l'ouvrent. Sans association du navigateur, les mesures du bureau ne sont pas accessibles.
+
+Appliquer d'abord la version sur le poste de mesure. Vérifier le service en lecture seule, puis les autres postes. Le journal utilise au plus les 20 000 missions retenues pour la période. Une limite atteinte est signalée. Vérifier les jetons, les prix et les comptes sur la même période que le service. Conserver les protections réseau, la connexion centralisée et l'association individuelle de chaque navigateur.
+
+Pour l'adresse privée, le filtre `scripts/portal.mjs` lit la configuration de Caddy sur son entrée standard et rend le résultat sur sa sortie standard. Écrire dans un fichier distinct et protégé, vérifier la différence, valider dans l'environnement du service, puis recharger Caddy. Contrôler l'accueil, un favori avec sa requête, le chemin du bureau, les outils et les API. Les deux services gardent leur accès interne sur la boucle locale.
+
+Pour revenir à la version précédente, appliquer le filtre avec `--retour` et refaire les vérifications avant de recharger. Remettre le paquet précédent et les réglages précédents après arrêt propre. Conserver le profil actuel et son registre de retraits. L'index supplémentaire est compatible avec la version 1.2.6. Vérifier les derniers échanges et la synchronisation, sans réinjecter de demande.
 
 ## Reprendre après une coupure
 

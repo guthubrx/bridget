@@ -123,7 +123,7 @@ export const client=new Proxy({},{
   get(_t,name){
     if(typeof name!=='string'||name==='then')return undefined
     if(browser&&Object.hasOwn(web,name))return web[name]
-    if(readOnly&&!localOnly.has(name)&&!['tree','thread','changes'].includes(name)){
+    if(readOnly&&!localOnly.has(name)&&!['tree','thread','changes','overview'].includes(name)){
       return ['seen','view'].includes(name)?async()=>{}:unavailable
     }
     if(remote()){

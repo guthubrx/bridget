@@ -75,7 +75,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   const archive=new Archive({store:s,workspace,binary})
   const local=new Local(workspace)
   const links=new Links(s)
-  let stopping=false,prompt=null
+  let stopping=false,prompt=null,preparing=null,draining=null
   const safeEmit=msg=>{if(!stopping) emit(msg)}
   const bridge=new Bridge({store:s,binary,cli,env,emit:msg=>{
     if(msg.type==='refresh-job')actions.inspect(msg.key).catch(()=>{})
@@ -105,6 +105,19 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     const p=project(projectId)
     const link=await bridge.session(p)
     return bridge.questions(p,link.address)
+  }
+  function closeTerminals(){
+    if(draining)return draining
+    draining=(async()=>{
+      if(preparing)await preparing.catch(()=>{})
+      const active=prompt
+      if(active&&!active.sent){
+        active.sent=true
+        active.answer('Escape')
+      }
+      await Promise.all([workspace.close(),active?.exited])
+    })().finally(()=>{draining=null})
+    return draining
   }
   async function decision({key,kind,id,choice,shown,answers,revision,project:projectId}){
     requireThat(!prompt,'Une confirmation est déjà ouverte.')
@@ -217,7 +230,10 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     piece:({id,file,infoOnly})=>workspace.piece(project(id),file,infoOnly===true),
     folder:({id,path})=>workspace.list(project(id),path),
     diff:({id})=>workspace.diff(project(id)),
-    terminal:({id,cols,rows})=>workspace.terminal(project(id),Math.max(10,Math.min(500,cols|0)),Math.max(3,Math.min(200,rows|0)),safeEmit),
+    terminal:({id,cols,rows})=>{
+      requireThat(!draining&&!stopping,'Fermeture des terminaux en cours.')
+      return workspace.terminal(project(id),Math.max(10,Math.min(500,cols|0)),Math.max(3,Math.min(200,rows|0)),safeEmit)
+    },
     input:({id,terminal,...data})=>workspace.input(project(id),terminal,data),
     settings:({prefs})=>{const saved=s.setPref('prefs',safeSettings(prefs));disconnect();return saved},
     view:values=>s.setPref('view',values),
@@ -250,7 +266,11 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       child.unref()
     },
     questions,
-    decision,
+    async decision(data){
+      requireThat(!preparing&&!draining&&!stopping,'Une confirmation est en cours de préparation ou de fermeture.')
+      preparing=decision(data)
+      try{return await preparing}finally{preparing=null}
+    },
     confirm:async({id,key})=>{
       const active=prompt
       if(!active||active.id!==id||active.sent)return
@@ -294,14 +314,15 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   }
   return {
     commands,store:s,bridge,workspace,actions,archive,
-    close(){
+    closeTerminals,
+    async close(){
+      await closeTerminals()
       stopping=true
-      if(prompt&&!prompt.sent)prompt.answer('Escape')
-      bridge.close();workspace.close();local.close()
+      bridge.close();local.close()
       s.close()
     },
     importing:()=>archive.busy,
-    busy:()=>!!prompt||actions.running.size>0||archive.busy||workspace.terminals.size>0,
+    busy:()=>!!prompt||!!preparing||!!draining||actions.running.size>0||archive.busy||workspace.terminals.size>0,
     hasTerminal:()=>workspace.terminals.size>0
   }
 }

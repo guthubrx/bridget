@@ -126,9 +126,9 @@ details:not([open])>:not(summary){display:none!important}
 .send.bt:disabled{background:var(--hover);color:var(--muted);opacity:1}
 .hint{text-align:center;margin-top:8px;font-size:11px}
 .draft{display:none}.writing .draft{display:inline-flex}.attachments{display:flex;flex-wrap:wrap}.attachments .bt{max-width:100%}
-.source,.decision,.receiptCard{background:var(--surface);border-radius:12px;padding:16px 18px;margin:5px 0 22px}.source .gk-pastille{white-space:nowrap}.source strong{font-size:13px;font-weight:600}
+.source,.decision:not(.status),.receiptCard{background:var(--surface);border-radius:12px;padding:16px 18px;margin:5px 0 22px}.source .gk-pastille{white-space:nowrap}.source strong{font-size:13px;font-weight:600}
 .source p,.decision p,.receiptCard p{margin:8px 0}
-.source .bt{color:var(--accent);padding:0}.decision,.receiptCard{margin-top:20px}.infomsg,.closed{display:flex;gap:8px;align-items:center;margin:17px 0;font-size:13px;color:var(--muted)}
+.source .bt{color:var(--accent);padding:0}.decision:not(.status),.receiptCard{margin-top:20px}.infomsg,.closed{display:flex;gap:8px;align-items:center;margin:17px 0;font-size:13px;color:var(--muted)}
 .receipt{text-align:right;margin:-15px 0 18px}
 #desktop[data-gk-densite=aeree] .person{height:36px}#desktop[data-gk-densite=aeree] .transcript{font-size:16px;line-height:1.74}
 #right,#terminal,#rightResize,#termResize,.seeingView .inlinePhoto{display:none}

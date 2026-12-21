@@ -19,6 +19,12 @@ export function checkRequest(q){
   requireThat(q&&Object.getPrototypeOf(q)===Object.prototype&&typeof q.name==='string'&&q.params&&
     Object.getPrototypeOf(q.params)===Object.prototype,'Demande incomplète.')
 }
+export function checkAnchors(rows){
+  const fields=['id','owner','child','parent','request','group']
+  requireThat(Array.isArray(rows)&&rows.length<=20000&&rows.every(r=>r&&typeof r.id==='string'&&
+    Object.entries(r).every(([k,v])=>fields.includes(k)&&(v==null||typeof v==='string'&&v.length<=512))),
+  'Références de consultation incorrectes.')
+}
 export async function handleRemote(service,q,device=''){
   checkRequest(q)
   requireThat(!q.station,'Le relais entre plusieurs postes est interdit.')

@@ -1,3 +1,4 @@
+import { attentionJobs } from './worklist.mjs'
 import { $, all, api, state as s, project, group, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
   popup, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
@@ -129,21 +130,40 @@ export function navigation(){
   }
   const unseen=s.alerts.filter(a=>!a.seen).length
   const available=s.p!=null
-  const link=(name,symbol,label,tip,n)=>button('panel',symbol,label,tip,'fill',name)
+  const link=(name,symbol,label,tip,n)=>button('panel',symbol,'',label+'. '+tip,s.panel?.type===name&&!s.screen?'isOn':'',name)
     .replace('</button>',n?'<span class="linkCount">'+n+'</span></button>':'</button>')
   const station=$('#station')
   if(station&&stationNow)station.innerHTML=button('stations',s.offline?'WifiOff':'Monitor',stationNow.label+(s.offline?' · Hors ligne':''),'Poste qui conserve vos conversations. Ouvrir un autre poste sans déplacer les agents.','fill')
     .replace('</button>','<span class="gap"></span>'+icon('ChevronsUpDown',13)+'</button>')
-  $('#links').innerHTML=(enabled('kairn')?link('kairn','Compass','Kairn','Voir la tâche du fil et consulter la mémoire de ce projet. Une liaison se confirme avant tout partage.'):'')+
+  const aux=(enabled('kairn')?link('kairn','Compass','Kairn','Voir la tâche du fil et consulter la mémoire de ce projet. Une liaison se confirme avant tout partage.'):'')+
     (enabled('iris')?link('iris','GitPullRequest','Iris','Lire l’état du dossier et de sa livraison dans Iris. Aucune publication.'):'')+
     (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget','Retrouver un agent du projet ou d’un autre dossier, consulter les messages à classer.'):'')+
-    (available?button('history','History','Conversations','Retrouver les fils, les favoris et les archives de tous les projets.','fill'):'')+
     (s.alerts.length?link('alerts','Bell','Notifications','Décisions, réponses et incidents enregistrés par le bureau.',unseen):'')
+  const entry=(id,symbol,name,help,n)=>button('destination',symbol,name,help,'fill destination',id,
+    id===s.screen?'aria-current="page"':'').replace('</button>',n?'<span class="needCount">'+n+'</span></button>':'</button>')
+  const known=s.pendingIssues&&Date.now()-s.pendingIssues.at<45000&&!s.offline
+  const pending=attentionJobs(s.jobs).length+(known?s.pendingIssues.count:0)
+  $('#links').innerHTML=(aux?'<div class="supportLinks" aria-label="Outils du projet">'+aux+'</div>':'')+
+    (available||s.screen?button(s.screen?'returnToWork':'history','MessagesSquare','Conversations',
+      s.screen?'Revenir au travail et au brouillon.':'Retrouver les fils, les favoris et les archives de tous les projets.','fill destination'):'')+
+    entry('attention','Inbox','À traiter',known?'Demandes et blocages relevés sur ce poste et dans le service.':
+      'Le nombre indique les demandes du poste. Ouvrir pour vérifier aussi les brouillons et les signalements.',pending)+
+    entry('activity','Network','Activité','Retrouver une mission, ses dépendances et la machine qui travaille. Consulter les incidents.')+
+    entry('usage','ChartNoAxesCombined','Consommation','Jetons mesurés par Bridget, coût estimé et abonnements partagés. Ouvre tous les projets.')
 }
 export function header(){
+  const themeButton=button('theme',theme.etat().estSombre?'Sun':'Moon','','Passer au thème '+(theme.etat().estSombre?'clair.':'sombre.'))
+  if(s.screen){
+    $('#heading').innerHTML='<strong class="screenTitle">'+esc(s.screenTitle)+'</strong>'
+    $('#tools').innerHTML=button('returnToWork','MessagesSquare',s.pickerReturn?'Revenir au choix':s.f?'Revenir au fil':'Revenir au bureau',
+      'Retrouver la conversation, le brouillon et les outils ouverts.','workBack')+
+      (s.screen==='tools'?'':button('refreshOverview','RefreshCw','','Actualiser les mesures sans renvoyer de message.','updateOverview'))+themeButton
+    return
+  }
   const f=s.f,a=agent(f?.agent)
   const skip=(next,off)=>button(next?'forward':'previous',next?'ArrowRight':'ArrowLeft','','Revenir à la conversation '+(next?'suivante':'précédente')+'.','',null,off?'disabled':'')
-  $('#heading').innerHTML=(s.trail.length>1?'<div class="line hist">'+skip(false,s.index<1)+skip(true,s.index>=s.trail.length-1)+'</div>':'')+
+  $('#heading').innerHTML=(s.returnScreen?button('returnScreen','ArrowLeft',s.returnScreen.title,
+    'Revenir à la vue précédente avec les filtres et la date sélectionnée.','returnScreen'):'')+(s.trail.length>1&&!s.returnScreen?'<div class="line hist">'+skip(false,s.index<1)+skip(true,s.index>=s.trail.length-1)+'</div>':'')+
     (a?'<button class="name" data-act="profile" data-id="'+a.id+'" data-tip="Modifier le rôle, les consignes et les réglages de cet agent.">'+esc(a.name)+'</button>'+
       (f.title===a.name?
         button('context','ChevronDown','','Actions de cette conversation. Renommer, ajouter aux favoris ou retrouver un autre fil.','compactTopic','thread:'+f.id):
@@ -152,17 +172,25 @@ export function header(){
       (s.p?'<button class="name" data-act="settings" data-id="project" data-tip="Paramètres du dossier '+esc(s.p.root)+'">'+esc(s.p.name)+'</button>':''))
   const tool=(id,i,tip)=>button('panel',i,'',tip,s.panel?.type===id?'isOn':'',id)
   const sep='<i class="split"></i>'
-  $('#tools').innerHTML=(f?button('findMessages','Search','','Rechercher dans cette conversation. Retrouver mes messages et ouvrir le passage correspondant.'):'')+(s.p&&!remote()?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
+  $('#tools').innerHTML=(f?button('agentUsage','ChartNoAxesCombined','','Consommation liée à cet agent. Seules les mesures prouvées sur ce poste sont attribuées.')+
+    button('findMessages','Search','','Rechercher dans cette conversation. Retrouver mes messages et ouvrir le passage correspondant.'):'')+(s.p&&!remote()?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
     tool('diff','GitCompare','Changements Git dans le dossier du Mac. Aucun changement de branche.')+
     tool('web','Globe','Ouvrir une page web isolée dans le volet droit.')+sep+
     button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':''))+
     button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':'')+sep:'')+
     (remote()&&s.p?button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':''):'')+
-    button('theme',theme.etat().estSombre?'Sun':'Moon','','Passer au thème '+(theme.etat().estSombre?'clair.':'sombre.'))
+    themeButton
 }
 export function homeScreen(){
   const p=s.p
   $('.foot').replaceChildren()
+  if(s.noTree){
+    $('.feed').innerHTML='<div class="emptyHome">'+mark+'<h1>Poste des conversations indisponible</h1>'+
+      note('Les mesures de Bridget restent accessibles. Vous pouvez aussi ouvrir un autre poste.')+
+      button('retryStation','RefreshCw','Revoir la connexion','Relire le poste des conversations. Aucun envoi.','outlined')+
+      button('stations','Monitor','Ouvrir un poste','Voir les postes associés.','outlined')+'</div>'
+    return
+  }
   if(remote()){
     $('.feed').innerHTML='<div class="emptyHome">'+mark+'<h1>'+esc(p?.name||stationNow?.label)+'</h1>'+
       (p&&agents(p).length?note('Choisissez un agent pour reprendre votre conversation.')+
@@ -274,8 +302,9 @@ async function fillLocal(container,current='',onChange){
     $('select',container).onchange=e=>onChange?.(e.target.value)
   }catch(e){container.innerHTML=errorHtml(e)+note('Vous pouvez conserver le profil et choisir un modèle plus tard dans la saisie.')}
 }
-async function addAgent(id){
+async function addAgent(id,forThread=false){
   const [projectId,g]=id.split(':')
+  const source=forThread?s.f?.id:null
   const p=project(projectId||s.p?.id)
   if(!p)return go('project')
   const linked=enabled('bridget',p)
@@ -284,6 +313,7 @@ async function addAgent(id){
     '<div id="agentInfo"></div><div id="agentChoice"></div><div class="stack" id="agentFields">'+basicFields(p,{groupId:g})+'</div>'+
     '<div class="stack" id="agentLifetime"></div><div class="line end formEnd">'+button('dismissDialog','','Annuler','Fermer sans créer de profil.','outlined')+submit('Créer le profil')+'</div></form>')
   const form=$('form',d),mode=form.elements.mode,info=$('#agentInfo',form),choice=$('#agentChoice',form),life=$('#agentLifetime',form)
+  if(forThread){mode.value='auto';mode.disabled=true}
   const send=$('[type=submit]',form)
   let entries=[],loading=0
   async function change(){
@@ -321,6 +351,7 @@ async function addAgent(id){
   }
   mode.onchange=()=>change().catch(fail)
   actForm(form,async v=>{
+    if(forThread)v.mode='auto'
     const from=entries.find(row=>row.address===v.address)
     const data={...fields(v),kind:v.mode,address:v.address||null,lifetime:from?(from.persistent?'persistent':'temporary'):(v.lifetime||'persistent'),
       options:v.localModel?{localModel:v.localModel}:{}}
@@ -331,6 +362,7 @@ async function addAgent(id){
     await reveal(p,a.groupId)
     closeDialog()
     await go('refresh')
+    if(forThread&&source&&source===s.f?.id)return go('managedTarget',a.id)
     await go('agent',a.id)
   })
   form.elements.name.focus()
@@ -439,6 +471,7 @@ function foldHere(row){
   navigation()
 }
 export function startNavigation(){
+  register({refreshNav:navigation})
   register({
     async subagent(id){
       const record=[...s.children.values()].flat().find(r=>r.id===id)
@@ -455,7 +488,7 @@ export function startNavigation(){
         (browser?'<form action="./logout" method="post"><button type="submit" class="bt outlined">Déconnecter cet appareil</button></form>':''))
       $('[data-act="station"]',d)?.focus()
     },
-    context,project:pickProject,newAgent:addAgent,history,profileReset:()=>go('renderPanel'),
+    context,project:pickProject,newAgent:id=>addAgent(id),managedNew:id=>addAgent(id+':'+(agent(s.f?.agent)?.groupId||''),true),history,profileReset:()=>go('renderPanel'),
     directory:id=>editScope(id,'directory'),projectSettings:id=>editScope(id,'project'),
     async profile(id){
       const a=agent(id||s.f?.target)

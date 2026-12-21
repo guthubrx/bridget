@@ -87,3 +87,24 @@ details.quotaMore .quotaRow{padding-top:10px}
 .balances th:not(:first-child){width:60px}
 .balances tbody tr{border-top:var(--line)}
 .balances .warnValue{color:var(--warn)}
+
+.pickForecast{min-width:0;font-size:12px;line-height:1.35;color:var(--muted);max-width:38%;overflow-wrap:anywhere}
+.pickForecast.ovIssue{color:var(--warn)}
+#desktop .route .routeQuota{font-size:11.5px;max-width:52%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--accent);border-left:var(--line);padding-left:6px}
+#desktop .route .routeQuota:not([hidden]):has(span){display:flex;flex-shrink:0}
+#desktop .route .routeQuota>span{white-space:pre;overflow:hidden;text-overflow:ellipsis}
+@container(max-width:620px){
+ #desktop .route .routeQuota>span{display:none}
+}
+@container(max-width:460px){
+ #desktop .route .routeQuota,#desktop .route .routeQuota:not([hidden]):has(span){display:none}
+}
+#desktop .route .routeQuota.ovIssue{color:var(--warn)}
+#desktop .route>span:not(.routeQuota){overflow:hidden;text-overflow:ellipsis}
+.menu.picker .fixedTarget{max-width:100%;overflow-wrap:anywhere}
+.menu.picker .fixedTarget .bt{white-space:normal;height:auto;min-height:32px;align-self:start}
+@media(max-width:720px){
+ .picker .pickEnd{flex-wrap:wrap;gap:4px 7px;padding:7px 10px}
+ .picker .pickForecast{order:-1;flex:0 0 100%;max-width:100%;font-size:11.5px}
+ .picker .pickEnd .bt.pickLimits{padding:0 4px;gap:3px}
+}

@@ -1,0 +1,36 @@
+# Contrôle croisé du 21 décembre
+
+Les scripts de génération et de prérequis du projet ne sont pas présents dans ce dossier. Contrôle du chemin actif et des pièces par le protocole SpecKit, avec relecture de la couverture, des règles de droits et des tests.
+
+| Point initial | Risque | Traitement |
+|---|---|---|
+| Limite de détail et total | Élevé | Repli explicite sur les agrégats complets |
+| Compte prévu et compte utilisé | Élevé | L'admission et l'exécution sont deux faits |
+| Identité et déplacement | Élevé | Refuser la lecture et revoir la garde au clic |
+| Commande de recette par défaut | Modéré | Utiliser le compagnon de livraison vérifié du dossier dédié |
+| Charge sur l'historique | Modéré | Lecture hors boucle, mesure à froid et à chaud |
+
+Lors de la planification, dix exigences et quinze tâches. FR01 correspond à T001, T006 et T014. FR02 à T002, T005, T007 et T014. FR03 à T002, T003, T005, T012 et T014. FR04 à T002, T003, T008 et T014. FR05 à T002, T003, T004, T008, T009 et T014. FR06 à T002, T004, T006, T009, T011 et T014. FR07 et FR08 à T010, T011 et T014. FR09 à T003 et T012 à T014. FR10 à T001 et T015 puis installation après audit. Aucune tâche orpheline.
+
+Deuxième lecture. Les quatre histoires ont un scénario vérifiable. Aucun écart critique restant entre les pièces. Éviter la grille de prix parallèle, le second importateur et une copie de la base du coordinateur. Consulter et rapprocher les mesures à la demande. Les preuves attendues ne sont pas encore des résultats d'exécution.
+
+## Rapprochement des exigences et des essais du bureau
+
+Dossier concerné /Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-338-bureau-unifie/apps/bridget-desktop. Les preuves citent les sources et les essais exécutés, sans anticiper le déploiement.
+
+| Exigence | Contrôle | Sources et essais |
+|---|---|---|
+| FR01 | Même coque, quatre destinations, réglages en surimpression et saisie préservée. | renderer/navigation.mjs:147, renderer/navigation.mjs:149, renderer/layout.mjs:92, renderer/overview.mjs:129, test/browser.mjs:243, test/desktop.mjs:622, test/journey.mjs:78 |
+| FR02 | Association, droits propres au service, favoris et route de retour. | scripts/portal.mjs:14, renderer/routes.mjs:29, renderer/overview.mjs:184, main/web.mjs:17, test/portal.test.mjs:6, test/network.test.mjs:310, test/journey.mjs:187, main/anchors.mjs:169, test/network.test.mjs:411 |
+| FR03 | Indisponibilité des mesures, des conversations et absence de résultats. | main/overview.mjs:279, renderer/overview.mjs:91, renderer/limits.mjs:67, test/browser.mjs:233, test/journey.mjs:265, test/network.test.mjs:329, test/network.test.mjs:403, test/network.test.mjs:433 |
+| FR04 | Barèmes comparables, périodes glissantes, filtre et clavier. | main/overview.mjs:38, main/overview.mjs:50, renderer/stats.mjs:41, renderer/plot.mjs:25, renderer/usage.mjs:55, test/overview.test.mjs:44, test/usage.test.mjs:39, test/journey.mjs:104 |
+| FR05 | Mesures uniques, agrégat complet ou absence de total, tentatives distinctes. | main/overview.mjs:190, main/overview.mjs:94, main/anchors.mjs:124, renderer/mission.mjs:97, test/overview.test.mjs:67, test/overview.test.mjs:149, test/usage.test.mjs:13 |
+| FR06 | Nature du lien revérifiée au clic, aucun envoi à l'aller ou au retour. | main/anchors.mjs:66, renderer/app.mjs:90, renderer/conversation.mjs:293, renderer/metrics.mjs:63, renderer/overview.mjs:154, test/overview.test.mjs:269, test/journey.mjs:287, test/journey.mjs:109, test/journey.mjs:281, main/history.mjs:19, test/overview.test.mjs:296 |
+| FR07 | Une réserve partagée, état connu et vérification des brouillons. | renderer/subscriptions.mjs:39, renderer/limits.mjs:10, main/overview.mjs:245, test/journey.mjs:217, test/desktop.mjs:419, test/worklist.test.mjs:30, test/overview.test.mjs:305 |
+| FR08 | Réglages hérités, prévision distincte de l'admission. | main/bridge.mjs:85, renderer/subscriptions.mjs:64, renderer/composer.mjs:39, renderer/picker.mjs:268, renderer/mission.mjs:41, test/journey.mjs:156, test/desktop.mjs:717 |
+| FR09 | Mission et étapes, pièces, incidents et décisions réservées au propriétaire. | renderer/mission.mjs:26, renderer/activity.mjs:217, renderer/worklist.mjs:36, renderer/receipts.mjs:159, test/journey.mjs:183, test/worklist.test.mjs:22, test/network.test.mjs:194 |
+| FR10 | Paquet privé et protections à l'installation. Activation réelle à contrôler après audit. | package.json:6, scripts/install.mjs:158, README.md:176, test/install.test.mjs:61, test/multipost.mjs:143, test/desktop.mjs:648 |
+
+Le premier examen a ajouté T016. Sur une même copie de contrôle, 1 513 missions se répartissent en 220 demandes uniques, 1 278 journaux de travail et 15 fils sans passage certain. Sur les journaux, une ligne unique portant les opérations doit être retrouvée. Aucun message, nom ou identifiant privé n'est conservé dans ce résultat. Les nouvelles réceptions peuvent modifier la répartition. Un essai avec deux demandes et une seule délégation a été suivi dans les deux sens dans un navigateur associé à un poste d'essai.
+
+Après la seconde lecture conforme, la contre-revue du code a entraîné le retour à l'implémentation pour T017. Les dix exigences sont couvertes par dix-sept tâches, dont les seize déjà contrôlées. Les contrôles supplémentaires portent sur les réponses désordonnées, les lectures simultanées, le périmètre des postes, les erreurs, les noms de comptes et la validité d'une ancienne cible. Le détail figure dans adversarial-review-implementation.md.

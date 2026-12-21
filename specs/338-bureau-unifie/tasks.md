@@ -1,0 +1,47 @@
+# Travail prévu pour le bureau unifié
+
+Racine des fichiers applicatifs ci-dessous : /Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-338-bureau-unifie/apps/bridget-desktop. Exécuter dans l'ordre. Toutes les histoires P1 s'appuient sur les contrôles du socle. Leurs essais peuvent être relus séparément. Aucune exécution sur les données personnelles pour les scénarios d'écriture.
+
+## Préparation
+
+- [x] T001 Comparer la base privée installée et les distributions de scripts/build.mjs, recueillir les témoins de test/browser.mjs et la taille réelle de l'historique avant modification (FR01, FR10).
+
+## Contrats de lecture
+
+- [x] T002 Dans test/overview.test.mjs et test/network.test.mjs couvrir les périodes, la projection fermée, les sommes, les preuves contradictoires, l'identité, les refus et les indisponibilités avant le raccordement (FR02 à FR06).
+- [x] T003 Dans main/overview.mjs lire les mesures et les missions du coordinateur hors boucle principale, sans écrire. Réutiliser la tarification, l'état des machines et les incidents de la console, avec plafond et erreurs indépendantes (FR03 à FR05, FR09).
+- [x] T004 Dans main/history.mjs et main/anchors.mjs rapprocher les travaux du bureau et les admissions importées sans copie durable des contenus. Vérifier la priorité, les reprises, les groupes, le propriétaire, le tour, la garde et la durée sur un historique dense (FR05, FR06).
+- [x] T005 Dans main/server.mjs, main/network.mjs, main/web.mjs, preload.cjs et renderer/client.mjs réserver les lectures aux postes et appareils admis. Tester le refus d'un pair, une révocation, une version décalée et les deux pannes séparément (FR02, FR03).
+
+## US1 P1 Reprendre son travail
+
+- [x] T006 [US1] Dans renderer/layout.mjs, renderer/navigation.mjs, renderer/app.mjs et renderer/overview.mjs intégrer les destinations, le retour et la conservation du brouillon, sans perdre le terminal ni l'accès aux préférences (FR01, FR06).
+- [x] T007 [US1] Dans main/web.mjs, renderer/overview.mjs et scripts/portal.mjs relier les anciens favoris et les outils avancés. Vérifier une entrée sans association, les deux adresses et la réversibilité de la règle (FR02).
+
+## US2 P1 Expliquer un pic
+
+- [x] T008 [US2] Dans test/usage.test.mjs puis renderer/usage.mjs et renderer/overview.css produire les filtres croisés, courbes accessibles, détail d'un jour, coûts, limites et répartition. Tester les périodes, tarifs absents et totaux, sans doubler une mission (FR04, FR05).
+- [x] T009 [US2] Dans renderer/conversation.mjs, renderer/receipts.mjs, renderer/panels.mjs et renderer/overview.mjs relier passage, reçu et graphique au niveau prouvé. Refaire trois allers-retours avec sélection et filtre conservés (FR05, FR06).
+
+## US3 P1 Préparer la suite
+
+- [x] T010 [US3] Dans renderer/picker.mjs, renderer/composer.mjs et renderer/subscriptions.mjs montrer les limites et le choix compatible, sa portée et sa fraîcheur. Vérifier compte imposé, compte partagé, inconnu et reprise (FR07, FR08).
+- [x] T011 [US3] Dans renderer/overview.mjs et renderer/settings.mjs relier les abonnements aux agents concernés puis à leur échange. Préserver la sélection en cours et la distinction entre décision et exécution. Vérifier l'absence de renvoi (FR06 à FR08).
+
+## US4 P1 Intervenir au bon endroit
+
+- [x] T012 [US4] Dans renderer/activity.mjs et renderer/overview.mjs réunir missions, dépendances, reçus, incidents, machines et liens de suivi. Tester machine en panne, historique clos et accès sans intégration (FR03, FR09).
+- [x] T013 [US4] Dans renderer/activity.mjs et renderer/receipts.mjs présenter les décisions et blocages actionnables. Vérifier le refus à distance, la confirmation propriétaire et la fin distincte de l'accord (FR09).
+
+## Vérification transversale
+
+- [x] T014 Dans test/browser.mjs et les essais du bureau exécuter les quatre parcours et les refus sur profils isolés. Contrôler thèmes, bandes, clavier, mobile, erreurs, tailles et captures, corriger la grappe des défauts avec renderer/overview.css (FR01 à FR09).
+- [x] T015 Documenter la procédure privée et le retour dans README.md. Valider version de package.json, fabrication signée, contrôles statiques, ensemble des tests et absence de contenus privés dans les destinations publiques (FR10).
+
+L'intégration, les installations et leurs preuves de fonctionnement suivent les contrôles de convergence et d'audit. Elles ne sont jamais déduites des coches.
+
+## Convergence
+
+- [x] T016 (FR05, FR06) Distinguer dans main/anchors.mjs et renderer/metrics.mjs une demande unique d'un passage identifié par son journal de travail. Dans renderer/app.mjs et renderer/mission.mjs vérifier la nature du passage au retour, rendre les liens des journaux accessibles dans les deux sens y compris pour les messages des intégrations. Ajouter des contre-exemples dans test/overview.test.mjs et le trajet dans le navigateur. En l'absence de passage certain, rester au fil. Premier examen du 21 décembre, une attribution de travail peut viser un message sans demande unique.
+
+- [x] T017 (FR03, FR05, FR06, FR07, FR10) Vérifier les réponses des postes et les droits des deux côtés, limiter les références aux dossiers connus, accepter deux périodes à la fois et exclure les refus. Contrôler les cas de main/server.mjs, main/anchors.mjs, main/overview.mjs et renderer/mission.mjs avec test/network.test.mjs et test/overview.test.mjs.

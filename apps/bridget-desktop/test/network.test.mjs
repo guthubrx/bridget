@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { connectPeers } from '../main/peers.mjs'
 import { stations } from './stations.mjs'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -304,4 +305,182 @@ test('un port de pair indisponible au démarrage laisse le poste local ouvert et
   const result=await b.call('tree',{},a.id)
   assert.equal(result.projects[0].id,profile.id)
   assert.equal(result.jobs.length,0)
+})
+
+test('un favori ou une connexion au site ne suffit pas pour lire la consommation',async t=>{
+  const entered=Promise.withResolvers(),release=Promise.withResolvers()
+  const {post,pair,devices}=await portal(t,{invoke:async(q,d)=>{
+    entered.resolve(d)
+    await release.promise
+    return {confidential:'valeur privée'}
+  }})
+  const body=JSON.stringify({name:'overview',params:{days:7}})
+  assert.equal((await post('api',body)).status,401)
+  const {cookie}=await pair()
+  assert.equal((await post('api',body,{cookie,'x-authenticated-sub':'autre'})).status,401)
+  const running=post('api',body,{cookie})
+  devices.revoke(await entered.promise)
+  release.resolve()
+  const res=await running
+  assert.equal(res.status,401)
+  assert.doesNotMatch(await res.text(),/valeur privée/)
+})
+
+test('mesures réservées au contrôle, sans relais et sans effet sur les échanges si une version manque',async t=>{
+  const [source,viewer,guest]=await stations(t,['centre','poste','visite'])
+  source.config.peers.find(p=>p.id===guest.id).control=false
+  for(const node of [source,viewer,guest])node.config.measurements=source.id
+  let reads=0
+  source.measure=async({days})=>{reads++;return {days,now:1234,samples:[],missions:[]}}
+  await source.open()
+  await viewer.open()
+  await guest.open()
+  assert.equal(allowedRemote('overview',{}),false)
+  assert.equal(allowedRemote('anchors',{}),false)
+  assert.equal((await viewer.call('overview',{days:7})).now,1234)
+  assert.equal(reads,1)
+  await assert.rejects(guest.call('overview',{days:7}),/contrôle|autoris|indisponible/i)
+  await assert.rejects(viewer.call('overview',{days:7,host:'ailleurs'}))
+  await assert.rejects(viewer.call('overview',{days:365}))
+  assert.equal(reads,1)
+  await source.close()
+  await assert.rejects(viewer.call('overview',{days:1}),/injoignable|indisponible/i)
+  assert.ok((await viewer.call('tree')).agents)
+})
+
+test('un lecteur ancien ne masque pas les mesures et les références restent dans le service',async t=>{
+  const [source,viewer,older]=await stations(t,['centre','poste','ancien'])
+  source.config.measurements=source.id
+  viewer.config.measurements=source.id
+  older.config.peers.find(p=>p.id===source.id).control=false
+  const secret=randomUUID()
+  source.measure=async({days})=>({days,now:1234,samples:[],missions:[{id:randomUUID(),request:secret,owner:secret,child:secret}]})
+  await source.open()
+  await viewer.open()
+  await older.open()
+  const incomplete=await source.call('overview',{days:7},older.id)
+  assert.equal(incomplete.linksAvailable,false)
+  assert.doesNotMatch(JSON.stringify(incomplete),new RegExp(secret))
+  const read=()=>source.call('overview',{days:7},viewer.id)
+  const [a,b]=await Promise.all([read(),read()])
+  assert.equal(a.linksAvailable,true)
+  assert.deepEqual(a,b)
+  assert.equal(a.missions[0].link,null)
+  await assert.rejects(older.call('overview',{days:7}),/indisponibles/)
+  assert.ok((await older.call('tree')).agents)
+})
+
+test('un favori survit à la première association sans élargir le droit de lecture',async t=>{
+  const {request,post,devices}=await portal(t,{tools:true})
+  const target='?view=energy&tab=cost&window=30'
+  const head=await request(target,{method:'HEAD'})
+  assert.equal(head.status,200)
+  assert.equal(await head.text(),'')
+  assert.equal((await request('overview.mjs',{method:'HEAD'})).status,401)
+  const html=await (await request(target+'&token=SECRET&return=https://ailleurs')).text()
+  assert.match(html,/Ouvrir mon bureau/)
+  assert.match(html,/href="\/outils\?view=energy&amp;tab=cost&amp;window=30"/)
+  assert.doesNotMatch(html,/SECRET|ailleurs|app\.mjs/)
+  assert.equal((await request('portal-entry.js')).status,200)
+  assert.equal((await request('overview.mjs')).status,401)
+  const response=await post('pair',new URLSearchParams({code:devices.issue().code,name:'Téléphone',favorite:target+'&token=SECRET'}))
+  assert.equal(response.headers.get('location'),'/bureau/'+target)
+  const cookie=response.headers.get('set-cookie').split(';')[0]
+  const inbox=await request(target,{},{cookie})
+  assert.equal(inbox.status,200)
+  assert.match(inbox.headers.get('content-security-policy'),/frame-src https:\/\/[^/]+\/outils/)
+  assert.match(await inbox.text(),/portal-entry\.js/)
+  assert.equal((await request('index.html?view=energy',{},{cookie})).status,404)
+  assert.equal((await post('api?view=energy','{}',{cookie})).status,404)
+})
+test('un autre portail ne donne pas accès aux outils de gestion',async t=>{
+  const {request,pair}=await portal(t,{tools:true,requireSSO:false})
+  assert.doesNotMatch(await (await request('?view=settings')).text(),/outils\?|portal-entry\.js/)
+  const auth=await request('?view=settings',{},{cookie:(await pair()).cookie})
+  assert.match(await auth.text(),/frame-src 'none'/)
+})
+
+test('un poste ancien ne renvoie pas une erreur technique de lecture',async t=>{
+  const [a]=await stations(t,['centre'])
+  a.config.measurements=a.id
+  a.measure=()=>({now:1234,samples:[]})
+  await a.open()
+  await assert.rejects(a.call('overview',{days:7}),/Mettez à jour le service de mesures/)
+})
+
+test('le droit de rapprochement est explicite et ne donne aucun droit de gestion',async t=>{
+  const [a,b,c]=await stations(t,['centre','poste','visite'])
+  b.config.measurements=a.id
+  const centre=b.config.peers.find(p=>p.id===a.id)
+  for(const p of b.config.peers)p.control=false
+  let admin
+  b.network=context=>{
+    admin=context.admin
+    return connectPeers(context)
+  }
+  await b.open()
+  const run=(from,action='anchors')=>Promise.resolve().then(()=>admin(from,{action,refs:[],nonce:randomUUID()}))
+  for(const from of [c.id,a.id]){
+    await assert.rejects(run(from),/ne peut pas consulter/)
+    await assert.rejects(run(from,'anchorScope'),/ne peut pas consulter/)
+  }
+  centre.readLinks=true
+  assert.deepEqual(await run(a.id),[])
+  await assert.rejects(run(a.id,'issue'),/contrôle/)
+  await assert.rejects(run(c.id),/ne peut pas consulter/)
+})
+
+test('deux périodes concurrentes, références minimales et liens reçus incomplets ou décalés',async t=>{
+  const [a,b]=await stations(t,['centre','archives'])
+  a.config.measurements=a.id
+  b.config.measurements=a.id
+  b.config.peers[0].control=false
+  b.config.peers[0].readLinks=true
+  const owners=[randomUUID(),randomUUID(),randomUUID()]
+  const missions=owners.map(owner=>({id:randomUUID(),owner,child:randomUUID(),request:randomUUID()}))
+  const hidden=missions[2]
+  a.measure=({days})=>({now:1234,days,samples:[],missions:days===7?missions.slice(0,1):missions})
+  let damage,reads=0,passed
+  a.network=async context=>{
+    const mesh=await connectPeers(context)
+    return {...mesh,async manage(to,q){
+      const res=await mesh.manage(to,q)
+      if(q.action!=='anchors')return res
+      reads++
+      passed=q.refs
+      return damage?damage(res):res
+    }}
+  }
+  await a.open()
+  await b.open()
+  const p=b.store.project(b.dir)
+  const expected=owners.slice(0,2).map((owner,index)=>{
+    const agent=b.store.agent(p.id,{name:'Équipe '+index,address:owner,kind:'contact'})
+    const f=b.store.newThread(agent.id)
+    b.store.run("INSERT INTO origins(thread,source,remote,address,originRoot) VALUES(?,'t3',?,?,'/projet')",f.id,randomUUID(),owner)
+    return f.id
+  })
+  const read=(days=30)=>a.call('overview',{days},b.id)
+  const [first,second]=await Promise.all([read(7),read(30)])
+  assert.ok(first.linksAvailable&&second.linksAvailable)
+  assert.equal(reads,2)
+  assert.equal(first.missions[0].link.thread,expected[0])
+  assert.deepEqual(second.missions.map(m=>m.link?.thread),[...expected,undefined])
+  await read()
+  assert.equal(passed.length,2)
+  for(const v of Object.values(hidden))assert.ok(!JSON.stringify(passed).includes(v))
+  for(const modify of [r=>r.toReversed(),r=>r.slice(1),()=>({}),r=>[{...r[0],link:{...r[0].link,extra:'SECRET'}},r[1]],
+    r=>[{...r[0],link:{...r[0].link,proof:'both',message:-1}},r[1]]]){
+    damage=modify
+    const bad=await read()
+    assert.equal(bad.linksAvailable,false)
+    assert.ok(bad.missions.every(m=>m.link===null))
+    assert.ok(!JSON.stringify(bad).includes('SECRET'))
+  }
+  damage=null
+  assert.ok((await read()).linksAvailable)
+  a.config.peers[0].control=false
+  const sent=reads
+  assert.equal((await read()).linksAvailable,false)
+  assert.equal(reads,sent)
 })

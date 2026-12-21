@@ -58,6 +58,9 @@ test('préparer un poste sans fenêtre exige le bon certificat et préserve le s
   assert.ok(existsSync(join(target,'app/scripts/install.mjs')))
   assert.throws(()=>prepare(a.dir,config,trust,service,target),/Identification/)
   config.portal.requireSSO=true
+  assert.throws(()=>prepare(a.dir,{...config,measurements:'inconnu'},trust,service,target),/poste de mesure/)
+  assert.throws(()=>prepare(a.dir,{...config,portal:undefined,tools:true},trust,service,target),/connexion centralisée/)
+  config.measurements=b.id
   assert.throws(()=>prepare(a.dir,config,trust,service,target),/certificat/)
   config.peers[0].fingerprint=who.empreinte
   delete config.portal

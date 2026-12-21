@@ -7,9 +7,29 @@ import { requireThat } from './store.mjs'
 const pageSize=50
 const maxPart=128*1024
 export const digest=bytes=>createHash('sha256').update(bytes).digest('hex')
-const unpack=bytes=>JSON.parse(inflateRawSync(bytes).toString())
+export const unpack=(bytes,limit)=>JSON.parse(inflateRawSync(bytes,limit?{maxOutputLength:limit}:{}).toString())
 const offsetOf=n=>Number.isSafeInteger(n)&&n>=0?n:0
 const json=JSON.stringify
+// Le détail d'origine reste disponible, le journal présente l'action.
+export const delegation=name=>/^(?:mcp__bridget__|bridget\.|Run mcp_bridget_)?bridget_(auto_delegate|delegate|delegate_graph)$/.exec(name)?.[1]
+const names={auto_delegate:'Délégation automatique',delegate:'Délégation à un agent',delegate_graph:'Délégation en plusieurs étapes'}
+
+// Une consultation ultérieure peut retrouver un tour enrichi d’une autre
+// demande. À la lecture comme au clic on vérifie tout le tour, hors pagination.
+export function passageReader(db){
+  const messages=db.prepare(`SELECT
+    count(*) FILTER(WHERE role='user') AS users,max(id) FILTER(WHERE role='user') AS userId,
+    count(*) FILTER(WHERE json_extract(meta,'$.steps')>0) AS points,
+    max(id) FILTER(WHERE json_extract(meta,'$.steps')>0) AS pointId FROM messages
+    WHERE thread=? AND json_extract(meta,'$.turn')=? AND json_extract(meta,'$.origin')='t3'
+      AND job IS NULL AND NOT coalesce(json_extract(meta,'$.inherited'),0)`)
+  return (thread,turn)=>{
+    const a=messages.get(thread,turn)
+    if(a.users===1)return {message:a.userId,focus:'question'}
+    if(a.points===1)return {message:a.pointId,focus:'work'}
+    return null
+  }
+}
 
 export class History {
   constructor(store){
@@ -37,6 +57,8 @@ export class History {
         label TEXT NOT NULL,detail TEXT NOT NULL REFERENCES outputs(hash), UNIQUE(thread,turn,ref));
       CREATE INDEX IF NOT EXISTS by_turn ON steps(thread,turn,position);
       CREATE INDEX IF NOT EXISTS by_output ON steps(detail);
+      CREATE INDEX IF NOT EXISTS by_delegation ON steps(thread,turn,detail)
+        WHERE kind='dynamic_tool' AND instr(lower(label),'bridget')>0 AND instr(lower(label),'delegat')>0;
       CREATE TRIGGER IF NOT EXISTS remove_output AFTER DELETE ON steps BEGIN
         DELETE FROM outputs WHERE hash=old.detail AND NOT EXISTS(SELECT 1 FROM steps WHERE detail=old.detail);
       END;
@@ -89,6 +111,7 @@ export class History {
       ORDER BY position,id LIMIT ? OFFSET ?`,id,turn,pageSize+1,from)
     const more=rows.length>pageSize
     if(more)rows.pop()
+    for(const row of rows)if(row.kind==='dynamic_tool')row.label=names[delegation(row.label)]||row.label
     return {rows,next:more?from+pageSize:null,meta:this.s.one('SELECT meta FROM turns WHERE thread=? AND turn=?',id,turn)?.meta}
   }
   detail({id,event,offset}){

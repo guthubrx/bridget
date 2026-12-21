@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { evidence } from './evidence.mjs'
+
+export async function measures(owner,relay,p,ids){
+  await owner.call('connect',{id:p.id})
+  const address=owner.store.pref('owner:'+p.identity)
+  assert.ok(address)
+  const recipient=owner.store.tree().agents.find(a=>a.name==='Sol et raccords')
+  const blocked=owner.store.newThread(recipient.id,'Vérification des profils')
+  owner.store.run('UPDATE threads SET options=? WHERE id=?',JSON.stringify({engine:'codex',account:'codex-Renfort'}),blocked.id)
+  owner.store.draft(blocked.id,0,{text:'Vérifie les deux derniers profils.',files:[]})
+  const jobs=owner.store.thread(ids.f).jobs
+  const completed=jobs.find(j=>j.phase==='finished')
+  const rows=[completed,jobs.find(j=>j.phase==='decision'),jobs.find(j=>j.phase==='working')]
+  assert.ok(rows.every(j=>j?.task),'une mission de chaque état')
+  const remote=randomUUID(),group=randomUUID()
+  const now=Date.parse('2026-12-21T17:00:00Z')/1000
+  // Le reçu et le relevé doivent représenter le même travail, quelle que soit la date du test.
+  const started=now-3*86400-7200-240
+  const events=completed.events.map(e=>({...e,time:e.time-completed.started+started*1000}))
+  owner.store.run('UPDATE jobs SET started=?,ended=?,events=?,details=? WHERE key=?',started*1000,(started+244)*1000,
+    JSON.stringify(events),JSON.stringify({...completed.details,machine:'atelier'}),completed.key)
+  owner.store.run('UPDATE messages SET time=? WHERE job=?',started*1000,completed.key)
+  owner.store.run('UPDATE messages SET time=? WHERE id=?',(started+244)*1000,completed.result)
+  const missions=rows.map((j,i)=>({
+    id:j.task,owner:address,child:j.child,project:'Twinz',machine:i===1?'maison':'atelier',
+    step:i?j.payload.question:'Vérification du passage',group,depends:i?['Vérification du passage']:[],
+    model:i===2?'claude-opus-5-5':'gpt-6.3-astra',engine:i===2?'claude':'codex',effort:i?'high':'persistent',speed:'standard',round:1,
+    state:j.phase==='finished'?'result_available':j.phase==='decision'?'paused':'working',
+    created:started+i*300,started:started+i*300,ended:i?null:started+244,updated:i?now-90:started+244,
+    admission:i?null:{account:'Principal',engine:'codex',machine:'atelier',model:'gpt-6.3-astra',effort:'persistent'}
+  }))
+  missions.push({id:remote,owner:randomUUID(),machine:'maison',project:'Atelier',state:'result_available',
+    model:'gemini-4-neon',engine:'antigravity',created:now-7*86400,ended:now-3600,depends:[]})
+  const sample=(id,task,day,n,provider,model,project='Twinz',machine='atelier')=>({
+    id,task,project,machine,model,provider,at:now-day*86400-7200,
+    input:n,read:3*n,write:n,output:n,n:1,cost:provider==='ollama'?null:n/36000,speed:'standard'
+  })
+  const all=[]
+  for(let i=0;i<7;i++){
+    all.push(sample(all.length+1,i===3?completed.task:null,i,[10000,5000,3070,37500,16000,6000,2600][i],'codex','gpt-6.3-astra'))
+    all.push(sample(all.length+1,i<3?rows[2].task:null,i,[2500,6580,3800,8400,1350,4000,800][i],'claude','claude-opus-5-5'))
+    all.push(sample(all.length+1,remote,i,[850,1580,2800,6400,2500,1800,220][i],'antigravity','gemini-4-neon','Atelier','maison'))
+  }
+  all.push(sample(all.length+1,null,1,1220,'ollama','qwen2.5:7b','Atelier','maison'))
+  relay.config.measurements=relay.id
+  relay.config.tools=true
+  const source={mode:'active',refusals:0,tracked:missions.find(m=>m.id===remote)}
+  relay.measure=async({days,fleet,limits})=>{
+    if(limits)return {now,accounts:[{engine:'codex',label:'Studio',machines:['atelier','maison'],fresh:true,
+      windows:[{i:0,label:'5h',percent:64},{i:1,label:'7j',percent:82}]},
+      {engine:'claude',label:'Production',machines:['maison'],fresh:true,exhausted:true,windows:[{i:0,label:'5h',percent:0}]}]}
+    if(fleet)return {now,machines:[{id:'atelier',reachable:true,master:false,system:'macOS',engines:['codex','claude'],version:'1.0'},
+      {id:'maison',reachable:false,master:true,system:'Linux',engines:[]}],
+      incidents:[{id:'local',title:'Vérifier la liaison du poste',state:'open',count:3,at:now-580,human:true}]}
+    if(source.mode==='offline')throw Error('Source de mesures indisponible.')
+    if(source.mode==='empty')return {days,now,samples:[],missions:[],priced:false,totalCost:null}
+    const samples=all.filter(r=>r.at>=now-days*86400)
+    return {days,now,samples,missions,priced:true,totalCost:samples.reduce((n,r)=>n+(r.cost||0),0)}
+  }
+  return source
+}
+export async function journey(page,owner,ids,output,source){
+  const before=await owner.call('thread',{id:ids.f})
+  const draft=await page.inputValue('#msg')
+  const side=id=>page.click('#links [data-id="'+id+'"]')
+  const act=(name,id)=>page.locator('[data-act="'+name+'"]'+(id?'[data-id="'+id+'"]':'')).first().click()
+  const save=async name=>{
+    await page.mouse.move(1,1)
+    await page.evaluate(()=>document.fonts.ready)
+    if(output)await evidence(page,output,name)
+    const dimensions=await page.evaluate(()=>{
+      const ov=document.getElementById('overview'),shell=document.getElementById('appShell')
+      return [shell.getBoundingClientRect().bottom-innerHeight,document.documentElement.scrollWidth-innerWidth,
+        ov.hidden?0:ov.scrollWidth-ov.clientWidth,ov.hidden?0:ov.getBoundingClientRect().bottom-innerHeight]
+    })
+    assert.deepEqual(dimensions,[0,0,0,0],name+' occupe toute la fenêtre, sans débordement')
+  }
+  await side('usage')
+  await page.waitForSelector('.ovBig')
+  await save('unifie-01-jetons')
+  await act('usageTab','cost')
+  assert.match(await page.innerText('#overview'),/sans tarif/)
+  assert.equal(await page.locator('.ovGraph svg g').count(),3,'Une série sans aucun tarif ne vaut pas zéro.')
+  assert.equal(await page.locator('.ovEngine').count(),4,'Le moteur sans tarif reste visible.')
+  await act('theme')
+  await save('unifie-02-cout')
+  await act('theme')
+  await act('usageTab','tokens')
+  await act('period','1')
+  await page.waitForSelector('.ovExplore[max="24"]')
+  await act('period','90')
+  await page.waitForSelector('.ovExplore[max="90"]')
+  await act('period','7')
+  await page.waitForSelector('.ovExplore[max="7"]')
+  await act('usageFilters')
+  await page.selectOption('#modal [name=project]',{label:'Twinz'})
+  await page.selectOption('#modal [name=machine]',{label:'Mac de l’atelier'})
+  await page.click('#modal [type=submit]')
+  await page.waitForSelector('.ovChips')
+  await page.focus('.ovExplore')
+  await page.keyboard.press('End')
+  for(let i=0;i<3;i++)await page.keyboard.press('ArrowLeft')
+  assert.match(await page.innerText('.ovTip'),/18 décembre/)
+  await save('unifie-03-point')
+  await page.keyboard.press('Enter')
+  await page.waitForSelector('.ovInsight [data-act=reachMission]')
+  for(let i=0;i<3;i++){
+    assert.match(await page.innerText('.ovInsight'),/Sélection du 18 décembre/)
+    assert.equal(await page.locator('.ovChips [data-act=removeUsageFilter]').count(),2)
+    assert.match(await page.innerText('.ovInsight [data-act=reachMission]'),/Voir la demande/)
+    await page.click('.ovInsight [data-act=reachMission]')
+    await page.waitForSelector('.foundMessage')
+    await page.waitForSelector('#right .receiptsPage h2')
+    assert.equal(await page.inputValue('#msg'),draft)
+    await page.waitForSelector('#right .missionReceipt')
+    assert.match(await page.innerText('#right .receiptsPage'),/225\s000/)
+    assert.match(await page.innerText('#right .receiptsPage'),/18 déc\./)
+    if(!i)await save('unifie-04-recu')
+    await act('returnScreen')
+    await page.waitForSelector('.ovInsight')
+  }
+  await page.setViewportSize({width:390,height:844})
+  await save('unifie-05-mobile')
+  await page.setViewportSize({width:1420,height:900})
+  await act('returnToWork')
+  await act('closePanel')
+  await page.waitForSelector('.workMark')
+  await page.locator('.workMark').first().click()
+  await page.waitForSelector('#right .missionReceipt')
+  await page.waitForSelector('.routeQuota:not([hidden])')
+  const quotaFits=()=>page.locator('.routeQuota').evaluate(e=>{
+    const route=e.closest('.route')
+    const visible=x=>x.clientWidth&&x.scrollWidth>x.clientWidth+1
+    return ![e,route,...route.querySelectorAll('span')].some(visible)
+  })
+  for(const width of [1220,1366,1420]){
+    await page.setViewportSize({width,height:900})
+    assert.ok(await quotaFits(),'Le modèle et le quota restent lisibles à '+width+' px avec le reçu ouvert.')
+  }
+  await save('unifie-06-travail')
+  await page.click('.receiptsPage [data-act=missionConsumption]')
+  await page.waitForSelector('.ovChips')
+  assert.match(await page.innerText('.ovChips'),/mission sélectionnée/)
+  await act('removeUsageFilter','tasks')
+  await act('returnToWork')
+  await act('closePanel')
+  await page.click('.route')
+  await page.waitForSelector('.modelOption')
+  assert.match(await page.innerText('.pickForecast'),/Auto · Principal · 64 % sur 5 h/)
+  await save('unifie-07-choix')
+  await page.selectOption('.picker [name=account]','codex-Travail')
+  await page.selectOption('.picker [name=machine]','monordinateur')
+  assert.equal(await page.inputValue('.picker [name=account]'),'codex-Travail')
+  assert.match(await page.innerText('.pickForecast'),/Compte indisponible/)
+  await page.selectOption('.picker [name=machine]','')
+  await page.click('[data-pick=limits]')
+  await page.waitForSelector('.ovAccount')
+  assert.match(await page.innerText('.ovBalances'),/Prochains envois · Twinz/)
+  assert.equal(await page.locator('.ovAccount').count(),3)
+  await save('unifie-08-limites')
+  await page.selectOption('.ovQuotaScope select','all')
+  await page.waitForSelector('.ovAccount:has-text("Studio")')
+  assert.equal(await page.locator('.ovAccount').count(),2)
+  await save('unifie-09-parc')
+  await act('returnToWork')
+  await page.waitForSelector('.modelOption')
+  assert.equal(await page.inputValue('.picker [name=account]'),'codex-Travail')
+  assert.match(await page.innerText('.pickForecast'),/Travail · 32 %/)
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('.picker',{state:'detached'})
+  assert.equal(await page.inputValue('#msg'),draft)
+  await side('activity')
+  await page.waitForSelector('.ovFamily')
+  assert.equal(await page.locator('.ovFamily').count(),2)
+  assert.equal(await page.locator('.ovBranch .ovStep').count(),4)
+  const waiting=page.locator('.ovStep').filter({hasText:'Mesure des pentes'})
+  assert.match(await waiting.innerText(),/À décider/)
+  assert.match(await page.locator('.ovStep').filter({hasText:'Contrôle visuel'}).innerText(),/En cours/)
+  await save('unifie-10-activite')
+  await page.locator('.ovStep').filter({hasText:'Mesure des pentes'}).locator('[data-act=missionDetails]').click()
+  assert.match(await page.innerText('#modal'),/Étapes nécessaires/)
+  await act('missionTools')
+  const tools=page.frameLocator('iframe')
+  await tools.locator('#mainPane').waitFor()
+  await tools.locator('#mainSidebar').waitFor({state:'hidden'})
+  assert.match(await page.locator('iframe').getAttribute('src'),/^\/outils\?view=activity&task=.+embed=drawer/)
+  await act('backToSource')
+  await act('activityFilters')
+  await page.selectOption('#modal [name=state]','pause')
+  await page.click('#modal [type=submit]')
+  await page.waitForSelector('[data-act=removeMissionFilter]')
+  assert.equal(await page.locator('.ovBranch .ovStep').count(),1)
+  await act('removeMissionFilter','state')
+  await act('activityTab','machines')
+  await page.waitForSelector('.ovEnginesLine')
+  assert.match(await page.innerText('#overview'),/Injoignable/)
+  await save('unifie-11-machines')
+  await act('machineActivity','maison')
+  await page.waitForSelector('.ovFamily')
+  const atHome=await page.locator('.ovStep').allInnerTexts()
+  assert.equal(atHome.length,2)
+  assert.ok(atHome.some(t=>t.includes('Mesure des pentes')))
+  assert.ok(atHome.some(t=>t.includes('Gemini-4-Neon')))
+  assert.ok(atHome.every(t=>!t.includes('Contrôle visuel')))
+  await act('removeMissionFilter','machine')
+  await act('activityTab','machines')
+  await act('machineUsage','maison')
+  await page.waitForSelector('.ovBig')
+  assert.match(await page.innerText('.ovChips'),/maison/)
+  await side('activity')
+  await act('activityTab','incidents')
+  await page.waitForSelector('[data-act=manage][data-id=incidents]')
+  await save('unifie-12-incidents')
+  await side('attention')
+  await page.waitForSelector('[data-act=fixDraft]')
+  assert.match(await page.innerText('#overview'),/Lire le relevé/)
+  assert.equal(await page.innerText('#links .needCount'),'3')
+  await save('unifie-13-decisions')
+  await act('jobSource')
+  await page.waitForSelector('.decisionFacts')
+  assert.match(await page.innerText('#right'),/mesures\.csv/)
+  assert.match(await page.innerText('#right'),/dans l’application sur Mac de l’atelier/)
+  assert.equal(await page.locator('[data-act=allow]').count(),0)
+  const tabs=await page.locator('#tabs .tab [data-act=selectTab]').allTextContents()
+  assert.equal(new Set(tabs).size,tabs.length)
+  assert.ok(tabs.some(t=>t.includes('Mesure des pentes')))
+  await save('unifie-14-permission')
+  await act('returnScreen')
+  await act('projectLimits')
+  await page.waitForSelector('.ovBalances [data-act=fixDraft]')
+  assert.match(await page.innerText('.ovBalances .ovJob'),/Vérification des profils/)
+  assert.equal(await page.innerText('#links .needCount'),'3')
+  await act('fixDraft')
+  await page.waitForSelector('.modelOption')
+  assert.equal(await page.inputValue('.picker [name=account]'),'codex-Renfort')
+  assert.equal(await page.inputValue('#msg'),'Vérifie les deux derniers profils.')
+  await page.keyboard.press('Escape')
+  await act('returnScreen')
+  await page.waitForSelector('.ovBalances [data-act=fixDraft]')
+  await side('attention')
+  await page.setViewportSize({width:390,height:844})
+  await page.waitForSelector('[data-act=fixDraft]')
+  await save('unifie-15-decision-mobile')
+  await act('fixDraft')
+  await page.waitForSelector('.modelOption')
+  assert.equal(await page.inputValue('#msg'),'Vérifie les deux derniers profils.')
+  await page.keyboard.press('Escape')
+  // Le retour sur téléphone utilise le bouton du fil, pas le volet masqué.
+  await page.click('#heading [data-act=returnScreen]')
+  await act('jobSource')
+  await page.waitForSelector('.decisionFacts')
+  await page.setViewportSize({width:1420,height:900})
+  await act('closePanel')
+  assert.equal(await page.inputValue('#msg'),draft)
+  // Une perte de la source ne doit pas laisser les anciens chiffres à l’écran.
+  await side('usage')
+  await act('usageTab','tokens')
+  await page.waitForSelector('.ovBig')
+  source.mode='offline'
+  await act('refreshOverview')
+  await page.waitForSelector('#overview [data-act=refreshOverview]')
+  assert.equal(await page.locator('.ovBig').count(),0)
+  assert.equal(source.refusals,1,'Une seule erreur attendue pendant la coupure simulée.')
+  assert.match(await page.innerText('#overview'),/Mesures indisponibles/)
+  await save('unifie-17-indisponible')
+  source.mode='empty'
+  await page.click('#overview [data-act=refreshOverview]')
+  await page.waitForSelector('.ovEmpty:has-text("Aucune mesure")')
+  assert.equal(await page.locator('.ovBig').count(),0)
+  await save('unifie-18-vide')
+  source.mode='active'
+  await act('refreshOverview')
+  await page.waitForSelector('.ovBig')
+  await act('usageTab','limits')
+  await page.waitForSelector('.ovBalances')
+  await act('returnToWork')
+  assert.equal(await page.inputValue('#msg'),draft)
+  const after=await owner.call('thread',{id:ids.f})
+  assert.equal(after.draft.text,before.draft.text)
+  assert.deepEqual(after.jobs.map(j=>j.key),before.jobs.map(j=>j.key))
+  assert.equal(after.messages.length,before.messages.length)
+  console.log('Mesures, 3 retours au passage, reçu et conservation du brouillon vérifiés')
+}
+
+export async function importedJourney(page,source,reading,output){
+  const task=reading.tracked
+  task.request='consultation-du-journal'
+  task.owner=source.ids.a
+  const label='J’ai regroupé les deux vérifications.'
+  source.turn('a',6,[
+    {...source.user,text:'Vérifie le plan.'},{...source.user,text:'Vérifie aussi les accès.'},
+    {type:'dynamic_tool',toolName:'mcp__bridget__bridget_auto_delegate',input:{request_id:task.request},output:{task_id:task.id}},
+    {...source.final,text:label}
+  ])
+  await page.getByText(label,{exact:true}).first().waitFor({timeout:11000})
+  const button='[data-act=reachMission][data-id="'+task.id+'"]'
+  await page.click('#links [data-id=activity]')
+  await page.waitForSelector('.ovFamily')
+  await page.click('#tools [data-act=refreshOverview]')
+  await page.waitForSelector(button)
+  assert.match(await page.innerText(button),/Voir le travail/)
+  await page.click(button)
+  await page.waitForSelector('.activity.foundMessage[open] .archivedStep')
+  assert.match(await page.innerText('.activity.foundMessage summary + .activityBody'),/Délégation automatique/)
+  await page.waitForSelector('.missionReceipt')
+  assert.match(await page.innerText('#right'),/journal identifie ce travail/)
+  await page.waitForSelector('.workMark[data-act=workReceipt]')
+  if(output)await evidence(page,output,'unifie-19-journal')
+  await page.click('#tabs [data-act=closePanel]')
+  await page.locator('.workMark[data-act=workReceipt]').first().click()
+  assert.match(await page.innerText('#right'),/journal identifie ce travail/)
+  await page.click('#tabs [data-act=closePanel]')
+  console.log('Demande groupée synchronisée, journal et reçu vérifiés dans les deux sens.')
+}

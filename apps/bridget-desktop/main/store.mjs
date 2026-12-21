@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, existsSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { custody,installCustody,writable } from './custody.mjs'
-import { History } from './history.mjs'
+import { History,passageReader } from './history.mjs'
 
 export const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
 export function requireThat(condition,message) {
@@ -189,8 +189,10 @@ export class Store {
   pendingJobs(){
     return this.all(`SELECT key,thread,project,kind,phase,child,task,started,
        (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,
-       substr(json_extract(payload,'$.question'),1,160) AS question FROM jobs
-       WHERE phase NOT IN ('finished','cancelled','failed','refused') ORDER BY started DESC LIMIT 200`)
+       substr(json_extract(payload,'$.question'),1,160) AS question,
+       CASE WHEN phase='decision' THEN substr(json_extract(details,'$.pending[0].summary'),1,240) END AS summary FROM jobs
+       WHERE phase NOT IN ('finished','cancelled','failed','refused')
+       ORDER BY phase IN ('decision','paused','unknown') DESC,started DESC LIMIT 200`)
   }
   newThread(agent,title='Nouvel échange') {
     const id=randomUUID(),a=this.must('agents',agent)
@@ -242,9 +244,15 @@ export class Store {
     if(change.changes!==1)throw Object.assign(Error('Brouillon modifié ailleurs. Choisissez la version à conserver.'),{status:409})
     return {version:version+1}
   }
-  list({project,agent,archived=false,query='',offset=0,favorites=false}={}) {
+  list({project,agent,archived=false,query='',offset=0,favorites=false,drafts=false}={}) {
     let sql=`SELECT t.id,t.agent,t.project,t.target,t.title,t.updated,t.favorite,t.archived,a.name FROM threads t JOIN agents a ON t.agent=a.id WHERE 1=1`
     const args=[]
+    if(drafts===true){
+      sql=`SELECT t.id,t.agent,t.project,t.target,t.title,t.version,json_remove(t.options,'$.reason') AS options
+        FROM threads t JOIN agents a ON t.target=a.id
+        WHERE t.archived=0 AND a.kind='auto' AND a.project=t.project
+          AND (length(trim(json_extract(t.draft,'$.text')))>0 OR json_array_length(t.draft,'$.files')>0)`
+    }
     if(archived!==null){sql+=' AND t.archived=?';args.push(bit(archived))}
     if(favorites) sql+=' AND t.favorite=1'
     if(project){sql+=' AND t.project=?';args.push(project)}
@@ -289,7 +297,9 @@ export class Store {
     const jobs=keys.length?this.all('SELECT * FROM jobs WHERE thread=? AND key IN ('+keys.map(()=>'?').join(',')+') ORDER BY started',id,...keys):[]
     const first=messages[0],last=messages.at(-1)
     const lease=custody(this,f.agent)
-    return {...f,messages,jobs,generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
+    const turn=around&&messages.find(m=>m.id===around)?.meta?.turn
+    const point=turn&&passageReader(this.db)(id,turn)
+    return {...f,messages,jobs,...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
       hasOlder:Boolean(first&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)<(?,?) LIMIT 1',id,first.time,first.id)),
       hasNewer:Boolean(around&&last&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)>(?,?) LIMIT 1',id,last.time,last.id))}
   }

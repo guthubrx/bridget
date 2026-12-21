@@ -94,3 +94,31 @@ test('le modèle local respecte également le refus de transmettre un extrait',t
   message('public',1)
   assert.deepEqual(local.history(s,s.getThread(f.id),agent).map(row=>row.content),['public','Réponse public'])
 })
+
+test('fermer le bureau attend la dernière notification des terminaux, même repliés',{skip:process.platform!=='darwin'},async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bd-'))
+  const home=process.env.HOME
+  process.env.HOME=dir
+  const w=new Workspace(null,dir)
+  t.after(async()=>{
+    process.env.HOME=home
+    await w.close()
+    rmSync(dir,{recursive:true,force:true})
+  })
+  let ready
+  const output=new Promise(resolve=>{ready=resolve})
+  const finished=[]
+  const observe=data=>{
+    if(data.type==='terminal'&&data.data.includes('prêt'))ready()
+    if(data.type==='terminal-exit')finished.push(data.id)
+  }
+  const p={id:'test',root:dir}
+  const id=w.terminal(p,80,20,observe)
+  w.input(p,id,{data:'echo prêt\r'})
+  await output
+  await w.close()
+  assert.deepEqual(finished,[id])
+  assert.equal(w.terminals.size,0)
+  await w.close()
+  assert.equal(finished.length,1)
+})

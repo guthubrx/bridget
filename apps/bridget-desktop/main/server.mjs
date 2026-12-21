@@ -11,8 +11,10 @@ import { desktopService } from './service.mjs'
 import { requireThat } from './store.mjs'
 import { enabled } from './bridge.mjs'
 import { createReceiptReader } from '../renderer/checks.mjs'
-import { readRequest, checkRequest, json, replyFailure, handleRemote, exclusive, whileListening } from './network.mjs'
+import { readRequest, checkRequest, checkAnchors, json, replyFailure, handleRemote, exclusive, whileListening } from './network.mjs'
 import { Devices, createPortal } from './web.mjs'
+import { anchorScope,localReferences,verifiedLinks } from './anchors.mjs'
+import { checkOverview,readIsolated } from './overview.mjs'
 import { ArchiveSync } from './sync.mjs'
 import { connectPeers, stationId } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
@@ -35,7 +37,7 @@ function configOf(dir){
   const config=JSON.parse(readFileSync(file,'utf8'))
   return {...config,retirements:verifiedRetirements(dir,config)}
 }
-export async function startStation({dir,config=configOf(dir),binary,cli,env,network}){
+export async function startStation({dir,config=configOf(dir),binary,cli,env,network,measure}){
   const {id,label,portal}=config
   requireThat(stationId(id)&&typeof label==='string','Nom de poste invalide.')
   const release=exclusive(dir)
@@ -50,7 +52,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     for(const res of streams)res.end()
     await Promise.all(servers.map(server=>new Promise(resolve=>{if(server.listening)server.close(resolve);else resolve()})))
     await mesh?.close()
-    service?.close()
+    await service?.close()
     release()
   }
   function changed(){
@@ -72,7 +74,9 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     devices.onRevoke=device=>mesh?.forget(device)
     const list=()=>[{id,label,local:true,origin:portal?.origin},...mesh?.list()||[]]
     const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version
-    const info=()=>({id,label,version,stations:list(),initial:config.initial,incoming:mesh?.incoming?.()})
+    const info=()=>({id,label,version,stations:list(),initial:config.initial,incoming:mesh?.incoming?.(),
+      measurements:!!config.measurements,tools:config.tools===true&&portal?.requireSSO===true,
+      toolsOrigin:list().find(p=>p.id===config.measurements)?.origin})
     const rpc=async (q,remote,device)=>{
       checkRequest(q)
       active++
@@ -93,10 +97,47 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       }finally{active--}
     }
     let transfer
+    const reports=new Map()
+    const resolving=new Map()
+    const canLink=peer=>peer?.control===true||peer?.id===config.measurements&&peer?.readLinks===true
     function administration(from,q){
       requireThat(q&&typeof q==='object','Opération inconnue.')
       const sender=config.peers?.find(p=>p.id===from)
       const control=from===id||sender?.control===true
+      if(q.action==='measures'){
+        requireThat(control&&id===config.measurements,'Lecture réservée au poste de contrôle.')
+        checkOverview(q.params)
+        const key=q.params.fleet?'fleet':q.params.limits?'limits':q.params.days
+        const saved=reports.get(key)
+        if(saved&&(!saved.done||!q.params.refresh&&Date.now()-saved.at<45000))return saved.promise
+        const entry={at:Date.now(),done:false}
+        entry.promise=Promise.resolve().then(()=>measure?measure(q.params):
+          readIsolated(typeof key==='string'?key:'measures',q.params)).then(data=>{
+          entry.done=true
+          return data
+        },e=>{reports.delete(key);throw e})
+        reports.set(key,entry)
+        return entry.promise
+      }
+      if(q.action==='anchors'||q.action==='anchorScope'){
+        requireThat(from===id||canLink(sender),'Ce poste ne peut pas consulter les rattachements.')
+        if(q.action==='anchorScope')return anchorScope(service.store.db,q.nonce)
+        checkAnchors(q.refs)
+        if(!q.refs.length)return []
+        const selection=JSON.stringify(q.refs)
+        if(resolving.has(selection))return resolving.get(selection)
+        // Les quatre périodes se partagent le lecteur. Une même consultation
+        // reste commune aux fenêtres et la suivante survit à un échec.
+        requireThat(resolving.size<4,'Plusieurs lectures sont en cours. Actualisez le relevé dans un instant.')
+        const previous=[...resolving.values()].at(-1)
+        const promise=(async()=>{
+          if(previous)await previous.catch(()=>{})
+          const links=await readIsolated('anchors',q.refs,dir)
+          return links.map((link,i)=>({id:q.refs[i].id,link}))
+        })().finally(()=>resolving.delete(selection))
+        resolving.set(selection,promise)
+        return promise
+      }
       if(['issue','revoke','list','control'].includes(q.action))
         requireThat(control,'Action réservée au poste de contrôle.')
       // Accepter les profils de ce poste ne lui permet ni de saisir une
@@ -124,9 +165,42 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       requireThat(mesh,'Poste non associé.')
       return mesh.manage(station,q)
     }
+    // Seule l'entrée utilisateur orchestre les deux consultations. Le pair
+    // sollicité ne redirige jamais l'appel vers un autre poste.
+    async function overview(station,params){
+      checkOverview(params)
+      requireThat(stationId(config.measurements),'Mesures indisponibles. Ce bureau ne possède pas de source de mesure.')
+      requireThat(!station||list().some(p=>p.id===station),'Poste inconnu.')
+      active++
+      try{
+        let report
+        try{report=await manage(config.measurements,{action:'measures',params})}
+        catch{throw Error('Mesures indisponibles. Vérifiez la connexion et les droits sur le poste de mesure.')}
+        const outdated='Mettez à jour le service de mesures de Bridget pour consulter cette vue.'
+        requireThat(Number.isFinite(report?.now),outdated)
+        if(params.fleet||params.limits)return report
+        requireThat(Array.isArray(report.missions)&&Array.isArray(report.samples)&&
+          report.missions.every(m=>typeof m?.id==='string')&&new Set(report.missions.map(m=>m.id)).size===report.missions.length,outdated)
+        let links=null
+        let refs=report.missions.map(({id,owner,child,parent,request,group})=>({id,owner,child,parent,request,group}))
+        try{
+          checkAnchors(refs)
+          if(refs.length&&station&&station!==id){
+            requireThat(canLink(config.peers?.find(p=>p.id===station)),'Ce poste ne peut pas recevoir les références.')
+            const nonce=randomUUID()
+            const names=await manage(station,{action:'anchorScope',nonce})
+            refs=localReferences(nonce,names,refs)
+          }
+          links=refs.length?verifiedLinks(refs,await manage(station||id,{action:'anchors',refs})):new Map()
+        }catch{/* Les mesures restent consultables sans le poste des échanges. */}
+        const missions=report.missions.map(({owner:_owner,child:_child,request:_request,...m})=>({...m,link:links?.get(m.id)||null}))
+        return {...report,missions,linksAvailable:links!==null}
+      }finally{active--}
+    }
     function invoke(q,device){
       checkRequest(q)
       if(q.name==='stations')return info()
+      if(q.name==='overview')return overview(q.station,q.params)
       if(q.station&&q.station!==id){
         requireThat(mesh,'Poste inaccessible.')
         if(!device&&transferCommands.includes(q.name))return mesh.manage(q.station,{action:'control',name:q.name,params:q.params})
@@ -153,10 +227,10 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       deviceCode:({station})=>manage(station,{action:'issue'}),
       deviceRevoke:({station,id})=>manage(station,{action:'revoke',id}),
       health:()=>({...info(),busy:!!service.busy()||!!transfer.pending.size||active>1}),
-      windowClosed:()=>service.workspace.close()
+      windowClosed:()=>service.closeTerminals()
     })
     if(portal){
-      const web=createPortal({...portal,label,devices,invoke})
+      const web=createPortal({...portal,label,devices,invoke,tools:config.tools===true&&portal.requireSSO===true})
       servers.push(web)
       await listen(web,portal.port,'127.0.0.1')
     }

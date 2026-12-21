@@ -1,5 +1,6 @@
 // Recette du véritable client web. Le proxy et les données de l'essai restent
 // sur la boucle locale. Aucun navigateur, jeton ou profil personnel n'est utilisé.
+import { measures,journey,importedJourney } from './journey.mjs'
 import { evidence } from './evidence.mjs'
 import { createServer } from 'node:https'
 import { request } from 'node:http'
@@ -41,6 +42,10 @@ execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',ke
 let station,browser,page
 const failures=[]
 const gateway=createServer({key:readFileSync(key),cert:readFileSync(cert)},(req,res)=>{
+  if(req.url.startsWith('/outils?')){
+    res.writeHead(200,{'Content-Type':'text/html;charset=utf-8','Content-Security-Policy':"frame-ancestors 'self'"})
+    return res.end('<html><head><title>Gestion</title></head><body><aside id="mainSidebar">Navigation</aside><main id="mainPane">Consultation autorisée</main></body></html>')
+  }
   const up=request({hostname:'127.0.0.1',port:station.portal.address().port,path:req.url,method:req.method,
     headers:{...req.headers,'x-authenticated-sub':'test'}},response=>{
     res.writeHead(response.statusCode,response.headers)
@@ -73,6 +78,7 @@ try{
   relay.config.initial=owner.id
   await owner.open()
   await owner.call('link',{id:ids.f,item:'D3D-07',share:false})
+  const readings=await measures(owner,relay,p,ids)
   station=(await relay.open()).station
   browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:['--mute-audio']})
   const ctx=await browser.newContext({locale:'fr-FR',ignoreHTTPSErrors:true,viewport:{width:1420,height:900}})
@@ -82,17 +88,26 @@ try{
   let conflicts=0,disconnecting=false
   page.on('response',res=>{
     if(res.status()===409&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='draft')conflicts++
+    else if(readings.mode==='offline'&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='overview')readings.refusals++
     else if(disconnecting&&res.status()===401&&res.url().endsWith('/api'))return
     else if(res.status()>=400&&!res.url().includes('favicon')&&!(res.request().postDataJSON()?.name==='changes'&&!owner.station.service.store.db.isOpen))
       failures.push(res.status()+' '+res.url()+' '+res.request().postDataJSON()?.name)
   })
-  await page.goto(origin+'/bureau/')
+  await page.goto(origin+'/bureau/?view=energy&tab=cost&window=30')
+  assert.equal(await page.locator('a[href^="/outils"]').getAttribute('href'),'/outils?view=energy&tab=cost&window=30')
+  assert.equal(await page.locator('#appShell').count(),0)
   assert.ok((await page.locator('main').innerText()).includes('ligne '+relay.config.label))
   await page.locator('main img[src="vendor/bridget-logo.svg"]').evaluate(el=>el.decode())
   if(output)await evidence(page,output,'web-00-accueil')
   await page.fill('input[name=name]','Mobile de test')
   await page.fill('input[name=code]',(await call('deviceCode',{station:relay.id})).code.match(/.{3}/g).join(' '))
   await page.click('[type=submit]')
+  await page.waitForSelector('.ovBig')
+  assert.equal(await page.locator('[data-act=usageTab][aria-pressed=true]').getAttribute('data-id'),'cost')
+  assert.equal(await page.locator('[data-act=period][aria-pressed=true]').getAttribute('data-id'),'30')
+  await page.click('[data-act=period][data-id="7"]')
+  await page.click('[data-act=usageTab][data-id="tokens"]')
+  await page.click('[data-act=returnToWork]')
   await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
   await page.waitForSelector('#msg')
   await page.locator('.as-brand-logo img[src="vendor/bridget-logo.svg"]').evaluate(el=>el.decode())
@@ -118,6 +133,7 @@ try{
   const panel=name=>page.locator('#links [data-id="'+name+'"]').click()
   const draft=await page.inputValue('#msg')
   compare(before,await page.screenshot({scale:'css',animations:'disabled'}))
+  await journey(page,owner,ids,output,readings)
   await panel('kairn')
   await page.getByText('Profil en travers coté',{exact:true}).first().waitFor()
   assert.equal(await page.locator('#right .adjustShare,#right [data-act=unlink],#right [data-id=choose]').count(),0)
@@ -207,6 +223,18 @@ try{
   assert.equal(await page.locator('#send').isDisabled(),true)
   assert.ok(await page.locator('#msg').evaluate(el=>el.readOnly))
   await capture('web-07-coupure')
+  await page.click('#mobileMenuBtn')
+  await page.click('#links [data-id=usage]')
+  await page.waitForSelector('.ovAccount:has-text("Studio")')
+  assert.match(await page.innerText('#overview'),/hors ligne/)
+  assert.equal(await page.locator('#overview [data-act=fixDraft]').count(),0)
+  await page.click('[data-act=usageTab][data-id=tokens]')
+  await page.click('[data-act=refreshOverview]')
+  await page.waitForFunction(()=>document.querySelector('#overview').textContent.includes('poste des conversations ne répond pas'))
+  assert.equal(await page.locator('#overview [data-act=reachMission]').count(),0)
+  assert.ok(await page.locator('.ovBig').isVisible())
+  if(output)await evidence(page,output,'unifie-16-coupure')
+  await page.click('#tools [data-act=returnToWork]')
   await owner.open()
   await page.waitForSelector('.offlineStatus',{state:'detached'})
   assert.equal(await page.inputValue('#msg'),next.draft.text)
@@ -217,7 +245,7 @@ try{
   assert.ok(await page.locator('.sk-body').evaluate(el=>el.clientWidth>innerWidth*.85&&el.scrollWidth===el.clientWidth))
   assert.ok(await page.locator('.sk-head').evaluate(el=>el.scrollWidth===el.clientWidth))
   assert.ok(await page.locator('.sk-nav-list').evaluate(el=>el.scrollWidth===el.clientWidth))
-  const source=attachSample(owner)
+  const source=attachSample(owner,readings.tracked.created*1000-62000)
   cleanup.push(()=>source.db.close())
   try{
     await page.locator('.sk-nav').getByText('Synchronisation',{exact:true}).click()
@@ -250,6 +278,7 @@ try{
   await page.waitForSelector('.person')
   await owner.call('syncControl',{action:'start'})
   await visibleUpdate(page,owner,source)
+  await importedJourney(page,source,readings,output)
   await visibleHistory(page,owner,source,()=>capture('web-13-historique'))
   await visibleSearch(page,owner,result=>capture(result?'web-15-resultat':'web-14-recherche'))
   await owner.call('syncControl',{action:'pause'})

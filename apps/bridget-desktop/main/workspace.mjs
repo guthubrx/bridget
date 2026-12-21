@@ -190,10 +190,12 @@ export class Workspace {
     const id=randomUUID()
     const shell=pty().spawn('/bin/zsh',['-il'],{cwd:p.root,cols,rows,name:'xterm-256color',
       env:{...environment(),TERM:'xterm-256color',COLORTERM:'truecolor',SHELL:'/bin/zsh'}})
-    this.terminals.set(p.id,{id,shell})
+    const end=Promise.withResolvers()
+    this.terminals.set(p.id,{id,shell,exited:end.promise})
     shell.onData(data=>emit({type:'terminal',project:p.id,id,data}))
     shell.onExit(({exitCode})=>{
       if(this.terminals.get(p.id)?.id===id)this.terminals.delete(p.id)
+      end.resolve()
       emit({type:'terminal-exit',id,project:p.id,exitCode})
     })
     return id
@@ -201,11 +203,22 @@ export class Workspace {
   input(p,id,{data,cols,rows,close}){
     const current=this.terminals.get(p.id)
     requireThat(current&&current.id===id,'Ce terminal est fermé.')
-    if(close)current.shell.kill('SIGHUP')
+    if(close)this.finish(current)
     else if(typeof data==='string' && data.length<=64000)current.shell.write(data)
     else if(Number.isInteger(cols)&&Number.isInteger(rows)&&cols>=2&&cols<=800&&rows>=1&&rows<=500)current.shell.resize(cols,rows)
   }
-  close(){for(const {shell} of this.terminals.values())shell.kill('SIGHUP')}
+  finish(terminal){
+    if(!terminal.closing){
+      terminal.shell.kill('SIGHUP')
+      terminal.closing=true
+    }
+    return terminal.exited
+  }
+  async close(){
+    // Le signal envoyé au shell précède la notification native de sortie.
+    // Ne jamais retirer l'environnement d'exécution entre les deux.
+    await Promise.all(Array.from(this.terminals.values(),term=>this.finish(term)))
+  }
 }
 
 // Un terminal séparé affiche la commande proposée. L'utilisateur la valide lui-même.
@@ -234,10 +247,13 @@ export async function humanTerminal(p,decision,emit) {
     const shell=pty().spawn('/bin/zsh',['-f','-c',prompt,'bridget-decision',program('bridget'),...args],
       {cwd:p.root,cols:100,rows:18,env:environment()})
     shell.onData(data=>emit({type:'confirmation',id,data}))
+    const end=Promise.withResolvers()
     shell.onExit(async({exitCode,signal})=>{
-      await rm(file,{force:true})
-      emit({type:'confirmed',id,exitCode:signal?null:exitCode})
+      try{
+        await rm(file,{force:true}).catch(()=>emit({type:'issue',message:'Le fichier temporaire de réponse est encore présent.'}))
+        emit({type:'confirmed',id,exitCode:signal?null:exitCode})
+      }finally{end.resolve()}
     })
-    return {id,answer:key=>shell.write(key==='Enter'?'\r':'\x1b')}
+    return {id,exited:end.promise,answer:key=>shell.write(key==='Enter'?'\r':'\x1b')}
   }catch(error){await rm(file,{force:true});throw error}
 }

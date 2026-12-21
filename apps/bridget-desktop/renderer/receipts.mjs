@@ -1,8 +1,9 @@
 import { $,all,state as s,api,esc,icon,button,go,register,toast,formDialog,dialog,closeDialog,actForm,enabled,
   note,row,waiting,errorHtml,empty,fail,stamp,statusNames,done,submit,fold,duration } from './ui.mjs'
 import { heading } from './integrations.mjs'
-import { effortName,engineName } from './picker.mjs'
-import { accountName } from './subscriptions.mjs'
+import { effortName,engineName,modelLabel } from './picker.mjs'
+import { workLink } from './mission.mjs'
+import { accountName,displayMachine } from './subscriptions.mjs'
 import { remote,current } from './client.mjs'
 
 const verdicts={decision:'Décision attendue',unknown:'Issue à vérifier',accepted:'Admis par Bridget',delivered:'Message remis',finished:'Fin confirmée',
@@ -138,7 +139,7 @@ function details(j){
     '<div>'+row('Destinataire',who)+row('Envoi',stamp(j.started))+row(direct?'Réception':'Fin observée',stamp(j.ended))+
     (b.reference?row('Référence Kairn',b.reference.project_id+' / '+b.reference.item_id):'')+
     row('Durée mesurée par Bridget',d.duration!=null?duration(d.duration*1000):'')+
-    row('Moteur',d.engine?engineName(d.engine):'')+row('Modèle',d.model)+row('Effort',effortName(d.effort))+row('Machine',d.machine)+
+    row('Moteur',d.engine?engineName(d.engine):'')+row('Modèle',d.model&&modelLabel(d.model))+row('Effort',effortName(d.effort))+row('Machine',d.machine&&displayMachine(d.machine))+
     row('Abonnement demandé',j.kind==='local'||j.kind==='message'?'':b.options?.account?accountName({label:b.options.account}):'Automatique')+
     row('Changement signalé',quotaChange(d.switched))+
     row('Dossier',b.workspace==='worktree'?'Isolé avec Git':b.workspace==='shared'?'Partagé':'')+
@@ -159,7 +160,7 @@ async function receipts({host,t,p,f}){
   const j=await api.receipt({key:t.id})
   if(!j||j.thread!==f?.id||j.project!==p.id)throw Error('Ouvrez le fil auquel appartient ce reçu.')
   host.innerHTML=heading('Reçu du travail','Actualiser les données enregistrées. Utilisez Vérifier pour interroger Bridget.')+
-    permissions(j)+'<div class="questionList"></div>'+details(j)
+    permissions(j)+'<div class="questionList"></div>'+details(j)+workLink(j)
   const permission=async el=>{
     const r=j.details.pending[Number(el.dataset.id)]
     const h=list(j.details.human).find(v=>v.request===r.request_id)
@@ -283,7 +284,7 @@ async function subagent({host,p,t}){
   const parent=s.agents.find(a=>a.id===found?.agent&&a.project===p.id)
   host.innerHTML=heading(t.label,'Relire les missions actives et le répertoire de ce projet dans Bridget.')
   if(!parent){host.innerHTML+=note('Cette mission n’apparaît plus dans les travaux récents de ce projet. Son résultat reste à vérifier auprès du pilote.');return}
-  host.innerHTML+='<div>'+row('Confiée par',found.by||parent.name)+(found.by?row('Dans le fil de',parent.name):'')+row('État',verdicts[found.phase])+row('Machine',found.machine)+row('Modèle',found.model)+
+  host.innerHTML+='<div>'+row('Confiée par',found.by||parent.name)+(found.by?row('Dans le fil de',parent.name):'')+row('État',verdicts[found.phase])+row('Machine',found.machine&&displayMachine(found.machine))+row('Modèle',found.model&&modelLabel(found.model))+
     (Number.isFinite(found.age)?row('Depuis',duration(found.age*1000)):'')+'</div>'+
     note('L’agent qui a délégué reçoit le résultat et les décisions de cette mission. Un message direct ouvre un fil séparé.')+
     (found.address&&remote()&&!contact(p,found.address)?note('Pour écrire directement à ce sous-agent, rattachez-le sur '+current.label+'.'):
@@ -295,6 +296,7 @@ export function startReceipts(){
   document.addEventListener('native',event=>confirmed(event.detail))
   register({
     rights:showRights,
+    readProjectQuestions:({container,project})=>questions(container,{project}),
     'paint-receipts':receipts,'paint-directory':directory,'paint-subagent':subagent,
     async openChild(id){
       const p=s.p

@@ -2,6 +2,7 @@ import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,ti
   done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
 import { otherMessage,priorActivity,sourceNotice,wiredSteps } from './history.mjs'
 import { engineName } from './picker.mjs'
+import { markWork } from './mission.mjs'
 import { remote } from './client.mjs'
 
 const versions=new Map()
@@ -160,6 +161,7 @@ export function renderConversation({end=false,earlier=false}={}){
     f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
+  markWork()
   wiredSteps(host,f)
   for(const d of all('details[data-collapse]',host))d.addEventListener('toggle',()=>{
     if(!d.isConnected)return
@@ -288,14 +290,17 @@ export function startConversation(){
     }
   },1000)
   register({
-    showPassage(id){
+    showPassage(id,focus){
       renderConversation()
       const m=$('[data-message="'+id+'"]')
       if(!m)return
       const collapsed=$('.autoMessage[data-message="'+id+'"]>details')
-      if(collapsed)collapsed.open=true
-      m.classList.add('foundMessage')
-      m.scrollIntoView({block:'center'})
+      const journal=focus==='work'&&$('[data-journal="'+id+'"]')
+      if(journal)journal.open=true
+      else if(collapsed)collapsed.open=true
+      const passage=journal||m
+      passage.classList.add('foundMessage')
+      passage.scrollIntoView({block:'center'})
     },
     async earlier(){
       const f=s.f

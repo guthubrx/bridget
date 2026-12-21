@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { Bridge, bridgeProblem, childLinks, catalogue, projectAgents, publicEvents, missionArgs, taskProgress, respondArgs } from '../main/bridge.mjs'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
-import { subscriptionSummary,connectionOptions } from '../renderer/subscriptions.mjs'
+import { subscriptionSummary,connectionOptions,suggestion } from '../renderer/subscriptions.mjs'
 
 const now=Math.floor(Date.now()/1000)
 const row={machine_id:'serveur',engine:'codex',connection_id:'compte',model:'m',supported_efforts:['medium','high']}
@@ -844,4 +844,53 @@ test('un dossier accordé seul ne vaut pas autorisation du moteur et le brouillo
   await assert.rejects(b.authorize(p,{access:'edit'}),/lecture seule/)
   await ask()
   assert.deepEqual(receipts,['bridget_auto_delegate'])
+})
+
+test('un compte pressenti requiert la recommandation du bon groupe avec connexion, machine et relevé valides',()=>{
+  const rank={is_recommended:true,eligible:true,enabled:true,logged_in:true,account_key:'confidentiel',connection_ids:['compte'],machines:['serveur']}
+  const decision={engine:'codex',mode:'auto',pool:'default',recommended_account_key:rank.account_key,ranking:[rank]}
+  const arb=patch=>({...usage,arbitrage:[{...decision,...patch}]})
+  const read=(source,chosen={engine:'codex',model:'m'})=>suggestion(catalogue(raw,source),chosen)
+  assert.equal(read(usage).type,'automatic')
+  assert.equal(read(arb({})).type,'recommended')
+  assert.equal(read(arb({mode:'manual'})).type,'automatic')
+  assert.equal(read(arb({pool:'autre'})).type,'automatic')
+  assert.equal(read(arb({ranking:[{...rank,machines:['ailleurs']}]})).type,'automatic')
+  assert.equal(read(arb({ranking:[{...rank,eligible:false}]})).type,'automatic')
+  assert.equal(read(arb({ranking:[rank,rank]})).type,'automatic')
+  assert.equal(read(arb({}),{account:'absent'}).type,'blocked')
+  assert.equal(read(arb({}),{account:'compte'}).type,'manual')
+  const expired={...arb({}),subscriptions:[{...usage.subscriptions[0],observed_at:1}]}
+  assert.equal(read(expired).type,'automatic')
+  const exhausted={...arb({}),subscriptions:[{...usage.subscriptions[0],windows:[{label:'5h',remaining_percent:0}]}]}
+  assert.equal(read(exhausted).type,'exhausted')
+  assert.equal(read(exhausted,{account:'compte'}).type,'blocked')
+  assert.doesNotMatch(JSON.stringify(catalogue(raw,arb({}))),/confidentiel|example\.invalid/)
+})
+
+test('plusieurs abonnements ou plusieurs groupes compatibles ne désignent jamais le premier de la liste',()=>{
+  const rows=catalogue(raw,usage)
+  const one={...rows[0],recommended:true}
+  const two={...one,label:'Autre',account:'secours',quotaGroup:2}
+  assert.equal(suggestion([one,two],{engine:'codex'}).type,'automatic')
+  assert.equal(suggestion([two,one],{account:one.account}).row.account,one.account)
+  assert.equal(suggestion([one,{...two,recommended:false}],{engine:'codex'}).row.account,one.account)
+  assert.equal(suggestion([one],{model:'autre'}).type,'incompatible')
+  assert.equal(suggestion([{...one,fresh:false}],{}).type,'automatic')
+  assert.equal(suggestion([{...one,exhausted:true},{...two,recommended:false}],{}).type,'automatic')
+  assert.equal(suggestion([{...one,stale:true}],{account:'compte'}).row.stale,true)
+})
+
+test('un relevé ouvert avant un renouvellement ne promet plus le compte après cette échéance',()=>{
+  const rank={is_recommended:true,eligible:true,enabled:true,logged_in:true,account_key:'a',connection_ids:['compte'],machines:['serveur']}
+  const source={...usage,subscriptions:[{...usage.subscriptions[0],windows:[{label:'5h',remaining_percent:30,resets_at:now+60}]}],
+    arbitrage:[{engine:'codex',mode:'auto',pool:'default',recommended_account_key:'a',ranking:[rank]}]}
+  const rows=catalogue(raw,source)
+  assert.equal(rows[0].validUntil,now+60)
+  assert.equal(suggestion(rows,{},now+1).type,'recommended')
+  assert.equal(suggestion(rows,{},now+60).type,'automatic')
+  const expired=suggestion(rows,{account:'compte'},now+61)
+  assert.equal(expired.type,'manual')
+  assert.equal(expired.row.stale,true)
+  assert.equal(rows[0].stale,false)
 })

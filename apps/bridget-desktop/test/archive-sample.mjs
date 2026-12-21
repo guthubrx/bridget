@@ -5,10 +5,10 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 
 // Brancher seulement un profil d'essai vide. Aucun accès à la source du compte.
-export function attachSample(post){
+export function attachSample(post,start){
   const dir=join(post.dir,'source-fictive')
   mkdirSync(dir)
-  const sample=archiveSample(dir)
+  const sample=archiveSample(dir,start)
   const archive=post.station.service.archive
   archive.source=sample.source
   archive.identify=keys=>keys.map(k=>sample.ids[k])
@@ -138,7 +138,7 @@ export async function visibleSearch(ui,post,capture){
   assert.equal(await ui.getByText('Message publié pendant la consultation.',{exact:true}).count(),1)
 }
 
-export function archiveSample(dir){
+export function archiveSample(dir,start=1600000000000){
   const source=join(dir,'statev2.sqlite')
   const db=new DatabaseSync(source)
   db.exec(`CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY,workspace_root TEXT,deleted_at TEXT);
@@ -149,7 +149,7 @@ export function archiveSample(dir){
       requested_at TEXT,completed_at TEXT,payload_json TEXT);
     CREATE TABLE `+prefix+`turn_items(turn_item_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT,ordinal INTEGER,type TEXT,status TEXT,
       updated_at TEXT,payload_json TEXT,inline_work_output INTEGER)`)
-  const ids={},stamp=n=>new Date(1600000000000+n*1000).toISOString()
+  const ids={},stamp=n=>new Date(start+n*1000).toISOString()
   function thread(id,p={},runs=null,archived=null){
     ids[id]=randomUUID()
     db.prepare('INSERT INTO '+prefix+'threads VALUES(?,?,?,?,?,?,?,?,?)').run(id,id==='a'?'one':'two','Pilote',archived,null,

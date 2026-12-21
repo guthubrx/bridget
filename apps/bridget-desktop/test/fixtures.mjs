@@ -60,7 +60,10 @@ export function fixtures(dir){
   const q={request_id:randomUUID(),revision:'a'.repeat(64),state:'pending',can_respond:true,questions:[
     {id:'suite',header:'Reprise du contrôle',question:'Quel relevé faut-il utiliser ?',options:[{label:'Le relevé initial',value:'initial'},{label:'Le nouveau profil',value:'corrige'}]}]}
   const responses={
-    bridget:{'delegate-grant':{status:'granted'},task:{items:[delegated]},inbox:{status:'accepted'},'delegate':{options,connection_catalogues:catalogues},usage:{subscriptions,cache_ttl_secs:10000},agents:[
+    bridget:{'delegate-grant':{status:'granted'},task:{items:[delegated]},inbox:{status:'accepted'},'delegate':{options,connection_catalogues:catalogues},usage:{subscriptions,cache_ttl_secs:10000,
+      arbitrage:[{engine:'codex',mode:'auto',pool:'default',recommended_account_key:'principal',
+        ranking:[{account_key:'principal',connection_ids:['codex-Principal'],machines:['monordinateur'],
+          eligible:true,enabled:true,logged_in:true,is_recommended:true}]}]},agents:[
       {agent_id:delegated.child,agent_type:'codex',display_name:'Alignement des façades',host:'Atelier',
        communication_project:{root,host:hostname().split('.')[0]}}
     ],questions:{items:[q]}},

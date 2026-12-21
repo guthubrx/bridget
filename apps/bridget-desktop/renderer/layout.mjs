@@ -17,7 +17,7 @@ export function fit(){
   const w=root.clientWidth,h=root.clientHeight
   const mobile=document.body.classList.contains('browser')&&w<=760
   $('.as-main-col').inert=mobile&&$('#appSidebar').classList.contains('is-mobile-open')
-  const shrunk=!mobile&&(rail.railCompact||!!(s.panel&&w<1030&&!s.wide))
+  const shrunk=!mobile&&(rail.railCompact||!!(!s.screen&&s.panel&&w<1030&&!s.wide))
   const room=w-(shrunk?66:rail.largeurPx+6)
   const maxPanel=Math.max(290,room-390)
   const right=clamp(s.view.right||Math.round(w*.31),290,maxPanel)
@@ -94,6 +94,8 @@ export function mount(){
     voletDroitHtml:divider('rightResize','Largeur du volet droit')+
       '<section id="right" aria-label="Volet de travail"><div id="tabs"></div><div id="page"></div></section>'
   })
+  $('.as-workspace-split').insertAdjacentHTML('afterend',
+    '<main id="overview" tabindex="-1" hidden aria-labelledby="heading"></main>')
   const station=document.createElement('div')
   station.id='station'
   $('.find').before(station)

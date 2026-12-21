@@ -1,6 +1,7 @@
 import { $,all,state as s,api,esc,icon,button,defaults,enabled,runtime,agent,target,go,register,toast,clamp,fold,unique,
   waiting,popup,dismiss,stamp,options,select,input,check,area,note,errorHtml,formDialog,fail,hideHint,webVisibility } from './ui.mjs'
-import { accountName,connectionOptions,displayMachine,subscriptionSummary } from './subscriptions.mjs'
+import { remote,stations,current as station } from './client.mjs'
+import { accountName,connectionOptions,displayMachine,subscriptionSummary,activeRows,suggestion } from './subscriptions.mjs'
 
 const engines={codex:'Codex',claude:'Claude',cursor:'Cursor',antigravity:'Antigravity',ollama:'Ollama',glm:'GLM',gemini:'Gemini'}
 const efforts={low:'Faible',medium:'Moyen',high:'Élevé',xhigh:'Très élevé',max:'Maximal',ultra:'Ultra',persistent:'Persistant'}
@@ -14,8 +15,6 @@ export const engineName=id=>choice(engines,id)||'Automatique'
 export const effortName=id=>choice(efforts,id)||''
 export const provider=(id,n=17)=>Object.hasOwn(marks,id)?
   '<img class="provider '+id+'" width="'+n+'" height="'+n+'" alt="" src="vendor/'+marks[id]+'.svg">':icon(id==='contact'?'UserRound':'Shuffle',n)
-const activeRows=(rows,o,without=[])=>rows.filter(r=>axes.every(k=>without.includes(k)||!o[k]||
-  (k==='effort'?r.efforts.includes(o[k]):k==='service'?r.services.includes(o[k]):r[k]===o[k])))
 function deltas(o,base){
   const out={}
   for(const key of keys){
@@ -136,7 +135,7 @@ function selectButton(action,value,body,on,tip,disabled=false,cls=''){
     '" aria-label="'+esc(tip.split('.')[0])+'" data-tip="'+esc(tip)+'" '+(disabled?'disabled':'')+'>'+body+(on&&action!=='engine'?icon('Check',15):'')+'</button>'
 }
 export function modelLabel(name){
-  return String(name).replace(/^gpt-/i,'GPT-').replace(/-([a-z])/g,(_match,l)=>'-'+l.toUpperCase())
+  return String(name).replace(/^(gpt|glm)-/i,m=>m.toUpperCase()).replace(/(^|-)([a-z])/g,m=>m.toUpperCase())
 }
 function modelList(rows,o,query,pinned){
   const seen=new Set()
@@ -171,15 +170,16 @@ function localOptions(models,o){
     o.localModel===name,name+'. Utiliser ce modèle installé sur le poste du fil.')).join(''):note('Aucun modèle conversationnel installé dans Ollama.'))+'</div>'
 }
 
-async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=false}){
+async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=false,saved}){
   if(!trigger||direct&&(!s.f||s.f.archived))return
   if($('#popup.picker')){dismiss();return}
   const thread=direct?s.f:null
-  let chosen=direct?target():{kind:'auto'}
-  let o={...base,...initial}
+  let chosen=direct?agent(saved?.chosen)||target():{kind:'auto'}
+  let o=saved?{...saved.options}:{...base,...initial}
   if(p?.settings.readOnly)o.access='read'
-  let rows=[],models=[],failed='',loading=false,round=0,query='',pinned=false
-  let strict=Boolean(o.model&&o.reason&&!o.machine)
+  let rows=[],models=[],failed='',loading=false,round=0,query=saved?.query||'',pinned=saved?.pinned||false
+  let expiryTimer,until
+  let strict=saved?.strict??Boolean(o.model&&o.reason&&!o.machine)
   const root=popup(trigger,'','picker')
   if(direct)trigger.setAttribute('aria-expanded','true')
   root.setAttribute('role','dialog')
@@ -212,8 +212,12 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
       const data=await (chosen.kind==='local'?api.models():api.catalogue({id:p.id,force}))
       if(token!==round||!isLive())return
       if(chosen.kind==='local')models=data
-      else rows=data
-    }catch(e){if(token===round)failed=e.message}
+      else{
+        rows=data
+        until=quotaExpiry(rows)
+        if(direct)rememberQuota(p,rows)
+      }
+    }catch(e){if(token===round){failed=e.message;if(direct&&isLive())rememberQuota(p,[])}}
     if(token===round){loading=false;draw()}
   }
   function draw(){
@@ -230,7 +234,7 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
       (!contact?button('refreshCatalog','RefreshCw','','Relire les modèles et les quotas de la source.','small'):'')+
       button('dismiss','X','','Fermer le sélecteur sans modifier le prochain envoi.','small')+'</div>'
     if(loading)html+=waiting(local?'Lecture des modèles installés':'Lecture du catalogue et des abonnements')
-    else if(contact)html+='<div class="fixedTarget">'+note('Moteur, abonnement et machine sont attachés à la session de cet agent. Choisissez un profil géré par Bridget pour les régler avant envoi.')+'</div>'
+    else if(contact)html+=contactOptions(p)
     else{
       if(failed)html+=errorHtml(failed)
       if(local)html+=localOptions(models,o)
@@ -252,12 +256,26 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     const confirmable=contact?changing:local?!!o.localModel&&!failed:true
     html+='<div class="pickError" role="alert"></div><div class="pickEnd">'+
       (auto?selectButton('reset','',icon('RotateCcw',14)+'Choix automatique',false,'Retirer les contraintes de moteur, machine, modèle et compte. Garder les autorisations.'):'')+
-      '<span class="gap"></span><button type="button" class="bt primary" data-pick="apply" '+(loading||!confirmable?'disabled':'')+'>'+
-      (changing?'Préparer la passation':direct&&thread.messages.length?'Vérifier le changement':'Appliquer')+'</button></div>'
+      (direct&&(auto||contact&&stations?.measurements)?'<button type="button" class="bt small pickLimits" data-pick="limits" data-tip="Comparer les réserves et les agents concernés. Revenir ici sans appliquer les choix.">'+icon('Gauge',15)+'<span>Limites</span></button>':'')+
+      '<span class="gap"></span>'+(direct&&auto&&!loading&&rows.length?forecast(rows,o,chosen,p):'')+
+      (contact&&!changing?'':'<button type="button" class="bt primary" data-pick="apply" '+(loading||!confirmable?'disabled':'')+'>'+
+      (changing?'Préparer la passation':direct&&thread.messages.length?'Vérifier le changement':'Appliquer')+'</button>')+'</div>'
     root.innerHTML=html
     if($('.modelList',root))$('.modelList',root).scrollTop=oldList
     if($('.pickOptions',root))$('.pickOptions',root).scrollTop=oldOpts
     if(current==='query')$('[name=query]',root)?.focus()
+    clearTimeout(expiryTimer)
+    const indicator=$('.pickForecast',root)
+    if(indicator&&until){
+      const expire=()=>{
+        if(!indicator.isConnected)return
+        indicator.textContent='Relevé à actualiser'
+        indicator.dataset.tip='Le dernier relevé a expiré. Actualisez les quotas avant de choisir. Vos réglages restent inchangés.'
+        indicator.classList.remove('ovIssue')
+      }
+      if(until<=Date.now())expire()
+      else expiryTimer=setTimeout(expire,until-Date.now())
+    }
     root.reposition()
     webVisibility()
   }
@@ -308,8 +326,8 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     }else if(['machine','account','service','access','workspace','resume'].includes(el.name)){
       o[el.name]=el.type==='checkbox'?el.checked:el.value
       if(el.name==='machine'){o.reason='';strict=false}
-      if(el.name==='machine'&&o.account&&!activeRows(rows,o).some(r=>!r.disabled))o.account=''
       draw()
+      if(o.account&&!activeRows(rows,o).some(r=>!r.disabled&&!r.exhausted))report('Ce compte reste imposé. Choisissez une combinaison compatible ou remettez l’abonnement en automatique.')
     }
   })
   root.addEventListener('click',async e=>{
@@ -323,16 +341,37 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     hideHint()
     const {pick,value}=b.dataset
     try{
+      if(pick==='limits'&&direct){
+        const selection={chosen:chosen.id,options:{...o},strict,pinned,query,expanded:$('.quotaMore',root)?.open,
+          scroll:$('.pickOptions',root)?.scrollTop,models:$('.modelList',root)?.scrollTop}
+        s.limitSelection=chosen.kind==='auto'?selection:null
+        s.usage.tab='limits'
+        s.usage.scope=chosen.kind==='auto'&&enabled('bridget',p)?'project':'all'
+        await go('destination','usage',{picker:()=>{
+          if(s.f?.id!==thread.id||s.f?.target!==thread.target||s.f?.generation!==thread.generation||
+            JSON.stringify(s.f?.options)!==JSON.stringify(thread.options))throw Error('Le destinataire ou les choix du fil ont changé. Vérifiez le prochain envoi.')
+          return openPicker({trigger:$('.route'),base:defaults(),options:s.f.options,direct:true,saved:selection})
+        }})
+        return
+      }
       if(pick==='apply'){
         b.disabled=true
         try{await apply()}finally{b.disabled=false}
         return
       }
-      if(['reset','engine','auto'].includes(pick)){strict=false;if(!o.machine)o.reason=''}
-      if(pick==='reset')o=automatic(o)
-      if(pick==='engine'){o={...automatic(o),engine:value};query='';pinned=false}
+      if(pick==='reset'){strict=false;o=automatic(o)}
+      if(pick==='engine'){
+        if(o.account&&value&&!rows.some(r=>r.engine===value&&r.account===o.account)){
+          report('Ce moteur n’utilise pas le compte imposé. Repassez d’abord l’abonnement en automatique.')
+          return
+        }
+        strict=false
+        o={...o,engine:value,model:'',effort:'',service:'',reason:o.machine?o.reason:''}
+        query=''
+        pinned=false
+      }
       if(pick==='pinned'){pinned=!pinned;query=''}
-      if(pick==='auto')o={...o,model:'',effort:'',service:''}
+      if(pick==='auto'){strict=false;o={...o,model:'',effort:'',service:'',reason:o.machine?o.reason:''}}
       if(pick==='model'){
         const [engine,model]=JSON.parse(value)
         const next={...o,engine,model,effort:'',service:''}
@@ -355,7 +394,12 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     }catch(e){if(root.isConnected)report(e);else fail(e)}
   })
   await load()
-  if(isLive())$('[name=query]',root)?.focus()
+  if(isLive()&&saved){
+    if(saved.expanded&&$('.quotaMore',root))$('.quotaMore',root).open=true
+    if($('.pickOptions',root))$('.pickOptions',root).scrollTop=saved.scroll||0
+    if($('.modelList',root))$('.modelList',root).scrollTop=saved.models||0
+  }
+  if(isLive())$('[name=query]',root)?.focus({preventScroll:true})
 }
 
 function description(a,o){
@@ -408,6 +452,13 @@ async function defaultsEditor({host,options:initial,project:p,base,onChange}){
 export function startPicker(){
   register({
     picker:()=>s.f?openPicker({trigger:$('.route'),base:defaults(),options:s.f.options,direct:true}):null,
+    managedTarget(id){
+      const a=agent(id)
+      if(!s.f||!a||a.project!==s.f.project||a.kind!=='auto')throw Error('Profil indisponible pour ce projet.')
+      dismiss()
+      return openPicker({trigger:$('.route'),base:defaults(),options:s.f.options,direct:true,
+        saved:{chosen:a.id,options:defaults(a,s.p)}})
+    },
     defaultsEditor,
     reviewHandoff:()=>handoff(s.f,target(),s.f.options),
     async backTarget(){
@@ -419,4 +470,86 @@ export function startPicker(){
       toast('Choix précédent rétabli. Aucun message relancé.')
     }
   })
+}
+
+function contactOptions(p){
+  const managed=s.agents.filter(a=>a.project===p?.id&&a.kind==='auto'&&(!a.custody||a.custody==='active'))
+  const enabledHere=enabled('bridget',p)
+  const next=managed.length===1?button('managedTarget','Shuffle','Passer la suite à '+managed[0].name,
+    'Examiner les réglages de cet agent, puis choisir le contexte. Rien ne sera envoyé.','outlined small',managed[0].id):
+    managed.length?note('Dans la liste en haut, choisissez un profil géré par Bridget pour lui passer la suite.'):
+    remote()?note('Pour passer la suite à un profil géré par Bridget, créez ce profil sur '+(station?.label||'le poste du projet')+'.'):
+    button('managedNew','UserRoundPlus','Créer un profil pour la suite',
+      'Choisir le nom et les consignes. Vous pourrez ensuite décider de l’extrait à transmettre, sans quitter cet échange.','outlined small',p.id)
+  return '<div class="fixedTarget stack">'+note('Cette conversation rejoint un agent déjà ouvert. Sa session fixe le moteur, le compte et la machine.')+
+    (enabledHere?next+'<div>'+button('delegate','Workflow','Confier une mission distincte',
+      'Choisir le moteur et l’abonnement d’un sous-agent. Votre brouillon reste ici.','small')+'</div>':
+    remote()?note('La liaison avec Bridget est désactivée pour ce projet. Elle se règle sur '+(station?.label||'le poste du projet')+'.'):
+    button('settings','Plug','Liaisons du projet','Voir les conditions d’utilisation de Bridget dans ce dossier.','outlined small','project'))+'</div>'
+}
+function scopeOf(key,o,chosen,p){
+  const pending=chosen.id===s.f?.target?s.f.options:{}
+  const layers=[['Prochain envoi',pending],['Agent',chosen.options],['Projet',p.settings.runtime],['Préférences générales',s.prefs.runtime]]
+  const own=layers.find(([,value])=>value&&Object.hasOwn(value,key))
+  return own&&(own[1][key]||'')===(o[key]||'')?own[0]:o[key]||own?'Prochain envoi':'Automatique'
+}
+function prediction(rows,o){
+  const {type,row}=suggestion(rows,o)
+  if(type==='blocked')return {title:'Compte indisponible',warning:true,help:'Le compte imposé ne convient plus. Modifiez le choix ou revenez en automatique.'}
+  if(type==='incompatible')return {title:'Choix indisponible',warning:true,help:'Aucune connexion compatible. Retirez une contrainte ou actualisez les comptes.'}
+  if(type==='exhausted')return {title:'Quotas épuisés',warning:true,help:'Les limites signalées concernent cette sélection. Voyez les renouvellements dans Limites.'}
+  if(!row)return {title:type==='manual'?'Compte imposé':'Compte auto',help:type==='manual'?'Le compte est imposé.':'Bridget choisira parmi les connexions compatibles à l’admission. Aucun choix unique ne peut être confirmé maintenant.'}
+  const name=accountName(row)
+  const win=!row.stale&&row.windows.find(w=>Number.isFinite(w.percent)&&!w.blocked)
+  const left=win?' · '+clamp(win.percent,0,100).toLocaleString('fr-FR',{maximumFractionDigits:1})+' % sur '+win.label.replace(/(\d)([hj])\b/g,'$1 $2'):''
+  const help=(type==='recommended'?'Bridget recommande cet abonnement pour le moteur et les choix indiqués. La disponibilité sera revérifiée à l’admission.':
+    'Vous avez imposé ce compte. Bridget ne peut pas lui en substituer un autre.')+
+    (row.stale?' Relevé ancien.':row.observed?' Part restante relevée le '+stamp(row.observed*1000)+'.':'')
+  return {title:(type==='recommended'?'Auto · ':'')+name+left,quota:left.slice(3),help}
+}
+function forecast(rows,o,chosen,p){
+  const r=prediction(rows,o)
+  const tip=r.help+'\nAbonnement · '+scopeOf('account',o,chosen,p)+'\nModèle · '+scopeOf('model',o,chosen,p)+
+    '\nMachine · '+scopeOf('machine',o,chosen,p)+'\nAutorisation · '+(p.settings.readOnly?'Lecture imposée par le projet':scopeOf('access',o,chosen,p))
+  return '<span class="pickForecast '+(r.warning?'ovIssue':'')+'" tabindex="0" data-tip="'+esc(tip)+'">'+esc(r.title)+'</span>'
+}
+function quotaExpiry(rows){
+  return rows.reduce((time,r)=>!r.stale&&r.validUntil?Math.min(time,r.validUntil*1000):time,Date.now()+45000)
+}
+let badgeTimer
+export function rememberQuota(p,rows){
+  if(p?.id!==s.p?.id||!p||s.offline||!enabled('bridget',p))return
+  clearTimeout(badgeTimer)
+  if(s.quota?.rows!==rows||s.quota?.project!==p.id)s.quota={project:p.id,rows,until:quotaExpiry(rows)}
+  const spot=$('.routeQuota')
+  if(!spot)return
+  const r=rows.length&&target()?.kind==='auto'&&enabled('bridget',p)?prediction(rows,runtime()):null
+  spot.textContent=r?.title||''
+  if(r?.quota){
+    const who=document.createElement('span')
+    who.textContent=r.title.slice(0,-r.quota.length)
+    spot.replaceChildren(who,r.quota)
+  }
+  spot.classList.toggle('ovIssue',!!r?.warning)
+  spot.hidden=!r
+  spot.dataset.tip=r?r.title+'\n'+r.help:''
+  if(r)badgeTimer=setTimeout(()=>{spot.hidden=true;spot.textContent=''},s.quota.until-Date.now())
+}
+let quotaTimer
+export function prepareQuota(){
+  clearTimeout(quotaTimer)
+  const p=s.p
+  if(!enabled('bridget',p)||!s.f||target()?.kind!=='auto'||s.f.archived||s.offline)return
+  if(s.quota?.project===p.id&&Date.now()<s.quota.until){
+    rememberQuota(p,s.quota.rows)
+    return
+  }
+  quotaTimer=setTimeout(async()=>{
+    if(s.p?.id!==p.id||s.screen||s.stopping||target()?.kind!=='auto'||s.offline)return
+    const previous=s.quota
+    try{
+      const data=await api.catalogue({id:p.id})
+      if(s.quota===previous)rememberQuota(p,data)
+    }catch{if(s.quota===previous)rememberQuota(p,[])}
+  },450)
 }

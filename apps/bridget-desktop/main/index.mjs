@@ -142,10 +142,21 @@ function openDesktop(){
   const shared=existsSync(configuration(dir))||existsSync(retirementDirectory(dir))
   const release=shared?null:exclusive(dir)
   service=shared?connectWindow({dir,emit,pick,confirm}):desktopService({dir,binary,emit,pick,confirm})
-  const closeReady=({error})=>{
-    if(!closing)return
+  const closeReady=async({error})=>{
+    if(!closing||ending)return
     if(error){closing=false;return}
     ending=true
+    // Le service partagé survit à la fenêtre. En mode autonome, attendre les
+    // terminaux de ce processus avant de laisser Electron se libérer.
+    if(!shared){
+      let timer
+      try{
+        await Promise.race([service.closeTerminals(),new Promise((_,reject)=>{
+          timer=setTimeout(()=>reject(Error('Un terminal se ferme encore. Vérifiez le travail en cours puis fermez la fenêtre.')),10000)
+        })])
+      }catch(e){ending=false;closing=false;throw e}
+      finally{clearTimeout(timer)}
+    }
     setImmediate(()=>{if(!win.isDestroyed())win.close()})
   }
   const methods={...service.commands,ready:()=>{ready=true},copy:({text})=>{if(typeof text==='string'&&text.length<=1000000)clipboard.writeText(text)},version:()=>app.getVersion(),page:web.page,pageBounds:web.pageBounds,
@@ -192,15 +203,17 @@ function openDesktop(){
       closing=false
       return
     }
-    if(!ready||win.webContents.isCrashed()||!win.webContents.getURL()){closeReady({});return}
+    if(!ready||win.webContents.isCrashed()||!win.webContents.getURL()){
+      await closeReady({}).catch(e=>console.error(e.message))
+      return
+    }
     emit({type:'closing'})
   })
   win.on('closed',()=>{
     ending=true
     ipcMain.removeHandler('desktop:call')
     web.close()
-    service.close()
-    release?.()
+    Promise.resolve(service.close()).then(()=>release?.()).catch(e=>console.error(e.message))
   })
   win.loadURL(entry).catch(error=>{console.error(error);ending=true;win.close()})
 }

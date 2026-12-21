@@ -4,7 +4,7 @@
 #desktop .route span{flex-shrink:1;min-width:0}
 #desktop .route[aria-expanded=true]{background:var(--tint)}
 #desktop .route .routeShort{display:none}
-@media (max-width:480px){
+@container (max-width:760px){
  #desktop .route .routeShort{display:block}
  #desktop .route .routeFull{display:none}
 }

@@ -1,0 +1,158 @@
+import { $,state as s,api,esc,agent,enabled,defaults,button,note,select,waiting,empty,errorHtml,go,register } from './ui.mjs'
+import { stations,remote,current } from './client.mjs'
+import { provider,connections,allowance,rememberQuota } from './picker.mjs'
+import { accountName,subscriptionSummary,suggestion,activeRows } from './subscriptions.mjs'
+import { actionable as blocked } from './worklist.mjs'
+import { blockedRow,draftChecks } from './activity.mjs'
+import { labelOfEngine,labelOfAgent,labelOfMachine,plural,promptTools } from './metrics.mjs'
+
+const projectAccounts=p=>s.agents.filter(a=>a.project===p?.id&&a.kind==='auto'&&(!a.custody||a.custody==='active'))
+function affected(p,rows){
+  return projectAccounts(p).map(a=>{
+    const options=defaults(a,p)
+    const result=suggestion(rows,options)
+    return {a,options,result}
+  })
+}
+const titleFor={manual:'Compte imposé',recommended:'Compte recommandé',automatic:'Automatique',
+  exhausted:'Quotas épuisés',blocked:'Compte imposé indisponible',incompatible:'Aucune combinaison compatible'}
+function impacted(entry){
+  const {a,result:r,options}=entry
+  const restricted=blocked(r)
+  const name=r.row?accountName(r.row):options.account?accountName({label:options.account}):''
+  const description=[titleFor[r.type],name,options.model,options.machine&&labelOfMachine(options.machine)].filter(Boolean).join(' · ')
+  const open=a.latest?button('adjustAccount','MessageSquareText','Ouvrir le fil','Vérifier le destinataire et choisir le compte du prochain envoi. Le brouillon reste intact.','small outlined',a.id):''
+  const profile=remote()?'':button('profileQuota','SlidersHorizontal','Profil','Modifier le choix par défaut de cet agent.','small',a.id)
+  return '<div class="ovLine"><div class="grow"><strong>'+esc(labelOfAgent(a.id))+'</strong><div class="ovQuiet '+
+    (restricted?'quotaAlert':'')+'">'+esc(description)+'</div></div><div class="ovButtons">'+open+profile+'</div></div>'
+}
+function quotaIdentity(r,i){
+  const raw=accountName(r)
+  return raw==='Compte demandé'?'Abonnement '+(i+1):raw
+}
+export function reserveInfo(r){
+  return r.disabled?'Connexion indisponible':r.exhausted?'Quota épuisé':r.stale?'Relevé à actualiser':!r.fresh?'Connexion à vérifier':''
+}
+function balance(r,i,project,entries,preview){
+  const machines=r.machines||[...new Set(r.connections.map(c=>c.machine))]
+  const reserve=reserveInfo(r)
+  const linked=entries.filter(e=>e.options.account&&r.connections?.some(c=>c.account===e.options.account&&
+    (!e.options.machine||c.machine===e.options.machine)&&(!e.options.engine||e.options.engine===c.engine)))
+  const proposed=preview?.row?.quotaGroup&&preview.row.quotaGroup===r.quotaGroup&&preview.row.engine===r.engine
+  const summary=proposed?'<span class="status" data-tip="Cette recommandation concerne la sélection en cours, avant admission.">'+
+    (preview.type==='manual'?'Choisi':'Recommandé')+'</span>':''
+  const detail=project&&r.connections?.length>1?connections(r):machines.length?'<div class="ovQuiet">'+esc(machines.map(labelOfMachine).join(' · '))+'</div>':''
+  const next=linked.length?'<details class="ovImpacted"><summary>'+plural(linked.length,'profil avec ce compte','profils avec ce compte')+
+    '</summary>'+linked.map(impacted).join('')+'</details>':''
+  return '<div class="ovAccount"><div class="ovIdentity">'+provider(r.engine,21)+'<div class="grow"><div class="ovFlex"><strong>'+
+    esc(quotaIdentity(r,i))+'</strong>'+summary+'</div>'+detail+
+    (reserve?'<div class="ovQuiet '+(r.disabled||r.exhausted?'quotaAlert':'')+'">'+esc(reserve)+'</div>':'')+'</div></div>'+
+    allowance(r)+next+'</div>'
+}
+function projectSummary(p,entries){
+  const contacts=s.agents.filter(a=>a.project===p?.id&&a.kind==='contact')
+  const affected=entries.filter(x=>blocked(x.result))
+  const rest=entries.filter(x=>!blocked(x.result))
+  return '<section><div class="ovTop"><h3>Prochains envois · '+esc(p.name)+'</h3>'+
+    (remote()?note('Les réglages communs se modifient sur '+current.label+'.'):
+    button('settings','SlidersHorizontal','Choix par défaut','Vérifier les choix du bureau et du projet.','small outlined','execution'))+'</div>'+
+    (entries.length?note('Préférences des profils, hors changement ponctuel. La disponibilité sera vérifiée à l’envoi.'):'')+
+    affected.map(impacted).join('')+(rest.length>5?'<details class="ovImpacted"><summary>'+(affected.length?plural(rest.length,'autre profil','autres profils'):plural(rest.length,'profil'))+'</summary>'+
+    rest.map(impacted).join('')+'</details>':rest.map(impacted).join(''))+
+    (contacts.length?note('Les sessions déjà ouvertes conservent leurs propres comptes. Pour confier la suite à Bridget, ouvrez le sélecteur au bas du fil.'):'')+
+    (!contacts.length&&!entries.length?note('Aucun profil de ce projet ne confie son exécution à Bridget.'):'' )+'</section>'
+}
+async function drawLimits({put,area,active,refresh,tabs}){
+  s.draftWarnings=null
+  const offline=s.noTree||s.offline
+  const projects=offline?[]:s.projects.filter(p=>enabled('bridget',p))
+  const u=s.usage
+  const currentProject=!offline&&enabled('bridget')&&s.p
+  const canRead=stations?.measurements
+  const selected=u.scope==='project'?currentProject?.id:u.scope
+  const p=projects.find(p=>p.id===selected)||(selected==='all'&&canRead?null:currentProject||(!canRead?projects[0]:null))
+  const choices=[...(canRead?[['all','Tout le parc']]:[]),...projects.map(p=>[p.id,p.name])]
+  const scope=choices.length>1?select('scope','Périmètre',choices,p?.id||'all','aria-label="Périmètre des abonnements"'):''
+  const shell='<div class="ovPage"><div class="ovTop">'+tabs+'<div class="ovFlex ovQuotaScope">'+scope+
+    promptTools('energy','Gérer les abonnements','Ouvrir les réglages de répartition de Bridget. Aucune mission modifiée.')+'</div></div>'
+  const warning=offline?note('Poste des conversations hors ligne. Les choix du projet et ses brouillons ne peuvent pas être vérifiés.'):''
+  put(shell+warning+'<div class="ovBalances">'+waiting('Consultation des abonnements…')+'</div></div>')
+  const host=$('.ovBalances',area),change=$('select[name=scope]',area)
+  if(change)change.onchange=()=>{u.scope=change.value;go('paintOverview')}
+  if(!p&&!canRead){
+    if(offline){host.innerHTML='';return}
+    host.innerHTML=empty('Aucun relevé disponible','Activez la liaison avec Bridget sur un projet ou ouvrez le bureau relié au service de mesures.')+
+      (!remote()&&s.p?button('settings','Plug','Liaisons du projet','Voir les intégrations actives.','outlined','project'):'')
+    return
+  }
+  let accounts,entries=[],preview,subtitle,projectRows
+  try{
+    if(p){
+      const selection=s.limitSelection&&p.id===s.p?.id?s.limitSelection.options:null
+      const rows=await api.catalogue({id:p.id,force:refresh})
+      if(!active()||!enabled('bridget',s.projects.find(x=>x.id===p.id)))return
+      projectRows=rows
+      rememberQuota(p,rows)
+      const compatible=selection?activeRows(rows,selection,['account']):rows
+      accounts=subscriptionSummary(compatible)
+      preview=selection?suggestion(rows,selection):null
+      entries=affected(p,rows)
+      subtitle=selection?'Connexions compatibles avec le moteur, le modèle et la machine en cours de sélection.':
+        'Connexions annoncées pour ce projet. Une réserve partagée compte une seule fois.'
+    }else{
+      const data=await go('readReport',{limits:true,refresh})
+      if(!active())return
+      accounts=data.accounts
+      subtitle='Relevé de tous les abonnements connus du service. La disponibilité pour un envoi dépend du projet et du modèle.'
+    }
+  }catch(e){
+    if(active())host.innerHTML=errorHtml(e)+button('refreshOverview','RefreshCw','Réessayer','Actualiser les relevés. Aucun travail ne sera lancé.','outlined')
+    return
+  }
+  const visible=accounts.filter(r=>!r.disabled),hidden=accounts.filter(r=>r.disabled)
+  const all=visible.concat(hidden)
+  const group=Map.groupBy(all,r=>r.engine)
+  const blocks=Array.from(group,([id,rows])=>{
+    const active=rows.filter(r=>!r.disabled),other=rows.filter(r=>r.disabled)
+    const display=r=>balance(r,all.indexOf(r),p,entries,preview)
+    return '<section class="ovPool"><div class="ovTop"><h3>'+esc(labelOfEngine(id))+'</h3></div>'+active.map(display).join('')+
+      (other.length?'<details class="ovImpacted"><summary>'+plural(other.length,'connexion indisponible','connexions indisponibles')+'</summary>'+
+        other.map(display).join('')+'</details>':'')+'</section>'
+  })
+  host.innerHTML=(accounts.length?
+    '<div class="ovIntro"><h2>Quota restant</h2>'+note(subtitle)+'</div>':
+    empty('Aucune connexion pour cette sélection','Vérifiez les réglages du projet, le modèle et la machine.'))+
+    (preview&&blocked(preview)?note(titleFor[preview.type]+'. Revenez au choix pour retirer une contrainte ou sélectionner un autre compte.'):'')+
+    blocks.join('')+(p?'<section class="ovDrafts" hidden></section>'+projectSummary(p,entries):'')
+  if(!p||s.offline||s.noTree)return
+  const {hits,issues}=await draftChecks({active,scope:p,known:projectRows})||{}
+  if(!active()||!hits)return
+  s.draftWarnings=new Map(hits.map(r=>[r.d.id,r]))
+  const box=$('.ovDrafts',host)
+  if(hits.length||issues.length){
+    box.hidden=false
+    box.innerHTML=(hits.length?'<h3>Brouillons à vérifier</h3>'+hits.map(blockedRow).join(''):'')+
+      (issues.length?note('Certains abonnements n’ont pas pu être vérifiés. Actualisez le relevé pour contrôler les brouillons.'):'')
+  }
+}
+export function startLimits(){
+  register({
+    drawLimits,
+    async adjustAccount(id){
+      const a=agent(id)
+      if(!a?.latest||a.custody!=='active')throw Error('Actualisez les profils avant d’ouvrir cet échange.')
+      const f=await api.thread({id:a.latest})
+      if(f.target!==a.id||f.agent!==a.id||f.generation!==a.generation||f.archived||f.offline||f.custody!=='active')
+        throw Error('Cet échange a changé de destinataire ou de poste. Vérifiez le profil avant de préparer la suite.')
+      return go('visit',{link:{thread:a.latest,agent:a.id,target:a.id,generation:a.generation,version:f.version},choose:true})
+    },
+    async profileQuota(id){
+      if(remote())return
+      const a=agent(id)
+      if(!a||a.custody!=='active')throw Error('Le profil a changé de poste.')
+      if(a.project!==s.p?.id)await go('home',a.project)
+      if(s.screen)await go('returnToWork')
+      return go('panel',{type:'profile',id})
+    }
+  })
+}

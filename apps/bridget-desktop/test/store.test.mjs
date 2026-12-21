@@ -169,3 +169,19 @@ test('un message orphelin et un reçu hors projet ne devinent jamais le fil',t=>
   assert.equal(s.thread(f.id).messages.length,1)
   assert.deepEqual(s.inbox(p.id),[])
 })
+
+test('un brouillon présente ses contraintes de placement, jamais sa saisie ni son motif',t=>{
+  const {s,p,f,agent}=setup(t)
+  const other=s.newThread(agent.id)
+  s.draft(f.id,0,{text:'privé',files:[]})
+  s.run('UPDATE threads SET options=? WHERE id=?',JSON.stringify({account:'fixe',reason:'privé'}),f.id)
+  s.draft(other.id,0,{text:'',files:[{name:'privé'}]})
+  const read=()=>s.list({drafts:true,project:p.id}).rows
+  assert.equal(read().length,2)
+  assert.doesNotMatch(JSON.stringify(read()),/privé/)
+  assert.equal(read().find(d=>d.id===f.id).options.account,'fixe')
+  s.editThread(other.id,{archived:true})
+  assert.equal(read().length,1)
+  s.draft(f.id,1,{text:'',files:[]})
+  assert.deepEqual(read(),[])
+})

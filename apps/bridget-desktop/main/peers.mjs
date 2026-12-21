@@ -130,7 +130,7 @@ export async function connectPeers({config,dir,receive,admin}){
       req.on('socket',socket=>socket.once('secureConnect',()=>clearTimeout(opening)))
       req.on('close',()=>clearTimeout(opening))
       req.on('error',()=>reject(Error(offline)))
-      req.setTimeout(op==='admin'?3600000:body?.name==='changes'?6000:125000,()=>req.destroy())
+      req.setTimeout(op==='admin'&&!['anchorScope','anchors','measures'].includes(body?.action)?3600000:body?.name==='changes'?6000:125000,()=>req.destroy())
       req.end(data)
     })
   }

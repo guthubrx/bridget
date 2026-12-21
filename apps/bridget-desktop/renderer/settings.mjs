@@ -1,5 +1,6 @@
 import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,webVisibility,dismiss,hideHint,
   input,area,actForm,select,check,submit,options,note,waiting,errorHtml,fail,stamp,unique } from './ui.mjs'
+import { reserveInfo } from './limits.mjs'
 import { allowance,connections,engineName,provider } from './picker.mjs'
 import { accountName,displayMachine,subscriptionSummary } from './subscriptions.mjs'
 import { stopVoice } from './conversation.mjs'
@@ -183,12 +184,14 @@ async function execution(host){
   await draw()
 }
 async function accountView(host,machines=false,force=false){
+  const destination=button('settingsOverview',machines?'Server':'Gauge',machines?'Voir le parc':'Voir les limites',
+    machines?'État des machines, incidents et activité.':'Voir les réserves du parc et les profils concernés dans Consommation.','outlined small',machines?'machines':'accounts')
   if(!enabled('bridget')){
-    host.innerHTML=note('Activez la liaison Bridget dans les paramètres du projet pour lire les comptes et les machines disponibles.')+
-      button('settings','Plug','Liaisons du projet','Voir les liaisons et leur portée.','outlined','project')
+    host.innerHTML=(stations?.measurements?destination:'')+note('Les choix du projet dépendent de sa liaison avec Bridget.')+
+      (!remote()&&s.p?button('settings','Plug','Liaisons du projet','Voir les liaisons et leur portée.','outlined','project'):'')
     return
   }
-  host.innerHTML='<div class="bar">'+button('console','ExternalLink',machines?'Gérer les machines':'Gérer les comptes','Ouvrir la console locale de Bridget dans le navigateur habituel pour gérer les connexions.','outlined',machines?'machines':'accounts')+
+  host.innerHTML='<div class="ovFlex">'+destination+button('console','ExternalLink',machines?'Gérer les machines':'Gérer les comptes','Ouvrir la console locale de Bridget dans le navigateur habituel pour gérer les connexions.','outlined',machines?'machines':'accounts')+
     '<button type="button" class="bt small refresh">'+icon('RefreshCw',15)+'Actualiser</button></div>'+
     note(machines?'Machines et moteurs signalés à Bridget. La disponibilité est revérifiée au lancement.':
       'Part restante par abonnement. Les relevés anciens sont indiqués. Avec le choix automatique, Bridget sélectionne le compte à l’admission de la mission.')+
@@ -207,7 +210,7 @@ async function accountView(host,machines=false,force=false){
     }).join('')
     else list.innerHTML=accounts.map(r=>'<div class="subscription"><div class="line">'+provider(r.engine)+
       '<strong>'+esc(engineName(r.engine))+'</strong><span class="gap"></span>'+(r.connections.length===1?'<small>'+esc(displayMachine(r.machine))+'</small>':'')+'</div>'+
-      '<span>'+esc(accountName(r))+'</span>'+connections(r)+(r.disabled?note('Connexion indisponible.'):r.exhausted?note('Quota épuisé.'):r.fresh?'':note('Connexion à vérifier au lancement.'))+
+      '<span>'+esc(accountName(r))+'</span>'+connections(r)+(reserveInfo(r)?note(reserveInfo(r)+'.'):'')+
       allowance(r)+'</div>').join('')
   }catch(e){list.innerHTML=errorHtml(e)}
 }
@@ -347,7 +350,8 @@ function settings(id=''){
     section('about','À propos','Bridget','info',30,['version','données','stockage'],async host=>{
       host.innerHTML='<h3>Bridget Desktop '+esc(await api.version())+'</h3>'+
         note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')+
-        (enabled('bridget')&&!remote()?button('console','ExternalLink','Console Bridget','Ouvrir les activités et graphes dans la console web de Bridget.','outlined','activity'):'')
+        (stations?.tools||stations?.toolsOrigin?button('settingsOverview','SlidersHorizontal','Réglages du service','Gérer la répartition des travaux, les modèles et les autorisations du service.','outlined','settings'):
+          enabled('bridget')&&!remote()?button('console','ExternalLink','Console Bridget','Ouvrir les activités et graphes dans la console web de Bridget.','outlined','activity'):'')
     })
   ]
   if(remote()){
@@ -367,7 +371,7 @@ function settings(id=''){
       $('#app').inert=false
       hideHint()
       dismiss()
-      go('reload').catch(fail)
+      if(!s.noTree)go('reload').catch(fail)
       if(focus?.isConnected)focus.focus({preventScroll:true})
       fit()
     }
@@ -375,5 +379,21 @@ function settings(id=''){
   s.settings.ouvrir(id||'general')
 }
 export function startSettings(){
-  register({settings,console:tab=>api.console({id:s.p.id,tab})})
+  register({settings,
+    settingsOverview(tab){
+      s.settings?.fermer()
+      if(tab==='machines'){s.activity.tab='machines';return go('destination','activity')}
+      if(tab==='settings')return go('manage','settings')
+      s.usage.tab='limits'
+      s.usage.scope=enabled('bridget')?'project':'all'
+      return go('destination','usage')
+    },
+    console:tab=>{
+      if(stations?.tools||stations?.toolsOrigin){
+        s.settings?.fermer()
+        return go('manage',tab==='accounts'?{view:'energy',tab:'limits'}:tab)
+      }
+      return api.console({id:s.p.id,tab})
+    }
+  })
 }
