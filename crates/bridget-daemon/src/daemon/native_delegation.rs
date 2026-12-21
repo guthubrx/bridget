@@ -9786,15 +9786,46 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         }
     }
     if task.projected_error() == Some(bridget_transport::acp::PROVIDER_MODEL_NOT_FOUND) {
-        view["error_message"] = json!(
-            "Faites vérifier le modèle annoncé par le fournisseur pour cette connexion. Pendant ce tour, le fournisseur a refusé la clé du modèle. Ce constat concerne cette tâche et cette connexion. Les autres travaux suivent leur propre état."
-        );
-        view["error_recovery"] = json!(
-            "Conservez la tâche, sa clé et son dossier. Comparez le modèle demandé à la liste annoncée par le client pour ce compte et examinez le journal du tour. Une suite autorisée utilise une nouvelle clé après confirmation de l’arrêt et vérification des fichiers conservés."
-        );
-        view["error_human_action"] = json!(
-            "Si le client annonce encore ce modèle, demandez au responsable de cette connexion de qualifier la correspondance sur cette machine. Demandez l’accord de l’utilisateur si une suite exige un autre compte ou modèle."
-        );
+        let elapsed_secs = match (task.started_at, task.completed_at) {
+            (Some(start), Some(end)) if end > start => Some(end - start),
+            _ => None,
+        };
+        let ready_for_followup =
+            task.terminal() && task.cleanup_done && workspace_report_ready(task);
+        if let Some(secs) = elapsed_secs.filter(|secs| *secs >= 60) {
+            let mins = secs / 60;
+            view["error_message"] = json!(format!(
+                "Le fournisseur a refusé la clé de modèle en cours de session après {mins} min de travail. Comme le modèle a déjà répondu pendant plusieurs minutes, ce constat ne prouve ni un catalogue cassé ni une panne durable de cette connexion : il s’agit souvent d’un incident transitoire du fournisseur lors d’un rafraîchissement interne. Cette erreur concerne cette tâche ; les autres travaux autorisés suivent leur propre état."
+            ));
+            view["error_recovery"] = if ready_for_followup {
+                json!(
+                    "L’arrêt natif et le rapport du dossier sont confirmés. Inspectez les fichiers conservés dans le dossier (y compris les fichiers non suivis ou ignorés par Git, comme sous tmp/), puis lancez une nouvelle demande autorisée (nouvelle request_id) avec le même modèle et passation explicite de l’état déjà atteint. La clé de cette tâche échouée ne la redémarre pas ; n’escaladez au responsable qu’en cas de récidive immédiate au démarrage."
+                )
+            } else {
+                json!(
+                    "Conservez la tâche, sa clé et son dossier. Attendez la confirmation native d’arrêt et le rapport du dossier, puis inspectez les fichiers conservés (y compris non suivis ou ignorés par Git) avant de lancer une nouvelle demande autorisée (nouvelle request_id) avec le même modèle. La clé de cette tâche échouée ne la redémarre pas."
+                )
+            };
+            view["error_human_action"] = json!(
+                "Aucune action requise sur le compte ni la connexion sur une occurrence isolée après plusieurs minutes de travail. Demandez au responsable de qualifier le catalogue seulement si ce refus se répète immédiatement au démarrage de la reprise."
+            );
+        } else {
+            view["error_message"] = json!(
+                "Faites vérifier le modèle annoncé par le fournisseur pour cette connexion. Dès le début de ce tour, le fournisseur a refusé la clé du modèle. Ce constat concerne cette tâche et cette connexion. Les autres travaux suivent leur propre état."
+            );
+            view["error_recovery"] = if ready_for_followup {
+                json!(
+                    "Conservez la tâche, sa clé et son dossier (arrêt natif et rapport du dossier confirmés). Comparez le modèle demandé à la liste annoncée par le client pour ce compte et examinez le journal du tour avant toute nouvelle demande autorisée (nouvelle request_id)."
+                )
+            } else {
+                json!(
+                    "Conservez la tâche, sa clé et son dossier. Attendez la confirmation native d’arrêt et le rapport du dossier, comparez le modèle demandé à la liste annoncée par le client pour ce compte et examinez le journal du tour avant toute suite autorisée."
+                )
+            };
+            view["error_human_action"] = json!(
+                "Si le client annonce encore ce modèle au démarrage, demandez au responsable de cette connexion de qualifier la correspondance sur cette machine. Demandez l’accord de l’utilisateur si une suite exige un autre compte ou modèle."
+            );
+        }
     }
     if task.projected_error() == Some("terminal Codex: failed") {
         view["error_message"] = json!(
