@@ -1103,6 +1103,35 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(factual[0]["severity"], "info")
             con.close()
 
+    def test_self_fixed_report_after_recent_contact_does_not_wake(self) -> None:
+        """inc-20261222-8df4cdc2 : « refusé » dans un compte rendu de correction n'est pas un incident."""
+        fixed = (
+            "Vérification réelle sur le site : une demande ciblée pouvait revenir sur /bureau/. "
+            "J’ai corrigé la reprise du lien, activée sur Cartae. Le compte fictif est refusé sans "
+            "appel à prepare-fleet. L’entrée ordinaire demande toujours l’association. Desktop reste actif."
+        )
+        now = 1_797_939_250
+        for body, contact, expected in (
+            (fixed, True, 0),
+            (fixed, False, 1),
+            (fixed + " Le second lien reste bloqué.", True, 1),
+            (fixed + " Pouvez-vous corriger le daemon ?", True, 1),
+            ("J'ai corrigé le lien mais le daemon renvoie une erreur.", True, 1),
+            ("Le lien est refusé par le daemon.", True, 1),
+        ):
+            con = sqlite3.connect(":memory:")
+            con.row_factory = sqlite3.Row
+            con.executescript(
+                "CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT);"
+                "CREATE TABLE send_deliveries (recipient_agent TEXT, idempotency_key TEXT);"
+            )
+            if contact:
+                con.execute("INSERT INTO ledger VALUES ('q', ?, 'maint', 'agent', 'Console active.')", (now - 600,))
+            con.execute("INSERT INTO ledger VALUES ('r', ?, 'agent', 'maint', ?)", (now - 60, body))
+            with self.subTest(body=body[-50:], contact=contact):
+                self.assertEqual(len(sentinel.detect_silent_maintainer_reports(con, "maint", now=now)), expected)
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

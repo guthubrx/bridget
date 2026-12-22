@@ -63,6 +63,14 @@ _SILENT_NON_BLOCKING_RE = re.compile(
     r"(?i)(pas de panne|aucun blocage|sans blocage|non bloquant|rien n.est bloqu|"
     r"aucune action (?:attendue|requise)|contournement|contourn[eé])"
 )
+# Compte rendu d'une correction faite par l'auteur lui-même (inc-20261222-8df4cdc2),
+# sauf s'il ajoute qu'un problème demeure ou demande quelque chose.
+_SILENT_SELF_FIXED_RE = re.compile(r"(?i)\bj.ai (?:déjà )?corrig[eé]")
+_SILENT_STILL_OPEN_RE = re.compile(
+    r"(?i)(persist|récidiv|\bmais\b|\bpas (?:encore )?(?:actif|activ|livr|corrig|résolu)|"
+    r"\b(?:reste|toujours|encore)\s+(?:\w+\s+)?(?:bloqu|en panne|en échec|indisponible|refus|à )|"
+    r"\b(?:peux-tu|pouvez-vous|merci de|il faut|à corriger|à vérifier)\b|\?)"
+)
 _SILENT_INCIDENT_MARKER_RE = re.compile(
     r"(?i)\b("
     r"signalement|incident|erreur|refus[eé]?|echec|échec|panne|bloqu[eé]|"
@@ -837,6 +845,12 @@ def detect_silent_maintainer_reports(
         #    marqueur d'incident/erreur respecte le contrat intent=information (0 reveil).
         elif not _SILENT_INCIDENT_MARKER_RE.search(body) and (
             bool(row["recent_maint_contact"]) or _BENIGN_INFO_HEADER_RE.match(body)
+        ):
+            continue
+        elif (
+            row["recent_maint_contact"]
+            and _SILENT_SELF_FIXED_RE.search(body)
+            and not _SILENT_STILL_OPEN_RE.search(body)
         ):
             continue
         excerpt = body[:220] + ("..." if len(body) > 220 else "")
