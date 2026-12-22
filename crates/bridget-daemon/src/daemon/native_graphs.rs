@@ -7673,6 +7673,101 @@ fn try_schedule_flex_step_quota_failover(
     true
 }
 
+/// Vrai si l'agent n'a imposé ni moteur, ni modèle, ni compte, ni épinglage. L'étape
+/// enregistrée porte ensuite le choix de Bridget ; seule la demande d'origine tranche.
+fn requested_free_producer(graph: &NativeGraphRecord, step_id: &str) -> Option<AutoDelegateV2> {
+    serde_json::from_slice::<DelegateGraphRequest>(&graph.canonical)
+        .ok()?
+        .steps
+        .iter()
+        .find(|step| step.step_id == step_id)
+        .map(effective_producer)
+        .filter(|d| {
+            let blank = |v: &Option<String>| v.as_deref().is_none_or(|v| v.trim().is_empty());
+            d.pin.is_none()
+                && blank(&d.engine)
+                && blank(&d.model)
+                && blank(&d.connection_id)
+                && blank(&d.agent_type)
+        })
+}
+
+/// Relance ailleurs une étape au choix libre dont le premier producteur a été refusé
+/// avant tout travail (modèle refusé, programme absent, quota épuisé) : au plus deux
+/// fois, sous une clé neuve. Le modèle refusé est déjà écarté du routage.
+fn try_requeue_free_step_before_work(
+    st: &DaemonState,
+    graph: &mut NativeGraphRecord,
+    idx: usize,
+    now: i64,
+) -> bool {
+    let step = &graph.steps[idx];
+    let first_production = step.convergence_state.as_ref().is_none_or(|cs| {
+        cs.phase == "producing"
+            && cs.current_iteration == 1
+            && cs.escalation_tier == 0
+            && cs.last_producer_commit.is_none()
+    });
+    let Some(task) = step
+        .task_id
+        .as_deref()
+        .and_then(|id| st.delegation_store.get(id).ok().flatten())
+    else {
+        return false;
+    };
+    let refused = is_deterministic_verifier_engine_failure(task.error.as_deref())
+        && !super::native_delegation::workspace_trust_failure(
+            task.error.as_deref().unwrap_or_default(),
+        );
+    let exhausted = is_quota_exhausted_verifier_failure(task.error.as_deref());
+    // Mission jamais remise, ou dossier isolé prouvé intact. Un dossier partagé ou un
+    // rapport absent ne prouve rien : garder l'échec visible.
+    let untouched = task.mission_issued_at.is_none()
+        || (exhausted
+            && task_produced_no_commit(&task)
+            && task
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.commit_count == Some(0) && ws.dirty == Some(false)));
+    if !first_production
+        || task.state != "failed"
+        || !(refused || exhausted)
+        || !untouched
+        || !terminal_workspace_report_ready_or_expired(&task, now)
+    {
+        return false;
+    }
+    let Some(requested) = requested_free_producer(graph, &step.step_id) else {
+        return false;
+    };
+    let step = &mut graph.steps[idx];
+    let attempts = current_quota_failover_count(&step.delegation.request_id);
+    if attempts >= MAX_STEP_QUOTA_FAILOVERS {
+        return false;
+    }
+    let base = if step.delegation.request_id.trim().is_empty() {
+        step.step_id.clone()
+    } else {
+        step.delegation.request_id.clone()
+    };
+    step.delegation.request_id = next_quota_failover_request_id(&base, attempts + 1);
+    step.delegation.engine = None;
+    step.delegation.model = None;
+    step.delegation.effort = requested.effort;
+    if let Some(cs) = step.convergence_state.as_mut() {
+        cs.phase = "waiting".into();
+        cs.producer_task_id = None;
+        cs.iterations.clear();
+    }
+    step.task_id = None;
+    step.error = None;
+    step.error_detail = None;
+    step.factual_summary = None;
+    step.finished_at = None;
+    step.state = "waiting_dependencies".into();
+    true
+}
+
 fn enrich_step_terminal_error(
     task: &crate::delegation::Task,
     fallback: impl FnOnce() -> String,
@@ -7747,6 +7842,10 @@ fn sync_steps_from_tasks(
             if c {
                 changed = true;
             }
+            continue;
+        }
+        if try_requeue_free_step_before_work(st, graph, idx, now) {
+            changed = true;
             continue;
         }
         if graph.steps[idx].convergence.is_some() {
@@ -22419,5 +22518,123 @@ mod verifier_capacity_wait_tests {
             .map(verifier_capacity_wait_secs)
             .sum();
         assert!((20 * 60..=40 * 60).contains(&total), "{total}");
+    }
+
+    /// inc-20261222-6f7d8336 : modèle choisi par Bridget, refusé avant tout travail.
+    #[test]
+    fn free_step_refused_before_work_is_rerouted_not_failed() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("bg-free-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = DaemonConfig {
+            db_path: dir.join("bridget.db"),
+            socket_path: dir.join("bridget.sock"),
+            ..DaemonConfig::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let st = DaemonState::new(&config, tx).unwrap();
+        const REFUSED: &str = "remote_start_failed:model_not_accepted:exit=1";
+        let sha = "9a96924e1fc0df77d4b4f7f679a919b0f4e8c7ce";
+        let mut serial = 0;
+        // Rend l'état de l'étape après synchronisation d'un producteur en échec.
+        let mut run = |requested: Value, converge: bool, key: &str, error: &str, worked: bool| {
+            serial += 1;
+            let tid = format!("tache-libre-{serial}");
+            let mut task = crate::delegation::lineage_test_task(
+                &tid,
+                "owner",
+                "inst",
+                "inst",
+                &format!("enfant-{serial}"),
+                None,
+                "failed",
+                100,
+            );
+            task.error = Some(error.into());
+            task.cleanup_done = true;
+            task.mission_issued_at = worked.then_some(110);
+            task.completed_at = Some(120);
+            st.delegation_store.insert(&task, &tid, b"c").unwrap();
+            let mut delegation = json!({
+                "request_id": "", "task": "lot", "cwd": "/tmp/demo", "effort": "high",
+                "expected_base_commit": sha
+            });
+            for (name, value) in requested.as_object().unwrap() {
+                delegation[name] = value.clone();
+            }
+            let request: DelegateGraphRequest = serde_json::from_value(json!({
+                "request_id": "g", "steps": [{"step_id": "s", "tier": "A", "delegation": delegation}]
+            }))
+            .unwrap();
+            let mut step: NativeGraphStepRecord = serde_json::from_value(json!({
+                "step_id": "s", "depends_on": [], "when": "all_succeeded",
+                "pass_dependency_results": false, "state": "running", "task_id": tid,
+                "started_at": 100, "delegation": effective_producer(&request.steps[0])
+            }))
+            .unwrap();
+            step.delegation.request_id = key.into();
+            step.delegation.engine = Some("antigravity".into());
+            step.delegation.model = Some("gemini-4-neon-high".into());
+            if converge {
+                step.convergence = serde_json::from_value(json!({
+                    "max_iterations": 3,
+                    "verify": {"request_id": "", "task": "relire", "cwd": "/tmp/demo"}
+                }))
+                .unwrap();
+                step.convergence_state = serde_json::from_value(json!({
+                    "current_iteration": 1, "max_iterations": 3, "stop_on_stagnation": true, "phase": "producing",
+                    "producer_task_id": tid, "producer_expected_round": 1,
+                    "iterations": [{"iteration": 1, "producer_task_id": tid, "started_at": 100}]
+                }))
+                .unwrap();
+                assert!(step.convergence.is_some() && step.convergence_state.is_some());
+            }
+            let mut graph: NativeGraphRecord = serde_json::from_value(json!({
+                "graph_id": "graphe-libre", "owner": "owner", "owner_instance": "inst",
+                "request_id": "g", "bridget_build_id": "b", "on_failure": "stop_dependents",
+                "notify_policy": "on_graph_done_or_failure", "state": "running",
+                "topological_order": ["s"], "steps": [step], "notice_sent": false,
+                "created_at": 100, "updated_at": 100
+            }))
+            .unwrap();
+            graph.canonical = serde_json::to_vec(&request).unwrap();
+            let (changed, _) = sync_steps_from_tasks(&st, &mut graph, 200);
+            assert!(changed, "{error}");
+            graph.steps.remove(0)
+        };
+        for converge in [false, true] {
+            for error in [REFUSED, "usage_limit"] {
+                let step = run(json!({}), converge, "g:s", error, false);
+                assert_eq!(step.state, "waiting_dependencies", "{converge} {error}");
+                assert_eq!(step.delegation.request_id, "g:s-qfb1");
+                assert!(step.delegation.engine.is_none() && step.delegation.model.is_none());
+                assert!(step.delegation.tier.is_some() && step.task_id.is_none());
+                assert_eq!(step.delegation.effort.as_deref(), Some("high"));
+                if let Some(cs) = step.convergence_state {
+                    assert_eq!(cs.phase, "waiting");
+                    assert!(cs.producer_task_id.is_none() && cs.iterations.is_empty());
+                }
+            }
+            // Deux relances au plus ; jamais après une mission remise.
+            assert_eq!(
+                run(json!({}), converge, "g:s-qfb2", REFUSED, false).state,
+                "failed"
+            );
+            for error in [REFUSED, "usage_limit"] {
+                let step = run(json!({}), converge, "g:s", error, true);
+                assert_eq!(step.state, "failed", "{converge} {error}");
+            }
+            // Un choix imposé par l'agent n'est jamais remplacé.
+            for imposed in [
+                json!({"model": "gemini-4-neon-high"}),
+                json!({"engine": "antigravity"}),
+                json!({"connection_id": "antigravity-cartae"}),
+            ] {
+                let step = run(imposed, converge, "g:s", REFUSED, false);
+                assert_eq!(step.state, "failed");
+                assert_eq!(step.delegation.model.as_deref(), Some("gemini-4-neon-high"));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

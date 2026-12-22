@@ -477,6 +477,7 @@ pub(crate) fn merge_discovered_models_into_registry_value(
 /// Nombre de sondes saines consécutives où un modèle doit être absent avant d'être
 /// retiré du catalogue `routing_policy.model_catalog`.
 const RETIRED_MODEL_MIN_CONSECUTIVE_MISSES: u32 = 2;
+const LARGE_CATALOGUE_MIN: usize = 10;
 
 /// Retire du catalogue (`routing_policy.model_catalog.<cid>`) les modèles qui ne sont plus
 /// annoncés par une sonde live saine, en un seul passage (utilitaire direct/tests).
@@ -560,6 +561,16 @@ pub(crate) fn prune_retired_models_with_strikes(
         // pour les catalogues fournis, ou >= 2 pour les petits catalogues (<= 3 entrées).
         let min_healthy_live = if declared_len <= 3 { 2 } else { 3 };
         if live_models.len() < min_healthy_live {
+            continue;
+        }
+        // Une liste qui perd d'un coup plus d'un tiers d'un grand catalogue décrit l'état
+        // du compte (quota épuisé, réponse passagère), pas un retrait de modèles.
+        let missing = catalog
+            .iter()
+            .filter_map(|entry| entry.get("model").and_then(Value::as_str))
+            .filter(|model| !live_models.contains(*model))
+            .count();
+        if declared_len >= LARGE_CATALOGUE_MIN && missing * 3 > declared_len {
             continue;
         }
 
@@ -2658,6 +2669,43 @@ fi
             }
             let kept = reg.to_string().contains("claude-opus-5-5");
             assert_eq!(kept, !expected_removed, "moteur {engine}");
+        }
+    }
+
+    #[test]
+    fn large_catalogue_collapse_is_not_a_retirement() {
+        // 22/12/2026 : 23 modèles déclarés, 8 annoncés (quota à 0 %), 14 (réponse passagère).
+        for (live_count, expected_left) in [(8, 23), (14, 23), (20, 20)] {
+            let names: Vec<String> = (0..23).map(|i| format!("modele-{i}")).collect();
+            let mut reg = json!({
+                "agents": {"a": {"command": "/bin/x", "capabilities": {"models": {}}}},
+                "routing_policy": {
+                    "connections": [{
+                        "connection_id": "a", "engine": "antigravity",
+                        "agent_type": "a", "enabled": true
+                    }],
+                    "model_catalog": {
+                        "a": names.iter().map(|n| json!({"model": n})).collect::<Vec<_>>()
+                    }
+                }
+            });
+            let live = names[..live_count]
+                .iter()
+                .map(|n| DiscoveredModel {
+                    model: n.clone(),
+                    supported_efforts: Vec::new(),
+                    default_effort: None,
+                })
+                .collect();
+            let discovered = BTreeMap::from([("a".to_string(), live)]);
+            let mut strikes = BTreeMap::new();
+            for _ in 0..3 {
+                prune_retired_models_with_strikes(&mut reg, &discovered, "t", &mut strikes, 2);
+            }
+            let left = reg["routing_policy"]["model_catalog"]["a"]
+                .as_array()
+                .unwrap();
+            assert_eq!(left.len(), expected_left, "{live_count} annoncés");
         }
     }
 }

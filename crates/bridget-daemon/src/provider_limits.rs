@@ -29,7 +29,12 @@ pub(crate) struct ProviderLimits {
     rejected_models: BTreeMap<(String, String, String), i64>,
 }
 
+/// Un premier refus peut être passager (liste réduite un instant par le fournisseur,
+/// inc-20261222-6f7d8336) : écart court. S'il se répète ensuite, écart long.
+const MODEL_FIRST_REFUSAL_TTL_SECS: i64 = 15 * 60;
 const MODEL_NOT_ACCEPTED_TTL_SECS: i64 = 6 * 3600;
+/// Durée pendant laquelle un écart échu reste connu, pour reconnaître une répétition.
+const MODEL_REFUSAL_MEMORY_SECS: i64 = 6 * 3600;
 const MAX_REJECTED_MODELS: usize = 256;
 
 #[derive(Debug, Clone)]
@@ -102,23 +107,28 @@ impl ProviderLimits {
             if has_table("provider_rejected_models")? {
                 db.execute(
                     "DELETE FROM provider_rejected_models WHERE expires_at <= ?1",
-                    [now],
+                    [now.saturating_sub(MODEL_REFUSAL_MEMORY_SECS)],
                 )?;
                 let mut stmt_rm = db.prepare(
                     "SELECT machine_id, agent_type, model, expires_at FROM provider_rejected_models WHERE expires_at > ?1 ORDER BY expires_at DESC LIMIT ?2",
                 )?;
-                let rm_rows =
-                    stmt_rm.query_map(rusqlite::params![now, MAX_REJECTED_MODELS as i64], |r| {
+                let rm_rows = stmt_rm.query_map(
+                    rusqlite::params![
+                        now.saturating_sub(MODEL_REFUSAL_MEMORY_SECS),
+                        MAX_REJECTED_MODELS as i64
+                    ],
+                    |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
                             r.get::<_, i64>(3)?,
                         ))
-                    })?;
+                    },
+                )?;
                 for row in rm_rows {
                     let (m, a, mo, exp) = row?;
-                    if !m.is_empty() && !a.is_empty() && !mo.is_empty() && exp > now {
+                    if !m.is_empty() && !a.is_empty() && !mo.is_empty() {
                         limits.rejected_models.insert((m, a, mo), exp);
                     }
                 }
@@ -817,14 +827,19 @@ impl ProviderLimits {
         {
             return;
         }
-        let expires_at = now.saturating_add(MODEL_NOT_ACCEPTED_TTL_SECS);
+        let Some(&expires_at) =
+            self.rejected_models
+                .get(&(m.to_string(), a.to_string(), mo.to_string()))
+        else {
+            return;
+        };
         let _ = db.execute(
             "INSERT INTO provider_rejected_models(machine_id,agent_type,model,expires_at) VALUES(?1,?2,?3,?4) ON CONFLICT(machine_id,agent_type,model) DO UPDATE SET expires_at=excluded.expires_at",
             rusqlite::params![m, a, mo, expires_at],
         );
         let _ = db.execute(
             "DELETE FROM provider_rejected_models WHERE expires_at <= ?1",
-            [now],
+            [now.saturating_sub(MODEL_REFUSAL_MEMORY_SECS)],
         );
     }
 
@@ -843,7 +858,15 @@ impl ProviderLimits {
         if m.is_empty() || a.is_empty() || mo.is_empty() {
             return;
         }
-        self.rejected_models.retain(|_, exp| *exp > now);
+        self.rejected_models
+            .retain(|_, exp| exp.saturating_add(MODEL_REFUSAL_MEMORY_SECS) > now);
+        let key = (m.to_string(), a.to_string(), mo.to_string());
+        let ttl = match self.rejected_models.get(&key) {
+            // Même échec signalé deux fois, ou écart encore actif : rien à prolonger.
+            Some(exp) if *exp > now => return,
+            Some(_) => MODEL_NOT_ACCEPTED_TTL_SECS,
+            None => MODEL_FIRST_REFUSAL_TTL_SECS,
+        };
         if self.rejected_models.len() >= MAX_REJECTED_MODELS
             && let Some(oldest_key) = self
                 .rejected_models
@@ -853,10 +876,7 @@ impl ProviderLimits {
         {
             self.rejected_models.remove(&oldest_key);
         }
-        self.rejected_models.insert(
-            (m.to_string(), a.to_string(), mo.to_string()),
-            now.saturating_add(MODEL_NOT_ACCEPTED_TTL_SECS),
-        );
+        self.rejected_models.insert(key, now.saturating_add(ttl));
     }
 
     pub(crate) fn is_model_rejected(

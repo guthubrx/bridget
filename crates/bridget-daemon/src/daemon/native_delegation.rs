@@ -8832,7 +8832,7 @@ fn remote_start_error_message(error: &str) -> Option<&'static str> {
         }
         if code == "model_not_accepted" {
             return Some(
-                "Choisir un autre modèle parmi ceux que le programme annonce pour cette connexion (bridget delegate --catalogue --observed), ou laisser Bridget choisir le modèle. Le programme du fournisseur a refusé le modèle de cette tâche à l’ouverture de session : il n’apparaît pas dans la liste de son compte actuel. Ce constat ne prouve ni quota épuisé ni panne de la machine. Si ce modèle est indispensable, demander à l’utilisateur de vérifier l’abonnement de ce compte. Conserver tâche, clé et fichiers ; ce refus concerne cette tâche, les autres travaux autorisés suivent leur propre état.",
+                "Laisser Bridget choisir le modèle, ou en prendre un autre parmi ceux que le programme annonce pour cette connexion (bridget delegate --catalogue --observed). Le programme du fournisseur a refusé le modèle de cette tâche à l’ouverture de session ; aucun travail n’a commencé. Ce refus peut être passager, ou venir d’un quota épuisé qui masque des modèles : consulter bridget_usage. Bridget écarte ce modèle 15 minutes sur ce compte, 6 heures si le refus se répète. Si ce modèle est indispensable et que le refus persiste avec du quota, demander à l’utilisateur de vérifier l’abonnement de ce compte. Conserver tâche, clé et fichiers ; ce refus concerne cette tâche, les autres travaux autorisés suivent leur propre état.",
             );
         }
         if code == "negotiation_failed" {
@@ -25727,8 +25727,21 @@ mod spec326_lot1_tests {
             "ksstore",
             "antigravity",
             "gpt-oss-120b-medium",
-            now + 7 * 3600
+            now + 16 * 60
         ));
+        // Le même échec signalé deux fois ne prolonge pas l'écart ; une répétition
+        // après son échéance l'allonge ; un refus ancien est oublié.
+        let refused = |l: &crate::provider_limits::ProviderLimits, at| {
+            l.is_model_rejected("ksstore", "antigravity", "gpt-oss-120b-medium", at)
+        };
+        limits.record_model_not_accepted("ksstore", "antigravity", "gpt-oss-120b-medium", now + 5);
+        assert!(!refused(&limits, now + 16 * 60));
+        let again = now + 20 * 60;
+        limits.record_model_not_accepted("ksstore", "antigravity", "gpt-oss-120b-medium", again);
+        assert!(refused(&limits, again + 5 * 3600) && !refused(&limits, again + 7 * 3600));
+        let later = again + 13 * 3600;
+        limits.record_model_not_accepted("ksstore", "antigravity", "gpt-oss-120b-medium", later);
+        assert!(refused(&limits, later + 60) && !refused(&limits, later + 16 * 60));
     }
 
     #[test]

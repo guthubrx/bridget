@@ -30463,7 +30463,14 @@ fn spec356_connection_dedup_and_auto_admission_invalid_field_diagnostics() {
 fn spec376_model_not_accepted_start_failure_gives_model_action() {
     let message = remote_start_error_message("remote_start_failed:model_not_accepted:exit=1")
         .expect("guidage attendu pour un modèle refusé");
-    assert!(message.starts_with("Choisir un autre modèle"), "{message}");
+    assert!(
+        message.starts_with("Laisser Bridget choisir le modèle"),
+        "{message}"
+    );
+    assert!(
+        message.contains("passager") && message.contains("bridget_usage"),
+        "{message}"
+    );
     assert!(message.contains("--catalogue --observed"), "{message}");
     assert!(message.contains("cette tâche"), "{message}");
     assert_eq!(
