@@ -1702,17 +1702,48 @@ fn native149_page_journal_bornes_permissions_et_fermeture() {
     assert_eq!(page["next_seq"], 3);
     std::fs::remove_dir_all(directory_gap.parent().unwrap().parent().unwrap()).unwrap();
 
-    // Entrée trop lourde en tête de fenêtre : gap entry_too_large.
+    // Entrée trop lourde : extrait signalé et lecture qui continue, jamais une lacune
+    // (inc-20261222-d8167ac4 : raisonnement de 100 Kio annoncé perdu).
     let directory_lourd = journal_tree("lourd");
     write_events(
         &directory_lourd,
-        &[json!({"v":1,"seq":2,"event":"note","payload":{"text":"z".repeat(17 * 1024)}})],
+        &[
+            json!({"v":1,"seq":2,"event":"reasoning","payload":{"content":"é".repeat(50 * 1024),"kind":"text"}}),
+            // Caractères de contrôle : l'échappement JSON multiplie la taille par six.
+            json!({"v":1,"seq":3,"event":"note","payload":{"text":"\u{1}".repeat(17 * 1024)}}),
+            json!({"v":1,"seq":4,"event":"turn_end","payload":{"status":"completed"}}),
+        ],
     );
-    let page = lineage_journal_page(&directory_lourd, task_id, 1, 50).unwrap();
-    assert_eq!(page["events"].as_array().unwrap().len(), 0);
-    assert_eq!(page["gap"]["reason"], "entry_too_large");
-    assert_eq!(page["gap"]["from_seq"], 2);
-    assert_eq!(page["gap"]["to_seq"], 2);
+    let mut cursor = 1;
+    let mut events = Vec::new();
+    loop {
+        let page = lineage_journal_page(&directory_lourd, task_id, cursor, 50).unwrap();
+        assert!(page["gap"].is_null(), "{page}");
+        assert!(serde_json::to_vec(&page["events"]).unwrap().len() <= 16 * 1024 + 256);
+        events.extend(page["events"].as_array().unwrap().iter().cloned());
+        cursor = page["next_seq"].as_u64().unwrap();
+        if page["caught_up"] == true {
+            break;
+        }
+    }
+    let seqs: Vec<_> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, [2, 3, 4]);
+    assert_eq!(events[0]["event"], "reasoning");
+    assert_eq!(events[0]["bridget_excerpt"]["reason"], "entry_too_large");
+    assert!(
+        events[0]["bridget_excerpt"]["original_bytes"]
+            .as_u64()
+            .unwrap()
+            > 100 * 1024
+    );
+    assert!(
+        events[0]["payload"]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("éé")
+    );
+    assert!(!events[1]["payload"]["content"].as_str().unwrap().is_empty());
+    assert!(events[2]["bridget_excerpt"].is_null());
     std::fs::remove_dir_all(directory_lourd.parent().unwrap().parent().unwrap()).unwrap();
 
     // Ligne illisible : indisponible.

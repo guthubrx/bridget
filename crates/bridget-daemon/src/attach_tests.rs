@@ -1952,6 +1952,33 @@ fn native162_lineage_live_rejoue_overrun_et_conserve_gap_irrecuperable() {
     std::fs::remove_dir(root).unwrap();
 }
 
+/// Une entrée plus grande que l'extrait entier ne doit plus arrêter la lecture à la
+/// même séquence : extrait signalé, puis suite du journal (inc-20261222-d8167ac4).
+#[test]
+fn excerpt_reduces_entry_larger_than_whole_budget_and_continues() {
+    let mut excerpt = JournalExcerpt::new("agent-a");
+    let huge = serde_json::to_vec(&json!({
+        "v":1,"seq":1,"event":"reasoning","payload":{"content":"z".repeat(100 * 1024),"kind":"text"}
+    }))
+    .unwrap();
+    let original = huge.len() as u64;
+    assert!(excerpt.push(1, huge));
+    assert!(excerpt.push(
+        2,
+        br#"{"v":1,"seq":2,"event":"turn_end","payload":{}}"#.to_vec()
+    ));
+    assert_eq!(excerpt.next_seq, Some(3));
+    assert_eq!(excerpt.entries.len(), 2);
+    assert_eq!(excerpt.entries[0]["event"], "reasoning");
+    assert_eq!(
+        excerpt.entries[0][REDUCED_ENTRY_KEY]["original_bytes"],
+        original
+    );
+    assert!(!excerpt.complete);
+    assert!(excerpt.notices[0].starts_with("entry_truncated:1:"));
+    assert!(!excerpt.notices.iter().any(|n| n.contains("journal_gap")));
+}
+
 #[test]
 fn spec100_excerpt_rejects_corrupt_or_mismatched_entry() {
     let mut excerpt = JournalExcerpt::new("agent-a");

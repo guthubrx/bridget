@@ -29,6 +29,65 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const RETIRED_SUBSCRIPTIONS_LIMIT: usize = 64;
 // Réserve 4 Kio au reçu/provenance/notices dans un résultat inférieur à 64 Kio.
 pub(crate) const JOURNAL_EXCERPT_BYTES: usize = 60 * 1024;
+/// Budget d'une page de journal ; aussi la taille maximale d'une entrée rendue entière.
+const JOURNAL_PAGE_BYTES: usize = 16 * 1024;
+/// Texte conservé d'une entrée réduite (plusieurs entrées réduites tiennent dans un extrait).
+const REDUCED_ENTRY_TEXT_BYTES: usize = 8 * 1024;
+/// Clé posée à la racine d'une entrée réduite, jamais écrite dans le journal sur disque.
+pub(crate) const REDUCED_ENTRY_KEY: &str = "bridget_excerpt";
+
+/// Remplace une entrée trop grande par un extrait signalé : même séquence et même
+/// type d'événement, début du texte et taille d'origine. Une entrée présente mais
+/// volumineuse n'est donc plus confondue avec une lacune (inc-20261222-d8167ac4).
+/// O(octets de l'entrée). Rend l'entrée et sa taille encodée, <= 16 Kio.
+fn reduce_journal_entry(
+    entry: &serde_json::Value,
+    original_bytes: usize,
+) -> (serde_json::Value, usize) {
+    let payload = &entry["payload"];
+    let text = ["content", "text"]
+        .iter()
+        .find_map(|key| payload.get(key).and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if payload.is_null() {
+                entry.to_string()
+            } else {
+                payload.to_string()
+            }
+        });
+    let mut reduced = serde_json::Map::new();
+    for key in ["v", "seq", "ts", "session_id", "event", "message_id"] {
+        // Un en-tête anormalement long ne doit pas faire déborder l'extrait.
+        if let Some(value) = entry.get(key).filter(|v| v.to_string().len() <= 256) {
+            reduced.insert(key.into(), value.clone());
+        }
+    }
+    reduced.insert(
+        REDUCED_ENTRY_KEY.into(),
+        serde_json::json!({"reason":"entry_too_large","original_bytes":original_bytes}),
+    );
+    let mut keep = REDUCED_ENTRY_TEXT_BYTES;
+    loop {
+        let mut end = keep.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(kind) = payload.get("kind").filter(|v| v.to_string().len() <= 256) {
+            body.insert("kind".into(), kind.clone());
+        }
+        body.insert("content".into(), text[..end].into());
+        reduced.insert("payload".into(), body.into());
+        let value = serde_json::Value::Object(reduced.clone());
+        let size = value.to_string().len();
+        // L'échappement JSON peut multiplier la taille : réduire jusqu'à tenir.
+        if size <= JOURNAL_PAGE_BYTES || keep == 0 {
+            return (value, size);
+        }
+        keep /= 2;
+    }
+}
 
 /// Fenêtre humaine d'une tâche. Le chemin est résolu uniquement par le daemon.
 pub(crate) fn lineage_journal_page(
@@ -78,8 +137,18 @@ pub(crate) fn lineage_journal_page(
             for item in items {
                 match item {
                     JournalReadItem::Event(entry) if entry.seq > after => {
+                        let value: serde_json::Value = serde_json::from_slice(&entry.bytes)
+                            .map_err(|_| E::JournalUnavailable)?;
+                        if value["seq"].as_u64() != Some(entry.seq) {
+                            return Err(E::JournalUnavailable);
+                        }
+                        let (value, size) = if entry.bytes.len() > JOURNAL_PAGE_BYTES {
+                            reduce_journal_entry(&value, entry.bytes.len())
+                        } else {
+                            (value, entry.bytes.len())
+                        };
                         if events.len() >= limit as usize
-                            || (!events.is_empty() && bytes + entry.bytes.len() > 16 * 1024)
+                            || (!events.is_empty() && bytes + size > JOURNAL_PAGE_BYTES)
                         {
                             return Ok(lineage_journal_result(task_id, events, next, false, gap));
                         }
@@ -96,18 +165,7 @@ pub(crate) fn lineage_journal_page(
                             ));
                         }
                         next = entry.seq;
-                        if entry.bytes.len() > 16 * 1024 {
-                            gap = Some(
-                                serde_json::json!({"from_seq":entry.seq,"to_seq":entry.seq,"reason":"entry_too_large"}),
-                            );
-                            return Ok(lineage_journal_result(task_id, events, next, false, gap));
-                        }
-                        let value: serde_json::Value = serde_json::from_slice(&entry.bytes)
-                            .map_err(|_| E::JournalUnavailable)?;
-                        if value["seq"].as_u64() != Some(entry.seq) {
-                            return Err(E::JournalUnavailable);
-                        }
-                        bytes += entry.bytes.len();
+                        bytes += size;
                         events.push(value);
                     }
                     JournalReadItem::Unreadable(_) => return Err(E::JournalUnavailable),
@@ -204,30 +262,21 @@ pub(crate) fn lineage_journal_follow(
                         None
                     };
                     next = seq;
-                    if bytes.len() > 16 * 1024 {
-                        emit(lineage_journal_result(
-                            task_id,
-                            Vec::new(),
-                            next,
-                            caught_up,
-                            Some(
-                                serde_json::json!({"from_seq":seq,"to_seq":seq,"reason":"entry_too_large"}),
-                            ),
-                        ))?;
-                    } else {
-                        let value: serde_json::Value =
-                            serde_json::from_slice(&bytes).map_err(|_| E::JournalUnavailable)?;
-                        if value["seq"].as_u64() != Some(seq) {
-                            return Err(E::JournalUnavailable);
-                        }
-                        emit(lineage_journal_result(
-                            task_id,
-                            vec![value],
-                            next,
-                            caught_up,
-                            gap,
-                        ))?;
+                    let mut value: serde_json::Value =
+                        serde_json::from_slice(&bytes).map_err(|_| E::JournalUnavailable)?;
+                    if value["seq"].as_u64() != Some(seq) {
+                        return Err(E::JournalUnavailable);
                     }
+                    if bytes.len() > JOURNAL_PAGE_BYTES {
+                        value = reduce_journal_entry(&value, bytes.len()).0;
+                    }
+                    emit(lineage_journal_result(
+                        task_id,
+                        vec![value],
+                        next,
+                        caught_up,
+                        gap,
+                    ))?;
                 }
                 AttachEvent::Gap {
                     from_seq,
@@ -389,6 +438,15 @@ impl JournalExcerpt {
         }
     }
 
+    /// L'extrait est incomplet : le dire, sans parler de lacune.
+    fn note_reduced(&mut self, seq: u64, entry: &serde_json::Value) {
+        if let Some(size) = entry[REDUCED_ENTRY_KEY]["original_bytes"].as_u64() {
+            self.notice(&format!(
+                "entry_truncated:{seq}: entrée de {size} octets, extrait rendu ; aucune perte, l'entrée complète reste dans le journal"
+            ));
+        }
+    }
+
     pub(crate) fn push_value(
         &mut self,
         seq: u64,
@@ -399,10 +457,11 @@ impl JournalExcerpt {
         if self.entries.len() >= 200
             || self.bytes.saturating_add(encoded_len) > JOURNAL_EXCERPT_BYTES
         {
-            self.notice("excerpt_limit: reprendre à next_seq ; une entrée seule trop grande ne peut être partagée intégralement");
+            self.notice("excerpt_limit: extrait plein ; reprendre avec from_seq=next_seq");
             return false;
         }
         self.bytes += encoded_len;
+        self.note_reduced(seq, &entry);
         self.entries.push(entry);
         self.first_seq.get_or_insert(seq);
         self.last_seq = Some(seq);
@@ -429,12 +488,6 @@ impl JournalExcerpt {
 
     fn push(&mut self, seq: u64, bytes: Vec<u8>) -> bool {
         self.next_seq = Some(seq);
-        if self.entries.len() >= 200
-            || self.bytes.saturating_add(bytes.len()) > JOURNAL_EXCERPT_BYTES
-        {
-            self.notice("excerpt_limit: reprendre à next_seq ; une entrée seule trop grande ne peut être partagée intégralement");
-            return false;
-        }
         let entry: serde_json::Value = match serde_json::from_slice(&bytes) {
             Ok(entry) => entry,
             Err(_) => {
@@ -446,12 +499,13 @@ impl JournalExcerpt {
             self.notice("journal_sequence_mismatch");
             return false;
         }
-        self.bytes += bytes.len();
-        self.entries.push(entry);
-        self.first_seq.get_or_insert(seq);
-        self.last_seq = Some(seq);
-        self.next_seq = seq.checked_add(1);
-        true
+        // Une entrée qui ne tient dans aucun extrait bloquerait toute reprise à next_seq.
+        let (entry, size) = if bytes.len() > JOURNAL_EXCERPT_BYTES {
+            reduce_journal_entry(&entry, bytes.len())
+        } else {
+            (entry, bytes.len())
+        };
+        self.push_value(seq, entry, size)
     }
 
     pub(crate) fn shared_body(&self) -> String {
@@ -558,11 +612,11 @@ pub(crate) fn lineage_journal_remote_page(
     }
     let excerpt = read_journal_excerpt(socket, agent, AttachWindow::Seq(after.saturating_add(1)))
         .map_err(|_| E::JournalUnavailable)?;
-    if excerpt
-        .notices
-        .iter()
-        .any(|n| !n.starts_with("journal_gap:") && !n.starts_with("excerpt_limit:"))
-    {
+    if excerpt.notices.iter().any(|n| {
+        !n.starts_with("journal_gap:")
+            && !n.starts_with("excerpt_limit:")
+            && !n.starts_with("entry_truncated:")
+    }) {
         return Err(E::JournalUnavailable);
     }
     let mut events = Vec::new();
@@ -584,20 +638,15 @@ pub(crate) fn lineage_journal_remote_page(
                 ),
             ));
         }
-        let size = serde_json::to_vec(&event)
+        let mut event = event;
+        let mut size = serde_json::to_vec(&event)
             .map_err(|_| E::JournalUnavailable)?
             .len();
+        if size > JOURNAL_PAGE_BYTES {
+            (event, size) = reduce_journal_entry(&event, size);
+        }
         if events.len() >= limit as usize || !events.is_empty() && bytes + size > 16 * 1024 {
             return Ok(lineage_journal_result(agent, events, next, false, None));
-        }
-        if size > 16 * 1024 {
-            return Ok(lineage_journal_result(
-                agent,
-                events,
-                seq,
-                false,
-                Some(serde_json::json!({"from_seq":seq,"to_seq":seq,"reason":"entry_too_large"})),
-            ));
         }
         bytes += size;
         next = seq;
