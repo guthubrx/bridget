@@ -7960,6 +7960,141 @@ fn hot_reload_relink_backoff_covers_only_readonly_tools_and_transient_causes() {
         "bridget_task_status",
         &ToolError::InvalidParams("champ inconnu".into())
     ));
+
+    // bridget_thread et bridget_specialists : seules les actions lecture seule
+    // bénéficient de la reprise transitoire, jamais les mutations.
+    for action in ["list", "show", "read", "history"] {
+        let mut args = serde_json::Map::new();
+        args.insert("action".into(), json!(action));
+        assert!(
+            is_readonly_hot_reload_relink_tool("bridget_thread", &args),
+            "bridget_thread action={action} doit bénéficier du relink lecture seule"
+        );
+    }
+    for action in ["post", "create", "ack", "add_members", "close"] {
+        let mut args = serde_json::Map::new();
+        args.insert("action".into(), json!(action));
+        assert!(
+            !is_readonly_hot_reload_relink_tool("bridget_thread", &args),
+            "bridget_thread action={action} est mutant et ne doit jamais être rejoué"
+        );
+    }
+    assert!(!is_readonly_hot_reload_relink_tool(
+        "bridget_thread",
+        &serde_json::Map::new()
+    ));
+
+    for action in ["list", "get"] {
+        let mut args = serde_json::Map::new();
+        args.insert("action".into(), json!(action));
+        assert!(is_readonly_hot_reload_relink_tool(
+            "bridget_specialists",
+            &args
+        ));
+    }
+    for action in ["upsert", "remove", "replace"] {
+        let mut args = serde_json::Map::new();
+        args.insert("action".into(), json!(action));
+        assert!(!is_readonly_hot_reload_relink_tool(
+            "bridget_specialists",
+            &args
+        ));
+    }
+}
+
+#[test]
+fn incident_1bd7866a_readonly_dispatch_retries_primary_absent_on_identity_resolution() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. bridget_thread action=list : premier resolve_identity renvoie primary_absent
+    // (démarrage fil T3 / reconnexion pont), second renvoie l'identité -> succès transparent.
+    let attempts = AtomicUsize::new(0);
+    let mut session = Session {
+        initialize_seen: true,
+        initialized: true,
+    };
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "bridget_thread",
+            "arguments": {"action": "list"}
+        }
+    });
+    let resp = dispatch_with_executor(
+        &req,
+        &mut session,
+        &|| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(crate::mcp_identity::IdentityError::T3SessionUnavailableAt(
+                    "binding_registration_refused : primary_absent : le lien Bridget du fil est absent.",
+                ))
+            } else {
+                Ok(crate::mcp_identity::ResolvedIdentity {
+                    name: "agent-test".into(),
+                    instance_id: "inst-1".into(),
+                    delegated_origin: None,
+                })
+            }
+        },
+        &|_id, _name, _args| Ok(json!({"status": "ok", "threads": []})),
+    )
+    .expect("réponse JSON-RPC");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(resp["result"]["isError"], Value::Null);
+
+    // 2. Mutation (bridget_thread action=post) : JAMAIS de nouvel essai sur primary_absent.
+    let mutating_attempts = AtomicUsize::new(0);
+    let mutating_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "bridget_thread",
+            "arguments": {"action": "post", "thread_id": "t1", "body": "bonjour"}
+        }
+    });
+    let mutating_resp = dispatch_with_executor(
+        &mutating_req,
+        &mut session,
+        &|| {
+            mutating_attempts.fetch_add(1, Ordering::SeqCst);
+            Err(crate::mcp_identity::IdentityError::T3SessionUnavailableAt(
+                "binding_registration_refused : primary_absent : le lien Bridget du fil est absent.",
+            ))
+        },
+        &|_id, _name, _args| Ok(json!({"status": "ok"})),
+    )
+    .expect("réponse JSON-RPC");
+    assert_eq!(mutating_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(mutating_resp["result"]["isError"], json!(true));
+
+    // 3. Erreur non transitoire (credential_mismatch ou binding_read_timeout) : JAMAIS de nouvel essai.
+    for detail in [
+        "binding_registration_refused : credential_mismatch : la preuve locale ne correspond plus au lien du fil",
+        "binding_transport_unavailable : Délai de lecture dépassé (binding_read_timeout).",
+    ] {
+        let non_transient_attempts = AtomicUsize::new(0);
+        let resp = dispatch_with_executor(
+            &req,
+            &mut session,
+            &|| {
+                non_transient_attempts.fetch_add(1, Ordering::SeqCst);
+                Err(crate::mcp_identity::IdentityError::T3SessionUnavailableAt(
+                    detail,
+                ))
+            },
+            &|_id, _name, _args| Ok(json!({"status": "ok"})),
+        )
+        .expect("réponse JSON-RPC");
+        assert_eq!(
+            non_transient_attempts.load(Ordering::SeqCst),
+            1,
+            "ne doit pas réessayer sur {detail}"
+        );
+        assert_eq!(resp["result"]["isError"], json!(true));
+    }
 }
 
 #[test]

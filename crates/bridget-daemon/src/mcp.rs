@@ -686,14 +686,32 @@ fn dispatch_with_executor(
             if !tools().iter().any(|tool| tool["name"] == name) {
                 return id.map(|id| error(id, -32602, "outil inconnu"));
             }
-            let identity = match resolve_identity() {
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let readonly_relink = arguments
+                .as_object()
+                .is_some_and(|args| is_readonly_hot_reload_relink_tool(name, args));
+            let identity = match resolve_identity_with_relink(resolve_identity, readonly_relink) {
                 Ok(identity) => identity,
-                Err(_) if name == "bridget_usage" => crate::mcp_identity::ResolvedIdentity {
-                    name: "local-usage-reader".to_string(),
-                    instance_id: "local-usage-reader".to_string(),
-                    delegated_origin: None,
-                },
-                Err(identity_error) => {
+                Err(IdentityResolveFailure::Interrupted(ToolError::Technical {
+                    code,
+                    message,
+                })) => {
+                    return id.map(|id| result(id, technical_result(name, code, &message)));
+                }
+                Err(IdentityResolveFailure::Interrupted(ToolError::InvalidParams(message))) => {
+                    return id.map(|id| error(id, -32602, &message));
+                }
+                Err(IdentityResolveFailure::Identity(_)) if name == "bridget_usage" => {
+                    crate::mcp_identity::ResolvedIdentity {
+                        name: "local-usage-reader".to_string(),
+                        instance_id: "local-usage-reader".to_string(),
+                        delegated_origin: None,
+                    }
+                }
+                Err(IdentityResolveFailure::Identity(identity_error)) => {
                     let code = identity_error.code();
                     let message = format!("{code}: {}", identity_error.remediation());
                     return id.map(|id| result(id, technical_result(name, code, &message)));
@@ -713,10 +731,6 @@ fn dispatch_with_executor(
                     )
                 });
             }
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
             id.map(|id| match execute(&identity, name, &arguments) {
                 Ok(payload) => result(id, tool_result(payload)),
                 Err(ToolError::InvalidParams(message)) => error(id, -32602, &message),
@@ -743,6 +757,62 @@ fn error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+#[cfg(not(test))]
+const READONLY_HOT_RELOAD_BACKOFFS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(400),
+    std::time::Duration::from_millis(800),
+    std::time::Duration::from_millis(1400),
+    std::time::Duration::from_millis(2000),
+    std::time::Duration::from_millis(2500),
+];
+#[cfg(test)]
+const READONLY_HOT_RELOAD_BACKOFFS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(10),
+    std::time::Duration::from_millis(15),
+];
+
+enum IdentityResolveFailure {
+    Identity(crate::mcp_identity::IdentityError),
+    Interrupted(ToolError),
+}
+
+fn is_transient_identity_relink_error(err: &crate::mcp_identity::IdentityError) -> bool {
+    matches!(
+        err,
+        crate::mcp_identity::IdentityError::T3SessionUnavailableAt(detail)
+            if detail.starts_with("binding_registration_refused : primary_absent :")
+                || detail.starts_with("binding_registration_refused : primary_not_live :")
+    )
+}
+
+fn resolve_identity_with_relink(
+    resolve_identity: &impl Fn() -> Result<
+        crate::mcp_identity::ResolvedIdentity,
+        crate::mcp_identity::IdentityError,
+    >,
+    readonly_relink: bool,
+) -> Result<crate::mcp_identity::ResolvedIdentity, IdentityResolveFailure> {
+    let mut outcome = resolve_identity();
+    if readonly_relink {
+        // Au démarrage d'un nouveau fil T3 ou lors d'une reconnexion du pont T3
+        // après redémarrage (~1 à 7 s), absorber primary_absent / primary_not_live
+        // sur les seules lectures idempotentes, sans jamais relâcher la preuve
+        // d'identité ni rejouer une mutation.
+        for delay in READONLY_HOT_RELOAD_BACKOFFS {
+            let should_retry = outcome
+                .as_ref()
+                .err()
+                .is_some_and(is_transient_identity_relink_error);
+            if !should_retry {
+                break;
+            }
+            sleep_interruptible_mcp(*delay).map_err(IdentityResolveFailure::Interrupted)?;
+            outcome = resolve_identity();
+        }
+    }
+    outcome.map_err(IdentityResolveFailure::Identity)
+}
+
 fn is_readonly_hot_reload_relink_tool(
     name: &str,
     arguments: &serde_json::Map<String, Value>,
@@ -750,6 +820,18 @@ fn is_readonly_hot_reload_relink_tool(
     if name == "bridget_journal" {
         // Avec un destinataire, la lecture est suivie d'un envoi.
         return !arguments.contains_key("to");
+    }
+    if name == "bridget_thread" {
+        return matches!(
+            arguments.get("action").and_then(Value::as_str),
+            Some("list" | "show" | "read" | "history")
+        );
+    }
+    if name == "bridget_specialists" {
+        return matches!(
+            arguments.get("action").and_then(Value::as_str),
+            Some("list" | "get")
+        );
     }
     matches!(
         name,
@@ -761,7 +843,6 @@ fn is_readonly_hot_reload_relink_tool(
             | "bridget_read_artifact"
             | "bridget_read_commit_file"
             | "bridget_ledger"
-            | "bridget_specialists"
             | "bridget_capabilities"
     )
 }
@@ -803,19 +884,6 @@ fn execute_tool(
         // Pendant une bascule a chaud du daemon ou d'un worker (~2 a 9 s), absorber
         // silencieusement primary_absent / origin_binding_unavailable sur les seules
         // lectures idempotentes, sans jamais rejouer une mutation.
-        #[cfg(not(test))]
-        const READONLY_HOT_RELOAD_BACKOFFS: &[std::time::Duration] = &[
-            std::time::Duration::from_millis(400),
-            std::time::Duration::from_millis(800),
-            std::time::Duration::from_millis(1400),
-            std::time::Duration::from_millis(2000),
-            std::time::Duration::from_millis(2500),
-        ];
-        #[cfg(test)]
-        const READONLY_HOT_RELOAD_BACKOFFS: &[std::time::Duration] = &[
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_millis(15),
-        ];
         for delay in READONLY_HOT_RELOAD_BACKOFFS {
             let should_retry = outcome
                 .as_ref()
