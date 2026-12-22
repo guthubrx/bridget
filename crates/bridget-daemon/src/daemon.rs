@@ -17022,6 +17022,11 @@ fn handle_worker_message(
                     if st.delegation_store.save(&task).is_err() {
                         return refused(WorkerRefusal::StoreUnavailable);
                     }
+                    native_delegation::record_rejected_model_from_task(
+                        &mut st,
+                        &task,
+                        unix_timestamp(),
+                    );
                 }
                 if matches!(
                     observation.phase,

@@ -730,24 +730,27 @@ fn parse_observed_catalogue_response(
     (reported, master_options)
 }
 
-fn merge_discovered_additively(
-    target: &mut BTreeMap<String, Vec<DiscoveredModel>>,
-    extras: BTreeMap<String, Vec<DiscoveredModel>>,
-) {
-    for (cid, models) in extras {
-        let entry = target.entry(cid).or_default();
-        for item in models {
-            if !entry.iter().any(|existing| existing.model == item.model) {
-                entry.push(item);
-            }
+/// Construit la carte de synchronisation finale sans jamais réinjecter de modèles
+/// périmés issus de `master_options` dans une connexion déjà fraîchement sondée
+/// (`live_discovered`). Pour les connexions absentes de `live_discovered` (ex. worker
+/// en `definition_changed` non sondable localement), `master_options` est conservé
+/// afin de permettre la convergence maître -> worker aussi bien en ajout qu'en retrait.
+fn build_effective_discovered_models(
+    live_discovered: &BTreeMap<String, Vec<DiscoveredModel>>,
+    master_options: BTreeMap<String, Vec<DiscoveredModel>>,
+) -> BTreeMap<String, Vec<DiscoveredModel>> {
+    let mut effective = live_discovered.clone();
+    for (cid, models) in master_options {
+        if !live_discovered.contains_key(&cid) {
+            effective.insert(cid, models);
         }
     }
+    effective
 }
 
 /// Collecte les modèles actuellement annoncés par le daemon (`delegate --catalogue --observed --json`)
-/// et par les CLI locaux en repli si le daemon n'a pas encore publié la connexion,
-/// puis fusionne additivement les options promues par le maître afin que les workers
-/// reconvergent automatiquement après une mise à jour du registre maître (`definition_changed`).
+/// et par les CLI locaux en repli si le daemon n'a pas encore publié la connexion, puis complète
+/// avec `master_options` uniquement les connexions absentes des sondes live.
 fn collect_discovered_models(
     local_registries: &[PathBuf],
 ) -> BTreeMap<String, Vec<DiscoveredModel>> {
@@ -880,12 +883,9 @@ fn collect_discovered_models(
         }
     }
 
-    // 3. Convergence maître -> worker : si le maître a déjà promu des modèles dans `options`
-    // (provoquant temporairement `definition_changed` sur un worker avant son propre passage),
-    // les ajouter additivement pour que le registre worker retrouve le même `definition_digest`.
-    merge_discovered_additively(&mut by_conn, master_options);
-
-    by_conn
+    // 3. Convergence maître -> worker uniquement pour les connexions sans sonde live
+    // locale : ne jamais écraser ni polluer une connexion fraîchement sondée.
+    build_effective_discovered_models(&by_conn, master_options)
 }
 
 /// Résout un binaire local équivalent si la définition d'une connexion distante
@@ -1594,7 +1594,7 @@ pub(crate) fn execute_sync(
             && state
                 .model_results
                 .iter()
-                .any(|r| r.status == "updated" && r.total_added > 0)
+                .any(|r| r.status == "updated" && (r.total_added > 0 || r.total_removed > 0))
             && let Ok(exe) = std::env::current_exe()
             && let Ok(child) = Command::new(exe)
                 .args(["delegate", "--catalogue", "--refresh-models", "--json"])
@@ -2143,16 +2143,16 @@ mod tests {
                 }
             ]
         });
-        let (mut reported, master_options) = parse_observed_catalogue_response(&payload);
+        let (reported, master_options) = parse_observed_catalogue_response(&payload);
         // Avant l'étape 3, `codex-ksstore` (definition_changed) est absent de `reported`
         // pour ne pas bloquer d'éventuelles sondes locales.
         assert!(reported.contains_key("codex-cartae-normal"));
         assert!(!reported.contains_key("codex-ksstore"));
 
-        // Après fusion additive des options promues par le maître, `codex-ksstore`
-        // récupère les modèles exacts pour reconverger son `definition_digest`.
-        merge_discovered_additively(&mut reported, master_options);
-        let ks: Vec<&str> = reported["codex-ksstore"]
+        // Après convergence avec les options promues par le maître, `codex-ksstore`
+        // (absent des sondes live) récupère les modèles exacts pour reconverger son `definition_digest`.
+        let effective = build_effective_discovered_models(&reported, master_options);
+        let ks: Vec<&str> = effective["codex-ksstore"]
             .iter()
             .map(|m| m.model.as_str())
             .collect();
@@ -2510,5 +2510,106 @@ fi
         assert!(found.contains(&berges_worker));
         assert!(!found.contains(&backup));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incident_649d22d9_master_options_never_block_pruning_of_live_probed_connection() {
+        let mk = |name: &str| DiscoveredModel {
+            model: name.to_string(),
+            supported_efforts: Vec::new(),
+            default_effort: None,
+        };
+        let mut live = BTreeMap::new();
+        live.insert(
+            "account-antigravity-gmail-cartae".to_string(),
+            vec![
+                mk("gemini-helium-high"),
+                mk("gemini-helium-medium"),
+                mk("gemini-4-hydrogen-high"),
+                mk("gemini-4-hydrogen-medium"),
+            ],
+        );
+        let mut master_options = BTreeMap::new();
+        master_options.insert(
+            "account-antigravity-gmail-cartae".to_string(),
+            vec![
+                mk("gemini-4-neon-high"),
+                mk("gemini-helium-high"),
+                mk("gemini-helium-medium"),
+                mk("gemini-4-hydrogen-high"),
+                mk("gemini-4-hydrogen-medium"),
+            ],
+        );
+        master_options.insert(
+            "remote-unprobed-conn".to_string(),
+            vec![mk("claude-opus-5-6")],
+        );
+
+        let effective = build_effective_discovered_models(&live, master_options);
+        // La connexion déjà sondée en direct ne reçoit PAS le modèle périmé de master_options.
+        assert!(
+            !effective["account-antigravity-gmail-cartae"]
+                .iter()
+                .any(|m| m.model == "gemini-4-neon-high")
+        );
+        // Une connexion distante absente des sondes live conserve bien la convergence master_options.
+        assert!(
+            effective["remote-unprobed-conn"]
+                .iter()
+                .any(|m| m.model == "claude-opus-5-6")
+        );
+
+        let mut reg = json!({
+            "agents": {
+                "account-antigravity-gmail-cartae": {
+                    "command": "/home/moi/.local/bin/agy",
+                    "capabilities": {
+                        "models": {
+                            "gemini-4-neon-high": {"efforts": []},
+                            "gemini-helium-high": {"efforts": []},
+                            "gemini-helium-medium": {"efforts": []},
+                            "gemini-4-hydrogen-high": {"efforts": []},
+                            "gemini-4-hydrogen-medium": {"efforts": []}
+                        }
+                    }
+                }
+            },
+            "routing_policy": {
+                "enabled": true,
+                "connections": [{
+                    "connection_id": "account-antigravity-gmail-cartae",
+                    "engine": "antigravity",
+                    "agent_type": "account-antigravity-gmail-cartae",
+                    "enabled": true
+                }],
+                "model_catalog": {
+                    "account-antigravity-gmail-cartae": [
+                        {"model": "gemini-4-neon-high"},
+                        {"model": "gemini-helium-high"},
+                        {"model": "gemini-helium-medium"},
+                        {"model": "gemini-4-hydrogen-high"},
+                        {"model": "gemini-4-hydrogen-medium"}
+                    ]
+                }
+            }
+        });
+        let mut strikes = BTreeMap::new();
+        let added = merge_discovered_models_into_registry_value(&mut reg, &effective);
+        assert!(added.is_empty());
+        let removed_1 =
+            prune_retired_models_with_strikes(&mut reg, &effective, "test", &mut strikes, 2);
+        assert!(removed_1.is_empty());
+        let removed_2 =
+            prune_retired_models_with_strikes(&mut reg, &effective, "test", &mut strikes, 2);
+        assert_eq!(
+            removed_2.get("account-antigravity-gmail-cartae"),
+            Some(&vec!["gemini-4-neon-high".to_string()])
+        );
+        assert!(
+            reg.pointer(
+                "/agents/account-antigravity-gmail-cartae/capabilities/models/gemini-4-neon-high"
+            )
+            .is_none()
+        );
     }
 }

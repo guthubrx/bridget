@@ -25087,9 +25087,10 @@ fn is_model_not_accepted_error(error: &str) -> bool {
         || error.starts_with("model_not_accepted:")
         || error == "remote_start_failed:model_not_accepted"
         || error.starts_with("remote_start_failed:model_not_accepted:")
+        || error.contains(bridget_transport::acp::MODEL_NOT_ACCEPTED)
 }
 
-fn record_rejected_model_from_task(st: &mut DaemonState, task: &Task, now: i64) {
+pub(super) fn record_rejected_model_from_task(st: &mut DaemonState, task: &Task, now: i64) {
     let Some(error) = task.error.as_deref() else {
         return;
     };
@@ -25110,7 +25111,7 @@ fn record_rejected_model_from_task(st: &mut DaemonState, task: &Task, now: i64) 
         .as_ref()
         .map(|p| p.machine_id.as_str())
         .or(machine_id.as_deref())
-        .unwrap_or("local");
+        .unwrap_or(st.host.as_str());
     st.provider_limits.record_model_not_accepted_persisted(
         st.store.connection(),
         machine,
@@ -25700,6 +25701,9 @@ mod spec326_lot1_tests {
         assert!(is_model_not_accepted_error("model_not_accepted"));
         assert!(is_model_not_accepted_error(
             "remote_start_failed:model_not_accepted:exit=1"
+        ));
+        assert!(is_model_not_accepted_error(
+            "spawn_refused:NegotiationFailed { detail: \"acp_model_not_accepted\" }"
         ));
         assert!(!is_model_not_accepted_error("usage_limit"));
         let mut limits = crate::provider_limits::ProviderLimits::default();
