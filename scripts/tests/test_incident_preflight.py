@@ -134,6 +134,33 @@ class IncidentPreflightTests(unittest.TestCase):
             )
             self.assertEqual(res_unrec["verdict"], "send")
 
+    def test_short_code_with_link_delay_is_filtered_only_when_recovered(self):
+        """inc-20261222-a38306fd : code court, cause écrite dans le fait observé."""
+        delay = "binding_transport_unavailable : délai dépassé (binding_read_timeout), lecture rétablie"
+        short = "t3_session_unavailable"
+        for code, summary, options, expected in (
+            (short, delay, {"recovered": True}, "false_positive"),
+            (short + ":binding_read_timeout", "rétabli", {"recovered": True}, "false_positive"),
+            (short, delay, {}, "send"),
+            (short, "cause inconnue, rétabli", {"recovered": True}, "send"),
+            (short, delay + " puis credential_mismatch", {"recovered": True}, "send"),
+            (short + ":credential_mismatch", "rétabli", {"recovered": True}, "send"),
+            (short, delay, {"recovered": True, "blocking": True}, "send"),
+            (short, delay, {"recovered": True, "unexpected": True}, "send"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp, self.subTest(code=code, summary=summary, options=options):
+                res = preflight.evaluate_incident(
+                    project="parix",
+                    code=code,
+                    action="bridget_thread",
+                    summary=summary,
+                    build_id="13bbeee1c777",
+                    cache_path=Path(tmp) / "cache.json",
+                    now=1_800_000_000,
+                    **options,
+                )
+                self.assertEqual(res["verdict"], expected)
+
     def test_filters_async_view_conservation_closure_when_recovered(self):
         with tempfile.TemporaryDirectory() as tmp:
             res = preflight.evaluate_incident(

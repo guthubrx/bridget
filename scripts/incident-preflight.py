@@ -37,6 +37,13 @@ ACTIVE_BUSY_STATES = {"busy", "working", "running", "in_turn", "streaming"}
 IN_FLIGHT_TOKENS = ("in_flight", "en_vol", "dispatching", "delivery_delay", "message_lent", "pending_delivery")
 SHORT_ACK_SECS = 15 * 60  # Seuil par défaut de la sentinelle sur le coordinateur.
 QUEUE_EMPTY_TOKENS = ("queue_empty", "entries_empty", "bare_client", "file_vide")
+_LINK_DELAY_TOKENS = {
+    "binding_transport_unavailable",
+    "attestation_transport_unavailable",
+    "binding_read_timeout",
+}
+_LINK_DELAY_RE = re.compile("|".join(sorted(_LINK_DELAY_TOKENS)))
+_PROOF_REFUSAL_RE = re.compile(r"credential_mismatch|instance_mismatch|parent_not_active|binding_protocol_invalid")
 TRANSIENT_RECONNECT_TOKENS = (
     "origin_binding_unavailable",
     "origin_worker_unavailable",
@@ -334,7 +341,15 @@ def evaluate_incident(
     reconnect_tokens = {tok.strip("_") for tok in norm_code.split(":") if tok.strip("_")}
     is_transient_reconnect = bool(reconnect_tokens) and (
         reconnect_tokens.issubset(TRANSIENT_RECONNECT_TOKENS)
-        or reconnect_tokens == {"t3_session_unavailable", "binding_transport_unavailable"}
+        or (
+            "t3_session_unavailable" in reconnect_tokens
+            # Le code court suffit si le fait observé nomme un délai de liaison ;
+            # un refus de preuve (credential_mismatch, etc.) reste signalé.
+            and (reconnect_tokens - {"t3_session_unavailable"} or set(_LINK_DELAY_RE.findall(summary)))
+            <= _LINK_DELAY_TOKENS
+            and (len(reconnect_tokens) > 1 or _LINK_DELAY_RE.search(summary))
+            and not _PROOF_REFUSAL_RE.search(f"{code} {summary}")
+        )
     )
     if allow_filter and recovered and is_transient_reconnect:
         return {

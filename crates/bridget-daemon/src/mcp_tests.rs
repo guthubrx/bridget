@@ -8070,10 +8070,10 @@ fn incident_1bd7866a_readonly_dispatch_retries_primary_absent_on_identity_resolu
     assert_eq!(mutating_attempts.load(Ordering::SeqCst), 1);
     assert_eq!(mutating_resp["result"]["isError"], json!(true));
 
-    // 3. Erreur non transitoire (credential_mismatch ou binding_read_timeout) : JAMAIS de nouvel essai.
+    // 3. Refus de preuve ou cause inconnue : JAMAIS de nouvel essai.
     for detail in [
         "binding_registration_refused : credential_mismatch : la preuve locale ne correspond plus au lien du fil",
-        "binding_transport_unavailable : Délai de lecture dépassé (binding_read_timeout).",
+        "binding_transport_unavailable : Liaison indisponible, cause précise inconnue.",
     ] {
         let non_transient_attempts = AtomicUsize::new(0);
         let resp = dispatch_with_executor(
@@ -8094,6 +8094,57 @@ fn incident_1bd7866a_readonly_dispatch_retries_primary_absent_on_identity_resolu
             "ne doit pas réessayer sur {detail}"
         );
         assert_eq!(resp["result"]["isError"], json!(true));
+    }
+}
+
+#[test]
+fn incident_a38306fd_readonly_timeout_is_retried_exactly_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let call = |name: &str, arguments: Value, detail: &'static str, failures: usize| {
+        let attempts = AtomicUsize::new(0);
+        let mut session = Session {
+            initialize_seen: true,
+            initialized: true,
+        };
+        let resp = dispatch_with_executor(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+            &mut session,
+            &|| {
+                if attempts.fetch_add(1, Ordering::SeqCst) < failures {
+                    Err(crate::mcp_identity::IdentityError::T3SessionUnavailableAt(detail))
+                } else {
+                    Ok(crate::mcp_identity::ResolvedIdentity {
+                        name: "agent-test".into(),
+                        instance_id: "inst-1".into(),
+                        delegated_origin: None,
+                    })
+                }
+            },
+            &|_id, _name, _args| Ok(json!({"status": "ok"})),
+        )
+        .expect("réponse JSON-RPC");
+        (
+            attempts.load(Ordering::SeqCst),
+            resp["result"]["isError"] == json!(true),
+        )
+    };
+    let read_timeout =
+        "binding_transport_unavailable : Délai de lecture dépassé (binding_read_timeout). Échec";
+    let http_timeout =
+        "attestation_transport_unavailable : vérifiez. Délai HTTP dépassé pendant la vérification";
+    for detail in [read_timeout, http_timeout] {
+        for (name, arguments) in [
+            ("bridget_thread", json!({"action": "list"})),
+            ("bridget_request_wait", json!({"request_id": "r1"})),
+        ] {
+            // Un pic isolé est absorbé ; une panne qui dure reste visible.
+            assert_eq!(call(name, arguments.clone(), detail, 1), (2, false));
+            assert_eq!(call(name, arguments, detail, 9), (2, true));
+        }
+        // Une écriture n'est jamais retentée.
+        let send = json!({"to": "x", "body": "b"});
+        assert_eq!(call("bridget_send", send, detail, 1), (1, true));
     }
 }
 

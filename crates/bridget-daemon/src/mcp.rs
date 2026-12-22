@@ -785,6 +785,19 @@ fn is_transient_identity_relink_error(err: &crate::mcp_identity::IdentityError) 
     )
 }
 
+/// Délai dépassé avant toute transmission (poste saturé, lien lent). L'échéance de
+/// 10 s est déjà écoulée : un seul nouvel essai, sur les seules lectures.
+fn is_identity_timeout_error(err: &crate::mcp_identity::IdentityError) -> bool {
+    matches!(
+        err,
+        crate::mcp_identity::IdentityError::T3SessionUnavailableAt(detail)
+            if (detail.starts_with("binding_transport_unavailable :")
+                && detail.contains("(binding_read_timeout)"))
+                || (detail.starts_with("attestation_transport_unavailable :")
+                    && detail.contains("Délai HTTP dépassé"))
+    )
+}
+
 fn resolve_identity_with_relink(
     resolve_identity: &impl Fn() -> Result<
         crate::mcp_identity::ResolvedIdentity,
@@ -794,6 +807,13 @@ fn resolve_identity_with_relink(
 ) -> Result<crate::mcp_identity::ResolvedIdentity, IdentityResolveFailure> {
     let mut outcome = resolve_identity();
     if readonly_relink {
+        if outcome
+            .as_ref()
+            .err()
+            .is_some_and(is_identity_timeout_error)
+        {
+            outcome = resolve_identity();
+        }
         // Au démarrage d'un nouveau fil T3 ou lors d'une reconnexion du pont T3
         // après redémarrage (~1 à 7 s), absorber primary_absent / primary_not_live
         // sur les seules lectures idempotentes, sans jamais relâcher la preuve
@@ -837,6 +857,7 @@ fn is_readonly_hot_reload_relink_tool(
         name,
         "bridget_task_status"
             | "bridget_task_wait"
+            | "bridget_request_wait"
             | "bridget_graph_status"
             | "bridget_who"
             | "bridget_status"
