@@ -136,6 +136,19 @@ DESKTOP_TEST_LOCAL="qwen2.5:7b" DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridg
 
 Pour une première installation, ne pas fusionner deux paquets existants. Pour une mise à jour, quitter le bureau, sauvegarder la version en place et la déplacer avant la copie. Ne pas remplacer un autre logiciel.
 
+Sur le Mac, arrêter proprement le service avant de sauvegarder la version en place. Utiliser `sauvegarder-version` à chaque mise à jour du paquet. Le dossier de sauvegardes doit exister, être privé et se trouver sur le volume APFS du profil.
+
+```sh
+node scripts/install.mjs sauvegarder-version \
+  "$HOME/Library/Application Support/Bridget Desktop" \
+  "$HOME/Documents/Bridget Desktop/Sauvegardes privées" \
+  1.3.7-avant-1.3.8 \
+  "$HOME/Applications/Bridget Desktop.app" \
+  "$HOME/Library/LaunchAgents/app.cartae.bridget.bureau.service.plist"
+```
+
+Adapter le nom aux deux versions. La commande exige un clone APFS de la base et refuse une recopie intégrale. Elle contrôle la base et les pièces, conserve l’application et la définition du service, puis retire le plus ancien des points de retour qu’elle gère. Il reste deux points de retour locaux au maximum. Si une ancienne sauvegarde non gérée occupe la place ou si une copie a été interrompue, la commande préserve les dossiers et demande de les examiner. Archiver les sauvegardes contenant des données ou des identités de poste sur un support chiffré, avec contrôle d’accès.
+
 ```sh
 DEST="$HOME/Applications/Bridget Desktop.app"
 test ! -e "$DEST" && ditto "$BUNDLE" "$DEST" &&
@@ -161,7 +174,7 @@ Exécuter le programme `app/scripts/install.mjs` du paquet avec Node. Les param�
 - `service PROFIL CONFIGURATION CERTIFICATS DEFINITION` crée le fichier de configuration et la définition du service pour le système local. Il refuse un écrasement. Le contrôle par un autre poste (`control`) lui permet de gérer les appareils et de commander une passation. Pour recevoir uniquement ses transferts, indiquer `control` faux et `receiveTransfers` vrai. Ce second droit lui permet de voir les destinations disponibles. Ces options ne limitent pas la lecture ordinaire des projets exposés aux postes associés. N’associer que des postes de confiance. Pour chaque voisin, renseigner l’adresse privée, le port, l’empreinte vérifiée et la décision sur ce droit. Garder les permissions du dossier à 0700. Voir les exemples sans secrets dans les essais d’installation.
 - Activer le service de la session sur Mac ou l’unité utilisateur sur Linux. Vérifier `verifier PROFIL` sur chaque poste, puis une lecture depuis un poste associé. Une écoute en attente ne bloque pas la consultation locale. Pour le Web, limiter le service HTTP à la boucle locale, l’accès externe au réseau privé et l’origine au nom HTTPS configuré. Le portail avec connexion centralisée exige une identité transmise par la passerelle. Celle-ci doit retirer tout en-tête d’identité envoyé par le navigateur. Ne pas exposer le port interne.
 - `dossier PROFIL RACINE` enregistre un projet et consulte les droits. Cette étape ne donne aucun mandat. Un propriétaire doit décider des autorisations sur la machine qui les exerce.
-- `sauvegarder PROFIL DESTINATION` requiert le service arrêté proprement et un dossier de destination inédit. Protéger la sauvegarde comme le profil. Ne jamais restaurer une copie antérieure à une passation sans vérifier le dernier propriétaire, y compris les retraits postérieurs à la copie.
+- `sauvegarder PROFIL DESTINATION` sert aux sauvegardes ponctuelles et requiert le service arrêté proprement et un dossier de destination inédit. Pour les mises à jour sur Mac, utiliser `sauvegarder-version` avec rotation. Protéger la sauvegarde comme le profil. Ne jamais restaurer une copie antérieure à une passation sans vérifier le dernier propriétaire, y compris les retraits postérieurs à la copie.
 
 ## Relier le poste de mesure et les outils
 

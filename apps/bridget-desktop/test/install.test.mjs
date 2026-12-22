@@ -1,14 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { Store } from '../main/store.mjs'
 import { Workspace } from '../main/workspace.mjs'
 import { exclusive } from '../main/network.mjs'
-import { identify,assemble,definition,prepare,saveProfile,inspect } from '../scripts/install.mjs'
+import { identify,assemble,definition,prepare,saveProfile,saveRelease,inspect } from '../scripts/install.mjs'
 import { stations } from './stations.mjs'
 import { startStation } from '../main/server.mjs'
 
@@ -42,6 +43,45 @@ test('sauvegarde à l’arrêt, contrôle des pièces et relecture depuis un pro
   assert.throws(()=>saveProfile(dir,other),/lien symbolique/)
   assert.equal(existsSync(other),false)
 })
+test('la sauvegarde de mise à jour tourne sur deux versions après contrôle du nouveau profil',
+  {skip:process.platform!=='darwin'},t=>{
+    const root=tmp(t),profile=join(root,'origine'),backups=join(root,'retours'),app=join(root,'Bureau.app'),service=join(root,'service.plist')
+    for(const dir of [profile,backups,app])mkdirSync(dir,{mode:0o700})
+    writeFileSync(join(app,'programme'),'version')
+    writeFileSync(service,'service')
+    const store=new Store(join(profile,'desktop.db'))
+    const p=store.project(root)
+    const f=store.newThread(store.agent(p.id,{name:'Atelier',kind:'local'}).id)
+    store.draft(f.id,0,{text:'conserver',files:[]})
+    store.close()
+    const first='1.3.5-avant-1.3.6',second='1.3.6-avant-1.3.7',third='1.3.7-avant-1.3.8'
+    const save=name=>saveRelease(profile,backups,name,app,service)
+    assert.equal(save(first).sauvegardesLocales,1)
+    assert.equal(save(second).sauvegardesLocales,2)
+    assert.throws(()=>save(second),/déjà utilisée/)
+    const legacy=join(backups,'ancienne-sauvegarde')
+    mkdirSync(legacy,{mode:0o700})
+    assert.throws(()=>save(third),/Plus de deux sauvegardes/)
+    rmSync(legacy,{recursive:true})
+    const marker=join(backups,first,'.bridget-sauvegarde-version')
+    const savedMarker=readFileSync(marker)
+    rmSync(marker)
+    assert.throws(()=>save(third),/précède la rotation/)
+    writeFileSync(marker,savedMarker)
+    const unlock=exclusive(profile)
+    try{assert.throws(()=>save(third),/déjà actif/)}finally{unlock()}
+    assert.equal(existsSync(join(backups,first,'profil','desktop.db')),true)
+    assert.equal(existsSync(join(backups,third)),false)
+    const installer=fileURLToPath(new URL('../scripts/install.mjs',import.meta.url))
+    const result=JSON.parse(execFileSync(process.execPath,[installer,'sauvegarder-version',profile,backups,third,app,service],{encoding:'utf8'}))
+    assert.equal(result.sauvegardesLocales,2)
+    assert.equal(existsSync(join(backups,first)),false)
+    assert.equal(existsSync(join(backups,second,'profil','desktop.db')),true)
+    assert.equal(readFileSync(join(result.sauvegarde,'Bridget Desktop.app','programme'),'utf8'),'version')
+    assert.equal(readFileSync(join(result.sauvegarde,'service.plist'),'utf8'),'service')
+    const check=new Store(join(result.sauvegarde,'profil','desktop.db'))
+    try{assert.equal(check.thread(f.id).draft.text,'conserver')}finally{check.close()}
+  })
 test('préparer un poste sans fenêtre exige le bon certificat et préserve le service installé',async t=>{
   const root=tmp(t),target=join(root,'version')
   const [a,b]=await stations(t)

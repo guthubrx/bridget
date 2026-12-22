@@ -1,7 +1,8 @@
 // Outillage local du propriétaire. Ne copie ni dépôt de travail, ni comptes,
 // ni clés de pairs. L'activation par le gestionnaire de services est séparée.
 import { accessSync, chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync,
-  mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+  mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID, X509Certificate } from 'node:crypto'
 import { createSecureContext } from 'node:tls'
 import { DatabaseSync } from 'node:sqlite'
@@ -53,7 +54,7 @@ export function assemble(dest,binary){
   })
   return {version:version(app),destination:dest}
 }
-export function saveProfile(dir,dest){
+export function saveProfile(dir,dest,{requireClone=false}={}){
   folder(dir)
   requireThat(!resolve(dest).startsWith(resolve(dir)+'/'),'Enregistrez la sauvegarde hors du profil.')
   const db=join(dir,'desktop.db')
@@ -76,8 +77,15 @@ export function saveProfile(dir,dest){
         const outside=existsSync(config)?verifiedRetirements(dir,JSON.parse(readFileSync(config,'utf8'))):null
         for(const name of ['desktop.db','pieces','transferts','retraits','pairs','poste.json']){
           const src=name==='retraits'&&outside?outside:join(dir,name)
-          if(lstatSync(src,{throwIfNoEntry:false}))
-            cpSync(src,join(temp,name),{recursive:true,filter:onlyRegular,mode:constants.COPYFILE_FICLONE})
+          if(!lstatSync(src,{throwIfNoEntry:false}))continue
+          if(name==='desktop.db'&&requireClone){
+            // Le drapeau Node n'est pas implémenté par toutes les versions de libuv sur Mac.
+            // clonefile renvoie une erreur sans retomber sur une copie intégrale.
+            try{execFileSync('/usr/bin/python3',['-c',
+              'import ctypes, os, sys\nclone = ctypes.CDLL(None, use_errno=True).clonefile\nif clone(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0):\n    raise SystemExit(os.strerror(ctypes.get_errno()))',
+              src,join(temp,name)],{stdio:'pipe'})}
+            catch(error){throw Error('Clone de la base impossible. Utilisez un dossier privé sur le même volume APFS que le profil.',{cause:error})}
+          }else cpSync(src,join(temp,name),{recursive:true,filter:onlyRegular,mode:constants.COPYFILE_FICLONE})
         }
         const check=new DatabaseSync(join(temp,'desktop.db'),{readOnly:true})
         try{
@@ -94,6 +102,49 @@ export function saveProfile(dir,dest){
     }finally{original.close()}
   }finally{release()}
   return {sauvegarde:dest}
+}
+
+const backupLimit=2
+const backupMarker='.bridget-sauvegarde-version'
+const backupContents='Sauvegarde de mise à jour Bridget Desktop\n'
+
+export function saveRelease(dir,root,name,bundle,service){
+  requireThat(process.platform==='darwin','Cette commande de mise à jour est réservée au Mac.')
+  requireThat(typeof name==='string'&&/^\d+\.\d+\.\d+-avant-\d+\.\d+\.\d+$/.test(name),'Indiquez les deux versions sous la forme 1.3.7-avant-1.3.8.')
+  requireThat([dir,root,bundle,service].every(p=>typeof p==='string'&&isAbsolute(p)),'Utilisez des chemins absolus pour le profil, les sauvegardes, l’application et le service.')
+  folder(dir)
+  folder(root)
+  root=realpathSync(root)
+  dir=realpathSync(dir)
+  bundle=realpathSync(bundle)
+  service=realpathSync(service)
+  requireThat(![dir,bundle].some(p=>root===p||root.startsWith(p+'/')||p.startsWith(root+'/'))&&
+    !service.startsWith(root+'/'),'Choisissez un dossier de sauvegardes distinct du profil, de l’application et du service.')
+  requireThat(lstatSync(root).dev===lstatSync(join(dir,'desktop.db')).dev,'Le dossier de sauvegardes doit se trouver sur le volume APFS du profil.')
+  const release=exclusive(root)
+  try{
+    const dest=join(root,name)
+    empty(dest)
+    const versions=readdirSync(root,{withFileTypes:true}).filter(entry=>entry.isDirectory()||entry.isSymbolicLink())
+      .map(entry=>{const path=join(root,entry.name);return {path,name:entry.name,st:lstatSync(path)}})
+      .sort((a,b)=>a.st.birthtimeMs-b.st.birthtimeMs||a.name.localeCompare(b.name))
+    requireThat(versions.length<=backupLimit,'Plus de deux sauvegardes ou une copie interrompue. Vérifiez le dossier et archivez les anciennes copies sur un support privé avant de reprendre.')
+    const oldest=versions.length===backupLimit?versions[0]:null
+    if(oldest){
+      const marker=join(oldest.path,backupMarker)
+      requireThat(oldest.st.isDirectory()&&oldest.st.uid===process.getuid()&&!(oldest.st.mode&0o077)&&
+        lstatSync(marker,{throwIfNoEntry:false})?.isFile()&&readFileSync(marker,'utf8')===backupContents,
+      'La plus ancienne sauvegarde précède la rotation automatique. Archivez-la sur un support privé avant de reprendre.')
+    }
+    fresh(dest,temp=>{
+      saveProfile(dir,join(temp,'profil'),{requireClone:true})
+      execFileSync('/usr/bin/ditto',[bundle,join(temp,'Bridget Desktop.app')])
+      copyFileSync(service,join(temp,'service.plist'))
+      writeFileSync(join(temp,backupMarker),backupContents,file)
+    })
+    if(oldest)rmSync(oldest.path,{recursive:true})
+    return {sauvegarde:dest,sauvegardesLocales:Math.min(versions.length+1,backupLimit)}
+  }finally{release()}
 }
 
 const xml=value=>value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
@@ -229,7 +280,7 @@ export async function syncState(dir,action='etat'){
     aVerifier:data.issues.length,piecesManquantes:data.missing,enCours:data.running,
     derniereLecture:data.checked?new Date(data.checked).toISOString():null,erreur:data.error||null}
 }
-async function command([op,dir,a,b,c]){
+async function command([op,dir,a,b,c,d]){
   process.umask(0o077)
   requireThat(dir&&isAbsolute(dir),'Un dossier absolu est requis.')
   switch(op){
@@ -237,10 +288,11 @@ async function command([op,dir,a,b,c]){
   case 'assembler':return assemble(dir,a)
   case 'service':return prepare(dir,JSON.parse(readFileSync(a,'utf8')),b,c)
   case 'sauvegarder':return saveProfile(dir,a)
+  case 'sauvegarder-version':return saveRelease(dir,a,b,c,d)
   case 'verifier':return inspect(dir)
   case 'synchronisation':return syncState(dir,a)
   case 'dossier':return addProject(dir,a)
-  default:throw Error('Précisez identite, assembler, service, sauvegarder, verifier, synchronisation ou dossier.')
+  default:throw Error('Précisez identite, assembler, service, sauvegarder, sauvegarder-version, verifier, synchronisation ou dossier.')
   }
 }
 if(process.argv[1]&&resolve(process.argv[1])===self){
