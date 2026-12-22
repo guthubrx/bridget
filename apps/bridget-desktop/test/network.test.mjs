@@ -354,7 +354,8 @@ test('les adresses de quota restent réservées à la fenêtre locale et au port
   for(const node of [source,management,guest])node.config.measurements=source.id
   for(const node of [management,guest])node.config.portal={origin,port:0,requireSSO:true}
   management.config.tools=true
-  source.measure=async()=>({now:1234,accounts:[{email:'compte@example.test',label:'Studio'}]})
+  source.measure=async()=>({now:1234,placementsAvailable:true,accounts:[{email:'compte@example.test',label:'Studio',
+    placements:[{id:'poste-cible',state:'connect'}]}]})
   const params={days:7,limits:true}
   async function web(node){
     const url='http://127.0.0.1:'+node.station.portal.address().port+'/bureau/'
@@ -379,9 +380,14 @@ test('les adresses de quota restent réservées à la fenêtre locale et au port
     assert.match(response.headers.get('cache-control'),/no-store/)
     const {value}=await response.json()
     assert.equal(value.accounts[0].email,get===owner?'compte@example.test':undefined)
+    assert.equal(value.placementsAvailable,get===owner?true:undefined)
+    assert.equal(value.accounts[0].placements?.[0]?.id,get===owner?'poste-cible':undefined)
   }
   assert.equal((await owner('autre')).status,401)
   assert.equal((await simple('titulaire',{params:{...params,withAccountEmail:true}})).status,400)
+  const directed={params:{...params,connections:true}}
+  assert.equal((await simple('titulaire',directed)).status,400)
+  assert.equal((await (await owner('titulaire',directed)).json()).value.accounts[0].placements[0].id,'poste-cible')
   assert.equal((await guest.call('overview',params)).accounts[0].email,'compte@example.test')
 })
 
