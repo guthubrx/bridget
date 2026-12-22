@@ -341,6 +341,12 @@ impl Fixture {
                 }
                 Some(_) => continue,
             }
+            // Un processus qui finit perd sa ligne de commande : Linux affiche
+            // alors `[bridget]`. Ne rien lui signaler, attendre sa fin.
+            if command.trim().is_empty() || command.starts_with('[') {
+                Self::await_native_group_gone(marker.pgid);
+                continue;
+            }
             assert!(fixture_binary201(&command));
             assert!(!command.to_lowercase().contains("firefox"));
             signal_group(marker.pgid, libc::SIGTERM).unwrap();
