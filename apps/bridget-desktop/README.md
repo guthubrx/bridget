@@ -72,6 +72,8 @@ Le service lit les derniers échanges en priorité puis complète le passé. Il 
 
 **Mettre en pause** garde les copies et interrompt les lectures. **Reprendre** récupère les changements intervenus depuis. **Actualiser** force une nouvelle vérification des derniers échanges et des pièces manquantes. Archiver un fil dans la source arrête son suivi et conserve le passé dans le bureau. Les nouveaux projets apparaissent repliés et en lecture seule, sans activer de liaison. Les projets déjà configurés, les classements et les brouillons restent en place.
 
+Sur Mac, la copie automatique se met en pause sous 17 Gio libres pour garder de la place aux autres applications. Elle repart où elle s’était arrêtée dès que l’espace est de nouveau disponible.
+
 Pendant la première copie, ouvrir une conversation donne la priorité à ses messages précédents. Les nouvelles réponses continuent à arriver dans les autres fils. Le nombre de fils vérifiés indique les historiques déjà parcourus. La réception d’un nouveau message ne remet pas ce compteur à zéro.
 
 Pour une archive, un sous-agent ou une sélection ponctuelle, faire un clic droit sur le projet puis choisir **Récupérer des conversations**. L’adaptateur lit la source locale sans y écrire. Vérifier les correspondances par identité et prendre en compte le dossier indiqué pour chaque agent. Un nom identique ne suffit jamais.

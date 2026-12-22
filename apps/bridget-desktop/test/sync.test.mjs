@@ -11,12 +11,12 @@ import { Workspace } from '../main/workspace.mjs'
 import { allowedRemote } from '../main/network.mjs'
 import { ArchiveSync } from '../main/sync.mjs'
 
-function sample(t){
+function sample(t,options={}){
   const dir=mkdtempSync(join(tmpdir(),'suivi-'))
   const source=archiveSample(dir)
   const s=new Store(':memory:'),workspace=new Workspace(s,join(dir,'pieces'))
   const archive=new Archive({store:s,workspace,source:source.source,identify:async keys=>keys.map(k=>source.ids[k])})
-  const open=()=>new ArchiveSync({archive,dir,automatic:false})
+  const open=()=>new ArchiveSync({archive,dir,automatic:false,...options})
   const sync=open()
   t.after(async()=>{await sync.close();source.db.close();s.close();rmSync(dir,{recursive:true,force:true})})
   const thread=key=>s.thread(s.one('select thread from origins where remote=?',key).thread)
@@ -86,6 +86,29 @@ test('désactivé par défaut, lecture à distance, mise en route et reprise sur
   await drain(resume)
   assert.equal(threadOf('a').messages.length,4)
   await resume.close()
+})
+
+test('la copie de l’historique s’arrête avant d’entamer la réserve disque et reprend sans doublon',async t=>{
+  const gio=1024**3
+  let free=(process.platform==='darwin'?16:4)*gio
+  let messages=0
+  const {s,sync,threadOf}=sample(t,{available:()=>free,notify:()=>messages++})
+  await sync.control('start')
+  await sync.tick(true)
+  assert.match(sync.status().error,/Copie de l’historique en pause/)
+  assert.equal(sync.status().running,false)
+  assert.equal(s.one('SELECT count(*) n FROM messages').n,0)
+  assert.equal(messages,1)
+  await sync.tick(true)
+  assert.equal(messages,1)
+  free=20*gio
+  await drain(sync)
+  assert.equal(sync.status().error,'')
+  assert.equal(sync.status().copied,2)
+  const before=threadOf('b').messages.map(m=>m.id)
+  await sync.control('refresh')
+  await drain(sync)
+  assert.deepEqual(threadOf('b').messages.map(m=>m.id),before)
 })
 
 test('nouveau fil, tour en cours puis réponse complétée à nombre de lignes égal',async t=>{

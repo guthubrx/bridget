@@ -9,7 +9,11 @@ import { requireThat } from './store.mjs'
 const interval=2000
 const retry=30000
 const pref='synchronisation:t3'
-const space='Espace insuffisant sur le poste. Libérez de la place puis cliquez sur Actualiser.'
+// Préserver le seuil de travail de 15 Gio du Mac, avec de la marge pour les
+// écritures des autres applications entre deux relevés.
+const reserveGiB=process.platform==='darwin'?17:5
+const reserve=reserveGiB*1024**3
+const space=`Copie de l’historique en pause. Elle reprend automatiquement quand le poste dispose d’au moins ${reserveGiB} Gio libres.`
 const unreadable='La base de conversations est inaccessible. Vérifiez le poste source. La copie reprendra automatiquement.'
 const first=set=>set.values().next().value
 const active=status=>['queued','pending','running','starting','preparing','waiting'].includes(status)
@@ -23,10 +27,14 @@ const failure=e=>{
 }
 
 export class ArchiveSync {
-  constructor({archive,dir,notify=()=>{},automatic=true}){
+  constructor({archive,dir,notify=()=>{},automatic=true,available}){
     this.archive=archive
     this.s=archive.s
     this.dir=dir
+    this.available=available??(()=>{
+      const disk=statfsSync(this.dir)
+      return disk.bavail*disk.bsize
+    })
     this.notify=notify
     this.automatic=automatic
     this.mode=this.s.pref(pref,'off')
@@ -293,8 +301,13 @@ export class ArchiveSync {
     if(force||this.reset||!this.reader||now-this.checked>=interval)await this.scan()
     if(this.stopped||this.mode!=='on'||this.archive.busy)return
     if(this.pending&&(!this.spaceAt||now-this.spaceAt>3000)){
-      const disk=statfsSync(this.dir)
-      if(disk.bavail*disk.bsize<5*1024**3){this.error=space;return}
+      const blocked=this.available()<reserve
+      if(blocked!==this.spaceBlocked){
+        this.error=blocked?space:''
+        if(blocked||this.spaceBlocked)this.notify()
+        this.spaceBlocked=blocked
+      }
+      if(blocked){this.error=space;this.spaceAt=0;return}
       this.spaceAt=now
       this.error=''
     }
