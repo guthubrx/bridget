@@ -532,6 +532,11 @@ pub(crate) fn prune_retired_models_with_strikes(
         {
             continue;
         }
+        // Le menu de Claude Code ne montre que la génération courante : une absence n'y prouve
+        // pas un retrait (Opus 5.5 et Sonnet 5.5 répondent encore sans y figurer).
+        if engine == "claude" {
+            continue;
+        }
         let Some(discovered) = discovered_by_connection.get(cid) else {
             continue;
         };
@@ -2611,5 +2616,48 @@ fi
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn claude_model_absent_from_picker_is_never_pruned() {
+        let mk = |name: &str| DiscoveredModel {
+            model: name.to_string(),
+            supported_efforts: Vec::new(),
+            default_effort: None,
+        };
+        let live = vec![
+            mk("claude-fable-5-2"),
+            mk("claude-haiku-5-5"),
+            mk("claude-opus-5-6"),
+            mk("claude-sonnet-5-6"),
+        ];
+        for (engine, expected_removed) in [("claude", false), ("antigravity", true)] {
+            let mut reg = json!({
+                "agents": {"compte": {"command": "/bin/x", "capabilities": {"models": {
+                    "claude-opus-5-5": {"efforts": []},
+                    "claude-opus-5-6": {"efforts": []}
+                }}}},
+                "routing_policy": {
+                    "enabled": true,
+                    "connections": [{
+                        "connection_id": "compte",
+                        "engine": engine,
+                        "agent_type": "compte",
+                        "enabled": true
+                    }],
+                    "model_catalog": {"compte": [
+                        {"model": "claude-opus-5-5"},
+                        {"model": "claude-opus-5-6"}
+                    ]}
+                }
+            });
+            let discovered = BTreeMap::from([("compte".to_string(), live.clone())]);
+            let mut strikes = BTreeMap::new();
+            for _ in 0..3 {
+                prune_retired_models_with_strikes(&mut reg, &discovered, "t", &mut strikes, 2);
+            }
+            let kept = reg.to_string().contains("claude-opus-5-5");
+            assert_eq!(kept, !expected_removed, "moteur {engine}");
+        }
     }
 }
