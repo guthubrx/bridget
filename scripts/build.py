@@ -27,6 +27,7 @@ CACHE_DIRS = ("deps", "build", "incremental", ".fingerprint")
 OWNER = ".bridget-build-owner.json"
 BUILD_SETTINGS = Path.home().resolve() / ".config/bridget/build.json"
 ROOT_ANCHOR = ".bridget-build-root.json"
+UNREACHABLE_RETRY_SECS = 30
 SYSTEM_DEVICE = Path("/").stat().st_dev
 GIB = 1024 ** 3
 VALID_OWNER_SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
@@ -2466,7 +2467,12 @@ def run_cargo_action(repo, raw_arguments, parser):
                     "la politique refuse le repli local. Relancez avec --local ou --host <machine> si souhaité."
                 )
                 return 2
+            # Une machine injoignable peut revenir, ou son profil SSH être corrigé, pendant l'attente.
+            retryable = [item for item in exclusions if item[1] == "unreachable"]
+            if retryable:
+                retry_after = max(retry_after, UNREACHABLE_RETRY_SECS)
             time.sleep(min(retry_after, max(0.1, max_wait - elapsed)))
+            exclusions = [item for item in exclusions if item not in retryable]
             continue
 
         if kind == "fallback_discrete":

@@ -136,6 +136,14 @@ fn matrice_crash_sc001_redelivre_cinquante_prompts_uniques() {
     fs::remove_dir_all(registry_root).expect("nettoyage registre ACP");
 }
 
+/// L'échéance de tour part de la remise effective : elle peut changer d'une seconde à la reprise.
+fn without_turn_deadline(mut delivery: DaemonToWrapper) -> DaemonToWrapper {
+    if let DaemonToWrapper::DeliverIdempotent { message, .. } = &mut delivery {
+        assert!(message.deadline_at.take().is_some(), "échéance posée");
+    }
+    delivery
+}
+
 #[test]
 fn reprise_daemon_redelivre_les_octets_immuables_a_la_meme_instance() {
     let root = test_root("redelivery");
@@ -166,8 +174,8 @@ fn reprise_daemon_redelivre_les_octets_immuables_a_la_meme_instance() {
     let mut recipient = register_recipient_as(&socket_path, "recipient-stable");
     let replayed = receive_delivery(&mut recipient);
     assert_eq!(
-        encode(&first).expect("première remise encodable"),
-        encode(&replayed).expect("remise reprise encodable"),
+        encode(&without_turn_deadline(first)).expect("première remise encodable"),
+        encode(&without_turn_deadline(replayed.clone())).expect("remise reprise encodable"),
         "la reprise doit relire et rejouer les bytes persistés"
     );
     let (delivery_id, delivery_generation) = match replayed {
@@ -799,8 +807,8 @@ fn recovery_acked_wrapper_finalise_accepted_apres_crash_daemon() {
     let mut recipient = register_recipient_as(&socket_path, "recovery-acked-wrapper-instance");
     let redelivery = receive_delivery(&mut recipient);
     assert_eq!(
-        encode(&first).expect("première remise encodable"),
-        encode(&redelivery).expect("remise reprise encodable")
+        encode(&without_turn_deadline(first)).expect("première remise encodable"),
+        encode(&without_turn_deadline(redelivery.clone())).expect("remise reprise encodable")
     );
     let (delivery_id, delivery_generation) = match redelivery {
         DaemonToWrapper::DeliverIdempotent {

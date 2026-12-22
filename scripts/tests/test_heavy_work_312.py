@@ -363,6 +363,43 @@ class HeavyWork312Tests(unittest.TestCase):
         self.assertEqual(code2, 2)
         self.assertIn("--host", stderr2.getvalue())
 
+    def test_unreachable_machine_is_retried_during_wait(self):
+        """Une machine injoignable est réessayée ; un prérequis manquant reste exclu."""
+        for kind, expected_code in (("unreachable", 0), ("prerequisite_missing", 2)):
+            clock = [0.0]
+            hosts = []
+
+            def rpc(action, args, clock=clock):
+                if action != "acquire":
+                    return True, {}
+                if "--exclude" in args:
+                    return True, {"decision": {"kind": "wait", "max_wait_secs": 600, "retry_after_secs": 5,
+                                               "reason": "occupée", "fallback_after_wait": "refuse"}}
+                host = "ancienne" if clock[0] == 0 else "nouvelle"
+                return True, {"decision": {"kind": "run_remote", "lease_id": "bail", "machine_id": "m1",
+                                           "ssh": {"host": host}}}
+
+            def preflight(profile, *_args, hosts=hosts, kind=kind, **_kwargs):
+                hosts.append(profile["host"])
+                if profile["host"] == "nouvelle":
+                    return {"ok": True}
+                return {"ok": False, "failure_kind": kind, "reason": "essai"}
+
+            def sleep(seconds, clock=clock):
+                clock[0] += seconds
+
+            with self.subTest(kind=kind), contextlib.redirect_stderr(io.StringIO()), \
+                 patch.object(build, "call_bridget_heavy_work", side_effect=rpc), \
+                 patch.object(build, "validate_git_source_for_offload", return_value={"untracked": []}), \
+                 patch.object(build, "run_remote_preflight", side_effect=preflight), \
+                 patch.object(build, "execute_remote_build", return_value=0), \
+                 patch.object(build.time, "monotonic", side_effect=lambda clock=clock: clock[0]), \
+                 patch.object(build.time, "sleep", side_effect=sleep):
+                code = build.run_cargo_action(
+                    self.root, ["--build-target", "macos-arm64", "build", "--release"], build.argparse.ArgumentParser())
+                self.assertEqual(code, expected_code)
+                self.assertEqual(hosts, ["ancienne", "nouvelle"] if kind == "unreachable" else ["ancienne"])
+
 
 if __name__ == "__main__":
     unittest.main()
