@@ -1761,6 +1761,13 @@ fn execute_publish_artifact(
     }
 }
 
+/// Part du budget laissée à la première connexion d'un envoi avant d'en rouvrir une.
+const SEND_FIRST_PREPARATION: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(5)
+};
+
 fn execute_send(
     identity: &crate::mcp_identity::ResolvedIdentity,
     arguments: &serde_json::Map<String, Value>,
@@ -1893,68 +1900,84 @@ fn execute_send(
         Some("interrupt") => Some(bridget_core::MessageIntent::InterruptAndStart),
         _ => None, // queue explicite et absence gardent les octets historiques.
     };
-    let mut connection = DaemonConnection::connect(socket)?;
-    match connection.exchange(&WrapperToDaemon::RoleHandshake {
-        role: ConnectionRole::Client,
-    })? {
-        DaemonToWrapper::RoleAccepted {
+    // Rien n'est transmis pendant cette préparation : si la connexion reste muette, en
+    // ouvrir une seconde dans le même budget, comme `registered_connection_until`.
+    // Un refus reste terminal et l'envoi lui-même n'est jamais retenté ici.
+    let prepare = |until: std::time::Instant| -> Result<DaemonConnection, ToolError> {
+        let mut connection = DaemonConnection::connect_until(socket, until)?;
+        match connection.exchange(&WrapperToDaemon::RoleHandshake {
             role: ConnectionRole::Client,
-        } => {}
-        other => return unexpected_response(other),
-    }
-    crate::communication::client::authenticate_auxiliary(
-        &mut connection,
-        principal,
-        instance_id,
-        socket,
-    )?;
-    let issuer_scope = issuer_scope(instance_id);
-    let mut requested_capabilities = vec![ClientCapability::SendIdempotent];
-    if message.cross_project_reason.is_some() {
-        requested_capabilities.push(ClientCapability::CommunicationProjectsV1);
-    }
-    if requested_intent == Some("information") {
-        requested_capabilities.push(ClientCapability::SendInformationV1);
-    }
-    match connection.exchange(&WrapperToDaemon::ClientHello {
-        contract_version: CLIENT_CONTRACT_VERSION,
-        issuer_scope,
-        capabilities: requested_capabilities,
-    })? {
-        DaemonToWrapper::ClientWelcome {
-            capabilities,
-            build_id,
-            ..
-        } if capabilities.contains(&ClientCapability::SendIdempotent) => {
-            if requested_intent == Some("information")
-                && !capabilities.contains(&ClientCapability::SendInformationV1)
-            {
-                return Err(ToolError::Technical { code: "information_unsupported", message:
-                    "Le daemon ne prend pas en charge le dépôt silencieux ; aucun envoi effectué, aucun remplacement par un message normal. Chargez une version compatible pour cet avis.".into() });
-            }
+        })? {
+            DaemonToWrapper::RoleAccepted {
+                role: ConnectionRole::Client,
+            } => {}
+            other => return unexpected_response(other),
+        }
+        crate::communication::client::authenticate_auxiliary(
+            &mut connection,
+            principal,
+            instance_id,
+            socket,
+        )?;
+        let issuer_scope = issuer_scope(instance_id);
+        let mut requested_capabilities = vec![ClientCapability::SendIdempotent];
+        if message.cross_project_reason.is_some() {
+            requested_capabilities.push(ClientCapability::CommunicationProjectsV1);
+        }
+        if requested_intent == Some("information") {
+            requested_capabilities.push(ClientCapability::SendInformationV1);
+        }
+        match connection.exchange(&WrapperToDaemon::ClientHello {
+            contract_version: CLIENT_CONTRACT_VERSION,
+            issuer_scope,
+            capabilities: requested_capabilities,
+        })? {
+            DaemonToWrapper::ClientWelcome {
+                capabilities,
+                build_id,
+                ..
+            } if capabilities.contains(&ClientCapability::SendIdempotent) => {
+                if requested_intent == Some("information")
+                    && !capabilities.contains(&ClientCapability::SendInformationV1)
+                {
+                    return Err(ToolError::Technical { code: "information_unsupported", message:
+                        "Le daemon ne prend pas en charge le dépôt silencieux ; aucun envoi effectué, aucun remplacement par un message normal. Chargez une version compatible pour cet avis.".into() });
+                }
 
-            if message.cross_project_reason.is_some()
-                && !capabilities.contains(&ClientCapability::CommunicationProjectsV1)
-            {
+                if message.cross_project_reason.is_some()
+                    && !capabilities.contains(&ClientCapability::CommunicationProjectsV1)
+                {
+                    return Err(ToolError::Technical {
+                        code: "communication_projects_unsupported",
+                        message:
+                            "le daemon ne négocie pas le motif interprojets ; aucun message envoyé"
+                                .into(),
+                    });
+                }
+                if let Some(warning) = crate::build_info::stale_daemon_warning(&build_id) {
+                    eprintln!("{warning}");
+                }
+            }
+            DaemonToWrapper::ClientRejected { reason } => {
                 return Err(ToolError::Technical {
-                    code: "communication_projects_unsupported",
-                    message:
-                        "le daemon ne négocie pas le motif interprojets ; aucun message envoyé"
-                            .into(),
+                    code: "daemon_protocol",
+                    message: format!("négociation client refusée : {reason:?}"),
                 });
             }
-            if let Some(warning) = crate::build_info::stale_daemon_warning(&build_id) {
-                eprintln!("{warning}");
-            }
+            other => return unexpected_response(other),
         }
-        DaemonToWrapper::ClientRejected { reason } => {
-            return Err(ToolError::Technical {
-                code: "daemon_protocol",
-                message: format!("négociation client refusée : {reason:?}"),
-            });
-        }
-        other => return unexpected_response(other),
-    }
+        Ok(connection)
+    };
+    let started = std::time::Instant::now();
+    let deadline = started + crate::communication::client::DAEMON_BUDGET;
+    let mut connection = match prepare(started + SEND_FIRST_PREPARATION) {
+        Err(ToolError::Technical {
+            code: "daemon_unreachable",
+            ..
+        }) => prepare(deadline)?,
+        other => other?,
+    };
+    connection.set_deadline(deadline);
     let mut result = match send_idempotent_with_provisional_retry(
         &mut connection,
         &message,

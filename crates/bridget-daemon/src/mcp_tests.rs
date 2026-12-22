@@ -5671,6 +5671,92 @@ fn spec133_send_signe_par_le_parent_et_transporte_la_provenance() {
     std::fs::remove_file(socket).unwrap();
 }
 
+/// inc-20261222-e652d7c0 : connexion muette avant toute transmission.
+#[test]
+fn send_reopens_a_silent_connection_and_transmits_once() {
+    // Étapes muettes : rôle, puis négociation.
+    for silent_at in [1, 2] {
+        let socket = test_socket("send-silent");
+        let listener = UnixListener::bind(&socket).unwrap();
+        crate::mcp_identity::mock_private_identity(&socket, "codex-1", "instance-1");
+        let server = thread::spawn(move || {
+            reply_caller_scope(&listener, json!({"version":1,"caller_read_only":false}));
+            let mut transmitted = 0;
+            let mut held = Vec::new();
+            for attempt in 1..=2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = BufWriter::new(stream);
+                assert!(matches!(
+                    read_command(&mut reader),
+                    WrapperToDaemon::RoleHandshake { .. }
+                ));
+                if attempt == 1 && silent_at == 1 {
+                    held.push((reader, writer));
+                    continue;
+                }
+                write_command(
+                    &mut writer,
+                    DaemonToWrapper::RoleAccepted {
+                        role: ConnectionRole::Client,
+                    },
+                );
+                assert!(matches!(
+                    read_command(&mut reader),
+                    WrapperToDaemon::ClientHello { .. }
+                ));
+                if attempt == 1 {
+                    held.push((reader, writer));
+                    continue;
+                }
+                write_command(
+                    &mut writer,
+                    DaemonToWrapper::ClientWelcome {
+                        version: CLIENT_CONTRACT_VERSION,
+                        build_id: "test-build".into(),
+                        horizon_secs: 60,
+                        issued_at_tolerance_secs: 5,
+                        capabilities: vec![ClientCapability::SendIdempotent],
+                    },
+                );
+                assert!(matches!(
+                    read_command(&mut reader),
+                    WrapperToDaemon::SendIdempotent { .. }
+                ));
+                transmitted += 1;
+                write_command(
+                    &mut writer,
+                    DaemonToWrapper::IdempotencyResult {
+                        operation_kind: "send".into(),
+                        idempotency_key: "une-fois".into(),
+                        project_warnings: Vec::new(),
+                        issue: IdempotencyIssue::accepted(60),
+                    },
+                );
+            }
+            // La connexion abandonnée n'a jamais reçu le message.
+            for (mut reader, _writer) in held {
+                let mut rest = String::new();
+                reader.read_line(&mut rest).unwrap();
+                assert!(rest.is_empty(), "{rest}");
+            }
+            transmitted
+        });
+        let result = execute_tool_at(
+            "codex-1",
+            "bridget_send",
+            json!({"to": "claude-1", "body": "bonjour", "id": "une-fois", "issued_at": 1_700_000_000})
+                .as_object()
+                .unwrap(),
+            &socket,
+        )
+        .unwrap();
+        assert_eq!(result["status"], "accepted");
+        assert_eq!(server.join().unwrap(), 1);
+        std::fs::remove_file(socket).unwrap();
+    }
+}
+
 #[test]
 fn send_transmet_in_reply_to_dans_l_enveloppe_idempotente() {
     let socket = test_socket("send-reply");
