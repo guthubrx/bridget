@@ -762,6 +762,7 @@ fn native149_catalogue_avec_fait_ouvre_le_developpement_sans_grant_humain() {
             "mission_reply_limit_secs",
             "mission_reply_max_secs",
             "mission_reply_min_secs",
+            "posture_tools",
             "providers",
             "providers_scope",
             "queue",
@@ -780,6 +781,21 @@ fn native149_catalogue_avec_fait_ouvre_le_developpement_sans_grant_humain() {
     assert_eq!(catalogue["keep_alive_max_secs"], 7200);
     assert_eq!(catalogue["max_rounds"], 8);
     assert_eq!(catalogue["child_requests_default"], "deny");
+    // inc-20261222-80bfeeb9 : l'absence de navigateur se lit avant l'admission.
+    assert_eq!(
+        catalogue["posture_tools"]["discovery"]["claude"],
+        json!(["Read", "Glob", "Grep"])
+    );
+    assert_eq!(
+        catalogue["posture_tools"]["discovery"]["claude_browser"],
+        "not_provided"
+    );
+    assert_eq!(catalogue["posture_tools"]["browser_only"], "not_available");
+    // inc-20261222-6af621b9 : une zone écrite dans la consigne n'est pas une barrière.
+    assert_eq!(
+        catalogue["posture_tools"]["development"]["write_zone_in_brief"],
+        "not_enforced"
+    );
     assert_eq!(catalogue["child_request_parent_window_secs"], 600);
     assert_eq!(catalogue["child_request_human_window_secs"], 3600);
     for entry in fixture_entries(&catalogue) {

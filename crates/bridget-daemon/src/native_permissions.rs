@@ -26,6 +26,23 @@ const CLAUDE_DISCOVERY_DISALLOWED_TOOLS: [&str; 6] = [
     "WebSearch",
 ];
 
+/// Outils reçus selon la posture, annoncés avant l'admission. Une présence non
+/// contrôlée est dite non vérifiée ; aucun droit n'est ajouté ici.
+pub(crate) fn posture_tools_projection() -> Value {
+    json!({
+        "discovery": {
+            "claude": CLAUDE_DISCOVERY_READ_TOOLS,
+            "claude_browser": "not_provided",
+            "other_engines_browser": "not_verified"
+        },
+        "development": {
+            "browser": "not_verified",
+            "write_zone_in_brief": "not_enforced"
+        },
+        "browser_only": "not_available"
+    })
+}
+
 /// Indique si une politique Claude est strictement confinée aux outils de
 /// lecture seule (`Read`, `Glob`, `Grep`), quel que soit son `permission_mode`
 /// (`dontAsk` ou ancien `plan`).
