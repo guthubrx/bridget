@@ -1082,14 +1082,16 @@ fn resolve_local_antigravity_home(
 
 fn probe_local_agy_models(command: &str, antigravity_home: Option<&str>) -> Vec<DiscoveredModel> {
     if let Some(dir) = antigravity_home {
-        let env: BTreeMap<String, String> = std::env::vars()
+        let mut env: BTreeMap<String, String> = std::env::vars()
             .filter(|(k, _)| {
                 !matches!(
                     k.as_str(),
                     "GEMINI_API_KEY" | "GOOGLE_API_KEY" | "AGY_ADC_AUTH"
-                )
+                ) && !crate::accounts_connect::ANTIGRAVITY_HEADLESS_UNSET_ENV.contains(&k.as_str())
             })
             .collect();
+        env.insert("NO_BROWSER".into(), "true".into());
+        env.insert("BROWSER".into(), "/bin/false".into());
         let stopping = std::sync::atomic::AtomicBool::new(false);
         return match crate::provider_catalogue::probe_antigravity_acp_models(
             command,
@@ -1115,9 +1117,24 @@ fn probe_local_agy_models(command: &str, antigravity_home: Option<&str>) -> Vec<
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
         .env_remove("AGY_ADC_AUTH")
+        .env("NO_BROWSER", "true")
+        .env("BROWSER", "/bin/false")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    for key in crate::accounts_connect::ANTIGRAVITY_HEADLESS_UNSET_ENV {
+        cmd.env_remove(key);
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("SSH_CLIENT").is_none_or(|v| v.is_empty())
+        && std::env::var_os("SSH_CONNECTION").is_none_or(|v| v.is_empty())
+        && crate::accounts_connect::has_antigravity_file_token(
+            std::env::var_os("HOME").as_deref().map(Path::new),
+            None,
+        )
+    {
+        cmd.env("SSH_CLIENT", "1");
+    }
     let Ok(child) = cmd.spawn() else {
         return Vec::new();
     };

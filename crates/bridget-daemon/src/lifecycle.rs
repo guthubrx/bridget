@@ -740,6 +740,30 @@ pub fn build_environment(
     if let Some(profile) = definition.antigravity_home.as_deref() {
         validate_provider_profile_directory(profile, "Antigravity")?;
     }
+    let is_antigravity = definition.antigravity_home.is_some()
+        || Path::new(&definition.command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "agy");
+    if is_antigravity {
+        // Une session ou sonde Antigravity gérée par Bridget ne doit jamais ouvrir
+        // de navigateur interactif sur un poste bureau Linux/macOS.
+        for key in crate::accounts_connect::ANTIGRAVITY_HEADLESS_UNSET_ENV {
+            env.remove(*key);
+        }
+        env.insert("NO_BROWSER".to_string(), OsString::from("true"));
+        env.insert("BROWSER".to_string(), OsString::from("/bin/false"));
+        #[cfg(target_os = "linux")]
+        if env.get("SSH_CLIENT").is_none_or(|v| v.is_empty())
+            && env.get("SSH_CONNECTION").is_none_or(|v| v.is_empty())
+            && crate::accounts_connect::has_antigravity_file_token(
+                Some(Path::new(home)),
+                definition.antigravity_home.as_deref(),
+            )
+        {
+            env.insert("SSH_CLIENT".to_string(), OsString::from("1"));
+        }
+    }
     Ok(env)
 }
 

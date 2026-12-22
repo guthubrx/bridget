@@ -96,10 +96,26 @@ fn config_stamp(
                 PathBuf::from(source.get("HOME").cloned().unwrap_or_default()).join(".gemini")
             });
         return format!(
-            "{digest}:{}:{}:{}",
+            "{digest}:{}:{}:{}:{}:{}:{}:{}",
             file_stamp(Path::new(&def.command)),
             file_stamp(&home.join("oauth_creds.json")),
-            file_stamp(&home.join("antigravity-cli").join("jetski_state.pbtxt"))
+            file_stamp(&home.join("antigravity-cli").join("jetski_state.pbtxt")),
+            file_stamp(
+                &home
+                    .join("antigravity-cli")
+                    .join("antigravity-oauth-token-unified")
+            ),
+            file_stamp(&home.join("antigravity-cli").join("antigravity-oauth-token")),
+            file_stamp(
+                &home
+                    .join("antigravity-bridget")
+                    .join("antigravity-oauth-token-unified")
+            ),
+            file_stamp(
+                &home
+                    .join("antigravity-bridget")
+                    .join("antigravity-oauth-token")
+            )
         );
     }
     if def.protocol == "claude_stream_json" {
@@ -1184,6 +1200,24 @@ pub(crate) fn probe_antigravity_acp_models(
     budget: Duration,
     stopping: &AtomicBool,
 ) -> AntigravityAcpProbe {
+    let mut sanitized_env: BTreeMap<String, String> = env
+        .iter()
+        .filter(|(k, _)| {
+            !crate::accounts_connect::ANTIGRAVITY_HEADLESS_UNSET_ENV.contains(&k.as_str())
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    sanitized_env.insert("NO_BROWSER".into(), "true".into());
+    sanitized_env.insert("BROWSER".into(), "/bin/false".into());
+    #[cfg(target_os = "linux")]
+    if sanitized_env.get("SSH_CLIENT").is_none_or(|v| v.is_empty())
+        && sanitized_env
+            .get("SSH_CONNECTION")
+            .is_none_or(|v| v.is_empty())
+        && crate::accounts_connect::has_antigravity_file_token(None, Some(profile))
+    {
+        sanitized_env.insert("SSH_CLIENT".into(), "1".into());
+    }
     let mut cmd = std::process::Command::new(command);
     cmd.args([
         "acp",
@@ -1194,7 +1228,7 @@ pub(crate) fn probe_antigravity_acp_models(
         "--dangerously-skip-permissions",
     ])
     .env_clear()
-    .envs(env)
+    .envs(&sanitized_env)
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::null());
@@ -1339,6 +1373,7 @@ fn probe_antigravity(
         ]
         .iter()
         .any(|f| p.join(f).metadata().is_ok_and(|m| m.len() > 0))
+            || crate::accounts_connect::has_antigravity_file_token(None, Some(profile))
             || p.join("antigravity-cli")
                 .join("jetski_state.pbtxt")
                 .metadata()
@@ -1372,9 +1407,25 @@ fn probe_antigravity(
             AntigravityAcpProbe::Unavailable(cause) => Err(plain(cause)),
         };
     }
+    let mut probe_env = env;
+    for key in crate::accounts_connect::ANTIGRAVITY_HEADLESS_UNSET_ENV {
+        probe_env.remove(*key);
+    }
+    probe_env.insert("NO_BROWSER".into(), std::ffi::OsString::from("true"));
+    probe_env.insert("BROWSER".into(), std::ffi::OsString::from("/bin/false"));
+    #[cfg(target_os = "linux")]
+    if probe_env.get("SSH_CLIENT").is_none_or(|v| v.is_empty())
+        && probe_env.get("SSH_CONNECTION").is_none_or(|v| v.is_empty())
+        && crate::accounts_connect::has_antigravity_file_token(
+            probe_env.get("HOME").map(Path::new),
+            None,
+        )
+    {
+        probe_env.insert("SSH_CLIENT".into(), std::ffi::OsString::from("1"));
+    }
     cmd.arg("models")
         .env_clear()
-        .envs(&env)
+        .envs(&probe_env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1433,6 +1484,17 @@ fn probe_antigravity(
     let home = PathBuf::from(source.get("HOME").cloned().unwrap_or_default()).join(".gemini");
     hasher.update(file_stamp(&home.join("google_accounts.json")).as_bytes());
     hasher.update(file_stamp(&home.join("antigravity-cli").join("jetski_state.pbtxt")).as_bytes());
+    hasher.update(
+        file_stamp(
+            &home
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token-unified"),
+        )
+        .as_bytes(),
+    );
+    hasher.update(
+        file_stamp(&home.join("antigravity-cli").join("antigravity-oauth-token")).as_bytes(),
+    );
     Ok((models, Some(format!("{:x}", hasher.finalize()))))
 }
 

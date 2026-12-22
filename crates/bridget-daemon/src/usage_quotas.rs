@@ -3174,8 +3174,17 @@ fn parse_antigravity_probe_output(raw: &str, now: i64) -> Result<AgyProbeResult,
 
 fn build_antigravity_probe_cmd(command: &str, profile: &str) -> String {
     let cmd_q = shell_single_quote(command);
+    let headless_env = crate::accounts_connect::antigravity_headless_env_prefix();
     if profile.is_empty() {
-        format!("{cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?")
+        // Sur un poste Linux de bureau (ex. KDE/Wayland), une sonde locale lancée
+        // par un service utilisateur systemd n'a pas `SSH_CLIENT` mais hérite de
+        // `DISPLAY` / `WAYLAND_DISPLAY` / `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`.
+        // Sans garde, `agy` ignore son jeton fichier unifié (`antigravity-oauth-token-unified`),
+        // échoue sur le trousseau bureau vide et déclenche `xdg-open` dans le navigateur.
+        format!(
+            "_ssh_env=''; if [ \"$(uname -s)\" = \"Linux\" ] && [ -z \"${{SSH_CLIENT:-}}\" ] && [ -z \"${{SSH_CONNECTION:-}}\" ] && {{ {{ [ -f \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified\" ] && [ -s \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified\" ] && [ -r \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified\" ]; }} || {{ [ -f \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" ] && [ -s \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" ] && [ -r \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" ]; }}; }}; then _ssh_env='SSH_CLIENT=1'; fi; \
+             {headless_env} $_ssh_env {cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?"
+        )
     } else {
         let p_q = shell_single_quote(profile);
         // Sur macOS (Darwin), `agy` accede toujours a `$HOME/Library/Keychains/login.keychain-db`
@@ -3186,11 +3195,11 @@ fn build_antigravity_probe_cmd(command: &str, profile: &str) -> String {
                printf '{{\"status\":\"ISOLATED_KEYCHAIN_ONLY\"}}'; _rc=0; \
              else \
                _td=''; for _cand in {p_q}/antigravity-bridget {p_q}/antigravity-cli {p_q}; do \
-                if [ -r \"$_cand/antigravity-oauth-token\" ]; then _td=\"$_cand\"; break; fi; done; \
+                if {{ [ -f \"$_cand/antigravity-oauth-token-unified\" ] && [ -s \"$_cand/antigravity-oauth-token-unified\" ] && [ -r \"$_cand/antigravity-oauth-token-unified\" ]; }} || {{ [ -f \"$_cand/antigravity-oauth-token\" ] && [ -s \"$_cand/antigravity-oauth-token\" ] && [ -r \"$_cand/antigravity-oauth-token\" ]; }}; then _td=\"$_cand\"; break; fi; done; \
                if [ -n \"$_td\" ]; then \
                  _th=$(mktemp -d 2>/dev/null || echo \"/tmp/bridget-agy-home.$$\"); \
                  mkdir -p \"$_th/.gemini\" && ln -s \"$_td\" \"$_th/.gemini/antigravity-cli\"; \
-                 HOME=\"$_th\" {cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?; \
+                 {headless_env} HOME=\"$_th\" SSH_CLIENT=1 {cmd_q} -p /usage --output-format json </dev/null 2>\"$_err\"; _rc=$?; \
                  rm -rf \"$_th\"; \
                else \
                  printf '{{\"status\":\"ISOLATED_KEYCHAIN_ONLY\"}}'; _rc=0; \
@@ -11370,6 +11379,12 @@ __BRIDGET_AGY_RC__0
         let default_cmd = build_antigravity_probe_cmd("/Users/moi/.local/bin/agy", "");
         assert!(!default_cmd.contains("HOME="));
         assert!(default_cmd.contains("-p /usage --output-format json"));
+        assert!(default_cmd.contains("NO_BROWSER=true"));
+        assert!(default_cmd.contains("BROWSER=/bin/false"));
+        assert!(default_cmd.contains("-u DISPLAY"));
+        assert!(default_cmd.contains("-u WAYLAND_DISPLAY"));
+        assert!(default_cmd.contains("-u DBUS_SESSION_BUS_ADDRESS"));
+        assert!(default_cmd.contains("antigravity-oauth-token-unified"));
 
         let isolated_cmd = build_antigravity_probe_cmd(
             "/Users/moi/.local/bin/agy",
@@ -11385,6 +11400,10 @@ __BRIDGET_AGY_RC__0
             darwin_pos < fake_home_pos,
             "sur macOS (Darwin), la branche ISOLATED_KEYCHAIN_ONLY doit court-circuiter avant HOME=\"$_th\""
         );
+        assert!(isolated_cmd.contains("NO_BROWSER=true"));
+        assert!(isolated_cmd.contains("BROWSER=/bin/false"));
+        assert!(isolated_cmd.contains("SSH_CLIENT=1"));
+        assert!(isolated_cmd.contains("antigravity-oauth-token-unified"));
     }
 
     #[test]

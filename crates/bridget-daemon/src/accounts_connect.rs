@@ -828,10 +828,77 @@ fn cmd_missing_condition(raw_cmd: &str) -> String {
     }
 }
 
+/// Variables d'environnement de session graphique Linux à retirer pour toute
+/// invocation non interactive d'Antigravity (`agy`), afin d'interdire toute
+/// ouverture de navigateur local (`xdg-open`) par une sonde ou une mission
+/// en arrière-plan sur un poste Linux de bureau.
+pub(crate) const ANTIGRAVITY_HEADLESS_UNSET_ENV: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "XDG_RUNTIME_DIR",
+    "KDE_FULL_SESSION",
+    "KDE_SESSION_VERSION",
+    "GNOME_DESKTOP_SESSION_ID",
+    "DESKTOP_SESSION",
+];
+
+/// Arguments pour `env` retirant les variables de session graphique et
+/// neutralisant tout lancement de navigateur pour une sonde `agy` en arrière-plan.
+pub(crate) fn antigravity_headless_env_args() -> String {
+    let mut parts = Vec::with_capacity(ANTIGRAVITY_HEADLESS_UNSET_ENV.len() + 2);
+    for key in ANTIGRAVITY_HEADLESS_UNSET_ENV {
+        parts.push(format!("-u {key}"));
+    }
+    parts.push("NO_BROWSER=true".to_string());
+    parts.push("BROWSER=/bin/false".to_string());
+    parts.join(" ")
+}
+
+/// Préfixe `env` portable retirant les variables de session graphique et
+/// neutralisant tout lancement de navigateur pour une sonde `agy` en arrière-plan.
+pub(crate) fn antigravity_headless_env_prefix() -> String {
+    format!("env {}", antigravity_headless_env_args())
+}
+
+/// Retourne `true` si le dossier donné contient un jeton OAuth fichier
+/// Antigravity (`antigravity-oauth-token-unified` ou `antigravity-oauth-token`).
+pub(crate) fn has_antigravity_file_token_in_dir(dir: &Path) -> bool {
+    ["antigravity-oauth-token-unified", "antigravity-oauth-token"]
+        .iter()
+        .any(|name| {
+            dir.join(name)
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })
+}
+
+/// Retourne `true` si un jeton OAuth fichier Antigravity existe pour le profil
+/// donné (ou pour le répertoire par défaut `$HOME/.gemini/antigravity-cli`).
+pub(crate) fn has_antigravity_file_token(home: Option<&Path>, profile: Option<&str>) -> bool {
+    if let Some(p) = profile.filter(|s| !s.trim().is_empty()) {
+        let base = Path::new(p);
+        return [
+            base.join("antigravity-bridget"),
+            base.join("antigravity-cli"),
+            base.to_path_buf(),
+        ]
+        .iter()
+        .any(|dir| has_antigravity_file_token_in_dir(dir));
+    }
+    home.is_some_and(|h| {
+        has_antigravity_file_token_in_dir(&h.join(".gemini").join("antigravity-cli"))
+    })
+}
+
 /// Fragment shell qui place dans `$_age` l'email Google réellement utilisé par Antigravity.
 ///
-/// Sources, dans l'ordre : `antigravity-oauth-token` (`id_token_email`, Linux) puis la ligne
-/// `applyAuthResult: email=` du dernier journal `cli.log` (macOS, jeton dans le trousseau).
+/// Sources, dans l'ordre : `antigravity-oauth-token-unified` / `antigravity-oauth-token`
+/// (`id_token_email`, Linux) puis la ligne `applyAuthResult: email=` du dernier journal
+/// `cli.log` (macOS, jeton dans le trousseau).
 /// `~/.gemini/google_accounts.json` appartient à Gemini CLI et n'est jamais lu ici.
 pub(crate) fn antigravity_email_shell(profile: &str) -> String {
     let dirs = if profile.trim().is_empty() {
@@ -843,11 +910,12 @@ pub(crate) fn antigravity_email_shell(profile: &str) -> String {
     // Sur macOS, `agy` stocke son jeton actif dans le trousseau et écrit immédiatement
     // l'email réellement authentifié dans `cli.log`, même si un ancien fichier
     // `antigravity-oauth-token` subsiste sur disque. Si `cli.log` est plus récent que
-    // `antigravity-oauth-token` (ou si aucun fichier jeton n'existe), on lit `cli.log` en premier.
+    // le fichier jeton (ou si aucun fichier jeton n'existe), on lit `cli.log` en premier.
     format!(
         "_age=''; for _d in {dirs}; do \
-         if [ -r \"$_d/cli.log\" ] && {{ [ ! -r \"$_d/antigravity-oauth-token\" ] || [ \"$_d/cli.log\" -nt \"$_d/antigravity-oauth-token\" ]; }}; then _age=$(grep -h 'applyAuthResult: email=' \"$_d/cli.log\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); fi; \
-         if [ -z \"$_age\" ] && [ -r \"$_d/antigravity-oauth-token\" ]; then _age=$(sed -n 's/.*\"id_token_email\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$_d/antigravity-oauth-token\" 2>/dev/null | head -n 1); fi; \
+         _tf=''; if [ -f \"$_d/antigravity-oauth-token-unified\" ] && [ -s \"$_d/antigravity-oauth-token-unified\" ] && [ -r \"$_d/antigravity-oauth-token-unified\" ]; then _tf=\"$_d/antigravity-oauth-token-unified\"; elif [ -f \"$_d/antigravity-oauth-token\" ] && [ -s \"$_d/antigravity-oauth-token\" ] && [ -r \"$_d/antigravity-oauth-token\" ]; then _tf=\"$_d/antigravity-oauth-token\"; fi; \
+         if [ -r \"$_d/cli.log\" ] && {{ [ -z \"$_tf\" ] || [ \"$_d/cli.log\" -nt \"$_tf\" ]; }}; then _age=$(grep -h 'applyAuthResult: email=' \"$_d/cli.log\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); fi; \
+         if [ -z \"$_age\" ] && [ -n \"$_tf\" ]; then _age=$(sed -n 's/.*\"id_token_email\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$_tf\" 2>/dev/null | head -n 1); fi; \
          if [ -z \"$_age\" ] && [ -r \"$_d/cli.log\" ]; then _age=$(grep -h 'applyAuthResult: email=' \"$_d/cli.log\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); fi; \
          if [ -z \"$_age\" ] && [ -d \"$_d/log\" ]; then for _lf in $(ls -t \"$_d\"/log/*.log 2>/dev/null | head -n 10); do _age=$(grep -h 'applyAuthResult: email=' \"$_lf\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); [ -n \"$_age\" ] && break; done; fi; \
          [ -n \"$_age\" ] && break; done"
@@ -937,7 +1005,7 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                     script.push_str(&format!(
                         "if {missing}; then printf '%s\\tbinary_missing\\tagy absent\\n' {id}; else\n\
                          {email_sh}\n\
-                         if [ -d {p} ] && [ -n \"$(find {p} -maxdepth 3 -type f \\( -name 'antigravity-oauth-token' -o -name 'oauth_creds.json' -o -name 'jetski_state.pbtxt' -o -name 'credentials.json' \\) -size +0c 2>/dev/null | head -n 1)\" ]; then\n\
+                         if [ -d {p} ] && [ -n \"$(find {p} -maxdepth 3 -type f \\( -name 'antigravity-oauth-token-unified' -o -name 'antigravity-oauth-token' -o -name 'oauth_creds.json' -o -name 'jetski_state.pbtxt' -o -name 'credentials.json' \\) -size +0c 2>/dev/null | head -n 1)\" ]; then\n\
                            printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"${{_age:-profil isole present}}\" \"$_age\"\n\
                          else\n\
                            printf '%s\\tunauthenticated\\tprofil isole vide (connexion Google requise)\\n' {id}\n\
@@ -946,9 +1014,11 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                     continue;
                 }
                 let usage_env = env_prefix.clone();
+                let headless_args = antigravity_headless_env_args();
                 script.push_str(&format!(
                     "if {missing}; then printf '%s\\tbinary_missing\\tagy absent\\n' {id}; else\n\
-                     out=$({usage_env} {PY_BOUNDED_RUN} {cmd} -p /usage --output-format json 2>&1)\n\
+                     _ssh_env=''; if [ \"$(uname -s)\" = \"Linux\" ] && [ -z \"${{SSH_CLIENT:-}}\" ] && [ -z \"${{SSH_CONNECTION:-}}\" ] && {{ {{ [ -f \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified\" ] && [ -s \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified\" ] && [ -r \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified\" ]; }} || {{ [ -f \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" ] && [ -s \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" ] && [ -r \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" ]; }}; }}; then _ssh_env='SSH_CLIENT=1'; fi\n\
+                     out=$({usage_env} {headless_args} $_ssh_env {PY_BOUNDED_RUN} {cmd} -p /usage --output-format json 2>&1)\n\
                      {email_sh}\n\
                      if printf '%s' \"$out\" | grep -q '\"status\"[[:space:]]*:[[:space:]]*\"SUCCESS\"'; then\n\
                        printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"${{_age:-compte Google actif (email non lu)}}\" \"$_age\"\n\
@@ -2099,9 +2169,87 @@ mod tests {
     #[test]
     fn antigravity_email_shell_never_reads_gemini_cli_accounts() {
         let sh = antigravity_email_shell("");
+        assert!(sh.contains("antigravity-oauth-token-unified"));
         assert!(sh.contains("antigravity-oauth-token"));
         assert!(sh.contains("applyAuthResult: email="));
         assert!(!sh.contains("google_accounts.json"));
+    }
+
+    #[test]
+    fn antigravity_headless_env_blocks_browser_and_strips_desktop_session() {
+        let prefix = antigravity_headless_env_prefix();
+        assert!(prefix.contains("NO_BROWSER=true"));
+        assert!(prefix.contains("BROWSER=/bin/false"));
+        for key in ANTIGRAVITY_HEADLESS_UNSET_ENV {
+            assert!(
+                prefix.contains(&format!("-u {key}")),
+                "la variable de session graphique {key} doit être retirée"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_file_token_detects_unified_and_legacy_tokens() {
+        let root =
+            std::env::temp_dir().join(format!("bridget-agy-token-test-{}", uuid::Uuid::new_v4()));
+        let cli_dir = root.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        assert!(!has_antigravity_file_token(Some(&root), None));
+
+        let unified = cli_dir.join("antigravity-oauth-token-unified");
+        std::fs::write(&unified, b"").unwrap();
+        assert!(
+            !has_antigravity_file_token(Some(&root), None),
+            "un fichier vide ne compte pas comme un jeton valide"
+        );
+        std::fs::write(&unified, br#"{"id_token_email":"test@example.com"}"#).unwrap();
+        assert!(has_antigravity_file_token(Some(&root), None));
+
+        let iso = root.join("isolated");
+        let iso_sub = iso.join("antigravity-bridget");
+        std::fs::create_dir_all(&iso_sub).unwrap();
+        assert!(!has_antigravity_file_token(Some(&root), iso.to_str()));
+        std::fs::write(iso_sub.join("antigravity-oauth-token"), b"tok").unwrap();
+        assert!(has_antigravity_file_token(Some(&root), iso.to_str()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_lifecycle_build_environment_strips_desktop_and_blocks_browser() {
+        let def: crate::registry::AgentDefinition = serde_json::from_value(serde_json::json!({
+            "command": "/usr/local/bin/agy",
+            "args": ["acp"],
+            "protocol": "acp",
+            "pass_env": [
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "XDG_CURRENT_DESKTOP"
+            ]
+        }))
+        .expect("def agy");
+        let mut source = crate::lifecycle::SourceEnvironment::new();
+        source.insert("HOME".into(), "/tmp".into());
+        source.insert("DISPLAY".into(), ":1".into());
+        source.insert("WAYLAND_DISPLAY".into(), "wayland-0".into());
+        source.insert(
+            "DBUS_SESSION_BUS_ADDRESS".into(),
+            "unix:path=/run/user/1000/bus".into(),
+        );
+        source.insert("XDG_CURRENT_DESKTOP".into(), "KDE".into());
+        let env = crate::lifecycle::build_environment(&def, &source).expect("env agy");
+        assert_eq!(env.get("NO_BROWSER").and_then(|v| v.to_str()), Some("true"));
+        assert_eq!(
+            env.get("BROWSER").and_then(|v| v.to_str()),
+            Some("/bin/false")
+        );
+        for key in ANTIGRAVITY_HEADLESS_UNSET_ENV {
+            assert!(
+                !env.contains_key(*key),
+                "build_environment ne doit jamais transmettre {key} à agy"
+            );
+        }
     }
 
     #[test]
