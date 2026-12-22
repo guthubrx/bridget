@@ -10,7 +10,7 @@ import { computeActionItems, renderAccountsView } from "./views/accounts.js";
 import { renderActivityView, resetActivityDagZoom } from "./views/activity.js";
 import { renderMachinesView } from "./views/machines.js";
 import { renderSettingsView } from "./views/settings.js";
-import { renderUsageView } from "./views/usage.js";
+import { renderUsageView, vendorSubs } from "./views/usage.js";
 import {
   appliquerDeclinaisonBridget,
   humaniserTexteVisible,
@@ -1927,69 +1927,314 @@ function selectView(rawView, opts = {}) {
   }
 }
 
-async function handleManageUsageAccount(sub) {
-  if (!state.data) await loadStatus();
-  const conns = (state.data && state.data.connections) || [];
+function parseDirectedAccountHash(rawHash) {
+  const hash = String(rawHash || "").replace(/^#/, "").trim();
+  if (!hash) return null;
+  const params = new URLSearchParams(hash);
+  const compte = (params.get("compte") || "").trim();
+  const moteur = (params.get("moteur") || "").trim().toLowerCase();
+  const machine = (params.get("machine") || "").trim();
+  const action = (params.get("action") || "").trim().toLowerCase();
+  if (!compte || !moteur || !machine) return null;
+  if (action !== "connecter" && action !== "changer") return null;
+  return { compte, moteur, machine, action };
+}
+
+function consumeDirectedAccountHash() {
+  if (!window.location.hash) return;
+  try {
+    window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+  } catch {}
+}
+
+let pendingDirectedAccount = parseDirectedAccountHash(window.location.hash);
+if (pendingDirectedAccount) {
+  setTimeout(() => showFeedback("info", "…", "Vérification de l'état des machines, la fenêtre de connexion s'ouvre ensuite."), 0);
+}
+
+async function maybeApplyDirectedAccountAction() {
+  if (!pendingDirectedAccount || !state.usageData || !state.data) return;
+  const req = pendingDirectedAccount;
+  pendingDirectedAccount = null;
+  consumeDirectedAccountHash();
+
+  const subs = (state.usageData && state.usageData.subscriptions) || [];
+  const targetEmail = req.compte.toLowerCase();
+  // Même liste que l'écran : un doublon déconnecté et masqué ne rend pas le compte ambigu.
+  const matches = vendorSubs(subs, req.moteur).filter((s) => {
+    const email = String(s.account_email || "").trim().toLowerCase();
+    const label = String(s.account_label || "").trim().toLowerCase();
+    return (email && email === targetEmail) || (label && label === targetEmail);
+  });
+  if (matches.length !== 1) {
+    const msg = matches.length === 0
+      ? `Compte introuvable pour ${req.moteur} (${req.compte}). Aucune connexion lancée.`
+      : `Plusieurs abonnements correspondent à ${req.moteur} (${req.compte}). Choisissez manuellement.`;
+    showFeedback("warn", "▲", msg);
+    return;
+  }
+  const knownMachines = new Set([
+    ...((state.data && (state.data.known_machines || state.data.machines)) || []),
+    ...(((state.data && state.data.connections) || []).map((c) => c.machine_id)),
+    ...((state.arbitrageData && state.arbitrageData.machines) || []),
+  ].filter(Boolean));
+  if (!knownMachines.has(req.machine)) {
+    showFeedback("warn", "▲", `Machine introuvable dans la flotte : ${req.machine}. Aucune connexion lancée.`);
+    return;
+  }
+  if (state.activeView !== "energy" || state.usageTab !== "limits") {
+    state.usageTab = "limits";
+    selectView("energy", { replace: true });
+  }
+  await handleManageUsageAccount(matches[0], {
+    mode: req.action === "changer" ? "switch" : "connect",
+    targetMachine: req.machine,
+    strictTarget: true,
+  });
+}
+
+function resolveSubscriptionMachineTargets(sub, conns, allKnownHosts, options = {}) {
+  const mode = options && options.mode === "switch" ? "switch" : "connect";
+  const targetMachine = options && typeof options.targetMachine === "string" && options.targetMachine.trim()
+    ? options.targetMachine.trim()
+    : null;
+  const strictTarget = Boolean((options && options.strictTarget) || targetMachine);
   const cids = new Set(sub.connection_ids || []);
   const rawHosts = (sub.machines && sub.machines.length)
     ? sub.machines
     : (sub.machine_id ? [sub.machine_id] : []);
   const realHosts = rawHosts.filter((m) => m && m !== "Hors session active" && m !== "Offline");
   const hosts = new Set(realHosts);
-  const emailLocal = String(sub.account_email || sub.account_label || "")
-    .toLowerCase()
-    .split("@")[0]
-    .split(/[^a-z0-9]+/)
-    .filter((tok) => tok.length >= 4);
-
-  let exactMatches = conns.filter((c) => {
+  const subEmailLow = String(sub.account_email || "").trim().toLowerCase();
+  const isIso = (c) => Boolean(c && (c.managed || String(c.connection_id || "").startsWith("account-")));
+  const isRememberedOffline = sub.logged_in === false && hosts.size === 0;
+  const slotPrefix = `account-${sub.engine}-`;
+  const extractIsoSlot = (c) => {
+    const cid = String((c && c.connection_id) || "");
+    const suffix = `-${(c && c.machine_id) || ""}`;
+    if (!cid.startsWith(slotPrefix) || !cid.endsWith(suffix) || cid.length <= slotPrefix.length + suffix.length) return "";
+    return cid.slice(slotPrefix.length, -suffix.length);
+  };
+  const emailConflicts = (c) => {
+    const cEmail = String((c && c.account_email) || "").trim().toLowerCase();
+    return Boolean(subEmailLow && cEmail && cEmail !== subEmailLow);
+  };
+  const isProvenForSub = (c) => {
+    if (!c || c.engine !== sub.engine || emailConflicts(c)) return false;
+    const cEmail = String(c.account_email || "").trim().toLowerCase();
+    if (subEmailLow && cEmail === subEmailLow) return true;
+    if (isRememberedOffline) return false;
     const cidHit = cids.has(c.connection_id) || (c.covered_connections || []).some((cc) => cids.has(cc));
     if (!cidHit) return false;
     return hosts.size === 0 || hosts.has(c.machine_id);
-  });
-  if (exactMatches.length === 0 && hosts.size === 0 && emailLocal.length > 0) {
-    // Compte hors session (remembered_account) : associer en priorite les emplacements
-    // isoles dont l'identifiant correspond au compte, en privilegiant Linux (/home/)
-    // ou les profils cohabitent en parallele.
-    exactMatches = conns.filter((c) => {
-      if (c.engine !== sub.engine) return false;
-      const cidLow = String(c.connection_id || "").toLowerCase();
-      return emailLocal.some((tok) => cidLow.includes(tok));
-    });
-    if (sub.engine === "antigravity") {
-      const linuxFirst = exactMatches.filter((c) => String(c.registry_path || "").startsWith("/home/"));
-      if (linuxFirst.length > 0) exactMatches = linuxFirst;
+  };
+
+  // Preuve exacte uniquement : jamais de décision par sous-chaîne de l'adresse locale.
+  const provenMatches = conns.filter(isProvenForSub);
+  const provenSlot = provenMatches.map(extractIsoSlot).find(Boolean) || "";
+  const matchesDerivedProvenSlot = (c) => {
+    if (!provenSlot || !c || c.engine !== sub.engine || emailConflicts(c)) return false;
+    const cEmail = String(c.account_email || "").trim().toLowerCase();
+    if (cEmail && cEmail !== subEmailLow) return false;
+    return c.connection_id === `${slotPrefix}${provenSlot}-${c.machine_id}`;
+  };
+
+  let exactMatches = provenMatches.slice();
+  if (strictTarget && targetMachine) {
+    // Mode ciblé (pastille machine ou lien dirigé Bridget Desktop) :
+    // preuve exacte sur cette machine (adresse, lien d'abonnement non contredit ou
+    // identifiant complet dérivé d'un slot prouvé, sans courriel contradictoire).
+    let targetMatches = exactMatches.filter((c) => c.machine_id === targetMachine);
+    if (targetMatches.length === 0 && provenSlot) {
+      targetMatches = conns.filter((c) => c.machine_id === targetMachine && matchesDerivedProvenSlot(c));
+    }
+    if (mode === "switch" && targetMatches.length === 0) {
+      // En mode « Changer de compte » explicite uniquement, proposer les profils de cette machine.
+      targetMatches = conns.filter((c) => c.machine_id === targetMachine && c.engine === sub.engine);
+    }
+    exactMatches = targetMatches;
+  } else if (provenSlot) {
+    const seenIds = new Set(exactMatches.map((c) => `${c.machine_id}:${c.connection_id}`));
+    for (const c of conns) {
+      const key = `${c.machine_id}:${c.connection_id}`;
+      if (!seenIds.has(key) && matchesDerivedProvenSlot(c)) {
+        exactMatches.push(c);
+        seenIds.add(key);
+      }
     }
   }
   const exactIds = new Set(exactMatches.map((c) => `${c.machine_id}:${c.connection_id}`));
-  const otherMatches = conns.filter((c) =>
-    (hosts.size === 0 || hosts.has(c.machine_id))
-    && c.engine === sub.engine
-    && !exactIds.has(`${c.machine_id}:${c.connection_id}`)
-  );
-  // Une ligne par machine : le profil réservé à Bridget s'il existe, sinon le profil principal.
-  const isIso = (c) => c.managed || String(c.connection_id || "").startsWith("account-");
+  const otherMatches = (strictTarget && mode === "connect")
+    ? []
+    : conns.filter((c) =>
+        (targetMachine ? c.machine_id === targetMachine : (hosts.size === 0 || hosts.has(c.machine_id)))
+        && c.engine === sub.engine
+        && !exactIds.has(`${c.machine_id}:${c.connection_id}`)
+      );
   const byMachine = new Map();
-  for (const c of (exactMatches.length ? exactMatches : otherMatches)) { const cur = byMachine.get(c.machine_id); if (!cur || (isIso(c) && !isIso(cur))) byMachine.set(c.machine_id, c); }
+  const candidates = (mode === "connect" || exactMatches.length > 0) ? exactMatches : otherMatches;
+  for (const c of candidates) {
+    const cur = byMachine.get(c.machine_id);
+    if (!cur || (isIso(c) && !isIso(cur))) byMachine.set(c.machine_id, c);
+  }
   const primaryList = [...byMachine.values()];
-  const extraList = [...exactMatches, ...otherMatches].filter((c) => !primaryList.includes(c));
-  const isDone = (c) => c.auth_state === "authenticated" && (!sub.account_email || String(c.account_email || "").toLowerCase() === String(sub.account_email).toLowerCase());
+  const extraList = (strictTarget && mode === "connect")
+    ? []
+    : [...exactMatches, ...otherMatches].filter((c) => !primaryList.includes(c));
   const allList = [...primaryList, ...extraList];
-  const logoutFirst = sub.logged_in !== false;
-  if (allList.length === 0) {
+  const missingHosts = targetMachine
+    ? (primaryList.length === 0 ? [targetMachine] : [])
+    : allKnownHosts.filter((m) => !hosts.has(m) && !byMachine.has(m));
+  const isIsolableEngine = ["antigravity", "claude", "codex"].includes(sub.engine);
+  const addable = isIsolableEngine
+    ? missingHosts.filter((m) => {
+        const engConns = conns.filter((c) => c.machine_id === m && c.engine === sub.engine);
+        return engConns.some((c) =>
+          !c.managed
+          && !String(c.connection_id || "").startsWith("detected-")
+          && c.auth_state !== "machine_unreachable"
+          && c.auth_state !== "binary_missing"
+        );
+      })
+    : [];
+  const unreachable = missingHosts.filter((m) => !addable.includes(m));
+
+  // Choisir un slot isolé non ambigu et sans collision avec un autre compte sur les machines à préparer.
+  const sanitizeSlot = (raw) => String(raw || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 24);
+  const slotOccupiedByOther = (candidateSlot, targetMachines) => {
+    if (!candidateSlot) return true;
+    return targetMachines.some((m) => {
+      const fullId = `${slotPrefix}${candidateSlot}-${m}`;
+      return conns.some((c) => {
+        if (c.machine_id !== m || c.engine !== sub.engine || c.connection_id !== fullId) return false;
+        const cEmail = String(c.account_email || "").trim().toLowerCase();
+        // Occupé si un autre email est observé, ou si le slot ne provient pas d'une preuve exacte de ce compte.
+        if (subEmailLow && cEmail && cEmail === subEmailLow) return false;
+        return true;
+      });
+    });
+  };
+  const chooseIsolatedSlot = (targetMachines) => {
+    const baseEmail = sanitizeSlot(subEmailLow || sub.account_label || "");
+    const candidatesList = [];
+    if (provenSlot) candidatesList.push(provenSlot);
+    if (baseEmail && !candidatesList.includes(baseEmail)) candidatesList.push(baseEmail);
+    for (let i = 2; i <= 9; i += 1) {
+      const base = (baseEmail || "compte").slice(0, 22);
+      candidatesList.push(`${base}${i}`);
+    }
+    return candidatesList.find((cand) => !slotOccupiedByOther(cand, targetMachines)) || "";
+  };
+
+  return {
+    mode,
+    targetMachine,
+    strictTarget,
+    hosts,
+    isIso,
+    primaryList,
+    extraList,
+    allList,
+    addable,
+    unreachable,
+    isIsolableEngine,
+    provenSlot,
+    chooseIsolatedSlot,
+  };
+}
+
+function verifyPreparedConnections(preparedEntries, freshConns, requestedMachines, sub, provenSlot) {
+  const allowedMachines = new Set(requestedMachines || []);
+  const subEmailLow = String((sub && sub.account_email) || "").trim().toLowerCase();
+  const slotPrefix = `account-${(sub && sub.engine) || ""}-`;
+  const verified = [];
+  const rejected = [];
+  for (const prep of (preparedEntries || [])) {
+    if (!prep || !prep.connection_id || !prep.machine_id || !allowedMachines.has(prep.machine_id)) {
+      rejected.push((prep && prep.machine_id) || "machine inconnue");
+      continue;
+    }
+    const conn = (freshConns || []).find((c) =>
+      c.machine_id === prep.machine_id
+      && c.connection_id === prep.connection_id
+      && c.engine === sub.engine
+    );
+    if (!conn) {
+      rejected.push(prep.machine_id);
+      continue;
+    }
+    const cEmail = String(conn.account_email || "").trim().toLowerCase();
+    if (subEmailLow && cEmail && cEmail !== subEmailLow) {
+      rejected.push(`${prep.machine_id} (compte différent : ${conn.account_email})`);
+      continue;
+    }
+    const status = String(prep.status || "").toLowerCase();
+    if (status === "already_exists") {
+      const provenByEmail = Boolean(subEmailLow && cEmail && cEmail === subEmailLow);
+      const provenBySlot = Boolean(
+        provenSlot
+        && !cEmail
+        && conn.connection_id === `${slotPrefix}${provenSlot}-${conn.machine_id}`
+      );
+      if (!provenByEmail && !provenBySlot) {
+        rejected.push(`${prep.machine_id} (profil déjà existant sans preuve)`);
+        continue;
+      }
+    } else if (status !== "prepared") {
+      // Seuls prepared et already_exists attestent la préparation : un reçu incomplet n'ouvre rien.
+      rejected.push(`${prep.machine_id} (préparation non confirmée)`);
+      continue;
+    }
+    verified.push(conn);
+  }
+  return { verified, rejected };
+}
+
+async function handleManageUsageAccount(sub, options = {}) {
+  if (!state.data) {
+    showFeedback("info", "…", "Vérification de l'état des machines, la fenêtre s'ouvre ensuite.");
+    await loadStatus();
+  }
+  const conns = (state.data && state.data.connections) || [];
+  const allKnownHosts = ((state.arbitrageData && state.arbitrageData.machines) || (state.data && state.data.known_machines) || []);
+  const {
+    mode,
+    targetMachine,
+    strictTarget,
+    hosts,
+    isIso,
+    primaryList,
+    extraList,
+    allList,
+    addable,
+    unreachable,
+    isIsolableEngine,
+    provenSlot,
+    chooseIsolatedSlot,
+  } = resolveSubscriptionMachineTargets(sub, conns, allKnownHosts, options);
+  const logoutFirst = mode === "switch";
+  const isDone = (c) => c.auth_state === "authenticated" && (!sub.account_email || String(c.account_email || "").toLowerCase() === String(sub.account_email).toLowerCase());
+  if (allList.length === 0 && addable.length === 0) {
+    if (strictTarget && targetMachine) {
+      const why = isIsolableEngine
+        ? `machine injoignable ou CLI ${sub.engine} absent`
+        : `profil isolé non pris en charge pour ${sub.engine}`;
+      showFeedback("warn", "▲", `Impossible de connecter ${sub.account_label} sur ${targetMachine} : ${why}.`);
+      return;
+    }
     handleOpenPrepareFleetModal(sub.engine || "antigravity");
     return;
   }
-  // Pour Antigravity, interroger le coffre du Trousseau macOS pour proposer
-  // la bascule instantanee sans navigateur sur les Mac qui possedent deja ce compte.
+  // Pour Antigravity en mode « Changer de compte » uniquement, proposer la bascule Trousseau macOS.
+  // En mode « Connecter » (logout_first=false), aucune bascule de trousseau n'est déclenchée.
   let macVaultEntries = [];
-  if (sub.engine === "antigravity") {
+  if (sub.engine === "antigravity" && mode === "switch") {
     try {
       const vData = await apiRequest("/api/accounts/macos-vault");
       const targetEmail = String(sub.account_email || sub.account_label || "").trim().toLowerCase();
       if (vData && Array.isArray(vData.machines)) {
         macVaultEntries = vData.machines
-          .filter((m) => m && m.supported)
+          .filter((m) => m && m.supported && (!targetMachine || m.machine_id === targetMachine))
           .map((m) => {
             const saved = Array.isArray(m.accounts) ? m.accounts.map((a) => String(a).toLowerCase()) : [];
             const active = String(m.active_email || "").toLowerCase();
@@ -2008,8 +2253,6 @@ async function handleManageUsageAccount(sub) {
     }
   }
   const instantVaultTargets = macVaultEntries.filter((m) => m.has_account && !m.is_active);
-  const slotConn = allList.find((c) => String(c.connection_id || "").startsWith(`account-${sub.engine}-`));
-  const slotOf = slotConn ? slotConn.connection_id.slice(9 + sub.engine.length, -(slotConn.machine_id.length + 1)) : "";
   const kindLabel = (c) => (isIso(c) ? "Profil réservé à Bridget" : "Profil principal de la machine");
   const renderPickRow = (c, idx, checked) => {
     const emailTag = c.account_email ? `<span class="pick-conn-email">${esc(c.account_email)}</span>` : "";
@@ -2020,7 +2263,7 @@ async function handleManageUsageAccount(sub) {
       </span>
     </label>`;
   };
-  const primaryHtml = primaryList.map((c, idx) => renderPickRow(c, idx, !isDone(c))).join("");
+  const primaryHtml = primaryList.map((c, idx) => renderPickRow(c, idx, strictTarget ? true : !isDone(c))).join("");
   const extraHtml = extraList.length
     ? `<details class="pick-conn-extra">
         <summary>Avancé : autres profils ${esc(sub.engine)} de ces machines (${extraList.length})</summary>
@@ -2034,27 +2277,28 @@ async function handleManageUsageAccount(sub) {
       </div>`
     : "";
   const verb = logoutFirst ? "Changer" : "Connecter";
-  const offlineNote = hosts.size === 0
-    ? `<p class="row-sub u-mb-8">Ce compte est actuellement hors session. Choisissez l'emplacement où le reconnecter (sur un serveur Linux, les comptes Antigravity cohabitent en parallèle sans réauthentification).</p>`
-    : `<p class="row-sub u-mb-10-0">Seules les machines « à connecter » sont cochées. Bridget les enchaîne dans une seule fenêtre.</p>`;
-  // Machines sans ce compte : cochables ici même (profil isolé préparé puis connecté).
-  const missingHosts = ((state.arbitrageData && state.arbitrageData.machines) || (state.data && state.data.known_machines) || []).filter((m) => !hosts.has(m));
-  const addable = missingHosts.filter((m) => conns.some((c) => c.machine_id === m && c.engine === sub.engine && !c.managed && c.auth_state !== "machine_unreachable"));
-  const unreachable = missingHosts.filter((m) => !addable.includes(m));
-  const addHtml = addable.map((m) => `<label class="pick-conn-row"><input type="checkbox" data-add-machine="${esc(m)}" checked /><span class="pick-conn-main"><span class="pick-conn-top"><strong>${esc(m)}</strong> · <span class="pick-conn-kind">À ajouter</span></span><span class="pick-conn-id">nouveau profil isolé pour ce compte</span></span></label>`).join("");
-  const body = `${offlineNote}${vaultHtml}
-    <div class="u-flex-end-mb8">
-      <button class="btn sm" type="button" id="pickConnToggleAll">Tout décocher</button>
-    </div>
+  const introNote = mode === "connect"
+    ? (targetMachine
+        ? `<p class="row-sub u-mb-10-0">Connecter <strong>${esc(sub.account_label)}</strong> sur <strong>${esc(targetMachine)}</strong> dans votre navigateur local, sans déconnecter ni modifier vos autres comptes.</p>`
+        : `<p class="row-sub u-mb-10-0">Seules les machines manquantes ou déconnectées sont cochées. Cette action les connecte dans votre navigateur local sans toucher aux autres comptes.</p>`)
+    : `<p class="row-sub u-mb-10-0">Remplacer le compte connecté sur les machines sélectionnées (une nouvelle authentification sera demandée).</p>`;
+  const addHtml = addable.map((m) => `<label class="pick-conn-row"><input type="checkbox" data-add-machine="${esc(m)}" checked /><span class="pick-conn-main"><span class="pick-conn-top"><strong>${esc(m)}</strong> · <span class="pick-conn-kind">À connecter (nouveau profil isolé)</span></span><span class="pick-conn-id">Un seul profil isolé sera préparé pour ce compte.</span></span></label>`).join("");
+  const showToggleAll = !strictTarget && (primaryList.length + addable.length) > 1;
+  const body = `${introNote}${vaultHtml}
+    ${showToggleAll ? '<div class="u-flex-end-mb8"><button class="btn sm" type="button" id="pickConnToggleAll">Tout décocher</button></div>' : ""}
     <div class="pick-conn-list">${primaryHtml}${addHtml}</div>
     ${unreachable.length ? `<p class="row-sub u-mt-8">Injoignable(s) pour l'instant : <strong>${unreachable.map(esc).join(", ")}</strong>.</p>` : ""}
     ${extraHtml}`;
-  openModal(`${logoutFirst ? "Changer de compte" : "Connecter"} · ${sub.account_label}`, body, [
+  const modalTitle = logoutFirst
+    ? (targetMachine ? `Changer de compte · ${sub.account_label} (${targetMachine})` : `Changer de compte · ${sub.account_label}`)
+    : (targetMachine ? `Connecter · ${sub.account_label} (${targetMachine})` : `Connecter · ${sub.account_label}`);
+  openModal(modalTitle, body, [
     { label: "Annuler", onClick: closeModal },
     {
-      label: `${verb} (${primaryList.length})`,
+      label: targetMachine ? `${verb} sur ${targetMachine}` : `${verb} (${primaryList.length + addable.length})`,
       primary: true,
       onClick: async () => {
+        const submitBtn = document.querySelector("#modalFoot .btn.primary");
         const picked = [];
         for (const cb of document.querySelectorAll("input[data-pick-conn]:checked")) {
           const item = allList[Number(cb.getAttribute("data-pick-conn"))];
@@ -2062,16 +2306,46 @@ async function handleManageUsageAccount(sub) {
         }
         const adds = [...document.querySelectorAll("input[data-add-machine]:checked")].map((el) => el.getAttribute("data-add-machine"));
         if (adds.length) {
-          const slot = slotOf || String(sub.account_email || sub.account_label || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 24);
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = "Préparation…";
+          }
+          const slot = chooseIsolatedSlot(adds);
+          if (!slot) {
+            showFeedback("err", "✕", `Préparation refusée : aucun nom de profil isolé libre sans collision pour ${sub.account_label}.`);
+            syncControls();
+            return;
+          }
           try {
             const res = await apiRequest("/api/accounts/prepare-fleet", { method: "POST", body: JSON.stringify({ slot, engine: sub.engine, machines: adds }) });
             await loadStatus();
-            const ids = new Set((res.prepared || []).map((x) => x.connection_id));
-            picked.push(...((state.data && state.data.connections) || []).filter((c) => ids.has(c.connection_id)));
-            if (res.errors && res.errors.length) showFeedback("warn", "▲", `Préparation partielle : ${res.errors.join(" ; ")}`);
-          } catch (e) { showFeedback("err", "✕", `Préparation : ${e.message}`); }
+            const { verified, rejected } = verifyPreparedConnections(
+              res.prepared || [],
+              (state.data && state.data.connections) || [],
+              adds,
+              sub,
+              provenSlot,
+            );
+            picked.push(...verified);
+            if (rejected.length) {
+              showFeedback("err", "✕", `Connexion non lancée sur ${rejected.join(", ")} : le profil retourné n'est pas confirmé pour ${sub.account_label}.`);
+            } else if (res.errors && res.errors.length) {
+              showFeedback("warn", "▲", `Préparation partielle : ${res.errors.join(" ; ")}`);
+            }
+            if (strictTarget && verified.length === 0) {
+              syncControls();
+              return;
+            }
+          } catch (e) {
+            showFeedback("err", "✕", `Préparation : ${e.message}`);
+            syncControls();
+            return;
+          }
         }
-        if (!picked.length) return;
+        if (!picked.length) {
+          syncControls();
+          return;
+        }
         closeModal();
         handleBatchLogin(picked, logoutFirst);
       },
@@ -2100,18 +2374,21 @@ async function handleManageUsageAccount(sub) {
     };
   }
   const syncControls = () => {
-    const boxes = Array.from(document.querySelectorAll("input[data-pick-conn]"));
-    const checkedCount = boxes.filter((b) => b.checked).length + document.querySelectorAll("input[data-add-machine]:checked").length;
+    const pickBoxes = Array.from(document.querySelectorAll("input[data-pick-conn]"));
+    const addBoxes = Array.from(document.querySelectorAll("input[data-add-machine]"));
+    const checkedCount = pickBoxes.filter((b) => b.checked).length + addBoxes.filter((b) => b.checked).length;
     const submitBtn = document.querySelector("#modalFoot .btn.primary");
     if (submitBtn) {
       submitBtn.disabled = checkedCount === 0;
-      submitBtn.textContent = checkedCount > 0 ? `${verb} (${checkedCount})` : "Sélectionnez au moins 1 machine";
+      submitBtn.textContent = checkedCount > 0
+        ? (targetMachine && checkedCount === 1 ? `${verb} sur ${targetMachine}` : `${verb} (${checkedCount})`)
+        : "Sélectionnez au moins 1 machine";
     }
     const toggleBtn = document.getElementById("pickConnToggleAll");
     if (toggleBtn) {
-      const primaryBoxes = boxes.slice(0, primaryList.length);
-      const allPrimaryChecked = primaryBoxes.every((b) => b.checked);
-      toggleBtn.textContent = allPrimaryChecked ? "Tout décocher" : "Cocher ce compte";
+      const mainBoxes = [...pickBoxes.slice(0, primaryList.length), ...addBoxes];
+      const allMainChecked = mainBoxes.length > 0 && mainBoxes.every((b) => b.checked);
+      toggleBtn.textContent = allMainChecked ? "Tout décocher" : "Tout cocher";
     }
   };
   for (const cb of document.querySelectorAll("input[data-pick-conn], input[data-add-machine]")) {
@@ -2120,12 +2397,13 @@ async function handleManageUsageAccount(sub) {
   const toggleBtn = document.getElementById("pickConnToggleAll");
   if (toggleBtn) {
     toggleBtn.onclick = () => {
-      const boxes = Array.from(document.querySelectorAll("input[data-pick-conn]"));
-      const primaryBoxes = boxes.slice(0, primaryList.length);
-      const next = !primaryBoxes.every((b) => b.checked);
-      for (const b of primaryBoxes) b.checked = next;
+      const pickBoxes = Array.from(document.querySelectorAll("input[data-pick-conn]"));
+      const addBoxes = Array.from(document.querySelectorAll("input[data-add-machine]"));
+      const mainBoxes = [...pickBoxes.slice(0, primaryList.length), ...addBoxes];
+      const next = !mainBoxes.every((b) => b.checked);
+      for (const b of mainBoxes) b.checked = next;
       if (!next) {
-        for (const b of boxes.slice(primaryList.length)) b.checked = false;
+        for (const b of pickBoxes.slice(primaryList.length)) b.checked = false;
       }
       syncControls();
     };
@@ -2963,6 +3241,7 @@ async function loadUsage(forceRefresh = false, silent = false, subscriptionId = 
     if (!silent && btn) btn.disabled = false;
     updateTopbarMetricsAndBadges();
     if (state.activeView === "energy") render();
+    maybeApplyDirectedAccountAction();
   }
 }
 
@@ -3748,6 +4027,7 @@ async function loadStatus() {
     state.data = await apiRequest("/api/status");
     render();
     loadArbitrage(true);
+    maybeApplyDirectedAccountAction();
   } catch (e) {
     showFeedback("err", "✕", `Refusé : ${e.message}`);
   } finally {
@@ -4052,6 +4332,13 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("visibilitychange", () => {
   syncActivityAutoRefresh();
   if (!document.hidden && state.activeView === "activity") loadActivity(true);
+});
+window.addEventListener("hashchange", () => {
+  const parsed = parseDirectedAccountHash(window.location.hash);
+  if (parsed) {
+    pendingDirectedAccount = parsed;
+    maybeApplyDirectedAccountAction();
+  }
 });
 
 window.addEventListener("message", (event) => {

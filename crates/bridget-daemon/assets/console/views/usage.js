@@ -107,7 +107,8 @@ function renderPacingGauge(label, w, now, idleText, lang) {
   </div>`;
 }
 
-function vendorSubs(subs, engine) {
+/** Abonnements réellement affichés pour un fournisseur (sans doublon déconnecté). */
+export function vendorSubs(subs, engine) {
   const all = subs.filter((s) => s.engine === engine);
   const active = all.filter((s) =>
     ["live_probe", "observed", "connected_no_quota", "stale_reset", "inactive_cached"].includes(s.source_state)
@@ -1327,15 +1328,97 @@ export function renderUsageView(ctx) {
                   libelleOverride: lang === "en" ? "Standby" : "En réserve",
                   faits: { motif: "Compte connecté en réserve disponible pour l'arbitrage." },
                 })));
-    const hosts = (s.machines && s.machines.length) ? s.machines : (s.machine_id ? [s.machine_id] : []);
-    const subConns = ((statusData && statusData.connections) || []).filter((c) => (s.connection_ids || []).some((id) => id === c.connection_id || (c.covered_connections || []).includes(id)));
-    const okHosts = hosts.filter((m) => { const c = subConns.find((x) => x.machine_id === m); return !c || c.auth_state === "authenticated"; });
-    const hostSummary = hosts.length
-      ? `${okHosts.length}/${hosts.length} ${hosts.length > 1 ? "machines" : "machine"} (${hosts.join(", ")})`
-      : (lang === "en" ? "No machine connected" : "Aucune machine");
-    const chips = hosts.length
-      ? `<button type="button" class="u-mjump" data-jump-matrix="1" title="${esc(hostSummary)}">${hosts.length} ${hosts.length > 1 ? "machines" : "machine"} · ${lang === "en" ? "see matrix ↓" : "voir la matrice ↓"}</button>`
-      : `<span class="u-muted">${esc(hostSummary)}</span>`;
+    const hosts = (s.machines && s.machines.length)
+      ? s.machines.filter((m) => m && m !== "Hors session active" && m !== "Offline")
+      : (s.machine_id && s.machine_id !== "Hors session active" && s.machine_id !== "Offline" ? [s.machine_id] : []);
+    const allStatusConns = (statusData && statusData.connections) || [];
+    const subEmailLow = String(s.account_email || "").trim().toLowerCase();
+    const isRememberedOffline = s.logged_in === false && hosts.length === 0;
+    const slotPrefix = `account-${s.engine}-`;
+    const extractIsoSlot = (c) => {
+      const cid = String((c && c.connection_id) || "");
+      const suffix = `-${(c && c.machine_id) || ""}`;
+      if (!cid.startsWith(slotPrefix) || !cid.endsWith(suffix) || cid.length <= slotPrefix.length + suffix.length) return "";
+      return cid.slice(slotPrefix.length, -suffix.length);
+    };
+    const emailConflicts = (c) => {
+      const cEmailLow = String((c && c.account_email) || "").trim().toLowerCase();
+      return Boolean(subEmailLow && cEmailLow && cEmailLow !== subEmailLow);
+    };
+    const isProvenConn = (c) => {
+      if (!c || c.engine !== s.engine || emailConflicts(c)) return false;
+      const cEmailLow = String(c.account_email || "").trim().toLowerCase();
+      if (subEmailLow && cEmailLow === subEmailLow) return true;
+      if (isRememberedOffline) return false;
+      const cidHit = (s.connection_ids || []).some((id) => id === c.connection_id || (c.covered_connections || []).includes(id));
+      if (!cidHit) return false;
+      return hosts.length === 0 || hosts.includes(c.machine_id);
+    };
+    const provenConns = allStatusConns.filter(isProvenConn);
+    const provenSlot = provenConns.map(extractIsoSlot).find(Boolean) || "";
+    const subConns = allStatusConns.filter((c) => {
+      if (isProvenConn(c)) return true;
+      if (!provenSlot || !c || c.engine !== s.engine || emailConflicts(c)) return false;
+      const cEmailLow = String(c.account_email || "").trim().toLowerCase();
+      if (cEmailLow) return false;
+      return c.connection_id === `${slotPrefix}${provenSlot}-${c.machine_id}`;
+    });
+    const okHosts = hosts.filter((m) => {
+      const mConns = subConns.filter((x) => x.machine_id === m);
+      if (mConns.length > 0) return mConns.some((x) => x.auth_state === "authenticated");
+      return s.logged_in !== false;
+    });
+    const okHostSet = new Set(okHosts);
+    const allDataMachines = (data && data.machines) || [];
+    const fleetMachineIds = [
+      ...new Set([
+        ...((arbitrageData && arbitrageData.machines) || []),
+        ...((statusData && (statusData.known_machines || statusData.machines)) || []),
+        ...allDataMachines.map((m) => m.machine_id),
+        ...hosts,
+      ].filter((m) => m && m !== "Hors session active" && m !== "Offline")),
+    ];
+    const isIsolableEngine = ["antigravity", "claude", "codex"].includes(s.engine);
+    const statusReady = allStatusConns.length > 0;
+    let missingCount = 0;
+    const machinePills = fleetMachineIds.map((m) => {
+      if (okHostSet.has(m)) {
+        const title = lang === "en" ? `Connected on ${m}` : `Connecté sur ${m}`;
+        return `<span class="u-mchip is-ok" title="${esc(title)}">✓ ${esc(m)}</span>`;
+      }
+      // État des machines pas encore reçu : ne rien proposer sans preuve.
+      if (!statusReady) return "";
+      const engConnsOnM = allStatusConns.filter((c) => c.machine_id === m && c.engine === s.engine);
+      if (engConnsOnM.length > 0 && engConnsOnM.every((c) => c.auth_state === "machine_unreachable")) {
+        const title = lang === "en" ? `${m} is offline` : `${m} est hors ligne`;
+        return `<span class="u-mchip is-off" title="${esc(title)}">${esc(m)}</span>`;
+      }
+      if (engConnsOnM.length > 0 && engConnsOnM.every((c) => c.auth_state === "binary_missing")) {
+        return "";
+      }
+      const hasDisconnectedProfile = hosts.includes(m) || subConns.some((c) => c.machine_id === m);
+      if (!hasDisconnectedProfile) {
+        if (!isIsolableEngine) return "";
+        const canPrepare = engConnsOnM.some((c) =>
+          !c.managed
+          && !String(c.connection_id || "").startsWith("detected-")
+          && c.auth_state !== "machine_unreachable"
+          && c.auth_state !== "binary_missing"
+        );
+        if (!canPrepare) return "";
+      }
+      missingCount += 1;
+      const cls = hasDisconnectedProfile ? "is-warn" : "is-add";
+      const lbl = hasDisconnectedProfile ? `↻ ${m}` : `+ ${m}`;
+      const title = hasDisconnectedProfile
+        ? (lang === "en" ? `Reconnect ${s.account_label} on ${m}` : `Reconnecter ${s.account_label} sur ${m}`)
+        : (lang === "en" ? `Connect ${s.account_label} on ${m}` : `Connecter ${s.account_label} sur ${m}`);
+      return `<button type="button" class="u-mchip ${cls}" data-connect-sub="${esc(s.id)}" data-connect-machine="${esc(m)}" title="${esc(title)}" aria-label="${esc(title)}">${esc(lbl)}</button>`;
+    }).filter(Boolean).join("");
+    const pendingPill = statusReady ? "" : `<span class="u-rsub">${lang === "en" ? "Checking other machines…" : "Vérification des autres machines…"}</span>`;
+    const chips = machinePills || pendingPill
+      ? `<div class="u-mchips" aria-label="${lang === "en" ? "Machines for this account" : "Machines de ce compte"}">${machinePills}${pendingPill}</div>`
+      : `<span class="u-muted">${esc(lang === "en" ? "No machine" : "Aucune machine")}</span>`;
 
     let gauges = `<div class="u-muted">${esc(s.source_label || "-")}</div>`;
     const wins = s.windows || [];
@@ -1366,13 +1449,20 @@ export function renderUsageView(ctx) {
     const pinBtn = engineMode === "manual" && s.logged_in !== false
       ? `<button class="u-btn" type="button" data-pin-eng="${esc(s.engine)}" data-pin-key="${esc(s.account_email || s.account_id || s.id)}">${lang === "en" ? "Use" : "Choisir"}</button>`
       : "";
-    const manageTitle = s.logged_in === false
-      ? (lang === "en" ? "Sign in on one or more machines" : "Connecter sur une ou plusieurs machines")
-      : (lang === "en" ? "Switch OAuth account on one or all machines" : "Changer le compte connecté sur une ou plusieurs machines d'un coup");
+    const needsConnect = s.logged_in === false || missingCount > 0;
+    const manageTitle = needsConnect
+      ? (lang === "en" ? "Connect this account on missing machines" : "Connecter ce compte sur une ou plusieurs machines sans toucher aux autres")
+      : (lang === "en" ? "Manage machines connected to this account" : "Voir ou compléter les machines de ce compte");
+    const manageLabel = needsConnect
+      ? (lang === "en" ? "Connect…" : "Connecter…")
+      : (lang === "en" ? "Machines…" : "Machines…");
     const cancelBtn = ya && ya.subscription_cancelled
       ? ""
       : `<button class="u-mjump" type="button" title="${lang === "en" ? "Open the provider's subscription page, then record the cancellation" : "Ouvrir la page d'abonnement du fournisseur, puis noter la résiliation"}" data-usage-cancel-eng="${esc(s.engine)}" data-usage-cancel-key="${esc(s.account_email || s.account_id || s.id)}">${lang === "en" ? "Cancel…" : "Résilier…"}</button>`;
-    const manageBtn = `<button class="u-btn${s.logged_in === false ? " warn-b" : ""}" type="button" title="${esc(manageTitle)}" data-manage-sub="${esc(s.id)}">${s.logged_in === false ? (lang === "en" ? "Sign in" : "Connecter") : (lang === "en" ? "Switch" : "Changer")}</button>`;
+    const switchAccountBtn = s.logged_in !== false
+      ? `<button class="u-mjump" type="button" title="${lang === "en" ? "Replace the email signed in on an existing machine" : "Remplacer l'adresse connectée sur une machine existante"}" data-manage-sub="${esc(s.id)}" data-manage-mode="switch">${lang === "en" ? "Switch account…" : "Changer de compte…"}</button>`
+      : "";
+    const manageBtn = `<button class="u-btn${s.logged_in === false ? " warn-b" : ""}" type="button" title="${esc(manageTitle)}" data-manage-sub="${esc(s.id)}" data-manage-mode="connect">${esc(manageLabel)}</button>`;
 
     const subTrajs = trajsBySub.get(s.id) || [];
     const sparkHtml = subTrajs.length
@@ -1397,7 +1487,7 @@ export function renderUsageView(ctx) {
       <div class="u-who">
         <div class="u-flex-row-wrap-5"><span class="u-email">${esc(s.account_label)}</span>${badge}${renderPlanBtn(s)}</div>
         ${chips}
-        ${renderRenewal(s)}${cancelBtn}
+        <div class="u-who-links">${renderRenewal(s)}${cancelBtn}${switchAccountBtn}</div>
       </div>
       ${gauges}
       ${sparkHtml}
@@ -1651,9 +1741,21 @@ export function renderUsageView(ctx) {
   const addAccBtn = document.getElementById("energyAddAccountBtn");
   if (addAccBtn && onPrepareFleet) addAccBtn.onclick = () => onPrepareFleet(activeFilter !== "all" && activeFilter !== "other" ? activeFilter : "antigravity");
   for (const rb of root.querySelectorAll("[data-refresh-sub]")) rb.onclick = () => onRefresh(true, rb.getAttribute("data-refresh-sub"));
-  for (const mb of root.querySelectorAll("[data-manage-sub]")) mb.onclick = () => { const s = subById.get(mb.getAttribute("data-manage-sub")); if (s && onManageAccount) onManageAccount(s); };
-  for (const jb of root.querySelectorAll("[data-jump-matrix]")) {
-    jb.onclick = () => { const el = document.getElementById("usageMachineMatrix"); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); };
+  for (const cb of root.querySelectorAll("[data-connect-sub][data-connect-machine]")) {
+    cb.onclick = () => {
+      const s = subById.get(cb.getAttribute("data-connect-sub"));
+      const mid = cb.getAttribute("data-connect-machine");
+      if (s && mid && onManageAccount) {
+        onManageAccount(s, { mode: "connect", targetMachine: mid, strictTarget: true });
+      }
+    };
+  }
+  for (const mb of root.querySelectorAll("[data-manage-sub]")) {
+    mb.onclick = () => {
+      const s = subById.get(mb.getAttribute("data-manage-sub"));
+      const mode = mb.getAttribute("data-manage-mode") === "switch" ? "switch" : "connect";
+      if (s && onManageAccount) onManageAccount(s, { mode });
+    };
   }
   const byMachine = new Map(machines.map((m) => [m.machine_id, m]));
   for (const td of root.querySelectorAll("[data-mcell-machine]")) {

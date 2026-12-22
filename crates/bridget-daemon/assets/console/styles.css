@@ -424,6 +424,15 @@ code, .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, mon
 .u-chip { font-family: "SF Mono", ui-monospace, monospace; font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--pill-bg); border: 1px solid var(--border); color: var(--muted); }
 .u-chip.active { color: var(--accent); border-color: var(--accent-border); background: var(--surface); font-weight: 600; }
 .u-chip-ok { color: var(--ok); border-color: var(--ok-border); } .u-chip-err { color: var(--err); border-color: var(--err-border); }
+.u-mchips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 2px; }
+.u-mchip { display: inline-flex; align-items: center; gap: 3px; font-family: "SF Mono", ui-monospace, monospace; font-size: 10.5px; line-height: 1.35; padding: 2px 7px; border-radius: var(--gk-radius, 4px); border: 1px solid var(--border); background: var(--pill-bg); color: var(--muted); max-height: 24px; white-space: nowrap; }
+.u-mchip.is-ok { border-color: var(--ok-border); background: var(--ok-soft); color: var(--text); }
+.u-mchip.is-add { border-style: dashed; border-color: var(--border-strong); background: transparent; color: var(--muted); cursor: pointer; font-weight: 550; }
+.u-mchip.is-add:hover { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+.u-mchip.is-warn { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); cursor: pointer; font-weight: 550; }
+.u-mchip.is-warn:hover { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+.u-mchip.is-off { opacity: 0.55; }
+.u-who-links { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .pick-conn-list { display: flex; flex-direction: column; gap: 8px; }
 .pick-conn-row { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); cursor: pointer; }
 .pick-conn-row:hover { border-color: var(--accent-border); }

@@ -773,8 +773,8 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
     assert!(
-        ui_lines <= 11_900,
-        "budget UI dépassé : {ui_lines} lignes (max 11900 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons, Spec 326 Paramètres rail, Spec 327 grammaire-kit + CSP stricte, refonte Énergie & Routage, cockpit Efficacité et incident-kit 1.5.0 : pastille, boîte Mes incidents, échéance et résiliation des abonnements)"
+        ui_lines <= 12_300,
+        "budget UI dépassé : {ui_lines} lignes (max 12300 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons, Spec 326 Paramètres rail, Spec 327 grammaire-kit + CSP stricte, refonte Énergie & Routage, cockpit Efficacité et incident-kit 1.5.0 : pastille, boîte Mes incidents, échéance et résiliation des abonnements, connexion d'un compte par machine et lien dirigé du bureau)"
     );
 }
 
@@ -2805,4 +2805,44 @@ fn lot3_sso_guard_enforces_optional_proxy_secret_and_allowlist() {
         HeaderValue::from_static("sub-intrus"),
     );
     assert!(!is_sso_authenticated(&headers, &guarded));
+}
+
+#[test]
+fn console_limits_machine_connect_pills_and_directed_fragment_contract() {
+    let app_js = include_str!("../assets/console/app.js");
+    let usage_js = include_str!("../assets/console/views/usage.js");
+    let styles_css = include_str!("../assets/console/styles.css");
+
+    // 1. Contrat de lien dirigé par fragment pour Bridget Desktop.
+    assert!(app_js.contains("function parseDirectedAccountHash(rawHash)"));
+    assert!(app_js.contains("params.get(\"compte\")"));
+    assert!(app_js.contains("params.get(\"moteur\")"));
+    assert!(app_js.contains("params.get(\"machine\")"));
+    assert!(app_js.contains("params.get(\"action\")"));
+    assert!(app_js.contains("action !== \"connecter\" && action !== \"changer\""));
+    assert!(app_js.contains("function consumeDirectedAccountHash()"));
+    assert!(app_js.contains("window.history.replaceState(window.history.state"));
+    assert!(app_js.contains("async function maybeApplyDirectedAccountAction()"));
+    assert!(app_js.contains("const logoutFirst = mode === \"switch\";"));
+    assert!(app_js.contains("sub.engine === \"antigravity\" && mode === \"switch\""));
+    assert!(app_js.contains("isRememberedOffline"));
+    assert!(app_js.contains("emailConflicts"));
+    assert!(app_js.contains("function verifyPreparedConnections("));
+    assert!(app_js.contains("status === \"already_exists\""));
+    assert!(!app_js.contains("l'ancien compte reste intact"));
+
+    // 2. Pastilles machines et bouton Connecter (jamais Changer par défaut quand une machine manque).
+    assert!(usage_js.contains("const allDataMachines = (data && data.machines) || [];"));
+    assert!(usage_js.contains("data-connect-sub="));
+    assert!(usage_js.contains("data-connect-machine="));
+    assert!(usage_js.contains("data-manage-mode=\"connect\""));
+    assert!(usage_js.contains("data-manage-mode=\"switch\""));
+    assert!(usage_js.contains("Changer de compte…"));
+    assert!(usage_js.contains("Connecter…"));
+
+    // 3. Classes CSS CSP-compatibles pour les pastilles machines.
+    assert!(styles_css.contains(".u-mchips"));
+    assert!(styles_css.contains(".u-mchip.is-ok"));
+    assert!(styles_css.contains(".u-mchip.is-add"));
+    assert!(styles_css.contains(".u-mchip.is-warn"));
 }
