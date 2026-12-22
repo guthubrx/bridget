@@ -129,6 +129,25 @@ pub(crate) struct WakeSchedule {
     pub probe_suppressed_count: u64,
 }
 
+/// Préfixe de `last_path_digest` pendant une sonde en erreur :
+/// `ERR:<empreinte de l'erreur>:<dernière empreinte valide>`. La structure refuse
+/// les champs inconnus ; ce format reste lisible par une version précédente.
+const PATH_ERROR_PREFIX: &str = "ERR:";
+
+/// Sépare la dernière empreinte valide des chemins et l'éventuelle erreur en cours.
+fn split_path_digest(stored: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let Some(stored) = stored else {
+        return (None, None);
+    };
+    match stored
+        .strip_prefix(PATH_ERROR_PREFIX)
+        .and_then(|rest| rest.split_once(':'))
+    {
+        Some((error, valid)) => (Some(valid).filter(|v| !v.is_empty()), Some(error)),
+        None => (Some(stored), None),
+    }
+}
+
 /// Indique si le réveil de secours (double détente) est arrivé à échéance.
 pub(crate) fn fallback_wake_due(
     fallback_after_secs: Option<u64>,
@@ -395,6 +414,8 @@ pub(crate) fn evaluate_wake_watch(
         ));
     }
 
+    let (last_valid_paths, last_path_error) =
+        split_path_digest(schedule.last_path_digest.as_deref());
     let (path_digest, path_error, path_changed) = match paths {
         None => (None, None, false),
         Some(Ok(entries)) => {
@@ -424,18 +445,21 @@ pub(crate) fn evaluate_wake_watch(
                 ));
             }
             let pd = sha256_hex(&pcanon);
-            let changed = schedule
-                .last_path_digest
-                .as_deref()
-                .is_some_and(|prev| prev != pd);
+            // Une erreur entre-temps ne remplace pas la référence : comparer au
+            // dernier état réellement lu.
+            let changed = last_valid_paths.is_some_and(|prev| prev != pd);
             if changed {
                 latest_activity = latest_activity.max(now);
             }
             (Some(pd), None, changed)
         }
         Some(Err(err)) => {
-            let pd = sha256_hex(&format!("ERR:{err}"));
-            let changed = schedule.last_path_digest.as_deref() != Some(pd.as_str());
+            let error_digest = sha256_hex(&format!("ERR:{err}"));
+            let changed = last_path_error != Some(error_digest.as_str());
+            let pd = format!(
+                "{PATH_ERROR_PREFIX}{error_digest}:{}",
+                last_valid_paths.unwrap_or("")
+            );
             summary_lines.push(format!(
                 "- sonde fichiers ({}) indisponible : {err}",
                 path_host.unwrap_or("local")
@@ -444,9 +468,10 @@ pub(crate) fn evaluate_wake_watch(
         }
     };
 
+    // Seul l'état valide des chemins compte : une sonde en erreur n'est pas une activité.
     let full_digest = sha256_hex(&format!(
         "{mission_canon}|{}",
-        path_digest.as_deref().unwrap_or("")
+        split_path_digest(path_digest.as_deref()).0.unwrap_or("")
     ));
     let state_changed = schedule
         .last_probe_digest
@@ -458,7 +483,7 @@ pub(crate) fn evaluate_wake_watch(
     let missions_changed = schedule.last_probe_digest.as_deref().is_some_and(|prev| {
         prev != sha256_hex(&format!(
             "{mission_canon}|{}",
-            schedule.last_path_digest.as_deref().unwrap_or("")
+            last_valid_paths.unwrap_or("")
         ))
     });
     if state_changed {

@@ -824,3 +824,131 @@ fn watch_agent_en_plein_tour_n_est_pas_inactif() {
         "{decision:?}"
     );
 }
+
+/// Veille 6882aa8d (22/12/2026) : une coupure du poste ne doit pas passer pour
+/// une modification du fichier, ni masquer une modification réelle.
+#[test]
+fn watch_path_error_keeps_last_valid_state() {
+    let watch = WakeWatchSpec {
+        paths: vec!["/depot/a.py".into()],
+        wake_on_path_change: true,
+        stale_after_secs: Some(600),
+        ..Default::default()
+    };
+    let file = |exists: bool, bytes: u64, mtime: i64| {
+        Ok(vec![WatchedPathStat {
+            path: "/depot/a.py".into(),
+            exists,
+            is_dir: false,
+            entry_count: usize::from(exists) as _,
+            total_bytes: bytes,
+            max_mtime_secs: mtime,
+        }])
+    };
+    let down = || Err("origin_worker_unavailable".to_string());
+    // Rejoue une suite de relevés et rend le motif de réveil de chacun.
+    let play = |steps: &[Result<Vec<WatchedPathStat>, String>]| -> Vec<Option<String>> {
+        let mut schedule = WakeSchedule {
+            schedule_id: uuid::Uuid::new_v4().to_string(),
+            owner: "owner".into(),
+            owner_project: None,
+            owner_native: None,
+            target: WakeTarget::SelfTarget {},
+            cadence: WakeCadence::Interval { seconds: 60 },
+            label: "fichier".into(),
+            anchor_at: 1_000,
+            next_at: 1_060,
+            timezone: "UTC:0".into(),
+            next_calendar_date: None,
+            previous_calendar_date: None,
+            occurrence: None,
+            cancelled_at: None,
+            probe: None,
+            watch: Some(watch.clone()),
+            last_probe_digest: None,
+            last_probe_exit: None,
+            last_probe_at: None,
+            last_wake_at: None,
+            last_activity_at: Some(1_000),
+            last_path_digest: None,
+            probe_suppressed_count: 0,
+        };
+        let mut now = 1_000;
+        steps
+            .iter()
+            .map(|paths| {
+                now += 60;
+                let (reason, digest, path_digest, activity_at) = match evaluate_wake_watch(
+                    &schedule,
+                    &watch,
+                    &[],
+                    &[],
+                    Some(paths),
+                    Some("poste"),
+                    now,
+                ) {
+                    WatchDecision::Wake {
+                        trigger_reason,
+                        digest,
+                        path_digest,
+                        activity_at,
+                        ..
+                    } => {
+                        schedule.last_wake_at = Some(now);
+                        (Some(trigger_reason), digest, path_digest, activity_at)
+                    }
+                    WatchDecision::Suppress {
+                        digest,
+                        path_digest,
+                        activity_at,
+                    } => (None, digest, path_digest, activity_at),
+                    other => panic!("décision inattendue : {other:?}"),
+                };
+                schedule.last_probe_digest = Some(digest);
+                schedule.last_path_digest = path_digest;
+                schedule.last_activity_at = Some(activity_at);
+                schedule.last_probe_at = Some(now);
+                // L'état enregistré reste relisible par la structure fermée.
+                let stored = serde_json::to_string(&schedule).unwrap();
+                schedule = serde_json::from_str(&stored).unwrap();
+                reason
+            })
+            .collect()
+    };
+    let changed = |r: &Option<String>| r.as_deref().is_some_and(|r| r.contains("modification"));
+    let unavailable = |r: &Option<String>| r.as_deref().is_some_and(|r| r.contains("indisponible"));
+
+    // Stable, erreur, erreur, stable, suppression : un réveil par événement réel.
+    let r = play(&[
+        file(true, 4026, 900),
+        down(),
+        down(),
+        file(true, 4026, 900),
+        file(true, 4026, 900),
+        file(false, 0, 0),
+    ]);
+    assert_eq!(r[0], None);
+    assert!(unavailable(&r[1]), "{r:?}");
+    assert_eq!((&r[2], &r[3], &r[4]), (&None, &None, &None), "{r:?}");
+    assert!(changed(&r[5]), "{r:?}");
+
+    // Modifié ou supprimé pendant la coupure : vu au retour.
+    for after in [file(true, 5000, 1_100), file(false, 0, 0)] {
+        let r = play(&[file(true, 4026, 900), down(), after]);
+        assert!(changed(&r[2]), "{r:?}");
+    }
+
+    // Erreur dès le premier relevé : le premier état lu sert de référence.
+    let r = play(&[down(), file(true, 4026, 900), file(true, 4027, 1_150)]);
+    assert!(unavailable(&r[0]) && changed(&r[2]), "{r:?}");
+    assert_eq!(r[1], None);
+
+    // Une coupure n'est pas une activité : elle ne repousse pas l'alerte d'inactivité.
+    let mut steps = vec![file(true, 4026, 900), down()];
+    steps.extend((0..10).map(|_| file(true, 4026, 900)));
+    let r = play(&steps);
+    assert!(
+        r[2..].iter().flatten().any(|r| r.contains("inactivité")),
+        "{r:?}"
+    );
+}
