@@ -93,6 +93,12 @@ try{
     else if(res.status()>=400&&!res.url().includes('favicon')&&!(res.request().postDataJSON()?.name==='changes'&&!owner.station.service.store.db.isOpen))
       failures.push(res.status()+' '+res.url()+' '+res.request().postDataJSON()?.name)
   })
+  const fragment='#compte=studio%40example.test&moteur=codex&machine=berges&action=connecter'
+  const limits='?view=energy&tab=limits'
+  await page.goto(origin+'/bureau/'+limits+fragment)
+  await page.waitForURL(origin+'/outils'+limits+fragment)
+  await page.locator('#mainPane').waitFor()
+  assert.equal(await page.locator('input[name=code]').count(),0)
   await page.goto(origin+'/bureau/?view=energy&tab=cost&window=30')
   assert.equal(await page.locator('a[href^="/outils"]').getAttribute('href'),'/outils?view=energy&tab=cost&window=30')
   assert.equal(await page.locator('#appShell').count(),0)

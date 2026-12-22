@@ -1,7 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 import { favorite,toolPath,returnPath,accountLoginUrl } from '../renderer/routes.mjs'
 import { transform } from '../scripts/portal.mjs'
+
+test('le retour d’identification préserve la connexion ciblée vers la console',()=>{
+  const source=readFileSync(new URL('../renderer/portal-entry.js',import.meta.url),'utf8')
+  const origin='https://gestion.example.test'
+  const url=new URL(accountLoginUrl(origin,{engine:'codex',email:'studio+dev@example.test',machine:'berges',action:'connecter'}))
+  const returned=new URL('/bureau/?view=energy&tab=limits'+url.hash,origin)
+  function follow(hash,path=returned.pathname){
+    let dest
+    runInNewContext(source,{URLSearchParams,location:{pathname:path,search:returned.search,hash,replace:value=>{dest=value}}})
+    return dest
+  }
+  assert.equal(follow(returned.hash),url.pathname+url.search+url.hash)
+  assert.equal(follow(returned.hash+'&machine=cartae'),undefined)
+  assert.equal(follow(returned.hash.replace('action=connecter','action=logout')),undefined)
+  assert.equal(follow(returned.hash,'/outils'),undefined)
+  assert.equal(follow('#bt=jeton-fictif'),'/outils'+returned.search+'#bt=jeton-fictif')
+})
 
 test('la connexion ouvre la console pour un seul compte et une seule machine',()=>{
   const origin='https://gestion.example.test'
