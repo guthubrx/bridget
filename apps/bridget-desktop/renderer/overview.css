@@ -188,6 +188,15 @@ html[data-mode=dark] .ovQuotaWindows{--quota-default-ink:#a6c8ff;--quota-default
 .ovQuotaName{overflow-wrap:anywhere;user-select:text}
 .ovQuotaPriority{margin:5px 0}
 .ovQuotaMissing{margin:8px 0}
+.ovAccountConnection{grid-column:1/-1}
+.ovAccountConnection:empty{display:none}
+.ovAccountStations{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:6px;list-style:none;padding:0;margin:0}
+.ovAccountStations li{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:7px 9px;border:var(--line);border-radius:8px;font-size:12px;min-width:0;overflow-wrap:anywhere}
+.ovAccountOnline{display:inline-flex;align-items:center;gap:5px;color:var(--good);font-size:11px}
+.ovAccountOnline::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+.ovAccountChange{margin-top:7px;font-size:12px;color:var(--muted)}
+.ovAccountChange summary{width:fit-content;cursor:pointer}
+.ovAccountChange .ovFlex{gap:5px;margin-top:5px}
 .ovIdentity{display:flex;gap:11px;align-items:flex-start;overflow-wrap:anywhere}
 .ovIdentity .ovQuiet,.ovIdentity .sharedQuota{margin-top:5px}
 .ovIdentity strong{font-size:13px;font-weight:595}

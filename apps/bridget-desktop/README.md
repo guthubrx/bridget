@@ -21,6 +21,8 @@ Les périodes de 24 heures, 7, 30 ou 90 jours sont glissantes. La courbe découp
 
 Les relevés sont réutilisés pendant 45 secondes au plus dans la vue. La flèche de mise à jour redemande une lecture. Si les conversations sont inaccessibles, les chiffres disponibles restent consultables sans lien incertain. Quand la mesure échoue, l'écran explique comment reprendre. Sans poste de mesure configuré, le bureau et la saisie restent utilisables.
 
+Dans **Consommation > Limites > Tout le parc**, chaque abonnement indique ses connexions par machine. **Connecter** ouvre la console de gestion dans le navigateur sur le compte et la machine choisis. Le compte déjà utilisé ailleurs reste disponible. **Changer de compte** ouvre un parcours distinct sur une connexion existante. Le navigateur doit être identifié sur le site de gestion de Bridget.
+
 ## Choisir une exécution
 
 Le bouton en bas à droite de la saisie ou ⌘⇧M ouvre le sélecteur. Laisser l’abonnement automatique pour que Bridget choisisse à l’admission. Le bureau affiche les fenêtres de quota connues et la date du relevé. Un quota inclus à zéro peut coexister avec des crédits. Le bureau n’accorde aucune dépense supplémentaire.

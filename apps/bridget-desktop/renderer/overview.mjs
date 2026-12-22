@@ -72,7 +72,7 @@ export function clearReports(){
   generation++
   loading.clear()
   periods.clear()
-  s.report=s.fleet=s.quotas=null
+  s.report=s.fleet=s.quotas=s.quotaConnections=null
 }
 
 export function invalidateThreadReports(id){
@@ -81,8 +81,8 @@ export function invalidateThreadReports(id){
 
 // Les quatre périodes restent en mémoire dans la fenêtre du poste courant.
 // Une demande concurrente pour la même période partage la même réponse.
-async function readReport({days=s.period,fleet=false,limits=false,refresh=false}={}){
-  const name=fleet?'fleet':limits?'quotas':'report'
+async function readReport({days=s.period,fleet=false,limits=false,connections=false,refresh=false}={}){
+  const name=connections?'quotaConnections':fleet?'fleet':limits?'quotas':'report'
   const previous=fleet||limits?s[name]:periods.get(days)
   const deadline=fleet||limits?45000:revisitDelay
   if(!refresh&&previous?.loaded&&Date.now()-previous.loaded<deadline){
@@ -92,7 +92,7 @@ async function readReport({days=s.period,fleet=false,limits=false,refresh=false}
   const epoch=generation
   const key=fleet||limits?name:days
   if(!loading.has(key)){
-    const request=api.overview({days,fleet,refresh,...(limits?{limits:true}:{})}).then(data=>{
+    const request=api.overview({days,fleet,refresh,...(limits?{limits:true}:{}),...(connections?{connections:true}:{})}).then(data=>{
       if(!data||!Number.isFinite(data.now)||limits&&!Array.isArray(data.accounts)||!fleet&&!limits&&(!Array.isArray(data.missions)||!Array.isArray(data.samples)))
         throw Error('Mettez à jour le service de mesures de Bridget pour consulter cette vue.')
       const result=fleet||limits?data:indexReport(data)

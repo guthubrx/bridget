@@ -18,9 +18,10 @@ const unknown='indisponible'
 const seconds=()=>Math.floor(Date.now()/1000)
 
 export function checkOverview(q){
-  requireThat(q&&Object.keys(q).every(k=>['days','refresh','fleet','limits'].includes(k))&&periods.includes(q.days)&&
+  requireThat(q&&Object.keys(q).every(k=>['days','refresh','fleet','limits','connections'].includes(k))&&periods.includes(q.days)&&
     (q.refresh===undefined||typeof q.refresh==='boolean')&&(q.fleet===undefined||typeof q.fleet==='boolean')&&
-    (q.limits===undefined||typeof q.limits==='boolean')&&!(q.limits&&q.fleet),
+    (q.limits===undefined||typeof q.limits==='boolean')&&!(q.limits&&q.fleet)&&
+    (q.connections===undefined||q.connections===true&&q.limits===true),
   'Choisissez une période de 24 heures, 7, 30 ou 90 jours.')
 }
 
@@ -266,8 +267,38 @@ function quotaRouting(data){
   })
 }
 
-export function publicLimits(data,now=seconds(),withAccountEmail=false){
+const manageableEngine=engine=>['antigravity','claude','codex'].includes(engine)
+const machineId=id=>typeof id==='string'&&/^[a-z0-9._-]{1,80}$/i.test(id)
+const accountKey=(engine,email)=>`${engine}/${email.toLowerCase()}`
+
+function connectionView(data,status){
+  if(!Array.isArray(status?.known_machines)||!Array.isArray(status.connections))return null
+  const machines=[...new Set(status.known_machines.filter(machineId))]
+  if(!machines.length||machines.length>100||status.connections.length>5000)return null
+  const online=new Map(list(data.machines).filter(m=>machineId(m?.machine_id)).map(m=>[m.machine_id,m.online]))
+  const records=Map.groupBy(status.connections.filter(c=>machineId(c?.machine_id)&&typeof c.engine==='string'),c=>`${c.engine}/${c.machine_id}`)
+  const subscriptionKeys=Map.groupBy(data.subscriptions.filter(r=>typeof r.account_email==='string'),r=>accountKey(r.engine,r.account_email))
+  return (r,email)=>{
+    const actionable=Boolean(email&&manageableEngine(r.engine)&&subscriptionKeys.get(accountKey(r.engine,email))?.length===1)
+    const ids=new Set(list(r.connection_ids))
+    return machines.map(id=>{
+      const current=records.get(`${r.engine}/${id}`)||[]
+      const matching=current.filter(c=>email&&c.account_email?String(c.account_email).toLowerCase()===email.toLowerCase():
+        ids.has(c.connection_id)||list(c.covered_connections).some(alias=>ids.has(alias)))
+      const connected=matching.filter(c=>c.auth_state==='authenticated')
+      if(online.get(id)===false||current.length&&current.every(c=>c.auth_state==='machine_unreachable'))return {id,state:'offline'}
+      if(connected.length)return {id,state:'connected',replace:actionable&&connected.length===1}
+      const canPrepare=current.some(c=>!c.managed&&typeof c.connection_id==='string'&&
+        !/^(?:detected-)|glm/i.test(c.connection_id)&&['authenticated','unauthenticated'].includes(c.auth_state))
+      const canResume=matching.length===1&&matching[0].auth_state==='unauthenticated'
+      return {id,state:actionable&&(canResume||canPrepare)?'connect':current.length?'unavailable':'unknown'}
+    })
+  }
+}
+
+export function publicLimits(data,now=seconds(),withAccountEmail=false,status){
   requireThat(Array.isArray(data?.subscriptions)&&data.subscriptions.length<=1000,'Quotas indisponibles.')
+  const connections=withAccountEmail?connectionView(data,status):null
   const accounts=data.subscriptions.map(r=>{
     const listed=list(r.machines)
     const machines=[...new Set((listed.length?listed:[r.machine_id]).map(m=>clean(m)).filter(Boolean))]
@@ -287,9 +318,10 @@ export function publicLimits(data,now=seconds(),withAccountEmail=false){
     const identity=withAccountEmail&&typeof email==='string'&&email.length<=254&&
       /^[a-z0-9.!#$%&'*+=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email)?{email}:{}
     return {engine:clean(r.engine),label,observed,machines,windows,stale,ttl,observationsStale,renewal:quotaRenewal(data,r),disabled:r.logged_in===false,
-      fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits,...identity}
+      fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits,...identity,
+      ...(connections?{placements:connections(r,identity.email)}:{})}
   })
-  return {accounts,now,routing:quotaRouting(data)}
+  return {accounts,now,routing:quotaRouting(data),...(connections?{placementsAvailable:true}:{})}
 }
 function privateFile(path){
   const st=lstatSync(path)
@@ -311,7 +343,10 @@ async function obtain(settings){
   const {path,kind,args,withAccountEmail}=settings
   const read=name=>consoleRead(path,name)
   if(kind==='fleet')return fleetStatus(read)
-  if(kind==='limits')return publicLimits(await read('usage'),seconds(),withAccountEmail)
+  if(kind==='limits'){
+    const [data,status]=await Promise.all([read('usage'),args.connections&&withAccountEmail?read('status'):null])
+    return publicLimits(data,seconds(),withAccountEmail,status)
+  }
   let analytics
   if(kind==='measures'){
     checkOverview(args)

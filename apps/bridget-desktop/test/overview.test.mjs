@@ -200,6 +200,26 @@ test('une mission du bureau requiert le propriétaire du projet et le bon exécu
   assert.equal(readAnchors(s.db,[mission])[0],null)
 })
 
+test('les connexions par machine vérifient le vrai compte et le droit de gestion',()=>{
+  const email='studio@example.test'
+  const sub={engine:'codex',account_email:email,machines:['mac'],connection_ids:['principal-mac'],windows:[]}
+  const data={subscriptions:[sub],machines:[{machine_id:'atelier',online:false}]}
+  const c=(machine_id,connection_id,extra)=>({machine_id,engine:'codex',connection_id,auth_state:'authenticated',...extra})
+  const status={known_machines:['mac','berges','atelier','ailleurs'],connections:[
+    c('mac','principal-mac',{account_email:email}),c('berges','codex-berges',{account_email:'autre@example.test'}),
+    c('atelier','codex-atelier',{account_email:email})]}
+  const full=publicLimits(data,1,true,status)
+  assert.equal(full.placementsAvailable,true)
+  assert.deepEqual(full.accounts[0].placements,[
+    {id:'mac',state:'connected',replace:true},{id:'berges',state:'connect'},
+    {id:'atelier',state:'offline'},{id:'ailleurs',state:'unknown'}])
+  assert.doesNotMatch(JSON.stringify(full),/autre@example|principal-mac|codex-atelier/)
+  assert.equal(publicLimits(data,1,false,status).accounts[0].placements,undefined)
+  assert.equal(publicLimits({subscriptions:[sub,sub]},1,true,status).accounts[0].placements[1].state,'unavailable')
+  status.connections[0].account_email='different@example.test'
+  assert.equal(publicLimits(data,1,true,status).accounts[0].placements[0].state,'connect')
+})
+
 test('les quotas du parc restent distincts des comptes du projet, sans nom personnel ni adresse',()=>{
   const sub={engine:'codex',id:forbidden,account_label:'prive@example.invalid',connection_ids:['account-'+forbidden],
     machines:['local','autre','local'],logged_in:true,observed_at:now,source_state:'live_probe',

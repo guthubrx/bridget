@@ -49,9 +49,9 @@ export function avatar(a){
   const tone=a?.pilot?0:1+(a?.name||'').split('').reduce((n,c)=>n+c.charCodeAt(0),0)%5
   return '<span class="ava tone'+tone+'" aria-hidden="true">'+esc(text||(a?.name||'B').slice(0,1).toUpperCase())+'</span>'
 }
-export function button(action,symbol,label,tip,cls='',id='',attrs=''){
+export function button(action,symbol,label,tip,cls='',id='',attrs='',ariaLabel=label||tip.split('.')[0]){
   return '<button type="button" class="bt '+(label?'':'ico ')+cls+'" data-act="'+esc(action)+'" data-id="'+esc(id)+'" '+
-    'aria-label="'+esc(label||tip.split('.')[0])+'" data-tip="'+esc(tip||label)+'" '+attrs+'>'+icon(symbol)+
+    'aria-label="'+esc(ariaLabel)+'" data-tip="'+esc(tip||label)+'" '+attrs+'>'+icon(symbol)+
     (label?'<span>'+esc(label)+'</span>':'')+'</button>'
 }
 export const input=(key,label,value='',attrs='')=>'<label class="field"><span>'+esc(label)+'</span><input name="'+key+'" value="'+esc(value)+'" '+attrs+'></label>'

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { evidence } from './evidence.mjs'
 
 export async function measures(owner,relay,p,ids){
@@ -47,13 +49,15 @@ export async function measures(owner,relay,p,ids){
   relay.config.measurements=relay.id
   relay.config.tools=true
   const source={mode:'active',refusals:0,tracked:missions.find(m=>m.id===remote)}
-  relay.measure=async({days,fleet,limits})=>{
+  relay.measure=async({days,fleet,limits,connections})=>{
     if(limits){
       const observed=Math.floor(Date.now()/1000)-10
-      return {now:observed,routing:[
+      return {now:observed,...(connections?{placementsAvailable:true}:{}),routing:[
         {engine:'codex',family:'Codex',mode:'auto',account:0},
         {engine:'claude',family:'Claude',mode:'relay',account:null}
       ],accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',machines:['atelier','maison'],fresh:true,
+        ...(connections?{placements:[{id:'atelier',state:'connected',replace:true},{id:'berges',state:'connect'},
+          {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'unavailable'},{id:'maison',state:'connected'}]}:{}),
         renewal:{at:observed+8*86400,cancelled:false},windows:[
           {i:0,label:'5h',percent:64,observed,resets:observed+4*3600,duration:18000},
           {i:1,label:'7j',percent:82,observed,resets:observed+5*86400,duration:604800,
@@ -73,7 +77,7 @@ export async function measures(owner,relay,p,ids){
   }
   return source
 }
-export async function journey(page,owner,ids,output,source){
+export async function journey(page,owner,ids,output,source,verifyConnection){
   const before=await owner.call('thread',{id:ids.f})
   const draft=await page.inputValue('#msg')
   const side=id=>page.click('#links [data-id="'+id+'"]')
@@ -81,7 +85,20 @@ export async function journey(page,owner,ids,output,source){
   const save=async name=>{
     await page.mouse.move(1,1)
     await page.evaluate(()=>document.fonts.ready)
-    if(output)await evidence(page,output,name)
+    if(output){
+      await evidence(page,output,name)
+      if(name.startsWith('unifie-09-parc')&&process.env.DESKTOP_AUDIT_SNAPSHOT){
+        const html=await page.evaluate(base=>{
+          const copy=document.documentElement.cloneNode(true)
+          for(const node of copy.querySelectorAll('script,base'))node.remove()
+          const anchor=document.createElement('base')
+          anchor.href=base
+          copy.querySelector('head').prepend(anchor)
+          return '<!doctype html>'+copy.outerHTML
+        },new URL('../renderer/',import.meta.url).href)
+        await writeFile(join(output,name+'.html'),html,{mode:0o600})
+      }
+    }
     const dimensions=await page.evaluate(()=>{
       const ov=document.getElementById('overview'),shell=document.getElementById('appShell')
       return [shell.getBoundingClientRect().bottom-innerHeight,document.documentElement.scrollWidth-innerWidth,
@@ -215,7 +232,8 @@ export async function journey(page,owner,ids,output,source){
   const studio=page.locator('.ovAccount').filter({hasText:'studio@example.test'})
   assert.equal(await studio.locator('.ovQuotaName').innerText(),'studio@example.test')
   assert.match(await studio.innerText(),/En tête · Codex/)
-  assert.match(await studio.innerText(),/Connexions sur Mac de l’atelier · Poste maison/)
+  await studio.locator('.ovAccountStations').waitFor()
+  assert.match(await studio.locator('.ovAccountStations').innerText(),/Mac de l’atelier\nConnecté/)
   assert.match(await page.innerText('.ovBalances'),/Automatique · Zéro gâchis/)
   assert.match(await page.innerText('.ovBalances'),/Relais/)
   assert.match(await page.innerText('.ovBalances'),/1 entrée sans relevé/)
@@ -228,6 +246,12 @@ export async function journey(page,owner,ids,output,source){
   assert.match(await studio.innerText(),/Consommation en avance de 16 pts/)
   assert.match(await studio.innerText(),/Consommation en retard de 11 pts/)
   assert.match(await studio.innerText(),/Épuisement estimé.+rythme récent/)
+  assert.equal(await studio.locator('.ovAccountStations li').count(),6)
+  assert.equal(await studio.locator('.ovAccountOnline').count(),2)
+  await studio.locator('.ovAccountChange summary').click()
+  assert.equal(await studio.getByRole('button',{name:/Changer le compte/}).count(),1)
+  await studio.locator('.ovAccountChange summary').click()
+  if(verifyConnection)await verifyConnection(studio.getByRole('button',{name:'Connecter studio@example.test sur berges'}))
   const production=page.locator('.ovAccount').filter({hasText:'Production'})
   assert.equal(await production.locator('.ovQuotaWindow.quotaStop').count(),1)
   assert.equal(await production.locator('.ovQuotaWindow.quotaStale').count(),1)

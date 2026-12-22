@@ -115,14 +115,16 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         checkOverview(q.params)
         const kind=q.params.fleet?'fleet':q.params.limits?'limits':'measures'
         const withAccountEmail=kind==='limits'&&q.withAccountEmail===true
-        const key=kind==='limits'&&withAccountEmail?'limits-management':kind==='measures'?q.params.days:kind
+        requireThat(!q.params.connections||withAccountEmail,'Connexions réservées au bureau de gestion.')
+        const key=q.params.connections?'limits-connections':kind==='limits'&&withAccountEmail?'limits-management':kind==='measures'?q.params.days:kind
         const saved=reports.get(key)
         if(saved&&(!saved.done||!q.params.refresh&&Date.now()-saved.at<45000))return saved.promise
         const entry={at:Date.now(),done:false}
         entry.promise=Promise.resolve().then(()=>measure?measure(q.params):
           readIsolated(kind,q.params,undefined,undefined,withAccountEmail)).then(data=>{
           if(kind==='limits'&&!withAccountEmail&&Array.isArray(data?.accounts)){
-            data={...data,accounts:data.accounts.map(({email:_email,...account})=>account)}
+            data={...data,accounts:data.accounts.map(({email:_email,placements:_placements,...account})=>account)}
+            delete data.placementsAvailable
           }
           entry.done=true
           return data
@@ -192,12 +194,14 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         // Le portail de gestion exige à la fois l’identité du site et un
         // appareil associé. Un navigateur pairé en accès simple n’y accède pas.
         const withAccountEmail=params.limits===true&&(!device||config.tools===true&&portal?.requireSSO===true)
+        requireThat(!params.connections||withAccountEmail,'Connexions réservées au bureau de gestion.')
         try{report=await manage(config.measurements,{action:'measures',params,withAccountEmail})}
         catch{throw Error('Mesures indisponibles. Vérifiez la connexion et les droits sur le poste de mesure.')}
         const outdated='Mettez à jour le service de mesures de Bridget pour consulter cette vue.'
         requireThat(Number.isFinite(report?.now),outdated)
         if(params.limits&&!withAccountEmail&&Array.isArray(report.accounts)){
-          return {...report,accounts:report.accounts.map(({email:_email,...account})=>account)}
+          const {placementsAvailable:_available,...rest}=report
+          return {...rest,accounts:report.accounts.map(({email:_email,placements:_placements,...account})=>account)}
         }
         if(params.fleet||params.limits)return report
         requireThat(Array.isArray(report.missions)&&Array.isArray(report.samples)&&

@@ -1,7 +1,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { favorite,toolPath,returnPath } from '../renderer/routes.mjs'
+import { favorite,toolPath,returnPath,accountLoginUrl } from '../renderer/routes.mjs'
 import { transform } from '../scripts/portal.mjs'
+
+test('la connexion ouvre la console pour un seul compte et une seule machine',()=>{
+  const origin='https://gestion.example.test'
+  const target={engine:'codex',email:'studio+dev@example.test',machine:'berges',action:'connecter'}
+  const url=new URL(accountLoginUrl(origin,target))
+  assert.equal(url.origin,origin)
+  assert.equal(url.pathname,'/outils')
+  assert.equal(url.search,'?view=energy&tab=limits')
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(url.hash.slice(1))),{
+    compte:target.email,moteur:'codex',machine:'berges',action:'connecter'})
+  assert.throws(()=>accountLoginUrl(origin,{...target,machine:'berges&machine=cartae'}))
+  assert.throws(()=>accountLoginUrl('http://gestion.example.test',target))
+  assert.throws(()=>accountLoginUrl(origin,{...target,action:'logout_first'}))
+})
 
 test('les anciens favoris rejoignent la fonction demandée, sans accepter une cible externe',()=>{
   const read=q=>favorite(new URLSearchParams(q))

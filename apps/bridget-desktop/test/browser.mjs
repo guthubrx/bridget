@@ -133,7 +133,17 @@ try{
   const panel=name=>page.locator('#links [data-id="'+name+'"]').click()
   const draft=await page.inputValue('#msg')
   compare(before,await page.screenshot({scale:'css',animations:'disabled'}))
-  await journey(page,owner,ids,output,readings)
+  await journey(page,owner,ids,output,readings,async button=>{
+    const [opened]=await Promise.all([ctx.waitForEvent('page'),button.click()])
+    try{
+      await opened.waitForURL(/\/outils\?/)
+      const link=new URL(opened.url())
+      assert.equal(link.origin,origin)
+      assert.equal(link.search,'?view=energy&tab=limits')
+      assert.deepEqual(Object.fromEntries(new URLSearchParams(link.hash.slice(1))),{
+        compte:'studio@example.test',moteur:'codex',machine:'berges',action:'connecter'})
+    }finally{await opened.close()}
+  })
   await panel('kairn')
   await page.getByText('Profil en travers coté',{exact:true}).first().waitFor()
   assert.equal(await page.locator('#right .adjustShare,#right [data-act=unlink],#right [data-id=choose]').count(),0)
