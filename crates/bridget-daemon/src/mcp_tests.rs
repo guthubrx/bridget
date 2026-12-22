@@ -8209,3 +8209,205 @@ fn thread_jsonl_read_timeout_provides_idempotent_recovery_guidance() {
         "{recovery}"
     );
 }
+
+#[test]
+fn bridget_journal_falls_back_to_preserved_task_journal_on_agent_stopped() {
+    use bridget_transport::protocol::{
+        AttachRefusal, ConnectionRole, DaemonToWrapper, NativeDelegationRequest, WrapperToDaemon,
+        decode, encode,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    for allow_preserved in [true, false] {
+        let socket = test_socket(if allow_preserved { "tj-ok" } else { "tj-no" });
+        let dir = socket.parent().unwrap().to_path_buf();
+        let listener = UnixListener::bind(&socket).unwrap();
+        crate::mcp_identity::mock_private_identity(&socket, "owner640", "inst640");
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline
+            {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let frame = decode::<WrapperToDaemon>(&line).unwrap();
+                    match frame {
+                        WrapperToDaemon::RoleHandshake {
+                            role: ConnectionRole::Attach,
+                        } => {
+                            writeln!(
+                                writer,
+                                "{}",
+                                encode(&DaemonToWrapper::RoleAccepted {
+                                    role: ConnectionRole::Attach
+                                })
+                                .unwrap()
+                            )
+                            .unwrap();
+                        }
+                        WrapperToDaemon::Subscribe { .. } => {
+                            writeln!(
+                                writer,
+                                "{}",
+                                encode(&DaemonToWrapper::AttachRejected {
+                                    subscription_id: None,
+                                    reason: AttachRefusal::AgentStopped,
+                                    mode: None,
+                                    location: None,
+                                })
+                                .unwrap()
+                            )
+                            .unwrap();
+                            break;
+                        }
+                        WrapperToDaemon::RegisterAuxiliary { agent_id, .. } => {
+                            writeln!(
+                                writer,
+                                "{}",
+                                encode(&DaemonToWrapper::Registered {
+                                    agent_id,
+                                    credential: None,
+                                })
+                                .unwrap()
+                            )
+                            .unwrap();
+                        }
+                        WrapperToDaemon::NativeDelegation {
+                            request: NativeDelegationRequest::CallerScope {},
+                        }
+                        | WrapperToDaemon::NativeDelegationT3 {
+                            request: NativeDelegationRequest::CallerScope {},
+                            ..
+                        } => {
+                            writeln!(
+                                writer,
+                                "{}",
+                                encode(&DaemonToWrapper::NativeDelegationResult {
+                                    result: json!({"version": 1, "caller_read_only": false}),
+                                })
+                                .unwrap()
+                            )
+                            .unwrap();
+                            break;
+                        }
+                        WrapperToDaemon::NativeDelegation {
+                            request:
+                                NativeDelegationRequest::TaskJournal {
+                                    target,
+                                    from_seq,
+                                    tail,
+                                },
+                        }
+                        | WrapperToDaemon::NativeDelegationT3 {
+                            request:
+                                NativeDelegationRequest::TaskJournal {
+                                    target,
+                                    from_seq,
+                                    tail,
+                                },
+                            ..
+                        } => {
+                            assert_eq!(target, "child-stopped-640");
+                            assert_eq!(from_seq, None);
+                            assert_eq!(tail, Some(150));
+                            let result = if allow_preserved {
+                                json!({
+                                    "agent": "child-stopped-640",
+                                    "task_id": "task-stopped-640",
+                                    "source": "preserved_task_journal",
+                                    "entries": [
+                                        {"seq": 1, "text": "debut"},
+                                        {"seq": 2, "text": "verif retrait refuse"},
+                                        {"seq": 3, "text": "fin"}
+                                    ],
+                                    "first_seq": 1,
+                                    "last_seq": 3,
+                                    "through_seq": 3,
+                                    "next_seq": 4,
+                                    "complete": true,
+                                    "notices": []
+                                })
+                            } else {
+                                json!({"status": "refused", "code": "task_unavailable"})
+                            };
+                            writeln!(
+                                writer,
+                                "{}",
+                                encode(&DaemonToWrapper::NativeDelegationResult { result })
+                                    .unwrap()
+                            )
+                            .unwrap();
+                            break;
+                        }
+                        other => panic!("trame inattendue : {other:?}"),
+                    }
+                }
+            }
+        });
+
+        let identity = crate::mcp_identity::ResolvedIdentity {
+            name: "owner640".into(),
+            instance_id: "inst640".into(),
+            delegated_origin: None,
+        };
+        let args = json!({
+            "agent": "child-stopped-640",
+            "tail": 150,
+            "query": "verif"
+        });
+        let outcome = execute_tool_at_with_identity(
+            &identity,
+            "bridget_journal",
+            args.as_object().unwrap(),
+            &socket,
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        if allow_preserved {
+            let val = outcome.expect("le journal conserve doit reussir apres AgentStopped");
+            assert_eq!(val["source"], "preserved_task_journal", "{val}");
+            assert_eq!(val["task_id"], "task-stopped-640", "{val}");
+            let entries = val["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{val}");
+            assert_eq!(entries[0]["seq"], 2, "{val}");
+            assert!(
+                val["notices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|n| n.as_str().unwrap_or("").contains("query_filter: 1/3")),
+                "{val}"
+            );
+        } else {
+            let Err(ToolError::Technical { code, message }) = outcome else {
+                panic!("AgentStopped doit etre conserve si TaskJournal refuse : {outcome:?}");
+            };
+            assert_eq!(code, "journal_unavailable");
+            assert!(message.contains("AgentStopped"), "{message}");
+        }
+    }
+}

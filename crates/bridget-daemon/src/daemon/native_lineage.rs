@@ -1199,6 +1199,29 @@ pub(super) fn read_task_journal(
     ),
     E,
 > {
+    read_task_journal_until(
+        state,
+        task,
+        after_seq,
+        limit,
+        Instant::now() + Duration::from_secs(5),
+    )
+}
+
+/// Lecture native bornée par une échéance commune (évite de cumuler les délais sur plusieurs pages).
+pub(super) fn read_task_journal_until(
+    state: &Arc<Mutex<DaemonState>>,
+    task: &crate::delegation::Task,
+    after_seq: u64,
+    limit: u32,
+    deadline: Instant,
+) -> Result<
+    (
+        Value,
+        Option<bridget_transport::protocol::WorkerCommandIdentity>,
+    ),
+    E,
+> {
     use bridget_transport::protocol::{
         WorkerIdentity, WorkerRequestOperation, WorkerResponseOperation,
     };
@@ -1228,7 +1251,7 @@ pub(super) fn read_task_journal(
             worker,
             command,
             WorkerRequestOperation::JournalPage { after_seq, limit },
-            Instant::now() + Duration::from_secs(5),
+            deadline,
         )
         .map_err(|_| E::JournalUnavailable)?;
         let WorkerResponseOperation::JournalPage {

@@ -31958,3 +31958,136 @@ fn mandate335_foreign_project_grant_does_not_override_a_concurrent_revocation() 
     drop(st);
     cleanup(&config);
 }
+
+#[test]
+fn stopped_task_preserved_journal_readable_by_owner_only() {
+    let (mut st, config, _rx, _reader) = fixture("tj640");
+    let view = handle_locked("conn-1", request("req-tj-640"), &mut st).unwrap();
+    let id = view["task_id"].as_str().unwrap().to_string();
+    let mut task = st.delegation_store.get(&id).unwrap().unwrap();
+    task.state = "result_available".into();
+    task.result = Some("resultat durable".into());
+    task.cleanup_done = true;
+    task.child_instance = Some("child-inst-tj-640".into());
+    let child = task.child.clone();
+    st.delegation_store.save(&task).unwrap();
+
+    // Ecrit 5 entrees dans le journal append-only local de l'enfant arrete.
+    let sessions_root = config.db_path.parent().unwrap().join("sessions");
+    let mut journal =
+        bridget_transport::journal::SessionJournal::new(sessions_root, &child, "sess-tj640")
+            .unwrap();
+    for i in 1..=5 {
+        let label = if i == 4 {
+            "verif commande refusee"
+        } else {
+            "etape ordinaire"
+        };
+        journal
+            .append(
+                "assistant",
+                None,
+                serde_json::json!({"text": label, "step": i}),
+            )
+            .unwrap();
+    }
+    drop(journal);
+
+    // Enregistre un second agent non proprietaire pour verifier l'isolation.
+    let other_id = "22222222-2222-4222-8222-222222222640";
+    let (other_w, _other_r) = std::os::unix::net::UnixStream::pair().unwrap();
+    st.connections.insert(
+        "conn-other".into(),
+        Arc::new(Mutex::new(std::io::BufWriter::new(other_w))),
+    );
+    st.conn_names.insert("conn-other".into(), other_id.into());
+    st.conn_instances
+        .insert("conn-other".into(), "instance-other-640".into());
+    if let Some(mut p) = st.presences.get("instance-1").cloned() {
+        p.name = other_id.into();
+        p.state = "connected".into();
+        st.presences.insert("instance-other-640".into(), p);
+    }
+    let _ = st.router.register(
+        other_id,
+        &bridget_core::AgentType::Custom("test".into()),
+        "conn-other",
+    );
+
+    let shared = Arc::new(Mutex::new(st));
+
+    // 1. Proprietaire par identifiant enfant avec tail=2.
+    let DaemonToWrapper::NativeDelegationResult { result } = handle(
+        "conn-1",
+        NativeDelegationRequest::TaskJournal {
+            target: child.clone(),
+            from_seq: None,
+            tail: Some(2),
+        },
+        &shared,
+    ) else {
+        panic!("NativeDelegationResult attendu");
+    };
+    assert_eq!(result["source"], "preserved_task_journal", "{result}");
+    assert_eq!(result["task_id"], id, "{result}");
+    assert_eq!(result["agent"], child, "{result}");
+    assert_eq!(result["complete"], true, "{result}");
+    assert_eq!(result["first_seq"], 4, "{result}");
+    assert_eq!(result["last_seq"], 5, "{result}");
+    assert_eq!(result["next_seq"], 6, "{result}");
+    let entries = result["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{result}");
+    assert!(
+        entries[0].to_string().contains("verif commande refusee"),
+        "{result}"
+    );
+
+    // 2. Proprietaire par task_id avec from_seq=2.
+    let DaemonToWrapper::NativeDelegationResult { result: seq_res } = handle(
+        "conn-1",
+        NativeDelegationRequest::TaskJournal {
+            target: id.clone(),
+            from_seq: Some(2),
+            tail: None,
+        },
+        &shared,
+    ) else {
+        panic!("NativeDelegationResult attendu");
+    };
+    assert_eq!(seq_res["first_seq"], 2, "{seq_res}");
+    assert_eq!(seq_res["last_seq"], 5, "{seq_res}");
+    assert_eq!(seq_res["next_seq"], 6, "{seq_res}");
+    assert_eq!(seq_res["entries"].as_array().unwrap().len(), 4, "{seq_res}");
+
+    // 3. Un autre agent non proprietaire est refuse sans fuite.
+    let DaemonToWrapper::NativeDelegationResult { result: denied } = handle(
+        "conn-other",
+        NativeDelegationRequest::TaskJournal {
+            target: id.clone(),
+            from_seq: None,
+            tail: Some(10),
+        },
+        &shared,
+    ) else {
+        panic!("NativeDelegationResult attendu");
+    };
+    assert_eq!(denied["status"], "refused", "{denied}");
+    assert_eq!(denied["code"], "task_unavailable", "{denied}");
+
+    // 4. Parametres incompatibles refuses (from_seq + tail ensemble).
+    let DaemonToWrapper::NativeDelegationResult { result: bad } = handle(
+        "conn-1",
+        NativeDelegationRequest::TaskJournal {
+            target: id,
+            from_seq: Some(1),
+            tail: Some(5),
+        },
+        &shared,
+    ) else {
+        panic!("NativeDelegationResult attendu");
+    };
+    assert_eq!(bad["status"], "refused", "{bad}");
+    assert_eq!(bad["code"], "invalid_request", "{bad}");
+
+    cleanup(&config);
+}

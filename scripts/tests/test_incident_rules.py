@@ -520,3 +520,9 @@ class RulesTests(unittest.TestCase):
             self.assertEqual(argv[3:5], ["--", "cartae"])
             self.assertEqual(len(argv), 6)
             self.assertIn("l'état (deux mots) et $HOME", shlex.split(argv[-1]))
+
+    def test_usage_limit_on_task_status_guides_without_filtering(self):
+        res = evaluate("usage_limit", "bridget_task_status")
+        self.assertEqual(res["verdict"], "send")
+        self.assertIn("bridget_usage", res["guidance"])
+        self.assertIn("bridget_task_status", res["guidance"])

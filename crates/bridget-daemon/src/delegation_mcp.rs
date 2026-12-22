@@ -2443,6 +2443,45 @@ pub(crate) fn execute(
     )
 }
 
+pub(crate) fn read_preserved_task_journal(
+    identity: &ResolvedIdentity,
+    target: &str,
+    from_seq: Option<u64>,
+    tail: Option<u32>,
+    socket: &Path,
+) -> Result<crate::attach::JournalExcerpt, ClientError> {
+    let mut map = serde_json::Map::new();
+    map.insert("target".into(), json!(target));
+    if let Some(seq) = from_seq {
+        map.insert("from_seq".into(), json!(seq));
+    }
+    if let Some(limit) = tail {
+        map.insert("tail".into(), json!(limit));
+    }
+    let result = execute(
+        identity,
+        "bridget_task_journal",
+        &Value::Object(map),
+        socket,
+    )?;
+    if result.get("status").and_then(Value::as_str) == Some("refused") {
+        let code = result
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("journal_unavailable");
+        return Err(ClientError::Technical {
+            code: "journal_unavailable",
+            message: format!("journal conservé indisponible ({code})"),
+        });
+    }
+    serde_json::from_value::<crate::attach::JournalExcerpt>(result).map_err(|e| {
+        ClientError::Technical {
+            code: "journal_unavailable",
+            message: format!("réponse journal conservé invalide : {e}"),
+        }
+    })
+}
+
 /// Aplatit le conteneur optionnel `payload` exposé par le schéma MCP compact de
 /// `bridget_specialists` (<= 5 propriétés pour rester sous le plafond Antigravity ACP)
 /// vers la racine attendue par le routeur et le contrôle `allowed`, sans jamais contourner
@@ -2607,6 +2646,7 @@ fn execute_with_proof(
         "bridget_task_continue" => &["task_id", "request_id", "task", "brief"],
         "bridget_task_respond" => &["task_id", "request_id", "decision", "answer"],
         "bridget_task_status" | "bridget_task_cancel" => &["task_id"],
+        "bridget_task_journal" => &["target", "from_seq", "tail"],
         "bridget_delegate_graph" => &[
             "request_id",
             "title",
@@ -2986,6 +3026,23 @@ fn execute_with_proof(
         "bridget_task_status" => NativeDelegationRequest::Status {
             task_id: string("task_id")?,
         },
+        "bridget_task_journal" => NativeDelegationRequest::TaskJournal {
+            target: string("target")?,
+            from_seq: match args.get("from_seq") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(v)) if v.as_u64().is_some_and(|n| n >= 1) => v.as_u64(),
+                _ => return Err(ClientError::InvalidParams("from_seq invalide".into())),
+            },
+            tail: match args.get("tail") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(v))
+                    if v.as_u64().is_some_and(|n| (1..=200).contains(&n)) =>
+                {
+                    v.as_u64().and_then(|n| u32::try_from(n).ok())
+                }
+                _ => return Err(ClientError::InvalidParams("tail invalide".into())),
+            },
+        },
         "bridget_task_cancel" => NativeDelegationRequest::Cancel {
             task_id: string("task_id")?,
         },
@@ -3226,6 +3283,7 @@ fn execute_with_proof(
                 | NativeDelegationRequest::ProviderCatalogueV1 { refresh: false, .. }
                 | NativeDelegationRequest::CallerScope { .. }
                 | NativeDelegationRequest::Status { .. }
+                | NativeDelegationRequest::TaskJournal { .. }
                 | NativeDelegationRequest::Wait { .. }
         );
     let message = match proof {

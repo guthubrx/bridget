@@ -11376,6 +11376,220 @@ fn needs_startup_diagnostic(task: &Task) -> bool {
         && task.remote_placement.is_some()
 }
 
+fn task_journal_with_worker_observation(
+    conn: &str,
+    request: &NativeDelegationRequest,
+    thread: Option<&str>,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Result<Value, String> {
+    use std::collections::VecDeque;
+
+    let NativeDelegationRequest::TaskJournal {
+        target,
+        from_seq,
+        tail,
+    } = request
+    else {
+        return Err("invalid_request".into());
+    };
+    if target.is_empty()
+        || target.len() > 256
+        || target.chars().any(char::is_control)
+        || (from_seq.is_some() && tail.is_some())
+        || matches!(from_seq, Some(0))
+        || matches!(tail, Some(n) if !(1..=200).contains(n))
+    {
+        return Err("invalid_request".into());
+    }
+    let (owner, instance, task) = {
+        let st = state.lock().recover_poison();
+        recheck_attested_thread(&st, conn, thread)?;
+        let (owner, instance) =
+            live_connection_identity(&st, conn).ok_or("identity_unavailable")?;
+        let task = match st.delegation_store.get(target)? {
+            Some(task) => task,
+            None => st
+                .delegation_store
+                .for_child(target)?
+                .ok_or("task_unavailable")?,
+        };
+        if !can_own_task(&st, &task, &owner, &instance)? {
+            return Err("task_unavailable".into());
+        }
+        (owner, instance, task)
+    };
+
+    let mut excerpt = crate::attach::JournalExcerpt::new(&task.child);
+    excerpt.task_id = Some(task.task_id.clone());
+    excerpt.source = Some("preserved_task_journal".into());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut observed_command: Option<bridget_transport::protocol::WorkerCommandIdentity> = None;
+    let mut track_command =
+        |cmd: Option<bridget_transport::protocol::WorkerCommandIdentity>| -> Result<(), String> {
+            match (&observed_command, cmd) {
+                (None, Some(c)) => {
+                    observed_command = Some(c);
+                    Ok(())
+                }
+                (Some(expected), Some(actual)) if expected == &actual => Ok(()),
+                (None, None) => Ok(()),
+                _ => Err("journal_unavailable".into()),
+            }
+        };
+
+    if let Some(start) = *from_seq {
+        let mut cursor = start.saturating_sub(1);
+        let mut through = cursor;
+        let mut hit_limit = false;
+        let mut caught_up = false;
+        for _ in 0..16 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let (page, cmd) =
+                super::native_lineage::read_task_journal_until(state, &task, cursor, 100, deadline)
+                    .map_err(|_| "journal_unavailable")?;
+            track_command(cmd)?;
+            let page_next = page["next_seq"].as_u64().unwrap_or(cursor);
+            caught_up = page["caught_up"].as_bool().unwrap_or(false);
+            if let Some(events) = page["events"].as_array() {
+                for event in events {
+                    let seq = event["seq"].as_u64().ok_or("journal_unavailable")?;
+                    let encoded_len = serde_json::to_vec(event).map(|v| v.len()).unwrap_or(0);
+                    if !excerpt.push_value(seq, event.clone(), encoded_len) {
+                        hit_limit = true;
+                        break;
+                    }
+                }
+            }
+            if hit_limit {
+                break;
+            }
+            if let Some(gap) = page.get("gap").filter(|g| !g.is_null())
+                && let (Some(from), Some(to)) = (gap["from_seq"].as_u64(), gap["to_seq"].as_u64())
+            {
+                excerpt.notice(&format!("journal_gap:{from}-{to}"));
+            }
+            through = page_next;
+            excerpt.through_seq = Some(page_next);
+            let floor_next = page_next.saturating_add(1);
+            excerpt.next_seq = Some(excerpt.next_seq.unwrap_or(0).max(floor_next));
+            if caught_up || page_next <= cursor {
+                break;
+            }
+            cursor = page_next;
+        }
+        if !hit_limit && !caught_up {
+            excerpt.notice(
+                "excerpt_limit: budget de lecture atteint ; reprendre à next_seq avec from_seq",
+            );
+            let floor_next = through.saturating_add(1);
+            excerpt.next_seq = Some(excerpt.next_seq.unwrap_or(0).max(floor_next));
+        }
+    } else {
+        let keep = tail.unwrap_or(50) as usize;
+        let mut ring: VecDeque<(u64, Value, usize)> = VecDeque::with_capacity(keep.min(200));
+        let mut gaps: Vec<(u64, u64)> = Vec::new();
+        let mut cursor = 0u64;
+        let mut through = 0u64;
+        let mut caught_up = false;
+        for _ in 0..64 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let (page, cmd) =
+                super::native_lineage::read_task_journal_until(state, &task, cursor, 100, deadline)
+                    .map_err(|_| "journal_unavailable")?;
+            track_command(cmd)?;
+            if let Some(gap) = page.get("gap").filter(|g| !g.is_null())
+                && let (Some(from), Some(to)) = (gap["from_seq"].as_u64(), gap["to_seq"].as_u64())
+            {
+                gaps.push((from, to));
+            }
+            let page_next = page["next_seq"].as_u64().unwrap_or(cursor);
+            caught_up = page["caught_up"].as_bool().unwrap_or(false);
+            if let Some(events) = page["events"].as_array() {
+                for event in events {
+                    let seq = event["seq"].as_u64().ok_or("journal_unavailable")?;
+                    let encoded_len = serde_json::to_vec(event).map(|v| v.len()).unwrap_or(0);
+                    if ring.len() >= keep {
+                        ring.pop_front();
+                    }
+                    ring.push_back((seq, event.clone(), encoded_len));
+                }
+            }
+            through = page_next;
+            if caught_up || page_next <= cursor {
+                break;
+            }
+            cursor = page_next;
+        }
+        let mut selected: Vec<(u64, Value, usize)> = Vec::with_capacity(ring.len());
+        let mut used_bytes = 0usize;
+        let mut truncated_by_bytes = false;
+        for item in ring.into_iter().rev() {
+            if selected.len() >= 200
+                || used_bytes.saturating_add(item.2) > crate::attach::JOURNAL_EXCERPT_BYTES
+            {
+                truncated_by_bytes = true;
+                break;
+            }
+            used_bytes += item.2;
+            selected.push(item);
+        }
+        selected.reverse();
+        for (seq, event, len) in selected {
+            let _ = excerpt.push_value(seq, event, len);
+        }
+        excerpt.through_seq = Some(through);
+        // Avis de borne emis en priorite pour ne jamais etre evinces par d'anciennes lacunes.
+        if truncated_by_bytes {
+            excerpt.notice(
+                "excerpt_limit: taille maximale atteinte sur tail ; utilisez from_seq pour lire les entrées antérieures",
+            );
+        }
+        if !caught_up {
+            excerpt.notice(
+                "tail_scan_limit: reprendre avec from_seq=next_seq pour lire la suite du journal conservé",
+            );
+        }
+        let window_start = excerpt.first_seq.unwrap_or(0);
+        for (from, to) in gaps {
+            if to >= window_start {
+                excerpt.notice(&format!("journal_gap:{from}-{to}"));
+            }
+        }
+        let floor_next = through.saturating_add(1);
+        excerpt.next_seq = Some(excerpt.next_seq.unwrap_or(0).max(floor_next));
+    }
+
+    {
+        let st = state.lock().recover_poison();
+        recheck_attested_thread(&st, conn, thread)?;
+        if live_connection_identity(&st, conn) != Some((owner.clone(), instance.clone())) {
+            return Err("identity_unavailable".into());
+        }
+        let current = st
+            .delegation_store
+            .get(&task.task_id)?
+            .ok_or("task_unavailable")?;
+        if !can_own_task(&st, &current, &owner, &instance)?
+            || current.child != task.child
+            || current.child_instance != task.child_instance
+            || current.remote_placement != task.remote_placement
+        {
+            return Err("journal_unavailable".into());
+        }
+        if let Some(cmd) = &observed_command
+            && remote_command_identity(&st, &current).ok().as_ref() != Some(cmd)
+        {
+            return Err("journal_unavailable".into());
+        }
+    }
+
+    serde_json::to_value(&excerpt).map_err(|_| "store_unavailable".into())
+}
+
 fn status_with_worker_observation(
     conn: &str,
     request: &NativeDelegationRequest,
@@ -12195,6 +12409,11 @@ fn handle_with_fact_inner_core(
             state,
         )
         .unwrap_or_else(|code| failure(&code));
+        return DaemonToWrapper::NativeDelegationResult { result };
+    }
+    if matches!(&request, NativeDelegationRequest::TaskJournal { .. }) {
+        let result = task_journal_with_worker_observation(conn, &request, thread, state)
+            .unwrap_or_else(|code| failure(&code));
         return DaemonToWrapper::NativeDelegationResult { result };
     }
     let continuation_key = match &request {
@@ -16031,6 +16250,7 @@ fn handle_locked_with_remote_proof(
             }
             current_task_view(st, &task, true)
         }
+        NativeDelegationRequest::TaskJournal { .. } => Err("invalid_request".into()),
         NativeDelegationRequest::Cancel { task_id } => {
             let mut task = st
                 .delegation_store

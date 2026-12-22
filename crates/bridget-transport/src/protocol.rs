@@ -2013,6 +2013,16 @@ pub enum NativeDelegationRequest {
     Status {
         task_id: String,
     },
+    /// Lecture bornée du journal conservé d'une mission déléguée (y compris après arrêt),
+    /// réservée au propriétaire attesté (`can_own_task`).
+    TaskJournal {
+        /// `task_id` ou identifiant enfant (`child`) ; résolu par le daemon.
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<u32>,
+    },
     Cancel {
         task_id: String,
     },

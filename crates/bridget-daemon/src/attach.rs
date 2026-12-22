@@ -28,7 +28,7 @@ const MAX_CONSECUTIVE_COMBINING_MARKS: usize = 8;
 const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const RETIRED_SUBSCRIPTIONS_LIMIT: usize = 64;
 // Réserve 4 Kio au reçu/provenance/notices dans un résultat inférieur à 64 Kio.
-const JOURNAL_EXCERPT_BYTES: usize = 60 * 1024;
+pub(crate) const JOURNAL_EXCERPT_BYTES: usize = 60 * 1024;
 
 /// Fenêtre humaine d'une tâche. Le chemin est résolu uniquement par le daemon.
 pub(crate) fn lineage_journal_page(
@@ -301,10 +301,7 @@ pub(crate) struct JournalRequest {
 }
 
 impl JournalRequest {
-    pub(crate) fn read(
-        &self,
-        socket: &Path,
-    ) -> Result<JournalExcerpt, crate::communication::client::ClientError> {
+    pub(crate) fn validate(&self) -> Result<(), crate::communication::client::ClientError> {
         use crate::communication::client::ClientError;
         if self.tail.is_some() && self.from_seq.is_some() {
             return Err(ClientError::InvalidParams(
@@ -327,6 +324,14 @@ impl JournalRequest {
                 "Omettez query ou indiquez un texte non vide de 256 octets au maximum.".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn read(
+        &self,
+        socket: &Path,
+    ) -> Result<JournalExcerpt, crate::communication::client::ClientError> {
+        self.validate()?;
         let window = self
             .from_seq
             .map(AttachWindow::Seq)
@@ -339,16 +344,20 @@ impl JournalRequest {
     }
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct JournalExcerpt {
-    agent: String,
-    entries: Vec<serde_json::Value>,
-    first_seq: Option<u64>,
-    last_seq: Option<u64>,
-    through_seq: Option<u64>,
-    next_seq: Option<u64>,
-    complete: bool,
-    notices: Vec<String>,
+    pub(crate) agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source: Option<String>,
+    pub(crate) entries: Vec<serde_json::Value>,
+    pub(crate) first_seq: Option<u64>,
+    pub(crate) last_seq: Option<u64>,
+    pub(crate) through_seq: Option<u64>,
+    pub(crate) next_seq: Option<u64>,
+    pub(crate) complete: bool,
+    pub(crate) notices: Vec<String>,
     #[serde(skip)]
     bytes: usize,
     #[serde(skip)]
@@ -356,9 +365,11 @@ pub(crate) struct JournalExcerpt {
 }
 
 impl JournalExcerpt {
-    fn new(agent: &str) -> Self {
+    pub(crate) fn new(agent: &str) -> Self {
         Self {
             agent: agent.into(),
+            task_id: None,
+            source: None,
             entries: Vec::new(),
             first_seq: None,
             last_seq: None,
@@ -371,11 +382,32 @@ impl JournalExcerpt {
         }
     }
 
-    fn notice(&mut self, reason: &str) {
+    pub(crate) fn notice(&mut self, reason: &str) {
         self.complete = false;
         if self.notices.len() < 16 {
             self.notices.push(reason.chars().take(160).collect());
         }
+    }
+
+    pub(crate) fn push_value(
+        &mut self,
+        seq: u64,
+        entry: serde_json::Value,
+        encoded_len: usize,
+    ) -> bool {
+        self.next_seq = Some(seq);
+        if self.entries.len() >= 200
+            || self.bytes.saturating_add(encoded_len) > JOURNAL_EXCERPT_BYTES
+        {
+            self.notice("excerpt_limit: reprendre à next_seq ; une entrée seule trop grande ne peut être partagée intégralement");
+            return false;
+        }
+        self.bytes += encoded_len;
+        self.entries.push(entry);
+        self.first_seq.get_or_insert(seq);
+        self.last_seq = Some(seq);
+        self.next_seq = seq.checked_add(1);
+        true
     }
 
     pub(crate) fn filter_by_query(&mut self, needle: &str) {
