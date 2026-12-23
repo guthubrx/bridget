@@ -42,6 +42,7 @@ Maintenance : les présences connectées ne sont pas une liste de diffusion. Ava
 | Veille périodique 0 jeton par script maître | `bridget_wake` + `probe` | `probe: {argv, cwd?, timeout_secs?: 1..=60, trigger_on?: "nonzero"\|"change"\|"always", fallback_after_secs?}` sans shell sur le maître ; 0 réveil LLM tant que la sonde est verte ou inchangée. |
 | Consulter un résultat / un graphe | `bridget_task_status` / `bridget_graph_status` | Lecture pure sans polling ; `bridget_task_wait` attend sans boucle ; `bridget_task_ack` acquitte, avec une note facultative `quality` (bon, moyen, mauvais) et `quality_reason` en une phrase. |
 | Contacter un agent ou spécialiste | `bridget_who` + `bridget_send` / `bridget_specialists` | Même projet prioritaire ; `cross_project_reason` obligatoire entre projets différents. |
+| Débloquer ou faire trancher un agent en plein travail | `bridget_send` + `urgent` | `urgent: {kind: "blocker"\|"decision", reason: "une phrase"}`, sans `reply=true`. Entre dans son tour sans le couper. Trois par heure et par destinataire ; au delà, ou pour tout autre message, remise à sa prochaine pause. Un compte rendu n'est jamais urgent. |
 
 ### Pièges courants et garde-fous actifs
 

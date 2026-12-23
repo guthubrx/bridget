@@ -1163,6 +1163,8 @@ struct DaemonState {
     project_retry_workers: HashSet<String>,
     project_announcement_sequence: u64,
     observations: crate::observation::Observations,
+    /// Dernière ligne « des messages attendent », par instance au travail.
+    long_turn_line_at: HashMap<String, Instant>,
     observation_sequences: HashMap<String, u64>,
     /// Session 102 : version d'alerte de fil acceptée par connexion principale,
     /// annoncée après l'enregistrement et effacée avec la connexion.
@@ -5481,6 +5483,7 @@ impl DaemonState {
             workspace_work: Arc::new(Mutex::new(native_delegation::WorkspaceWork::default())),
             t3_project_connections: HashSet::new(),
             observations,
+            long_turn_line_at: HashMap::new(),
             observation_sequences: HashMap::new(),
             thread_notice_versions: HashMap::new(),
             communication_projects: HashMap::new(),
@@ -7604,6 +7607,7 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     let st_reminder = state.clone();
     thread::spawn(move || {
+        let mut long_turn_checked = Instant::now();
         loop {
             // Sortie sur arrêt : ce thread détient un clone de l'Arc d'état, et
             // l'état détient `managed_tx`. Tant qu'il boucle, le canal du
@@ -7652,6 +7656,15 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
                 controls
             };
             let _ = execute_controls(wake_controls);
+            if long_turn_checked.elapsed() >= Duration::from_secs(30) {
+                long_turn_checked = Instant::now();
+                let lines = long_turn_lines(&mut st_reminder.lock().recover_poison(), now);
+                for (writer, agent, body) in lines {
+                    if let Err(error) = deliver_to_agent(&writer, &agent, &body) {
+                        warn!("ligne d'attente non remise à {agent} : {error}");
+                    }
+                }
+            }
             // Session 119 : avis d'état de source, émis une fois stables.
             {
                 let mut st = st_reminder.lock().recover_poison();
@@ -12591,6 +12604,7 @@ fn guidance_facts(
         now,
         last_interrupt_pair_at: last_pair,
         third_latest_interrupt_target_at: third_target,
+        urgent: None,
     })
 }
 
@@ -12788,7 +12802,181 @@ fn guidance_mid_turn_ok(
         message.delegated_origin.is_some(),
         unix_timestamp(),
     )
-    .is_ok_and(|facts| crate::guidance::authorize(&facts).is_ok())
+    .is_ok_and(|mut facts| {
+        let actor = match &facts.actor {
+            crate::guidance::GuidanceActor::Agent { id } => Some(id.clone()),
+            _ => None,
+        };
+        // Une demande suivie attend toujours : sa réponse appartient à un tour précis.
+        let urgent = message.urgent_kind().is_some()
+            && !message.reply
+            && message.intent.is_none()
+            && message.thread_notice.is_none();
+        let target = routing_agent_id(target);
+        // Parent et enfant du même projet entrent déjà dans le tour : ils ne
+        // consomment rien. D'un autre projet, ils suivent la règle des pairs.
+        let urgent =
+            urgent && (facts.cross_project || !(facts.actor_is_parent || facts.actor_is_child));
+        // Le texte fait partie de la place : un identifiant repris avec un autre
+        // contenu compte comme une nouvelle urgence.
+        let place = format!("{}:{}", message.id, message.content_key());
+        if let Some(actor) = actor.as_deref().filter(|_| urgent) {
+            facts.urgent = Some(
+                st.idempotency
+                    .count_urgent_pair(actor, target, facts.now.saturating_sub(3600), &place)
+                    // Compteur illisible : le message reste ordinaire, jamais illimité.
+                    .unwrap_or(u32::MAX),
+            );
+        }
+        if crate::guidance::authorize(&facts).is_err() {
+            return false;
+        }
+        let Some(actor) = actor.filter(|_| facts.urgent.is_some()) else {
+            return true;
+        };
+        // Sans trace, le plafond n'existerait plus : le message reste ordinaire.
+        st.idempotency
+            .record_urgent_once(facts.now, &actor, target, &place)
+            .inspect_err(|error| warn!("urgence non comptée, message ordinaire : {error}"))
+            .is_ok()
+    })
+}
+
+/// Un tour dure depuis plus d'une heure et des messages attendent : une ligne, une
+/// fois par heure, sans leur contenu. Le travail continue (décision 286).
+const LONG_TURN_LINE_SECS: u64 = 3600;
+
+fn long_turn_lines(
+    st: &mut DaemonState,
+    now: Instant,
+) -> Vec<(Arc<Mutex<BufWriter<UnixStream>>>, String, String)> {
+    let period = Duration::from_secs(
+        std::env::var("BRIDGET_LONG_TURN_LINE_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|secs| (60..=86_400).contains(secs))
+            .unwrap_or(LONG_TURN_LINE_SECS),
+    );
+    st.long_turn_line_at.retain(|instance, _| {
+        st.presences
+            .get(instance)
+            .is_some_and(|p| p.state == "busy")
+    });
+    // La pause retient aussi ce rappel ; un contrôle illisible également.
+    if !crate::referent_control::read(st.store.connection()).is_ok_and(|control| {
+        !matches!(
+            crate::referent_control::admit_autonomous_effect(
+                crate::referent_control::AutonomousEffect::AgentGuidance,
+                &control
+            ),
+            crate::referent_control::Admission::Deferred { .. }
+        )
+    }) {
+        return Vec::new();
+    }
+    let due: Vec<(String, String)> = st
+        .presences
+        .iter()
+        .filter(|(instance, presence)| {
+            presence.state == "busy"
+                && presence.turn_attest
+                && !presence.is_dnd()
+                // Seuls ces fils reçoivent une ligne pendant leur tour ; ailleurs
+                // elle s'accumulerait jusqu'à la pause.
+                && presence.transport == "t3code"
+                && matches!(presence.agent_type.as_str(), "claude" | "codex")
+                && presence
+                    .busy_period_start
+                    .is_some_and(|start| now.saturating_duration_since(start) >= period)
+                && st
+                    .long_turn_line_at
+                    .get(*instance)
+                    .is_none_or(|last| now.saturating_duration_since(*last) >= period)
+        })
+        .map(|(instance, presence)| (instance.clone(), presence.name.clone()))
+        .collect();
+    let mut lines = Vec::new();
+    for (instance, agent) in due {
+        // Un enfant en mission suit sa consigne ; son parent garde ses propres moyens.
+        if !matches!(st.delegation_store.for_child(&agent), Ok(None))
+            || crate::agent_tracking::dormant(st.store.connection(), &agent).unwrap_or(true)
+        {
+            continue;
+        }
+        let Ok(waiting) =
+            st.idempotency
+                .queued_deliveries_for_recipient(&instance, unix_timestamp(), 200, true)
+        else {
+            continue;
+        };
+        let mut senders: Vec<String> = Vec::new();
+        let mut count = 0usize;
+        for (delivery, _, _) in &waiting {
+            let Ok(message) =
+                serde_json::from_slice::<bridget_core::BridgetMessage>(&delivery.message_bytes)
+            else {
+                continue;
+            };
+            count += 1;
+            let name = provider_display_name(st, &message.from).unwrap_or(message.from);
+            if !senders.contains(&name) {
+                senders.push(name);
+            }
+        }
+        if count == 0 {
+            continue;
+        }
+        // Le lien principal seulement : une connexion d'outil lirait la ligne
+        // comme la réponse de son propre appel.
+        let Some(writer) = st
+            .router
+            .get_agent(&agent)
+            .filter(|route| st.conn_instances.get(&route.connection_id) == Some(&instance))
+            .and_then(|route| st.connections.get(&route.connection_id))
+            .cloned()
+        else {
+            continue;
+        };
+        st.long_turn_line_at.insert(instance, now);
+        lines.push((
+            writer,
+            agent.clone(),
+            long_turn_line(count, &senders, &agent),
+        ));
+    }
+    lines
+}
+
+fn long_turn_line(count: usize, senders: &[String], agent: &str) -> String {
+    let shown = senders
+        .iter()
+        .take(4)
+        .map(|name| bounded_line_name(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let others = match senders.len().saturating_sub(4) {
+        0 => String::new(),
+        1 => " et 1 autre".into(),
+        n => format!(" et {n} autres"),
+    };
+    let (subject, verb) = if count == 1 {
+        ("1 message attend".to_string(), "Il arrivera")
+    } else {
+        (format!("{count} messages attendent"), "Ils arriveront")
+    };
+    format!(
+        "{subject} ta prochaine pause (de {shown}{others}). Continue ton travail, aucune réponse à ce rappel. {verb} à la fin de ton tour. Pour lire avant : bridget_queue avec target={agent}."
+    )
+}
+
+fn bounded_line_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !bridget_core::is_disallowed_control(*c))
+        .take(60)
+        .collect()
 }
 
 // Lecture SQL par rang puis droits156 avant aperçu ; au plus 200 entrées, aucune écriture.
@@ -13335,7 +13523,13 @@ fn prepare_dispatch(
             ));
         }
         if st.deduplicator.is_duplicate(&content_key, &message.to) {
-            return Err(("duplicate_content", "doublon de contenu".to_string()));
+            return Err((
+                "duplicate_content",
+                format!(
+                    "doublon de contenu : le même texte est déjà parti vers ce destinataire il y a moins de {} s. S'il attend encore, ne pas le renvoyer. S'il a expiré sans être remis (bridget_ledger, state=timed_out), attendre la fin de ce délai puis le renvoyer avec une nouvelle clé et un reply_timeout plus long.",
+                    st.deduplicator.window_secs()
+                ),
+            ));
         }
         if st
             .envelope_guard
@@ -14188,6 +14382,20 @@ fn handle_idempotent_send_with_result_authority(
     // Message ordinaire vers un agent pair actuellement occupé (état busy) :
     // le pont T3 retient la remise jusqu'à la fin du tour actif. L'annoncer
     // dès le retour de bridget_send évite toute confusion avec une panne.
+    let steer_delivery_mode = steer_delivery_mode.or_else(|| {
+        (message.urgent_kind().is_some()
+            && st
+                .presences
+                .get(&recipient_instance_id)
+                .is_some_and(|p| p.state == "busy"))
+        .then(|| {
+            if guidance_mid_turn_ok(st, &message, &message.to, None, Some(conn_id)) {
+                crate::mcp::URGENT_IN_TURN_MODE.to_string()
+            } else {
+                crate::mcp::URGENT_AS_ORDINARY_MODE.to_string()
+            }
+        })
+    });
     let steer_delivery_mode = steer_delivery_mode.or_else(|| {
         (message.intent.is_none()
             && st

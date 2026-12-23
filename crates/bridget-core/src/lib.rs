@@ -22,6 +22,7 @@ pub use execution::{
 pub use host::{HOTE_NON_ATTESTE, host_is_attested, local_host};
 pub use message::{
     AgentType, BridgetMessage, DelegatedOrigin, MessageIntent, MessageOrigin, ThreadNotice,
+    UrgentKind,
 };
 pub use router::{Router, RouterAction, RouterError};
 pub use secret_filter::{SecretFilterMode, SecretFilterOutcome, filter_secrets};

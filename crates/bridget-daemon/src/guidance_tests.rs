@@ -26,6 +26,7 @@ fn facts(action: GuidanceAction) -> GuidanceFacts {
         now: 1000,
         last_interrupt_pair_at: None,
         third_latest_interrupt_target_at: None,
+        urgent: None,
     }
 }
 
@@ -477,4 +478,33 @@ fn edit159_rights_pause_et_gardes() {
     );
     f.carrier_queue_fallback = true;
     assert_eq!(authorize_queue_edit(&f), Ok(()));
+}
+
+#[test]
+fn urgent_peer_enters_the_turn_without_any_control_right() {
+    let mut peer = facts(GuidanceAction::MidTurnDelivery);
+    peer.actor_is_parent = false;
+    assert!(authorize(&peer).is_err(), "un message ordinaire attend");
+    peer.urgent = Some(0);
+    assert_eq!(authorize(&peer), Ok(()));
+    peer.cross_project = true;
+    assert_eq!(authorize(&peer), Ok(()), "autre projet, motif déjà exigé");
+    for action in [GuidanceAction::Steer, GuidanceAction::Interrupt] {
+        let mut control = peer.clone();
+        control.action = action;
+        assert!(authorize(&control).is_err(), "aucun droit {action:?}");
+    }
+    peer.urgent = Some(URGENT_PER_HOUR - 1);
+    assert_eq!(authorize(&peer), Ok(()), "troisième");
+    peer.urgent = Some(URGENT_PER_HOUR);
+    assert!(authorize(&peer).is_err(), "quatrième");
+    peer.urgent = Some(0);
+    peer.paused = true;
+    assert_eq!(authorize(&peer), Err(GuidanceRefusal::ReferentPaused));
+    peer.paused = false;
+    peer.target_has_active_native_task = true;
+    assert!(authorize(&peer).is_err(), "enfant en mission");
+    peer.target_has_active_native_task = false;
+    peer.identity_attested = false;
+    assert!(authorize(&peer).is_err(), "expéditeur non attesté");
 }

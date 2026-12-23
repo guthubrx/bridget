@@ -8683,3 +8683,37 @@ fn bridget_journal_falls_back_to_preserved_task_journal_on_agent_stopped() {
         }
     }
 }
+
+#[test]
+fn urgent_is_declared_and_justified_by_the_sender() {
+    let parse = |value: Value, reply: bool, intent: Option<&str>| {
+        parse_urgent(value.as_object().unwrap(), reply, intent)
+    };
+    let reason = "La livraison attend votre choix de port";
+    let valid = json!({"urgent":{"kind":"decision","reason":reason}});
+    assert!(parse(json!({}), false, None).unwrap().is_none());
+    let (kind, text) = parse(valid.clone(), false, None).unwrap().unwrap();
+    assert_eq!(
+        (kind.reference(), text.as_str()),
+        ("urgent:decision", reason)
+    );
+    assert!(parse(valid.clone(), false, Some("queue")).is_ok());
+    let as_text = json!({"urgent": valid["urgent"].to_string()});
+    assert!(
+        parse(as_text, false, None).unwrap().is_some(),
+        "objet en texte"
+    );
+    assert!(parse(valid.clone(), true, None).is_err(), "demande suivie");
+    assert!(parse(valid, false, Some("steer")).is_err());
+    for invalid in [
+        json!(true),
+        json!({"kind":"blocker"}),
+        json!({"kind":"important","reason":reason}),
+        json!({"kind":"blocker","reason":"court"}),
+        json!({"kind":"blocker","reason":"x".repeat(241)}),
+        json!({"kind":"blocker","reason":"deux lignes\nséparées ici"}),
+        json!({"kind":"blocker","reason":reason,"force":true}),
+    ] {
+        assert!(parse(json!({"urgent":invalid}), false, None).is_err());
+    }
+}

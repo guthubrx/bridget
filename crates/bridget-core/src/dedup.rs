@@ -48,6 +48,10 @@ impl Deduplicator {
         self.enforce_capacity();
     }
 
+    pub fn window_secs(&self) -> u64 {
+        self.window.as_secs()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

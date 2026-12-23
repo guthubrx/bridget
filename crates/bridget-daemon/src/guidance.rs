@@ -29,6 +29,9 @@ pub(crate) enum GuidanceActor {
     InternalPause,
 }
 
+/// Au-delà, une urgence redevient un message ordinaire : tout n'est pas urgent.
+pub(crate) const URGENT_PER_HOUR: u32 = 3;
+
 /// Les preuves sont des faits locaux, jamais des valeurs de from/origin clientes.
 #[derive(Debug, Clone)]
 pub(crate) struct GuidanceFacts {
@@ -53,6 +56,8 @@ pub(crate) struct GuidanceFacts {
     pub now: i64,
     pub last_interrupt_pair_at: Option<i64>,
     pub third_latest_interrupt_target_at: Option<i64>,
+    /// Urgence déclarée : autres urgences admises pour ce couple depuis une heure.
+    pub urgent: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +131,24 @@ pub(crate) fn authorize(facts: &GuidanceFacts) -> Result<(), GuidanceRefusal> {
         return Err(IntentNotPermitted {
             reason: "self_target",
         });
+    }
+    // Recevoir n'est pas piloter : un blocage ou une décision déclarés par un pair
+    // attesté entrent dans le tour sans donner Steer ni Interrupt. Un enfant en
+    // mission garde sa consigne et la pause retient toujours les avis.
+    if facts.action == MidTurnDelivery
+        && let Some(admitted) = facts.urgent
+        && matches!(facts.actor, GuidanceActor::Agent { .. })
+        && !facts.target_has_active_native_task
+    {
+        return if facts.paused {
+            Err(GuidanceRefusal::ReferentPaused)
+        } else if admitted >= URGENT_PER_HOUR {
+            Err(IntentNotPermitted {
+                reason: "urgent_limit",
+            })
+        } else {
+            Ok(())
+        };
     }
     if facts.cross_project {
         return Err(IntentNotPermitted {

@@ -46,6 +46,10 @@ pub(crate) const QUEUED_UNTIL_TURN_END_MODE: &str = "queued_until_turn_end";
 const QUEUED_UNTIL_TURN_END_REASON: &str = "Votre enfant est en pleine mission : ce message ordinaire (intent=queue) ne sera lu qu'à la fin de son tour en cours, qui peut durer longtemps. S'il doit agir maintenant (arrêt, changement de cap), renvoyez-le avec intent=steer : Codex le lit aussitôt, Claude à la fin de l'outil en cours.";
 /// Message ordinaire vers un agent pair actuellement occupé (état busy) : mis en file jusqu'à fin de tour.
 pub(crate) const QUEUED_PEER_BUSY_MODE: &str = "queued_peer_busy";
+pub(crate) const URGENT_IN_TURN_MODE: &str = "urgent_in_turn";
+const URGENT_IN_TURN_REASON: &str = "Urgence admise : le message entre dans le tour en cours du destinataire entre deux outils, sans couper son travail. Si son moteur ne l'accepte pas, il arrive à la fin du tour. Ne le renvoyez pas";
+pub(crate) const URGENT_AS_ORDINARY_MODE: &str = "urgent_as_ordinary";
+const URGENT_AS_ORDINARY_REASON: &str = "Urgence non retenue : trois urgences par heure au plus vers ce destinataire, ou destinataire en mission ou en pause. Le message est conservé et arrivera à sa prochaine pause, avec les autres. Ne le renvoyez pas";
 const QUEUED_PEER_BUSY_REASON: &str = "Le destinataire est en cours de tour (état busy) : ce message ordinaire est enregistré et mis en file d'attente jusqu'à la fin de son tour en cours. Il n'est pas perdu et sera remis automatiquement dès que le destinataire se libère ; ne le renvoyez pas en doublon.";
 /// Refus passagers juste après une mise à jour de Bridget (reconnexion des liens).
 const RECONNECTION_HINT: &str = "Si le motif commence par « refus provisoire », rejouez ce même envoi (même id et issued_at) dans 10 à 30 s : la clé reste ouverte. Sinon le refus est enregistré pour cette clé et un rejeu identique rend le même refus : vérifiez que l'agent est connecté ou occupé (bridget_who), puis faites un nouvel envoi sans id. Après une mise à jour de Bridget, les liens reviennent en quelques secondes à quelques minutes.";
@@ -1788,6 +1792,7 @@ fn execute_send(
             "cross_project_reason",
             "intent",
             "strict_steer",
+            "urgent",
         ],
     )?;
     // Refus de forme avant toute connexion, même celle de résolution UUID.
@@ -1822,6 +1827,7 @@ fn execute_send(
             message: "strict_steer est réservé à intent=steer".into(),
         });
     }
+    let urgent = parse_urgent(arguments, reply, requested_intent)?;
     let cross_project_reason = project_reason(arguments)?;
     let mut to = required_non_empty_string(arguments, "to")?;
     let uuid_prefix =
@@ -1882,8 +1888,15 @@ fn execute_send(
         })?,
         None => now_secs(),
     };
+    let body = match &urgent {
+        Some((kind, reason)) => format!("[{} : {reason}]\n\n{body}", kind.label()),
+        None => body,
+    };
     let mut message = BridgetMessage::new(principal, to, body);
     message.id = id.clone();
+    if let Some((kind, _)) = urgent {
+        message.references.push(kind.reference().to_string());
+    }
     message.reply = reply;
     message.reply_timeout = reply_timeout;
     message.in_reply_to = in_reply_to;
@@ -3160,6 +3173,61 @@ fn fetch_ledger_requests(
         },
     }
 }
+fn urgent_reason(mode: Option<&str>) -> Option<&'static str> {
+    match mode {
+        Some(URGENT_IN_TURN_MODE) => Some(URGENT_IN_TURN_REASON),
+        Some(URGENT_AS_ORDINARY_MODE) => Some(URGENT_AS_ORDINARY_REASON),
+        _ => None,
+    }
+}
+
+/// L'expéditeur déclare l'urgence et la justifie en une phrase ; Bridget ne la
+/// devine jamais depuis le texte.
+fn parse_urgent(
+    arguments: &serde_json::Map<String, Value>,
+    reply: bool,
+    intent: Option<&str>,
+) -> Result<Option<(bridget_core::UrgentKind, String)>, ToolError> {
+    let Some(value) = arguments.get("urgent") else {
+        return Ok(None);
+    };
+    let invalid = || {
+        ToolError::InvalidParams(
+            "urgent attend {\"kind\":\"blocker\" ou \"decision\",\"reason\":\"ce qui est bloqué ou à trancher, en une phrase de 12 à 240 caractères\"}. Aucun envoi effectué.".to_string(),
+        )
+    };
+    // Schéma court : certains clients envoient l'objet en texte JSON.
+    let decoded = value
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let object = decoded
+        .as_ref()
+        .unwrap_or(value)
+        .as_object()
+        .filter(|o| o.len() == 2)
+        .ok_or_else(invalid)?;
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .and_then(bridget_core::UrgentKind::parse)
+        .ok_or_else(invalid)?;
+    let reason = object
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| {
+            (12..=240).contains(&r.chars().count())
+                && !r.chars().any(bridget_core::is_disallowed_control)
+                && !r.contains('\n')
+        })
+        .ok_or_else(invalid)?;
+    if reply || !matches!(intent, None | Some("queue")) {
+        return Err(ToolError::InvalidParams(
+            "urgent est réservé à un message ordinaire : reply=false et intent absent ou queue. Pour obtenir une réponse, demandez au destinataire de vous écrire en retour. Aucun envoi effectué.".to_string(),
+        ));
+    }
+    Ok(Some((kind, reason.to_string())))
+}
 
 pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssue) -> Value {
     match issue {
@@ -3192,6 +3260,9 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
             } else if delivery_mode.as_deref() == Some(QUEUED_UNTIL_TURN_END_MODE) {
                 result["delivery_mode"] = json!(QUEUED_UNTIL_TURN_END_MODE);
                 result["reason"] = json!(QUEUED_UNTIL_TURN_END_REASON);
+            } else if let Some(reason) = urgent_reason(delivery_mode.as_deref()) {
+                result["delivery_mode"] = json!(delivery_mode);
+                result["reason"] = json!(reason);
             } else if delivery_mode.as_deref() == Some(QUEUED_PEER_BUSY_MODE) {
                 result["delivery_mode"] = json!(QUEUED_PEER_BUSY_MODE);
                 result["reason"] = json!(QUEUED_PEER_BUSY_REASON);
@@ -3250,6 +3321,9 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                     result["reason"] = json!(format!(
                         "{QUEUED_UNTIL_TURN_END_REASON} ; {REJEU_A_L_IDENTIQUE}"
                     ));
+                } else if let Some(reason) = urgent_reason(delivery_mode.as_deref()) {
+                    result["delivery_mode"] = json!(delivery_mode);
+                    result["reason"] = json!(format!("{reason} ; {REJEU_A_L_IDENTIQUE}"));
                 } else if delivery_mode.as_deref() == Some(QUEUED_PEER_BUSY_MODE) {
                     result["delivery_mode"] = json!(QUEUED_PEER_BUSY_MODE);
                     result["reason"] =
@@ -3659,7 +3733,7 @@ fn truncate_compact_description(raw: &str, max_chars: usize) -> String {
 fn compact_tool_description(name: &str, raw: &str) -> String {
     match name {
         "bridget_send" => {
-            "Envoyer (intent=queue|steer|interrupt) ou avis sans réveil (information, reply=false)."
+            "Envoyer (intent=queue|steer|interrupt|information). urgent={kind:blocker|decision,reason}."
                 .to_owned()
         }
         "bridget_cancel" => {
@@ -3824,6 +3898,12 @@ pub(crate) fn compact_discovery_tools(catalogue: Vec<Value>) -> Vec<Value> {
                 } else if name == "bridget_wake" {
                     for &field in COMPACT_WAKE_FIELDS {
                         if let Some(val) = src_props.get(field) {
+                            insert_prop(&mut props, field, val);
+                        }
+                    }
+                } else if name == "bridget_send" {
+                    for (field, val) in src_props {
+                        if field != "strict_steer" {
                             insert_prop(&mut props, field, val);
                         }
                     }
@@ -4268,6 +4348,7 @@ pub(crate) fn tools() -> Vec<Value> {
                     "body": { "type": "string", "minLength": 1 },
                     "cross_project_reason": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Motif volontaire d'un échange hors projet ; 1–512 octets UTF-8 sans contrôles. Ne pas déduire le motif depuis body. Le warning est rendu hors corps." },
                     "intent": { "type": "string", "enum": ["queue", "steer", "interrupt", "information"], "default": "queue", "description": "information : conserver au journal sans réveiller le modèle, sans reply ni in_reply_to. queue : remise normale, peut lancer un tour au repos. steer : guider le tour courant (Codex ; Claude à la fin de l'outil en cours) avec reply absent ou false ; sur ACP, ou Claude sans tour actif, bascule automatiquement en file pour le tour suivant dans la même session (delivery_mode=queued_next_turn, sans annuler la mission ni perdre le worktree), sauf si strict_steer=true. interrupt : interrompre et lancer un tour, selon droits ; refusé sur une mission native active (mission_active) : utiliser steer. Pour un agent ordinaire, ces deux guidages exigent un lien de parent vers son enfant dans le même projet ; les pairs sont refusés avec not_parent. Ne pas annuler une mission (bridget_task_cancel) au seul motif que le guidage en plein tour est indisponible. Les contrôles humains et boucles autorisées gardent leurs droits propres. Un résultat attendu garde son parcours normal." },
+                    "urgent": { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "type": "string", "enum": ["blocker", "decision"] }, "reason": { "type": "string", "minLength": 12, "maxLength": 240 } }, "description": "Seulement si vous êtes bloqué ou si une décision ne peut pas attendre : le message entre dans le tour en cours du destinataire, sans couper son travail. reason : ce qui est bloqué ou à trancher, en une phrase. Trois par heure au plus vers un même agent ; au-delà, le message devient ordinaire et le reçu le dit. Un message ordinaire arrive à sa prochaine pause. Incompatible avec reply=true." },
                     "strict_steer": { "type": "boolean", "default": false, "description": "Réservé à intent=steer. Par défaut (false), si le moteur cible ne peut pas être guidé maintenant (ACP, ou Claude sans tour actif), Bridget met la consigne en file pour le tour suivant dans la même session et renvoie delivery_mode=queued_next_turn. Passer true pour exiger un refus steer_unavailable au lieu de la mise en file." },
                     "reply": { "type": "boolean", "default": false, "description": "Demander une réponse suivie. reply=true est incompatible avec steer. Pour une demande à un pair, utiliser queue avec reply=true." },
                     "reply_timeout": { "type": "integer", "minimum": 1, "description": "Délai de réponse en secondes, 60 si omis avec reply=true. Commence à l’admission et inclut l’attente en file ; choisir avant le premier envoi." },

@@ -9496,6 +9496,222 @@ fn guidance156_midturn_pair_attend_fin_de_tour() {
     let _ = std::fs::remove_file(config.db_path);
 }
 
+/// Décision 286 : trois urgences par heure entrent dans le tour, la quatrième et
+/// tout message ordinaire attendent. Un rejeu garde sa place.
+#[test]
+fn urgent_messages_enter_the_turn_up_to_the_hourly_limit() {
+    let (mut st, config) = state_with_registered_agent("urgent_messages_enter_the_turn");
+    let (writer, mut reader) = control_socket("urgent_messages_enter_the_turn");
+    st.connections.insert("conn-1".into(), writer);
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "guidance-client",
+        "012_scope_urgent_messages_enter_the_turn",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    let mut send = |id: &str, references: &[&str]| {
+        let motif = match references {
+            ["urgent:blocker"] => "[BLOCAGE : port occupé]",
+            ["urgent:decision"] => "[DÉCISION : port à choisir]",
+            _ => "",
+        };
+        let mut message = idempotent_message(&format!("{motif} texte {id}"));
+        message.references = references.iter().map(|r| r.to_string()).collect();
+        message.id = id.into();
+        handle_wrapper_message(
+            "guidance-client",
+            WrapperToDaemon::SendIdempotent {
+                message,
+                message_id: id.into(),
+                issued_at: unix_now_secs(),
+            },
+            &shared,
+        )
+        .unwrap();
+        match read_control(&mut reader) {
+            DaemonToWrapper::DeliverIdempotent { mid_turn_ok, .. } => mid_turn_ok,
+            other => panic!("remise attendue : {other:?}"),
+        }
+    };
+    assert_eq!(send("ordinaire", &[]), Some(false));
+    assert_eq!(
+        send("sans-motif", &["urgent:blocker", "autre"]),
+        Some(false),
+        "mention forgée sans motif"
+    );
+    assert_eq!(send("urgence-1", &["urgent:blocker"]), Some(true));
+    assert_eq!(send("urgence-2", &["urgent:decision"]), Some(true));
+    assert_eq!(send("inconnue", &["urgent:autre"]), Some(false));
+    assert_eq!(send("urgence-3", &["urgent:blocker"]), Some(true));
+    assert_eq!(send("urgence-4", &["urgent:blocker"]), Some(false));
+    let st = shared.lock().unwrap();
+    let sender = "89000000-0000-4000-8000-000000000200";
+    let target = idempotent_message("cible").to;
+    let count = |place: &str| {
+        st.idempotency
+            .count_urgent_pair(sender, &target, unix_timestamp() - 3600, place)
+            .unwrap()
+    };
+    let mut first = idempotent_message("[BLOCAGE : port occupé] texte urgence-1");
+    first.id = "urgence-1".into();
+    assert_eq!(
+        count(&format!("urgence-1:{}", first.content_key())),
+        0,
+        "rejeu : garde sa place"
+    );
+    assert_eq!(count("urgence-1:autre-texte"), 3, "identifiant repris");
+    drop(st);
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+/// Un enfant du même projet entre déjà dans le tour de son parent : ses blocages
+/// ne sont ni comptés ni plafonnés.
+#[test]
+fn urgent_from_a_child_never_ranks_after_its_ordinary_messages() {
+    let (mut st, config) = state_with_registered_agent("urgent_from_a_child");
+    let (writer, mut reader) = control_socket("urgent_from_a_child");
+    st.connections.insert("conn-1".into(), writer);
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "guidance-client",
+        "012_scope_urgent_from_a_child",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    guidance156_link_parent(&mut shared.lock().unwrap(), "conn-1", "guidance-client");
+    for index in 0..5 {
+        let id = format!("enfant-{index}");
+        let mut message = idempotent_message(&format!("[BLOCAGE : port occupé] essai {index}"));
+        message.references = vec!["urgent:blocker".into()];
+        message.id = id.clone();
+        handle_wrapper_message(
+            "guidance-client",
+            WrapperToDaemon::SendIdempotent {
+                message,
+                message_id: id,
+                issued_at: unix_now_secs(),
+            },
+            &shared,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                read_control(&mut reader),
+                DaemonToWrapper::DeliverIdempotent {
+                    mid_turn_ok: Some(true),
+                    ..
+                }
+            ),
+            "blocage {index}"
+        );
+    }
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
+fn long_turn_gets_one_line_per_hour_without_message_content() {
+    let (mut st, config) = state_with_registered_agent("long_turn_gets_one_line");
+    let (writer, mut reader) = control_socket("long_turn_gets_one_line");
+    st.connections.insert("conn-1".into(), writer);
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "guidance-client",
+        "012_scope_long_turn_gets_one_line",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    handle_wrapper_message(
+        "guidance-client",
+        WrapperToDaemon::SendIdempotent {
+            message: idempotent_message("contenu confidentiel"),
+            message_id: "attente-1".into(),
+            issued_at: unix_now_secs(),
+        },
+        &shared,
+    )
+    .unwrap();
+    let _ = read_control(&mut reader);
+    let mut st = shared.lock().unwrap();
+    let instance = st.conn_instances["conn-1"].clone();
+    let start = Instant::now();
+    {
+        let presence = st.presences.get_mut(&instance).unwrap();
+        presence.state = "busy".into();
+        presence.turn_attest = true;
+        presence.transport = "t3code".into();
+        presence.agent_type = "claude".into();
+        presence.busy_period_start = Some(start);
+    }
+    // Une connexion d'outil partage l'instance : elle ne reçoit jamais la ligne.
+    let (tool, _tool_reader) = control_socket("long_turn_tool");
+    st.connections.insert("conn-outil".into(), tool.clone());
+    st.conn_instances
+        .insert("conn-outil".into(), instance.clone());
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    assert!(
+        long_turn_lines(&mut st, at(3599)).is_empty(),
+        "première heure"
+    );
+    let lines = long_turn_lines(&mut st, at(3600));
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].2.starts_with("1 message attend"), "{}", lines[0].2);
+    assert!(!lines[0].2.contains("confidentiel"));
+    assert!(!Arc::ptr_eq(&lines[0].0, &tool), "lien principal");
+    assert!(
+        long_turn_lines(&mut st, at(7100)).is_empty(),
+        "une par heure"
+    );
+    assert_eq!(long_turn_lines(&mut st, at(7200)).len(), 1);
+    st.presences.get_mut(&instance).unwrap().agent_type = "cursor".into();
+    assert!(
+        long_turn_lines(&mut st, at(11_000)).is_empty(),
+        "moteur non guidable"
+    );
+    st.presences.get_mut(&instance).unwrap().agent_type = "codex".into();
+    assert_eq!(long_turn_lines(&mut st, at(11_000)).len(), 1);
+    st.presences.get_mut(&instance).unwrap().dnd_until =
+        Some(Instant::now() + Duration::from_secs(600));
+    assert!(
+        long_turn_lines(&mut st, at(15_000)).is_empty(),
+        "ne pas déranger"
+    );
+    st.presences.get_mut(&instance).unwrap().dnd_until = None;
+    crate::referent_control::set(
+        st.store.connection(),
+        crate::referent_control::ControlMutation {
+            command_id: "pause286",
+            expected_generation: 0,
+            paused: Some(true),
+            auto_objectives_cap: None,
+            reason: Some("essai286"),
+            actor: "human",
+            now: unix_now_secs(),
+            agent_posture: None,
+            auto_reassignment: None,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(long_turn_lines(&mut st, at(20_000)).is_empty(), "pause");
+    drop(st);
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
+fn long_turn_line_stays_short_with_many_senders() {
+    let names: Vec<String> = (0..9)
+        .map(|i| format!("Agent\n{i} {}", "x".repeat(300)))
+        .collect();
+    let line = long_turn_line(95, &names, "cible");
+    assert!(line.starts_with("95 messages attendent"));
+    assert!(line.contains("et 5 autres"));
+    assert!(!line.contains('\n') && line.chars().count() < 520, "{line}");
+}
+
 #[test]
 fn guidance156_midturn_enfant_vers_parent_immediat() {
     let (mut st, config) =

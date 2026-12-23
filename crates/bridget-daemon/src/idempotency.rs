@@ -1433,6 +1433,46 @@ impl IdempotencyStore {
             .map_err(Into::into)
     }
 
+    /// La table existante n'admet que `steer` et `interrupt` : l'issue `urgent`
+    /// distingue ces lignes sans changer le format enregistré.
+    /// Autres urgences admises du couple depuis `since`. Une urgence déjà admise le
+    /// reste au rejeu et après une coupure : elle ne consomme qu'une place.
+    pub(crate) fn count_urgent_pair(
+        &self,
+        actor: &str,
+        target: &str,
+        since: i64,
+        message_id: &str,
+    ) -> Result<u32, IdempotencyError> {
+        self.conn
+            .query_row(
+                "SELECT CASE WHEN EXISTS(SELECT 1 FROM guidance_events
+                    WHERE actor=?1 AND target=?2 AND action='steer' AND outcome='urgent' AND message_id=?4)
+                 THEN 0 ELSE (SELECT COUNT(*) FROM guidance_events
+                    WHERE actor=?1 AND target=?2 AND action='steer' AND outcome='urgent' AND at>=?3) END",
+                params![actor, target, since, message_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn record_urgent_once(
+        &self,
+        at: i64,
+        actor: &str,
+        target: &str,
+        message_id: &str,
+    ) -> Result<(), IdempotencyError> {
+        self.conn.execute(
+            "INSERT INTO guidance_events(at,actor,target,action,path,message_id,outcome)
+             SELECT ?1,?2,?3,'steer','send_idempotent',?4,'urgent'
+             WHERE NOT EXISTS(SELECT 1 FROM guidance_events
+                WHERE actor=?2 AND target=?3 AND action='steer' AND outcome='urgent' AND message_id=?4)",
+            params![at, actor, target, message_id],
+        )?;
+        Ok(())
+    }
+
     /// O(log n+k), compteur et THIRD_LATEST admis cible pour retry_after exact.
     /// Même si k>3, ce fait désigne le3e plus récent, pas MIN(toute la fenêtre).
     /// Aucun timestamp si moins de3 ; since inclusif, expiry third+600<=now.

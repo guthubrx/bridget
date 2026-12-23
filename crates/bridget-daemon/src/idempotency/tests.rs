@@ -5201,6 +5201,7 @@ fn edit159_promote_demande_close_juste_avant_ne_promeut_pas() {
         now: NOW,
         last_interrupt_pair_at: None,
         third_latest_interrupt_target_at: None,
+        urgent: None,
     };
     store
         .conn
@@ -5304,6 +5305,7 @@ fn edit159_promote_echeance_juste_avant_ne_promeut_pas() {
             now: NOW,
             last_interrupt_pair_at: None,
             third_latest_interrupt_target_at: None,
+            urgent: None,
         };
         if deadline == "request" {
             store
@@ -5389,6 +5391,7 @@ fn edit159_promote_pose_la_reservation_de_tour() {
         now: NOW,
         last_interrupt_pair_at: None,
         third_latest_interrupt_target_at: None,
+        urgent: None,
     };
     let (receipt, effect, _notice) = store
         .apply_promote(
@@ -5526,6 +5529,7 @@ fn edit159_promote_rejeu_meme_resultat() {
         now: NOW,
         last_interrupt_pair_at: None,
         third_latest_interrupt_target_at: None,
+        urgent: None,
     };
     let (first, effect, _notice) = store
         .apply_promote(
@@ -5624,6 +5628,7 @@ fn edit159_promote_panne_apres_transaction_relivre_en_file_ordinaire() {
         now: NOW,
         last_interrupt_pair_at: None,
         third_latest_interrupt_target_at: None,
+        urgent: None,
     };
     let (receipt, _, _notice) = store
         .apply_promote(
@@ -5706,6 +5711,7 @@ fn edit159_promote_not_held_pour_message_libere() {
         now: NOW,
         last_interrupt_pair_at: None,
         third_latest_interrupt_target_at: None,
+        urgent: None,
     };
     assert!(store.release_next_held("agent-2", NOW).unwrap().0.is_some());
     let (receipt, effect, _notice) = store
@@ -5776,6 +5782,7 @@ fn edit159_promote_pause_agent_refuse() {
         now: NOW,
         last_interrupt_pair_at: None,
         third_latest_interrupt_target_at: None,
+        urgent: None,
     };
     store
         .conn

@@ -72,6 +72,37 @@ pub struct DelegatedOrigin {
     pub child_ref: String,
 }
 
+/// Seules raisons d'entrer dans le tour en cours d'un pair (décision 286).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrgentKind {
+    Blocker,
+    Decision,
+}
+
+impl UrgentKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "blocker" => Some(Self::Blocker),
+            "decision" => Some(Self::Decision),
+            _ => None,
+        }
+    }
+
+    pub fn reference(self) -> &'static str {
+        match self {
+            Self::Blocker => "urgent:blocker",
+            Self::Decision => "urgent:decision",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blocker => "BLOCAGE",
+            Self::Decision => "DÉCISION",
+        }
+    }
+}
+
 /// Message normalisé qui circule entre agents via le daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgetMessage {
@@ -159,6 +190,22 @@ fn default_hops() -> i32 {
 }
 
 impl BridgetMessage {
+    /// Urgence déclarée par l'expéditeur. Jamais déduite du texte ; ne donne
+    /// aucun droit : le daemon décide seul de la remise pendant un tour.
+    pub fn urgent_kind(&self) -> Option<UrgentKind> {
+        [UrgentKind::Blocker, UrgentKind::Decision]
+            .into_iter()
+            .find(|kind| {
+                self.references.iter().any(|r| r == kind.reference())
+                    // Une mention sans son motif en tête ne vaut rien.
+                    && self
+                        .body
+                        .strip_prefix(&format!("[{} : ", kind.label()))
+                        .and_then(|rest| rest.split_once(']'))
+                        .is_some_and(|(reason, _)| !reason.trim().is_empty())
+            })
+    }
+
     /// Crée un nouveau message avec un ID généré et les hops par défaut.
     pub fn new(from: impl Into<String>, to: impl Into<String>, body: impl Into<String>) -> Self {
         let id = uuid::Uuid::new_v4()
