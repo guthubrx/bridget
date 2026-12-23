@@ -64,3 +64,9 @@ Références consultées le 21 décembre 2026. [Fonctionnement du journal et ver
 ## Réouverture d’une réponse longue
 
 La première correction déplace la recopie. La lecture du même fichier pendant celle-ci peut encore suspendre la boucle pendant 31 secondes. Le suivi doit donc attendre de façon asynchrone la fin de la recopie avant de rouvrir le fichier. Les demandes de statut et les connexions restent disponibles. La mesure suivante isole une seconde attente dans une réponse de 7 268 étapes. Une lecture complète a recherché 12 650 résultats d’outil pour 451 ajouts. Une même étape avec la même empreinte prouve déjà l’existence du résultat. Vérifier cette référence locale pendant la transaction, conserver les mises à jour de statut et ne relire la table des sorties que pour les étapes nouvelles ou différentes. Comparer les pauses et relire le résultat après fermeture.
+
+## Intégration de la gestion des abonnements
+
+Les deux Mac et le portail associé utilisent la même commande de gestion. Seul le poste de mesure habilité parle à la console locale. Il vérifie les droits, relit la cible, puis utilise une opération autorisée. Ni les identifiants de session internes ni le journal de connexion ne circulent dans la page. La consultation du fournisseur reste dans le navigateur. Les règles de préparation ciblée sont extraites à la construction de la révision qualifiée et conservées dans le dépôt privé.
+
+Contrôler la séparation des comptes en clair, en sombre et sur téléphone. Comparer les fiches et les quotas en lecture seule. Après installation, vérifier les services et les droits des deux Mac et du portail. Au besoin restaurer le code précédent, en conservant les profils et les reçus.

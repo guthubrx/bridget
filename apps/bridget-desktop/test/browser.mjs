@@ -85,13 +85,16 @@ try{
   page=await ctx.newPage()
   page.setDefaultTimeout(7500)
   page.on('pageerror',err=>failures.push(err.message))
-  let conflicts=0,disconnecting=false
+  let conflicts=0,disconnecting=false,cutting=false,interruptedReads=0
   page.on('response',res=>{
     if(res.status()===409&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='draft')conflicts++
     else if(readings.mode==='offline'&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='overview')readings.refusals++
+    // Une lecture périodique peut croiser l’arrêt volontaire avant le signal hors ligne.
+    else if(cutting&&!owner.store.db.isOpen&&res.status()===400&&res.url().endsWith('/api')&&
+      res.request().postDataJSON().name==='subagents'&&res.request().postDataJSON().station===owner.id)interruptedReads++
     else if(disconnecting&&res.status()===401&&res.url().endsWith('/api'))return
     else if(res.status()>=400&&!res.url().includes('favicon')&&!(res.request().postDataJSON()?.name==='changes'&&!owner.station.service.store.db.isOpen))
-      failures.push(res.status()+' '+res.url()+' '+res.request().postDataJSON()?.name)
+      failures.push(res.status()+' '+res.url()+' '+res.request().postDataJSON()?.name+' · poste des fils '+(owner.station.service.store.db.isOpen?'ouvert':'fermé'))
   })
   const fragment='#compte=studio%40example.test&moteur=codex&machine=berges&action=connecter'
   const limits='?view=energy&tab=limits'
@@ -140,15 +143,19 @@ try{
   const draft=await page.inputValue('#msg')
   compare(before,await page.screenshot({scale:'css',animations:'disabled'}))
   await journey(page,owner,ids,output,readings,async button=>{
-    const [opened]=await Promise.all([ctx.waitForEvent('page'),button.click()])
-    try{
-      await opened.waitForURL(/\/outils\?/)
-      const link=new URL(opened.url())
-      assert.equal(link.origin,origin)
-      assert.equal(link.search,'?view=energy&tab=limits')
-      assert.deepEqual(Object.fromEntries(new URLSearchParams(link.hash.slice(1))),{
-        compte:'studio@example.test',moteur:'codex',machine:'berges',action:'connecter'})
-    }finally{await opened.close()}
+    await button.click()
+    assert.match(await page.innerText('#modal'),/berges/)
+    await page.click('#modal [type=submit]')
+    await page.getByText('TEST',{exact:true}).waitFor()
+    assert.equal(await page.locator('#modal [data-act=providerPage]').count(),1)
+    const refreshed=page.waitForResponse(res=>{
+      if(!res.url().endsWith('/api')||!res.ok())return false
+      const {name,params}=res.request().postDataJSON()
+      return name==='overview'&&params.connections&&params.refresh
+    })
+    await page.keyboard.press('Escape')
+    await refreshed
+    await page.waitForSelector('.ovAccountStations')
   })
   await panel('kairn')
   await page.getByText('Profil en travers coté',{exact:true}).first().waitFor()
@@ -240,8 +247,11 @@ try{
   await page.mouse.move(1,1)
   await page.waitForFunction(()=>document.getAnimations().every(a=>a.playState!=='running'||a.effect.getTiming().iterations===Infinity))
   await capture('web-05-sombre')
+  cutting=true
   await owner.close()
   await page.waitForSelector('.offlineStatus')
+  cutting=false
+  assert.ok(interruptedReads<=1)
   assert.equal(await page.locator('#send').isDisabled(),true)
   assert.ok(await page.locator('#msg').evaluate(el=>el.readOnly))
   await capture('web-07-coupure')
@@ -259,6 +269,12 @@ try{
   await page.click('#tools [data-act=returnToWork]')
   await owner.open()
   await page.waitForSelector('.offlineStatus',{state:'detached'})
+  const recovered=await page.evaluate(async body=>{
+    const response=await fetch('./api',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body)})
+    return response.ok&&Array.isArray((await response.json()).value)
+  },{name:'subagents',station:owner.id,params:{id:p.id}})
+  assert.equal(recovered,true,'Les sous-agents sont à nouveau accessibles depuis le navigateur associé.')
+  console.log('Lectures des sous-agents interrompues pendant la coupure volontaire',interruptedReads)
   assert.equal(await page.inputValue('#msg'),next.draft.text)
   await page.click('#mobileMenuBtn')
   await page.click('#btnSettings')

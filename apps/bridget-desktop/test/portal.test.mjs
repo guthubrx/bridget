@@ -2,13 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
-import { favorite,toolPath,returnPath,accountLoginUrl } from '../renderer/routes.mjs'
+import { favorite,toolPath,returnPath } from '../renderer/routes.mjs'
 import { transform } from '../scripts/portal.mjs'
 
 test('le retour d’identification préserve la connexion ciblée vers la console',()=>{
   const source=readFileSync(new URL('../renderer/portal-entry.js',import.meta.url),'utf8')
   const origin='https://gestion.example.test'
-  const url=new URL(accountLoginUrl(origin,{engine:'codex',email:'studio+dev@example.test',machine:'berges',action:'connecter'}))
+  const url=new URL('/outils?view=energy&tab=limits#compte=studio%2Bdev%40example.test&moteur=codex&machine=berges&action=connecter',origin)
   const returned=new URL('/bureau/?view=energy&tab=limits'+url.hash,origin)
   function follow(hash,path=returned.pathname){
     let dest
@@ -20,20 +20,6 @@ test('le retour d’identification préserve la connexion ciblée vers la consol
   assert.equal(follow(returned.hash.replace('action=connecter','action=logout')),undefined)
   assert.equal(follow(returned.hash,'/outils'),undefined)
   assert.equal(follow('#bt=jeton-fictif'),'/outils'+returned.search+'#bt=jeton-fictif')
-})
-
-test('la connexion ouvre la console pour un seul compte et une seule machine',()=>{
-  const origin='https://gestion.example.test'
-  const target={engine:'codex',email:'studio+dev@example.test',machine:'berges',action:'connecter'}
-  const url=new URL(accountLoginUrl(origin,target))
-  assert.equal(url.origin,origin)
-  assert.equal(url.pathname,'/outils')
-  assert.equal(url.search,'?view=energy&tab=limits')
-  assert.deepEqual(Object.fromEntries(new URLSearchParams(url.hash.slice(1))),{
-    compte:target.email,moteur:'codex',machine:'berges',action:'connecter'})
-  assert.throws(()=>accountLoginUrl(origin,{...target,machine:'berges&machine=cartae'}))
-  assert.throws(()=>accountLoginUrl('http://gestion.example.test',target))
-  assert.throws(()=>accountLoginUrl(origin,{...target,action:'logout_first'}))
 })
 
 test('les anciens favoris rejoignent la fonction demandée, sans accepter une cible externe',()=>{

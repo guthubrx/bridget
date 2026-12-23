@@ -14,7 +14,8 @@ import { createReceiptReader } from '../renderer/checks.mjs'
 import { readRequest, checkRequest, checkAnchors, json, replyFailure, handleRemote, exclusive, whileListening } from './network.mjs'
 import { Devices, createPortal } from './web.mjs'
 import { anchorScope,localReferences,verifiedLinks } from './anchors.mjs'
-import { checkOverview,readIsolated } from './overview.mjs'
+import { accountManager } from './accounts.mjs'
+import { checkOverview,readIsolated,accountRequest as localAccounts } from './overview.mjs'
 import { ArchiveSync } from './sync.mjs'
 import { connectPeers, stationId } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
@@ -41,7 +42,7 @@ function configOf(dir){
   const config=JSON.parse(readFileSync(file,'utf8'))
   return {...config,retirements:verifiedRetirements(dir,config)}
 }
-export async function startStation({dir,config=configOf(dir),binary,cli,env,network,measure}){
+export async function startStation({dir,config=configOf(dir),binary,cli,env,network,measure,accountRequest=localAccounts}){
   const {id,label,portal}=config
   requireThat(stationId(id)&&typeof label==='string','Nom de poste invalide.')
   const release=exclusive(dir)
@@ -103,6 +104,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     }
     let transfer
     const reports=new Map()
+    const subscription=accountManager(accountRequest)
     const resolving=new Map()
     const journalMemo={} // Local à ce profil, jamais transmis au poste demandeur.
     const canLink=peer=>peer?.control===true||peer?.id===config.measurements&&peer?.readLinks===true
@@ -110,6 +112,17 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       requireThat(q&&typeof q==='object','Opération inconnue.')
       const sender=config.peers?.find(p=>p.id===from)
       const control=from===id||sender?.control===true
+      if(q.action==='subscription'){
+        requireThat(control&&id===config.measurements&&config.tools===true&&portal?.requireSSO===true&&
+          (from===id||!q.device),'Gestion réservée au poste de contrôle.')
+        active++
+        return subscription(JSON.stringify([from,q.device||null]),q.params).finally(()=>{
+          active--
+          if(['save','switch','refresh','connect','replace','add','cancel','poll'].includes(q.params?.op)){
+            for(const key of reports.keys())if(String(key).startsWith('limits'))reports.delete(key)
+          }
+        })
+      }
       if(q.action==='measures'){
         requireThat(control&&id===config.measurements,'Lecture réservée au poste de contrôle.')
         checkOverview(q.params)
@@ -244,6 +257,11 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     function invoke(q,device){
       checkRequest(q)
       if(q.name==='stations')return info()
+      if(q.name==='subscription'){
+        requireThat(stationId(config.measurements)&&(!device||config.tools===true&&portal?.requireSSO===true&&id===config.measurements),
+          'Ouvrez le bureau de gestion avec un appareil associé.')
+        return manage(config.measurements,{action:'subscription',params:q.params,device:device||''})
+      }
       if(q.name==='overview')return overview(q.station,q.params,device)
       if(q.station&&q.station!==id){
         requireThat(mesh,'Poste inaccessible.')

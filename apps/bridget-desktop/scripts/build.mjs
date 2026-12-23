@@ -82,3 +82,12 @@ writeFileSync(join(vendor,'efficiency.mjs'),panel
   .replace('const col = cols[c.class_code] || cols.other;', 'const col = cols.S;')
   .replace(/\$\{(r\.cls_[sabc]|s\.tasks|d\.events_count|d\.buckets_count)\}/g,(_,key)=>'${esc('+key+')}')
   .replace('qRows.slice(0, 12).map','qRows.map'))
+
+// Les règles de préparation ciblée proviennent de la révision qualifiée du service.
+// Le dépôt privé a été créé avant cette correction du service public.
+const {execFileSync}=await import('node:child_process')
+const app=execFileSync('git',['show','f27408b125870874414a2d85a99873c59753c699:crates/bridget-daemon/assets/console/app.js'],{cwd:root,encoding:'utf8'})
+const targets=app.slice(app.indexOf('function resolveSubscriptionMachineTargets('),app.indexOf('async function handleManageUsageAccount('))
+if(!targets.startsWith('function resolveSubscriptionMachineTargets(')||!targets.includes('function verifyPreparedConnections('))
+  throw Error('Règles de connexion ciblée introuvables.')
+writeFileSync(join(root,'main/vendor/targets.mjs'),targets+'\nexport {resolveSubscriptionMachineTargets,verifyPreparedConnections}\n')

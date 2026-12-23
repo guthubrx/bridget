@@ -311,6 +311,13 @@ function connectionView(data,status){
 
 export function publicLimits(data,now=seconds(),withAccountEmail=false,status){
   requireThat(Array.isArray(data?.subscriptions)&&data.subscriptions.length<=1000,'Quotas indisponibles.')
+  if(withAccountEmail){
+    // Un ancien relevé déconnecté ne constitue pas un second abonnement.
+    const active=new Set(data.subscriptions.filter(s=>s.logged_in===true&&typeof s.account_email==='string'&&s.account_email.includes('@'))
+      .map(s=>accountKey(s.engine,s.account_email)))
+    data={...data,subscriptions:data.subscriptions.filter(s=>s.logged_in!==false||typeof s.account_email!=='string'||
+      !active.has(accountKey(s.engine,s.account_email)))}
+  }
   const connections=withAccountEmail?connectionView(data,status):null
   const accounts=data.subscriptions.map(r=>{
     const listed=list(r.machines)
@@ -330,6 +337,16 @@ export function publicLimits(data,now=seconds(),withAccountEmail=false,status){
     const email=r.account_email
     const identity=withAccountEmail&&typeof email==='string'&&email.length<=254&&
       /^[a-z0-9.!#$%&'*+=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email)?{email}:{}
+    if(identity.email){
+      const matches=list(data.arbitrage).filter(pool=>pool.engine===r.engine).flatMap(pool=>list(pool.ranking))
+        .filter(a=>a.account_key?.toLowerCase()===identity.email.toLowerCase())
+      const a=matches[0]
+      identity.plan=clean(a?.plan_label||r.plan_type,60)
+      identity.price=Number.isFinite(a?.monthly_price)?a.monthly_price:null
+      identity.currency=a?.currency==='€'?'€':'$'
+      identity.resets=count(a?.manual_resets_available??r.manual_resets_available)
+      identity.expirations=list(a?.manual_reset_expirations||r.manual_reset_expirations).filter(t=>Number.isSafeInteger(t)&&t>now).sort((a,b)=>a-b)
+    }
     return {engine:clean(r.engine),label,observed,machines,windows,stale,ttl,observationsStale,renewal:quotaRenewal(data,r),disabled:r.logged_in===false,
       fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits,...identity,
       ...(connections?{placements:connections(r,identity.email)}:{})}
@@ -340,15 +357,18 @@ function privateFile(path){
   const st=lstatSync(path)
   requireThat(st.isFile()&&st.uid===process.getuid()&&!(st.mode&0o077),'Source de mesure non protégée.')
 }
-async function consoleRead(home,name,simulation){
+export function accountRequest(path,body){
+  return consoleRead(join(homedir(),'.cache','bridget-core'),path,body,45000)
+}
+async function consoleRead(home,name,body,timeout=12000){
   const file=join(home,'console-session.json')
   privateFile(file)
   const auth=JSON.parse(readFileSync(file,'utf8'))
   requireThat(auth.port===4747&&/^[a-z0-9-]+$/i.test(auth.client_token||'')&&/^[a-z0-9-]+$/i.test(auth.session_id||''),
     'La console locale ne fournit pas de lecture.')
-  const response=await fetch('http://127.0.0.1:4747/api/'+name,{redirect:'error',signal:AbortSignal.timeout(12000),
-    ...(simulation?{method:'POST',body:JSON.stringify(simulation)}:{}),
-    headers:{...(simulation?{origin:'http://127.0.0.1:4747','content-type':'application/json'}:{}),cookie:'bridget_console_sid_4747='+auth.session_id,'x-bridget-token':auth.client_token}})
+  const response=await fetch('http://127.0.0.1:4747/api/'+name,{redirect:'error',signal:AbortSignal.timeout(timeout),
+    ...(body?{method:'POST',body:JSON.stringify(body)}:{}),
+    headers:{...(body?{origin:'http://127.0.0.1:4747','content-type':'application/json'}:{}),cookie:'bridget_console_sid_4747='+auth.session_id,'x-bridget-token':auth.client_token}})
   if(!response.ok||!response.body)throw Error('Lecture indisponible.')
   return JSON.parse((await bytes({headers:{},[Symbol.asyncIterator]:()=>response.body[Symbol.asyncIterator]()},24*1024*1024)).toString())
 }

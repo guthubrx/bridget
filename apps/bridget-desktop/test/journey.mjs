@@ -49,6 +49,35 @@ export async function measures(owner,relay,p,ids){
   relay.config.measurements=relay.id
   relay.config.tools=true
   const source={mode:'active',refusals:0,tracked:missions.find(m=>m.id===remote)}
+  const engine='codex',machine_id='berges',account_email='studio@example.test'
+  const renewalAt=Math.floor(Date.now()/1000)+8*86400
+  const usage={machines:[{machine_id,online:true}],subscriptions:[{id:'studio',engine,logged_in:true,account_email,connection_ids:['source'],plan_type:'Plus'}]}
+  const status={known_machines:[machine_id],connections:[{engine,machine_id,connection_id:'base',auth_state:'authenticated',account_email:'autre@example.test'}]}
+  const arb={machines:[machine_id],policies:{},subscription_profiles:{['codex:'+account_email]:{plan_label:'Plus',renewal_at:renewalAt}},
+    plan_presets:{codex:[{label:'Plus',monthly_price:20,currency:'$'}]}}
+  relay.accountRequest=async(path,body)=>{
+    if(path==='usage')return usage
+    if(path==='usage/refresh')return usage
+    if(path==='status')return status
+    if(path==='accounts/arbitrage')return arb
+    if(path==='accounts/profile'){
+      arb.subscription_profiles['codex:'+account_email]=body
+      source.plan=body.plan_label
+      return {}
+    }
+    if(path==='accounts/prepare-fleet'){
+      const connection_id='account-codex-'+body.slot+'-berges'
+      status.connections.push({engine,machine_id,connection_id,managed:true,auth_state:'unauthenticated'})
+      return {prepared:[{connection_id,machine_id,status:'prepared'}]}
+    }
+    if(path==='login/start'){
+      assert.equal(body.logout_first,false)
+      return {session_id:'test'}
+    }
+    if(path.startsWith('login/poll?'))return {running:true,auth_url:'https://auth.openai.com/device',device_code:'TEST'}
+    if(path==='login/cancel')return {}
+    throw Error('Appel inattendu')
+  }
   relay.measure=async({days,fleet,limits,connections,efficiency,simulation})=>{
     if(simulation)return {now,simulation:{window_days:days,total_tasks_analyzed:140,baseline_api_usd:48,simulated_api_usd:36,
       saved_api_usd:12,saved_pct:25,baseline_s_task_pct:30,simulated_s_task_pct:12,migrated_tasks_count:24,escalated_back_to_s_count:3,
@@ -77,13 +106,17 @@ export async function measures(owner,relay,p,ids){
       return {now:observed,...(connections?{placementsAvailable:true}:{}),routing:[
         {engine:'codex',family:'Codex',mode:'auto',account:0},
         {engine:'claude',family:'Claude',mode:'relay',account:null}
-      ],accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',machines:['atelier','maison'],fresh:true,
+      ],accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',plan:source.plan||'Plus',resets:1,expirations:[observed+86400],machines:['atelier','maison'],fresh:true,
         ...(connections?{placements:[{id:'atelier',state:'connected',replace:true},{id:'berges',state:'connect'},
           {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'unavailable'},{id:'maison',state:'connected'}]}:{}),
-        renewal:{at:observed+8*86400,cancelled:false},windows:[
+        renewal:{at:renewalAt,cancelled:false},windows:[
           {i:0,label:'5h',percent:64,observed,resets:observed+4*3600,duration:18000},
           {i:1,label:'7j',percent:82,observed,resets:observed+5*86400,duration:604800,
             recentRate:5,projectionAt:observed}]},
+        {engine:'codex',label:'Atelier',email:'atelier@example.test',plan:'Pro',price:200,currency:'$',machines:['maison'],fresh:true,
+          ...(connections?{placements:[{id:'atelier',state:'connect'},{id:'berges',state:'connect'},{id:'cartae',state:'connect'},
+            {id:'ines',state:'offline'},{id:'ksstore',state:'offline'},{id:'maison',state:'connected'}]}:{}),
+          windows:[{i:0,label:'7j',percent:75,observed,resets:observed+4*86400,duration:604800}]},
         {engine:'claude',label:'Production',machines:['maison'],fresh:true,exhausted:true,windows:[
           {i:0,label:'5h',percent:0,observed,resets:observed+400},
           {i:1,label:'Fable · 7j (50 %)',percent:84,observed:observed-600,resets:observed+4*86400,duration:604800}]},
@@ -250,7 +283,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   await save('unifie-08-limites')
   await page.selectOption('.ovQuotaScope select','all')
   await page.waitForSelector('.ovAccount:has-text("studio@example.test")')
-  assert.equal(await page.locator('.ovAccount').count(),2)
+  assert.equal(await page.locator('.ovAccount').count(),3)
   const studio=page.locator('.ovAccount').filter({hasText:'studio@example.test'})
   assert.equal(await studio.locator('.ovQuotaName').innerText(),'studio@example.test')
   assert.match(await studio.innerText(),/En tête · Codex/)
@@ -280,6 +313,28 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   assert.match(await production.innerText(),/84 % au dernier relevé/)
   assert.doesNotMatch(await production.innerText(),/points de (plus|moins)|Épuisement estimé/)
   await save('unifie-09-parc')
+  if(verifyConnection){
+    await studio.locator('[data-act=accountReset]').click()
+    await page.getByText('Actualiser le solde',{exact:true}).click()
+    await studio.locator('[data-act=accountEdit]').click()
+    await page.waitForSelector('#modal input[name=plan]')
+    await page.locator('#toast').waitFor({state:'hidden',timeout:12000})
+    await save('unifie-09-forfait')
+    await page.fill('#modal input[name=plan]','Atelier Plus')
+    await page.click('#modal [type=submit]')
+    await studio.getByText('Atelier Plus',{exact:true}).waitFor()
+    await act('accountPolicy','codex')
+    await page.selectOption('#modal select[name=mode]','relay')
+    await page.waitForSelector('#modal select[name=priority0]')
+    await page.selectOption('#modal select[name=mode]','manual')
+    assert.equal(await page.inputValue('#modal select[name=email]'),'')
+    await page.selectOption('#modal select[name=email]','studio@example.test')
+    await page.keyboard.press('Escape')
+    await act('accountAdd')
+    await page.selectOption('#modal select[name=machine]','berges')
+    await page.keyboard.press('Escape')
+    assert.equal(await page.locator('iframe:visible').count(),0)
+  }
   await act('usageTab','efficiency')
   await page.waitForSelector('#efMirrorSvg')
   assert.equal(await page.locator('iframe:visible').count(),0)
@@ -309,6 +364,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   await act('usageTab','limits')
   await studio.locator('.ovAccountStations').waitFor()
   await act('theme')
+  await page.locator('#toast').waitFor({state:'hidden'})
   await save('unifie-09-parc-sombre')
   await act('usageTab','efficiency')
   await page.waitForSelector('#efMirrorSvg')

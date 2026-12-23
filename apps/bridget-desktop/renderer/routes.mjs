@@ -51,13 +51,3 @@ export function toolPath(src){
   if(q.get('view')==='activity'&&(q.has('graph')||q.has('task')))q.set('embed','drawer')
   return '/outils'+(q.has('view')?'?'+q:'')
 }
-
-export function accountLoginUrl(origin,{engine,email,machine,action}){
-  if(!['antigravity','claude','codex'].includes(engine)||!['connecter','changer'].includes(action)||
-    typeof email!=='string'||email.length>254||!/^[a-z0-9.!#$%&'*+=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email)||
-    typeof machine!=='string'||!/^[a-z0-9._-]{1,80}$/i.test(machine))throw Error('Compte ou machine non identifié. Actualisez le relevé.')
-  const url=new URL('/outils?view=energy&tab=limits',origin)
-  if(url.protocol!=='https:'||url.origin!==origin)throw Error('Adresse de gestion indisponible.')
-  url.hash=new URLSearchParams({compte:email,moteur:engine,machine,action}).toString()
-  return url.href
-}

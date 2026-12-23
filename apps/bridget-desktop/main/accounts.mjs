@@ -1,0 +1,181 @@
+// Les identifiants de connexion et de session du fournisseur restent sur le coordinateur.
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { requireThat as check } from './store.mjs'
+import { resolveSubscriptionMachineTargets,verifyPreparedConnections } from './vendor/targets.mjs'
+import { providerURL } from '../renderer/billing.mjs'
+
+const engines=['codex','claude','antigravity','cursor']
+const email=v=>typeof v==='string'&&v.length<=254&&/^[a-z0-9.!#$%&'*+=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(v)
+const machineId=v=>typeof v==='string'&&/^[a-z0-9][a-z0-9._-]{0,79}$/i.test(v)
+const conflict='Le compte ou le réglage a changé. Actualisez les abonnements avant de poursuivre.'
+const blocked='Connexion non confirmée pour cette adresse sur cette machine. Actualisez ses connexions.'
+const same=(a,b)=>email(a)&&email(b)&&a.toLowerCase()===b.toLowerCase()
+function exact(data,engine,address){
+  const found=data.subscriptions.filter(s=>s.engine===engine&&same(s.account_email,address))
+  const live=found.filter(s=>s.logged_in===true)
+  check(found.length===1||live.length===1&&found.every(s=>typeof s.logged_in==='boolean'),conflict)
+  return live[0]||found[0]
+}
+function profile(arb,sub){
+  const key=sub.account_email.toLowerCase()
+  const p=arb.subscription_profiles?.[sub.engine+':'+key]??arb.subscription_profiles?.[key]
+  const row=arb.recommendations?.filter(r=>r.engine===sub.engine).flatMap(r=>r.ranking||[]).find(a=>same(a.account_key,key))
+  const src=p||row||{}
+  return {plan:src.plan_label??sub.plan_type??'',price:src.monthly_price??null,currency:src.currency||'$',
+    at:src.renewal_at||null,cancelled:!!(src.cancelled??src.subscription_cancelled),url:src.reset_url||''}
+}
+function policy(arb,engine){
+  const p=arb.policies?.[engine]||arb.recommendations?.find(r=>r.engine===engine)||{}
+  check(arb.machines?.length>0&&arb.machines.every(machineId),conflict)
+  return {mode:p.mode||'auto',pinned:p.pinned_account||'',order:(p.relay_order||[]).filter(email),machines:arb.machines.slice().sort()}
+}
+const supported=(s,engine)=>s.engine===engine&&s.logged_in===true&&email(s.account_email)
+function valid(p,engine){
+  return typeof p?.plan==='string'&&p.plan.length<=80&&!/^[\s-]|[\p{Cc}]/u.test(p.plan)&&
+    (p.price===null||Number.isSafeInteger(p.price)&&p.price>=0&&p.price<=1000000)&&['€','$'].includes(p.currency)&&
+    (p.at===null||Number.isSafeInteger(p.at)&&p.at>0&&p.at<4102444800)&&typeof p.cancelled==='boolean'&&
+    (!p.cancelled||p.at)&&typeof p.url==='string'&&(!p.url||providerURL(engine,p.url))
+}
+const hostList=(data,status,engine)=>status.known_machines.filter(id=>machineId(id)&&
+  data.machines.some(m=>m.machine_id===id&&m.online===true)&&status.connections.some(c=>c.machine_id===id&&
+  c.engine===engine&&!c.managed&&!/^(?:detected-)|glm/i.test(c.connection_id)&&['authenticated','unauthenticated'].includes(c.auth_state)))
+
+async function loginTarget(call,q,data,sub){
+  const {engine,machine,op}=q
+  const status=await call('status')
+  check(engine!=='cursor'&&machineId(machine)&&status.known_machines.includes(machine)&&
+    data.machines.some(m=>m.machine_id===machine&&m.online===true),blocked)
+  const conns=status.connections
+  let slot=q.slot,proof=''
+  if(op==='add'){
+    check(typeof slot==='string'&&/^[a-z0-9][a-z0-9_-]{0,23}$/.test(slot),'Nom de profil invalide.')
+    check(!conns.some(c=>c.connection_id==='account-'+engine+'-'+slot+'-'+machine),'Ce profil existe déjà sur cette machine.')
+  }else{
+    const target=resolveSubscriptionMachineTargets(sub,conns,status.known_machines,
+      {targetMachine:machine,strictTarget:true,mode:'connect'})
+    const matches=target.primaryList
+    const exactOnHost=conns.filter(c=>c.machine_id===machine&&c.engine===engine&&same(c.account_email,q.email))
+    check(exactOnHost.length<=1&&(!exactOnHost.length||matches[0]===exactOnHost[0]),blocked)
+    if(matches.length){
+      const c=matches[0]
+      check(matches.length===1&&!target.extraList.length&&c.machine_id===machine&&c.engine===engine&&
+        (op==='replace'?c.auth_state==='authenticated'&&same(c.account_email,q.email):
+          c.auth_state==='unauthenticated'&&(!c.account_email||same(c.account_email,q.email))),blocked)
+      return c
+    }
+    check(op==='connect'&&target.addable.includes(machine),blocked)
+    slot=target.chooseIsolatedSlot([machine])
+    proof=target.provenSlot
+    check(slot&&/^[a-z0-9_-]{1,24}$/.test(slot),blocked)
+  }
+  check(hostList(data,status,engine).includes(machine),blocked)
+  const result=await call('accounts/prepare-fleet',{slot,engine,machines:[machine]})
+  const id='account-'+engine+'-'+slot+'-'+machine
+  check(!result.errors?.length&&result.prepared?.length===1&&result.prepared[0].connection_id===id&&
+    (op!=='add'||result.prepared[0].status==='prepared'),blocked)
+  const fresh=(await call('status')).connections
+  const {verified,rejected}=verifyPreparedConnections(result.prepared,fresh,[machine],sub||{engine},proof)
+  check(!rejected.length&&verified.length===1&&verified[0].managed===true&&verified[0].auth_state==='unauthenticated'&&
+    (op!=='add'||!verified[0].account_email),blocked)
+  return verified[0]
+}
+
+export function accountManager(request){
+  const sessions=new Map(),pending=new Set()
+  async function call(path,body){
+    try{return await request(path,body)}
+    catch{throw Error(body?'Action non confirmée. Vérifiez le compte avant de recommencer.':'Lecture impossible. Actualisez pour vérifier le compte.')}
+  }
+  async function execute(owner,q){
+    const {op,engine,ticket}=q
+    if(['poll','code','cancel'].includes(op)){
+      const s=sessions.get(ticket)
+      check(s&&s.owner===owner,'Connexion expirée ou ouverte depuis un autre appareil.')
+      if(op==='cancel'){
+        await call('login/cancel',{session_id:s.id})
+        sessions.delete(ticket)
+        return {}
+      }
+      if(op==='code'){
+        check(s.input&&!s.sent&&typeof q.text==='string'&&/^[^\s\p{Cc}]{1,4096}$/u.test(q.text),'Code invalide ou déjà envoyé.')
+        s.sent=true
+        await call('login/input',{session_id:s.id,text:q.text})
+        return {}
+      }
+      const result=await call('login/poll?session='+encodeURIComponent(s.id)+'&offset='+s.offset)
+      s.offset=Number.isSafeInteger(result.next_offset)?result.next_offset:s.offset
+      if(result.running===false){
+        sessions.delete(ticket)
+        return {done:true,success:result.exit_code===0,mismatch:!!(s.email&&result.logged_in_as&&!same(result.logged_in_as,s.email))}
+      }
+      check(result.running===true,'Session non confirmée.')
+      if(result.auth_url){
+        s.url=providerURL(s.engine,result.auth_url)
+        check(s.url,'Adresse du fournisseur non reconnue. Fermez la fenêtre et vérifiez la connexion.')
+      }
+      if(result.device_code)s.code=result.device_code
+      s.input=!!s.url&&s.engine!=='codex'&&!s.sent&&!result.code_auto_sent&&!result.keychain_locked
+      return {url:s.url||'',code:s.code||'',locked:!!result.keychain_locked,input:s.input}
+    }
+    check(engines.includes(engine),'Fournisseur non pris en charge.')
+    const data=await call('usage')
+    if(op==='hosts')return {machines:hostList(data,await call('status'),engine)}
+    if(op==='policy'||op==='switch'){
+      const arb=await call('accounts/arbitrage')
+      const current=policy(arb,engine)
+      const available=data.subscriptions.filter(s=>supported(s,engine))
+      const choices=available.filter(s=>available.filter(o=>same(o.account_email,s.account_email)).length===1).map(s=>s.account_email)
+      if(op==='policy')return {policy:current,choices}
+      check(isDeepStrictEqual(current,q.before)&&['manual','relay','auto'].includes(q.mode),conflict)
+      const pin=q.mode==='manual'?exact(data,engine,q.email):null
+      check(!pin||supported(pin,engine),conflict)
+      const order=q.mode==='relay'?q.order:[]
+      check(Array.isArray(order)&&(q.mode!=='relay'||order.length>0&&order.length===choices.length&&
+        new Set(order).size===order.length&&order.every(a=>choices.includes(a))),conflict)
+      const res=await call('accounts/switch',{engine,mode:q.mode,relay_order:order,pinned_account:pin?.account_email??null,machines:current.machines})
+      check(res.status==='ok'&&res.mode===q.mode&&res.engine===engine,'Bascule non confirmée. Vérifiez le mode.')
+      const saved=policy(await call('accounts/arbitrage'),engine)
+      check(saved.mode===q.mode&&(!pin||same(saved.pinned,pin.account_email))&&(!order.length||isDeepStrictEqual(order,saved.order)),
+        'Répartition non confirmée. Relisez le mode avant toute nouvelle modification.')
+      return {changed:res.registry_switch?.changed}
+    }
+    const sub=op==='add'?null:exact(data,engine,q.email)
+    if(op==='details'||op==='save'){
+      const arb=await call('accounts/arbitrage')
+      const current=profile(arb,sub)
+      if(op==='details')return {profile:current,presets:(arb.plan_presets?.[engine]||[]).map(p=>[p.label,p.monthly_price,p.currency])}
+      check(isDeepStrictEqual(current,q.before),conflict)
+      const p=q.profile
+      check(valid(p,engine)&&Object.keys(p).length===6,'Vérifiez le forfait, le prix entier, la date de fin et le lien officiel.')
+      await call('accounts/profile',{engine,account_key:sub.account_email,plan_label:p.plan||null,monthly_price:p.price,
+        currency:p.currency,renewal_at:p.at,cancelled:p.cancelled,reset_url:p.url||null})
+      const saved=profile(await call('accounts/arbitrage'),sub)
+      check(isDeepStrictEqual(saved,{...p,plan:p.plan||sub.plan_type||'',price:p.price||null}),'Enregistrement non confirmé. Relisez le forfait.')
+      return {}
+    }
+    if(op==='refresh'){
+      check(typeof sub.id==='string'&&sub.id,conflict)
+      const fresh=await call('usage/refresh',{subscription_id:sub.id})
+      return {observed:exact(fresh,engine,q.email).observed_at||null}
+    }
+    check(['add','connect','replace'].includes(op),'Action inconnue.')
+    const subject=engine+'/'+q.machine
+    check(![...sessions.values()].some(s=>s.subject===subject),'Une connexion est déjà ouverte sur cette machine.')
+    const c=await loginTarget(call,q,data,sub)
+    check(typeof c.connection_id==='string'&&c.connection_id,blocked)
+    const result=await call('login/start',{machine_id:q.machine,connection_id:c.connection_id,
+      logout_first:op==='replace',enable_on_success:false,open_in_browser:false})
+    check(typeof result.session_id==='string'&&result.session_id,blocked)
+    const token=randomUUID()
+    sessions.set(token,{id:result.session_id,engine,subject,owner,offset:0,expires:Date.now()+900000,email:op==='connect'?q.email:null})
+    return {ticket:token}
+  }
+  return async(owner,q)=>{
+    for(const [key,s] of sessions)if(s.expires<Date.now())sessions.delete(key)
+    const lock=['save','switch','add','connect','replace','refresh'].includes(q?.op)?q.engine:null
+    check(q&&typeof q==='object'&&(!lock||!pending.has(lock)),'Une opération est déjà en cours. Vérifiez son résultat.')
+    if(lock)pending.add(lock)
+    try{return await execute(owner,q)}finally{if(lock)pending.delete(lock)}
+  }
+}

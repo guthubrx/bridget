@@ -47,3 +47,9 @@ Depuis À traiter, je retrouve la demande, le fichier concerné et le droit dema
 ## Dépendances et limites
 
 Réutiliser les mesures (318), les missions et les graphes (319), la répartition des abonnements (321, 326), le bureau et les appareils (333, 334), les mandats (335) et le suivi (337). Les données non mesurées ne sont pas reconstituées. Aucun nouveau système de délégation, aucun changement des logiciels externes, aucune copie centrale des conversations, aucune nouvelle grille de facturation. Une automatisation de correction ou de reprise des travaux resterait une autre décision.
+
+## Gestion des abonnements depuis le Bureau
+
+- FR11. Dans Consommation, Limites, Tout le parc, regrouper les comptes par fournisseur. Distinguer visuellement le mode de répartition du fournisseur, chaque adresse et ses machines. Ouvrir la gestion depuis la vue projet. Garder les quotas et l'efficacité accessibles.
+- FR12. Éditer le forfait, le prix et la date suivis par Bridget. La résiliation et l'utilisation d'une recharge se confirment chez le fournisseur. Relire le solde à la demande. Le mode manuel requiert un compte connecté. Le relais requiert un ordre explicite et sans doublon.
+- FR13. Ajouter un profil distinct ou connecter une adresse sur une machine. Réserver la déconnexion au remplacement confirmé. Une preuve ambiguë, une cible hors ligne ou un formulaire périmé interdisent la modification. Les essais utilisent des identités fictives.

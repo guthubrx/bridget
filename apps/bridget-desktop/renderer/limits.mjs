@@ -2,10 +2,10 @@ import { $,state as s,api,esc,agent,enabled,defaults,button,note,select,waiting,
 import { stations,remote,current,browser } from './client.mjs'
 import { provider,connections,rememberQuota } from './picker.mjs'
 import { accountName,subscriptionSummary,suggestion,activeRows } from './subscriptions.mjs'
-import { accountLoginUrl } from './routes.mjs'
+import { accountActions,startAccounts } from './account-admin.mjs'
 import { actionable as blocked } from './worklist.mjs'
 import { blockedRow,draftChecks } from './activity.mjs'
-import { labelOfEngine,labelOfAgent,labelOfMachine,plural,promptTools } from './metrics.mjs'
+import { labelOfEngine,labelOfAgent,labelOfMachine,plural } from './metrics.mjs'
 
 const projectAccounts=p=>s.agents.filter(a=>a.project===p?.id&&a.kind==='auto'&&(!a.custody||a.custody==='active'))
 function affected(p,rows){
@@ -108,12 +108,11 @@ export function quotaDetails(row,now=Date.now()/1000){
 
 const accountOrigin=()=>browser?(stations?.tools?location.origin:''):stations?.toolsOrigin
 const placementKey=r=>JSON.stringify([r.engine,r.email?.toLowerCase()||[r.label,[...(r.machines||[])].sort()]])
-let accountOpened=false
 function accountButton(r,m,action){
   const name=labelOfMachine(m.id)
   const connect=action==='connecter'
   const title=(connect?'Connecter ':'Changer le compte ')+r.email+' sur '+name
-  return button('accountLogin',connect?'Plus':'ArrowUpRight',connect?'Connecter':name,title,'small outlined',
+  return button('accountLogin',connect?'Plus':'ArrowRightLeft',connect?'Connecter':name,title,'small outlined',
     JSON.stringify({engine:r.engine,email:r.email,machine:m.id,action}),'',title)
 }
 function showPlacements(r){
@@ -148,9 +147,9 @@ function balance(r,project,entries,preview,now,preferred=[],placement=null){
     renewal.at<=now?'Échéance passée à vérifier · ':'Renouvellement prévu le ')+quotaDate(renewal.at):''
   const next=linked.length?'<details class="ovImpacted"><summary>'+plural(linked.length,'profil avec ce compte','profils avec ce compte')+
     '</summary>'+linked.map(impacted).join('')+'</details>':''
-  return '<div class="ovAccount"><div class="ovIdentity">'+provider(r.engine,21)+'<div class="grow"><div class="ovFlex"><strong class="ovQuotaName">'+
+  return '<div class="ovAccount"><div class="ovIdentity"><div class="grow"><div class="ovFlex"><strong class="ovQuotaName">'+
     esc(quotaIdentity(r))+'</strong>'+summary+'</div>'+preference+detail+(billing?'<div class="ovQuiet">'+esc(billing)+'</div>':'')+
-    (reserve?'<div class="ovQuiet '+(r.disabled||r.exhausted?'quotaAlert':'')+'">'+esc(reserve)+'</div>':'')+'</div></div>'+
+    (reserve?'<div class="ovQuiet '+(r.disabled||r.exhausted?'quotaAlert':'')+'">'+esc(reserve)+'</div>':'')+(placement!==null?accountActions(r):'')+'</div></div>'+
     quotaDetails(r,now)+(placement===null?'':'<div class="ovAccountConnection" data-placement="'+placement+'"></div>')+next+'</div>'
 }
 function projectSummary(p,entries){
@@ -178,7 +177,7 @@ async function drawLimits({put,area,active,refresh,tabs}){
   const choices=[...(canRead?[['all','Tout le parc']]:[]),...projects.map(p=>[p.id,p.name])]
   const scope=choices.length>1?select('scope','Périmètre',choices,p?.id||'all','aria-label="Périmètre des abonnements"'):''
   const shell='<div class="ovPage"><div class="ovTop">'+tabs+'<div class="ovFlex ovQuotaScope">'+scope+
-    promptTools('energy','Gérer les abonnements','Ouvrir les réglages de répartition de Bridget. Aucune mission modifiée.')+'</div></div>'
+    (accountOrigin()&&canRead?(p?button('poolLimits','Settings2','Gérer les abonnements','Voir les comptes de tout le parc.','small outlined'):button('accountAdd','Plus','Ajouter un compte','Créer un profil distinct sur une première machine.','small outlined')):'')+'</div></div>'
   const warning=offline?note('Poste des conversations hors ligne. Les choix du projet et ses brouillons ne peuvent pas être vérifiés.'):''
   put(shell+warning+'<div class="ovBalances">'+waiting('Consultation des abonnements…')+'</div></div>')
   const host=$('.ovBalances',area),change=$('select[name=scope]',area)
@@ -230,20 +229,20 @@ async function drawLimits({put,area,active,refresh,tabs}){
     const display=({r,index})=>balance(r,p,entries,preview,now,
       modes.filter(route=>route.account===index).map(route=>route.family),manageAccounts?index:null)
     const missing=modes.filter(route=>!rows.some(({index})=>route.account===index))
-    return '<section class="ovPool"><div class="ovTop"><h3>'+esc(labelOfEngine(id))+'</h3>'+
-      (mode?'<span class="ovQuiet">'+esc(mode)+'</span>':'')+'</div>'+
+    return '<section class="ovPool"><div class="ovTop"><h3>'+provider(id,22)+esc(labelOfEngine(id))+'<span class="ovCount">'+plural(rows.length,'compte')+'</span></h3>'+
+      (manageAccounts&&['codex','claude','antigravity','cursor'].includes(id)?button('accountPolicy','SlidersHorizontal',mode||'Répartition',subtitle,'small outlined',id):mode?'<span class="ovQuiet">'+esc(mode)+'</span>':'')+'</div>'+
       (missing.length?'<div class="ovQuiet ovQuotaMissing">'+esc(missing.map(route=>route.family+
         (route.account===null?' · aucun compte en tête identifié':' · priorité sur un compte sans relevé')).join(' / '))+'</div>':'')+active.map(display).join('')+
       (other.length?'<details class="ovImpacted"><summary>'+plural(other.length,'connexion indisponible','connexions indisponibles')+'</summary>'+
         other.map(display).join('')+'</details>':'')+'</section>'
   })
   host.innerHTML=(accounts.length?
-    '<div class="ovIntro"><h2>Quota restant</h2>'+note(subtitle)+'</div>':
+    (p?'<div class="ovIntro"><h2>Quota restant</h2>'+note(subtitle)+'</div>':''):
     empty('Aucune connexion pour cette sélection','Vérifiez les réglages du projet, le modèle et la machine.'))+
     (preview&&blocked(preview)?note(titleFor[preview.type]+'. Revenez au choix pour retirer une contrainte ou sélectionner un autre compte.'):'')+
-    (accounts.length&&!shown.length?empty('Aucun quota communiqué','Actualisez les relevés ou vérifiez les connexions dans Gérer les abonnements.'):'')+
+    (accounts.length&&!shown.length?empty('Aucun quota communiqué','Actualisez les relevés ou vérifiez les connexions par machine.'):'')+
     (manageAccounts&&shown.length?'<div class="ovConnectionsNotice ovQuiet" role="status">Vérification des connexions par machine…</div>':'')+
-    blocks.join('')+(withoutReading?'<div class="ovQuiet">'+esc(plural(withoutReading,'entrée sans relevé','entrées sans relevé'))+' · voir Gérer les abonnements</div>':'')+
+    blocks.join('')+(withoutReading?'<div class="ovQuiet">'+esc(plural(withoutReading,'entrée sans relevé','entrées sans relevé'))+'</div>':'')+
     (p?'<section class="ovDrafts" hidden></section>'+projectSummary(p,entries):'')
   if(manageAccounts&&shown.length){
     const notice=$('.ovConnectionsNotice',host)
@@ -277,20 +276,9 @@ async function drawLimits({put,area,active,refresh,tabs}){
   }
 }
 export function startLimits(){
-  window.addEventListener('focus',()=>{
-    if(!accountOpened)return
-    accountOpened=false
-    if(s.screen==='usage'&&s.usage.tab==='limits')go('refreshOverview')
-  })
+  startAccounts()
   register({
     drawLimits,
-    accountLogin(id){
-      const origin=accountOrigin()
-      if(!origin)throw Error('Le poste de gestion n’est pas raccordé à ce bureau.')
-      const url=accountLoginUrl(origin,JSON.parse(id))
-      accountOpened=true
-      return api.external({url})
-    },
     async adjustAccount(id){
       const a=agent(id)
       if(!a?.latest||a.custody!=='active')throw Error('Actualisez les profils avant d’ouvrir cet échange.')

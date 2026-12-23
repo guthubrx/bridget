@@ -57,3 +57,7 @@ L'intégration, les installations et leurs preuves de fonctionnement suivent les
 - [x] T022 (FR01, FR03, FR10) Maintenir l’accueil des postes pendant la recopie du journal local. Dans main/sync.mjs et main/checkpoint.mjs, isoler la recopie sans toucher aux garanties d’écriture. Vérifier l’ancienne pause, le maintien des lecteurs, la fermeture, le retour aux réglages d’origine en cas d’erreur et la reprise sur une copie du poste. Couvrir le parcours dans test/sync.test.mjs.
 
 - [x] T023 (FR01, FR03, FR10) Rendre la main avant de reprendre les lectures sur le fichier du poste. Dans main/server.mjs, main/sync.mjs et main/history.mjs, vérifier la disponibilité du statut pendant la recopie et éviter de rechercher les sorties déjà avérées lors d’une longue reprise. Tester la même étape, le statut modifié, la sortie corrigée et la découverte d’une autre étape avec test/sync.test.mjs et test/network.test.mjs.
+
+- [x] T024 (FR11) Hiérarchiser fournisseur, abonnement et connexions par machine. Contrôler les fenêtres de quota, les largeurs réduites et les deux thèmes.
+- [x] T025 (FR12) Intégrer la fiche, le relevé ciblé et les modes de répartition. Tester le refus d'une écriture périmée, les doublons et la relecture.
+- [x] T026 (FR13) Vérifier le poste demandeur et la cible, isoler la connexion, réserver le remplacement à la confirmation et tester la fermeture de la fenêtre sur des données fictives.
