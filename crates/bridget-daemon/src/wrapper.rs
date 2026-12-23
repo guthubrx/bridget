@@ -7140,7 +7140,13 @@ fn launch_session_with_status(
         Some(transport.is_busy()),
         exit_cancel_reason,
     );
-    send_wrapper_message(&writer, WrapperToDaemon::TurnState { in_progress: false });
+    send_wrapper_message(
+        &writer,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     send_wrapper_message(&writer, WrapperToDaemon::Unregister);
     finalize_managed_session_exit(
         interactive.as_ref(),
@@ -7857,7 +7863,13 @@ fn reconnect_managed_session(
                 // turn_in_progress, et TurnState le ré-atteste sur le writer
                 // frais — un busy perdu au redémarrage daemon ne dépend plus
                 // d'un prochain événement de tour.
-                send_wrapper_message(writer, WrapperToDaemon::TurnState { in_progress: busy });
+                send_wrapper_message(
+                    writer,
+                    WrapperToDaemon::TurnState {
+                        in_progress: busy,
+                        usage_limit_until: None,
+                    },
+                );
                 return Some((reader, registered_name));
             }
             Ok((_, _, registered_name)) => warn!(
@@ -8728,6 +8740,7 @@ fn reattest_managed_turn_if_due(
             writer,
             WrapperToDaemon::TurnState {
                 in_progress: session.is_busy(),
+                usage_limit_until: None,
             },
         );
         *last_heartbeat = now;
@@ -8827,7 +8840,13 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
         );
         match kind {
             ManagedEventKind::ActivityObserved { in_progress } => {
-                send_wrapper_message(writer, WrapperToDaemon::TurnState { in_progress });
+                send_wrapper_message(
+                    writer,
+                    WrapperToDaemon::TurnState {
+                        in_progress,
+                        usage_limit_until: None,
+                    },
+                );
             }
             ManagedEventKind::TurnStarted { message_id } => {
                 if (!bindings.is_empty() || idempotent_deliveries.requires_binding)
@@ -8842,7 +8861,13 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                     binding.last_approval_request = None;
                 }
                 if automatic_reply {
-                    send_wrapper_message(writer, WrapperToDaemon::TurnState { in_progress: true });
+                    send_wrapper_message(
+                        writer,
+                        WrapperToDaemon::TurnState {
+                            in_progress: true,
+                            usage_limit_until: None,
+                        },
+                    );
                 }
                 publish_execution_transition(
                     writer,
@@ -9018,6 +9043,7 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                         writer,
                         WrapperToDaemon::TurnState {
                             in_progress: current_turn_in_progress.unwrap_or(false),
+                            usage_limit_until: None,
                         },
                     );
                 }
@@ -9083,6 +9109,7 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                     writer,
                     WrapperToDaemon::TurnState {
                         in_progress: current_turn_in_progress.unwrap_or(false),
+                        usage_limit_until: None,
                     },
                 );
                 idempotent_deliveries.finish_ordinary(&message_id);

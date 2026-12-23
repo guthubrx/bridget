@@ -705,6 +705,31 @@ fn spec165_v2_relation_reelle_est_portee_et_inconnue_refusee() {
 }
 
 #[test]
+fn usage_limit_until_needs_a_failed_run_the_class_and_a_date() {
+    let read = |status: &str, class: Value, at: Value| {
+        let mut value = shell();
+        value["threads"][0]["status"] = json!(status);
+        value["threads"][0]["activeRunId"] = Value::Null;
+        value["threads"][0]["lastErrorClass"] = class;
+        value["threads"][0]["usageLimitResetAt"] = at;
+        parse_snapshot(&value.to_string()).unwrap().threads[0].usage_limit_until
+    };
+    let at = json!("2026-12-27T11:22:00.000Z");
+    assert_eq!(
+        read("failed", json!("usage_limit"), at.clone()),
+        Some(1_798_370_520)
+    );
+    assert_eq!(read("failed", json!("usage_limit"), Value::Null), None);
+    assert_eq!(read("failed", json!("usage_limit"), json!("bientôt")), None);
+    assert_eq!(
+        read("completed", json!("usage_limit"), at.clone()),
+        None,
+        "un tour réussi depuis"
+    );
+    assert_eq!(read("failed", json!("provider_error"), at), None);
+}
+
+#[test]
 fn mid_turn_steer_requires_true_active_run_and_no_open_question() {
     let read = |patch: Value| {
         let mut value = shell();

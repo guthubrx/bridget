@@ -2496,7 +2496,10 @@ impl LinkWorker {
                 send_wrapper_message(&self.writer, WrapperToDaemon::Heartbeat);
                 send_wrapper_message(
                     &self.writer,
-                    WrapperToDaemon::TurnState { in_progress: busy },
+                    WrapperToDaemon::TurnState {
+                        in_progress: busy,
+                        usage_limit_until: summary.usage_limit_until.filter(|_| !busy),
+                    },
                 );
                 let title = display_title(&summary.title);
                 let retry = self
@@ -5392,6 +5395,7 @@ mod mobile183_compaction_projection_tests {
                 active_turn_id: active_turn_id.map(str::to_owned),
             }),
             mid_turn_steer: None,
+            usage_limit_until: None,
         };
 
         assert!(summary_is_actively_busy(&make(

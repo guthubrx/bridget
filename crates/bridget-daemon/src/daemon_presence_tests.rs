@@ -305,7 +305,10 @@ fn edit159_cancel_retient_puis_retire_jamais_livre() {
     assert!(
         handle_wrapper_message(
             "conn-1",
-            WrapperToDaemon::TurnState { in_progress: false },
+            WrapperToDaemon::TurnState {
+                in_progress: false,
+                usage_limit_until: None
+            },
             &f.shared
         )
         .is_none()
@@ -848,13 +851,25 @@ fn edit159_reorder_ordre_de_liberation_suit() {
         "reorder159-order",
     );
     for expected in [&third.id, &f.message.id, &second.id] {
-        held159_release_event(&f.shared, WrapperToDaemon::TurnState { in_progress: false });
+        held159_release_event(
+            &f.shared,
+            WrapperToDaemon::TurnState {
+                in_progress: false,
+                usage_limit_until: None,
+            },
+        );
         let response = read_control(&mut f._target);
         assert!(
             matches!(response, DaemonToWrapper::DeliverIdempotent { ref message, .. } if &message.id == expected),
             "{expected}/{response:?}"
         );
-        held159_release_event(&f.shared, WrapperToDaemon::TurnState { in_progress: true });
+        held159_release_event(
+            &f.shared,
+            WrapperToDaemon::TurnState {
+                in_progress: true,
+                usage_limit_until: None,
+            },
+        );
     }
 }
 
@@ -2122,7 +2137,13 @@ fn held159_release_repos_atteste_libere_le_plus_ancien() {
         held159_release_fixture("held159_release_repos_atteste_libere_le_plus_ancien");
     held159_release_deposit(&shared, "oldest", false);
     held159_release_deposit(&shared, "next", false);
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(held159_release_phase(&shared, "oldest"), "dispatching");
     assert_eq!(held159_release_phase(&shared, "next"), "held");
     assert!(
@@ -2136,7 +2157,13 @@ fn held159_release_un_seul_par_cycle_de_tour() {
         held159_release_fixture("held159_release_un_seul_par_cycle_de_tour");
     held159_release_deposit(&shared, "first", false);
     held159_release_deposit(&shared, "second", false);
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(held159_release_phase(&shared, "first"), "dispatching");
     held159_release_event(
         &shared,
@@ -2145,10 +2172,28 @@ fn held159_release_un_seul_par_cycle_de_tour() {
             delivery_generation: 1,
         },
     );
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(held159_release_phase(&shared, "second"), "held");
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: true });
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: true,
+            usage_limit_until: None,
+        },
+    );
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(held159_release_phase(&shared, "second"), "dispatching");
 }
 
@@ -2157,7 +2202,13 @@ fn held159_release_pas_de_liberation_si_busy() {
     let (shared, _config, _reader) =
         held159_release_fixture("held159_release_pas_de_liberation_si_busy");
     held159_release_deposit(&shared, "busy-held", false);
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: true });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: true,
+            usage_limit_until: None,
+        },
+    );
     let _ = collect_reminder_actions(&mut shared.lock().unwrap(), Instant::now());
     assert_eq!(held159_release_phase(&shared, "busy-held"), "held");
 }
@@ -2168,7 +2219,13 @@ fn held159_release_refus_de_guidage_ne_libere_pas() {
         held159_release_fixture("held159_release_refus_de_guidage_ne_libere_pas");
     held159_release_deposit(&shared, "rejected-steer-neighbor", false);
     // Sortie véridique du refus en tour actif, couverte côté wrapper par T006.
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: true });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: true,
+            usage_limit_until: None,
+        },
+    );
     let _ = collect_reminder_actions(&mut shared.lock().unwrap(), Instant::now());
     assert_eq!(shared.lock().unwrap().presences["instance-1"].state, "busy");
     assert_eq!(
@@ -2183,7 +2240,13 @@ fn held159_release_ack_puis_faux_signal_terminal_ne_libere_pas() {
         held159_release_fixture("held159_release_ack_puis_faux_signal_terminal_ne_libere_pas");
     held159_release_deposit(&shared, "acked", false);
     held159_release_deposit(&shared, "neighbor", false);
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(held159_release_phase(&shared, "acked"), "dispatching");
     held159_release_event(
         &shared,
@@ -2192,7 +2255,13 @@ fn held159_release_ack_puis_faux_signal_terminal_ne_libere_pas() {
             delivery_generation: 1,
         },
     );
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(held159_release_phase(&shared, "neighbor"), "held");
 }
 
@@ -2212,7 +2281,10 @@ fn held159_release_declencheurs_concurrents_une_seule_liberation() {
                 assert!(
                     handle_wrapper_message(
                         "conn-1",
-                        WrapperToDaemon::TurnState { in_progress: false },
+                        WrapperToDaemon::TurnState {
+                            in_progress: false,
+                            usage_limit_until: None
+                        },
                         &s
                     )
                     .is_none()
@@ -2245,9 +2317,21 @@ fn held159_release_reservation_levee_par_true() {
         held159_release_fixture("held159_release_reservation_levee_par_true");
     held159_release_deposit(&shared, "gate-true", false);
     held159_release_deposit(&shared, "next-true", false);
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(held159_release_phase(&shared, "gate-true"), "dispatching");
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: true });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: true,
+            usage_limit_until: None,
+        },
+    );
     let gate: i64 = shared
         .lock()
         .unwrap()
@@ -2269,7 +2353,13 @@ fn held159_release_reservation_levee_par_remise_indeterminee() {
         held159_release_fixture("held159_release_reservation_levee_par_remise_indeterminee");
     held159_release_deposit(&shared, "uncertain", false);
     held159_release_deposit(&shared, "after-uncertain", false);
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(held159_release_phase(&shared, "uncertain"), "dispatching");
     held159_release_event(
         &shared,
@@ -2298,7 +2388,13 @@ fn held159_release_reservation_survit_au_redemarrage_du_daemon() {
     let (shared, config, _reader) = held159_release_fixture("held159-release-restart");
     held159_release_deposit(&shared, "restart-gate", false);
     held159_release_deposit(&shared, "restart-next", false);
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(
         held159_release_phase(&shared, "restart-gate"),
         "dispatching"
@@ -2336,7 +2432,10 @@ fn held159_release_reservation_survit_au_redemarrage_du_daemon() {
     let restarted = Arc::new(Mutex::new(fresh));
     held159_release_event(
         &restarted,
-        WrapperToDaemon::TurnState { in_progress: false },
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
     );
     assert_eq!(held159_release_phase(&restarted, "restart-next"), "held");
     let gate: i64 = restarted
@@ -2485,7 +2584,13 @@ fn held159_release_echeance_de_tour_posee_a_la_liberation() {
         held159_release_fixture("held159_release_echeance_de_tour_posee_a_la_liberation");
     held159_release_deposit(&shared, "release-deadline", false);
     let before = unix_now_secs() as u64;
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(
         held159_release_phase(&shared, "release-deadline"),
         "dispatching"
@@ -2533,7 +2638,13 @@ fn held159_release_demande_close_juste_avant_ne_libere_pas_et_retire() {
             [],
         )
         .unwrap();
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(
         held159_release_phase(&shared, "closed-request"),
         "cancelled"
@@ -2555,7 +2666,13 @@ fn held159_release_echeance_juste_avant_ne_libere_pas() {
             [unix_now_secs() - 1],
         )
         .unwrap();
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(
         held159_release_phase(&shared, "expired-request"),
         "cancelled"
@@ -2587,7 +2704,13 @@ fn held159_release_pause_ne_libere_pas() {
     .unwrap()
     .unwrap();
     drop(st);
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(held159_release_phase(&shared, "paused-held"), "held");
 }
 
@@ -2673,7 +2796,13 @@ fn held159_release_levee_de_pause_reprise_d_abord_puis_liberation() {
         ),
         DaemonToWrapper::ControlState { .. }
     ));
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(
         held159_release_phase(&shared, "pause-resume-neighbor"),
         "held"
@@ -2702,8 +2831,20 @@ fn held159_release_levee_de_pause_reprise_d_abord_puis_liberation() {
     assert!(execution.is_some());
     assert_eq!(message.body, "reprise prioritaire");
     // La première remise est la reprise ; la libération suit le vrai cycle du porteur.
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: true });
-    held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: true,
+            usage_limit_until: None,
+        },
+    );
+    held159_release_event(
+        &shared,
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
+    );
     assert_eq!(
         held159_release_phase(&shared, "pause-resume-neighbor"),
         "dispatching"
@@ -2724,7 +2865,13 @@ fn held159_release_reservation_levee_apres_ack_et_30s_sans_busy() {
         let (shared, _config, mut reader) = held159_release_fixture(label);
         held159_release_deposit(&shared, "ack-reservation", false);
         held159_release_deposit(&shared, "ack-neighbor", false);
-        held159_release_event(&shared, WrapperToDaemon::TurnState { in_progress: false });
+        held159_release_event(
+            &shared,
+            WrapperToDaemon::TurnState {
+                in_progress: false,
+                usage_limit_until: None,
+            },
+        );
         assert_eq!(
             held159_release_phase(&shared, "ack-reservation"),
             "dispatching"
@@ -22353,7 +22500,10 @@ fn spec_087_levee_de_pause_agent_occupe_ne_relance_pas() {
     assert!(
         handle_wrapper_message(
             "conn-1",
-            WrapperToDaemon::TurnState { in_progress: false },
+            WrapperToDaemon::TurnState {
+                in_progress: false,
+                usage_limit_until: None
+            },
             &shared
         )
         .is_none()
@@ -26387,6 +26537,83 @@ fn message_ordinaire_vers_pair_busy_annonce_la_mise_en_file() {
             .is_some_and(|r| r.contains("en cours de tour")),
         "motif attendu sur envoi vers pair busy : {rendered}"
     );
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
+fn envoi_vers_un_agent_a_court_de_quota_annonce_son_retour() {
+    let label = "recipient-usage-limit";
+    let (mut st, config) = state_with_registered_agent(label);
+    let (writer, _reader) = control_socket(label);
+    st.connections.insert("conn-1".into(), writer);
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "peer-client",
+        "012_scope_recipient_usage_limit",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    let until = unix_now_secs() + 86_400;
+    let send = |key: &str, limit: Option<i64>| {
+        handle_wrapper_message(
+            "conn-1",
+            WrapperToDaemon::TurnState {
+                in_progress: false,
+                usage_limit_until: limit,
+            },
+            &shared,
+        );
+        let response = handle_wrapper_message(
+            "peer-client",
+            WrapperToDaemon::SendIdempotent {
+                message: idempotent_message(&format!("demande {key}")),
+                message_id: key.into(),
+                issued_at: unix_now_secs(),
+            },
+            &shared,
+        );
+        let Some(DaemonToWrapper::IdempotencyResult { issue, .. }) = response else {
+            panic!("issue attendue : {response:?}")
+        };
+        crate::mcp::send_issue_result(key, 1, issue)
+    };
+    let limited = send("usage-limit-1", Some(until));
+    assert_eq!(limited["status"], "in_flight", "{limited}");
+    assert_eq!(limited["delivery_mode"], "recipient_usage_limit");
+    assert_eq!(limited["recipient_available_at"], until);
+    let reason = limited["reason"].as_str().unwrap();
+    assert!(reason.contains("faute de quota") && reason.contains("rejouer à l'identique"));
+    // Rejeu après la date de retour : le mode conservé ne dit plus rien.
+    let replay = crate::mcp::send_issue_result(
+        "usage-limit-late",
+        1,
+        IdempotencyIssue::OutcomeUnknown {
+            expires_at: until,
+            delivery_id: Some("d-late".into()),
+            delivery_mode: Some(format!("{}1", crate::mcp::RECIPIENT_USAGE_LIMIT_PREFIX)),
+        },
+    );
+    assert_eq!(replay["status"], "in_flight");
+    assert_eq!(replay["recipient_available_at"], serde_json::Value::Null);
+    // Présence disparue : l'annuaire purge aussi la limite.
+    {
+        let mut st = shared.lock().unwrap();
+        st.usage_limit_until
+            .insert("instance-disparue".into(), until);
+        st.agent_infos();
+        assert!(!st.usage_limit_until.contains_key("instance-disparue"));
+        assert_eq!(st.usage_limit_until.len(), 1);
+    }
+    // Date passée, puis tour reparti : plus rien n'est affirmé.
+    for (key, limit) in [("usage-limit-2", Some(1)), ("usage-limit-3", None)] {
+        let free = send(key, limit);
+        assert_eq!(
+            free["recipient_available_at"],
+            serde_json::Value::Null,
+            "{free}"
+        );
+    }
     drop(shared);
     let _ = std::fs::remove_file(config.db_path);
 }

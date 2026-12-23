@@ -6979,6 +6979,10 @@ pub enum WrapperToDaemon {
     },
     TurnState {
         in_progress: bool,
+        /// Le dernier tour a échoué faute de quota : instant de retour publié
+        /// par T3. Absent ailleurs, et dès qu'un tour repart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage_limit_until: Option<i64>,
     },
     /// Annuler une demande suivie appartenant à l'agent courant.
     CancelRequest {

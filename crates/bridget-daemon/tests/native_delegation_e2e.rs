@@ -1954,7 +1954,10 @@ fn native151_e2e_boite_echec_pending_claimed_delivered() {
     let mut auxiliary = support::Client::connect(&socket);
     support::attest_agent(&socket, &mut auxiliary, PARENT, INSTANCE);
 
-    parent.send(WrapperToDaemon::TurnState { in_progress: true });
+    parent.send(WrapperToDaemon::TurnState {
+        in_progress: true,
+        usage_limit_until: None,
+    });
     // Même socket : cette réponse prouve que TurnState a précédé la délégation.
     let barrier = f.request(
         &mut parent,
@@ -2049,7 +2052,10 @@ fn native151_e2e_boite_echec_pending_claimed_delivered() {
     );
     assert_eq!(pending["mailbox"]["state"], "pending", "{pending}");
 
-    parent.send(WrapperToDaemon::TurnState { in_progress: false });
+    parent.send(WrapperToDaemon::TurnState {
+        in_progress: false,
+        usage_limit_until: None,
+    });
     // Lecture brute : aucun ACK implicite de Fixture.receive avant l'état claimed.
     let notice_deadline = Instant::now() + Duration::from_secs(8);
     let (delivery_id, delivery_generation, notice) = loop {

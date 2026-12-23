@@ -2658,6 +2658,7 @@ fn summary(latest: Option<(&str, &str)>) -> ThreadSummary {
         }),
         session: None,
         mid_turn_steer: None,
+        usage_limit_until: None,
     }
 }
 

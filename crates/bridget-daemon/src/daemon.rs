@@ -1165,6 +1165,8 @@ struct DaemonState {
     observations: crate::observation::Observations,
     /// Dernière ligne « des messages attendent », par instance au travail.
     long_turn_line_at: HashMap<String, Instant>,
+    /// Instance dont le dernier tour a échoué faute de quota, et date de retour.
+    usage_limit_until: HashMap<String, i64>,
     observation_sequences: HashMap<String, u64>,
     /// Session 102 : version d'alerte de fil acceptée par connexion principale,
     /// annoncée après l'enregistrement et effacée avec la connexion.
@@ -5484,6 +5486,7 @@ impl DaemonState {
             t3_project_connections: HashSet::new(),
             observations,
             long_turn_line_at: HashMap::new(),
+            usage_limit_until: HashMap::new(),
             observation_sequences: HashMap::new(),
             thread_notice_versions: HashMap::new(),
             communication_projects: HashMap::new(),
@@ -6018,6 +6021,8 @@ impl DaemonState {
         // Register, avec le même delivery_id et la déduplication du récepteur.
         self.presences
             .retain(|_, presence| presence_within_retention(presence));
+        self.usage_limit_until
+            .retain(|instance, _| self.presences.contains_key(instance));
         self.release_router_for_dangling_instances();
         // Les notices historiques déjà closes restent consultables/remises.
         self.flush_pending_orphan_emitter_notices();
@@ -9415,6 +9420,8 @@ fn handle_register_with_channel(
                     state.presences.remove(old_instance_id);
                 }
                 let register_now = Instant::now();
+                // Le premier relevé du lien redira la limite si elle tient encore.
+                state.usage_limit_until.remove(&instance_id);
                 state.presences.insert(
                     instance_id.clone(),
                     Presence {
@@ -14404,6 +14411,14 @@ fn handle_idempotent_send_with_result_authority(
                 .is_some_and(|p| p.state == "busy"))
         .then(|| crate::mcp::QUEUED_PEER_BUSY_MODE.to_string())
     });
+    // Le message arrive, mais aucun tour n'aboutira avant le retour du quota :
+    // le dire à l'envoi, avant toute autre précision (inc-20261223-2033a877).
+    let steer_delivery_mode = st
+        .usage_limit_until
+        .get(&recipient_instance_id)
+        .filter(|until| **until > unix_timestamp())
+        .map(|until| format!("{}{until}", crate::mcp::RECIPIENT_USAGE_LIMIT_PREFIX))
+        .or(steer_delivery_mode);
     // O(log N): messages mobiles retenus avant le porteur, même pour T3.
     let mobile_hold = scoped_mobile_human && message.intent.is_none()
         && st.presences.get(&recipient_instance_id).is_some_and(|p| p.turn_attest
@@ -18959,9 +18974,10 @@ fn handle_wrapper_message_with_peer(
 
         WrapperToDaemon::Heartbeat => wrapper_dispatch::on_heartbeat(conn_id, state),
 
-        WrapperToDaemon::TurnState { in_progress } => {
-            wrapper_dispatch::on_turn_state(in_progress, conn_id, state)
-        }
+        WrapperToDaemon::TurnState {
+            in_progress,
+            usage_limit_until,
+        } => wrapper_dispatch::on_turn_state(in_progress, usage_limit_until, conn_id, state),
 
         WrapperToDaemon::ExecutionStateChanged { transition } => {
             let mut st = state.lock().recover_poison();

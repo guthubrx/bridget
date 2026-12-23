@@ -46,6 +46,8 @@ pub(crate) const QUEUED_UNTIL_TURN_END_MODE: &str = "queued_until_turn_end";
 const QUEUED_UNTIL_TURN_END_REASON: &str = "Votre enfant est en pleine mission : ce message ordinaire (intent=queue) ne sera lu qu'à la fin de son tour en cours, qui peut durer longtemps. S'il doit agir maintenant (arrêt, changement de cap), renvoyez-le avec intent=steer : Codex le lit aussitôt, Claude à la fin de l'outil en cours.";
 /// Message ordinaire vers un agent pair actuellement occupé (état busy) : mis en file jusqu'à fin de tour.
 pub(crate) const QUEUED_PEER_BUSY_MODE: &str = "queued_peer_busy";
+/// Suivi de la date de retour en secondes ; une version antérieure l'ignore.
+pub(crate) const RECIPIENT_USAGE_LIMIT_PREFIX: &str = "recipient_usage_limit:";
 pub(crate) const URGENT_IN_TURN_MODE: &str = "urgent_in_turn";
 const URGENT_IN_TURN_REASON: &str = "Urgence admise : le message entre dans le tour en cours du destinataire entre deux outils, sans couper son travail. Si son moteur ne l'accepte pas, il arrive à la fin du tour. Ne le renvoyez pas";
 pub(crate) const URGENT_AS_ORDINARY_MODE: &str = "urgent_as_ordinary";
@@ -3182,6 +3184,25 @@ fn urgent_reason(mode: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Le destinataire a reçu le message mais ne peut pas travailler.
+fn note_recipient_usage_limit(result: &mut Value, mode: Option<&str>) {
+    // Le mode est conservé avec l'envoi : un rejeu tardif ne redit pas une
+    // limite dont la date est passée.
+    let Some(until) = mode
+        .and_then(|mode| mode.strip_prefix(RECIPIENT_USAGE_LIMIT_PREFIX))
+        .and_then(|until| until.parse::<i64>().ok())
+        .filter(|until| *until > now_secs())
+    else {
+        return;
+    };
+    let date = crate::cli::format_local_reset(until).unwrap_or_else(|| until.to_string());
+    result["delivery_mode"] = json!("recipient_usage_limit");
+    result["recipient_available_at"] = json!(until);
+    result["reason"] = json!(format!(
+        "Le dernier tour du destinataire a échoué faute de quota (retour annoncé : {date}, heure de cette machine). Le message est enregistré et lui sera transmis, mais il ne pourra pas travailler avant, sauf si son compte ou son modèle change. N'attendez pas son résultat : confiez le travail urgent à un autre agent, ou demandez à l'utilisateur de changer le compte ou le modèle de ce fil. Ce constat ne concerne que cet agent ; {REJEU_A_L_IDENTIQUE}"
+    ));
+}
+
 /// L'expéditeur déclare l'urgence et la justifie en une phrase ; Bridget ne la
 /// devine jamais depuis le texte.
 fn parse_urgent(
@@ -3268,6 +3289,7 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                 result["delivery_mode"] = json!(QUEUED_PEER_BUSY_MODE);
                 result["reason"] = json!(QUEUED_PEER_BUSY_REASON);
             }
+            note_recipient_usage_limit(&mut result, delivery_mode.as_deref());
             result
         }
         IdempotencyIssue::Rejected {
@@ -3330,6 +3352,7 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                     result["reason"] =
                         json!(format!("{QUEUED_PEER_BUSY_REASON} ; {REJEU_A_L_IDENTIQUE}"));
                 }
+                note_recipient_usage_limit(&mut result, delivery_mode.as_deref());
                 result
             }
             None => json!({

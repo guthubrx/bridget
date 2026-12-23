@@ -512,7 +512,15 @@ fn spec336_turn_finished_emits_execution_and_reply_before_turn_state_false() {
         .expect("ExecutionStateChanged(completed) attendu");
     let turn_pos = remote_frames
         .iter()
-        .position(|f| matches!(f, WrapperToDaemon::TurnState { in_progress: false }))
+        .position(|f| {
+            matches!(
+                f,
+                WrapperToDaemon::TurnState {
+                    in_progress: false,
+                    usage_limit_until: None
+                }
+            )
+        })
         .expect("TurnState(false) attendu");
     assert!(
         exec_pos < turn_pos,
@@ -554,7 +562,15 @@ fn spec336_turn_finished_emits_execution_and_reply_before_turn_state_false() {
         .expect("Send(reply) attendu");
     let turn_pos = local_frames
         .iter()
-        .position(|f| matches!(f, WrapperToDaemon::TurnState { in_progress: false }))
+        .position(|f| {
+            matches!(
+                f,
+                WrapperToDaemon::TurnState {
+                    in_progress: false,
+                    usage_limit_until: None
+                }
+            )
+        })
         .expect("TurnState(false) attendu");
     assert!(
         send_pos < turn_pos,

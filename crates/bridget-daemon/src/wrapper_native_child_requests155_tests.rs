@@ -349,7 +349,7 @@ fn held159_turnstate_reattestation_periodique() {
     let states: Vec<_> = frames155(&mut reader)
         .into_iter()
         .filter_map(|frame| match frame {
-            WrapperToDaemon::TurnState { in_progress } => Some(in_progress),
+            WrapperToDaemon::TurnState { in_progress, .. } => Some(in_progress),
             _ => None,
         })
         .collect();
@@ -374,7 +374,7 @@ fn held159_turnstate_reattestation_d_un_repos_perdu() {
     let states: Vec<_> = frames155(&mut reader)
         .into_iter()
         .filter_map(|frame| match frame {
-            WrapperToDaemon::TurnState { in_progress } => Some(in_progress),
+            WrapperToDaemon::TurnState { in_progress, .. } => Some(in_progress),
             _ => None,
         })
         .collect();
@@ -423,7 +423,7 @@ fn held159_turnstate_refus_de_guidage_en_plein_tour_n_envoie_pas_false() {
     let states: Vec<bool> = frames155(&mut reader)
         .into_iter()
         .filter_map(|frame| match frame {
-            WrapperToDaemon::TurnState { in_progress } => Some(in_progress),
+            WrapperToDaemon::TurnState { in_progress, .. } => Some(in_progress),
             _ => None,
         })
         .collect();
@@ -479,7 +479,7 @@ fn held159_turnstate_refus_sans_tour_en_cours_envoie_false() {
     let states: Vec<bool> = frames155(&mut reader)
         .into_iter()
         .filter_map(|frame| match frame {
-            WrapperToDaemon::TurnState { in_progress } => Some(in_progress),
+            WrapperToDaemon::TurnState { in_progress, .. } => Some(in_progress),
             _ => None,
         })
         .collect();

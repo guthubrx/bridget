@@ -11898,7 +11898,10 @@ fn native152_rouge_pause_reprise_attend_interrupted() {
     assert!(
         handle_wrapper_message(
             "child-conn",
-            WrapperToDaemon::TurnState { in_progress: false },
+            WrapperToDaemon::TurnState {
+                in_progress: false,
+                usage_limit_until: None
+            },
             &shared,
         )
         .is_none()
@@ -11910,7 +11913,10 @@ fn native152_rouge_pause_reprise_attend_interrupted() {
     assert!(
         handle_wrapper_message(
             "child-conn",
-            WrapperToDaemon::TurnState { in_progress: false },
+            WrapperToDaemon::TurnState {
+                in_progress: false,
+                usage_limit_until: None
+            },
             &shared,
         )
         .is_none()
@@ -13682,7 +13688,10 @@ fn native152_pause_chaine_suivie_apres_reprise() {
     transition_wrapper_152(&shared, &task, "interrupted");
     handle_wrapper_message(
         "child-conn",
-        WrapperToDaemon::TurnState { in_progress: false },
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
         &shared,
     );
     pauser_150(&shared.lock().unwrap(), false);
@@ -13766,7 +13775,10 @@ fn native152_pause_annulee_pendant_la_pause_n_est_pas_ressuscitee() {
     }
     handle_wrapper_message(
         "child-conn",
-        WrapperToDaemon::TurnState { in_progress: false },
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
         &shared,
     );
     tick(&shared);
@@ -13796,7 +13808,10 @@ fn native152_pause_resultat_rendu_une_fois() {
     transition_wrapper_152(&shared, &task, "interrupted");
     handle_wrapper_message(
         "child-conn",
-        WrapperToDaemon::TurnState { in_progress: false },
+        WrapperToDaemon::TurnState {
+            in_progress: false,
+            usage_limit_until: None,
+        },
         &shared,
     );
     pauser_150(&shared.lock().unwrap(), false);
@@ -25057,7 +25072,10 @@ fn native160_bornes_dix_echecs_meme_retour() {
             assert!(
                 handle_wrapper_message(
                     "child-conn",
-                    WrapperToDaemon::TurnState { in_progress: false },
+                    WrapperToDaemon::TurnState {
+                        in_progress: false,
+                        usage_limit_until: None
+                    },
                     &state
                 )
                 .is_none()
@@ -25223,7 +25241,10 @@ fn native160_bornes_compteur_survit_au_solde_et_au_redemarrage() {
         assert!(
             handle_wrapper_message(
                 "child-conn",
-                WrapperToDaemon::TurnState { in_progress: false },
+                WrapperToDaemon::TurnState {
+                    in_progress: false,
+                    usage_limit_until: None
+                },
                 &state
             )
             .is_none()
@@ -25409,7 +25430,10 @@ fn native160_bornes_apres_deux_rondes_deux_redemarrages_survivent() {
         assert!(
             handle_wrapper_message(
                 "child-conn",
-                WrapperToDaemon::TurnState { in_progress: false },
+                WrapperToDaemon::TurnState {
+                    in_progress: false,
+                    usage_limit_until: None
+                },
                 &state
             )
             .is_none()

@@ -1289,8 +1289,18 @@ fn test_encode_decode_acp_delivery_lifecycle() {
         WrapperToDaemon::DeliveryRejected { id, reason, .. } if id == "message-1" && reason == "file ACP pleine"
     ));
     assert!(matches!(
-        decode(&encode(&WrapperToDaemon::TurnState { in_progress: true }).unwrap()).unwrap(),
-        WrapperToDaemon::TurnState { in_progress: true }
+        decode(
+            &encode(&WrapperToDaemon::TurnState {
+                in_progress: true,
+                usage_limit_until: None
+            })
+            .unwrap()
+        )
+        .unwrap(),
+        WrapperToDaemon::TurnState {
+            in_progress: true,
+            usage_limit_until: None
+        }
     ));
 }
 

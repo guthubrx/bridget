@@ -8675,7 +8675,7 @@ fn shorten_raw_window(name: &str) -> String {
 }
 
 /// Heure locale ; date incluse si la réinitialisation est à plus d'un jour.
-fn format_local_reset(timestamp: i64) -> Option<String> {
+pub(crate) fn format_local_reset(timestamp: i64) -> Option<String> {
     let seconds: libc::time_t = timestamp;
     // SAFETY: structure C POD de `libc` pour laquelle le motif entièrement nul est une représentation valide.
     let mut local: libc::tm = unsafe { std::mem::zeroed() };

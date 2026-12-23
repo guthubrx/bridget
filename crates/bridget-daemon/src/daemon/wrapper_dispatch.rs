@@ -1536,6 +1536,7 @@ pub(super) fn on_subscribed(
 
 pub(super) fn on_turn_state(
     in_progress: bool,
+    usage_limit_until: Option<i64>,
     conn_id: &str,
     state: &Arc<Mutex<DaemonState>>,
 ) -> Option<DaemonToWrapper> {
@@ -1550,6 +1551,14 @@ pub(super) fn on_turn_state(
         Ok(()) => {
             if finished && let Some(notifier) = &st.mobile_notifier {
                 notifier.changed();
+            }
+            // Connexion courante seulement ; effacée au tour suivant et purgée
+            // avec la présence.
+            if let Some(instance) = st.conn_instances.get(conn_id).cloned() {
+                match usage_limit_until.filter(|until| *until > unix_timestamp()) {
+                    Some(until) => st.usage_limit_until.insert(instance, until),
+                    None => st.usage_limit_until.remove(&instance),
+                };
             }
             // La levée peut précéder le terminal de `turn/interrupt`.
             // Le retour à l'état disponible rejoue alors la reprise

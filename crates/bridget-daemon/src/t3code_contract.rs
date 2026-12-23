@@ -331,6 +331,8 @@ pub struct ThreadSummary {
     /// T3 atteste que le tour en cours accepte un message sans être coupé.
     /// `None` : T3 ne se prononce pas (version ancienne ou aucun tour actif).
     pub mid_turn_steer: Option<bool>,
+    /// Le dernier tour a échoué faute de quota ; retour annoncé, en secondes.
+    pub usage_limit_until: Option<i64>,
 }
 
 /// Une question ouverte refuse toujours, même si T3 ne se prononce pas : un
@@ -470,6 +472,11 @@ pub fn parse_snapshot(text: &str) -> Result<Snapshot, ContractError> {
             latest_turn: parse_latest_turn(thread.get("latestTurn"), SRC)?,
             session,
             mid_turn_steer: mid_turn_steer(thread),
+            usage_limit_until: (thread["status"] == "failed"
+                && thread["lastErrorClass"] == "usage_limit")
+                .then(|| opt_str(thread, "usageLimitResetAt"))
+                .flatten()
+                .and_then(|at| crate::usage_quotas::parse_iso8601_utc(&at)),
         });
     }
     Ok(Snapshot {
