@@ -82,6 +82,18 @@ fn le_choix_garde_le_modele_puis_un_compte_qui_a_du_quota() {
     );
     // Réglage venu d'une autre machine : on retombe sur l'automatique.
     assert_eq!(ids("claude/inconnu@z"), auto);
+    // Trois comptes qui refusent aussitôt ne privent pas du modèle suivant.
+    let many = [
+        choice("claude", Some("a@x"), Some(33)),
+        choice("claude", Some("b@x"), Some(33)),
+        choice("codex", None, None),
+        choice("glm", None, Some(98)),
+    ];
+    assert!(
+        attempts(&many, "auto")
+            .iter()
+            .any(|choice| choice.engine == "glm")
+    );
     let mut offline = choice("codex", None, None);
     offline.connected = false;
     assert!(attempts(&[offline], "auto").is_empty());

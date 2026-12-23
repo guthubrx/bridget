@@ -23,14 +23,16 @@ const MIN_BUDGET: Duration = Duration::from_secs(3);
 const MAX_INPUT_BYTES: u64 = 256 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 256 * 1024;
 
-/// Petits modèles, dans l'ordre du choix automatique. Mesuré le 23/12/2026 sur une
-/// réponse de 323 mots : 3 à 6 s, 5,6 s, 8 s, 4,7 s et 11 s.
+/// Petits modèles, dans l'ordre du choix automatique (décision de François du
+/// 23/12/2026) : Luna d'abord, qui ménage les comptes Claude des agents.
+/// Médianes de quatre passages sur une réponse de 323 mots : 6,7 s, 8,2 s, 7,3 s,
+/// 4 s et 9,7 s. Essayés et écartés, plus lents ou refusés : GLM 4.7 (14,5 s),
+/// 4.7 Flash, 4.5 Air et 5 Turbo ; Composer 2.5 de Cursor (25 à 33 s).
 const SMALL_MODELS: &[(&str, &str, &str)] = &[
-    ("claude", "claude-haiku-5-5", "Claude Haiku"),
     ("codex", "gpt-6-luna", "Codex Luna"),
+    ("claude", "claude-haiku-5-5", "Claude Haiku"),
     ("antigravity", "gemini-helium-low", "Gemini Helium"),
     ("glm", "glm-5.4", "GLM 5.4"),
-    // Composer 2.5, seul modèle Cursor du catalogue, met 25 à 33 s.
     ("cursor", "gpt-5.3-codex-low-fast", "Cursor Codex 5.3"),
 ];
 
@@ -272,7 +274,9 @@ fn attempts(choices: &[Choice], wanted: &str) -> Vec<Choice> {
             choice.remaining.is_some_and(|left| left < 10),
         )
     });
-    order.into_iter().take(3).cloned().collect()
+    // Un refus immédiat (compte vide, trousseau verrouillé) coûte peu : le délai
+    // total borne l'attente, ce nombre borne seulement les lancements.
+    order.into_iter().take(8).cloned().collect()
 }
 
 struct ScratchDir(PathBuf);
@@ -408,15 +412,19 @@ fn summarize(
                 "duration_ms": started.elapsed().as_millis() as u64}));
         }
     }
-    Err("Aucun petit modèle n'a répondu à temps. Le texte complet reste disponible.")
+    Err("Aucun petit modèle n'a pu répondre. Le texte complet reste disponible.")
 }
 
 fn local_setup(all: bool) -> Result<(AgentRegistry, Vec<Choice>), &'static str> {
     const UNREADABLE: &str = "La liste des comptes de cette machine est illisible.";
-    let machine = crate::accounts_connect::local_machine_name();
-    let path = crate::provider_accounts::local_worker_registry_path(&machine)
-        .or_else(|_| crate::registry::config_path())
-        .map_err(|_| UNREADABLE)?;
+    let host = crate::accounts_connect::local_machine_name();
+    let (machine, path) = match crate::provider_accounts::local_worker(&host) {
+        Some(worker) => worker,
+        None => (
+            host,
+            crate::registry::config_path().map_err(|_| UNREADABLE)?,
+        ),
+    };
     let raw = crate::registry::read_private_registry(&path).map_err(|_| UNREADABLE)?;
     let registry = AgentRegistry::from_json(&raw, &path).map_err(|_| UNREADABLE)?;
     let targets = crate::accounts_connect::extract_connections_from_registry(

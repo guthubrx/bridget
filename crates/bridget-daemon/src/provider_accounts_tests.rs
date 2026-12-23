@@ -679,6 +679,14 @@ fn worker_registry_from_tokens_lit_le_registre_reel_de_chaque_worker() {
         Some(PathBuf::from("/Users/moi/.config/bridget/agents.json"))
     );
     assert_eq!(worker_registry_from_tokens(m1, "monordinateur"), None);
+    // Nom réseau différent de l'identité : l'unique worker actif fait foi.
+    let found = worker_from_tokens(m1).unwrap();
+    assert_eq!(found.0, "macbook-m1");
+    let twice = vec![found.clone(), found.clone()];
+    assert_eq!(only_worker(twice), Some(found.clone()));
+    let other = ("autre".to_string(), found.1.clone());
+    assert_eq!(only_worker(vec![found, other]), None);
+    assert_eq!(only_worker(Vec::new()), None);
     let plist = "<array>\n\t\t<string>/Users/moi/.local/bin/bridget</string>\n\t\t<string>worker</string>\n\t\t<string>--machine-id</string>\n\t\t<string>monordinateur</string>\n\t\t<string>--registry-file</string>\n\t\t<string>/Users/moi/.cache/bridget-core/worker-monordinateur-agents.json</string>\n</array>";
     assert_eq!(
         worker_registry_from_tokens(plist, "monordinateur"),

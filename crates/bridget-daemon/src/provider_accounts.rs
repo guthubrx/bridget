@@ -1091,6 +1091,13 @@ pub(crate) fn switch_fleet_connections_in_registry(
 /// Chemin `--registry-file` lu dans une commande ou une définition de service de worker,
 /// seulement si elle porte `--machine-id <machine_id>` et un chemin absolu.
 fn worker_registry_from_tokens(text: &str, machine_id: &str) -> Option<PathBuf> {
+    worker_from_tokens(text)
+        .filter(|(machine, _)| machine == machine_id)
+        .map(|(_, path)| path)
+}
+
+/// Identité et registre portés par une commande ou un service de worker.
+fn worker_from_tokens(text: &str) -> Option<(String, PathBuf)> {
     let cleaned = text.replace("<string>", " ").replace("</string>", " ");
     let tokens: Vec<&str> = cleaned.split_whitespace().collect();
     let value_of = |key: &str| {
@@ -1099,36 +1106,56 @@ fn worker_registry_from_tokens(text: &str, machine_id: &str) -> Option<PathBuf> 
             .position(|t| *t == key)
             .and_then(|i| tokens.get(i + 1).copied())
     };
-    if value_of("--machine-id") != Some(machine_id) || !tokens.contains(&"worker") {
-        return None;
-    }
+    let machine = value_of("--machine-id").filter(|_| tokens.contains(&"worker"))?;
     let path = PathBuf::from(value_of("--registry-file")?);
     (path.is_absolute()
         && !path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir)))
-    .then_some(path)
+    .then(|| (machine.to_string(), path))
+}
+
+/// Workers actifs du compte courant sur cet hôte.
+fn running_workers() -> Vec<(String, PathBuf)> {
+    let uid = bridget_transport::fsutil::effective_uid();
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axww", "-o", "uid=,command="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim_start().split_once(char::is_whitespace))
+        .filter(|(owner, _)| owner.parse::<u32>().ok() == Some(uid))
+        .filter_map(|(_, command)| worker_from_tokens(command))
+        .collect()
+}
+
+/// Identité Bridget de cet hôte et son registre. Le nom réseau peut différer de
+/// l'identité déclarée ; l'unique worker actif fait alors foi.
+pub(crate) fn local_worker(host: &str) -> Option<(String, PathBuf)> {
+    if let Ok(path) = local_worker_registry_path(host) {
+        return Some((host.to_string(), path));
+    }
+    only_worker(running_workers())
+}
+
+fn only_worker(mut workers: Vec<(String, PathBuf)>) -> Option<(String, PathBuf)> {
+    workers.sort();
+    workers.dedup();
+    (workers.len() == 1).then(|| workers.remove(0))
 }
 
 /// Registre réellement lu par le worker local de `machine_id` : d'abord la commande du
 /// processus worker actif du compte courant, sinon sa définition de service
 /// (launchd ou systemd). Aucun chemin deviné : chaque machine peut en avoir un différent.
 pub(crate) fn local_worker_registry_path(machine_id: &str) -> std::result::Result<PathBuf, String> {
-    let uid = bridget_transport::fsutil::effective_uid();
-    if let Ok(out) = std::process::Command::new("ps")
-        .args(["-axww", "-o", "uid=,command="])
-        .output()
+    if let Some((_, path)) = running_workers()
+        .into_iter()
+        .find(|(machine, _)| machine == machine_id)
     {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let Some((owner, command)) = line.trim_start().split_once(char::is_whitespace) else {
-                continue;
-            };
-            if owner.parse::<u32>().ok() == Some(uid)
-                && let Some(path) = worker_registry_from_tokens(command, machine_id)
-            {
-                return Ok(path);
-            }
-        }
+        return Ok(path);
     }
     let home = std::env::var("HOME").unwrap_or_default();
     if home.starts_with('/') {
