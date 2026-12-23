@@ -1,6 +1,6 @@
-import { $,api,esc,button,dialog,formDialog,check,input,select,toast,waiting,closeDialog,note,go,register,stamp,options,fail,actForm,submit,errorHtml } from './ui.mjs'
+import { $,all,api,esc,button,dialog,formDialog,check,input,select,toast,waiting,empty,closeDialog,note,go,register,stamp,options,fail,actForm,submit,errorHtml } from './ui.mjs'
 import { billing,providerURL } from './billing.mjs'
-import { labelOfMachine,labelOfEngine } from './metrics.mjs'
+import { labelOfMachine,labelOfEngine,plural } from './metrics.mjs'
 
 const send=q=>api.subscription(q)
 const subject=r=>JSON.stringify({engine:r.engine,email:r.email})
@@ -210,9 +210,144 @@ function add(){
   }
   engine.onchange()
 }
+const profileSummary=(p,item)=>{
+  if(p)return [p.label,p.engine&&labelOfEngine(p.engine),labelOfMachine(p.machine)].filter(Boolean).join(' · ')
+  return [item.connection_id,item.machine_id&&labelOfMachine(item.machine_id)].filter(Boolean).join(' · ')
+}
+const modelsFreedText=n=>n>0?plural(n,'modèle libéré','modèles libérés'):''
+function removeProfiles(){
+  const d=dialog('Retirer des profils',waiting('Lecture des profils du parc…'),'wide')
+  const body=$('.modalBody',d)
+  let profiles=[],byId=new Map()
+  const picked=new Set()
+
+  function renderSelect(){
+    if(!d.isConnected)return
+    if(!profiles.length){
+      body.innerHTML=empty('Aucun profil isolé non connecté à retirer',
+        'Seuls les profils isolés dont l’état est confirmé non connecté peuvent être retirés ici. Les comptes connectés ou d’état non vérifié ne sont pas proposés.')
+      return
+    }
+    body.innerHTML='<div class="stack">'+
+      note('Choisissez jusqu’à seize profils isolés non connectés à vérifier. Bridget contrôle chaque machine avant toute modification. Les dossiers restent conservés sur le disque.')+
+      '<div class="historyHits">'+profiles.map(p=>{
+        const detail=[p.engine&&labelOfEngine(p.engine),labelOfMachine(p.machine),'Non connecté',p.enabled===false?'Mis de côté':''].filter(Boolean).join(' · ')
+        return '<label class="hit archiveRow"><input type="checkbox" value="'+esc(p.id)+'" '+(picked.has(p.id)?'checked':'')+'>'+
+          '<span class="grow"><strong>'+esc(p.label)+'</strong><small>'+esc(detail)+'</small></span></label>'
+      }).join('')+'</div>'+
+      '<div class="line wrap away"><span class="note grow" role="status"></span>'+
+      '<div class="line">'+button('dismissDialog','','Annuler','Fermer sans rien modifier.','outlined')+
+      '<button type="button" id="removePreviewBtn" class="bt primary" disabled>Vérifier avant retrait</button></div></div></div>'
+    const status=$('[role=status]',body),next=$('#removePreviewBtn',body)
+    const sync=()=>{
+      const n=picked.size
+      status.textContent=n>16?'Seize profils au maximum par vérification.':n?plural(n,'profil sélectionné','profils sélectionnés'):'Sélectionnez au moins un profil.'
+      next.disabled=n<1||n>16
+    }
+    for(const box of all('input[type=checkbox]',body))box.onchange=()=>{
+      picked[box.checked?'add':'delete'](box.value)
+      sync()
+    }
+    next.onclick=()=>runPreview([...picked])
+    sync()
+  }
+
+  function itemList(items,showReason=false){
+    return '<div class="stack">'+items.map(item=>{
+      const name=profileSummary(byId.get(item.connection_id),item)
+      const models=modelsFreedText(item.freed_models)
+      return '<div class="record"><strong>'+esc(name)+'</strong>'+
+        (models?'<small>'+esc(models)+'</small>':'')+
+        (showReason&&item.reason?'<p class="note">'+esc(item.reason)+'</p>':'')+'</div>'
+    }).join('')+'</div>'
+  }
+
+  async function runPreview(connections){
+    if(!d.isConnected)return
+    body.innerHTML=waiting('Vérification sur chaque machine… Cette étape peut prendre quelques secondes.')
+    try{
+      const preview=await send({op:'removePreview',connections})
+      if(!d.isConnected)return
+      const removable=preview.items.filter(i=>i.status==='removable')
+      const kept=preview.items.filter(i=>i.status==='kept')
+      const absent=preview.items.filter(i=>i.status==='absent')
+      const names=removable.map(i=>profileSummary(byId.get(i.connection_id),i))
+      const freed=modelsFreedText(preview.freedModels)
+      const expected=Object.fromEntries(removable.map(i=>[i.connection_id,i.sha256]))
+      body.innerHTML='<div class="stack">'+
+        (removable.length?'<h3>'+esc(plural(removable.length,'profil peut être retiré','profils peuvent être retirés'))+
+          (freed?' · '+esc(freed):'')+'</h3>'+itemList(removable,false):
+          note('Aucun des profils sélectionnés ne peut être retiré.'))+
+        (kept.length?'<h3>'+esc(plural(kept.length,'profil conservé','profils conservés'))+'</h3>'+itemList(kept,true):'')+
+        (absent.length?'<h3>'+esc(plural(absent.length,'profil déjà absent','profils déjà absents'))+'</h3>'+itemList(absent,true):'')+
+        note('Les dossiers correspondants restent conservés sur le disque. Aucun fichier local n’est supprimé.')+
+        (removable.length?'<div class="askSection"><strong>Confirmer le retrait</strong><p>Les profils suivants seront retirés de la liste active de Bridget : '+
+          esc(names.join(', '))+'.</p></div>':'')+
+        '<div class="line wrap end formEnd"><button type="button" id="removeBackBtn" class="bt outlined">Modifier la sélection</button>'+
+        (removable.length?'<button type="button" id="removeConfirmBtn" class="bt outlined danger">'+
+          esc(removable.length===1?'Retirer ce profil':'Retirer ces '+removable.length+' profils')+'</button>':
+          button('dismissDialog','','Fermer','Fermer cette fenêtre.','primary'))+'</div></div>'
+      $('#removeBackBtn',body).onclick=renderSelect
+      const confirm=$('#removeConfirmBtn',body)
+      if(confirm)confirm.onclick=()=>runApply(removable.map(i=>i.connection_id),expected)
+    }catch(e){
+      if(!d.isConnected)return
+      body.innerHTML='<div class="stack">'+errorHtml(e)+
+        '<div class="line end formEnd"><button type="button" id="removeBackBtn" class="bt outlined">Retour</button>'+
+        button('dismissDialog','','Fermer','Fermer cette fenêtre.','primary')+'</div></div>'
+      $('#removeBackBtn',body).onclick=renderSelect
+    }
+  }
+
+  async function runApply(connections,expected){
+    if(!d.isConnected)return
+    body.innerHTML=waiting('Retrait des profils en cours sur chaque machine…')
+    try{
+      const result=await send({op:'removeApply',connections,expected})
+      go('refreshOverview').catch(fail)
+      if(!d.isConnected)return
+      const removed=result.items.filter(i=>i.status==='removed')
+      const partial=result.items.filter(i=>i.status==='partial')
+      const kept=result.items.filter(i=>i.status==='kept')
+      const absent=result.items.filter(i=>i.status==='absent')
+      const freed=modelsFreedText(result.freedModels)
+      if(removed.length&&!partial.length)toast(plural(removed.length,'profil retiré','profils retirés')+(freed?' · '+freed:'')+'.')
+      body.innerHTML='<div class="stack">'+
+        (removed.length?'<h3>'+esc(plural(removed.length,'profil retiré','profils retirés'))+
+          (freed?' · '+esc(freed):'')+'</h3>'+itemList(removed,false)+
+          note('Les dossiers correspondants restent conservés sur le disque.'):'')+
+        (partial.length?'<div class="askSection"><h3>'+esc(plural(partial.length,'retrait à terminer','retraits à terminer'))+'</h3>'+
+          note('Refaites l’aperçu puis relancez pour terminer le retrait sur la liste commune.')+
+          itemList(partial,true)+'</div>':'')+
+        (kept.length?'<h3>'+esc(plural(kept.length,'profil conservé','profils conservés'))+'</h3>'+itemList(kept,true):'')+
+        (absent.length?'<h3>'+esc(plural(absent.length,'profil déjà absent','profils déjà absents'))+'</h3>'+itemList(absent,true):'')+
+        (!removed.length&&!partial.length&&!kept.length&&!absent.length?note('Aucun profil n’a été modifié.'):'')+
+        '<div class="line wrap end formEnd">'+
+        (partial.length?'<button type="button" id="removeRetryBtn" class="bt primary">Refaire l’aperçu pour terminer</button>':'')+
+        button('dismissDialog','','Fermer','Fermer cette fenêtre.',partial.length?'outlined':'primary')+'</div></div>'
+      const retry=$('#removeRetryBtn',body)
+      if(retry)retry.onclick=()=>runPreview(partial.map(i=>i.connection_id))
+    }catch(e){
+      if(!d.isConnected)return
+      body.innerHTML='<div class="stack">'+errorHtml(e)+
+        '<div class="line end formEnd"><button type="button" id="removeRetryBtn" class="bt outlined">Refaire l’aperçu</button>'+
+        button('dismissDialog','','Fermer','Fermer cette fenêtre.','primary')+'</div></div>'
+      $('#removeRetryBtn',body).onclick=()=>runPreview(connections)
+    }
+  }
+
+  send({op:'removable'}).then(({profiles:rows})=>{
+    if(!d.isConnected)return
+    profiles=(rows||[]).slice().sort((a,b)=>a.label.localeCompare(b.label,'fr')||a.machine.localeCompare(b.machine,'fr'))
+    byId=new Map(profiles.map(p=>[p.id,p]))
+    renderSelect()
+  }).catch(e=>{
+    if(d.isConnected)body.innerHTML=errorHtml(e)
+  })
+}
 export function startAccounts(){
   register({
-    accountEdit:edit,accountReset:recharge,accountPolicy:routing,accountAdd:add,accountUnlock:unlock,
+    accountEdit:edit,accountReset:recharge,accountPolicy:routing,accountAdd:add,accountRemove:removeProfiles,accountUnlock:unlock,
     accountLogin(id){
       const {action,...a}=JSON.parse(id)
       login({...a,op:action==='changer'?'replace':'connect'})

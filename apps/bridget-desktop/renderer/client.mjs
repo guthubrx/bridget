@@ -58,7 +58,7 @@ async function post(path,body,headers,reading=false){
 const call=(name,params={},station='')=>native?
   (station?native.remote(name,params,station):native[name](params)):
   post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
-    name==='overview'||name==='subscription'&&['refresh','details','policy'].includes(params.op))
+    name==='overview'||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op))
 export async function initialize(){
   stations=await call('stations')
   if(stations){

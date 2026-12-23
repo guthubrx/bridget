@@ -118,7 +118,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         active++
         return subscription(JSON.stringify([from,q.device||null]),q.params).finally(()=>{
           active--
-          if(['save','switch','refresh','connect','replace','add','cancel','poll','keychain'].includes(q.params?.op)){
+          if(['save','switch','refresh','connect','replace','add','cancel','poll','keychain','removeApply'].includes(q.params?.op)){
             for(const key of reports.keys())if(String(key).startsWith('limits'))reports.delete(key)
           }
         })

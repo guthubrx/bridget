@@ -212,7 +212,9 @@ async function drawLimits({put,area,active,refresh,tabs}){
   const scope=choices.length>1?select('scope','Périmètre',choices,p?.id||'all','aria-label="Périmètre des abonnements"'):''
   const shell='<div class="ovPage"><div class="ovTop">'+tabs+'<div class="ovFlex ovQuotaScope">'+scope+
     (!p&&accountOrigin()?button('manage','ChartLine','Prévisions et marges','Voir les trajectoires, la réserve disponible et les paliers de qualité.','small outlined','energy'):'')+
-    (accountOrigin()&&canRead?(p?button('poolLimits','Settings2','Gérer les abonnements','Voir les comptes de tout le parc.','small outlined'):button('accountAdd','Plus','Ajouter un compte','Créer un profil distinct sur une première machine.','small outlined')):'')+'</div></div>'
+    (accountOrigin()&&canRead?(p?button('poolLimits','Settings2','Gérer les abonnements','Voir les comptes de tout le parc.','small outlined'):
+      button('accountAdd','Plus','Ajouter un compte','Créer un profil distinct sur une première machine.','small outlined')+
+      button('accountRemove','Trash2','Retirer un profil','Retirer des profils isolés inutilisés du parc, après aperçu et confirmation.','small outlined')):'')+'</div></div>'
   const warning=offline?note('Poste des conversations hors ligne. Les choix du projet et ses brouillons ne peuvent pas être vérifiés.'):''
   put(shell+warning+'<div class="ovBalances">'+waiting('Consultation des abonnements…')+'</div></div>')
   const host=$('.ovBalances',area),change=$('select[name=scope]',area)

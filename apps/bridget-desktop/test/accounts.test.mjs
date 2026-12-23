@@ -180,3 +180,75 @@ test('chaque refus de connexion nomme sa cause',async()=>{
   verrou.status.connections.push({machine_id:machine,engine,connection_id:'source',auth_state:'keychain_locked',account_email:email})
   await assert.rejects(verrou.call('a',q),/trousseau/)
 })
+test('retrait multi-machines : filtre unauthenticated, empreinte sha256, confirmation et cas partiel/absent/refusé',async()=>{
+  const admin='account-codex-admin-'+machine
+  const autre='account-codex-studio-'+machine
+  const inconnu='account-codex-unknown-'+machine
+  const disparu='account-codex-disparu-'+machine
+  const shaA='a'.repeat(64)
+  const shaB='b'.repeat(64)
+  const {call,writes,status}=fixture((path,body)=>{
+    if(path!=='accounts/remove-fleet')return
+    writes.push({path,body})
+    if(!body.apply){
+      return {applied:false,freed_models:3,files:'preserved',items:[
+        {connection_id:admin,machine_id:machine,status:'removable',freed_models:3,sha256:shaA,reason:null},
+        {connection_id:autre,machine_id:machine,status:'kept',freed_models:0,reason:'Ce profil est connecté.'},
+        {connection_id:disparu,status:'absent',reason:'Connexion absente du registre.'}
+      ]}
+    }
+    return {applied:true,freed_models:3,files:'preserved',items:[
+      {connection_id:admin,machine_id:machine,status:'removed',freed_models:3,sha256:shaA,reason:null},
+      {connection_id:autre,machine_id:machine,status:'partial',freed_models:0,sha256:shaB,reason:'Retiré de sa machine, mais pas encore partout. Relancez le retrait : il reprend où il s\'est arrêté.'},
+      {connection_id:disparu,status:'absent',reason:'Connexion absente du registre.'}
+    ]}
+  })
+  status.connections.push(
+    {machine_id:machine,connection_id:admin,engine,managed:true,auth_state:'unauthenticated'},
+    {machine_id:machine,connection_id:autre,engine,managed:true,auth_state:'authenticated',account_email:email},
+    {machine_id:machine,connection_id:inconnu,engine,managed:true,auth_state:'unknown'}
+  )
+  // Seuls les profils isolés confirmés « unauthenticated » sont proposés au retrait.
+  const {profiles}=await call('a',{op:'removable'})
+  assert.deepEqual(profiles.map(p=>p.id),[admin])
+  assert.equal(profiles[0].label,'Profil admin')
+  assert.equal(profiles[0].state,'unauthenticated')
+
+  for(const bad of [[],['base'],[admin,admin],Array.from({length:17},(_,i)=>'account-codex-p'+i+'-'+machine)]){
+    await assert.rejects(call('a',{op:'removePreview',connections:bad}),/seize/)
+    await assert.rejects(call('a',{op:'removeApply',connections:bad,expected:{}}),/seize/)
+  }
+  await assert.rejects(call('a',{op:'removeApply',connections:[admin]}),/Empreintes/)
+  await assert.rejects(call('a',{op:'removeApply',connections:[admin],expected:{[admin]:'invalide'}}),/invalide/)
+  assert.equal(writes.length,0)
+
+  const preview=await call('a',{op:'removePreview',connections:[admin,autre,disparu]})
+  assert.equal(preview.applied,false)
+  assert.equal(preview.freedModels,3)
+  assert.equal(preview.files,'preserved')
+  assert.deepEqual(preview.items.map(i=>[i.connection_id,i.status,i.sha256,i.reason]),[
+    [admin,'removable',shaA,''],
+    [autre,'kept','','Ce profil est connecté.'],
+    [disparu,'absent','','Connexion absente du registre.']
+  ])
+  assert.equal(writes[0].body.apply,false)
+
+  const applied=await call('a',{op:'removeApply',connections:[admin,autre],expected:{[admin]:shaA,[autre]:shaB}})
+  assert.equal(applied.applied,true)
+  assert.equal(applied.freedModels,3)
+  assert.equal(applied.items[0].status,'removed')
+  assert.equal(applied.items[1].status,'partial')
+  assert.equal(applied.items[2].status,'absent')
+  assert.equal(writes[1].body.apply,true)
+  assert.deepEqual(writes[1].body.expected,{[admin]:shaA,[autre]:shaB})
+
+  const missingSha=fixture(path=>path==='accounts/remove-fleet'?{applied:false,freed_models:3,files:'preserved',items:[
+    {connection_id:admin,machine_id:machine,status:'removable',freed_models:3}
+  ]}:undefined)
+  await assert.rejects(missingSha.call('a',{op:'removePreview',connections:[admin]}),/Empreinte/)
+
+  const refusal=fixture(path=>{
+    if(path==='accounts/remove-fleet')throw Object.assign(Error('Lecture indisponible.'),{refusal:'Profil introuvable sur cette machine.'})
+  })
+  await assert.rejects(refusal.call('a',{op:'removePreview',connections:[admin]}),new Error('Profil introuvable sur cette machine.'))
+})

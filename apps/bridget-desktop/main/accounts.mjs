@@ -49,6 +49,38 @@ const hostList=(data,status,engine)=>status.known_machines.filter(id=>machineId(
   c.engine===engine&&!c.managed&&!/^(?:detected-)|glm/i.test(c.connection_id)&&['authenticated','unauthenticated'].includes(c.auth_state)))
 
 const isolated=c=>c.managed||c.connection_id.startsWith('account-')
+const managedId=v=>typeof v==='string'&&/^account-[a-z0-9][a-z0-9_-]{0,79}$/.test(v)
+const sha256=v=>typeof v==='string'&&/^[a-f0-9]{64}$/i.test(v)
+function checkedConnections(list){
+  check(Array.isArray(list)&&list.length>=1&&list.length<=16&&list.every(managedId)&&new Set(list).size===list.length,
+    'Choisissez entre un et seize profils isolés.')
+  return list
+}
+function checkedExpected(map,connections){
+  check(map&&typeof map==='object'&&!Array.isArray(map),'Empreintes de vérification manquantes. Refaites l’aperçu avant de confirmer.')
+  const out={}
+  for(const id of connections){
+    check(sha256(map[id]),'Empreinte de vérification invalide. Refaites l’aperçu avant de confirmer.')
+    out[id]=map[id].toLowerCase()
+  }
+  return out
+}
+function normalizeRemoval(res,applied){
+  const allowed=applied?['removed','kept','partial','absent']:['removable','kept','absent']
+  check(res&&res.applied===applied&&Array.isArray(res.items),
+    applied?'Retrait non confirmé. Vérifiez l’état des profils avant de recommencer.':'Aperçu du retrait incomplet. Recommencez la vérification.')
+  const items=res.items.map(item=>{
+    check(item&&managedId(item.connection_id)&&(!item.machine_id||machineId(item.machine_id))&&allowed.includes(item.status),
+      'Réponse du service inattendue pour le retrait de profils.')
+    const hash=sha256(item.sha256)?item.sha256.toLowerCase():''
+    if(item.status==='removable')check(hash,'Empreinte de vérification absente pour ce profil. Recommencez la vérification.')
+    return {connection_id:item.connection_id,machine_id:item.machine_id||'',status:item.status,
+      freed_models:Number.isSafeInteger(item.freed_models)&&item.freed_models>=0?item.freed_models:0,
+      sha256:hash,reason:reason(item.reason)}
+  })
+  return {applied:res.applied,freedModels:Number.isSafeInteger(res.freed_models)&&res.freed_models>=0?res.freed_models:0,
+    files:res.files==='preserved'?'preserved':'',items}
+}
 // Le nom montré quand une adresse a plusieurs connexions sur la même machine.
 function connectionLabel(c){
   const prefix='account-'+c.engine+'-',suffix='-'+c.machine_id,id=c.connection_id
@@ -172,6 +204,25 @@ export function accountManager(request){
       check(['saved','refused'].includes(status),'Déverrouillage non confirmé.')
       return {refused:status==='refused'}
     }
+    if(op==='removable'){
+      const status=await call('status')
+      // Seuls les profils isolés confirmés « unauthenticated » peuvent être proposés au retrait.
+      const profiles=(status.connections||[]).filter(c=>isolated(c)&&managedId(c.connection_id)&&machineId(c.machine_id)&&c.auth_state==='unauthenticated').map(c=>({
+        id:c.connection_id,label:connectionLabel(c),engine:engines.includes(c.engine)?c.engine:'',
+        machine:c.machine_id,email:email(c.account_email)?c.account_email:'',
+        state:'unauthenticated',enabled:c.enabled!==false
+      }))
+      return {profiles}
+    }
+    if(op==='removePreview'||op==='removeApply'){
+      const apply=op==='removeApply'
+      const connections=checkedConnections(q.connections)
+      const body=apply?{connections,apply:true,expected:checkedExpected(q.expected,connections)}:{connections,apply:false}
+      const res=await call('accounts/remove-fleet',body,apply?
+        'Retrait non confirmé. Vérifiez l’état des profils avant de recommencer.':
+        'Vérification impossible sur le parc. Vérifiez que les machines répondent, puis recommencez.')
+      return normalizeRemoval(res,apply)
+    }
     check(engines.includes(engine),'Fournisseur non pris en charge.')
     const data=await call('usage')
     if(op==='hosts')return {machines:hostList(data,await call('status'),engine)}
@@ -229,7 +280,7 @@ export function accountManager(request){
   }
   return async(owner,q)=>{
     for(const [key,s] of sessions)if(s.expires<Date.now())sessions.delete(key)
-    const lock=['save','switch','add','connect','replace','refresh'].includes(q?.op)?q.engine:null
+    const lock=['save','switch','add','connect','replace','refresh'].includes(q?.op)?q.engine:q?.op==='removeApply'?'remove':null
     check(q&&typeof q==='object'&&(!lock||!pending.has(lock)),'Une opération est déjà en cours. Vérifiez son résultat.')
     if(lock)pending.add(lock)
     try{return await execute(owner,q)}finally{if(lock)pending.delete(lock)}
