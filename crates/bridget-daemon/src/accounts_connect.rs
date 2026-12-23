@@ -911,8 +911,11 @@ pub(crate) fn antigravity_email_shell(profile: &str) -> String {
     // l'email réellement authentifié dans `cli.log`, même si un ancien fichier
     // `antigravity-oauth-token` subsiste sur disque. Si `cli.log` est plus récent que
     // le fichier jeton (ou si aucun fichier jeton n'existe), on lit `cli.log` en premier.
+    // Sur macOS, le fichier jeton est ignoré par `agy` : le journal le plus récent qui
+    // nomme un compte fait foi, sinon un ancien fichier masque le compte réellement actif.
     format!(
         "_age=''; for _d in {dirs}; do \
+         if [ \"$(uname -s)\" = Darwin ]; then for _lf in $(ls -t \"$_d/cli.log\" \"$_d\"/log/*.log 2>/dev/null | head -n 10); do _age=$(grep -h 'applyAuthResult: email=' \"$_lf\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); [ -n \"$_age\" ] && break; done; [ -n \"$_age\" ] && break; fi; \
          _tf=''; if [ -f \"$_d/antigravity-oauth-token-unified\" ] && [ -s \"$_d/antigravity-oauth-token-unified\" ] && [ -r \"$_d/antigravity-oauth-token-unified\" ]; then _tf=\"$_d/antigravity-oauth-token-unified\"; elif [ -f \"$_d/antigravity-oauth-token\" ] && [ -s \"$_d/antigravity-oauth-token\" ] && [ -r \"$_d/antigravity-oauth-token\" ]; then _tf=\"$_d/antigravity-oauth-token\"; fi; \
          if [ -r \"$_d/cli.log\" ] && {{ [ -z \"$_tf\" ] || [ \"$_d/cli.log\" -nt \"$_tf\" ]; }}; then _age=$(grep -h 'applyAuthResult: email=' \"$_d/cli.log\" 2>/dev/null | tail -n 1 | sed 's/.*email=\\([^, ]*\\).*/\\1/'); fi; \
          if [ -z \"$_age\" ] && [ -n \"$_tf\" ]; then _age=$(sed -n 's/.*\"id_token_email\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$_tf\" 2>/dev/null | head -n 1); fi; \
@@ -2173,6 +2176,44 @@ mod tests {
         assert!(sh.contains("antigravity-oauth-token"));
         assert!(sh.contains("applyAuthResult: email="));
         assert!(!sh.contains("google_accounts.json"));
+    }
+
+    #[test]
+    fn antigravity_email_follows_the_account_really_used() {
+        let root = std::env::temp_dir().join(format!("bgem-{}", uuid::Uuid::new_v4().simple()));
+        let data = root.join("antigravity-bridget");
+        std::fs::create_dir_all(data.join("log")).unwrap();
+        std::fs::write(
+            data.join("log/acp-server-1.log"),
+            "I applyAuthResult: email=actif@example.com, authMethod=consumer\n",
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("log/acp-server-2.log"),
+            "I ouverture sans authentification\n",
+        )
+        .unwrap();
+        // Fichier jeton écrit après les journaux, comme celui laissé sur le Mac.
+        std::fs::write(
+            data.join("antigravity-oauth-token"),
+            br#"{"id_token_email":"fichier@example.com"}"#,
+        )
+        .unwrap();
+        let script = format!(
+            "{}; printf %s \"$_age\"",
+            antigravity_email_shell(root.to_str().unwrap())
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let expected = if cfg!(target_os = "macos") {
+            "actif@example.com"
+        } else {
+            "fichier@example.com"
+        };
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
