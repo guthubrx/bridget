@@ -14,10 +14,7 @@ const dateValue=at=>{
 export function accountActions(r){
   if(!r.email||!Object.hasOwn(billing,r.engine))return ''
   const plan=[r.plan,r.price!=null&&r.price+' '+r.currency+'/mois'].filter(Boolean).join(' · ')
-  const dates=(r.expirations||[]).map(t=>stamp(t*1000)).join(' · ')
   return (plan?'<div class="ovQuiet">'+esc(plan)+'</div>':'')+
-    (r.resets>0?'<div class="ovQuiet">'+esc(r.resets+(r.resets>1?' recharges disponibles':' recharge disponible')+
-      (dates?' · expiration le '+dates:''))+'</div>':'')+
     '<div class="ovFlex ovAdmin">'+button('accountEdit','Pencil','Modifier le forfait','Modifier les informations suivies par Bridget pour '+r.email+'.','small outlined',subject(r))+
     button('accountRefresh','RefreshCw','','Demander un nouveau relevé pour '+r.email+'.','small',subject(r),'','Actualiser '+r.email)+
     (r.resets>0&&resetPage[r.engine]?button('accountReset','Zap','Recharger','Vérifier le compte avant l’activation chez le fournisseur.','small outlined',subject(r)):'')+'</div>'

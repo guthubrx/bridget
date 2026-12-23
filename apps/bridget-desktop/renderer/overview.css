@@ -188,6 +188,17 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 .ovQuotaFill{position:absolute;inset-block:0;left:0;background:var(--quota-bar);border-radius:6px}
 .ovQuotaMark{position:absolute;inset-block:-4px;width:2px;transform:translateX(-1px);background:var(--text);outline:1px solid var(--panel);border-radius:1px}
 .ovQuotaName{overflow-wrap:anywhere;user-select:text}
+.ovReset{display:flex;align-items:center;gap:9px;margin:9px 0 0;padding:7px 10px;border-radius:9px;background:color-mix(in srgb,var(--text) 6%,transparent);font-size:12px;line-height:1.45}
+.ovReset svg{flex-shrink:0}
+.ovReset b{display:block;font-size:14px;font-weight:650;font-variant-numeric:tabular-nums}
+.ovResetKnown{background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.ovResetKnown svg,.ovResetKnown b{color:color-mix(in srgb,var(--accent) 70%,var(--text))}
+.ovBank{background:color-mix(in srgb,var(--good) 10%,transparent);margin-top:5px}
+.ovBank svg,.ovBank b{color:color-mix(in srgb,var(--good) 65%,var(--text))}
+.ovReset summary,.ovReadings summary{cursor:pointer;width:fit-content}
+.ovReadings{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.ovReadings summary{color:color-mix(in srgb,var(--text) 45%,var(--muted))}
+.ovLaterReset{font-size:12px;font-weight:550}
 .ovQuotaPriority{margin:5px 0}
 .ovQuotaMissing{padding-left:12px}
 .ovAccountConnection{grid-column:1/-1;border-top:var(--line);padding-top:10px}

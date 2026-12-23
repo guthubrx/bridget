@@ -74,3 +74,7 @@ Contrôler la séparation des comptes en clair, en sombre et sur téléphone. Co
 ### Retrait des pages historiques
 
 Réutiliser les composants de gestion de la révision qualifiée et les assembler à la fabrication dans le paquet privé. Écarter le démarrage, la navigation et la page des comptes de la console autonome. Monter les composants dans le Bureau et fermer les minuteries au départ. Conserver les contrôles du service pour chaque appel. Retirer le routage Web historique seulement après validation du paquet. Sauvegarder la règle de façade et la version précédente du code indépendamment des données.
+
+### Calendrier du compte
+
+Prendre la première échéance future des cycles non terminés. Regrouper les périodes qui partagent cette date. Marquer une date ancienne à confirmer et conserver les heures de mesure dans un détail accessible au toucher. Distinguer une réserve explicitement vide de la valeur par défaut du classement.

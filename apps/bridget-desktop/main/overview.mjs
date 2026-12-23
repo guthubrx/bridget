@@ -344,8 +344,13 @@ export function publicLimits(data,now=seconds(),withAccountEmail=false,status){
       identity.plan=clean(a?.plan_label||r.plan_type,60)
       identity.price=Number.isFinite(a?.monthly_price)?a.monthly_price:null
       identity.currency=a?.currency==='€'?'€':'$'
-      identity.resets=count(a?.manual_resets_available??r.manual_resets_available)
-      identity.expirations=list(a?.manual_reset_expirations||r.manual_reset_expirations).filter(t=>Number.isSafeInteger(t)&&t>now).sort((a,b)=>a-b)
+      // Le classement met zéro par défaut même si le fournisseur ne publie aucun solde.
+      const source=r.manual_resets_available!=null?r:a?.manual_resets_available>0?a:null
+      const resets=source?.manual_resets_available
+      if(Number.isSafeInteger(resets)&&resets>=0){
+        identity.resets=resets
+        identity.expirations=list(source.manual_reset_expirations).filter(t=>Number.isSafeInteger(t)&&t>now).sort((a,b)=>a-b)
+      }
     }
     return {engine:clean(r.engine),label,observed,machines,windows,stale,ttl,observationsStale,renewal:quotaRenewal(data,r),disabled:r.logged_in===false,
       fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits,...identity,

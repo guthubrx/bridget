@@ -58,3 +58,5 @@ Réutiliser les mesures (318), les missions et les graphes (319), la répartitio
 
 - FR14. Dans le Bureau, ouvrir la connexion sur le compte et la machine nommés. Une ancienne adresse rejoint le Bureau, sans second document de gestion, activation implicite ni reprise d'un jeton dans le navigateur.
 - FR15. Garder les lectures et interventions sur les machines, les missions, les vérifications, la maintenance, le support et les prévisions. Le service vérifie toujours ses propres droits. Le navigateur sans association ne reçoit aucune donnée des fils du Bureau.
+
+- FR16. Sous l’adresse du compte, distinguer la prochaine remise à zéro automatique, les recharges disponibles avec leur expiration et le renouvellement du forfait. Garder les dates de mesure accessibles sur demande et signaler les périodes sans mesure actuelle.

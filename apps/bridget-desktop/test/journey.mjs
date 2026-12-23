@@ -106,7 +106,7 @@ export async function measures(owner,relay,p,ids){
       return {now:observed,...(connections?{placementsAvailable:true}:{}),routing:[
         {engine:'codex',family:'Codex',mode:'auto',account:0},
         {engine:'claude',family:'Claude',mode:'relay',account:null}
-      ],accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',plan:source.plan||'Plus',resets:1,expirations:[observed+86400],machines:['atelier','maison'],fresh:true,
+      ],accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',plan:source.plan||'Plus',resets:2,expirations:[observed+86400,observed+4*86400],machines:['atelier','maison'],fresh:true,
         ...(connections?{placements:[{id:'atelier',state:'connected',replace:true},{id:'berges',state:'connect'},
           {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'unavailable'},{id:'maison',state:'connected'}]}:{}),
         renewal:{at:renewalAt,cancelled:false},windows:[
@@ -116,7 +116,7 @@ export async function measures(owner,relay,p,ids){
         {engine:'codex',label:'Atelier',email:'atelier@example.test',plan:'Pro',price:200,currency:'$',machines:['maison'],fresh:true,
           ...(connections?{placements:[{id:'atelier',state:'connect'},{id:'berges',state:'connect'},{id:'cartae',state:'connect'},
             {id:'ines',state:'offline'},{id:'ksstore',state:'offline'},{id:'maison',state:'connected'}]}:{}),
-          windows:[{i:0,label:'7j',percent:75,observed,resets:observed+4*86400,duration:604800}]},
+          windows:[{i:1,label:'5h',passed:true,observed:observed-30000,resets:observed-10000},{i:0,label:'7j',percent:75,observed,resets:observed+4*86400,duration:604800}]},
         {engine:'claude',label:'Production',machines:['maison'],fresh:true,exhausted:true,windows:[
           {i:0,label:'5h',percent:0,observed,resets:observed+400},
           {i:1,label:'Fable · 7j (50 %)',percent:84,observed:observed-600,resets:observed+4*86400,duration:604800}]},
@@ -297,7 +297,23 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   assert.equal(await studio.locator('.ovQuotaWindow.quotaWarn').count(),2,'Deux fenêtres sont en alerte.')
   assert.match(await studio.innerText(),/64 % restants/)
   assert.match(await studio.innerText(),/Renouvellement prévu le/)
-  assert.match(await studio.innerText(),/Remise à zéro le.+Relevé du/)
+  assert.match(await studio.locator('.ovResetKnown').innerText(),/Prochaine remise à zéro · 5 h\s+.+[0-9]{2}:[0-9]{2}/)
+  assert.match(await studio.locator('.ovBank').innerText(),/2 recharges en réserve\s+Première expiration le/)
+  await studio.locator('.ovBank summary').click()
+  assert.match(await studio.locator('.ovBank').innerText(),/Expire le/)
+  await studio.locator('.ovBank summary').click()
+  assert.doesNotMatch(await studio.innerText(),/Relevé du/)
+  assert.match(await studio.locator('.ovLaterReset').innerText(),/Remise à zéro le/)
+  await studio.locator('.ovReadings summary').click()
+  assert.match(await studio.locator('.ovReadings').innerText(),/5 h, 7 j/)
+  await studio.locator('.ovReadings summary').click()
+  const atelier=page.locator('.ovAccount').filter({hasText:'atelier@example.test'})
+  assert.match(await atelier.locator('.ovResetKnown').innerText(),/7 j/)
+  assert.match(await atelier.innerText(),/Aucun relevé pour ce cycle/)
+  assert.doesNotMatch(await atelier.innerText(),/cycle terminé le|recharge en réserve/)
+  await atelier.locator('.ovReadings summary').click()
+  assert.match(await atelier.innerText(),/5 h · cycle terminé le/)
+  await atelier.locator('.ovReadings summary').click()
   assert.match(await studio.innerText(),/16 points de moins/)
   assert.match(await studio.innerText(),/11 points de plus/)
   assert.match(await studio.innerText(),/Épuisement estimé.+rythme récent/)
@@ -375,6 +391,10 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   await act('usageTab','limits')
   await studio.locator('.ovAccountStations').waitFor()
   await page.setViewportSize({width:390,height:844})
+  assert.ok(await studio.locator('.ovReset').evaluateAll(nodes=>nodes.length===2&&nodes.every(el=>{
+    const rect=el.getBoundingClientRect()
+    return rect.left>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth
+  })))
   await save('unifie-09-parc-mobile')
   await page.setViewportSize({width:1420,height:900})
   await act('theme')

@@ -498,3 +498,14 @@ test('Efficacité accepte uniquement les filtres définis et une simulation born
     assert.throws(()=>checkOverview({days:7,efficiency,...extra}))
   assert.throws(()=>checkOverview({days:7,simulation}))
 })
+
+test('les recharges du forfait distinguent le zéro mesuré du zéro par défaut du classement',()=>{
+  const email='compte@example.test'
+  const read=(extra={},fallback={})=>publicLimits({subscriptions:[{engine:'claude',account_email:email,...extra}],
+    arbitrage:[{engine:'claude',ranking:[{account_key:email,manual_resets_available:0,...fallback}]}]},now,true).accounts[0]
+  assert.equal(read().resets,undefined)
+  assert.equal(read({manual_resets_available:0},{manual_resets_available:2}).resets,0)
+  const bank=read({manual_resets_available:2,manual_reset_expirations:[now+100,now-300,now+50]})
+  assert.equal(bank.resets,2)
+  assert.deepEqual(bank.expirations,[now+50,now+100])
+})

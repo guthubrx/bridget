@@ -63,3 +63,5 @@ L'intégration, les installations et leurs preuves de fonctionnement suivent les
 - [x] T026 (FR13) Vérifier le poste demandeur et la cible, isoler la connexion, réserver le remplacement à la confirmation et tester la fermeture de la fenêtre sur des données fictives.
 - [x] T027 (FR14) Supprimer la fenêtre intégrée et les raccourcis vers la console. Vérifier la connexion fictive, un favori après association et le refus des cibles ambiguës.
 - [x] T028 (FR15) Composer les six rubriques à partir des composants du service et tester la consultation séparée des droits sur les fils.
+
+- [x] T029 (FR16) Vérifier le cycle expiré à côté du cycle courant, deux échéances de recharge, le zéro confirmé et le détail des relevés. Contrôler les deux thèmes et la visibilité des deux repères sur 390 pixels.
