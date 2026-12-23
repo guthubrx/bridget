@@ -416,7 +416,14 @@ fn advance(value: &mut Value) -> Result<()> {
 fn validate_next(value: &Value, path: &Path) -> Result<()> {
     AgentRegistry::from_json(&value.to_string(), path)
         .map(|_| ())
-        .map_err(|_| "account_registry_invalid")
+        .map_err(|error| {
+            // Seul motif que l'appelant peut résoudre : le nommer.
+            if error.contains("candidate_limit") {
+                "account_registry_full"
+            } else {
+                "account_registry_invalid"
+            }
+        })
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -605,6 +612,9 @@ pub(crate) fn run(args: &[String]) {
 }
 fn guidance(code: &str) -> &'static str {
     match code {
+        "account_registry_full" => {
+            "La liste des modèles de tous les comptes a atteint sa limite de 512. Ce compte n'a pas été ajouté ; les autres continuent. Demander à l'utilisateur quels comptes inutilisés retirer (accounts list, puis accounts remove), puis recommencer. Un compte déjà connecté ailleurs garde le même quota."
+        }
         "account_registry_changed" => {
             "Relire l'aperçu du même compte. Le registre a changé ; aucune publication n'est autorisée avec l'ancien SHA. Conserver tout dossier ou fichier déjà préparé."
         }

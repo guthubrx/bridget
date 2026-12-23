@@ -559,6 +559,28 @@ fn spec321_prepare_fleet_slot_and_switch_scoped_machines() {
     )
     .unwrap();
     assert_eq!(auto["changed"], 1);
+
+    // 3. Liste pleine : motif nommé, consigne utile, registre inchangé.
+    let mut full: Value = serde_json::from_str(&fs::read_to_string(&reg_path).unwrap()).unwrap();
+    full["routing_policy"]["model_catalog"]["antigravity-cartae"] = (0..300)
+        .map(|i| {
+            json!({"model": format!("modele-{i}"), "supported_efforts": [],
+                "default_effort": null, "provenance": "declared", "observed_at": null})
+        })
+        .collect();
+    fs::write(&reg_path, serde_json::to_vec(&full).unwrap()).unwrap();
+    let before = fs::read_to_string(&reg_path).unwrap();
+    let refused = prepare_fleet_slot_in_registry(
+        &reg_path,
+        "agy-c-cartae",
+        "antigravity-cartae",
+        "cartae",
+        None,
+        true,
+    );
+    assert_eq!(refused.unwrap_err(), "account_registry_full");
+    assert_eq!(fs::read_to_string(&reg_path).unwrap(), before);
+    assert!(guidance_message("account_registry_full").contains("512"));
 }
 
 #[test]
