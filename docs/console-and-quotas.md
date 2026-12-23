@@ -43,7 +43,7 @@ Accounts are grouped by vendor and deduplicated across machines that share the s
 - **Antigravity**: runs isolated per-profile `/usage` probes (`agy -p /usage`) so multiple Antigravity accounts on the same host never leak state into each other, reports independent **Gemini** and **Claude/GPT** 5h/7d windows, and deduplicates by account email across connected machines.
 - **Claude**: reads the local account status (`claude auth status`) and runs a zero-token OAuth usage probe (`GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1`) deduplicated to one request per unique account email with a 5-minute cache. Displays exact **5h** and **7d** remaining percentages along with banked manual resets and expiration dates.
 - **Remembered inactive accounts (`Hors session active`)**: when you switch accounts on a provider, Bridget remembers the last observed quota snapshot and reset timestamps for up to 14 days so you can track when an inactive account refills, with one-click **Connecter** to switch back. Windows whose `resets_at` has elapsed automatically display as `100 % · réinitialisé` without extra network calls. Inactive remembered accounts are strictly isolated from routing decisions, capacity totals and low-quota alerts.
-- **Cursor & GLM**: displays live connection status, editable plan badges, isolated profiles, and explicit locked macOS keychain detection (`keychain_locked`) with an interactive unlock flow inside the remote SSH login modal (plus an opt-in worker-mode setting with an explicit security warning).
+- **Cursor & GLM**: displays live connection status, editable plan badges, isolated profiles, and explicit locked macOS keychain detection (`keychain_locked`) with an interactive unlock flow inside the remote SSH login modal (see "Remote Mac keychain").
 - **Machines matrix**: maps every host in the federation against each provider so you can see which account runs where and click any cell to connect or switch accounts.
 
 ### CLI and MCP commands
@@ -96,3 +96,13 @@ The **Settings** tab centralizes:
 - **Local-only credential reads**: OAuth tokens and API keys are read strictly on the host that owns them; they are never logged, persisted in cache files, or transmitted over SSH.
 - **Loopback isolation**: `bridget ui` listens only on `127.0.0.1` and never opens a public HTTP port.
 - **Bounded cache**: usage snapshots are cached for 5 minutes and store only aggregate percentages, reset timestamps, and display labels.
+
+## Remote Mac keychain
+
+macOS locks the keychain separately for each SSH connection. Unlocking it once is not enough: the next connection finds it locked again.
+
+The "Keep the password on this Mac" option is off by default. Bridget checks the password, then writes it on that Mac in `~/.config/bridget/keychain-password` (mode 0600) and reads it at the start of its sign-in and usage connections. The password is never stored on the machine that drives the fleet, in a log or in process arguments.
+
+Limitation: the file is plain text. Anyone or any program acting as your user on that Mac can read it. Use this option only on a Mac encrypted with FileVault.
+
+"Forget keychain password", in the machine details, deletes the file. If the session password changes, Bridget drops the old one and asks again.

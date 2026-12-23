@@ -944,7 +944,8 @@ fn codex_email_shell(profile: &str) -> String {
 /// Construit le script shell de diagnostic léger pour toutes les connexions d'une machine.
 /// Aucun secret n'est affiché : uniquement `id<TAB>state<TAB>detail<TAB>email`.
 fn build_probe_script(targets: &[ConnectionTarget]) -> String {
-    let mut script = String::from(
+    let mut script = String::from(crate::keychain_unlock::PRELUDE);
+    script.push_str(
         "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH\"\n",
     );
     for t in targets {
@@ -1708,28 +1709,25 @@ pub(crate) fn build_login_shell_command_with_browser(
             sh_quote(&target.engine)
         ),
     };
-    // Sur un Mac distant (SSH hors session graphique Aqua), le trousseau `login.keychain-db`
-    // est souvent verrouillé même quand l'écran du Mac est allumé. Pour les moteurs qui y
-    // écrivent leurs jetons (Cursor, Claude, Antigravity), on vérifie son état avant le login
-    // et on lance la commande officielle `security unlock-keychain` en mode interactif.
+    // Chaque connexion SSH vers un Mac commence avec le trousseau `login.keychain-db`
+    // verrouillé, même quand l'écran est allumé. Pour les moteurs qui y écrivent leurs
+    // jetons (Cursor, Claude, Antigravity), on réemploie le mot de passe conservé avec
+    // accord ; à défaut, `security unlock-keychain` le demande dans cette session.
     let keychain_guard = if !target.is_local
         && matches!(target.engine.as_str(), "cursor" | "claude" | "antigravity")
     {
-        "if [ \"$(uname -s)\" = \"Darwin\" ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; then \
-         printf '[Bridget] KEYCHAIN_LOCKED\\n'; \
-         if security unlock-keychain \"$HOME/Library/Keychains/login.keychain-db\"; then \
-           printf '[Bridget] KEYCHAIN_ASK_MODE\\n'; \
-           IFS= read -r _kcm; \
-           if [ \"$_kcm\" = \"PERSIST\" ]; then \
-             security set-keychain-settings \"$HOME/Library/Keychains/login.keychain-db\" && printf '[Bridget] KEYCHAIN_UNLOCKED_PERSIST\\n' || printf '[Bridget] KEYCHAIN_UNLOCKED\\n'; \
-           else \
-             printf '[Bridget] KEYCHAIN_UNLOCKED\\n'; \
-           fi; \
-         else \
-           printf '[Bridget] KEYCHAIN_FAILED\\n'; exit 1; \
-         fi; fi; "
+        format!(
+            "{}if [ \"$(uname -s)\" = \"Darwin\" ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; then \
+             printf '[Bridget] KEYCHAIN_LOCKED\\n'; \
+             if security unlock-keychain \"$HOME/Library/Keychains/login.keychain-db\"; then \
+               printf '[Bridget] KEYCHAIN_UNLOCKED\\n'; \
+             else \
+               printf '[Bridget] KEYCHAIN_FAILED\\n'; exit 1; \
+             fi; fi; ",
+            crate::keychain_unlock::PRELUDE
+        )
     } else {
-        ""
+        String::new()
     };
     format!("{path_setup}; {keychain_guard}{body}")
 }

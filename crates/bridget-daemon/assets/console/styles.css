@@ -681,7 +681,7 @@ code, .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, mon
 .modal-body > p { margin: 0; color: var(--muted); line-height: 1.5; }
 .modal-foot { flex-shrink: 0; padding: 12px 18px; border-top: 1px solid var(--border); background: var(--bg); display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .kv { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 6px 10px; font-size: 12.5px; background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 10px 12px; }
-.kv dt { color: var(--muted); } .kv dd { margin: 0; word-break: break-all; }
+.kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; }
 .cmd-box { background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 9px 12px; overflow-x: auto; user-select: all; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; min-width: 0; }
 .field label { color: var(--muted); font-weight: 550; font-size: 12px; }

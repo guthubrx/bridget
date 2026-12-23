@@ -398,16 +398,14 @@ function loginWidgetsHtml(conn) {
     <div id="loginUrlRow" class="login-actions hidden"><button class="btn primary" type="button" id="openAuthUrlBtn">Ouvrir la page de connexion</button></div>
     <div id="loginKeychainBox" class="hidden u-flex-col-8">
       <div class="code-row">
-        <input id="loginKeychainInput" type="password" placeholder="Mot de passe de la session macOS sur ${esc(conn.machine_id)} (non enregistré)" autocomplete="off" />
+        <input id="loginKeychainInput" type="password" placeholder="Mot de passe de la session macOS sur ${esc(conn.machine_id)}" autocomplete="off" />
         <button class="btn primary" type="button" id="sendKeychainBtn">Déverrouiller</button>
       </div>
       <label class="row-sub u-label-check-row">
-        <input id="loginKeychainPersist" type="checkbox" />
-        <span>Garder le trousseau déverrouillé en veille sur ${esc(conn.machine_id)} (mode serveur worker)</span>
+        <input id="loginKeychainRemember" type="checkbox" />
+        <span>Conserver le mot de passe sur ce Mac pour les prochaines connexions</span>
       </label>
-      <div id="loginKeychainWarn" class="arb-note arb-note-warn hidden">
-        <span><strong>Attention (sécurité macOS) :</strong> exécute <code>security set-keychain-settings</code> sans délai d'auto-verrouillage sur ${esc(conn.machine_id)} pour que Cursor, Claude et Antigravity restent utilisables en SSH même en veille. À n'activer que sur un Mac en lieu sûr dédié aux workers (réversible dans Trousseau d'accès).</span>
-      </div>
+      <div class="row-sub">Fichier lisible par votre seul compte, sur ${esc(conn.machine_id)} uniquement. Suppression depuis Flotte &amp; Serveurs.</div>
     </div>
     <div id="loginCodeBox" class="code-row hidden">
       <input id="loginCodeInput" type="text" placeholder="Collez le code OAuth si la détection automatique ne l'a pas envoyé" autocomplete="off" />
@@ -507,20 +505,19 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
 
       const kcBtn = document.getElementById("sendKeychainBtn");
       const kcInput = document.getElementById("loginKeychainInput");
-      const kcPersist = document.getElementById("loginKeychainPersist");
-      const kcWarn = document.getElementById("loginKeychainWarn");
-      if (kcPersist && kcWarn) {
-        kcPersist.onchange = () => kcWarn.classList.toggle("hidden", !kcPersist.checked);
-      }
+      const kcRemember = document.getElementById("loginKeychainRemember");
       const sendKeychain = async () => {
         if (!loginCtx.sessionId || !kcInput || !kcInput.value) return;
         const text = kcInput.value;
-        const persist = Boolean(kcPersist && kcPersist.checked);
+        const remember = Boolean(kcRemember && kcRemember.checked);
         kcInput.value = "";
+        kcInput.disabled = kcBtn.disabled = true;
+        setLoginBanner("", `Déverrouillage du trousseau sur ${conn.machine_id}…`, "La connexion au fournisseur suivra automatiquement.");
         try {
-          await apiRequest("/api/login/input", { method: "POST", body: JSON.stringify({ session_id: loginCtx.sessionId, text, persist_keychain: persist }) });
-          setLoginBanner("", `Déverrouillage du trousseau sur ${conn.machine_id}…`, persist ? "Déverrouillage + maintien ouvert en veille en cours…" : "Vérification en cours ; la connexion au fournisseur va s'enchaîner automatiquement.");
+          const res = await apiRequest("/api/login/input", { method: "POST", body: JSON.stringify({ session_id: loginCtx.sessionId, text, keychain: true, remember_password: remember }) });
+          if (res.status === "refused") setLoginBanner("err", "Mot de passe refusé", `Ce n'est pas le mot de passe de session de ${conn.machine_id}. Rien n'a été conservé, vous pouvez le ressaisir.`);
         } catch (e) { setLoginBanner("err", "Déverrouillage impossible", e.message); }
+        finally { kcInput.disabled = kcBtn.disabled = false; }
       };
       if (kcBtn) kcBtn.onclick = sendKeychain;
       if (kcInput) kcInput.onkeydown = (ev) => { if (ev.key === "Enter") sendKeychain(); };
@@ -540,7 +537,7 @@ function runLoginSession(conn, logoutFirst, enableOnSuccess, { keepPopup = false
           if (res.keychain_locked && !kcPromptShown) {
             kcPromptShown = true;
             if (kcBox) kcBox.classList.remove("hidden");
-            setLoginBanner("warn", `Trousseau macOS verrouillé sur ${conn.machine_id}`, "En SSH, macOS verrouille son trousseau même si l'écran est allumé. Saisissez le mot de passe de votre session Mac ci-dessous (non enregistré, non journalisé) pour déverrouiller et poursuivre.");
+            setLoginBanner("warn", `Trousseau macOS verrouillé sur ${conn.machine_id}`, "macOS verrouille son trousseau à chaque connexion à distance, même si l'écran est allumé. Saisissez le mot de passe de votre session Mac pour poursuivre.");
             if (kcInput) try { kcInput.focus(); } catch {}
           } else if (!res.keychain_locked && kcPromptShown) {
             kcPromptShown = false;
@@ -1198,6 +1195,7 @@ async function handleRemoveMachine(machineOrId) {
         const notes = [
           res.registry_backup ? `Sauvegarde registre : ${res.registry_backup}.` : "",
           rf.state === "removed_local_only" ? "Tunnel purgé localement sur le maître (sans SSH)." : (rf.action || ""),
+          res.keychain_forgotten ? "" : "Machine non jointe : si c'est un Mac, supprimez-y ~/.config/bridget/keychain-password.",
           rs.state === "removed" ? `Config SSH nettoyée (sauvegarde : ${rs.backup}).` : (rs.detail || ""),
         ].filter(Boolean).join(" ");
         showFeedback(rf.state === "stopped_files_kept" || rs.state === "failed" ? "warn" : "ok", "✓", `${id} supprimé. ${notes}`);
@@ -1209,46 +1207,38 @@ async function handleRemoveMachine(machineOrId) {
 
 function handleRepairMachine(machine, repair) {
   if (repair.action === "macos_keychain_unlock_guide") {
-    const cmd = `ssh -t ${machine.machine_id} 'security unlock-keychain ~/Library/Keychains/login.keychain-db && security set-keychain-settings ~/Library/Keychains/login.keychain-db'`;
-    const body = `<p>Sur <strong>${esc(machine.machine_id)}</strong> (macOS), le trousseau est actuellement verrouillé. Par sécurité, Apple demande votre mot de passe de session une fois pour le déverrouiller - aucun mot de passe ne transite par cette page.</p>
-      <p>Cliquez sur <strong>Ouvrir dans Terminal</strong> : une fenêtre Terminal s'ouvre directement sur la demande de mot de passe, déverrouille le trousseau et <strong>désactive son verrouillage automatique</strong> jusqu'au prochain redémarrage du Mac.</p>
-      <details class="tech-log"><summary>Voir ou copier la commande manuellement</summary><div class="cmd-box u-m-8"><code>${esc(cmd)}</code></div></details>
-      <div id="copyKcMsg" class="row-sub"></div>`;
-    openModal(`Déverrouiller macOS · ${machine.machine_id}`, body, [
-      { label: "Fermer", onClick: closeModal },
+    const body = `<p>macOS referme le trousseau de <strong>${esc(machine.machine_id)}</strong> à la fin de chaque connexion à distance. Bridget doit donc réutiliser votre mot de passe à chaque fois.</p>
+      <div class="u-flex-col-8">
+        <div class="code-row"><input id="kcPassword" type="password" aria-label="Mot de passe de session du Mac" placeholder="Mot de passe de session du Mac" autocomplete="off" /></div>
+        <label class="row-sub u-label-check-row"><input id="kcConsent" type="checkbox" /><span>Conserver le mot de passe sur ce Mac</span></label>
+      </div>
+      <p class="row-sub">Il reste sur ce Mac, dans un fichier lisible par votre seul compte. Vous pourrez l'oublier depuis cette même page.</p>
+      <div id="kcMsg" class="row-sub" role="status"></div>`;
+    openModal(`Déverrouiller le trousseau · ${machine.machine_id}`, body, [
+      { label: "Annuler", onClick: closeModal },
       {
-        label: "Copier la commande",
-        onClick: async () => {
-          try {
-            await navigator.clipboard.writeText(cmd);
-            const el = document.getElementById("copyKcMsg");
-            if (el) el.textContent = "✓ Commande copiée. Collez-la dans un terminal puis cliquez sur Actualiser.";
-          } catch {
-            const el = document.getElementById("copyKcMsg");
-            if (el) el.textContent = "Sélectionnez la commande ci-dessus et faites ⌘C.";
-          }
-        },
-      },
-      {
-        label: "Ouvrir dans Terminal",
+        label: "Déverrouiller",
         primary: true,
         onClick: async (ev) => {
           const btn = ev.currentTarget;
+          const field = document.getElementById("kcPassword");
+          const msg = document.getElementById("kcMsg");
+          if (!field.value) { msg.textContent = "Saisissez le mot de passe de session de ce Mac."; return; }
+          if (!document.getElementById("kcConsent").checked) { msg.textContent = "Cochez la case pour que Bridget puisse rouvrir le trousseau."; return; }
+          const password = field.value;
+          field.value = "";
           btn.disabled = true;
-          const el = document.getElementById("copyKcMsg");
-          if (el) el.textContent = "Ouverture de Terminal…";
+          msg.textContent = "Vérification du mot de passe…";
           try {
-            const res = await apiRequest("/api/machines/repair", {
-              method: "POST",
-              body: JSON.stringify({ machine_id: machine.machine_id, action: "macos_keychain_open_terminal" }),
-            });
-            if (el) el.textContent = `✓ ${res.ui_state}`;
-            btn.disabled = false;
-            btn.textContent = "Vérifier maintenant";
-            btn.onclick = () => { closeModal(); loadMachines(); loadStatus(); };
+            const res = await apiRequest("/api/machines/keychain", { method: "POST", body: JSON.stringify({ machine_id: machine.machine_id, password }) });
+            if (res.status !== "saved") throw new Error("Mot de passe refusé par ce Mac. Rien n'a été conservé.");
+            closeModal();
+            showFeedback("ok", "✓", `Trousseau de ${machine.machine_id} accessible à Bridget.`);
+            loadMachines();
+            loadStatus();
           } catch (e) {
             btn.disabled = false;
-            if (el) el.textContent = `✕ ${e.message}`;
+            msg.textContent = e.message;
           }
         },
       },
@@ -1271,10 +1261,12 @@ function handleRepairMachine(machine, repair) {
         const msg = document.getElementById("repMsg");
         msg.textContent = "Opération en cours…";
         try {
-          const res = await apiRequest("/api/machines/repair", {
+          const forget = repair.action === "macos_keychain_forget";
+          const res = await apiRequest(forget ? "/api/machines/keychain" : "/api/machines/repair", {
             method: "POST",
-            body: JSON.stringify({ machine_id: machine.machine_id, action: repair.action }),
+            body: JSON.stringify(forget ? { machine_id: machine.machine_id } : { machine_id: machine.machine_id, action: repair.action }),
           });
+          if (forget) res.ui_state = `Mot de passe oublié sur ${machine.machine_id}`;
           closeModal();
           showFeedback("ok", "✓", res.ui_state);
           loadMachines();

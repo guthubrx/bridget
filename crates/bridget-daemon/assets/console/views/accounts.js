@@ -35,8 +35,8 @@ export function computeActionItems(statusData, machinesData, snoozes, lang) {
         machineId: c.machine_id,
         title: en ? `Unlock macOS keychain on ${c.machine_id}` : `Déverrouiller le trousseau macOS sur ${c.machine_id}`,
         body: en
-          ? `${c.machine_id} went to sleep and macOS automatically locked its keychain. Claude Code and Cursor CLI cannot read their token over SSH until you unlock it once.`
-          : `${c.machine_id} s'est mis en veille et macOS a verrouillé son trousseau. Claude Code et Cursor CLI ne peuvent plus lire leur session en SSH tant qu'il n'est pas déverrouillé une fois.`,
+          ? `macOS locks the keychain of ${c.machine_id} for each remote connection. Claude Code and Cursor CLI cannot read their token until Bridget can unlock it.`
+          : `macOS verrouille le trousseau de ${c.machine_id} à chaque connexion à distance. Claude Code et Cursor CLI ne peuvent pas lire leur session tant que Bridget ne peut pas l'ouvrir.`,
         primaryLabel: en ? "Unlock in Terminal" : "Déverrouiller dans Terminal",
         actionKind: "keychain",
         conn: c,

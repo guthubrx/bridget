@@ -3228,8 +3228,13 @@ fn probe_antigravity_usage(
     let probe_cmd = build_antigravity_probe_cmd(command, profile);
     // Un seul script local ou distant : la même lecture de l'email réel partout
     // (jeton Linux ou journaux log/*.log sur macOS), jamais le fichier de Gemini CLI.
+    let unlock = if is_local {
+        ""
+    } else {
+        crate::keychain_unlock::PRELUDE
+    };
     let script = format!(
-        "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; _err=$(mktemp 2>/dev/null || echo \"/tmp/bridget-agy-err.$$\"); {probe_cmd}; {}; printf '\\n__BRIDGET_AGY_ACC_START__\\n%s\\n__BRIDGET_AGY_ACC_END__\\n__BRIDGET_AGY_RC__%s\\n' \"$_age\" \"$_rc\"; tail -c 600 \"$_err\" 2>/dev/null | tr '\\r\\n' '  '; rm -f \"$_err\"",
+        "{unlock}PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; _err=$(mktemp 2>/dev/null || echo \"/tmp/bridget-agy-err.$$\"); {probe_cmd}; {}; printf '\\n__BRIDGET_AGY_ACC_START__\\n%s\\n__BRIDGET_AGY_ACC_END__\\n__BRIDGET_AGY_RC__%s\\n' \"$_age\" \"$_rc\"; tail -c 600 \"$_err\" 2>/dev/null | tr '\\r\\n' '  '; rm -f \"$_err\"",
         crate::accounts_connect::antigravity_email_shell(profile),
     );
     let mut child = if is_local {
@@ -3548,8 +3553,9 @@ fn probe_claude_auth(
         };
         // En SSH, le trousseau macOS est souvent inaccessible : `auth status` dirait
         // « non connecté » à tort. Signaler l'état inconnu au lieu d'une déconnexion.
+        let unlock = crate::keychain_unlock::PRELUDE;
         let remote_cmd = format!(
-            "_o=$(PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} auth status 2>/dev/null || true); if [ \"$(uname -s)\" = Darwin ] && printf '%s' \"$_o\" | grep -qE '\"loggedIn\"[[:space:]]*:[[:space:]]*false' && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; then echo BRIDGET_KEYCHAIN_LOCKED; else printf '%s' \"$_o\"; fi",
+            "{unlock}_o=$(PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} auth status 2>/dev/null || true); if [ \"$(uname -s)\" = Darwin ] && printf '%s' \"$_o\" | grep -qE '\"loggedIn\"[[:space:]]*:[[:space:]]*false' && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; then echo BRIDGET_KEYCHAIN_LOCKED; else printf '%s' \"$_o\"; fi",
             shell_single_quote(command)
         );
         Command::new("ssh")
@@ -4014,8 +4020,9 @@ fn probe_cursor_auth(
             Some(dir) => format!("CURSOR_CONFIG_DIR={} ", shell_single_quote(dir)),
             None => String::new(),
         };
+        let unlock = crate::keychain_unlock::PRELUDE;
         let remote_cmd = format!(
-            "if [ \"$(uname -s)\" = \"Darwin\" ] && [ ! -f \"$HOME/Library/Keychains/login.keychain-db\" ]; then printf 'unauthenticated\\n'; exit 0; fi; PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} --list-models 2>&1 || true",
+            "{unlock}if [ \"$(uname -s)\" = \"Darwin\" ] && [ ! -f \"$HOME/Library/Keychains/login.keychain-db\" ]; then printf 'unauthenticated\\n'; exit 0; fi; PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" {env_prefix}{} --list-models 2>&1 || true",
             shell_single_quote(command)
         );
         Command::new("ssh")
@@ -4240,7 +4247,11 @@ if tok:\n\
   req=urllib.request.Request('https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage',data=b'{{}}',headers={{'Authorization':'Bearer '+tok,'Content-Type':'application/json','Connect-Protocol-Version':'1','User-Agent':'bridget-usage/1.0'}},method='POST')\n\
   with urllib.request.urlopen(req,timeout=8) as r: print(r.read().decode())\n"
         );
-        let remote_cmd = format!("python3 -c {} 2>/dev/null || true", shell_single_quote(&py));
+        let remote_cmd = format!(
+            "{}python3 -c {} 2>/dev/null || true",
+            crate::keychain_unlock::PRELUDE,
+            shell_single_quote(&py)
+        );
         Command::new("ssh")
             .args([
                 "-o",
@@ -4402,7 +4413,11 @@ if not key:\n\
 if key:\n\
   req=urllib.request.Request('https://api.z.ai/api/monitor/usage/quota/limit',headers={'Authorization':'Bearer '+key,'Accept':'application/json','User-Agent':'bridget-usage/1.0'})\n\
   with urllib.request.urlopen(req,timeout=8) as r: print(r.read().decode())\n";
-        let remote_cmd = format!("python3 -c {} 2>/dev/null || true", shell_single_quote(py));
+        let remote_cmd = format!(
+            "{}python3 -c {} 2>/dev/null || true",
+            crate::keychain_unlock::PRELUDE,
+            shell_single_quote(py)
+        );
         Command::new("ssh")
             .args([
                 "-o",

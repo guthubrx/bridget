@@ -525,7 +525,7 @@ function renderActiveMachineDock(m, lang, localPubkey, takePrimary) {
   let macNote = "";
   if (!m.is_local && m.reachable && m.os === "Darwin") {
     if (m.macos_keychain_state === "locked") {
-      macNote = `<div class="macos-note"><strong>${lang === "en" ? "Remote macOS · Keychain locked" : "macOS distant · Trousseau verrouillé"}</strong>${lang === "en" ? "macOS locks its keychain during sleep, blocking Claude Code and Cursor CLI. Use the unlock button below." : "macOS verrouille automatiquement son trousseau en veille, ce qui bloque Claude Code et Cursor CLI. Utilisez le bouton ci-dessous pour le déverrouiller."}</div>`;
+      macNote = `<div class="macos-note"><strong>${lang === "en" ? "Remote macOS · Keychain locked" : "macOS distant · Trousseau verrouillé"}</strong>${lang === "en" ? "macOS locks its keychain for each remote connection, blocking Claude Code and Cursor CLI. Use the unlock button below." : "macOS verrouille son trousseau à chaque connexion à distance, ce qui bloque Claude Code et Cursor CLI. Utilisez le bouton ci-dessous pour le déverrouiller."}</div>`;
     } else if (m.macos_keychain_state === "autolock_enabled") {
       macNote = `<div class="macos-note"><strong>${lang === "en" ? "Remote macOS · Auto-lock active" : "macOS distant · Verrouillage auto actif"}</strong>${lang === "en" ? "Keychain is unlocked now, but will lock again on sleep." : "Le trousseau est ouvert mais macOS le reverrouillera en veille."}</div>`;
     }

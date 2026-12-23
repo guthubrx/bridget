@@ -43,7 +43,7 @@ Les comptes sont regroupés par fournisseur et dédupliqués automatiquement lor
 - **Antigravity** : exécute des sondes `/usage` (`agy -p /usage`) isolées par profil afin qu'aucun compte Antigravity sur une même machine ne se mélange, sépare les fenêtres **Gemini** et **Claude/GPT** `5h`/`7j` et fusionne les doublons multi-machines par e-mail.
 - **Claude** : lit l'état local (`claude auth status`) et interroge l'API d'usage OAuth sans jeton LLM (`GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1`), dédupliquée à un seul appel par e-mail de compte avec un cache de 5 minutes. Affiche les pourcentages exacts **5h** et **7j** ainsi que le nombre de resets disponibles et leurs dates d'expiration.
 - **Comptes mémorisés hors session active (`Hors session active`)** : lorsque vous basculez de compte sur un fournisseur, Bridget conserve le dernier relevé et les échéances de réinitialisation pendant 14 jours afin de suivre la recharge du compte inactif, avec un bouton **Connecter** en un clic pour y revenir. Les fenêtres dont la date de reset est dépassée passent automatiquement à `100 % · réinitialisé` sans appel réseau. Ces comptes hors session sont strictement isolés du routage, des totaux de capacité et des alertes quota bas.
-- **Cursor & GLM** : affiche l'état de connexion, le badge de forfait modifiable, les profils isolés et la détection explicite d'un trousseau macOS verrouillé (`keychain_locked`) avec déverrouillage interactif dans la modale de connexion SSH (plus une option explicite « mode serveur worker » non cochée par défaut, accompagnée d'un avertissement de sécurité).
+- **Cursor & GLM** : affiche l'état de connexion, le badge de forfait modifiable, les profils isolés et la détection explicite d'un trousseau macOS verrouillé (`keychain_locked`) avec déverrouillage interactif dans la modale de connexion SSH (voir « Trousseau d'un Mac distant »).
 - **Matrice Machines** : croise chaque machine de la flotte avec chaque fournisseur pour identifier d'un coup d'œil quel compte tourne où, avec cellules cliquables pour connecter ou changer de compte.
 
 ### Commandes CLI et MCP
@@ -104,3 +104,13 @@ L'onglet **Paramètres** regroupe :
 - **Rechargement à chaud du registre** : le bouton `Recharger registre à chaud` (`POST /api/registry/reload`, CLI `bridget registry reload`) recharge `agents.json` dans `bridget-core` sans redémarrer le daemon ni interrompre les workers actifs.
 - **Pilotage du coffre serveur tiers** : chaque serveur configuré en mode `ephemeral_third_party` dispose sur sa carte des actions `État`, `Déverrouiller`, `Sync skills RAM` et `Verrouiller` (`POST /api/machines/vault`).
 - **Persistance navigateur et bouton Réinitialiser** : la vue active, les filtres (`usageFilter`, `activityKind`, `activityState`, `activityEngine`, `activityMulti`, `activityQuery`), le tri (`activitySort`), le zoom DAG et l'état du panneau latéral sont conservés dans `localStorage` (`bridget_console_prefs_v1`). Le bouton `Réinitialiser` dans la barre supérieure remet toutes ces préférences à zéro.
+
+## Trousseau d'un Mac distant
+
+macOS verrouille le trousseau séparément pour chaque connexion SSH. L'ouvrir une fois ne suffit donc pas : la connexion suivante le retrouve fermé.
+
+La case « Conserver le mot de passe sur ce Mac », décochée par défaut, évite de le ressaisir. Bridget vérifie le mot de passe, puis l'écrit sur le Mac concerné dans `~/.config/bridget/keychain-password` (droits 0600). Il le relit au début de ses connexions de compte et de ses relevés. Le mot de passe n'est conservé ni sur la machine qui pilote la flotte, ni dans un journal, ni dans les arguments d'un processus.
+
+Limite : ce fichier est en clair. Toute personne ou tout programme qui agit avec votre compte sur ce Mac peut le lire. Réservez cette option à un Mac chiffré avec FileVault.
+
+« Oublier le mot de passe du trousseau », dans la fiche de la machine, supprime ce fichier. Si le mot de passe de session change, Bridget retire l'ancien et le redemande.

@@ -1956,6 +1956,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             post(crate::console_admin::route_api_machines_ssh_add),
         )
         .route(
+            "/api/machines/keychain",
+            post(crate::console_login::route_api_machines_keychain),
+        )
+        .route(
             "/api/machines/repair",
             post(crate::console_admin::route_api_machines_repair),
         )

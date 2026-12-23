@@ -19,11 +19,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_SESSION_LOG_BYTES: usize = 256 * 1024;
+/// Une connexion abandonnée (fenêtre fermée, service relancé) ne reste pas ouverte sur la cible.
+const MAX_LOGIN_SESSION: Duration = Duration::from_secs(20 * 60);
 
 pub(crate) struct LoginSession {
     session_id: String,
     owner_session_id: String,
     engine: String,
+    machine_id: String,
     log: String,
     auth_url: Option<String>,
     device_code: Option<String>,
@@ -32,8 +35,9 @@ pub(crate) struct LoginSession {
     code_sent: bool,
     code_auto_sent: bool,
     keychain_locked: bool,
+    /// Mot de passe déjà transmis : une seconde saisie irait à la commande du fournisseur.
+    keychain_sent: bool,
     keychain_failed: bool,
-    persist_keychain: bool,
     gemini_menu_confirmed: bool,
     auth_confirmed: bool,
     logged_in_as: Option<String>,
@@ -43,6 +47,49 @@ pub(crate) struct LoginSession {
     child: Arc<Mutex<Option<Child>>>,
     enable_on_success: Option<ConnectionTarget>,
     auto_enabled: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputRefusal {
+    NotAwaited,
+    KeychainFirst,
+    Closed,
+    Write(String),
+}
+
+impl LoginSession {
+    fn awaits_keychain(&self) -> bool {
+        self.running && self.keychain_locked && !self.keychain_sent
+    }
+
+    /// Le mot de passe du trousseau et le code du fournisseur partagent la même entrée.
+    /// Chacun n'est écrit que si la session l'attend, contrôle et écriture sous le même verrou.
+    fn write_input(&mut self, text: &str, keychain: bool) -> Result<(), InputRefusal> {
+        if keychain && !self.awaits_keychain() {
+            return Err(InputRefusal::NotAwaited);
+        }
+        if !keychain && self.keychain_locked {
+            return Err(InputRefusal::KeychainFirst);
+        }
+        let eol = if !keychain && self.engine == "gemini" {
+            "\r"
+        } else {
+            "\n"
+        };
+        let stdin = self.stdin.as_mut().ok_or(InputRefusal::Closed)?;
+        let payload = format!("{}{eol}", text.trim_end_matches(&['\r', '\n'][..]));
+        stdin
+            .write_all(payload.as_bytes())
+            .and_then(|_| stdin.flush())
+            .map_err(|e| InputRefusal::Write(e.to_string()))?;
+        if keychain {
+            self.keychain_sent = true;
+        } else {
+            self.code_sent = true;
+            clear_federated_oauth_clipboard(self.session_id.clone());
+        }
+        Ok(())
+    }
 }
 
 fn default_true() -> bool {
@@ -71,8 +118,12 @@ pub(crate) struct LoginPollQuery {
 pub(crate) struct InputLoginRequest {
     session_id: String,
     text: String,
+    /// La saisie est le mot de passe du trousseau, jamais un code du fournisseur.
     #[serde(default)]
-    persist_keychain: bool,
+    keychain: bool,
+    /// Conserver le mot de passe du trousseau sur le Mac cible (accord explicite).
+    #[serde(default)]
+    remember_password: bool,
 }
 
 #[derive(Deserialize)]
@@ -473,27 +524,11 @@ fn pump_stream<R: std::io::Read>(reader: R, session: Arc<Mutex<LoginSession>>) {
                     let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
                     if text.contains("[Bridget] KEYCHAIN_LOCKED") {
                         guard.keychain_locked = true;
+                        guard.keychain_sent = false;
                         guard.keychain_failed = false;
                         if guard.log.len() < MAX_SESSION_LOG_BYTES {
                             guard.log.push_str(
                                 "[Bridget] Trousseau macOS verrouillé sur la machine cible : en attente du mot de passe de session.\n",
-                            );
-                        }
-                    } else if text.contains("[Bridget] KEYCHAIN_ASK_MODE") {
-                        let mode = if guard.persist_keychain {
-                            "PERSIST\n"
-                        } else {
-                            "ONCE\n"
-                        };
-                        if let Some(stdin) = guard.stdin.as_mut() {
-                            let _ = stdin.write_all(mode.as_bytes()).and_then(|_| stdin.flush());
-                        }
-                    } else if text.contains("[Bridget] KEYCHAIN_UNLOCKED_PERSIST") {
-                        guard.keychain_locked = false;
-                        guard.keychain_failed = false;
-                        if guard.log.len() < MAX_SESSION_LOG_BYTES {
-                            guard.log.push_str(
-                                "[Bridget] Trousseau macOS déverrouillé et verrouillage en veille désactivé (mode worker).\n",
                             );
                         }
                     } else if text.contains("[Bridget] KEYCHAIN_UNLOCKED") {
@@ -706,6 +741,7 @@ pub(crate) async fn route_api_login_start(
         session_id: session_id.clone(),
         owner_session_id: state.session_id_ref().to_string(),
         engine: target.engine.clone(),
+        machine_id: target.machine_id.clone(),
         log: format!(
             "Session ouverte pour {} ({}) sur {}...\n",
             target.connection_id, target.engine, target.machine_id
@@ -717,8 +753,8 @@ pub(crate) async fn route_api_login_start(
         code_sent: false,
         code_auto_sent: false,
         keychain_locked: false,
+        keychain_sent: false,
         keychain_failed: false,
-        persist_keychain: false,
         gemini_menu_confirmed: false,
         auth_confirmed: false,
         logged_in_as: None,
@@ -749,6 +785,8 @@ pub(crate) async fn route_api_login_start(
         let s = session.clone();
         let clear_sid = session_id.clone();
         std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + MAX_LOGIN_SESSION;
+            let mut expired = false;
             let exit = loop {
                 let maybe_status = {
                     let mut guard = child_handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -758,7 +796,18 @@ pub(crate) async fn route_api_login_start(
                                 *guard = None;
                                 Some(st.code().unwrap_or(-1))
                             }
-                            Ok(None) => None,
+                            Ok(None) => {
+                                if !expired && std::time::Instant::now() >= deadline {
+                                    expired = true;
+                                    s.lock().unwrap_or_else(|e| e.into_inner()).log.push_str(
+                                        "\nConnexion fermée après 20 minutes sans aboutir. Relancez-la.\n",
+                                    );
+                                    let _ = Command::new("kill")
+                                        .args(["-TERM", &c.id().to_string()])
+                                        .status();
+                                }
+                                None
+                            }
                             Err(_) => {
                                 *guard = None;
                                 Some(-1)
@@ -896,50 +945,132 @@ pub(crate) async fn route_api_login_input(
             "Refusé : session inconnue",
         );
     };
-    let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.owner_session_id != state.session_id_ref() {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "session_forbidden",
-            "Cette session appartient à une autre instance de console.",
-            "Refusé : session étrangère",
-        );
-    }
-    if guard.keychain_locked {
-        guard.persist_keychain = req.persist_keychain;
-    }
-    let eol = if guard.keychain_locked {
-        "\n"
-    } else if guard.engine == "gemini" {
-        "\r"
-    } else {
-        "\n"
+    let remember_on = {
+        let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.owner_session_id != state.session_id_ref() {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "session_forbidden",
+                "Cette session appartient à une autre instance de console.",
+                "Refusé : session étrangère",
+            );
+        }
+        if req.keychain && !guard.awaits_keychain() {
+            return keychain_not_awaited(false);
+        }
+        (req.keychain && req.remember_password).then(|| guard.machine_id.clone())
     };
-    let Some(stdin) = guard.stdin.as_mut() else {
-        return error_response(
+    let remembered = remember_on.is_some();
+    // Vérifié et conservé avant d'être saisi : après un refus, la session attend toujours
+    // et l'utilisateur peut corriger sa frappe.
+    if let Some(machine) = remember_on
+        && let Err(response) = remember_keychain(machine, req.text.clone()).await
+    {
+        return response;
+    }
+    let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.write_input(&req.text, req.keychain) {
+        Ok(()) => json_with_headers(StatusCode::OK, json!({ "status": "sent" })),
+        Err(InputRefusal::NotAwaited) => keychain_not_awaited(remembered),
+        Err(InputRefusal::KeychainFirst) => error_response(
+            StatusCode::CONFLICT,
+            "keychain_pending",
+            "Le trousseau de ce Mac attend d'abord son mot de passe.",
+            "Conflit : trousseau verrouillé",
+        ),
+        Err(InputRefusal::Closed) => error_response(
             StatusCode::CONFLICT,
             "session_closed",
             "La session de connexion est déjà fermée.",
             "Conflit : session fermée",
-        );
-    };
-    let payload = format!("{}{eol}", req.text.trim_end_matches(&['\r', '\n'][..]));
-    if let Err(e) = stdin
-        .write_all(payload.as_bytes())
-        .and_then(|_| stdin.flush())
-    {
-        return error_response(
+        ),
+        Err(InputRefusal::Write(e)) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "stdin_write_failed",
-            &e.to_string(),
+            &e,
             "Refusé : impossible d'envoyer la saisie",
-        );
+        ),
     }
-    if !guard.keychain_locked {
-        guard.code_sent = true;
-        clear_federated_oauth_clipboard(guard.session_id.clone());
+}
+
+fn keychain_not_awaited(remembered: bool) -> Response {
+    let message = if remembered {
+        "Le mot de passe est conservé sur ce Mac, mais cette connexion ne l'attend plus. Relancez la connexion : le trousseau s'ouvrira sans nouvelle saisie."
+    } else {
+        "Cette connexion n'attend plus de mot de passe. Rien n'a été envoyé."
+    };
+    error_response(
+        StatusCode::CONFLICT,
+        "keychain_not_awaited",
+        message,
+        "Conflit : mot de passe non attendu",
+    )
+}
+
+/// Conserve le mot de passe sur le Mac. Un mot de passe faux rend `refused`, sans erreur HTTP,
+/// pour que l'interface puisse redemander la saisie.
+async fn remember_keychain(machine: String, password: String) -> Result<(), Response> {
+    use crate::keychain_unlock::{Remembered, remember};
+    let result = tokio::task::spawn_blocking(move || remember(&machine, &password)).await;
+    match result {
+        Ok(Ok(Remembered::Saved)) => Ok(()),
+        Ok(Ok(Remembered::WrongPassword)) => Err(json_with_headers(
+            StatusCode::OK,
+            json!({ "status": "refused" }),
+        )),
+        Ok(Err(e)) => Err(error_response(
+            StatusCode::BAD_GATEWAY,
+            "keychain_not_remembered",
+            &e,
+            &format!("Mot de passe non conservé : {e}"),
+        )),
+        Err(e) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "keychain_join_error",
+            &e.to_string(),
+            "Mot de passe non conservé : opération interrompue",
+        )),
     }
-    json_with_headers(StatusCode::OK, json!({ "status": "sent" }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MachineKeychainRequest {
+    machine_id: String,
+    /// Présent : vérifier et conserver. Absent : oublier.
+    #[serde(default)]
+    password: Option<String>,
+}
+
+pub(crate) async fn route_api_machines_keychain(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<MachineKeychainRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    if let Some(password) = req.password {
+        return match remember_keychain(req.machine_id, password).await {
+            Ok(()) => json_with_headers(StatusCode::OK, json!({ "status": "saved" })),
+            Err(response) => response,
+        };
+    }
+    let machine = req.machine_id;
+    match tokio::task::spawn_blocking(move || crate::keychain_unlock::forget(&machine)).await {
+        Ok(Ok(())) => json_with_headers(StatusCode::OK, json!({ "status": "forgotten" })),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "keychain_not_forgotten",
+            &e,
+            &format!("Mot de passe toujours conservé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "keychain_join_error",
+            &e.to_string(),
+            "Suppression non confirmée",
+        ),
+    }
 }
 
 pub(crate) async fn route_api_login_cancel(
@@ -988,6 +1119,59 @@ pub(crate) async fn route_api_login_cancel(
 mod tests {
     use super::*;
     use axum::http::{HeaderName, HeaderValue};
+
+    #[test]
+    fn keychain_password_never_reaches_the_provider_command() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut session = LoginSession {
+            session_id: "essai".into(),
+            owner_session_id: "console".into(),
+            engine: "claude".into(),
+            machine_id: "mac".into(),
+            log: String::new(),
+            auth_url: None,
+            device_code: None,
+            browser_opened: false,
+            open_in_browser: false,
+            code_sent: false,
+            code_auto_sent: false,
+            keychain_locked: true,
+            keychain_sent: false,
+            keychain_failed: false,
+            gemini_menu_confirmed: false,
+            auth_confirmed: false,
+            logged_in_as: None,
+            running: true,
+            exit_code: None,
+            stdin: child.stdin.take(),
+            child: Arc::new(Mutex::new(None)),
+            enable_on_success: None,
+            auto_enabled: false,
+        };
+        assert_eq!(
+            session.write_input("code", false),
+            Err(InputRefusal::KeychainFirst)
+        );
+        assert_eq!(session.write_input("secret", true), Ok(()));
+        // Second envoi avant, puis après l'ouverture du trousseau.
+        assert_eq!(
+            session.write_input("secret", true),
+            Err(InputRefusal::NotAwaited)
+        );
+        session.keychain_locked = false;
+        assert_eq!(
+            session.write_input("secret", true),
+            Err(InputRefusal::NotAwaited)
+        );
+        assert!(!session.code_sent, "la lecture du code reste active");
+        session.stdin = None;
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "secret\n");
+    }
 
     #[test]
     fn spec482_request_browser_is_local_distinguishes_loopback_proxy_and_headless() {

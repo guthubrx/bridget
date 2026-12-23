@@ -114,6 +114,7 @@ mod console_ui;
 mod ephemeral_vault;
 mod fleet_add;
 mod fleet_remove;
+mod keychain_unlock;
 mod macos_agy_vault;
 mod provider_accounts;
 mod updates;

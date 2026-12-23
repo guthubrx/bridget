@@ -1358,8 +1358,11 @@ pub(crate) async fn route_api_routing_apply(
 // Lot B — Machines & déploiement des 5 clients CLI officiels
 // ---------------------------------------------------------------------------
 
-fn build_machine_inventory_script() -> &'static str {
-    r#"
+fn build_machine_inventory_script() -> String {
+    format!("{}\n{MACHINE_INVENTORY}", crate::keychain_unlock::PRELUDE)
+}
+
+const MACHINE_INVENTORY: &str = r#"
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 os=$(uname -s 2>/dev/null || echo unknown)
 arch=$(uname -m 2>/dev/null || echo unknown)
@@ -1386,7 +1389,9 @@ if [ "$os" = "Darwin" ]; then
     kc="ok"
   fi
 fi
-printf 'META\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$os" "$arch" "$hn" "$bpath" "$bver" "$worker" "$codex_brew" "$kc"
+kcs=0
+if [ "$os" = "Darwin" ] && [ -f "$HOME/.config/bridget/keychain-password" ]; then kcs=1; fi
+printf 'META\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$os" "$arch" "$hn" "$bpath" "$bver" "$worker" "$codex_brew" "$kc" "$kcs"
 dfline=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $2"\t"$4}')
 if [ -n "$dfline" ]; then
   printf 'DISK\t%s\n' "$dfline"
@@ -1414,8 +1419,7 @@ for pair in "claude:claude" "codex:codex" "antigravity:agy" "cursor:cursor-agent
 done
 wait
 cat "$td"/* 2>/dev/null || true
-"#
-}
+"#;
 
 #[derive(Deserialize, Default)]
 pub(crate) struct MachinesQuery {
@@ -1596,7 +1600,7 @@ fn probe_one_machine(
     let script = build_machine_inventory_script();
     let out = if is_local {
         Command::new("bash")
-            .args(["-lc", script])
+            .args(["-lc", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1646,6 +1650,7 @@ fn probe_one_machine(
     let mut worker_state = "unknown".to_string();
     let mut codex_brew_status = "ok".to_string();
     let mut macos_keychain_state = "na".to_string();
+    let mut macos_keychain_saved = false;
     let mut disk_info: Value = Value::Null;
     let mut clients: Vec<Value> = Vec::new();
 
@@ -1667,6 +1672,7 @@ fn probe_one_machine(
                         if parts.len() >= 9 {
                             macos_keychain_state = parts[8].to_string();
                         }
+                        macos_keychain_saved = parts.get(9).is_some_and(|v| *v == "1");
                     }
                     Some("DISK") if parts.len() >= 3 => {
                         if let (Ok(total_kb), Ok(avail_kb)) = (
@@ -1789,7 +1795,14 @@ fn probe_one_machine(
             suggested_repairs.push(json!({
                 "action": "macos_keychain_unlock_guide",
                 "label": "Déverrouiller le trousseau macOS",
-                "detail": "Trousseau macOS verrouillé en SSH : commande unique pour déverrouiller et désactiver le verrouillage automatique."
+                "detail": "Conserve le mot de passe de session sur ce Mac pour rouvrir son trousseau à chaque connexion."
+            }));
+        }
+        if macos_keychain_saved {
+            suggested_repairs.push(json!({
+                "action": "macos_keychain_forget",
+                "label": "Oublier le mot de passe du trousseau",
+                "detail": "Supprime le mot de passe conservé sur ce Mac. Bridget le redemandera à la prochaine connexion."
             }));
         }
     }
@@ -1811,6 +1824,7 @@ fn probe_one_machine(
         "bridget_version": bridget_version,
         "worker_state": worker_state,
         "macos_keychain_state": macos_keychain_state,
+        "macos_keychain_saved": macos_keychain_saved,
         "disk": disk_info,
         "can_sync_bridget": can_sync_bridget,
         "suggested_repairs": suggested_repairs,
@@ -2058,11 +2072,7 @@ pub(crate) async fn route_api_machines_repair(
     }
     if !matches!(
         req.action.as_str(),
-        "fix_codex_link"
-            | "restart_worker"
-            | "sync_bridget"
-            | "macos_keychain_no_autolock"
-            | "macos_keychain_open_terminal"
+        "fix_codex_link" | "restart_worker" | "sync_bridget" | "macos_keychain_no_autolock"
     ) {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -2120,59 +2130,16 @@ pub(crate) async fn route_api_machines_repair(
         };
 
         match req.action.as_str() {
-            "macos_keychain_open_terminal" => {
-                #[cfg(target_os = "macos")]
-                {
-                    let home = std::env::var("HOME").map_err(|_| "variable HOME absente".to_string())?;
-                    let tmp_dir = PathBuf::from(&home).join(".cache/bridget-core/tmp");
-                    crate::environment::ensure_private_directory(&tmp_dir)?;
-                    let script_path = tmp_dir.join(format!(
-                        "unlock-{}-{}.command",
-                        m,
-                        uuid::Uuid::new_v4().simple()
-                    ));
-                    let quoted_m = crate::accounts_connect::sh_quote(&m);
-                    let content = format!(
-                        "#!/bin/sh\nrm -f \"$0\"\nprintf '\\nDéverrouillage du trousseau macOS sur %s (et désactivation du verrouillage auto)...\\n\\n' {quoted_m}\nssh -t {quoted_m} 'security unlock-keychain ~/Library/Keychains/login.keychain-db && security set-keychain-settings ~/Library/Keychains/login.keychain-db && printf \"\\n✓ Trousseau déverrouillé et verrouillage auto désactivé ! Vous pouvez fermer cette fenêtre.\\n\"'\n"
-                    );
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o700)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                        .open(&script_path)
-                        .map_err(|e| format!("création script temporaire impossible : {e}"))?;
-                    file.write_all(content.as_bytes())
-                        .and_then(|_| file.sync_all())
-                        .map_err(|e| format!("écriture script temporaire impossible : {e}"))?;
-                    drop(file);
-                    let status = Command::new("/usr/bin/open")
-                        .args(["-a", "Terminal"])
-                        .arg(&script_path)
-                        .status()
-                        .map_err(|e| format!("ouverture de Terminal impossible : {e}"))?;
-                    if !status.success() {
-                        let _ = fs::remove_file(&script_path);
-                        return Err("impossible d'ouvrir l'application Terminal".into());
-                    }
-                    Ok(json!({
-                        "status": "ok",
-                        "action": "macos_keychain_open_terminal",
-                        "ui_state": format!("Terminal ouvert pour déverrouiller {m} - tapez votre mot de passe macOS puis actualisez")
-                    }))
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    Err("L'ouverture automatique de Terminal est disponible uniquement sur macOS ; copiez la commande dans votre terminal.".into())
-                }
-            }
             "macos_keychain_no_autolock" => {
-                let script = "security set-keychain-settings \"$HOME/Library/Keychains/login.keychain-db\" && \
-                    security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" 2>&1";
-                let detail = run_remote(script).map_err(|e| {
+                let script = format!(
+                    "{}security set-keychain-settings \"$HOME/Library/Keychains/login.keychain-db\" && \
+                    security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" 2>&1",
+                    crate::keychain_unlock::PRELUDE
+                );
+                let detail = run_remote(&script).map_err(|e| {
                     if e.contains("User interaction is not allowed") {
                         format!(
-                            "Le trousseau est actuellement verrouillé sur {m}. Déverrouillez-le d'abord une fois en SSH avec : ssh -t {m} 'security unlock-keychain ~/Library/Keychains/login.keychain-db && security set-keychain-settings ~/Library/Keychains/login.keychain-db'"
+                            "Le trousseau est verrouillé sur {m}. Choisissez « Déverrouiller le trousseau macOS » pour cette machine, puis recommencez."
                         )
                     } else {
                         e
@@ -3086,6 +3053,7 @@ async fn machines_remove(
         }
     }
     let remove_ssh = req.remove_ssh_config;
+    let local_only = req.local_only;
     match tokio::task::spawn_blocking(move || {
         let mut value = run_fleet_remove(&args)?;
         let ssh_path = local_ssh_config_path();
@@ -3103,6 +3071,9 @@ async fn machines_remove(
             value["ssh_config"] = ssh_info;
             return Ok(value);
         }
+        // Avant de perdre l'accès SSH : ne pas laisser de mot de passe sur la machine retirée.
+        value["keychain_forgotten"] =
+            json!(!local_only && crate::keychain_unlock::forget(&machine).is_ok());
         if remove_ssh {
             value["ssh_config"] = match ssh_path.as_deref() {
                 Some(path) => match remove_ssh_config_host(path, &machine) {
@@ -3179,7 +3150,11 @@ fn run_bridget_accounts_on_host(
             .iter()
             .map(|a| crate::accounts_connect::sh_quote(a))
             .collect();
-        let remote_cmd = format!("\"$HOME/.local/bin/bridget\" accounts {}", quoted.join(" "));
+        let remote_cmd = format!(
+            "{}\"$HOME/.local/bin/bridget\" accounts {}",
+            crate::keychain_unlock::PRELUDE,
+            quoted.join(" ")
+        );
         std::process::Command::new("ssh")
             .args([
                 "-o",

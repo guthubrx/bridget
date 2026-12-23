@@ -781,7 +781,7 @@ export function renderSettingsView(ctx) {
         </div>
         <div class="settings-foot"><button class="btn primary" type="button" id="saveAutoBtn">Enregistrer et propager</button></div>
       </section>
-      <section class="settings-card"><div class="machine-head"><div class="machine-title"><h2>Machines macOS utilisées à distance</h2></div></div><p class="settings-note">Sur un Mac contrôlé en SSH, macOS verrouille son trousseau en veille, ce qui bloque Claude Code et Cursor CLI. L'espace Flotte &amp; Serveurs propose le déverrouillage en un clic.</p></section>`;
+      <section class="settings-card"><div class="machine-head"><div class="machine-title"><h2>Machines macOS utilisées à distance</h2></div></div><p class="settings-note">macOS verrouille son trousseau à chaque connexion à distance, ce qui bloque Claude Code et Cursor CLI. L'espace Flotte &amp; Serveurs permet de le déverrouiller et de conserver le mot de passe sur le Mac concerné.</p></section>`;
     } else if (activeFleetSub === "disk") {
       const fmtBytes = (b) => { const n = Number(b || 0); return n >= 1073741824 ? `${(n / 1073741824).toFixed(1)} Go` : (n >= 1048576 ? `${(n / 1048576).toFixed(0)} Mo` : `${Math.round(n / 1024)} Ko`); };
       if (maintenanceData && maintenanceData.config) {
