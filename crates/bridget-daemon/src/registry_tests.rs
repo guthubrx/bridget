@@ -490,22 +490,26 @@ fn routing168_129_meme_desactive_refuse_sans_catalogue_partiel() {
     value["routing_policy"]["connections"].as_array_mut().unwrap().push(
             serde_json::json!({"connection_id":"overflow-disabled", "machine_id":"cartae", "engine":"codex", "agent_type":"codex-work", "enabled":false}),
         );
-    value["routing_policy"]["model_catalog"]["overflow-disabled"] = serde_json::Value::Array(
-        (0..513)
-            .map(|index| {
-                serde_json::json!({
-                    "model": format!("declared-overflow-{index}"),
-                    "supported_efforts": [],
-                    "default_effort": null,
-                    "provenance": "declared"
+    let mut read = |rows: usize| {
+        value["routing_policy"]["model_catalog"]["overflow-disabled"] = serde_json::Value::Array(
+            (0..rows)
+                .map(|index| {
+                    serde_json::json!({
+                        "model": format!("declared-overflow-{index}"),
+                        "supported_efforts": [],
+                        "default_effort": null,
+                        "provenance": "declared"
+                    })
                 })
-            })
-            .collect(),
-    );
-    assert_eq!(
-        AgentRegistry::from_json(&value.to_string(), "/tmp/agents-routing168.json").unwrap_err(),
-        "candidate_limit"
-    );
+                .collect(),
+        );
+        AgentRegistry::from_json(&value.to_string(), "/tmp/agents-routing168.json")
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    // La liste dépasse la borne d'une mission sans être refusée.
+    assert_eq!(read(600), Ok(()));
+    assert_eq!(read(MAX_CATALOGUE_ROWS + 1), Err("candidate_limit".into()));
 }
 
 #[test]

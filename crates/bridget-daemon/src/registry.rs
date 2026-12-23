@@ -31,7 +31,26 @@ const MAX_MACHINE_REVISION: u64 = (1 << 53) - 1;
 const MAX_ADMISSION_PROFILES: usize = 8;
 const MAX_ADMISSION_PREFERENCES: usize = 8;
 const ROUTING_POLICY_VERSION: u16 = 2;
-const MAX_ROUTING_CANDIDATES: usize = 512;
+/// Lignes acceptées en lecture dans la liste commune, tous comptes réunis.
+/// Une mission garde sa propre borne (`decision_service::MAX_ROUTING_CANDIDATES`).
+pub(crate) const MAX_CATALOGUE_ROWS: usize = 1024;
+/// Lignes que Bridget écrit lui-même. Reste à l'ancienne borne tant que la version
+/// de retour ne lit pas 1024 lignes ; à relever à la livraison suivante.
+pub(crate) const MAX_CATALOGUE_ROWS_WRITTEN: usize = 512;
+
+/// Nombre de lignes de la liste commune, tous comptes réunis.
+pub(crate) fn catalogue_rows(registry: &serde_json::Value) -> usize {
+    registry
+        .pointer("/routing_policy/model_catalog")
+        .and_then(serde_json::Value::as_object)
+        .map_or(0, |catalog| {
+            catalog
+                .values()
+                .filter_map(serde_json::Value::as_array)
+                .map(Vec::len)
+                .sum()
+        })
+}
 const DEFAULT_ROUTING_TELEMETRY_MAX_AGE_SECS: u64 = 30;
 const DEFAULT_ROUTING_DECISION_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_ROUTING_SERVICE_TIMEOUT_MS: u64 = 2_000;
@@ -2626,7 +2645,7 @@ fn validate_routing_policy(
     {
         return Err("routing_catalogue_connection_unknown".into());
     }
-    if candidate_count == 0 || candidate_count > MAX_ROUTING_CANDIDATES {
+    if candidate_count == 0 || candidate_count > MAX_CATALOGUE_ROWS {
         return Err("candidate_limit".into());
     }
 

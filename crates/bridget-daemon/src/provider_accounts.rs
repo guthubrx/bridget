@@ -187,6 +187,7 @@ fn prepare_change(
                 serde_json::to_value(&models).map_err(|_| "account_registry_invalid")?,
             );
         advance(&mut next)?;
+        catalogue_has_room(&next)?;
         validate_next(&next, path)?;
         let profile_str = profile.to_string_lossy().into_owned();
         let login_args: Vec<String> = if source.engine == "codex" {
@@ -413,6 +414,15 @@ fn advance(value: &mut Value) -> Result<()> {
     );
     Ok(())
 }
+/// Avant d'ajouter un compte seulement : un retrait ou une bascule reste possible
+/// même si la liste dépasse la borne d'écriture.
+fn catalogue_has_room(value: &Value) -> Result<()> {
+    if crate::registry::catalogue_rows(value) > crate::registry::MAX_CATALOGUE_ROWS_WRITTEN {
+        return Err("account_registry_full");
+    }
+    Ok(())
+}
+
 fn validate_next(value: &Value, path: &Path) -> Result<()> {
     AgentRegistry::from_json(&value.to_string(), path)
         .map(|_| ())
@@ -1288,6 +1298,7 @@ pub(crate) fn prepare_fleet_slot_in_registry(
     }
 
     advance(&mut next).map_err(str::to_string)?;
+    catalogue_has_room(&next).map_err(str::to_string)?;
     validate_next(&next, registry_path).map_err(str::to_string)?;
     publish_slot_registry(parent, registry_path, &original, &next)?;
 

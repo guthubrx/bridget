@@ -306,18 +306,9 @@ pub(crate) fn merge_discovered_models_into_registry_value(
             .then_with(|| ca.cmp(cb))
     });
 
-    let mut current_candidates: usize = value
-        .pointer("/routing_policy/model_catalog")
-        .and_then(Value::as_object)
-        .map(|catalog| {
-            catalog
-                .values()
-                .filter_map(Value::as_array)
-                .map(Vec::len)
-                .sum()
-        })
-        .unwrap_or(0);
-    let max_candidates = crate::decision_service::MAX_ROUTING_CANDIDATES;
+    let mut current_candidates = crate::registry::catalogue_rows(value);
+    let mut left_out = 0usize;
+    let max_candidates = crate::registry::MAX_CATALOGUE_ROWS_WRITTEN;
 
     let mut any_change = false;
     for conn in &connections {
@@ -384,6 +375,7 @@ pub(crate) fn merge_discovered_models_into_registry_value(
                     })
                 });
             if needs_catalog_slot && current_candidates >= max_candidates {
+                left_out += 1;
                 continue;
             }
 
@@ -460,6 +452,13 @@ pub(crate) fn merge_discovered_models_into_registry_value(
         if !added_here.is_empty() {
             added_by_conn.insert(cid.to_string(), added_here);
         }
+    }
+
+    if left_out > 0 {
+        eprintln!(
+            "bridget_catalogue_full {}",
+            json!({"rows": current_candidates, "limit": max_candidates, "models_left_out": left_out})
+        );
     }
 
     if any_change
@@ -2099,7 +2098,7 @@ mod tests {
             .values()
             .map(|v| v.as_array().unwrap().len())
             .sum();
-        assert!(total <= crate::decision_service::MAX_ROUTING_CANDIDATES);
+        assert!(total <= crate::registry::MAX_CATALOGUE_ROWS_WRITTEN);
     }
 
     #[test]

@@ -49,6 +49,10 @@ const FORMATS: &[&str] = &[
     PROVIDER_ACCOUNTS,
 ];
 
+/// Lus par cette version, pas encore écrits ni exigés d'une version de retour. La
+/// livraison qui écrira plus de 512 lignes de modèles déplacera ce nom dans FORMATS.
+const READS_AHEAD: &[&str] = &["registry.model_catalog_1024.v1"];
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
@@ -118,7 +122,11 @@ fn report(nonce: &str) -> Result<Report, String> {
         version: 1,
         nonce: nonce.into(),
         image_sha256: format!("{:x}", hash.finalize()),
-        reads: FORMATS.iter().map(|f| (*f).into()).collect(),
+        reads: FORMATS
+            .iter()
+            .chain(READS_AHEAD)
+            .map(|f| (*f).into())
+            .collect(),
         writes: FORMATS.iter().map(|f| (*f).into()).collect(),
     })
 }

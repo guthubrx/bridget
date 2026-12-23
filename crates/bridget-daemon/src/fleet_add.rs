@@ -563,6 +563,12 @@ pub(crate) fn plan_registry_addition(
             Value::Null
         },
     });
+    if crate::registry::catalogue_rows(&next) > crate::registry::MAX_CATALOGUE_ROWS_WRITTEN {
+        return Err(format!(
+            "account_registry_full : la liste des modèles de tous les comptes est pleine ({} lignes au plus). La machine n'a pas été ajoutée. Retirez d'abord un compte inutilisé.",
+            crate::registry::MAX_CATALOGUE_ROWS_WRITTEN
+        ));
+    }
     Ok((next, summary, vault_record))
 }
 
@@ -1827,6 +1833,17 @@ mod tests {
             credential_fingerprint: None,
         };
         let (next, summary, _) = plan_registry_addition(&base, &input).unwrap();
+        // Une liste pleine refuse l'ajout avec son motif, au lieu de la dépasser.
+        let mut full = base.clone();
+        full["routing_policy"]["model_catalog"]["plein"] = (0
+            ..crate::registry::MAX_CATALOGUE_ROWS_WRITTEN)
+            .map(|index| json!({"model": format!("modele-{index}")}))
+            .collect();
+        assert!(
+            plan_registry_addition(&full, &input)
+                .unwrap_err()
+                .starts_with("account_registry_full")
+        );
         assert_eq!(summary["machine_policy_added"], true);
         assert_eq!(
             next["routing_policy"]["machine_policies"]["berges"]["enabled"],
