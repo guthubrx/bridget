@@ -62,7 +62,7 @@ export function spokenFrench(raw){
   // Dates, puis heures.
   text=text.replace(/\b(\d{4})-(\d{2})-(\d{2})(?:T(?=\d)|\b)/g,(all,y,m,d)=>m>=1&&m<=12&&d>=1&&d<=31?date(+d,+m,+y)+' ':all)
   text=text.replace(/\b(\d{1,2})\/(\d{2})\/(\d{4})\b/g,(all,d,m,y)=>m>=1&&m<=12&&d>=1&&d<=31?date(+d,+m,+y):all)
-  text=text.replace(/\b(le|du|au|depuis le|avant le) (\d{1,2})\/(\d{2})\b/gi,(all,p,d,m)=>m>=1&&m<=12&&d>=1&&d<=31?p+' '+date(+d,+m):all)
+  text=text.replace(/\b(le|du|au|depuis le|avant le|demain|hier|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche) (\d{1,2})\/(\d{2})\b/gi,(all,p,d,m)=>m>=1&&m<=12&&d>=1&&d<=31?p+' '+date(+d,+m):all)
   text=text.replace(/\b([01]?\d|2[0-3]) ?[hH] ?([0-5]\d)(?!\d)/g,(all,h,m)=>clock(h,m))
   text=text.replace(/\b([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?Z?\b/g,(all,h,m)=>clock(h,m))
   text=text.replace(/\b(\d{1,3}) ?h\b/g,(all,h)=>clock(h,0))

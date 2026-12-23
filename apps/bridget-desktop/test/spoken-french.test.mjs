@@ -12,6 +12,7 @@ test('aucun chiffre ni symbole n’arrive à la voix',()=>{
     'On se retrouve bloqué dans une rue à 19 endroits.':'On se retrouve bloqué dans une rue à dix-neuf endroits.',
     'À 9 h 05, 14h, 16:05 et 1 h.':'À neuf heures cinq, quatorze heures, seize heures cinq et une heure.',
     'Le 23/12/2026, puis le 01/11':'Le vingt-trois décembre deux mille vingt-six, puis le premier novembre.',
+    'Demain 24/12 vers 08 h 03':'Demain vingt-quatre décembre vers huit heures trois.',
     '6/6 machines, 97 % restants':'six sur six machines, quatre-vingt-dix-sept pour cent restants.',
     'Version 1.4.12, 0,56 s et 12 Go':'Version un point quatre point douze, zéro virgule cinquante-six secondes et douze gigaoctets.',
     'La liste passe de 512 à 1 024 lignes':'La liste passe de cinq cent douze à mille vingt-quatre lignes.',

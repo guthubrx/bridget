@@ -104,12 +104,12 @@ export function formatBriefOption(opt){
   const remaining=Number.isFinite(opt.remaining_percent)&&opt.remaining_percent>=0&&opt.remaining_percent<=100
     ?Math.round(opt.remaining_percent):null
   const available=opt.available!==false
-  const slow=opt.slow===true||engineKey==='cursor'
+  const slow=opt.slow===true
   const parts=[label]
   if(engine&&!label.toLowerCase().includes(engine.toLowerCase()))parts.push(engine)
   if(account)parts.push(account)
   if(remaining!=null)parts.push(remaining+' %')
-  if(slow&&available)parts.push('lent (~19 s)')
+  if(slow&&available)parts.push('lent')
   if(!available)parts.push('indisponible')
   return {
     id,

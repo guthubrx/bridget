@@ -291,7 +291,7 @@ test('délai dépassé (28 s), Cursor lent, --list --all, engine null et une seu
       if(args[1]==='--list'){
         return {ok:true,data:{version:1,options:[
           {id:'auto',label:'Automatique',available:true},
-          {id:'cursor/composer-2.5',label:'Cursor Composer',engine:'cursor',account:null,remaining_percent:73,available:true},
+          {id:'cursor/gpt-5.3-codex-low-fast',label:'Cursor Codex 5.3',engine:'cursor',account:null,remaining_percent:73,available:true},
           {id:'glm/glm-5.4',label:'GLM 5.4',engine:'glm',account:null,remaining_percent:99,available:true},
           ...(args.includes('--all')?[{id:'antigravity/claude-opus-5-5-high@compte-b@example.com',label:'claude-opus-5-5-high',engine:'antigravity',account:'compte-b@example.com',remaining_percent:100,available:true}]:[])
         ]}}
@@ -300,7 +300,7 @@ test('délai dépassé (28 s), Cursor lent, --list --all, engine null et une seu
     }
   })
   const shortList=await brief.listOptions()
-  assert.ok(shortList.options.some(o=>o.id==='cursor/composer-2.5'&&o.slow===true&&o.displayLabel.includes('lent')))
+  assert.ok(shortList.options.some(o=>o.id==='cursor/gpt-5.3-codex-low-fast'&&o.slow===false&&!o.displayLabel.includes('lent')))
   assert.ok(shortList.options.some(o=>o.id==='glm/glm-5.4'&&o.account===''))
   const fullList=await brief.listOptions({all:true})
   assert.ok(seenArgs.some(a=>a.includes('--all')))
