@@ -971,7 +971,7 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                      elif [ \"$(uname -s)\" = Darwin ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 && printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false' && _ce=$(sed -n 's/.*\"emailAddress\"[[:space:]]*:[[:space:]]*\"\\([^\"]*@[^\"]*\\)\".*/\\1/p' \"$_cj\" 2>/dev/null | head -n 1) && [ -n \"$_ce\" ]; then\n\
                        printf '%s\\tauthenticated\\t%s (compte enregistré ; trousseau verrouillé en SSH)\\t%s\\n' {id} \"$_ce\" \"$_ce\"\n\
                      elif [ \"$(uname -s)\" = Darwin ] && ! security show-keychain-info \"$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 && printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false'; then\n\
-                       printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH : état Claude inconnu (déverrouiller ou retirer le verrouillage en veille)\\n' {id}\n\
+                       printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH : état Claude inconnu (déverrouillez-le depuis la fiche de cette machine)\\n' {id}\n\
                      elif printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*false|not logged in|unauthenticated'; then\n\
                        printf '%s\\tunauthenticated\\tnon connecte\\n' {id}\n\
                      elif printf '%s' \"$out\" | grep -qiE '\"loggedIn\"[[:space:]]*:[[:space:]]*true|logged in|authenticated'; then\n\
@@ -1053,17 +1053,17 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                        printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"${{_cue:-connecté}}\" \"$_cue\"\n\
                      elif printf '%s' \"$_cst\" | grep -qiE 'keychain is locked|User interaction is not allowed|unlock-keychain'; then\n\
                        if [ -n \"$_cue\" ]; then\n\
-                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé (%s déjà enregistré ; déverrouiller ou retirer le verrouillage en veille)\\t%s\\n' {id} \"$_cue\" \"$_cue\"\n\
+                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé (%s déjà enregistré ; déverrouillez-le depuis la fiche de cette machine)\\t%s\\n' {id} \"$_cue\" \"$_cue\"\n\
                        else\n\
-                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH (déverrouiller ou retirer le verrouillage en veille)\\n' {id}\n\
+                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH (déverrouillez-le depuis la fiche de cette machine)\\n' {id}\n\
                        fi\n\
                      else\n\
                      out=$({env_prefix} {cmd} --list-models 2>&1 || true)\n\
                      if printf '%s' \"$out\" | grep -qiE 'keychain is locked|User interaction is not allowed|unlock-keychain'; then\n\
                        if [ -n \"$_cue\" ]; then\n\
-                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé (%s déjà enregistré ; déverrouiller ou retirer le verrouillage en veille)\\t%s\\n' {id} \"$_cue\" \"$_cue\"\n\
+                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé (%s déjà enregistré ; déverrouillez-le depuis la fiche de cette machine)\\t%s\\n' {id} \"$_cue\" \"$_cue\"\n\
                        else\n\
-                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH (déverrouiller ou retirer le verrouillage en veille)\\n' {id}\n\
+                         printf '%s\\tkeychain_locked\\tTrousseau macOS verrouillé en SSH (déverrouillez-le depuis la fiche de cette machine)\\n' {id}\n\
                        fi\n\
                      elif printf '%s' \"$out\" | grep -qiE 'Authentication required|not logged in|run .?agent login'; then\n\
                        printf '%s\\tunauthenticated\\tsession expiree ou non connectee (cursor-agent login)\\n' {id}\n\

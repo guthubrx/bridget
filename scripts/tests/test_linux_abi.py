@@ -1,7 +1,10 @@
 """Empêcher la distribution d'un binaire incompatible avec la cible commune."""
 import importlib.util
+import os
 from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
     "linux_abi", Path(__file__).resolve().parents[1] / "check-linux-abi.py")
@@ -22,6 +25,15 @@ class LinuxAbi(unittest.TestCase):
     def test_no_observation_is_not_a_success(self):
         with self.assertRaisesRegex(ValueError, "linux_abi_unattested"):
             abi.qualify_versions("No version information found in this file.")
+
+    def test_language_of_the_machine_does_not_hide_the_versions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tool = Path(folder) / "readelf"
+            tool.write_text('#!/bin/sh\n[ "$LC_ALL" = C ] && w=Name || w=Nom\necho "$w: GLIBC_2.34"\n')
+            tool.chmod(0o755)
+            language = {"PATH": folder + os.pathsep + os.environ["PATH"], "LC_ALL": "fr_FR.UTF-8"}
+            with mock.patch.dict(os.environ, language):
+                self.assertEqual(abi.qualify_versions(abi.version_info("binaire"))["required_glibc"], "2.34")
 
 
 if __name__ == "__main__":
