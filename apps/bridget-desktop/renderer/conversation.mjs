@@ -1,11 +1,17 @@
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
-  done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
+  done,note,toast,enabled,formDialog,area,clamp,dialog } from './ui.mjs'
 import { otherMessage,priorActivity,sourceNotice,wiredSteps } from './history.mjs'
 import { engineName } from './picker.mjs'
 import { markWork } from './mission.mjs'
 import { remote } from './client.mjs'
+import { prose,userProse } from './prose.mjs'
+import { mountMinimap } from './minimap.mjs'
+
+export { prose }
 
 const versions=new Map()
+const imageCache=new Map()
+const streamTimers=new Map()
 let player=null,preparing=null
 const openStates=new Set()
 const message=id=>s.f?.messages.find(m=>m.id===Number(id))
@@ -18,30 +24,44 @@ const pendingText={
   cancelled:'Travail annulé.',finished:'Fin confirmée sans texte de réponse.'
 }
 const botName=j=>j?.kind==='delegate'?'Sous-agent':j?.payload.name||''
-function inline(text){
-  // Pas d'insertion HTML depuis un message, y compris dans les extraits de code.
-  if(text.length>20000)return esc(text)
-  const pattern=/\x60([^\x60\n]+)\x60|\*\*([^*\n]+)\*\*|\[([^\]\n]{1,250})\]\((https?:\/\/[^\s)]+)\)/g
-  let html='',pos=0
-  for(const match of text.matchAll(pattern)){
-    html+=esc(text.slice(pos,match.index))
-    if(match[1])html+='<code>'+esc(match[1])+'</code>'
-    else if(match[2])html+='<strong>'+esc(match[2])+'</strong>'
-    else html+='<button type="button" class="urlLink" data-act="link" data-id="'+esc(match[4])+'" data-tip="Ouvrir cette adresse selon le réglage de liens. '+esc(match[4])+'">'+esc(match[3])+'</button>'
-    pos=match.index+match[0].length
-  }
-  return html+esc(text.slice(pos))
+
+export async function loadImageSrc(projectId,fileId){
+  const key=projectId+':'+fileId
+  if(imageCache.has(key))return imageCache.get(key)
+  const pending=api.piece({id:projectId,file:fileId}).then(res=>{
+    const src=res?.src||null
+    if(imageCache.size>=60)imageCache.delete(imageCache.keys().next().value)
+    imageCache.set(key,src)
+    return src
+  }).catch(()=>{imageCache.delete(key);return null})
+  imageCache.set(key,pending)
+  return pending
 }
-export function prose(text){
-  if(text.length>160000)return '<div class="verbatim">'+esc(text)+'</div>'
-  return text.replaceAll('\r\n','\n').split(/\x60{3}/).map((part,i)=>{
-    if(i%2)return '<pre><code>'+esc(part.replace(/^[a-zA-Z0-9._+-]{0,20}\n/,''))+'</code></pre>'
-    return part.split(/\n{2,}/).filter(Boolean).map(block=>{
-      if(/^#{1,4} /.test(block))return '<h3>'+inline(block.replace(/^#{1,4} /,''))+'</h3>'
-      if(block.split('\n').every(v=>/^[-*] /.test(v)))return '<ul>'+block.split('\n').map(line=>'<li>'+inline(line.slice(2))+'</li>').join('')+'</ul>'
-      return '<p>'+inline(block)+'</p>'
-    }).join('')
-  }).join('')
+
+export async function openImageLightbox(projectId,fileId,label='Image'){
+  const src=await loadImageSrc(projectId,fileId)
+  if(!src){go('attachment',fileId);return}
+  dialog(label,'<div class="imageLightboxBody"><img src="'+esc(src)+'" alt="'+esc(label)+'"></div>'+
+    '<div class="line end formEnd">'+button('attachment','PanelRightOpen','Ouvrir dans le volet','Consulter la pièce dans le volet droit.','outlined',fileId)+
+    button('dismissDialog','','Fermer','Fermer l’aperçu agrandi.','primary')+'</div>','large')
+}
+
+export function hydrateImageThumbs(root,projectId=s.f?.project){
+  if(!root||!projectId)return
+  for(const el of all('[data-img-file]',root)){
+    const fileId=el.dataset.imgFile
+    if(!fileId||el.dataset.loaded)continue
+    el.dataset.loaded='1'
+    loadImageSrc(projectId,fileId).then(src=>{
+      if(!src||!el.isConnected)return
+      const img=document.createElement('img')
+      img.src=src
+      img.alt=el.dataset.imgName||'Image'
+      img.loading='lazy'
+      el.querySelector('.thumbFallback')?.remove()
+      el.prepend(img)
+    })
+  }
 }
 
 function disclosure(key,summary,body,cls='',tip=''){
@@ -90,7 +110,15 @@ function publicActivity(j){
   return body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>'
 }
 function files(list=[]){
-  return list.length?'<div class="line wrap filesInMessage">'+list.map(file=>file.missing?'<small class="sourceStatus">'+esc(file.name)+' · pièce indisponible</small>':button('attachment','FileText',file.name,'Copie conservée avec ce message. Consulter dans le volet droit.','small outlined',file.id)).join('')+'</div>':''
+  if(!list.length)return ''
+  const images=list.filter(f=>!f.missing&&String(f.mime||'').startsWith('image/'))
+  const others=list.filter(f=>f.missing||!String(f.mime||'').startsWith('image/'))
+  const thumbs=images.length?'<div class="msgThumbs">'+images.map(f=>
+    '<div class="msgThumb" role="button" tabindex="0" data-img-file="'+esc(f.id)+'" data-img-name="'+esc(f.name)+
+    '" data-tip="Agrandir '+esc(f.name)+'" aria-label="Agrandir '+esc(f.name)+'"><span class="thumbFallback">'+icon('Image',18)+'</span></div>'
+  ).join('')+'</div>':''
+  const rest=others.length?'<div class="line wrap filesInMessage">'+others.map(file=>file.missing?'<small class="sourceStatus">'+esc(file.name)+' · pièce indisponible</small>':button('attachment','FileText',file.name,'Copie conservée avec ce message. Consulter dans le volet droit.','small outlined',file.id)).join('')+'</div>':''
+  return thumbs+rest
 }
 const activeVersion=m=>m.summary&&(versions.get(m.id)??s.prefs.brief)
 function playerControls(m){
@@ -112,8 +140,8 @@ function assistant(m,j){
   const text=brief?m.summary:m.body
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   return '<article data-message="'+m.id+'"><div class="by">'+avatar({...a,name})+'<b>'+esc(name)+'</b><time data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time></div>'+
-    '<div class="answer">'+publicActivity(j)+priorActivity(m)+sourceNotice(m)+scope+'<div class="responseText">'+prose(text)+'</div>'+files(m.files)+
-    '<div class="line wrap answerActions">'+playerControls(m)+
+    '<div class="answer">'+publicActivity(j)+priorActivity(m)+sourceNotice(m)+scope+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
+    '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial?button('shorten','AlignLeft','Résumer',canWrite?'Demander au modèle local une réponse brève à partir de la question et de la réponse finale.':'Choisir un modèle de rédaction dans les paramètres.','small',m.id):'')+
     (j?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',j.key):'')+
@@ -145,7 +173,8 @@ function display(m){
   if(m.role==='assistant')return assistant(m,j)
   if(m.role!=='user')return otherMessage(m,files(m.files))
   return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
-    (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+esc(m.body)+files(m.files)+'</div>'+priorActivity(m)+
+    (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
+    (userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+'</div>'+priorActivity(m)+
     (j&&!j.result?active(j):'')
 }
 const follow=host=>host.scrollHeight-host.scrollTop-host.clientHeight<70
@@ -163,6 +192,9 @@ export function renderConversation({end=false,earlier=false}={}){
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
   markWork()
   wiredSteps(host,f)
+  hydrateImageThumbs(host,f.project)
+  wireInteractiveProse(host,f.project)
+  mountMinimap($('.chat'),host)
   for(const d of all('details[data-collapse]',host))d.addEventListener('toggle',()=>{
     if(!d.isConnected)return
     if(d.open)openStates.add(d.dataset.collapse)
@@ -171,13 +203,58 @@ export function renderConversation({end=false,earlier=false}={}){
   if(player)wirePlayer()
   host.scrollTop=earlier?host.scrollHeight-old+previous:end||near?host.scrollHeight:previous
 }
+function wireInteractiveProse(host,projectId){
+  if(host._proseWired)return
+  host._proseWired=true
+  host.addEventListener('click',e=>{
+    const wrapBtn=e.target.closest('[data-code-wrap]')
+    if(wrapBtn){
+      const box=wrapBtn.closest('.gk-codeblock')
+      if(box){
+        const next=box.dataset.wrap!=='true'
+        box.dataset.wrap=String(next)
+        wrapBtn.textContent=next?'Ligne unique':'Retour ligne'
+      }
+      return
+    }
+    const copyBtn=e.target.closest('[data-code-copy]')
+    if(copyBtn){
+      const text=copyBtn.closest('.gk-codeblock')?.querySelector('pre')?.textContent||''
+      api.copy({text}).then(()=>{
+        copyBtn.textContent='Copié'
+        setTimeout(()=>{if(copyBtn.isConnected)copyBtn.textContent='Copier'},1200)
+      }).catch(()=>{})
+      return
+    }
+    const thumb=e.target.closest('.msgThumb[data-img-file]')
+    if(thumb){
+      openImageLightbox(s.f?.project||projectId,thumb.dataset.imgFile,thumb.dataset.imgName||'Image')
+    }
+  })
+  host.addEventListener('keydown',e=>{
+    if(e.key!=='Enter'&&e.key!==' ')return
+    const thumb=e.target.closest('.msgThumb[data-img-file]')
+    if(!thumb)return
+    e.preventDefault()
+    openImageLightbox(s.f?.project||projectId,thumb.dataset.imgFile,thumb.dataset.imgName||'Image')
+  })
+}
 export function chunk(e){
   s.streams.set(e.key,e.text)
-  const host=$('.feed')
-  const near=follow(host)
-  const node=all('[data-job]',host).find(el=>el.dataset.job===e.key)
-  if(node)$('.partial',node).textContent=e.text
-  if(near)host.scrollTop=host.scrollHeight
+  if(streamTimers.has(e.key))return
+  streamTimers.set(e.key,setTimeout(()=>{
+    streamTimers.delete(e.key)
+    const host=$('.feed')
+    if(!host)return
+    const near=follow(host)
+    const node=all('[data-job]',host).find(el=>el.dataset.job===e.key)
+    const targetNode=node&&$('.partial',node)
+    if(targetNode){
+      targetNode.classList.add('gk-prose')
+      targetNode.innerHTML=prose(s.streams.get(e.key)||'')
+    }
+    if(near)host.scrollTop=host.scrollHeight
+  },60))
 }
 
 function wirePlayer(){

@@ -30,7 +30,7 @@ export const done=j=>['finished','failed','refused','cancelled'].includes(j.phas
 export const storage=k=>({lire:()=>{try{return JSON.parse(localStorage.getItem('bureau.'+k))}catch{return null}},
   ecrire:v=>localStorage.setItem('bureau.'+k,JSON.stringify(v))})
 export const theme=window.ThemeKit.creerControleurThemes({stockage:storage('theme'),
-  defaut:{mode:'light',themeClair:'dracula',themeSombre:'one-dark',styleIcones:'expressif'}})
+  defaut:{mode:'dark',themeClair:'obsidienne-pure',themeSombre:'obsidienne-pure',styleIcones:'equilibre'}})
 export const empty=(title,desc='')=>window.GrammaireKit.creerEtatVideGuide(document,{titre:title,etapes:desc?[desc]:[]}).outerHTML
 const iconCache=new Map()
 export function icon(name,size=16){

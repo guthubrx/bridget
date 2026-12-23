@@ -9,9 +9,9 @@
     "iife.js": "6b0b1623eb1d76df0c79690626d7e38b9f57d231f8f6953df1569cdbd000b0c6"
   },
   "theme-kit": {
-    "version": "1.3.0",
-    "css": "597318b7fc6bff9c757f5ed0286cd2686d9a7bb48169a48a2fc231920bdedd19",
-    "iife.js": "aa0ae821583cf925fae12432573feaf8a52281e27bb62d106cc711b00ec5f745"
+    "version": "1.4.0",
+    "css": "c54ad9cd37c886a5f23f00e816f08539107af5661ce3bb96e039b876cf4a6a3d",
+    "iife.js": "41bb73266d93875659fcc690e903dfa63760dd6dce3cb1b4190cc8a89dd54be2"
   },
   "settings-kit": {
     "version": "1.4.0",
@@ -19,9 +19,9 @@
     "iife.js": "9275eb1c429878c36c4f71a40ce3e95f8e0b506a2f0eed2831e59bf7e4375a98"
   },
   "grammaire-kit": {
-    "version": "0.2.0",
-    "css": "824e58fcd07f1ac149cb259256aafcffe427b26a58980743180f5133cb763a62",
-    "iife.js": "bf26d813ad430f325d3d81b671466c5adc2acf3dc0c68a027531200d23c206bb"
+    "version": "0.3.0",
+    "css": "a2ebd2ea6c981a0a5cc96222e131af9ee442082e0cefd99177672385c2106ea5",
+    "iife.js": "1cb220c085f1978d4a86a9dcb600369938628d2a01bcd0822d75dd70c0ae32bf"
   },
   "draft-kit": {
     "version": "1.0.1",

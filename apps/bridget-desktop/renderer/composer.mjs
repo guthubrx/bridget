@@ -4,9 +4,12 @@ import { browser,remote,stations } from './client.mjs'
 import { fit } from './layout.mjs'
 import { displayMachine } from './subscriptions.mjs'
 import { engineName,effortName,provider,modelLabel,prepareQuota } from './picker.mjs'
+import { hydrateImageThumbs,openImageLightbox } from './conversation.mjs'
+import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
 
 let editor=null
 export function clearEditor(){
+  editor?.rich?.destroy()
   editor?.resize?.disconnect()
   editor?.controller.detruire()
   editor=null
@@ -66,7 +69,9 @@ export function controls(){
   prepareQuota()
   const delegate=$('#delegate')
   delegate.hidden=!enabled('bridget')
-  $('.attachments').innerHTML=editor.files.map(attachment).join('')
+  const att=$('.attachments')
+  att.innerHTML=renderAttachmentStrip(editor.files,attachment)
+  hydrateImageThumbs(att,f.project)
   const change=f.handoff!=null||f.target!==f.agent||Object.keys(f.options).length>0
   $('.handoff').innerHTML=change?'<div class="line wrap">'+button('reviewHandoff','ArrowRightLeft',f.handoff?'Contexte à transmettre':'Prochain envoi',
     'Revoir le destinataire, les réglages et le texte partagé avant de transmettre.','small',f.id)+
@@ -112,8 +117,8 @@ export function mountComposer(){
     host.innerHTML='<div class="closed">'+icon('Archive')+'Ce fil est archivé.'+button('archive','ArchiveRestore','Rouvrir','Réactiver cet échange. Le brouillon et les pièces sont conservés.','outlined',f.id)+'</div>'
     return
   }
-  host.innerHTML='<div class="draftConflict" role="status"></div><div class="connectionNote"></div><div class="handoff"></div><div class="composer"><div class="attachments"></div>'+
-    '<textarea id="msg" rows="2" placeholder="Écrire un message..." aria-label="Écrire un message" maxlength="150000" data-tip="Votre message reste dans le brouillon de ce fil jusqu’à l’envoi. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
+  host.innerHTML='<div class="draftConflict" role="status"></div><div class="connectionNote"></div><div class="handoff"></div><div class="composer"><div class="attachments"></div><div class="composerTokens"></div>'+
+    '<textarea id="msg" rows="2" placeholder="Écrire un message… ($ compétence, @ fichier, coller une image)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre message reste dans le brouillon de ce fil jusqu’à l’envoi. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
     '<div class="line footbar">'+button('attach','Paperclip','','Joindre une copie locale d’un fichier. Les messages Bridget acceptent du texte. Les images nécessitent un modèle local compatible.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
     '<span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
@@ -157,7 +162,19 @@ export function mountComposer(){
   })
   ed.resize.observe(field)
   field.oninput=changed
+  ed.rich=attachRichComposer({
+    field,
+    composerEl:$('.composer',host),
+    tokenHost:$('.composerTokens',host),
+    projectId:f.project,
+    api,
+    onFilesUploaded:files=>addFiles(files,ed),
+    onTextMutated:changed,
+    onOpenImage:(fileId,name)=>openImageLightbox(f.project,fileId,name),
+    onError:fail,
+  })
   field.onkeydown=e=>{
+    if(ed.rich?.handleKeydown(e))return
     if(e.key==='Enter'&&!e.isComposing&&!e.shiftKey&&!e.altKey&&!e.ctrlKey){
       e.preventDefault()
       if(!e.repeat&&!$('#send').disabled)doAction('send')
