@@ -39,7 +39,7 @@ fn spec105_claude_trame_transmet_le_contrat_et_le_corps() {
         let mut message = BridgetMessage::new("alice", "bob", "Texte utile\nligne suivante");
         message.reply = requested;
         message.in_reply_to = Some("parent".into());
-        write_input(&writer, &message, Some("Instruction privée")).unwrap();
+        write_input(&writer, &message, Some("Instruction privée"), false).unwrap();
         drop(writer);
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
@@ -393,6 +393,7 @@ time.sleep(10)
 
 fn options() -> ClaudeStreamJsonOptions {
     ClaudeStreamJsonOptions {
+            neutral: None,
             command: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
@@ -1935,6 +1936,7 @@ done
     let store = crate::claude_provider_session::ProviderSessionStore::new(&root, "agent-x");
     store.store("00000000-0000-0000-0000-000000000000").unwrap();
     let options = ClaudeStreamJsonOptions {
+        neutral: None,
         command: fake.to_string_lossy().into_owned(),
         args: Vec::new(),
         provider_kind: "claude".to_string(),
@@ -2028,6 +2030,7 @@ exit 0
         fs::set_permissions(&fake, permissions).unwrap();
     }
     let options_neuf = ClaudeStreamJsonOptions {
+        neutral: None,
         command: fake.to_string_lossy().into_owned(),
         args: Vec::new(),
         provider_kind: "claude".to_string(),
@@ -2045,6 +2048,7 @@ exit 0
     let store = crate::claude_provider_session::ProviderSessionStore::new(&root, "agent-lent");
     store.store("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
     let options_lent = ClaudeStreamJsonOptions {
+        neutral: None,
         command: fake.to_string_lossy().into_owned(),
         args: Vec::new(),
         provider_kind: "claude".to_string(),
@@ -2683,6 +2687,70 @@ fn spec478_server_error_assistant_frame_classifies_api_error_server_error_and_re
 /// avec `--replay-user-messages` : chaque entrée est renvoyée en écho quand Claude
 /// la reprend ; un guidage écrit pendant un outil infléchit le même tour (`in_turn`),
 /// un guidage arrivé pendant la réponse finale ouvre un tour de suite (`after_result`).
+#[test]
+fn neutral_reader_gets_only_the_body_in_an_empty_directory() {
+    let cwd = std::env::temp_dir().join(format!("lecteur-test-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&cwd).unwrap();
+    let mut configured = options();
+    configured.command = "python3".into();
+    // Le faux Claude rend ce qu'il a réellement reçu : entrée, dossier et réglages.
+    configured.args = vec![
+        "-c".into(),
+        r#"
+import json, os, sys
+print(json.dumps({'type':'system','subtype':'init','tools':[],'mcp_servers':[],'skills':[],'slash_commands':[],
+    'plugins':[{'path':'builtin','source':'x@builtin'}]}), flush=True)
+for line in sys.stdin:
+    text = json.loads(line)['message']['content'][0]['text']
+    seen = json.dumps({'text': text, 'cwd': os.getcwd(), 'files': os.listdir('.'),
+        'environment': os.environ.get('CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO'),
+        'git': os.environ.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS'),
+        'memory': os.environ.get('CLAUDE_CODE_DISABLE_AUTO_MEMORY')})
+    print(json.dumps({'type':'result','is_error':False,'terminal_reason':'completed','result':seen}), flush=True)
+"#
+        .into(),
+    ];
+    configured.notify_timeout_secs = 10;
+    configured.neutral = Some(NeutralReader {
+        cwd: cwd.clone(),
+        mission_id: "mission-neutre".into(),
+    });
+    let mut transport = ClaudeStreamJsonTransport::spawn(configured).unwrap();
+    transport
+        .set_private_profile_instructions("Instruction privée du projet")
+        .unwrap();
+    let mut mission = BridgetMessage::new("★ Pilote secret", "enfant", "Lis ce texte seul.");
+    mission.reply = true;
+    mission.id = "mission-neutre".into();
+    let foreign = BridgetMessage::new("Autre agent", "enfant", "Contexte du projet");
+    // Ni avant ni après la consigne : seul le demandeur parle à ce lecteur.
+    assert!(transport.deliver(&foreign).is_err());
+    transport.deliver(&mission).unwrap();
+    assert!(transport.deliver(&foreign).is_err());
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let response = loop {
+        events.extend(transport.drain_events());
+        if let Some((_, response)) = finished_turns(&events).pop() {
+            break response;
+        }
+        assert!(Instant::now() < deadline, "fin de tour absente");
+        thread::sleep(Duration::from_millis(10));
+    };
+    transport.stop();
+    let seen: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(seen["text"], "Lis ce texte seul.");
+    assert_eq!(
+        fs::canonicalize(seen["cwd"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&cwd).unwrap()
+    );
+    assert_eq!(seen["files"], json!([]));
+    assert_eq!(seen["environment"], "1");
+    assert_eq!(seen["git"], "1");
+    assert_eq!(seen["memory"], "1");
+    fs::remove_dir(cwd).unwrap();
+}
+
 fn steer_fake(mode: &str) -> ClaudeStreamJsonOptions {
     let script = r#"
 import json, sys
@@ -2796,4 +2864,85 @@ fn guidage_strict_sans_tour_actif_est_refuse_sans_file() {
     transport.stop();
     assert!(events.iter().any(|e| matches!(&e.kind,
         ManagedEventKind::DeliveryRejected { message_id, reason } if message_id == "steer-idle" && reason.contains("aucun tour"))));
+}
+
+#[test]
+fn neutral_reader_requires_an_empty_opening_inventory() {
+    let clean = json!({"type":"system","subtype":"init","tools":[],"mcp_servers":[],
+        "skills":[],"slash_commands":[],
+        "plugins":[{"path":"builtin","source":"agents@builtin"}]});
+    assert!(neutral_init_confirmed(&clean));
+    for (field, value) in [
+        ("tools", json!(["Read"])),
+        ("mcp_servers", json!([{"name":"bridget"}])),
+        ("skills", json!(["audit"])),
+        ("slash_commands", json!(["init"])),
+        ("plugins", json!([{"path":"/projet","source":"p@market"}])),
+        ("tools", Value::Null),
+    ] {
+        let mut frame = clean.clone();
+        frame[field] = value;
+        assert!(!neutral_init_confirmed(&frame), "{field}");
+    }
+}
+
+#[test]
+fn neutral_reader_stops_when_the_opening_is_not_empty() {
+    let mut configured = options();
+    configured.args[1] = concat!(
+        "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[\"Read\"],\"mcp_servers\":[]}'; ",
+        "while IFS= read -r line; do ",
+        "printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"terminal_reason\":\"completed\",\"result\":\"faux neutre\"}'; done"
+    )
+    .into();
+    configured.neutral = Some(NeutralReader {
+        cwd: std::env::temp_dir(),
+        mission_id: "mission-neutre".into(),
+    });
+    let mut transport = ClaudeStreamJsonTransport::spawn(configured).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while transport.is_alive() {
+        assert!(Instant::now() < deadline, "arrêt attendu");
+        thread::sleep(Duration::from_millis(10));
+    }
+    events.extend(transport.drain_events());
+    assert!(
+        events.iter().any(|event| matches!(&event.kind,
+        ManagedEventKind::Error { detail } if detail.starts_with("neutral_context_not_confirmed")))
+    );
+    assert!(finished_turns(&events).is_empty());
+    assert!(transport.deliver(&message("mission-neutre")).is_err());
+    transport.stop();
+}
+
+#[test]
+fn neutral_reader_reports_a_result_without_opening() {
+    let mut configured = options();
+    configured.neutral = Some(NeutralReader {
+        cwd: std::env::temp_dir(),
+        mission_id: "mission-neutre".into(),
+    });
+    let mut transport = ClaudeStreamJsonTransport::spawn(configured).unwrap();
+    transport.deliver(&message("mission-neutre")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let detail = loop {
+        let failed = transport
+            .drain_events()
+            .into_iter()
+            .find_map(|event| match event.kind {
+                ManagedEventKind::DeliveryRejected { reason, .. } => Some(reason),
+                _ => None,
+            });
+        if let Some(detail) = failed {
+            break detail;
+        }
+        assert!(Instant::now() < deadline, "échec attendu");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        detail.starts_with("neutral_context_not_confirmed"),
+        "{detail}"
+    );
+    transport.stop();
 }

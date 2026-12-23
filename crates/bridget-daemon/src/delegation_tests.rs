@@ -3426,7 +3426,7 @@ fn newer_task_format_never_blocks_the_other_missions() {
     };
     let ids = |tasks: Vec<Task>| tasks.into_iter().map(|t| t.task_id).collect::<Vec<_>>();
     for edit in [
-        (&|p: &mut serde_json::Value| p["request"]["context"] = "neutral".into())
+        (&|p: &mut serde_json::Value| p["request"]["champ_futur"] = "valeur".into())
             as &dyn Fn(&mut serde_json::Value),
         &|p| p["request"]["posture"] = "posture_future".into(),
     ] {

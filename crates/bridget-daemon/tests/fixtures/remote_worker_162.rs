@@ -1013,6 +1013,7 @@ impl RemoteFixture {
         command.instance_id = format!("instance162-{label}");
         command.generation = if label == "restart" { 2 } else { 1 };
         let start = WorkerStart {
+            neutral_context: false,
             prepared_token: prepared.token,
             child_id: uuid::Uuid::new_v4().to_string(),
             mission_id: uuid::Uuid::new_v4().to_string(),
@@ -2831,6 +2832,7 @@ fn worker168_probe128_connexion_revoquee_prepare_et_base_epinglee() {
     inspection_start_command.instance_id = uuid::Uuid::new_v4().to_string();
     inspection_start_command.generation = 1;
     let inspection_start = WorkerStart {
+        neutral_context: false,
         prepared_token: inspected.token.clone(),
         child_id: uuid::Uuid::new_v4().to_string(),
         mission_id: "never-inspect168".into(),
@@ -3024,6 +3026,7 @@ fn worker168_probe128_connexion_revoquee_prepare_et_base_epinglee() {
     start_command.instance_id = uuid::Uuid::new_v4().to_string();
     start_command.generation = 1;
     let start = WorkerStart {
+        neutral_context: false,
         prepared_token: prepared.token,
         child_id: uuid::Uuid::new_v4().to_string(),
         mission_id: "never168".into(),

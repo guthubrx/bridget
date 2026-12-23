@@ -1766,6 +1766,14 @@ pub enum SpawnPosture {
     Development,
 }
 
+/// Contexte voulu pour l'enfant ; absent = consignes et mémoire habituelles.
+/// `Neutral` : le modèle ne reçoit que la consigne de la mission, sans outil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionContext {
+    Neutral,
+}
+
 /// Contexte de propriété transmis avec une création d'équipier. Bridget le
 /// persiste comme un fait runtime sans en déduire de transition métier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1948,6 +1956,8 @@ pub enum NativeDelegationRequest {
         cwd: String,
         #[serde(default)]
         posture: Option<SpawnPosture>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<MissionContext>,
         /// Délai de réponse de la mission en secondes ; absent = 3600 (session 150).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_timeout: Option<u64>,
@@ -2864,6 +2874,8 @@ pub struct AutoDelegateV2 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posture: Option<SpawnPosture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<MissionContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_timeout: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceRequest>,
@@ -3449,6 +3461,7 @@ pub enum WorkerCapability {
     WorkspaceViewV1,
     WorkspaceViewCreateV1,
     ExecutionStatusV1,
+    NeutralContextV1,
 }
 
 /// Cause C19 fermée partagée avec le reçu/helper ; jamais de texte fournisseur.
@@ -4358,6 +4371,9 @@ pub struct WorkerStart {
     pub child_id: String,
     pub mission_id: String,
     pub forward_child_requests: bool,
+    /// Lecteur neutre : émis seulement après négociation NeutralContextV1.
+    #[serde(default, skip_serializing_if = "worker_is_false")]
+    pub neutral_context: bool,
     pub placement: RemotePlacement,
     pub definition: ResolvedAgentDefinition,
     /// Politique projetée existante ; pas un fait fournisseur avant spawn.

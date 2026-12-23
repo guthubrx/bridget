@@ -5,6 +5,7 @@
 #[path = "wrapper_workspace_repair.rs"]
 mod workspace_repair;
 
+use bridget_transport::claude_stream_json::NeutralReader;
 use bridget_transport::journal::{
     IncrementalJournalReader, JournalLiveFeed, JournalReadItem, JournalSourceIdentity,
     JournalWindowError, JournalWriter, current_host_date, resolve_window,
@@ -412,6 +413,80 @@ fn managed_resume_context(
 /// Elle ne donne aucun droit et ne change aucune identité.
 pub(crate) const NATIVE_MISSION_BOOTSTRAP_ENV: &str = "BRIDGET_NATIVE_MISSION_BOOTSTRAP";
 pub(crate) const NATIVE_CHILD_REQUESTS_ENV: &str = "BRIDGET_NATIVE_CHILD_REQUESTS";
+/// Posé par le lanceur d'une mission `context=neutral` seulement.
+pub(crate) const NEUTRAL_CONTEXT_ENV: &str = "BRIDGET_NEUTRAL_CONTEXT";
+
+/// Seule invite système d'un lecteur neutre ; aucune mention de projet, de
+/// personne ni de Bridget.
+const NEUTRAL_SYSTEM_PROMPT: &str = "Tu es un lecteur indépendant. Tu ne disposes que du texte reçu dans cette conversation et d'aucun outil. Réponds à partir de ce texte, dis ce que tu ne peux pas savoir et n'invente aucun contexte.";
+
+/// Remplace tous les arguments par ceux d'un lecteur sans outil ni consigne.
+/// Seuls le modèle et l'effort admis sont repris : une option ajoutée demain au
+/// lancement ordinaire ne peut donc pas réintroduire de contexte.
+fn neutral_claude_args(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].split('=').next().unwrap_or_default();
+        if matches!(flag, "--model" | "--effort") {
+            kept.push(args[index].clone());
+            if !args[index].contains('=')
+                && let Some(value) = args.get(index + 1)
+            {
+                kept.push(value.clone());
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    kept.extend(
+        [
+            "--safe-mode",
+            "--permission-mode",
+            "dontAsk",
+            "--tools",
+            "",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--setting-sources",
+            "",
+            "--no-session-persistence",
+            "--system-prompt",
+            NEUTRAL_SYSTEM_PROMPT,
+        ]
+        .map(str::to_string),
+    );
+    kept
+}
+
+/// Dossier privé et vide d'un lecteur neutre, retiré avec la session.
+struct NeutralWorkspace(NeutralReader);
+
+impl NeutralWorkspace {
+    fn create(mission_id: &str) -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = std::env::temp_dir().join(format!("lecteur-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|error| format!("dossier du lecteur neutre indisponible : {error}"))?;
+        Ok(Self(NeutralReader {
+            cwd: path,
+            mission_id: mission_id.to_owned(),
+        }))
+    }
+}
+
+impl Drop for NeutralWorkspace {
+    fn drop(&mut self) {
+        // Jamais récursif : un contenu inattendu reste visible pour diagnostic.
+        if let Err(error) = std::fs::remove_dir(&self.0.cwd) {
+            warn!("dossier du lecteur neutre conservé : {error}");
+        }
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4836,6 +4911,7 @@ fn spawn_managed_session_transport(
     instance_id: &str,
     socket: &Path,
     repair: Option<(&serde_json::Value, &str)>,
+    neutral: Option<&NeutralReader>,
 ) -> Result<Box<dyn ManagedSession>, Box<dyn std::error::Error>> {
     let child_policy = repair
         .map(|v| Ok(Some(v.0.clone())))
@@ -4995,13 +5071,18 @@ fn spawn_managed_session_transport(
                 provider_observation: definition.capabilities.observed.clone(),
                 // Même arbre que le journal d'agent : survit à la mort du
                 // managed-wrapper et au redémarrage du daemon (lot cursor2).
-                session_store_root: Some(
-                    socket
-                        .parent()
-                        .ok_or("socket sans racine")?
-                        .join("sessions"),
-                ),
+                session_store_root: if neutral.is_some() {
+                    None
+                } else {
+                    Some(
+                        socket
+                            .parent()
+                            .ok_or("socket sans racine")?
+                            .join("sessions"),
+                    )
+                },
                 agent_name,
+                neutral: neutral.cloned(),
             };
             let environment = string_environment(mcp_environment);
             if inherit_stderr {
@@ -5560,6 +5641,7 @@ fn spawn_initial_managed_transport(
     instance_id: &str,
     socket: &Path,
     codex_socket: &Path,
+    neutral: Option<&NeutralReader>,
 ) -> Result<
     (
         Box<dyn ManagedSession>,
@@ -5618,6 +5700,7 @@ fn spawn_initial_managed_transport(
             instance_id,
             socket,
             None,
+            neutral,
         )?;
         Ok((transport, None))
     }
@@ -5893,6 +5976,8 @@ fn handle_provider_dead_relaunch(
         Some(my_name.to_string()),
         instance_id,
         socket,
+        None,
+        // Une mission native, donc un lecteur neutre, n'est jamais relancée ici.
         None,
     ) {
         Ok(new_transport) => {
@@ -6219,6 +6304,19 @@ fn launch_session_with_status(
     {
         return Err("mission native arrêtée avant le lancement du fournisseur".into());
     }
+    let neutral_workspace = match (std::env::var(NEUTRAL_CONTEXT_ENV), &native_bootstrap) {
+        (Err(std::env::VarError::NotPresent), _) => None,
+        (Ok(value), Some(bootstrap))
+            if value == "1"
+                && definition.protocol == "claude_stream_json"
+                && interactive.is_none() =>
+        {
+            native_args = neutral_claude_args(&native_args);
+            Some(NeutralWorkspace::create(&bootstrap.mission_id)?)
+        }
+        // Jamais de repli vers une session ordinaire : le demandeur la croirait neutre.
+        _ => return Err("neutral_context_unavailable".into()),
+    };
     let (mut transport, tui_binding) = spawn_initial_managed_transport(
         &mut interactive,
         agent_type,
@@ -6233,6 +6331,7 @@ fn launch_session_with_status(
         &instance_id,
         socket,
         &codex_socket,
+        neutral_workspace.as_ref().map(|workspace| &workspace.0),
     )?;
     #[cfg(target_os = "linux")]
     let _remote_drain_stop = RemoteDrainStop(remote_drain.as_ref());
@@ -6380,13 +6479,14 @@ fn launch_session_with_status(
             &definition.protocol,
             definition_digest,
         );
-        deferred_native_context =
-            std::env::var(NATIVE_MISSION_BOOTSTRAP_ENV)
-                .ok()
-                .and_then(|raw| {
-                    DeferredNativeMissionContext::from_bootstrap(&raw, &instance_id, resume.clone())
-                });
-        if deferred_native_context.is_none() {
+        // Un lecteur neutre ne reçoit ni carte, ni règles communes : la consigne seule.
+        deferred_native_context = std::env::var(NATIVE_MISSION_BOOTSTRAP_ENV)
+            .ok()
+            .filter(|_| neutral_workspace.is_none())
+            .and_then(|raw| {
+                DeferredNativeMissionContext::from_bootstrap(&raw, &instance_id, resume.clone())
+            });
+        if deferred_native_context.is_none() && neutral_workspace.is_none() {
             let resume_message =
                 bridget_core::BridgetMessage::new("bridget-reprise", &my_name, resume);
             let _ = deliver_injected_message(

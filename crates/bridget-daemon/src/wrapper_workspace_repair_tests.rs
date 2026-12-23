@@ -144,6 +144,7 @@ for line in sys.stdin:
         "instance185",
         &root.join("bridget.sock"),
         None,
+        None,
     )
     .unwrap();
     transport.drain_events();

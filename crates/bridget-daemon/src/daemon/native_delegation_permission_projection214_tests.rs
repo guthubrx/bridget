@@ -2127,6 +2127,7 @@ fn oauth_session_expired_marks_connection_sign_in_required_without_blocking_late
         let (_, _, mut task, _) = super::tests::remote162_capture_fixture();
         task.remote_placement = None;
         task.request = NativeDelegationRequest::Delegate {
+            context: None,
             request_id: "req-oauth-mark".into(),
             agent_type: "claude-local-agent".into(),
             model: "claude-fable-5-2".into(),
@@ -2279,6 +2280,7 @@ fn oauth_session_expired_and_worker_sign_in_required_are_not_masked_by_definitio
         let (_, _, mut task, _) = super::tests::remote162_capture_fixture();
         task.remote_placement = None;
         task.request = NativeDelegationRequest::Delegate {
+            context: None,
             request_id: "req-oauth-drift".into(),
             agent_type: "claude-local-agent".into(),
             model: "claude-sonnet-5-5".into(),

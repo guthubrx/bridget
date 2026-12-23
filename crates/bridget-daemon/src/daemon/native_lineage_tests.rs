@@ -63,6 +63,7 @@ fn lineage_task(task_id: &str, owner: &str, state: &str) -> crate::delegation::T
         origin_owner_instance: format!("inst-{owner}"),
         parent_execution_id: None,
         request: bridget_transport::protocol::NativeDelegationRequest::Delegate {
+            context: None,
             machine_id: None,
             project_id: None,
             quota_fallback_authorized: None,

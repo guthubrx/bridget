@@ -36,6 +36,7 @@ fn fixture(label: &str, body: &str) -> (ClaudeStreamJsonOptions, PathBuf) {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
     let capture = root.join("capture.jsonl");
     let options = ClaudeStreamJsonOptions {
+        neutral: None,
         command: "/bin/sh".to_string(),
         args: vec![
             "-c".to_string(),

@@ -826,3 +826,57 @@ fn carte_reprise_guide_workdir_shell_local_contre_chemin_autre_machine() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn neutral_claude_args_keep_only_model_and_effort() {
+    let args = [
+        "--model",
+        "claude-opus-5-6",
+        "--effort=high",
+        "--settings",
+        "/projet/secret.json",
+        "--plugin-dir",
+        "/projet/plugin",
+        "--add-dir",
+        "/projet",
+        "--append-system-prompt",
+        "consignes du projet",
+        "--mcp-config",
+        "/tmp/bridget.json",
+        "--tools",
+        "Read,Glob,Grep",
+        "--option-future",
+        "contexte",
+    ]
+    .map(str::to_string);
+    let neutral = super::neutral_claude_args(&args);
+    assert_eq!(
+        neutral[..3],
+        ["--model", "claude-opus-5-6", "--effort=high"].map(str::to_string)
+    );
+    let line = neutral.join(" ");
+    for forbidden in ["projet", "Read", "bridget", "plugin", "append", "future"] {
+        assert!(!line.contains(forbidden), "{forbidden} : {line}");
+    }
+    let value = |flag: &str| {
+        let index = neutral.iter().position(|arg| arg == flag).unwrap();
+        neutral[index + 1].as_str()
+    };
+    assert_eq!(value("--tools"), "");
+    assert_eq!(value("--setting-sources"), "");
+    assert_eq!(value("--mcp-config"), r#"{"mcpServers":{}}"#);
+    assert!(neutral.iter().any(|arg| arg == "--safe-mode"));
+    assert!(!super::NEUTRAL_SYSTEM_PROMPT.contains("Bridget"));
+}
+
+#[test]
+fn neutral_workspace_is_private_empty_and_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = super::NeutralWorkspace::create("mission").unwrap();
+    let path = workspace.0.cwd.clone();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+    drop(workspace);
+    assert!(!path.exists());
+}

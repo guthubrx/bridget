@@ -9531,6 +9531,13 @@ impl WorkerRuntime {
                     OsString::from("forward"),
                 );
             }
+            launch.env.remove(crate::wrapper::NEUTRAL_CONTEXT_ENV);
+            if start.neutral_context {
+                launch.env.insert(
+                    crate::wrapper::NEUTRAL_CONTEXT_ENV.into(),
+                    OsString::from("1"),
+                );
+            }
             launch.env.insert(
                 "BRIDGET_REMOTE_RESULT_CONTEXT".into(),
                 OsString::from(
@@ -11143,6 +11150,7 @@ struct MasterWorkerFeatures {
     workspace_view: bool,
     workspace_view_create: bool,
     execution_status: bool,
+    neutral_context: bool,
     program_compatibility: bool,
 }
 impl MasterWorkerFeatures {
@@ -11170,6 +11178,7 @@ impl MasterWorkerFeatures {
             WorkerCapability::WorkspaceViewV1 => self.workspace_view,
             WorkerCapability::WorkspaceViewCreateV1 => self.workspace_view_create,
             WorkerCapability::ExecutionStatusV1 => self.execution_status,
+            WorkerCapability::NeutralContextV1 => self.neutral_context,
             WorkerCapability::ProgramCompatibilityV1 => self.program_compatibility,
         }
     }
@@ -11193,6 +11202,7 @@ impl MasterWorkerFeatures {
             WorkerCapability::WorkspaceViewV1,
             WorkerCapability::WorkspaceViewCreateV1,
             WorkerCapability::ExecutionStatusV1,
+            WorkerCapability::NeutralContextV1,
             WorkerCapability::ProgramCompatibilityV1,
         ]
         .into_iter()
@@ -11302,6 +11312,7 @@ fn probe_worker_capability(
                 workspace_view: has("worker_workspace_view_v1"),
                 workspace_view_create: has("worker_workspace_view_create_v1"),
                 execution_status: has("worker_execution_status_v1"),
+                neutral_context: has("worker_neutral_context_v1"),
                 program_compatibility: has("worker_program_compatibility_v1"),
             })
         }

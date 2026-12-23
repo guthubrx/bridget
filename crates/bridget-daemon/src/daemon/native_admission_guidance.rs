@@ -354,6 +354,21 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "Le dépôt utilise une forme que la préparation n’a pas confirmée : filtre, inclusion, clone partiel ou worktreeConfig selon le détail reçu. Transmettre ce détail et le SHA au mainteneur Bridget. Ne pas réécrire la configuration Git, recopier le projet ou changer de stratégie sans vérifier les travaux conservés.",
             Some("workspace"),
         ),
+        "neutral_context_options_invalid" => (
+            "Pour context=neutral, donner posture=discovery et retirer workspace, brief, child_requests=forward, fallback et service_tier.",
+            "Un lecteur neutre reçoit seulement le texte de la mission. Il n’a aucun outil, aucun fichier et aucune consigne. Mettre dans task tout ce qu’il doit lire. Si la mission exige des fichiers, omettre context : le lecteur n’est alors plus neutre.",
+            Some("context"),
+        ),
+        "neutral_context_requires_claude" => (
+            "Pour context=neutral, choisir engine=claude ou omettre engine.",
+            "Bridget ne garantit l’absence de consignes et de mémoire que pour Claude. Aucun autre moteur n’est substitué : le résultat passerait à tort pour neutre.",
+            Some("engine"),
+        ),
+        "neutral_context_unavailable_on_machine" => (
+            "Choisir une machine dont le worker est à jour, ou omettre machine_id.",
+            "Le worker de cette machine n’annonce pas encore le lancement neutre. Rien n’a été lancé. Si toutes les machines sont refusées, transmettre ce code au mainteneur Bridget. Ne pas retirer context en présentant le résultat comme neutre.",
+            Some("machine_id"),
+        ),
         "workspace_requires_development" => (
             "Faire confirmer la posture nécessaire à ce dossier de travail.",
             "La stratégie demandée ne correspond pas à la posture effective admise. Une revue en lecture conserve discovery ; un développement exige l’autorisation déjà accordée au parent. Ne pas augmenter les droits d’un enfant pour contourner le refus. Vérifier les paramètres puis demander seulement la décision manquante si nécessaire.",

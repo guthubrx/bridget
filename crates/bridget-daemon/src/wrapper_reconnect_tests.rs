@@ -1630,6 +1630,7 @@ fn transport_claude_managed_publie_le_type_fourni_au_wrapper() {
         "test-instance",
         &root.join("bridget.sock"),
         None,
+        None,
     )
     .unwrap();
     assert!(transport.drain_events().into_iter().any(|event| {

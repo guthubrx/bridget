@@ -16750,6 +16750,7 @@ fn handle_worker_message(
                             | WorkerCapability::ProviderAccountsV1
                             | WorkerCapability::WorkspaceViewV1
                             | WorkerCapability::ExecutionStatusV1
+                            | WorkerCapability::NeutralContextV1
                             | WorkerCapability::ProgramCompatibilityV1
                     ) || (crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED
                         && matches!(capability, WorkerCapability::WorkspaceViewCreateV1))

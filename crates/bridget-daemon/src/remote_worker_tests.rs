@@ -4105,6 +4105,7 @@ fn c19_control_request(runtime: &WorkerRuntime, prepared: &PreparedRuntime) -> W
         command,
         request: WorkerRequestOperation::StartDetailed {
             start: WorkerStart {
+                neutral_context: false,
                 prepared_token: prepared.prepared.token.clone(),
                 child_id: "view-child".into(),
                 mission_id: "view-mission".into(),
@@ -4476,6 +4477,25 @@ fn spec221_continuable_worker_status_is_negotiated_and_never_starts_a_command() 
         ..MasterWorkerFeatures::default()
     };
     assert!(modern.admits(&[WorkerCapability::ExecutionStatusV1]));
+    assert!(!modern.admits(&[WorkerCapability::NeutralContextV1]));
+    let neutral = MasterWorkerFeatures {
+        neutral_context: true,
+        ..MasterWorkerFeatures::default()
+    };
+    assert!(neutral.admits(&[WorkerCapability::NeutralContextV1]));
+    // Sans demande neutre, les octets envoyés aux anciens workers sont inchangés.
+    let mut start = start198(0);
+    assert!(
+        serde_json::to_value(&start)
+            .unwrap()
+            .get("neutral_context")
+            .is_none()
+    );
+    start.neutral_context = true;
+    assert_eq!(
+        serde_json::to_value(&start).unwrap()["neutral_context"],
+        true
+    );
     {
         use std::io::Write;
         use std::os::unix::process::CommandExt;
@@ -8611,6 +8631,7 @@ fn worker162_runtime_rejeu_reserved_reste_unknown_sans_bootstrap() {
     let mut placement = placement();
     placement.definition_digest = definition.digest.clone();
     let mut start = WorkerStart {
+        neutral_context: false,
         prepared_token: "token-perdu".into(),
         child_id: "child162".into(),
         mission_id: "mission162".into(),
@@ -8709,6 +8730,7 @@ fn worker162_reprise_frontieres_durables_ne_reemet_ni_bootstrap_ni_release() {
         let mut placement = placement();
         placement.definition_digest = definition.digest.clone();
         let start = WorkerStart {
+            neutral_context: false,
             prepared_token: "token-avant-crash".into(),
             child_id: "child162".into(),
             mission_id: "mission162".into(),
@@ -9880,6 +9902,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     quota_command.instance_id = "instance-quota198".into();
     quota_command.generation = 1;
     let quota_start = WorkerStart {
+        neutral_context: false,
         prepared_token: root_prepared.token.clone(),
         child_id: "child-quota198".into(),
         mission_id: "mission-quota198".into(),
@@ -10264,6 +10287,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     launched.instance_id = "new-instance-198".into();
     launched.generation = 2;
     let start = WorkerStart {
+        neutral_context: false,
         prepared_token: fresh.token.clone(),
         child_id: "child-198".into(),
         mission_id: "mission-198".into(),
@@ -10406,6 +10430,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     refused_command.instance_id = "i".repeat(201);
     refused_command.generation = 1;
     let start = WorkerStart {
+        neutral_context: false,
         prepared_token: ready.token,
         child_id: "child162".into(),
         mission_id: "mission162".into(),
@@ -11375,6 +11400,7 @@ fn spec185_capabilities_remain_independent_and_reject_unoffered_origin_proof() {
 
 fn start198(deadline_at: i64) -> WorkerStart {
     WorkerStart {
+        neutral_context: false,
         prepared_token: "token-198".into(),
         child_id: "child-198".into(),
         mission_id: "mission-198".into(),

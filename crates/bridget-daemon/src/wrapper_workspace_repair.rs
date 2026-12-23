@@ -225,6 +225,7 @@ pub(super) fn apply(
             instance,
             socket,
             Some((&prepared.child_policy, &capability.thread_id)),
+            None,
         ) {
             Ok(new) => new,
             Err(error) => {

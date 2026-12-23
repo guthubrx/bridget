@@ -3208,7 +3208,7 @@ const AUTO_DELEGATE_USAGE: &str = "usage: bridget auto-delegate \\
   [--engine ENGINE] [--connection-id ID] [--agent-type TYPE] [--model MODEL] [--effort EFFORT] \\
   [--workload general|compilation] [--expected-base-commit SHA] \\
   [--posture discovery|development] [--reply-timeout SECONDES] \\
-  [--workspace JSON] [--keep-alive-secs SECONDES] [--child-requests deny|forward] \\
+  [--workspace JSON] [--keep-alive-secs SECONDES] [--context neutral] [--child-requests deny|forward] \\
   [--brief JSON] [--urgent true|false] [--deliverable TEXTE]\n\
 `--workspace` et `--brief` reçoivent les mêmes objets JSON fermés que l'outil \\
 MCP bridget_auto_delegate. Rejouer une même request_id avec le même payload \\
@@ -3288,6 +3288,10 @@ fn parse_auto_delegate_args(args: &[String]) -> Result<serde_json::Value, String
                     .map_err(|_| "--reply-timeout attend un entier non négatif".to_string())?;
                 ("reply_timeout", serde_json::Value::from(value))
             }
+            "--context" => (
+                "context",
+                serde_json::Value::String(option_value(args, &mut index, option)?),
+            ),
             "--keep-alive-secs" => {
                 let value = option_value(args, &mut index, option)?
                     .parse::<u64>()
@@ -3446,7 +3450,7 @@ const DELEGATE_USAGE: &str = "usage: bridget delegate MISSION [--request-id ID] 
   [--machine-id ID] [--project-id ID] [--engine MOTEUR] [--connection-id CONNEXION] \\
   [--agent-type TYPE] [--model MODEL] [--effort EFFORT] [--workload general|compilation] \\
   [--posture discovery|development] [--reply-timeout SECONDES] \\
-  [--workspace JSON] [--keep-alive-secs SECONDES] [--child-requests deny|forward] \\
+  [--workspace JSON] [--keep-alive-secs SECONDES] [--context neutral] [--child-requests deny|forward] \\
   [--brief JSON] [--urgent] [--deliverable TEXTE] [--json] | \\
 bridget delegate --catalogue [--machine ID] [--observed | --refresh-models] [--json]\n\
 La mission est le seul argument métier obligatoire. Le parent est l'agent Bridget \
@@ -3526,8 +3530,8 @@ fn parse_delegate_args(
             }
             "--machine-id" | "--project-id" | "--engine" | "--connection-id" | "--agent-type"
             | "--model" | "--effort" | "--workload" | "--posture" | "--reply-timeout"
-            | "--workspace" | "--keep-alive-secs" | "--child-requests" | "--brief"
-            | "--deliverable" => {
+            | "--workspace" | "--context" | "--keep-alive-secs" | "--child-requests"
+            | "--brief" | "--deliverable" => {
                 let value = option_value(args, &mut index, option)?;
                 forwarded.push(option.to_string());
                 forwarded.push(value);

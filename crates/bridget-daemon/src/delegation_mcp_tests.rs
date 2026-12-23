@@ -48,7 +48,7 @@ fn spec297_published_auto_fields_reach_transport() {
         "request_id":"same297", "task":"lecture", "cwd":"/source",
         "quota_fallback_authorized":false, "resume_on_limit":true, "machine_id":"fixture", "project_id":"fixture",
         "engine":"codex", "connection_id":"fixture", "model":"fixture", "effort":"medium",
-        "workload":"general", "expected_base_commit":"a".repeat(40), "posture":"discovery",
+        "workload":"general", "expected_base_commit":"a".repeat(40), "posture":"discovery", "context":"neutral",
         "reply_timeout":600, "workspace":{"strategy":"shared"}, "child_requests":"deny",
         "keep_alive_secs":60, "brief":{"objective":"lecture", "summary":"contexte"},
         "urgent":false, "deliverable":"rapport",
@@ -1307,6 +1307,7 @@ fn native160_optin_sans_champ_octets_identiques() {
             "agent_type",
             "brief",
             "child_requests",
+            "context",
             "cwd",
             "effort",
             "fallback",
@@ -1976,4 +1977,44 @@ fn spec326_tier_s_requires_explicit_tier_reason_and_guides_tier_a_default() {
         }]
     }));
     assert!(bad_preverify_s.is_err());
+}
+
+#[test]
+fn neutral_context_is_documented_and_closed() {
+    let catalogue = tools(&json!({}));
+    let identity = ResolvedIdentity {
+        name: "owner".into(),
+        instance_id: "instance".into(),
+        delegated_origin: None,
+    };
+    let socket = Path::new("/missing/never-connected-neutral.sock");
+    for name in ["bridget_auto_delegate", "bridget_delegate"] {
+        let tool = catalogue.iter().find(|t| t["name"] == name).unwrap();
+        let context = &tool["inputSchema"]["properties"]["context"];
+        assert_eq!(context["enum"], json!(["neutral"]));
+        assert!(context["description"].as_str().unwrap().contains("Claude"));
+        let mut args = json!({"request_id":"neutre-1","task":"lecture","cwd":"/source",
+            "agent_type":"a","model":"m","posture":"discovery","context":"neutral"});
+        if name == "bridget_auto_delegate" {
+            args.as_object_mut().unwrap().remove("agent_type");
+        }
+        assert!(
+            matches!(
+                execute_with_proof(&identity, name, &args, socket, None),
+                Err(ClientError::Technical {
+                    code: "daemon_unreachable",
+                    ..
+                })
+            ),
+            "demande valide jusqu'au service"
+        );
+        // Une valeur inconnue ne devient jamais une mission ordinaire.
+        for invalid in [json!("vierge"), json!(null), json!(true)] {
+            args["context"] = invalid;
+            assert!(matches!(
+                execute_with_proof(&identity, name, &args, socket, None),
+                Err(ClientError::InvalidParams(message)) if message.contains("neutral")
+            ));
+        }
+    }
 }

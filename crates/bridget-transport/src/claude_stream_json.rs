@@ -104,6 +104,30 @@ pub struct ClaudeStreamJsonOptions {
     pub provider_observation: Option<ProviderObservation>,
     /// Nom d'agent sous lequel lire/écrire `claude_provider_session`.
     pub agent_name: Option<String>,
+    /// Lecteur neutre ; absent pour toute autre session.
+    pub neutral: Option<NeutralReader>,
+}
+
+/// Session dont le modèle ne reçoit que le corps des consignes de son
+/// demandeur : ni en-tête Bridget, ni message d'un autre agent.
+#[derive(Debug, Clone)]
+pub struct NeutralReader {
+    /// Dossier vide où lancer Claude.
+    pub cwd: PathBuf,
+    /// Première consigne admise ; son expéditeur devient le seul accepté.
+    pub mission_id: String,
+}
+
+/// Claude déclare à l'ouverture ce qu'il met à disposition du modèle.
+fn neutral_init_confirmed(value: &Value) -> bool {
+    let empty = |field: &str| value[field].as_array().is_some_and(Vec::is_empty);
+    empty("tools")
+        && empty("mcp_servers")
+        && empty("skills")
+        && empty("slash_commands")
+        && value["plugins"]
+            .as_array()
+            .is_none_or(|plugins| plugins.iter().all(is_builtin_claude_plugin))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,6 +261,9 @@ pub struct ClaudeStreamJsonTransport {
     shutdown_started: AtomicBool,
     busy: Arc<AtomicBool>,
     private_profile_instructions: Arc<Mutex<Option<String>>>,
+    neutral: Option<NeutralReader>,
+    /// Expéditeur de la mission neutre, connu à sa première consigne.
+    neutral_owner: Option<String>,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     queue_capacity: usize,
     writer: Writer,
@@ -355,6 +382,7 @@ impl ClaudeStreamJsonTransport {
             permission_observation.clone(),
             options.args.clone(),
             user_inputs.clone(),
+            options.neutral.is_some(),
         );
         let worker_handle = spawn_worker(
             queue.clone(),
@@ -364,6 +392,7 @@ impl ClaudeStreamJsonTransport {
             alive.clone(),
             busy.clone(),
             private_profile_instructions.clone(),
+            options.neutral.is_some(),
             Duration::from_secs(options.notify_timeout_secs),
             background_policy,
         );
@@ -392,6 +421,8 @@ impl ClaudeStreamJsonTransport {
             shutdown_started: AtomicBool::new(false),
             busy,
             private_profile_instructions,
+            neutral_owner: None,
+            neutral: options.neutral.clone(),
             queue,
             queue_capacity: options.queue_capacity,
             writer,
@@ -461,6 +492,19 @@ impl Transport for ClaudeStreamJsonTransport {
         if !self.alive.load(Ordering::SeqCst) {
             return Err(TransportError::AgentDead);
         }
+        if let Some(reader) = &self.neutral {
+            let accepted = match &self.neutral_owner {
+                Some(owner) => message.from == *owner,
+                None => message.id == reader.mission_id,
+            };
+            if !accepted {
+                return Err(TransportError::DeliveryFailed(
+                    "neutral_context_foreign_message : ce lecteur neutre ne reçoit que les consignes de son demandeur. Le message n'a pas été remis."
+                        .into(),
+                ));
+            }
+            self.neutral_owner = Some(message.from.clone());
+        }
         let (lock, wake) = &*self.queue;
         let mut queue = lock.lock().recover_poison();
         let steer_or_queue = message.intent == Some(MessageIntent::SteerCurrent)
@@ -479,7 +523,7 @@ impl Transport for ClaudeStreamJsonTransport {
                     .as_ref()
                     .is_some_and(|active| active.prompt_echoed && !active.terminal_sent);
             if steerable {
-                let prompt = crate::acp::prompt_for(message);
+                let prompt = claude_prompt(message, self.neutral.is_some());
                 if let Err(error) = write_user_text(&self.writer, &prompt) {
                     drop(queue);
                     self.push_internal(ManagedEventKind::DeliveryRejected {
@@ -1142,6 +1186,20 @@ fn spawn_claude_child(
             Stdio::null()
         })
         .process_group(0);
+    if let Some(reader) = &options.neutral {
+        // Ni dossier du projet, ni machine, ni état Git, ni mémoire dans la
+        // requête émise. Claude y ajoute encore l'adresse de son compte.
+        command.current_dir(&reader.cwd).env("PWD", &reader.cwd);
+        for name in [
+            "CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO",
+            "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+            "CLAUDE_CODE_DISABLE_ORG_MEMORY",
+        ] {
+            command.env(name, "1");
+        }
+    }
     let mut child = command
         .spawn()
         .map_err(|error| TransportError::Io(format!("impossible de lancer Claude: {error}")))?;
@@ -1269,6 +1327,7 @@ fn spawn_claude_command(
             provider_observation: None,
             session_store_root: None,
             agent_name: None,
+            neutral: None,
         },
         environment,
         inherit_stderr,
@@ -1292,6 +1351,7 @@ fn spawn_worker(
     alive: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
     private_profile_instructions: Arc<Mutex<Option<String>>>,
+    neutral: bool,
     notify_timeout: Duration,
     background_policy: BackgroundWaitPolicy,
 ) -> thread::JoinHandle<()> {
@@ -1357,7 +1417,7 @@ fn spawn_worker(
                 }),
             );
             let instructions = private_profile_instructions.lock().recover_poison().clone();
-            let terminal = match write_input(&writer, &message, instructions.as_deref()) {
+            let terminal = match write_input(&writer, &message, instructions.as_deref(), neutral) {
                 Ok(()) => {
                     push_internal(
                         &events,
@@ -1657,12 +1717,25 @@ fn write_input(
     writer: &Writer,
     message: &BridgetMessage,
     instructions: Option<&str>,
+    neutral: bool,
 ) -> Result<(), TransportError> {
+    if neutral {
+        return write_user_text(writer, &claude_prompt(message, true));
+    }
     // Même contrat géré qu'ACP : une réponse finale, uniquement si demandée.
     write_user_text(
         writer,
-        &private_prompt(instructions, &crate::acp::prompt_for(message)),
+        &private_prompt(instructions, &claude_prompt(message, false)),
     )
+}
+
+/// L'en-tête Bridget nomme l'expéditeur : un lecteur neutre reçoit le corps seul.
+fn claude_prompt(message: &BridgetMessage, neutral: bool) -> String {
+    if neutral {
+        message.body.clone()
+    } else {
+        crate::acp::prompt_for(message)
+    }
 }
 
 /// Texte d'un écho `isReplay` (contenu chaîne ou blocs `text`).
@@ -1995,6 +2068,7 @@ fn spawn_reader(
     permission_observation: Arc<Mutex<Option<(String, Value, u64, Option<String>)>>>,
     launch_args: Vec<String>,
     user_inputs: Arc<Mutex<Vec<(ChildProviderRequest, bool)>>>,
+    neutral: bool,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let (stdout, prefetch) = if let Some(bootstrap) = resume_bootstrap {
@@ -2010,6 +2084,8 @@ fn spawn_reader(
         let mut pending_writes = std::collections::HashMap::new();
         let observation_cwd = std::env::current_dir().ok();
         let mut permission_requests = std::collections::HashSet::new();
+        let mut neutral_pending = neutral;
+        let mut closing = "stdout Claude fermé";
         for line in lines {
             let Ok(line) = line else { break };
             let raw = line.as_bytes().to_vec();
@@ -2026,6 +2102,29 @@ fn spawn_reader(
                     continue;
                 }
             };
+            if neutral {
+                let opening = value["type"] == "system" && value["subtype"] == "init";
+                if opening && neutral_init_confirmed(&value) {
+                    neutral_pending = false;
+                } else if opening
+                    || (neutral_pending
+                        // Une erreur de Claude avant l'ouverture garde sa cause.
+                        && (value["type"] == "assistant"
+                            || (value["type"] == "result" && value["is_error"] != true)))
+                {
+                    // Un résultat rendu avec un contexte non prévu passerait pour
+                    // neutre : la session s'arrête, la mission échoue.
+                    closing = "neutral_context_not_confirmed : Claude n'a pas annoncé une session vide d'outils, de serveurs et de compétences.";
+                    push_source(
+                        &events,
+                        raw,
+                        ManagedEventKind::Error {
+                            detail: closing.to_string(),
+                        },
+                    );
+                    break;
+                }
+            }
             let first_frame_message = {
                 let mut state = queue.0.lock().recover_poison();
                 state.active.as_mut().and_then(|active| {
@@ -2646,7 +2745,7 @@ fn spawn_reader(
                 );
             }
             let _ = active.completion.send(ManagedTerminal::Failed {
-                detail: "stdout Claude fermé".to_string(),
+                detail: closing.to_string(),
             });
         }
         queue.1.notify_all();

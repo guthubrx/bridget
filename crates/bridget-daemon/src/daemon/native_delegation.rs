@@ -30,8 +30,8 @@ use bridget_transport::poison::RecoverPoison;
 use bridget_transport::protocol::{
     AutoDelegateV1, AutoDelegateV2, LineageDecisionContinuityV4, LineageDecisionCreditsV4,
     LineageDecisionFactsV4, LineageDecisionQuotaV4, LineageDecisionResourcesV4,
-    LineageDecisionScoreTermsV4, NativeDelegationRequest, SpawnOwnership, SpawnPosture,
-    WorkspaceRequest,
+    LineageDecisionScoreTermsV4, MissionContext, NativeDelegationRequest, SpawnOwnership,
+    SpawnPosture, WorkspaceRequest,
 };
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -235,6 +235,41 @@ pub(super) fn gemini_class_s_confirmation_required(
 
 /// T011 : les axes de la requête ne se substituent jamais les uns aux autres.
 /// La sélection pure A applique les valeurs fixes, sans découverte.
+fn requests_neutral_context(request: &NativeDelegationRequest) -> bool {
+    matches!(
+        request,
+        NativeDelegationRequest::Delegate {
+            context: Some(MissionContext::Neutral),
+            ..
+        }
+    )
+}
+
+/// Un lecteur neutre n'a ni outil, ni dossier, ni retour vers le parent. Toute
+/// option contraire est refusée au lieu d'être ignorée.
+fn neutral_context_admissible(
+    protocol: Option<&str>,
+    posture: Option<SpawnPosture>,
+    workspace: Option<&WorkspaceRequest>,
+    child_requests: Option<&str>,
+    has_fallback: bool,
+    has_brief: bool,
+) -> Result<(), String> {
+    if posture != Some(SpawnPosture::Discovery)
+        || !matches!(workspace, None | Some(WorkspaceRequest::Shared {}))
+        || child_requests == Some("forward")
+        || has_fallback
+        // Le rendu d'un brief ajoute l'enveloppe Bridget à la consigne.
+        || has_brief
+    {
+        return Err("neutral_context_options_invalid".into());
+    }
+    if protocol != Some("claude_stream_json") {
+        return Err("neutral_context_requires_claude".into());
+    }
+    Ok(())
+}
+
 fn routing_admission_plan(
     registry: &AgentRegistry,
     coordinator_machine_id: &str,
@@ -249,13 +284,17 @@ fn routing_admission_plan(
         pin.validate()
             .map_err(|_| "auto_admission_invalid:pin_invalid".to_string())?;
     }
+    if request.context.is_some() && request.service_tier.is_some() {
+        return Err("neutral_context_options_invalid".into());
+    }
     let filters = RoutingCandidateFilters {
         service_tier: request.service_tier.clone(),
         engine: request
             .pin
             .as_ref()
             .and_then(|p| p.engine.clone())
-            .or_else(|| request.engine.clone()),
+            .or_else(|| request.engine.clone())
+            .or_else(|| request.context.map(|_| "claude".to_string())),
         model: request
             .pin
             .as_ref()
@@ -4721,6 +4760,7 @@ fn routing_delegate(
         task: request.task.clone(),
         cwd: request.cwd.clone(),
         posture: request.posture,
+        context: request.context,
         reply_timeout: request.reply_timeout,
         workspace,
         keep_alive_secs: request.keep_alive_secs,
@@ -6274,6 +6314,7 @@ fn delegate_from_auto(
         task: request.task.clone(),
         cwd: request.cwd.clone(),
         posture: request.posture,
+        context: None,
         reply_timeout: request.reply_timeout,
         workspace: request.workspace.clone(),
         keep_alive_secs: request.keep_alive_secs,
@@ -6406,6 +6447,9 @@ fn auto_terminal_refusal_code(code: &str) -> Option<&str> {
             | "task_limit"
             | "workspace_path_unsafe"
             | "workspace_requires_development"
+            | "neutral_context_options_invalid"
+            | "neutral_context_requires_claude"
+            | "neutral_context_unavailable_on_machine"
     ) {
         return Some(canonical);
     }
@@ -9457,6 +9501,16 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         "result_bytes":body.map(str::len),
         "detail":(workspace_report_ready(task) && matches!(task.state.as_str(),"result_available"|"failed")).then(|| json!({"tool":"bridget_task_status","task_id":task.task_id})),
         "mailbox":mailbox});
+    if requests_neutral_context(&task.request) {
+        // Le lancement échoue plutôt que d'ajouter du contexte : ce fait décrit la
+        // consigne figée, la déclaration du modèle ne prouverait rien.
+        view["context"] = json!({"mode":"neutral","tools":"none",
+            "instructions":"not_provided","memory":"not_provided",
+            "project_directory":"not_provided","requester":"not_provided",
+            "messages_from_other_agents":"refused",
+            // Ajoutée par Claude Code lui-même, sans réglage pour la retirer.
+            "account_email":"added_by_claude"});
+    }
     if let Some(warned_at) = task.pre_timeout_warned_at {
         view["pre_timeout_warned_at"] = json!(warned_at);
     }
@@ -13020,6 +13074,16 @@ fn delegate_remote_with_routing(
             worker_id: provision.worker_id.clone(),
             provisioning_revision: provision.provisioning_revision,
         };
+        // Un worker antérieur ignorerait la demande : refuser avant tout effet.
+        if requests_neutral_context(request)
+            && !st.remote_workers.get(machine).is_some_and(|session| {
+                session
+                    .capabilities
+                    .contains(&WorkerCapability::NeutralContextV1)
+            })
+        {
+            return Err("neutral_context_unavailable_on_machine".into());
+        }
         if let Some((_, _, observation)) = &routing
             && st
                 .remote_workers
@@ -14185,6 +14249,7 @@ fn start_remote_task_with(
             child_id: task.child.clone(),
             mission_id: task.mission.clone(),
             forward_child_requests: task.child_requests.as_deref() == Some("forward"),
+            neutral_context: requests_neutral_context(&task.request),
             placement: prepared.placement.clone(),
             definition: prepared.definition.clone(),
             child_policy: prepared.child_policy.clone(),
@@ -15329,6 +15394,7 @@ fn admit_delegate(
         task,
         cwd,
         posture,
+        context,
         reply_timeout,
         child_requests,
         workspace,
@@ -15403,6 +15469,19 @@ fn admit_delegate(
         .is_some_and(|mode| !matches!(mode, "deny" | "forward"))
     {
         return Err("invalid_request".into());
+    }
+    if *context == Some(MissionContext::Neutral) {
+        neutral_context_admissible(
+            st.registry
+                .get(agent_type)
+                .ok()
+                .map(|definition| definition.protocol.as_str()),
+            *posture,
+            workspace.as_ref(),
+            child_requests.as_deref(),
+            !fallback.is_empty(),
+            brief.is_some(),
+        )?;
     }
     let round_body = brief
         .as_ref()
@@ -16549,6 +16628,9 @@ fn handle_locked_with_remote_proof(
             if !can_own_task(st, &saved, &owner, &instance)? {
                 return Err("task_unavailable".into());
             }
+            if brief.is_some() && requests_neutral_context(&saved.request) {
+                return Err("neutral_context_options_invalid".into());
+            }
             let canonical = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
             let digest = format!("{:x}", sha2::Sha256::digest(&canonical));
             if let Some(record) = saved
@@ -16850,6 +16932,12 @@ pub(super) fn native_child_env(task: &Task, prepared: &mut PreparedSpawn) -> Res
             crate::wrapper::NATIVE_CHILD_REQUESTS_ENV.into(),
             "forward".into(),
         );
+    }
+    prepared.env.remove(crate::wrapper::NEUTRAL_CONTEXT_ENV);
+    if requests_neutral_context(&task.request) {
+        prepared
+            .env
+            .insert(crate::wrapper::NEUTRAL_CONTEXT_ENV.into(), "1".into());
     }
     if let Some(snapshot) = &task.permission_snapshot {
         prepared.env.insert(
@@ -22572,6 +22660,8 @@ fn maybe_send_pre_timeout_warning(
     if task.state != "working"
         || task.pre_timeout_warned_at.is_some()
         || task.child_instance.is_none()
+        // L'avertissement nomme Bridget, la mission et Git.
+        || requests_neutral_context(&task.request)
     {
         return Ok(false);
     }
@@ -25302,6 +25392,7 @@ mod spec326_lot1_tests {
     #[test]
     fn spec326_lot1_resume_on_limit_defaults_to_false_and_respects_explicit_true() {
         let mut req = AutoDelegateV2 {
+            context: None,
             request_id: "r-326-1".into(),
             quota_fallback_authorized: None,
             resume_on_limit: None,
@@ -25445,6 +25536,7 @@ mod spec326_lot1_tests {
         let resolved = settings.resolve_for_project(None);
 
         let mut req = AutoDelegateV2 {
+            context: None,
             request_id: "r-326-pol".into(),
             quota_fallback_authorized: None,
             resume_on_limit: None,
@@ -25533,6 +25625,7 @@ mod spec326_lot1_tests {
     #[test]
     fn lot504_soft_pin_explicit_model_never_switches_provider_under_propose() {
         let mut req = AutoDelegateV2 {
+            context: None,
             request_id: "r-504-v3".into(),
             quota_fallback_authorized: None,
             resume_on_limit: None,
@@ -25832,6 +25925,7 @@ mod spec326_lot1_tests {
         // siege de concile en posture `discovery` + `commit_view`, `tier=A`, avec `pin` souple
         // (`strict=false`) sur `engine=codex`, `model=gpt-6.2-astra`, `machine_id=monordinateur`.
         let mut council_req = AutoDelegateV2 {
+            context: None,
             request_id: "concile-cerveau-20261209-r1-astra".into(),
             quota_fallback_authorized: None,
             resume_on_limit: None,

@@ -13293,7 +13293,7 @@ fn newer_running_local_mission_does_not_stop_the_restart() {
     rusqlite::Connection::open(&config.db_path)
         .unwrap()
         .execute(
-            "UPDATE native_delegations SET payload=json_set(payload,'$.request.context','neutral') WHERE task_id=?1",
+            "UPDATE native_delegations SET payload=json_set(payload,'$.request.champ_futur','valeur') WHERE task_id=?1",
             [&task.task_id],
         )
         .unwrap();
@@ -15832,6 +15832,7 @@ pub(super) fn fixture(
 }
 pub(super) fn request(key: &str) -> NativeDelegationRequest {
     NativeDelegationRequest::Delegate {
+        context: None,
         machine_id: None,
         project_id: None,
         fallback: Vec::new(),
@@ -16818,6 +16819,55 @@ fn spec174_remote_tick_bounds_silent_worker_and_rotates_tasks() {
     );
     drop(shared);
     cleanup(&config);
+}
+
+#[test]
+fn neutral_context_refuses_every_option_that_would_add_context() {
+    let discovery = Some(SpawnPosture::Discovery);
+    let claude = Some("claude_stream_json");
+    let shared = WorkspaceRequest::Shared {};
+    let check = neutral_context_admissible;
+    assert_eq!(check(claude, discovery, None, None, false, false), Ok(()));
+    assert_eq!(
+        check(claude, discovery, Some(&shared), Some("deny"), false, false),
+        Ok(())
+    );
+    let options = Err("neutral_context_options_invalid".to_string());
+    assert_eq!(check(claude, None, None, None, false, false), options);
+    assert_eq!(
+        check(
+            claude,
+            Some(SpawnPosture::Development),
+            None,
+            None,
+            false,
+            false
+        ),
+        options
+    );
+    assert_eq!(
+        check(
+            claude,
+            discovery,
+            Some(&WorkspaceRequest::CommitView {}),
+            None,
+            false,
+            false
+        ),
+        options
+    );
+    assert_eq!(
+        check(claude, discovery, None, Some("forward"), false, false),
+        options
+    );
+    assert_eq!(check(claude, discovery, None, None, true, false), options);
+    assert_eq!(check(claude, discovery, None, None, false, true), options);
+    for other in [None, Some("codex_app_server"), Some("acp")] {
+        assert_eq!(
+            check(other, discovery, None, None, false, false),
+            Err("neutral_context_requires_claude".into())
+        );
+    }
 }
 
 #[test]
@@ -20759,6 +20809,7 @@ fn native148_glm_catalogue_uses_native_registry_and_discovery_permissions() {
         "permission_attestation_unavailable"
     );
     let job = NativeDelegationRequest::Delegate {
+        context: None,
         machine_id: None,
         project_id: None,
         fallback: Vec::new(),

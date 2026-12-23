@@ -136,6 +136,7 @@ fn spec104_ancien_contrat_ledger_inchange() {
 fn native150_delai_requete_sans_champ_garde_les_octets_149() {
     // Sans `reply_timeout`, la requête sérialise exactement comme en 149.
     let request = NativeDelegationRequest::Delegate {
+        context: None,
         machine_id: None,
         project_id: None,
         request_id: "k".to_string(),

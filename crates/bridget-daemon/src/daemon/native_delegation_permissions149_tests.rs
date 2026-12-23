@@ -215,6 +215,7 @@ pub(super) fn delegate_request(
     posture: Option<SpawnPosture>,
 ) -> NativeDelegationRequest {
     NativeDelegationRequest::Delegate {
+        context: None,
         machine_id: None,
         project_id: None,
         quota_fallback_authorized: None,

@@ -35,6 +35,7 @@ fn definition() -> bridget_transport::protocol::ResolvedAgentDefinition {
 
 fn delegate_request(request_id: &str, instruction: &str) -> NativeDelegationRequest {
     NativeDelegationRequest::Delegate {
+        context: None,
         machine_id: None,
         project_id: None,
         quota_fallback_authorized: None,

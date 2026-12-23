@@ -474,6 +474,7 @@ impl Drop for Fixture {
 }
 fn delegate(root: &Path, key: &str, task: &str) -> NativeDelegationRequest {
     NativeDelegationRequest::Delegate {
+        context: None,
         machine_id: None,
         project_id: None,
         quota_fallback_authorized: None,

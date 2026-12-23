@@ -13360,6 +13360,7 @@ mod tests {
 
     fn sample_auto(task: &str) -> AutoDelegateV2 {
         AutoDelegateV2 {
+            context: None,
             request_id: String::new(),
             machine_id: None,
             project_id: None,
@@ -18888,6 +18889,7 @@ mod tests {
                     100,
                 );
                 task.request = bridget_transport::protocol::NativeDelegationRequest::Delegate {
+                    context: None,
                     request_id: req_id.into(),
                     agent_type: "antigravity-mac".into(),
                     model: "gemini-4-neon-high".into(),

@@ -660,6 +660,7 @@ fn spec198_local_capacity_keeps_master_cause_and_sends_nothing() {
             policy["oversized_fixture"] = json!("x".repeat(MAX_WORKER_FRAME_BYTES));
         }
         let start = WorkerStart {
+            neutral_context: false,
             prepared_token: "token198".into(),
             child_id: task.child.clone(),
             mission_id: task.mission.clone(),

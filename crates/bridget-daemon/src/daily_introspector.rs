@@ -1014,6 +1014,7 @@ mod tests {
         for i in 1..=3 {
             let req = NativeDelegationRequest::AutoDelegateV2(
                 bridget_transport::protocol::AutoDelegateV2 {
+                    context: None,
                     request_id: format!("r-{i}"),
                     quota_fallback_authorized: None,
                     resume_on_limit: None,

@@ -2274,6 +2274,7 @@ fn TEMOIN_codex_turn_start_attribue_le_sender_reel_jusqu_a_Attach() {
 fn TEMOIN_claude_turn_start_attribue_le_sender_reel_jusqu_a_Attach() {
     let root = sender_attribution_root("claude");
     let options = ClaudeStreamJsonOptions {
+            neutral: None,
             command: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
