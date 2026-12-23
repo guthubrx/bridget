@@ -184,7 +184,11 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 .ovQuotaWindow.quotaStale{--quota-bar:var(--muted)}
 .ovQuotaWindow.quotaWarn .ovQuotaBadge,#overview .ovQuotaWindow .quotaAlert{color:var(--warn);font-weight:620}
 .ovQuotaWindow.quotaStop .ovQuotaUsage{color:var(--err)}
-.ovQuotaTrack{position:relative;background:var(--border);height:7px;margin:5px 1px;border-radius:6px}
+.ovPace summary{display:block;cursor:pointer;list-style:none;padding:4px 0}
+.ovPace summary::-webkit-details-marker{display:none}
+.ovPace .ovQuiet{white-space:pre-line}
+.ovPace summary .ovQuotaTrack{margin-block:2px}
+.ovQuotaTrack{display:block;position:relative;background:var(--border);height:7px;margin:5px 1px;border-radius:6px}
 .ovQuotaFill{position:absolute;inset-block:0;left:0;background:var(--quota-bar);border-radius:6px}
 .ovQuotaMark{position:absolute;inset-block:-4px;width:2px;transform:translateX(-1px);background:var(--text);outline:1px solid var(--panel);border-radius:1px}
 .ovQuotaName{overflow-wrap:anywhere;user-select:text}

@@ -160,6 +160,7 @@ try{
     assert.equal(new URL(page.url()).pathname,'/bureau/')
     if(output)await evidence(page,output,'gestion-connexion')
     await page.click('#modal [type=submit]')
+    await page.getByText(/Bridget ne peut pas accéder au trousseau de berges/).waitFor()
     await page.getByText('TEST',{exact:true}).waitFor()
     assert.equal(await page.locator('#modal [data-act=providerPage]').count(),1)
     const refreshed=page.waitForResponse(res=>{

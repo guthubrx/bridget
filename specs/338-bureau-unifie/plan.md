@@ -78,3 +78,5 @@ Réutiliser les composants de gestion de la révision qualifiée et les assemble
 ### Calendrier du compte
 
 Associer chaque échéance à sa jauge. Comparer la part consommée au temps écoulé au dernier relevé. Si le rythme récent est nul, indiquer explicitement quand la prévision repose sur la moyenne du cycle. Marquer une date ancienne à confirmer et conserver les heures de mesure dans un détail accessible au toucher. Distinguer une réserve explicitement vide de la valeur par défaut du classement.
+
+Utiliser un détail natif sur la jauge et conserver les alertes visibles quand il est fermé. En cas de refus du trousseau, indiquer la machine concernée sans recueillir de secret.

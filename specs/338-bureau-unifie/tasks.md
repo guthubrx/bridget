@@ -67,3 +67,5 @@ L'intégration, les installations et leurs preuves de fonctionnement suivent les
 - [x] T029 (FR16) Vérifier le cycle expiré à côté du cycle courant, deux échéances de recharge, le zéro confirmé et le détail des relevés. Contrôler les deux thèmes et la visibilité des deux repères sur 390 pixels.
 
 - [x] T030 (FR17) Contrôler 29 % consommés en cinq heures et 52 % sur la semaine, avec une pause récente. Simuler une coupure pendant la lecture de la réponse et vérifier le message et le retour du bouton.
+
+- [x] T031 (FR18) Vérifier un cycle normal et un épuisement anticipé, le dépliage sur mobile et le refus simulé du trousseau distant.

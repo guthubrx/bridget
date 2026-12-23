@@ -55,6 +55,7 @@ export async function measures(owner,relay,p,ids){
   const status={known_machines:[machine_id],connections:[{engine,machine_id,connection_id:'base',auth_state:'authenticated',account_email:'autre@example.test'}]}
   const arb={machines:[machine_id],policies:{},subscription_profiles:{['codex:'+account_email]:{plan_label:'Plus',renewal_at:renewalAt}},
     plan_presets:{codex:[{label:'Plus',monthly_price:20,currency:'$'}]}}
+  let locked=true
   relay.accountRequest=async(path,body)=>{
     if(path==='usage')return usage
     if(path==='usage/refresh')return usage
@@ -74,6 +75,7 @@ export async function measures(owner,relay,p,ids){
       assert.equal(body.logout_first,false)
       return {session_id:'test'}
     }
+    if(path.startsWith('login/poll?')&&locked){locked=false;return {running:true,keychain_locked:true}}
     if(path.startsWith('login/poll?'))return {running:true,auth_url:'https://auth.openai.com/device',device_code:'TEST'}
     if(path==='login/cancel')return {}
     throw Error('Appel inattendu')
@@ -319,9 +321,13 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   await atelier.locator('.ovReadings summary').click()
   assert.match(await atelier.innerText(),/5 h · cycle terminé le/)
   await atelier.locator('.ovReadings summary').click()
-  assert.match(await studio.innerText(),/41 points de marge/)
-  assert.match(await studio.innerText(),/Consommation trop rapide de 23 points/)
-  assert.match(await studio.innerText(),/Épuisement estimé.+moyenne du cycle/)
+  assert.doesNotMatch(await studio.innerText(),/points de marge|trop rapide de|moyenne du cycle/)
+  assert.match(await studio.innerText(),/Épuisement prévu \p{L}+ à \d\d:\d\d · .+ trop tôt/u)
+  const detail=windows.last().locator('.ovPace summary')
+  assert.match(await detail.getAttribute('data-tip'),/23 points/)
+  await detail.click()
+  assert.match(await studio.innerText(),/moyenne du cycle/)
+  await detail.click()
   assert.equal(await studio.locator('.ovAccountStations li').count(),6)
   assert.equal(await studio.locator('.ovAccountOnline').count(),2)
   await studio.locator('.ovAccountChange summary').click()
@@ -415,6 +421,9 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
     return rect.left>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth
   })))
   await save('unifie-09-parc-mobile')
+  await studio.locator('.ovPace summary').first().click()
+  assert.match(await studio.innerText(),/41 points de marge/)
+  await studio.locator('.ovPace summary').first().click()
   await page.setViewportSize({width:1420,height:900})
   await act('theme')
   await act('returnToWork')

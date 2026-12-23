@@ -138,7 +138,7 @@ async function startLogin(title,q){
     const key=JSON.stringify(r)
     if(last!==key){
       last=key
-      body.innerHTML=r.locked?note('Déverrouillez le trousseau sur '+labelOfMachine(q.machine)+'.'):
+      body.innerHTML=r.locked?note('Bridget ne peut pas accéder au trousseau de '+labelOfMachine(q.machine)+'. Fermez cette fenêtre et vérifiez le trousseau de session sur ce Mac. Si le message revient, la connexion à distance reste bloquée.'):
         !r.url?waiting('En attente du fournisseur…'):'<div class="stack">'+note('Identifiez-vous dans le navigateur'+(q.op==='connect'?' avec '+q.email:'')+'. Revenez ici après validation.')+
         (r.code?'<div>Code à saisir chez le fournisseur</div><strong class="deviceValue">'+esc(r.code)+'</strong>':'')+
         external(q.engine,r.url,'Ouvrir '+labelOfEngine(q.engine))+

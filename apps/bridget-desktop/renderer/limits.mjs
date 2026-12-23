@@ -57,14 +57,18 @@ export function quotaPace(w,row,now){
   return {past,stale,gap,reference:w.duration?100*elapsed/w.duration:null,recent,rate,eta,atRisk:eta!==null&&eta<w.resets}
 }
 
-function quotaMeter(label,value,reference){
+function quotaMeter(label,value,reference,info){
   if(!Number.isFinite(value))return ''
   const actual=quotaPercent(100-value)
   const mark=Number.isFinite(reference)?'<span class="ovQuotaMark" style="left:'+quotaPercent(reference)+'%"></span>':''
-  return '<div class="ovQuotaTrack" role="meter" aria-label="'+esc(label+' consommé')+
-    '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+actual+'"'+
-    (mark?' data-tip="La barre indique la part consommée. Le trait marque le temps écoulé au dernier relevé. Si la barre dépasse le trait, la consommation est trop rapide."':'')+
-    '><span class="ovQuotaFill" style="width:'+actual+'%"></span>'+mark+'</div>'
+  const bar='<span class="ovQuotaTrack" role="meter" aria-label="'+esc(label+' consommé')+
+    '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+actual+'">'+
+    '<span class="ovQuotaFill" style="width:'+actual+'%"></span>'+mark+'</span>'
+  if(!info)return bar
+  const hint=esc((mark?'Barre = part consommée. Trait = temps écoulé au dernier relevé.\n':'')+info)
+  return '<details class="ovPace"><summary aria-label="Détail du rythme · '+esc(label)+'" data-tip="'+hint+'">'+
+    bar+'</summary><div class="ovQuiet">'+hint+'</div></details>'
+
 }
 
 function leadTime(seconds){
@@ -120,17 +124,17 @@ export function quotaDetails(row,now=Date.now()/1000){
       (Math.abs(gap)<2?'Rythme régulier':fast?'Consommation trop rapide de '+gap+' points':Math.abs(gap)+' points de marge')
     const basis=Number.isFinite(rate)?' · '+(recent?'rythme récent':'moyenne du cycle')+' de '+
       (rate>0&&rate<.05?'moins de 0,1':percentFormat.format(rate))+' pt/h':''
-    const forecast=past||stopped?'':stale?'Relevé ancien, prévision suspendue':
-      !eta?'Données insuffisantes pour prévoir l’épuisement':
-      (atRisk?'Épuisement estimé '+(eta<=now?'imminent':'le '+quotaDate(eta)+', '+leadTime(w.resets-eta)+' avant la réinitialisation'):
-        'Le quota devrait tenir jusqu’à la réinitialisation')+basis
-    const meter=past||w.blocked&&w.percent!==0?'':quotaMeter(label,w.percent,reference)
+    const info=[pace,!past&&!stale&&!stopped&&eta?
+      (atRisk?'Risque d’épuisement':'Le quota devrait tenir jusqu’à la réinitialisation')+basis:''].filter(Boolean).join('\n')
+    const forecast=past||stopped?'':stale?'Relevé ancien':atRisk?
+      (eta<=now?'Épuisement imminent':'Épuisement prévu '+new Date(eta*1000).toLocaleDateString('fr-FR',{weekday:'long'})+' à '+new Date(eta*1000).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})+' · '+leadTime(w.resets-eta)+' trop tôt'):
+      fast?'Rythme trop rapide':''
+    const meter=past||w.blocked&&w.percent!==0?'':quotaMeter(label,w.percent,reference,info)
     const badge=stopped?'Arrêt':alert&&w.percent<=10?'Quota bas':''
     return '<div class="ovQuotaWindow '+state+'"><div class="ovQuotaValue"><span>'+esc(label)+'</span><span class="ovQuotaUsage">'+
       (badge?'<span class="ovQuotaBadge">'+badge+'</span>':'')+'<strong>'+esc(usage)+'</strong></span></div>'+
       (date?'<div class="ovResetDate">'+esc(date)+'</div>':'')+meter+
-      (pace?'<div class="ovQuiet'+(fast?' quotaAlert':'')+'">'+esc(pace)+'</div>':'')+
-      (forecast?'<div class="ovQuiet'+(atRisk?' quotaAlert':'')+'">'+esc(forecast)+'</div>':'')+
+      (forecast?'<div class="ovQuiet'+(atRisk||fast?' quotaAlert':'')+'">'+esc(forecast)+'</div>':'')+
       '</div>'
   }).join('')+readings(row,now)+(row.empty&&row.hasCredits?note('Des crédits sont signalés en plus du quota inclus.'):'')+'</div>'
 }

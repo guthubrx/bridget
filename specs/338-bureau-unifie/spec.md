@@ -62,3 +62,5 @@ Réutiliser les mesures (318), les missions et les graphes (319), la répartitio
 - FR16. Distinguer les réinitialisations automatiques de chaque période, les recharges disponibles avec leur expiration et le renouvellement du forfait. Garder les dates de mesure accessibles sur demande et signaler les périodes sans mesure actuelle.
 
 - FR17. Montrer la part consommée et le temps écoulé au dernier relevé. Placer chaque réinitialisation avec sa période. En cas de coupure, indiquer comment vérifier le résultat sans rejouer une action.
+
+- FR18. Garder les alertes courtes et rendre les calculs accessibles au survol, au clavier et au toucher sans ajouter de rubrique.
