@@ -67,12 +67,16 @@ async function project(host,ctx){
   const forms=Object.entries(names).map(([key,label])=>'<div class="linkSetting"><div><strong>'+esc(label)+'</strong><small>'+esc(captions[key])+'</small></div>'+
     '<select aria-label="'+esc(label)+' pour ce projet" name="'+key+'">'+options([
       ['','Par défaut · '+(s.prefs[key]?'actif':'inactif')],['on','Activer'],['off','Désactiver']],p.settings[key]==null?'':p.settings[key]?'on':'off')+'</select></div>').join('')
-  host.innerHTML='<form class="stack">'+input('name','Nom du projet',p.name,'required maxlength="180"')+note(p.root)+
+  const bps=s.businessProjects||[]
+  const bpSelect=bps.length?select('businessProject','Projet métier (regroupement de répertoires)',
+    bps.map(b=>[b.id,b.name+(b.kairn_project?' · Kairn: '+b.kairn_project:'')]),p.business_project||''):''
+  host.innerHTML='<form class="stack">'+input('name','Nom du répertoire',p.name,'required maxlength="180"')+note(p.root)+bpSelect+
     '<div class="linkRows">'+forms+'</div><div class="stack" id="kairnPrefs">'+
-    input('kairnProject','Projet Kairn',p.settings.kairnProject,'placeholder="Détecté dans le dossier du projet" maxlength="160"')+
+    input('kairnProject','Projet Kairn',p.settings.kairnProject,'placeholder="Détecté dans le dossier ou hérité du projet métier" maxlength="160"')+
     input('kairnUrl','Adresse web de Kairn',p.settings.kairnUrl,'type="url" placeholder="Facultatif, sans identifiant ni mot de passe"')+
     '</div>'+check('readOnly','Limiter les nouvelles missions à la lecture',p.settings.readOnly,'Cette restriction s’applique aux missions demandées depuis ce bureau. Elle ne modifie pas le terminal ni les sessions existantes.')+
     footer('Enregistrer le projet')+'</form>'+
+    button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier et partager Kairn.','outlined')+
     (api.archiveList?button('archiveList','History','Récupérer des conversations','Lire une archive locale et choisir les agents à reprendre. Aucune commande ne sera envoyée.','outlined',p.id):'')+
     (enabled('bridget',p)?button('rights','ShieldCheck','Autorisations du bureau',
       'Vérifier auprès de Bridget le droit de déléguer dans le dossier enregistré. Une modification nécessite une confirmation séparée.','outlined',p.id):'')
@@ -87,6 +91,9 @@ async function project(host,ctx){
       else delete settings[k]
     }
     await api.editProject({id:p.id,name:v.name,settings})
+    if(v.businessProject&&v.businessProject!==p.business_project){
+      await api.assignBusinessProject({project:p.id,businessProject:v.businessProject})
+    }
     await go('refresh')
     ctx.rafraichirNavigation()
     clearOffline()

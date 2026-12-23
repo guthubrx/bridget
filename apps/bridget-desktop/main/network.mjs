@@ -9,7 +9,8 @@ const remote=new Set([
   'tree','thread','list','findMessages','steps','stepDetail','receipt','inspect','context','piece',
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
   'newThread','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
-  'models','voices','transform','speak','upload','changes','view','syncStatus'
+  'models','voices','transform','speak','upload','changes','view','syncStatus',
+  'label','unlabel','setAgentLabels','reorderTree','setQuickAccess'
 ])
 export function allowedRemote(name,params){
   if(name==='intervene')return params?.operation==='guide'||params?.operation==='respond'&&params.args?.decision==='decline'
@@ -33,7 +34,9 @@ export async function handleRemote(service,q,device=''){
     'Cette action requiert la fenêtre du poste propriétaire. Aucune commande n’a été transmise.')
   const key='view:'+device
   if(name==='view')return service.store.setPref(key,{thread:params.thread,project:params.project})
-  const result=await service.commands[name](params)
+  // Mineur 5 : un client distant ne peut jamais usurper source='t3' (manual:false).
+  const safeParams=name==='setAgentLabels'?{...params,manual:true}:params
+  const result=await service.commands[name](safeParams)
   if(name==='tree')return {...result,view:service.store?.pref(key)||{},remote:true}
   return result
 }

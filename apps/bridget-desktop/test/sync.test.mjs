@@ -16,7 +16,7 @@ function sample(t,options={}){
   const source=archiveSample(dir)
   const s=new Store(':memory:'),workspace=new Workspace(s,join(dir,'pieces'))
   const archive=new Archive({store:s,workspace,source:source.source,identify:async keys=>keys.map(k=>source.ids[k])})
-  const open=()=>new ArchiveSync({archive,dir,automatic:false,...options})
+  const open=()=>new ArchiveSync({archive,dir,automatic:false,available:()=>50*1024**3,...options})
   const sync=open()
   t.after(async()=>{await sync.close();source.db.close();s.close();rmSync(dir,{recursive:true,force:true})})
   const thread=key=>s.thread(s.one('select thread from origins where remote=?',key).thread)
@@ -556,4 +556,34 @@ test('un fichier de journal indisponible rend la main au mécanisme natif et ne 
   assert.equal(s.one('SELECT count(*) n FROM volumes').n,1)
   assert.throws(()=>readFileSync(path),{code:'ENOENT'})
   assert.equal(sync.status().error,'')
+})
+
+test('la synchro continue suit les déplacements de groupe et épingles T3 sans écraser les libellés manuels',async t=>{
+  const {s,sync,db,threadOf}=sample(t)
+  db.prepare(`UPDATE ${prefix}threads SET payload_json=? WHERE thread_id='a'`).run(JSON.stringify({group:{name:'Twinz / DRP'},pinnedAt:'2026-12-23T10:00:00Z'}))
+  await sync.control('start')
+  await drain(sync)
+  const agentId=threadOf('a').agent
+  assert.equal(s.must('agents',agentId).favorite,true)
+  const drp=s.one("SELECT id FROM labels WHERE name='DRP'")
+  assert.ok(drp)
+  assert.equal(s.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',agentId,drp.id)?.source,'t3')
+
+  // Ajout d'un libellé manuel façon Gmail : la synchro T3 suivante le conserve intact
+  const perso=s.label({name:'Perso'})
+  s.setAgentLabels({agents:[agentId],add:[perso.id],manual:true})
+  db.prepare(`UPDATE ${prefix}threads SET payload_json=? WHERE thread_id='a'`).run(JSON.stringify({group:{name:'Twinz / DOT'},pinnedAt:null}))
+  await drain(sync)
+  const dot=s.one("SELECT id FROM labels WHERE name='DOT'")
+  assert.ok(dot)
+  assert.equal(s.must('agents',agentId).favorite,false)
+  assert.equal(s.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',agentId,dot.id)?.source,'t3')
+  assert.equal(s.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',agentId,perso.id)?.source,'manual')
+  assert.equal(s.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',agentId,drp.id),undefined)
+
+  // Reprise manuelle du classement dans Bridget -> T3 n'écrase plus
+  s.setAgentLabels({agents:[agentId],remove:[dot.id],manual:true})
+  db.prepare(`UPDATE ${prefix}threads SET payload_json=? WHERE thread_id='a'`).run(JSON.stringify({group:{name:'Twinz / D3D'},pinnedAt:'2026-12-23T12:00:00Z'}))
+  await drain(sync)
+  assert.deepEqual(s.all('SELECT label FROM agent_labels WHERE agent=?',agentId).map(r=>r.label),[perso.id])
 })

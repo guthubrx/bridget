@@ -91,6 +91,20 @@ function groupNames(store,agent){
     path.unshift(g.name)
     next=g.parent
   }
+  // M10 : si l'agent est classé par libellé global v3 sans groupId legacy, transporter son premier libellé.
+  if(!path.length){
+    const link=store.one('SELECT label FROM agent_labels WHERE agent=? ORDER BY sort_order, rowid LIMIT 1',agent.id)
+    let cur=link?.label||null
+    const seen=new Set()
+    while(cur&&!seen.has(cur)){
+      seen.add(cur)
+      const lbl=store.one('SELECT id,name,parent FROM labels WHERE id=?',cur)
+      if(!lbl)break
+      requireThat(path.length<64,bad)
+      path.unshift(lbl.name)
+      cur=lbl.parent
+    }
+  }
   return path
 }
 async function *records(service,meta,local){
@@ -309,7 +323,8 @@ export function importParcel(s,meta,dir,commit){
     verifyIds(s,meta)
     const a=s.one('SELECT * FROM received.agents WHERE id=?',id)
     requireThat(a&&a.project===p,bad)
-    const group=addGroup(s,p,s.one("SELECT settings FROM received.prefs WHERE key='groups'").settings)
+    const groupPath=s.one("SELECT settings FROM received.prefs WHERE key='groups'").settings
+    const group=addGroup(s,p,groupPath)
     const prior=s.one('SELECT * FROM agents WHERE id=?',id)
     const offset=s.one('SELECT coalesce(max(id),0) n FROM messages').n
     if(prior){
@@ -326,6 +341,12 @@ export function importParcel(s,meta,dir,commit){
       address=excluded.address,groupId=excluded.groupId,pilot=excluded.pilot,favorite=excluded.favorite,
       mandate=excluded.mandate,options=excluded.options,lifetime=excluded.lifetime`,
       id,p,a.name,a.kind,a.address,group,Number(a.pilot),Number(a.favorite),a.mandate,json(a.options),a.lifetime)
+    // M10 : rattacher aussi le chemin de dossier en libellé global sur le poste d'arrivée s'il utilise les libellés.
+    if(Array.isArray(groupPath)&&groupPath.length&&s.one('SELECT 1 FROM labels LIMIT 1')){
+      const lbl=s.ensureLabelPath(groupPath)
+      const maxOrd=s.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM agent_labels WHERE label=?',lbl.id).m
+      s.run('INSERT OR IGNORE INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',id,lbl.id,'manual',maxOrd+10)
+    }
     const fields=columns.threads.split(',').filter(x=>x!=='id')
     s.run('INSERT INTO threads('+columns.threads+') SELECT '+columns.threads+' FROM received.threads WHERE true ON CONFLICT(id) DO UPDATE SET '+
       fields.map(f=>f+'=excluded.'+f).join(','))

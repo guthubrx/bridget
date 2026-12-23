@@ -79,24 +79,25 @@ export class Links {
       for(const file of entry.pieces)media.add(file.media)
       for(const proof of entry.visuals)for(const file of proof.files)media.add(file.media)
     }
-    this.views.set(p.id,{project,media,thread,item,setting:p.settings.kairnProject||''})
+    this.views.set(p.id,{project,media,thread,item,setting:this.store.effectiveKairnProject(p)})
   }
   invalidate(p){
-    if(!enabled(this.store,p,'kairn')||this.views.get(p.id)?.setting!==(p.settings.kairnProject||''))this.views.delete(p.id)
+    if(!enabled(this.store,p,'kairn')||this.views.get(p.id)?.setting!==this.store.effectiveKairnProject(p))this.views.delete(p.id)
   }
   project(id,kind){
     const p=this.store.must('projects',id)
     requireThat(enabled(this.store,p,kind),kind==='iris'?'Iris est désactivé pour ce projet.':'Kairn est désactivé pour ce projet.')
     return p
   }
-  current(p){
+  current(p,configured=this.store.effectiveKairnProject(p)){
     const fresh=this.project(p.id,'kairn')
-    requireThat((fresh.settings.kairnProject||'')===(p.settings.kairnProject||''),'Le projet Kairn a changé. Actualisez la vue.')
+    requireThat(this.store.effectiveKairnProject(fresh)===configured,'Le projet Kairn a changé. Actualisez la vue.')
   }
-  async kairn(p,args,expected=p.settings.kairnProject){
-    this.current(p)
+  async kairn(p,args,expected=this.store.effectiveKairnProject(p)){
+    const configured=this.store.effectiveKairnProject(p)
+    this.current(p,configured)
     const result=await this.read('roadmap',expected?[...args,'--project',safeId(expected)]:args,p)
-    this.current(p)
+    this.current(p,configured)
     requireThat(!result.erreur&&(!expected||!result.project||result.project===expected),'Kairn n’a pas confirmé le projet demandé.')
     return result
   }
@@ -130,7 +131,8 @@ export class Links {
     const t=this.store.getThread(id),p=this.project(t.project,'kairn')
     requireThat(t.kairn,'Aucune tâche liée.')
     const {item,project}=t.kairn
-    requireThat(!p.settings.kairnProject||p.settings.kairnProject===project,'La tâche est liée à un autre projet Kairn. Vérifiez le lien.')
+    const expected=this.store.effectiveKairnProject(p)
+    requireThat(!expected||expected===project,'La tâche est liée à un autre projet Kairn. Vérifiez le lien.')
     const res=await this.kairn(p,['brief',safeId(item)],project)
     requireThat(res.item?.id===item && res.project===project,'Le projet ou la tâche a changé.')
     const b=res.briefing||{},v=res.item
@@ -163,7 +165,7 @@ export class Links {
     const view=this.views.get(id)
     const verify=()=>{
       this.current(p)
-      requireThat(view&&view===this.views.get(id)&&view.setting===(p.settings.kairnProject||'')&&
+      requireThat(view&&view===this.views.get(id)&&view.setting===this.store.effectiveKairnProject(p)&&
         view.project===project&&view.media.has(media)&&(!view.setting||view.setting===project),
         'Actualisez la tâche ou la mémoire du projet pour retrouver cette pièce.')
       if(view.thread){

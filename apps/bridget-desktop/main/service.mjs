@@ -172,6 +172,13 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     group:({project,data})=>s.group(project,data),
     ungroup:({id})=>s.ungroup(id),
+    label:({data})=>s.label(data),
+    unlabel:({id})=>s.unlabel(id),
+    setAgentLabels:q=>s.setAgentLabels(q),
+    reorderTree:q=>s.reorderTree(q),
+    setQuickAccess:q=>s.setQuickAccess(q),
+    businessProject:({data})=>{const bp=s.businessProject(data);disconnect();return bp},
+    assignBusinessProject:({project:projectId,businessProject})=>{const row=s.assignBusinessProject(projectId,businessProject);disconnect();return withoutIdentity(row)},
     agent:async({project:projectId,data})=>{
       const cleaned=agentData(data)
       if(!data.id&&data.kind==='contact'){

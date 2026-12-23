@@ -14,12 +14,14 @@ export function duration(ms){
   if(!sec)return 'moins d’une seconde'
   return [sec>=3600?Math.floor(sec/3600)+' h':'',sec>=60?Math.floor(sec%3600/60)+' min':'',sec%60?sec%60+' s':''].filter(Boolean).join(' ')
 }
-export const state={projects:[],agents:[],groups:[],jobs:[],alerts:[],prefs:{},view:{},p:null,f:null,rail:null,
+export const state={projects:[],businessProjects:[],agents:[],groups:[],labels:[],agentLabels:[],jobs:[],alerts:[],prefs:{},view:{},p:null,f:null,rail:null,
   trail:[],index:-1,panel:null,tabs:[],terminal:false,termFull:false,wide:false,compact:false,settings:null,
   children:new Map(),streams:new Map(),online:new Map()}
 export const project=id=>state.projects.find(p=>p.id===id)
+export const businessProject=id=>state.businessProjects.find(b=>b.id===id)
 export const agent=id=>state.agents.find(a=>a.id===id)
 export const group=id=>state.groups.find(g=>g.id===id)
+export const label=id=>state.labels.find(l=>l.id===id)
 export const target=()=>agent(state.f?.target)
 export const enabled=(kind,p=state.p)=>Boolean(p&&(p.settings[kind]??state.prefs[kind]??false))
 export const defaults=(a=target(),p=state.p)=>({...state.prefs.runtime,...p?.settings.runtime,...a?.options})

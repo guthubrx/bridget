@@ -19,7 +19,7 @@ const empty = () => ({text:'',files:[]})
 const decode = row => {
   if (!row) return row
   const result={...row}
-  for(const key of ['pilot','favorite','archived','collapsed','manual','seen']) if (key in result) result[key]=Boolean(row[key])
+  for(const key of ['pilot','favorite','archived','collapsed','manual','seen','manual_label_override','quick_access']) if (key in result) result[key]=Boolean(row[key])
   for(const key of ['options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn']) {
     if(typeof row[key]==='string') result[key]=JSON.parse(row[key])
   }
@@ -81,7 +81,91 @@ export class Store {
     `)
     this.history=new History(this)
     installCustody(this)
-    this.db.exec('PRAGMA user_version=2')
+    this.migrateV3()
+    this.db.exec('PRAGMA user_version=3')
+  }
+  migrateV3(){
+    const version=this.one('PRAGMA user_version')?.user_version||0
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS business_projects(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, kairn_project TEXT NOT NULL DEFAULT '',
+        settings TEXT NOT NULL DEFAULT '{}', collapsed INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS labels(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, parent TEXT REFERENCES labels,
+        sort_order INTEGER NOT NULL DEFAULT 0, collapsed INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS by_label_parent ON labels(parent,sort_order);
+      CREATE TABLE IF NOT EXISTS agent_labels(
+        agent TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+        label TEXT NOT NULL REFERENCES labels ON DELETE CASCADE,
+        source TEXT NOT NULL CHECK(source IN ('t3','manual')),
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(agent,label));
+      CREATE INDEX IF NOT EXISTS by_agent_label_order ON agent_labels(label,sort_order);
+    `)
+    const hasCol=(table,col)=>this.all('PRAGMA table_info('+table+')').some(c=>c.name===col)
+    if(!hasCol('projects','business_project'))
+      this.db.exec('ALTER TABLE projects ADD COLUMN business_project TEXT REFERENCES business_projects')
+    if(!hasCol('agents','manual_label_override'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN manual_label_override INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','quick_access'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN quick_access INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','quick_access_order'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN quick_access_order INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','root_order'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN root_order INTEGER DEFAULT NULL')
+    if(!hasCol('agents','t3_pin'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN t3_pin INTEGER DEFAULT NULL')
+
+    // Rattachement 1:1 par défaut pour tout répertoire sans projet métier
+    const orphanProjects=this.all('SELECT * FROM projects WHERE business_project IS NULL ORDER BY rowid')
+    if(orphanProjects.length){
+      this.transaction(()=>{
+        for(const p of orphanProjects){
+          const bpId=randomUUID()
+          // Ne pas recopier p.settings.kairnProject dans business_projects (M9):
+          // p.settings.kairnProject reste la source de vérité tant que l'utilisateur ne fixe pas de Kairn partagé sur le projet métier.
+          this.run('INSERT INTO business_projects(id,name,kairn_project,collapsed) VALUES(?,?,?,?)',
+            bpId,p.name,'',bit(p.collapsed))
+          this.run('UPDATE projects SET business_project=? WHERE id=?',bpId,p.id)
+        }
+      })
+    }
+
+    // Migration idempotente groups_local -> labels globaux (exécutée une seule fois au passage < v3)
+    // B1 : migrer les classements v2 existants en source='manual' (sans poser manual_label_override)
+    // pour qu'aucun classement ou épingle posé dans Bridget v2 ne soit jamais effacé à la première synchro.
+    if(version<3){
+      const oldGroups=this.all('SELECT * FROM groups_local ORDER BY rowid')
+      if(oldGroups.length){
+        const byId=new Map(oldGroups.map(g=>[g.id,g]))
+        const chainOf=g=>{
+          const chain=[],seen=new Set()
+          for(let cur=g;cur&&!seen.has(cur.id);cur=cur.parent?byId.get(cur.parent):null){
+            seen.add(cur.id)
+            chain.unshift(cur.name)
+          }
+          return chain
+        }
+        this.transaction(()=>{
+          const mapped=new Map()
+          for(const g of oldGroups){
+            const lbl=this.ensureLabelPath(chainOf(g),{collapsed:g.collapsed})
+            mapped.set(g.id,lbl.id)
+          }
+          const agents=this.all('SELECT id,groupId,pilot,favorite FROM agents WHERE groupId IS NOT NULL ORDER BY pilot DESC,favorite DESC,rowid')
+          const seq=new Map()
+          for(const a of agents){
+            const lid=mapped.get(a.groupId)
+            if(!lid)continue
+            const n=(seq.get(lid)||0)+1
+            seq.set(lid,n)
+            const ord=(a.pilot||a.favorite)?n*10:500+n*10
+            this.run('INSERT OR IGNORE INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',
+              a.id,lid,'manual',ord)
+          }
+        })
+      }
+    }
   }
   close(){if(this.db.isOpen) this.db.close()}
   transaction(fn) {
@@ -120,8 +204,294 @@ export class Store {
     const sibling=this.one('SELECT identity FROM projects WHERE common=?',common)
     const id=randomUUID(),identity=sibling?sibling.identity:randomUUID()
     requireThat(uuid(identity),'Identité de projet manquante. Connexion suspendue.')
-    this.run('INSERT INTO projects(id,name,root,common,identity) VALUES(?,?,?,?,?)',id,line(name),root,common,identity)
+    const bpId=randomUUID(),cleanName=line(name)
+    this.transaction(()=>{
+      this.run('INSERT INTO business_projects(id,name) VALUES(?,?)',bpId,cleanName)
+      this.run('INSERT INTO projects(id,name,root,common,identity,business_project) VALUES(?,?,?,?,?,?)',id,cleanName,root,common,identity,bpId)
+    })
     return this.must('projects',id)
+  }
+  effectiveKairnProject(project){
+    if(project?.settings?.kairnProject)return project.settings.kairnProject
+    if(project?.business_project){
+      const bp=this.one('SELECT kairn_project FROM business_projects WHERE id=?',project.business_project)
+      if(bp?.kairn_project)return bp.kairn_project
+    }
+    return ''
+  }
+  businessProject(data={}){
+    const prev=data.id?this.must('business_projects',data.id):{id:randomUUID(),kairn_project:'',settings:{},collapsed:false}
+    const row={...prev,...data}
+    const kairn=typeof row.kairnProject==='string'?row.kairnProject.trim().slice(0,240):
+      typeof row.kairn_project==='string'?row.kairn_project.trim().slice(0,240):prev.kairn_project
+    this.run(`INSERT INTO business_projects(id,name,kairn_project,settings,collapsed) VALUES(?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,kairn_project=excluded.kairn_project,
+      settings=excluded.settings,collapsed=excluded.collapsed`,
+      prev.id,line(row.name),kairn,json(row.settings??prev.settings??{}),bit(row.collapsed))
+    return this.must('business_projects',prev.id)
+  }
+  assignBusinessProject(projectId,businessProjectId){
+    this.must('projects',projectId)
+    this.must('business_projects',businessProjectId)
+    this.run('UPDATE projects SET business_project=? WHERE id=?',businessProjectId,projectId)
+    return this.must('projects',projectId)
+  }
+  ensureLabelPath(parts,{collapsed=false}={}){
+    // Nettoie les noms venus de T3 (caractères de contrôle / > 180 car.) sans bloquer la synchro (Mineur 4).
+    const clean=parts.map(x=>String(x||'').replace(/\p{Cc}/gu,' ').trim().slice(0,180)).filter(Boolean).slice(0,12)
+    requireThat(clean.length>0,'Nom de libellé manquant.')
+    let parentId=null,current=null
+    for(let i=0;i<clean.length;i++){
+      const labelName=line(clean[i])
+      const existing=this.one('SELECT * FROM labels WHERE parent IS ? AND fold(name)=fold(?)',parentId,labelName)
+      if(existing){
+        current=existing
+      }else{
+        const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM labels WHERE parent IS ?',parentId).m
+        const id=randomUUID()
+        const base=parentId&&maxOrd<1000?1000:maxOrd
+        this.run('INSERT INTO labels(id,name,parent,sort_order,collapsed) VALUES(?,?,?,?,?)',
+          id,labelName,parentId,base+10,bit(i===clean.length-1?collapsed:false))
+        current=this.must('labels',id)
+      }
+      parentId=current.id
+    }
+    return current
+  }
+  label(data={}){
+    const prev=data.id?this.must('labels',data.id):null
+    const id=prev?prev.id:randomUUID()
+    const parent='parent' in data?(data.parent||null):(prev?.parent??null)
+    const name=line(data.name??prev?.name)
+    const collapsed='collapsed' in data?bit(data.collapsed):bit(prev?.collapsed??false)
+    const visited=new Set([id])
+    let depth=0
+    for(let cur=parent;cur;){
+      requireThat(!visited.has(cur),'Ce classement créerait une boucle.')
+      requireThat(++depth<=24,'Hiérarchie de dossiers trop profonde.')
+      visited.add(cur)
+      cur=this.must('labels',cur).parent
+    }
+    // Borner sort_order pour empêcher tout dépassement d'entier SQLite (M8).
+    const validOrd=Number.isSafeInteger(data.sort_order)&&Math.abs(data.sort_order)<=1000000000
+    let sortOrder=validOrd?data.sort_order:prev?.sort_order
+    if(sortOrder===undefined||prev&&parent!==prev.parent&&!validOrd){
+      const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM labels WHERE parent IS ?',parent).m
+      sortOrder=(parent&&maxOrd<1000?1000:maxOrd)+10
+    }
+    const renamedOrMoved=Boolean(prev&&(prev.name!==name||(prev.parent||null)!==parent))
+    this.transaction(()=>{
+      this.run(`INSERT INTO labels(id,name,parent,sort_order,collapsed) VALUES(?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name,parent=excluded.parent,
+        sort_order=excluded.sort_order,collapsed=excluded.collapsed`,
+        id,name,parent,sortOrder,collapsed)
+      // M2 : renommer ou déplacer un dossier issu de T3 protège ses agents contre la recréation par la synchro.
+      if(renamedOrMoved){
+        const linked=this.all("SELECT agent FROM agent_labels WHERE label=? AND source='t3'",id)
+        for(const row of linked){
+          if(custody(this,row.agent).state!=='active')continue
+          this.run("UPDATE agent_labels SET source='manual' WHERE agent=? AND label=?",row.agent,id)
+          this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',row.agent)
+        }
+      }
+    })
+    return this.must('labels',id)
+  }
+  unlabel(id){
+    const row=this.must('labels',id)
+    this.transaction(()=>{
+      // M2 & Mineur 5 : poser manual_label_override sur les agents actifs qui avaient ce libellé T3.
+      const linked=this.all("SELECT agent FROM agent_labels WHERE label=? AND source='t3'",id)
+      for(const item of linked){
+        if(custody(this,item.agent).state==='active')
+          this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',item.agent)
+      }
+      this.run('UPDATE labels SET parent=? WHERE parent=?',row.parent,id)
+      this.run('DELETE FROM agent_labels WHERE label=?',id)
+      this.run('DELETE FROM labels WHERE id=?',id)
+    })
+  }
+  setAgentLabels({agents:agentIds,add=[],remove=[],replace=null,manual=true}){
+    requireThat(Array.isArray(agentIds)&&agentIds.length>=1&&agentIds.length<=200,'Choisissez entre un et deux cents agents.')
+    const uniqueAgents=[...new Set(agentIds)]
+    const addIds=Array.isArray(add)?[...new Set(add)]:[]
+    const removeIds=Array.isArray(remove)?[...new Set(remove)]:[]
+    const replaceIds=Array.isArray(replace)?[...new Set(replace)]:null
+    for(const lid of [...addIds,...removeIds,...(replaceIds||[])])this.must('labels',lid)
+    return this.transaction(()=>{
+      for(const aid of uniqueAgents){
+        this.must('agents',aid)
+        writable(this,aid)
+        let touchedT3=false
+        if(replaceIds!==null){
+          if(this.one("SELECT 1 FROM agent_labels WHERE agent=? AND source='t3' LIMIT 1",aid))touchedT3=true
+          this.run('DELETE FROM agent_labels WHERE agent=?',aid)
+          this.run('UPDATE agents SET root_order=NULL WHERE id=?',aid)
+          for(const lid of replaceIds){
+            const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM agent_labels WHERE label=?',lid).m
+            this.run('INSERT OR IGNORE INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',
+              aid,lid,manual?'manual':'t3',maxOrd+10)
+          }
+        }else{
+          for(const lid of removeIds){
+            const prev=this.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',aid,lid)
+            if(prev?.source==='t3')touchedT3=true
+            this.run('DELETE FROM agent_labels WHERE agent=? AND label=?',aid,lid)
+          }
+          for(const lid of addIds){
+            const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM agent_labels WHERE label=?',lid).m
+            this.run('INSERT OR IGNORE INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',
+              aid,lid,manual?'manual':'t3',maxOrd+10)
+            this.run('UPDATE agents SET root_order=NULL WHERE id=?',aid)
+          }
+        }
+        if(manual&&(touchedT3||replaceIds!==null)){
+          this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',aid)
+        }
+      }
+      return {updated:uniqueAgents.length}
+    })
+  }
+  syncAgentLabelFromT3(agentId,groupName,pinned){
+    if(custody(this,agentId).state!=='active')return false
+    const a=this.must('agents',agentId)
+    const parts=String(groupName||'').split('/').map(x=>x.replace(/\p{Cc}/gu,' ').trim().slice(0,180)).filter(Boolean).slice(0,12)
+    return this.transaction(()=>{
+      let changed=false
+      const pinBit=bit(pinned)
+      if(!a.manual_label_override){
+        // B1 : au premier passage (t3_pin IS NULL), ne jamais effacer une épingle déjà posée dans Bridget v2.
+        // Ensuite, répliquer tout changement réel d'épingle T3 sur l'agent et ses fils T3 (Mineur 7).
+        if(a.t3_pin===null||a.t3_pin===undefined){
+          this.run('UPDATE agents SET t3_pin=? WHERE id=?',pinBit,agentId)
+          if(pinned&&!a.favorite){
+            this.run('UPDATE agents SET favorite=1 WHERE id=?',agentId)
+            this.run("UPDATE threads SET favorite=1 WHERE agent=? AND id IN (SELECT thread FROM origins WHERE source='t3')",agentId)
+            changed=true
+          }
+        }else if(Number(a.t3_pin)!==pinBit){
+          this.run('UPDATE agents SET t3_pin=?, favorite=? WHERE id=?',pinBit,pinBit,agentId)
+          this.run("UPDATE threads SET favorite=? WHERE agent=? AND id IN (SELECT thread FROM origins WHERE source='t3')",pinBit,agentId)
+          changed=true
+        }
+      }
+      if(a.manual_label_override)return changed
+      const targetId=parts.length?this.ensureLabelPath(parts).id:null
+      const currentT3=this.all("SELECT label FROM agent_labels WHERE agent=? AND source='t3'",agentId).map(r=>r.label)
+      const existingManual=targetId?this.one("SELECT 1 FROM agent_labels WHERE agent=? AND label=? AND source='manual'",agentId,targetId):null
+      // Mineur 1 : si le libellé manuel identique est déjà présent et aucun autre lien t3 ne traîne, rien ne change.
+      if(existingManual&&currentT3.length===0)return changed
+      const same=targetId?(currentT3.length===1&&currentT3[0]===targetId):currentT3.length===0
+      if(same)return changed
+      this.run("DELETE FROM agent_labels WHERE agent=? AND source='t3'",agentId)
+      if(targetId&&!existingManual){
+        const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM agent_labels WHERE label=?',targetId).m
+        const base=pinned||a.pilot?0:Math.max(500,maxOrd)
+        this.run('INSERT OR IGNORE INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',
+          agentId,targetId,'t3',(pinned||a.pilot?maxOrd:base)+10)
+      }
+      return true
+    })
+  }
+  reorderTree({parent=null,moving=null,order=null,items=[],removeFromLabel=null,unclassify=false,copy=false}){
+    // B2 & M3 : séparer strictement les éléments déplacés (`moving`) des voisins simplement réordonnés (`order`).
+    const list=Array.isArray(order)&&order.length?order:(Array.isArray(items)&&items.length?items:(Array.isArray(moving)?moving:[]))
+    requireThat(Array.isArray(list)&&list.length>=1&&list.length<=500,'Ordre d’arborescence invalide.')
+    if(parent!==null)this.must('labels',parent)
+    if(removeFromLabel!==null)this.must('labels',removeFromLabel)
+    const movingList=Array.isArray(moving)?moving:list
+    const movingByKey=new Map(movingList.map(r=>[r.kind+':'+r.id,r]))
+    return this.transaction(()=>{
+      if(unclassify){
+        for(const ref of movingList){
+          requireThat(ref?.kind==='agent'&&typeof ref.id==='string','Élément à déclasser invalide.')
+          this.must('agents',ref.id)
+          writable(this,ref.id)
+          this.run('DELETE FROM agent_labels WHERE agent=?',ref.id)
+          this.run('UPDATE agents SET root_order=NULL, manual_label_override=1 WHERE id=?',ref.id)
+        }
+        return {updated:movingList.length}
+      }
+      // 1. Appliquer le déplacement/changement de conteneur UNIQUEMENT aux éléments dans `moving`.
+      for(const ref of movingList){
+        requireThat(ref&&(ref.kind==='label'||ref.kind==='agent')&&typeof ref.id==='string','Élément d’arborescence inconnu.')
+        if(ref.kind==='label'){
+          const prev=this.must('labels',ref.id)
+          const visited=new Set([ref.id])
+          let depth=0
+          for(let cur=parent;cur;){
+            requireThat(!visited.has(cur),'Ce classement créerait une boucle.')
+            requireThat(++depth<=24,'Hiérarchie de dossiers trop profonde.')
+            visited.add(cur)
+            cur=this.must('labels',cur).parent
+          }
+          this.run('UPDATE labels SET parent=? WHERE id=?',parent,ref.id)
+          if((prev.parent||null)!==parent){
+            for(const item of this.all("SELECT agent FROM agent_labels WHERE label=? AND source='t3'",ref.id)){
+              if(custody(this,item.agent).state!=='active')continue
+              this.run("UPDATE agent_labels SET source='manual' WHERE agent=? AND label=?",item.agent,ref.id)
+              this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',item.agent)
+            }
+          }
+        }else{
+          this.must('agents',ref.id)
+          writable(this,ref.id)
+          const srcLabel=ref.fromLabel!==undefined?ref.fromLabel:removeFromLabel
+          const leavingFolder=!copy&&srcLabel&&srcLabel!==parent
+          if(leavingFolder){
+            const prev=this.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',ref.id,srcLabel)
+            this.run('DELETE FROM agent_labels WHERE agent=? AND label=?',ref.id,srcLabel)
+            if(prev?.source==='t3')this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',ref.id)
+          }
+          if(parent===null){
+            this.run('UPDATE agents SET root_order=COALESCE(root_order,0), manual_label_override=CASE WHEN ? THEN 1 ELSE manual_label_override END WHERE id=?',
+              bit(Boolean(leavingFolder)),ref.id)
+          }else{
+            const existing=this.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',ref.id,parent)
+            if(!existing){
+              this.run('INSERT INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',ref.id,parent,'manual',0)
+            }
+            this.run('UPDATE agents SET root_order=NULL WHERE id=?',ref.id)
+          }
+        }
+      }
+      // 2. Mettre à jour l'ordre dans `parent` sans jamais insérer, déplacer ou retirer un voisin absent/gelé.
+      for(let i=0;i<list.length;i++){
+        const ref=list[i]
+        const ord=(i+1)*10
+        requireThat(ref&&(ref.kind==='label'||ref.kind==='agent')&&typeof ref.id==='string','Élément d’arborescence inconnu.')
+        const isMoving=movingByKey.has(ref.kind+':'+ref.id)
+        if(ref.kind==='label'){
+          this.run('UPDATE labels SET sort_order=? WHERE id=? AND parent IS ?',ord,ref.id,parent)
+        }else{
+          if(!isMoving&&custody(this,ref.id).state!=='active')continue
+          if(parent===null){
+            this.run('UPDATE agents SET root_order=? WHERE id=? AND root_order IS NOT NULL',ord,ref.id)
+          }else{
+            this.run('UPDATE agent_labels SET sort_order=? WHERE agent=? AND label=?',ord,ref.id,parent)
+          }
+        }
+      }
+      return {updated:movingList.length}
+    })
+  }
+  setQuickAccess({agents:agentIds,value}){
+    requireThat(Array.isArray(agentIds)&&agentIds.length>=1&&agentIds.length<=100,'Choisissez entre un et cent agents.')
+    const enable=Boolean(value)
+    return this.transaction(()=>{
+      let maxOrd=this.one('SELECT COALESCE(MAX(quick_access_order),0) AS m FROM agents WHERE quick_access=1').m
+      for(const aid of new Set(agentIds)){
+        this.must('agents',aid)
+        writable(this,aid)
+        if(enable){
+          maxOrd+=10
+          this.run('UPDATE agents SET quick_access=1, quick_access_order=? WHERE id=?',maxOrd,aid)
+        }else{
+          this.run('UPDATE agents SET quick_access=0, quick_access_order=0 WHERE id=?',aid)
+        }
+      }
+      return {updated:agentIds.length}
+    })
   }
   editProject(id,patch){
     const prev=this.must('projects',id)
@@ -172,12 +542,25 @@ export class Store {
       ON CONFLICT(id) DO UPDATE SET name=excluded.name,groupId=excluded.groupId,pilot=excluded.pilot,
       favorite=excluded.favorite,mandate=excluded.mandate,options=excluded.options,lifetime=excluded.lifetime`,
       old.id,project,line(row.name),row.kind,address,row.groupId||null,bit(row.pilot),bit(row.favorite),row.mandate??'',json(row.options??{}),row.lifetime)
+    // M1 : un changement manuel d'épingle protège contre l'écrasement par T3 et remonte l'agent en tête de ses dossiers.
+    if(data.id&&'favorite' in data&&Boolean(old.favorite)!==Boolean(row.favorite)){
+      this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',old.id)
+      if(row.favorite){
+        for(const lnk of this.all('SELECT label FROM agent_labels WHERE agent=?',old.id)){
+          const minOrd=this.one('SELECT COALESCE(MIN(sort_order),10) AS m FROM agent_labels WHERE label=?',lnk.label).m
+          this.run('UPDATE agent_labels SET sort_order=? WHERE agent=? AND label=?',Math.max(-1000000,minOrd-10),old.id,lnk.label)
+        }
+      }
+    }
     return this.must('agents',old.id)
   }
   tree() {
     return {
       projects:this.all('SELECT * FROM projects ORDER BY rowid'),
+      businessProjects:this.all('SELECT * FROM business_projects ORDER BY rowid'),
       groups:this.all('SELECT * FROM groups_local ORDER BY rowid'),
+      labels:this.all('SELECT * FROM labels ORDER BY sort_order, rowid'),
+      agentLabels:this.all('SELECT * FROM agent_labels ORDER BY sort_order, rowid'),
       agents:this.all(`SELECT a.*,COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY updated DESC,rowid DESC LIMIT 1) AS latest,
         EXISTS(SELECT 1 FROM threads d WHERE d.agent=a.id AND archived=0 AND
           (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a LEFT JOIN custody c ON c.agent=a.id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`),

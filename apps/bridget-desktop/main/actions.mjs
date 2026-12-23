@@ -129,7 +129,8 @@ export class Actions {
         const linked=f.kairn?.share&&enabled(store,project,'kairn')
         const share=delegating?Boolean(q.reference):linked
         if(share){
-          requireThat(linked&&(!project.settings.kairnProject||project.settings.kairnProject===f.kairn.project),'Actualisez le lien Kairn avant la délégation.')
+          const kp=store.effectiveKairnProject(project)
+          requireThat(linked&&(!kp||kp===f.kairn.project),'Actualisez le lien Kairn avant la délégation.')
           if(delegating)requireThat(q.reference.project_id===f.kairn.project&&q.reference.item_id===f.kairn.item,
             'La tâche Kairn diffère de celle présentée. Rouvrez la délégation.')
         }

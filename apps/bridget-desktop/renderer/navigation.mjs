@@ -1,43 +1,75 @@
 import { attentionJobs } from './worklist.mjs'
-import { $, all, api, state as s, project, group, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
+import { $, all, api, state as s, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
   popup, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
 import { browser,stations,current as stationNow,remote } from './client.mjs'
 import { moving,canTransfer,transferText } from './transfer.mjs'
 import { mark } from './mark.mjs'
+import { repoBadge,labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
 // en remplaçant le bouton. Conserver chaque zone tant qu’elle reste identique.
 const rendered=new WeakMap()
 function draw(host,html){
-  if(rendered.get(host)===html)return
+  if(rendered.get(host)===html)return false
   host.innerHTML=html
   rendered.set(host,html)
+  return true
 }
+let navViewPref=null // 'labels' | 'projects' | null (auto)
+let onlyPinned=false
+let quickOpen=true
+let ungroupedOpen=null // null = auto (replié dès qu'au moins un agent est classé)
+const selectedIds=new Set()
+const selectedFrom=new Map()
+let selectionAnchor=null
+
+const hasLabels=()=>Array.isArray(s.labels)&&s.labels.length>0
+const activeNavMode=()=>navViewPref||(hasLabels()?'labels':'projects')
+const agentLabelLinks=agentId=>(s.agentLabels||[]).filter(x=>x.agent===agentId)
 const agents=p=>s.agents.filter(a=>a.project===p.id)
 const labels={local:'Modèle sur ce Mac',auto:'Exécution par Bridget',contact:'Agent du répertoire Bridget'}
-const contextButton=(type,id,name)=>button('context','ChevronDown','','Actions de '+name+'. Également par clic droit.','ctx',type+':'+id)
-const rightMenu=(type,id)=>' data-context="'+type+':'+esc(id)+'"'
+const contextButton=(type,id,name,extra='')=>button('context','ChevronDown','','Actions de '+name+'. Également par clic droit.','ctx',type+':'+id+(extra?':'+extra:''))
+const rightMenu=(type,id,extra='')=>' data-context="'+type+':'+esc(id)+(extra?':'+esc(extra):'')+'"'
 const path=g=>g?(g.parent?path(group(g.parent))+' / ':'')+g.name:''
 const groups=(p,exclude)=>[['','À la racine du projet'],...s.groups.filter(g=>g.project===p.id&&g.id!==exclude).map(g=>[g.id,path(g)])]
+const labelOptions=(exclude=null)=>{
+  const blocked=exclude?descendantsOf(s.labels,exclude):new Set()
+  return [['','À la racine'],...s.labels.filter(l=>!blocked.has(l.id))
+    .sort((a,b)=>labelPath(s.labels,a.id).localeCompare(labelPath(s.labels,b.id),'fr'))
+    .map(l=>[l.id,labelPath(s.labels,l.id)])]
+}
 function status(j){
   return '<span class="status '+esc(j.phase)+'">'+esc(statusNames[j.phase])+'</span>'
 }
-function person(a,short=false){
+function badgeOf(a){
+  const p=project(a.project)
+  const {badge,tone}=repoBadge(p)
+  return '<span class="repoBadge tone-'+esc(tone)+'" aria-hidden="true" data-tip="Répertoire : '+esc(p?.name||'')+'">'+esc(badge)+'</span>'
+}
+function person(a,short=false,opts={}){
+  const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false}=opts
   const current=s.f?.agent===a.id
-  const hint=[a.name,labels[a.kind],path(group(a.groupId)),a.pilot?'Pilote du groupe':''].filter(Boolean).join(' · ')
+  const isMulti=selectedIds.size>=2&&selectedIds.has(a.id)
+  const links=agentLabelLinks(a.id)
+  const lblNames=links.map(x=>labelPath(s.labels,x.label)).filter(Boolean)
+  const hint=[a.name,labels[a.kind],project(a.project)?.name,lblNames.length?lblNames.join(', '):path(group(a.groupId)),a.pilot?'Pilote du groupe':''].filter(Boolean).join(' · ')
   const jobs=s.jobs.filter(j=>j.owner===a.id)
   const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
   const tasks=jobs.filter(j=>j.kind==='delegate').concat(observed)
   const active=jobs.find(j=>j.phase==='decision')||jobs.find(j=>j.kind!=='delegate')
   const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':active?status(active):a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',14)+'</i>':''
-  const flags=(a.favorite?'<span class="pin" aria-label="Favori">'+icon('Star',12)+'</span>':'')+
+  const multiDot=useBadge&&links.length>1?'<span class="multiCount" data-tip="Classé dans '+links.length+' dossiers">'+links.length+'</span>':''
+  const flags=multiDot+(a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
     (a.hasDraft?'<span class="hasdraft" data-tip="Cette conversation contient un brouillon.">'+icon('PencilLine',12)+'</span>':'')
-  let result='<div class="aRow '+(current?'on':'')+'"'+rightMenu('agent',a.id)+'>'+
+  const dndAttrs=!s.offline&&useBadge?' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
+  const rowCls='aRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
+  let result='<div class="'+rowCls+'"'+rightMenu('agent',a.id,parentLabel||'')+dndAttrs+'>'+
     '<button class="person" data-act="agent" data-id="'+a.id+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
-    ' data-tip="'+esc(hint)+'. Ouvrir le dernier fil pour écrire. Clic droit pour les autres conversations et les réglages.">'+
-    avatar(a)+'<span class="nm">'+esc(a.name)+'</span>'+flags+badge+'</button>'+contextButton('agent',a.id,a.name)+'</div>'
+    ' data-tip="'+esc(hint)+'. Ouvrir le dernier fil pour écrire. Clic droit pour les libellés et réglages.">'+
+    (isMulti?'<span class="multiCheck" aria-hidden="true">✓</span>':'')+
+    (useBadge?badgeOf(a):avatar(a))+'<span class="nm">'+esc(a.name)+'</span>'+flags+badge+'</button>'+contextButton('agent',a.id,a.name,parentLabel||'')+'</div>'
   if(!short&&tasks.length){
     const open=!(s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
@@ -50,21 +82,65 @@ function person(a,short=false){
   }
   return result
 }
+function matchesPin(a){return !onlyPinned||a.favorite}
+function labelBranch(lbl,depth=0){
+  const items=containerItems({labels:s.labels,agents:s.agents,agentLabels:s.agentLabels},lbl.id)
+  const subIds=descendantsOf(s.labels,lbl.id)
+  const allAgents=s.agents.filter(a=>agentLabelLinks(a.id).some(x=>subIds.has(x.label))&&matchesPin(a))
+  const total=allAgents.length
+  if(onlyPinned&&!total)return ''
+  const open=remote()?(s.view.expanded?.['lbl:'+lbl.id]??!lbl.collapsed):!lbl.collapsed
+  const hasActive=allAgents.some(a=>s.jobs.some(j=>j.owner===a.id&&j.kind!=='delegate'))
+  const childrenHtml=open?items.map(entry=>{
+    if(entry.kind==='agent'){
+      if(!matchesPin(entry.item))return ''
+      return '<div class="treeNode">'+person(entry.item,false,{parentLabel:lbl.id,useBadge:true})+'</div>'
+    }
+    const sub=labelBranch(entry.item,depth+1)
+    return sub?'<div class="treeNode">'+sub+'</div>':''
+  }).join(''):''
+  const dndAttrs=!s.offline?' data-dnd-label="'+esc(lbl.id)+'" data-parent-label="'+esc(lbl.parent||'')+'" data-open="'+(open?'1':'0')+'"':''
+  const tip=(open?'Replier ':'Déplier ')+labelPath(s.labels,lbl.id)+'. Glisser-déposer pour réordonner ou imbriquer.'
+  return '<div class="folder team'+(depth===0?' rootLabel':'')+'"><div class="gRow"'+rightMenu('label',lbl.id)+dndAttrs+'>'+
+    '<button class="fold" aria-expanded="'+open+'" data-act="foldLabel" data-id="'+lbl.id+'" data-tip="'+esc(tip)+'">'+
+    '<i class="arrow"></i>'+icon(open?'FolderOpen':'Folder',14)+'<span class="nm">'+esc(lbl.name)+'</span></button>'+
+    (hasActive&&!open?'<span class="folderWork" aria-hidden="true"></span>':'')+
+    (total>0?'<span class="folderCount">'+total+'</span>':'')+
+    (!s.offline?button('newLabel','Plus','','Créer un sous-dossier dans '+lbl.name+'.','ctx plusSmall',lbl.id):'')+
+    '</div>'+
+    (open&&childrenHtml?'<div class="treeBranch'+(depth>=3?' deep':'')+'">'+childrenHtml+'</div>':'')+'</div>'
+}
 function branch(p,g=null){
   const node=g||p
   const type=g?'group':'project'
   const open=remote()?(s.view.expanded?.[node.id]??!node.collapsed):!node.collapsed
   const name=g?path(g):p.name+' · '+p.root
   const children=s.groups.filter(v=>v.project===p.id&&v.parent===(g?.id||null))
-  const profiles=agents(p).filter(a=>a.groupId===(g?.id||null))
-  const childrenHtml=open?profiles.map(a=>person(a)).join('')+children.map(v=>branch(p,v)).join(''):''
+  const profiles=agents(p).filter(a=>a.groupId===(g?.id||null)&&matchesPin(a))
+  if(onlyPinned&&!profiles.length&&!children.some(v=>branch(p,v)))return ''
+  const childrenHtml=open?profiles.map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels()})+'</div>').join('')+
+    children.map(v=>{const h=branch(p,v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
   const tip=(open?'Replier ':'Déplier ')+name+'. Clic droit pour classer les agents ou créer un sous-groupe.'
   return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="'+(g?'foldGroup':'foldProject')+'" data-id="'+node.id+'" data-tip="'+esc(tip)+'">'+
     '<i class="arrow"></i>'+(g?icon(open?'FolderOpen':'Folder',14):'<span class="entity-ico">'+icon('Box',17)+'</span>')+
     '<span class="nm">'+esc(node.name)+'</span></button>'+
     (g?contextButton(type,node.id,node.name):button('context','Plus','','Ajouter un agent ou un groupe dans '+node.name+'. Choisir une action avant toute création.','plus',type+':'+p.id))+'</div>'+
-    (open?'<div class="branch">'+(childrenHtml||button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||'')))+'</div>':'')+'</div>'
+    (open?'<div class="branch treeBranch">'+(childrenHtml||button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||'')))+'</div>':'')+'</div>'
+}
+function businessProjectBranch(bp){
+  const repos=s.projects.filter(p=>p.business_project===bp.id)
+  if(!repos.length)return ''
+  if(repos.length===1&&repos[0].name===bp.name)return branch(repos[0])
+  const open=remote()?(s.view.expanded?.['bp:'+bp.id]??!bp.collapsed):!bp.collapsed
+  const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p)+'</div>').join(''):''
+  const total=repos.reduce((n,p)=>n+agents(p).filter(matchesPin).length,0)
+  if(onlyPinned&&!total)return ''
+  return '<div class="folder project bpFolder"><div class="gRow">'+
+    '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires.">'+
+    '<i class="arrow"></i><span class="entity-ico">'+icon('Layers',16)+'</span><span class="nm">'+esc(bp.name)+'</span></button>'+
+    (total>0?'<span class="folderCount">'+total+'</span>':'')+'</div>'+
+    (open?'<div class="treeBranch">'+inner+'</div>':'')+'</div>'
 }
 function hit(f){
   return '<button class="hit '+(s.f?.id===f.id?'on':'')+'" data-act="open" data-id="'+f.id+'"'+rightMenu('thread',f.id)+' data-tip="Ouvrir cette conversation. Clic droit pour la classer.">'+
@@ -97,7 +173,8 @@ function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
     clearTimeout(task.timer)
     try{
       const q=fold(query)
-      const matches=offset?[]:s.agents.filter(a=>fold(a.name+' '+a.mandate+' '+path(group(a.groupId))+' '+project(a.project).name).includes(q))
+      const matches=offset?[]:s.agents.filter(a=>fold(a.name+' '+a.mandate+' '+path(group(a.groupId))+' '+
+        agentLabelLinks(a.id).map(x=>labelPath(s.labels,x.label)).join(' ')+' '+project(a.project).name).includes(q))
       const people=matches.length?'<div class="menuTitle">Agents</div>'+matches.map(a=>person(a,true)).join(''):''
       if(changed&&people)draw(panel,people+waiting('Recherche dans les conversations…'))
       const page=await api.list({query,archived:null,offset})
@@ -122,19 +199,103 @@ function pages(action,{previous,next}){
   return '<div class="bar">'+button(action,'ChevronLeft','Précédents','Revenir à la page précédente.','small',previous??0,previous===null?'disabled':'')+
     button(action,'ChevronRight','Suivants','Afficher la page suivante.','small',next??0,next===null?'disabled':'')+'</div>'
 }
+function visibleAgentOrder(){
+  const seen=new Set(),order=[]
+  for(const row of all('.aRow[data-dnd-agent]',nav())){
+    if(row.dataset.quick==='1')continue
+    const id=row.dataset.dndAgent
+    if(!seen.has(id)){seen.add(id);order.push(id)}
+  }
+  return order
+}
 export function navigation(){
   const q=$('#find').value.trim()
-  const fav=s.agents.filter(a=>a.favorite)
   if(q)paintSearch(q)
   else{
     cancelSearch()
     const scroll=shownQuery?0:nav().scrollTop
     shownQuery=''
     shownOffset=0
-    draw(nav(),(fav.length?'<div class="menuTitle">Favoris</div>'+fav.map(a=>person(a,true)).join(''):'')+
-      s.projects.map(p=>branch(p)).join('')+
-      button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur le Mac. Les documents restent à cet emplacement.','fill navTool'))
+    const mode=activeNavMode()
+    const showControls=hasLabels()||s.projects.length>1
+    const controlsHtml=showControls?'<div class="navControls"><div class="navSeg" role="group" aria-label="Mode d’organisation">'+
+      '<button type="button" data-act="navView" data-id="labels" aria-pressed="'+(mode==='labels')+'">Dossiers</button>'+
+      '<button type="button" data-act="navView" data-id="projects" aria-pressed="'+(mode==='projects')+'">Projets</button></div>'+
+      '<button type="button" class="navPinFilter" data-act="togglePinFilter" aria-pressed="'+onlyPinned+'" data-tip="Filtrer l’arborescence sur les agents épinglés.">'+
+      icon('Pin',12)+'<span>Épinglés</span></button></div>':''
+    const multiHtml=!s.offline&&selectedIds.size>=2?'<div class="multiBar"><div class="multiHead"><span>'+selectedIds.size+' fils sélectionnés</span>'+
+      '<button type="button" class="bt ico miniClose" data-act="clearMulti" aria-label="Effacer la sélection">'+icon('X',13)+'</button></div>'+
+      '<div class="multiActions"><button type="button" class="multiBtn" data-act="multiMove">Déplacer ▾</button>'+
+      '<button type="button" class="multiBtn" data-act="multiAddLabel">+ Libellé ▾</button>'+
+      '<button type="button" class="multiBtn" data-act="multiNewLabel">Créer un dossier</button></div></div>':''
+    const quickAgents=s.agents.filter(a=>a.quick_access&&matchesPin(a)).sort((a,b)=>(a.quick_access_order||0)-(b.quick_access_order||0))
+    const quickHtml=quickAgents.length?'<div class="quickSection"><div class="gRow quickHead"><button class="fold" aria-expanded="'+quickOpen+'" data-act="foldQuick">'+
+      '<i class="arrow"></i><span class="nm">Accès rapides</span></button><span class="folderCount">'+quickAgents.length+'</span></div>'+
+      (quickOpen?quickAgents.map(a=>person(a,true,{inQuick:true,useBadge:hasLabels()})).join(''):'')+'</div>':''
+
+    let bodyHtml=''
+    if(mode==='labels'&&hasLabels()){
+      const rootItems=containerItems({labels:s.labels,agents:s.agents,agentLabels:s.agentLabels},null)
+      bodyHtml=rootItems.map(entry=>{
+        if(entry.kind==='label')return labelBranch(entry.item,0)
+        if(!matchesPin(entry.item))return ''
+        return person(entry.item,false,{parentLabel:null,useBadge:true})
+      }).join('')
+      if(!s.offline)bodyHtml+='<div class="rootTailDrop" data-root-tail="1"></div>'
+      const labelled=new Set((s.agentLabels||[]).map(x=>x.agent))
+      const unclassified=s.agents.filter(a=>!labelled.has(a.id)&&a.root_order==null&&matchesPin(a))
+      const isUngrOpen=ungroupedOpen===null?(labelled.size===0&&unclassified.length>0):ungroupedOpen
+      if(unclassified.length){
+        const byRepo=Map.groupBy(unclassified,a=>a.project)
+        const ungrBody=isUngrOpen?[...byRepo.entries()].map(([pid,rows])=>{
+          const p=project(pid)
+          return '<div class="treeNode"><div class="ungrRepo"><strong>'+esc(p?.name||'Projet')+'</strong><span class="folderCount">'+rows.length+'</span></div>'+
+            rows.map(a=>person(a,true,{useBadge:true,inUngrouped:true})).join('')+'</div>'
+        }).join(''):''
+        bodyHtml+='<div class="ungrSection"><div class="gRow"'+(!s.offline?' data-unclassify-drop="1"':'')+'><button class="fold" aria-expanded="'+isUngrOpen+'" data-act="foldUngrouped">'+
+          '<i class="arrow"></i><span class="nm">Non classés</span></button><span class="folderCount">'+unclassified.length+'</span></div>'+
+          (isUngrOpen?'<div class="treeBranch">'+ungrBody+'</div>':'')+'</div>'
+      }
+      if(!s.offline)bodyHtml+=button('newLabel','FolderPlus','Nouveau dossier','Créer un dossier global à la racine.','fill navTool','')
+    }else{
+      const bps=s.businessProjects||[]
+      const covered=new Set()
+      bodyHtml=bps.map(bp=>{
+        for(const p of s.projects)if(p.business_project===bp.id)covered.add(p.id)
+        return businessProjectBranch(bp)
+      }).join('')+s.projects.filter(p=>!covered.has(p.id)).map(p=>branch(p)).join('')+
+        (!remote()&&s.projects.length>1?button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool'):'')+
+        button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur le Mac. Les documents restent à cet emplacement.','fill navTool')
+    }
+    const changed=draw(nav(),controlsHtml+multiHtml+quickHtml+bodyHtml)
     nav().scrollTop=scroll
+    if(changed&&!s.offline&&mode==='labels'&&hasLabels()){
+      attachSidebarDnd(nav(),{
+        state:s,selectedIds,selectedFrom,visibleOrder:visibleAgentOrder,
+        onSpringOpen:async lid=>{
+          const l=label(lid)
+          if(remote()){s.view.expanded??={};s.view.expanded['lbl:'+lid]=true;navigation();return}
+          if(l&&l.collapsed){await api.label({data:{id:lid,collapsed:false}});await go('refresh')}
+        },
+        onUnclassify:async ids=>{
+          await api.reorderTree({unclassify:true,moving:ids.map(id=>({kind:'agent',id}))})
+          ungroupedOpen=true
+          selectedIds.clear();selectedFrom.clear()
+          await go('refresh')
+          toast(ids.length>1?ids.length+' fils déplacés dans Non classés.':'Fil déplacé dans Non classés.')
+        },
+        onReorder:async({parent,movingRefs,anchorRef,pos,removeFromLabel,copy})=>{
+          const existing=containerItems({labels:s.labels,agents:s.agents,agentLabels:s.agentLabels},parent)
+          const ordered=computeInsertList(existing,movingRefs,anchorRef,pos)
+          await api.reorderTree({parent,moving:movingRefs,order:ordered,removeFromLabel,copy})
+          if(parent){
+            if(remote()){s.view.expanded??={};s.view.expanded['lbl:'+parent]=true}
+            else{const l=label(parent);if(l?.collapsed)await api.label({data:{id:parent,collapsed:false}})}
+          }
+          await go('refresh')
+        }
+      })
+    }
   }
   const unseen=s.alerts.filter(a=>!a.seen).length
   const available=s.p!=null
@@ -218,23 +379,43 @@ export function homeScreen(){
 
 // Menu contextuel et fiche partagent les mêmes commandes.
 async function context(value,el,event){
-  const [type,id]=value.split(':')
+  const parts=value.split(':')
+  const type=parts[0],id=parts[1],ctxLabel=parts[2]||''
   const pos=event?.type==='contextmenu'?{x:event.clientX,y:event.clientY}:null
   const head=title=>'<span class="menuTitle">'+esc(title)+'</span>'
-  const p=project(id),a=agent(id),g=group(id)
+  const p=project(id),a=agent(id),g=group(id),l=label(id)
   let html
+  if(type==='agent'&&a&&!s.offline&&selectedIds.size>=2&&selectedIds.has(id)){
+    const n=selectedIds.size
+    html=head(n+' fils sélectionnés')+
+      item('openLabelsMenu','Tags','Libellés…','Ajouter ou retirer des dossiers sur ces '+n+' fils.',id+':'+ctxLabel)+
+      item('multiNewLabel','FolderPlus','Créer un dossier avec ces '+n+' fils','Créer un nouveau dossier et y classer cette sélection.',id)+
+      '<hr>'+(!remote()?item('batchPin','Pin','Épingler / Désépingler','Basculer l’épingle en tête de dossier pour ces '+n+' fils.',id):'')+
+      item('batchQuick','Zap','Accès rapides','Ajouter ou retirer ces '+n+' fils des accès rapides.',id)+
+      (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Retirer ces '+n+' fils de « '+esc(label(ctxLabel)?.name||'ce dossier')+' » sans supprimer les conversations.',id+':'+ctxLabel):'')
+    return popup(el,html,'',pos)
+  }
   const move=a&&canTransfer()?item('transfer','ArrowRightLeft',transferText(a),'Déplacer les fils, les pièces et les brouillons. La session et le dossier restent sur leur machine.',id):''
   if(type==='agent'&&a&&(moving(a)||remote()))html=head(a.name)+
+    (!moving(a)&&!s.offline?item('openLabelsMenu','Tags','Libellés…','Choisir un ou plusieurs dossiers pour cet agent (façon Gmail).',id+':'+ctxLabel):'')+
     item('profile','Contact','Voir la fiche','Consulter le rôle et les consignes.',id)+move+
     item('history','History','Ses conversations','Retrouver ses fils et ses archives.',id)+
-    (moving(a)?'':item('new','MessageSquarePlus','Nouveau fil','Conversation vide sans créer un autre agent.',id))
+    (moving(a)?'':item('new','MessageSquarePlus','Nouveau fil','Conversation vide sans créer un autre agent.',id))+
+    (!moving(a)&&!s.offline?'<hr>'+item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
+      (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):''):'')
   else if(type==='agent'&&a)html=head(a.name)+move+
+    item('openLabelsMenu','Tags','Libellés…','Choisir un ou plusieurs dossiers pour cet agent (façon Gmail).',id+':'+ctxLabel)+
     item('profile','Contact','Modifier la fiche','Nom, consignes, groupe et réglages par défaut de cet agent.',id)+
     (api.archiveList&&a.kind==='contact'?item('agentArchive','History','Retrouver son historique','Chercher l’identité exacte de ce contact dans les archives locales.',id):'')+
     item('history','History','Ses conversations','Retrouver les autres fils de cet agent. Les archives restent consultables.',id)+
     item('new','MessageSquarePlus','Nouveau fil','Conversation vide avec cet agent. Aucun agent supplémentaire ne sera lancé.',id)+
-    '<hr>'+item('pinAgent','Star',a.favorite?'Retirer des favoris':'Ajouter aux favoris','Modifier le raccourci de cet agent dans la colonne de gauche.',id)+
-    item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id)
+    '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler dans son dossier','Garder cet agent en tête de son dossier.',id)+
+    item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
+    (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))
+  if(type==='label'&&l&&!s.offline)html=head(l.name)+
+    item('newLabel','FolderPlus','Créer un sous-dossier','Ajouter un dossier fils dans '+l.name+'.',id)+
+    item('editLabel','Pencil','Renommer ou déplacer','Changer le nom ou le dossier parent.',id)+
+    '<hr>'+item('unlabel','FolderMinus','Dissoudre le dossier','Remonter les sous-dossiers au niveau supérieur sans supprimer les conversations.',id)
   if(type==='project'&&p&&!remote())html=head(p.name)+
     item('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent du projet existant.',id)+
     item('newGroup','FolderPlus','Créer un groupe','Ranger vos agents. Vous pourrez imbriquer les groupes.',id)+
@@ -257,6 +438,102 @@ async function context(value,el,event){
   }
   if(html)popup(el,html,'',pos)
 }
+function openLabelDialog(parentId='',assignIds=[],existing=null){
+  const heading=existing?'Modifier le dossier':assignIds.length?'Créer un dossier avec '+assignIds.length+(assignIds.length>1?' fils':' fil'):parentId?'Créer un sous-dossier':'Créer un dossier'
+  formDialog(heading,
+    input('name','Nom du dossier',existing?.name||'','required maxlength="180" autocapitalize="sentences"')+
+    select('parent','Emplacement',labelOptions(existing?.id||null),existing?existing.parent||'':parentId)+
+    (assignIds.length?check('moveMode','Déplacer '+(assignIds.length>1?'ces fils':'ce fil')+' dedans (décocher pour ajouter le libellé en plus)',true):''),
+    existing?'Enregistrer':'Créer',async v=>{
+      const row=await api.label({data:{id:existing?.id,name:v.name,parent:v.parent||null}})
+      if(assignIds.length){
+        await api.setAgentLabels(v.moveMode?{agents:assignIds,replace:[row.id],manual:true}:{agents:assignIds,add:[row.id],manual:true})
+        selectedIds.clear()
+      }
+      navViewPref='labels'
+      await go('refresh')
+      toast(existing?'Dossier mis à jour.':'Dossier « '+row.name+' » créé.')
+    })
+}
+function openLabelsDialog(agentIds){
+  const list=agentIds.map(agent).filter(Boolean)
+  if(!list.length)return
+  const sorted=s.labels.slice().sort((a,b)=>labelPath(s.labels,a.id).localeCompare(labelPath(s.labels,b.id),'fr'))
+  const d=dialog(list.length>1?'Libellés · '+list.length+' fils':'Libellés · '+list[0].name,
+    '<div class="stack">'+
+    (sorted.length?note('Cochez un ou plusieurs dossiers (façon Gmail). Aucune conversation n’est supprimée.'):empty('Aucun dossier global','Créez un premier dossier pour classer vos agents librement.'))+
+    '<div class="historyHits">'+sorted.map(l=>{
+      const cnt=list.filter(a=>agentLabelLinks(a.id).some(x=>x.label===l.id)).length
+      const checked=cnt===list.length,indet=cnt>0&&cnt<list.length
+      const src=list.length===1&&cnt===1?(agentLabelLinks(list[0].id).find(x=>x.label===l.id)?.source==='t3'?'T3':'Bridget'):(indet?cnt+'/'+list.length:'')
+      return '<label class="hit archiveRow"><input type="checkbox" value="'+esc(l.id)+'" '+(checked?'checked':'')+' data-indet="'+(indet?'1':'0')+'">'+
+        '<span class="grow"><strong>'+esc(labelPath(s.labels,l.id))+'</strong></span>'+(src?'<small>'+esc(src)+'</small>':'')+'</label>'
+    }).join('')+'</div><div class="line wrap away">'+
+    '<button type="button" class="bt outlined" id="newLblFromPick">Nouveau dossier…</button>'+
+    button('dismissDialog','','Fermer','Fermer cette fenêtre.','primary')+'</div></div>')
+  for(const box of all('input[data-indet="1"]',d))box.indeterminate=true
+  for(const box of all('input[type=checkbox]',d))box.onchange=async()=>{
+    try{
+      await api.setAgentLabels(box.checked?{agents:agentIds,add:[box.value],manual:true}:{agents:agentIds,remove:[box.value],manual:true})
+      await go('refresh')
+    }catch(e){box.checked=!box.checked;fail(e)}
+  }
+  $('#newLblFromPick',d).onclick=()=>{closeDialog();openLabelDialog('',agentIds)}
+}
+function openBatchPicker(mode,el){
+  const ids=[...selectedIds]
+  if(ids.length<2)return
+  const sorted=s.labels.slice().sort((a,b)=>labelPath(s.labels,a.id).localeCompare(labelPath(s.labels,b.id),'fr'))
+  const html='<span class="menuTitle">'+(mode==='move'?'Déplacer '+ids.length+' fils vers':'Ajouter un libellé à '+ids.length+' fils')+'</span>'+
+    sorted.map(l=>item(mode==='move'?'batchApplyMove':'batchApplyAdd','Folder',labelPath(s.labels,l.id),'',l.id)).join('')+
+    (mode==='move'?'<hr>'+item('batchApplyUnclassify','FolderMinus','Déplacer dans Non classés','Retirer tous les libellés de ces '+ids.length+' fils.',''):'')
+  popup(el,html)
+}
+export function openBusinessProjectsModal(){
+  const bps=s.businessProjects||[]
+  const d=dialog('Projets métier et répertoires',
+    '<div class="stack">'+note('Chaque répertoire appartient à un seul projet métier (1 Projet → N Répertoires) pour partager le nom et la liaison Kairn. Git, le terminal et Iris restent propres à chaque répertoire.')+
+    '<h3>Projets métier</h3><div class="historyHits">'+bps.map(b=>{
+      const count=s.projects.filter(p=>p.business_project===b.id).length
+      return '<div class="hit archiveRow"><span class="grow"><strong>'+esc(b.name)+'</strong><small>'+count+(count>1?' répertoires':' répertoire')+(b.kairn_project?' · Kairn : '+esc(b.kairn_project):'')+'</small></span>'+
+        '<button type="button" class="bt outlined small" data-edit-bp="'+esc(b.id)+'">Modifier</button></div>'
+    }).join('')+'</div>'+
+    '<h3>Répertoires sur disque</h3><div class="historyHits">'+s.projects.map(p=>'<div class="hit archiveRow"><span class="grow"><strong>'+esc(p.name)+'</strong><small>'+esc(p.root)+'</small></span>'+
+      '<select class="textBox" data-assign-repo="'+esc(p.id)+'" aria-label="Projet métier de '+esc(p.name)+'">'+
+      bps.map(b=>'<option value="'+esc(b.id)+'" '+(b.id===p.business_project?'selected':'')+'>'+esc(b.name)+(b.kairn_project?' · Kairn: '+esc(b.kairn_project):'')+'</option>').join('')+
+      '</select></div>').join('')+'</div>'+
+    '<div class="line wrap away"><button type="button" class="bt outlined" id="newBpBtn">Nouveau projet métier</button>'+
+    button('dismissDialog','','Fermer','Fermer cette fenêtre.','primary')+'</div></div>','wide')
+  for(const btn of all('[data-edit-bp]',d))btn.onclick=()=>{
+    const cur=businessProject(btn.dataset.editBp)
+    if(!cur)return
+    formDialog('Modifier le projet métier',
+      input('name','Nom du projet métier',cur.name,'required maxlength="180"')+
+      input('kairnProject','Projet Kairn partagé (laisser vide pour utiliser celui de chaque répertoire)',cur.kairn_project||'','maxlength="160"'),
+      'Enregistrer',async v=>{
+        await api.businessProject({data:{id:cur.id,name:v.name,kairnProject:v.kairnProject}})
+        await go('refresh')
+        openBusinessProjectsModal()
+      })
+  }
+  for(const sel of all('[data-assign-repo]',d))sel.onchange=async()=>{
+    try{
+      await api.assignBusinessProject({project:sel.dataset.assignRepo,businessProject:sel.value})
+      await go('refresh')
+      toast('Répertoire rattaché au projet métier.')
+    }catch(e){fail(e)}
+  }
+  $('#newBpBtn',d).onclick=()=>{
+    formDialog('Nouveau projet métier',
+      input('name','Nom du projet métier','','required maxlength="180" placeholder="ex. Twinz, Outils, SNCF"')+
+      input('kairnProject','Projet Kairn partagé (facultatif)','','maxlength="160" placeholder="ex. parix"'),
+      'Créer',async v=>{
+        await api.businessProject({data:{name:v.name,kairnProject:v.kairnProject}})
+        await go('refresh')
+        openBusinessProjectsModal()
+      })
+  }
+}
 
 function groupForm(p,parent,g){
   formDialog(g?'Modifier le groupe':parent?'Créer un sous-groupe':'Créer un groupe',
@@ -268,16 +545,34 @@ function groupForm(p,parent,g){
       await go('refresh')
     })
 }
-export async function reveal(p,id){
+export async function reveal(p,id,agentId=null){
   if(remote()){
     s.view.expanded??={}
     s.view.expanded[p.id]=true
     for(let g=group(id);g;g=group(g.parent))s.view.expanded[g.id]=true
+    if(agentId){
+      const links=agentLabelLinks(agentId)
+      if(links.length){
+        for(const x of links){
+          for(let l=label(x.label);l;l=label(l.parent))s.view.expanded['lbl:'+l.id]=true
+        }
+      }else if(hasLabels())ungroupedOpen=true
+    }
     return
   }
   if(p.collapsed)await api.editProject({id:p.id,collapsed:false})
   for(let parent=group(id);parent;parent=group(parent.parent)){
     if(parent.collapsed)await api.group({project:p.id,data:{id:parent.id,collapsed:false}})
+  }
+  if(agentId&&hasLabels()){
+    const links=agentLabelLinks(agentId)
+    if(links.length){
+      for(const x of links){
+        for(let l=label(x.label);l;l=label(l.parent)){
+          if(l.collapsed)await api.label({data:{id:l.id,collapsed:false}})
+        }
+      }
+    }else if(agent(agentId)?.root_order==null)ungroupedOpen=true
   }
 }
 function basicFields(p,a){
@@ -285,7 +580,7 @@ function basicFields(p,a){
     area('mandate',a.kind==='contact'?'Consignes jointes à mes messages':'Rôle et consignes',a.mandate,'maxlength="8000" placeholder="Ce que cet agent doit faire et les limites à respecter"')+
     select('groupId','Groupe',groups(p),a.groupId)+
     '<div class="checkedLine">'+check('pilot','Pilote',a.pilot,'Afficher la couronne et classer cet agent en premier dans son groupe.')+
-    check('favorite','Favori',a.favorite,'Créer un raccourci au-dessus des projets.')+'</div>'
+    check('favorite','Épinglé',a.favorite,'Garder cet agent en tête de son dossier.')+'</div>'
 }
 function lifetime(a){
   return select('lifetime','Durée de vie',[['persistent','Permanent'],['temporary','Temporaire']],a.lifetime||'persistent')+
@@ -464,7 +759,7 @@ async function openAgent(id,force){
     if(!a)return addAgent(s.p?.id||'')
     await go('save')
     $('#find').value=''
-    await reveal(project(a.project),a.groupId)
+    await reveal(project(a.project),a.groupId,a.id)
     await go('refresh')
     const previous=force?null:agent(a.id).latest
     if(!previous&&moving(a))return history(a.id)
@@ -504,7 +799,119 @@ export function startNavigation(){
       if(a.project!==s.p?.id)await go('home',a.project)
       await go('panel',{type:'profile',id:a.id,label:a.name})
     },
-    agent:id=>openAgent(id,false),new:id=>openAgent(id,true),
+    agent:(id,el,event)=>{
+      if(!s.offline&&event&&(event.metaKey||event.ctrlKey||event.shiftKey)&&activeNavMode()==='labels'&&hasLabels()){
+        const order=visibleAgentOrder()
+        const rowParent=el?.closest?.('.aRow')?.dataset?.parentLabel||null
+        if(event.shiftKey&&selectionAnchor){
+          const next=computeRangeSelection(order,selectionAnchor,id,selectedIds,event.metaKey||event.ctrlKey)
+          selectedIds.clear()
+          for(const x of next){
+            selectedIds.add(x)
+            if(!selectedFrom.has(x)){
+              const n=nav().querySelector(`.aRow[data-dnd-agent="${CSS.escape(x)}"]:not([data-quick="1"])`)
+              selectedFrom.set(x,n?.dataset.parentLabel||null)
+            }
+          }
+          selectedFrom.set(id,rowParent)
+        }else{
+          if(selectedIds.size===0&&s.f?.agent&&s.f.agent!==id){
+            selectedIds.add(s.f.agent)
+            const curNode=nav().querySelector(`.aRow.on[data-dnd-agent="${CSS.escape(s.f.agent)}"]`)
+            selectedFrom.set(s.f.agent,curNode?.dataset.parentLabel||null)
+          }
+          if(selectedIds.has(id)){selectedIds.delete(id);selectedFrom.delete(id)}
+          else{selectedIds.add(id);selectedFrom.set(id,rowParent)}
+          selectionAnchor=id
+        }
+        navigation()
+        return
+      }
+      selectedIds.clear();selectedFrom.clear()
+      selectionAnchor=id
+      return openAgent(id,false)
+    },
+    new:id=>openAgent(id,true),
+    navView:mode=>{navViewPref=mode;selectedIds.clear();navigation()},
+    togglePinFilter:()=>{onlyPinned=!onlyPinned;navigation()},
+    foldQuick:()=>{quickOpen=!quickOpen;navigation()},
+    foldUngrouped:()=>{
+      const labelled=new Set((s.agentLabels||[]).map(x=>x.agent))
+      const cur=ungroupedOpen===null?(labelled.size===0):ungroupedOpen
+      ungroupedOpen=!cur
+      navigation()
+    },
+    clearMulti:()=>{selectedIds.clear();selectedFrom.clear();navigation()},
+    multiMove:(_id,el)=>openBatchPicker('move',el),
+    multiAddLabel:(_id,el)=>openBatchPicker('add',el),
+    multiNewLabel:()=>openLabelDialog('',[...selectedIds]),
+    async batchApplyMove(labelId){
+      await api.setAgentLabels({agents:[...selectedIds],replace:[labelId],manual:true})
+      selectedIds.clear()
+      await go('refresh')
+    },
+    async batchApplyAdd(labelId){
+      await api.setAgentLabels({agents:[...selectedIds],add:[labelId],manual:true})
+      await go('refresh')
+    },
+    async batchApplyUnclassify(){
+      await api.reorderTree({unclassify:true,moving:[...selectedIds].map(id=>({kind:'agent',id}))})
+      ungroupedOpen=true
+      selectedIds.clear();selectedFrom.clear()
+      await go('refresh')
+    },
+    async batchPin(){
+      const list=[...selectedIds].map(agent).filter(Boolean)
+      const next=!list.every(a=>a.favorite)
+      for(const a of list)await api.agent({project:a.project,data:{id:a.id,name:a.name,favorite:next}})
+      await go('refresh')
+    },
+    async batchQuick(){
+      const list=[...selectedIds].map(agent).filter(Boolean)
+      await api.setQuickAccess({agents:list.map(a=>a.id),value:!list.every(a=>a.quick_access)})
+      await go('refresh')
+    },
+    openLabelsMenu(val){
+      const [id]=val.split(':')
+      const ids=selectedIds.size>=2&&selectedIds.has(id)?[...selectedIds]:[id]
+      openLabelsDialog(ids)
+    },
+    async removeFromLabel(val){
+      const [id,lblId]=val.split(':')
+      const ids=selectedIds.size>=2&&selectedIds.has(id)?[...selectedIds]:[id]
+      await api.setAgentLabels({agents:ids,remove:[lblId],manual:true})
+      selectedIds.clear()
+      await go('refresh')
+      toast('Retiré du dossier sans supprimer la conversation.')
+    },
+    async toggleQuickAccess(id){
+      const a=agent(id)
+      await api.setQuickAccess({agents:[id],value:!a.quick_access})
+      await go('refresh')
+      toast(a.quick_access?'Retiré des accès rapides.':'Ajouté aux accès rapides.')
+    },
+    async foldLabel(id){
+      const l=label(id)
+      if(!l)return
+      if(remote()){s.view.expanded??={};s.view.expanded['lbl:'+id]=!(s.view.expanded['lbl:'+id]??!l.collapsed);navigation();return}
+      await api.label({data:{id,collapsed:!l.collapsed}})
+      await go('refresh')
+    },
+    newLabel:parentId=>openLabelDialog(parentId||''),
+    editLabel:id=>openLabelDialog('',[],label(id)),
+    unlabel(id){
+      formDialog('Dissoudre '+label(id).name+' ?',note('Les sous-dossiers remontent au niveau supérieur. Les conversations sont conservées.'),'Dissoudre',async()=>{
+        await api.unlabel({id});await go('refresh')
+      })
+    },
+    async foldBusinessProject(id){
+      const bp=businessProject(id)
+      if(!bp)return
+      if(remote()){s.view.expanded??={};s.view.expanded['bp:'+id]=!(s.view.expanded['bp:'+id]??!bp.collapsed);navigation();return}
+      await api.businessProject({data:{id,collapsed:!bp.collapsed}})
+      await go('refresh')
+    },
+    manageBusinessProjects:()=>openBusinessProjectsModal(),
     previous:()=>s.index>0?go('open',{id:s.trail[s.index-1],index:s.index-1}):null,
     forward:()=>s.index<s.trail.length-1?go('open',{id:s.trail[s.index+1],index:s.index+1}):null,
     async pinAgent(id){const a=agent(id);await api.agent({project:a.project,data:{id,name:a.name,favorite:!a.favorite}});await go('refresh')},
@@ -532,6 +939,13 @@ export function startNavigation(){
     clear(){ $('#find').value='';navigation();$('#msg')?.focus() },
     searchPage:offset=>paintSearch($('#find').value.trim(),Number(offset)),
     search(){if(s.compact){s.rail.basculerRail(false);if(s.panel&&innerWidth<1030)doAction('closePanel');fit()}$('#find').focus();$('#find').select()}
+  })
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&selectedIds.size&&!$('#modal')&&!$('#popup')){
+      e.preventDefault()
+      selectedIds.clear()
+      navigation()
+    }
   })
   document.addEventListener('contextmenu',e=>{
     const row=e.target.closest('[data-context]')

@@ -90,7 +90,10 @@ export class Reader {
   close(){this.db.close()}
   version(){return this.read('PRAGMA data_version')[0].data_version}
   index(){
-    return this.read(`SELECT t.thread_id,t.updated_at,t.project_id FROM @pthreads t
+    return this.read(`SELECT t.thread_id,t.updated_at,t.project_id,
+      json_extract(t.payload_json,'$.group.name') AS groupName,
+      json_extract(t.payload_json,'$.pinnedAt') AS pin
+      FROM @pthreads t
       JOIN projection_projects p ON p.project_id=t.project_id
       WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL
       AND (CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent') END) IS NOT 'subagent'`)
@@ -308,10 +311,12 @@ export class Archive {
         const f=s.getThread(row.imported)
         const a=s.must('agents',f.agent)
         requireThat(f.project===project&&a.address===row.address,'Le rattachement ne correspond plus à la source.')
+        s.syncAgentLabelFromT3(a.id,row.group,!!row.pin)
         return f
       }
       const groupId=row.existing?null:this.classify(project,row)
       const a=s.agent(project,{kind:'contact',address:row.address,name:row.title,groupId,pilot:row.title.startsWith('★'),favorite:!!row.pin})
+      s.syncAgentLabelFromT3(a.id,row.group,!!row.pin)
       // Une unique conversation existante peut accueillir son passé. Ne jamais
       // arbitrer entre deux conversations distinctes du même interlocuteur.
       const candidates=s.all(`SELECT t.* FROM threads t WHERE t.agent=? AND t.target=? AND NOT EXISTS

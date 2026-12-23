@@ -193,11 +193,18 @@ test('accès expiré, taille des requêtes, cadence et aucun contournement par u
 })
 
 test('le navigateur et les pairs ne peuvent ni ouvrir un terminal, ni accorder des droits, ni choisir une adresse réseau',async()=>{
-  for(const name of ['terminal','input','project','openFiles','attach','preview','folder','settings','editProject','spawn',
+  for(const name of ['terminal','input','project','openFiles','attach','preview','folder','settings','editProject','businessProject','assignBusinessProject','spawn',
     'archiveImport','archiveList','console','page','deviceCode','deviceRevoke','peer','confirm','decision','constructor','__proto__']){
     assert.equal(allowedRemote(name,{}),false,name)
     await assert.rejects(handleRemote({commands:{[name]:()=>true}},{name,params:{}}),/poste/)
   }
+  for(const name of ['label','unlabel','setAgentLabels','reorderTree','setQuickAccess']){
+    assert.equal(allowedRemote(name,{}),true,name)
+  }
+  // Un client distant ne peut jamais usurper source='t3' (manual:false)
+  const seenRemote=[]
+  await handleRemote({commands:{setAgentLabels:p=>{seenRemote.push(p);return {updated:1}}}},{name:'setAgentLabels',params:{agents:['a1'],add:['l1'],manual:false}})
+  assert.equal(seenRemote[0].manual,true)
   assert.equal(allowedRemote('intervene',{operation:'respond',args:{decision:'accept'}}),false)
   assert.equal(allowedRemote('draft',{}),true)
   const service={commands:{tree:()=>({view:{private:true},prefs:{},projects:[]}),draft:q=>q}}

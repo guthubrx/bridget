@@ -12,10 +12,17 @@ export function attachSample(post,start){
   const archive=post.station.service.archive
   archive.source=sample.source
   archive.identify=keys=>keys.map(k=>sample.ids[k])
+  post.station.sync.available=()=>50*1024**3
   return sample
+}
+async function ensureProjectsView(ui){
+  await ui.locator('.as-nav-stack [data-act=navView], .as-nav-stack [data-act=foldProject]').first().waitFor()
+  const btn=ui.locator('[data-act=navView][data-id=projects]')
+  if(await btn.count()&&await btn.getAttribute('aria-pressed')!=='true')await btn.click()
 }
 export async function visibleUpdate(ui,post,sample){
   const [a]=post.store.all('SELECT id,project FROM agents WHERE address=?',sample.ids.a)
+  await ensureProjectsView(ui)
   const section=ui.locator('[data-act=foldProject][data-id="'+a.project+'"]')
   await section.waitFor()
   if(await section.getAttribute('aria-expanded')==='false')await section.click()
@@ -65,6 +72,7 @@ export async function visibleHistory(ui,post,sample,capture){
     sample.turn('e',2,[])
     const f=await waiting.promise
     await ui.reload({waitUntil:'domcontentloaded'})
+    await ensureProjectsView(ui)
     const section=ui.locator('[data-act=foldProject][data-id="'+f.project+'"]')
     await section.waitFor()
     if(await section.getAttribute('aria-expanded')==='false')await section.click()
@@ -90,6 +98,7 @@ export async function visibleHistory(ui,post,sample,capture){
 // et Entrée précèdent la réponse du service, comme sur une liaison distante.
 export async function visibleSearch(ui,post,capture){
   const field=ui.locator('#find')
+  await ensureProjectsView(ui)
   const group=ui.locator('.as-nav-stack [data-act="foldGroup"][aria-expanded="true"]').filter({hasText:'Études'}).first()
   await group.click()
   await ui.locator('.as-nav-stack [data-act="foldGroup"][aria-expanded="false"]').filter({hasText:'Études'}).first().waitFor()

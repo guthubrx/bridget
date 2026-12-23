@@ -79,8 +79,9 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
 #tools .bt{height:30px}
 #tools .bt>span{font-size:12px}
 #heading{flex:1;overflow:hidden}
-#heading .name{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52%;height:34px;text-align:left;flex:none}
-#heading .topic{display:flex;align-items:center;justify-content:flex-start;min-width:0;flex:0 1 auto;padding-left:4px;font-size:13px;color:var(--muted);font-weight:490;gap:3px}
+#heading .name{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52%;height:30px;text-align:left;flex:none}
+#heading .compactTopic{height:30px;width:30px}
+#heading .topic{display:flex;align-items:center;justify-content:flex-start;min-width:0;flex:0 1 auto;height:30px;padding-left:4px;font-size:13px;color:var(--muted);font-weight:490;gap:3px}
 #heading .topic::before{margin-right:5px}
 #heading .topic span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 #heading .topic svg{opacity:0}

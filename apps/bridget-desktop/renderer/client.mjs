@@ -29,7 +29,7 @@ function scoped(name,params){
 const localOnly=new Set(['stations','devices','deviceCode','deviceRevoke','ready','copy','version','closeReady','listen',
   'pageBounds','page','external','savePiece'])
 const forbidden=new Set(['project','archiveList','archiveImport','syncControl','input','terminal','preview','folder','spawn','attach','diff','settings',
-  'editProject','group','ungroup','agent','types','deviceCode','deviceRevoke','devices','decision','confirm','link'])
+  'editProject','businessProject','assignBusinessProject','group','ungroup','agent','types','deviceCode','deviceRevoke','devices','decision','confirm','link'])
 const safeURL=address=>{
   const u=new URL(address)
   if(!['https:','http:'].includes(u.protocol)||u.username||u.password)throw Error('Adresse web non autorisée.')

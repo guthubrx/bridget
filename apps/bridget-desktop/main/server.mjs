@@ -20,7 +20,7 @@ import { ArchiveSync } from './sync.mjs'
 import { connectPeers, stationId } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
 
-const modifying=new Set(['agent','project','group','ungroup','editProject','editThread','newThread','draft','changeTarget','back',
+const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','draft','changeTarget','back',
   'send','intervene','attachIncoming','settings','link','transform','spawn','archiveImport','confirm'])
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
@@ -337,7 +337,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       timer=setTimeout(inspect,jobs.length?5500:16000)
     }
     inspect()
-    return {service,stop,invoke,portal:servers.length>1?servers[0]:null}
+    return {service,sync,stop,invoke,portal:servers.length>1?servers[0]:null}
   }catch(error){await stop();throw error}
 }
 
