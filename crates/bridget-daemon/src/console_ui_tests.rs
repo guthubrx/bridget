@@ -1514,7 +1514,25 @@ async fn spec412_modele_b_backend_features_and_routes() {
     let empty = crate::usage_quotas::compute_headroom_verdict(&[], &policy, now);
     assert_eq!(empty.verdict, "unknown");
     assert!(!empty.can_run_heavy_batch);
-    let verdict = crate::usage_quotas::compute_headroom_verdict(&[sub], &policy, now);
+    // Un compte déconnecté, même à 100 %, ne donne jamais le feu vert.
+    let mut gone = sub.clone();
+    gone.engine = "codex".into();
+    gone.source_state = "inactive_cached".into();
+    gone.logged_in = Some(false);
+    gone.windows[0].remaining_percent = Some(100);
+    gone.windows[0].used_percent = Some(0);
+    let only_gone =
+        crate::usage_quotas::compute_headroom_verdict(std::slice::from_ref(&gone), &policy, now);
+    assert_eq!(only_gone.verdict, "unknown");
+    assert!(!only_gone.can_run_heavy_batch);
+    let verdict = crate::usage_quotas::compute_headroom_verdict(&[gone, sub], &policy, now);
+    assert!(
+        verdict
+            .summary_fr
+            .contains("78 % restants sur Antigravity · perso@example.com"),
+        "{}",
+        verdict.summary_fr
+    );
     assert_eq!(verdict.verdict, "go");
     assert!(verdict.can_run_heavy_batch);
     assert_eq!(verdict.opportunities.len(), 1);

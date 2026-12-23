@@ -1219,6 +1219,10 @@ pub(crate) fn compute_headroom_verdict(
     let mut live_weekly_count = 0usize;
 
     for sub in subscriptions {
+        // Un compte déconnecté garde son dernier relevé, mais n'offre rien.
+        if sub.logged_in == Some(false) {
+            continue;
+        }
         if !matches!(
             sub.source_state.as_str(),
             "live_probe" | "observed" | "stale_reset" | "inactive_cached"
@@ -1295,14 +1299,16 @@ pub(crate) fn compute_headroom_verdict(
         (
             "go".to_string(),
             format!(
-                "Feu vert : {} % disponibles sur {} (remise à zéro dans {} h).",
+                "Feu vert : {} % disponibles sur {} · {} (remise à zéro dans {} h).",
                 top.remaining_percent,
+                provider_display_name(&top.engine),
                 top.account_label,
                 hrs.max(1)
             ),
             format!(
-                "GO: {}% left on {} (resets in {}h).",
+                "GO: {}% left on {} · {} (resets in {}h).",
                 top.remaining_percent,
+                provider_display_name(&top.engine),
                 top.account_label,
                 hrs.max(1)
             ),
@@ -1312,14 +1318,16 @@ pub(crate) fn compute_headroom_verdict(
         (
             "go".to_string(),
             format!(
-                "Feu vert : marge disponible ({} % restants sur {}, +{} pts de retard de consommation).",
+                "Feu vert : marge disponible ({} % restants sur {} · {}, +{} pts de retard de consommation).",
                 top.remaining_percent,
+                provider_display_name(&top.engine),
                 top.account_label,
                 top.lag_points.max(0)
             ),
             format!(
-                "GO: headroom available ({}% left on {}, +{} pts under pace).",
+                "GO: headroom available ({}% left on {} · {}, +{} pts under pace).",
                 top.remaining_percent,
+                provider_display_name(&top.engine),
                 top.account_label,
                 top.lag_points.max(0)
             ),
