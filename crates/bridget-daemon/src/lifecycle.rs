@@ -17,7 +17,7 @@ use bridget_transport::{ResolvedAgentDefinition, SpawnRefusal};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const BASELINE_ENV: &[&str] = &["HOME", "PATH", "USER", "LANG", "TMPDIR"];
@@ -729,6 +729,15 @@ pub fn build_environment(
         env.insert("CLAUDE_CONFIG_DIR".to_string(), OsString::from(profile));
         if definition.capabilities.account_profiles {
             let anthropic = Path::new(profile).join("anthropic");
+            // Un profil connecté hors de Bridget n'a pas ce dossier. Il est vide et
+            // propre au profil déjà contrôlé : le créer évite un refus sans cause visible.
+            if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&anthropic)
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(SpawnRefusal::EnvUnfit {
+                    detail: format!("profil Anthropic non créé {}: {error}", anthropic.display()),
+                });
+            }
             validate_provider_profile_directory(&anthropic.to_string_lossy(), "Anthropic")?;
             env.insert("ANTHROPIC_CONFIG_DIR".into(), anthropic.into_os_string());
         }

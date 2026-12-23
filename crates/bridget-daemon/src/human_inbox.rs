@@ -629,6 +629,10 @@ pub fn push_to_channel(
                             error.kind(),
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                         ) => {}
+                    // Le canal a fini sans tout lire : son code de sortie dit pourquoi.
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                        written = payload.len();
+                    }
                     Err(error) => return Err(format!("stdin: {error}")),
                 }
                 if written == payload.len() {

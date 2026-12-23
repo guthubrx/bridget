@@ -220,12 +220,60 @@ def mapping_matches(mapping, host, cwd, machine_id=None):
     local = mapping_for_origin(mapping, machine_id, host)
     return local is not None and contained(cwd, absolute(local["source_root"]))
 
+def overlapping(first, second):
+    first, second = absolute(first), absolute(second)
+    return contained(first, second) or contained(second, first)
+
+def readable_additional_root(mapping):
+    """Mêmes règles que le lecteur Rust : un seul écart rendrait tout le registre illisible."""
+    extra = mapping["additional_root"]
+    return (isinstance(extra, dict)
+            and set(extra) == {"source_root", "source_uid", "source_mode", "access",
+                               "remote_root", "remote_uid", "remote_mode"}
+            and all(type(extra[k]) is int and 0 <= extra[k] <= 0xFFFFFFFF
+                    for k in ("source_uid", "source_mode", "remote_uid", "remote_mode"))
+            and extra["access"] == "inherit" and extra["remote_mode"] == 0o700
+            and extra["source_mode"] <= 0o777 and extra["source_mode"] & 0o700 == 0o700
+            and not overlapping(mapping["source_root"], extra["source_root"])
+            and not overlapping(mapping["remote_root"], extra["remote_root"]))
+
+def approved_elsewhere(registry, origin_host):
+    """Sources additionnelles déjà approuvées pour cet hôte, sur n'importe quelle machine.
+
+    Une machine neuve n'a encore aucune correspondance : elle reprend la même
+    source. Seule la source compte ; la destination reste un dossier privé neuf.
+    """
+    return [m["additional_root"] for selected in registry.get("machines", {}).values()
+            if selected.get("enabled") is True
+            for m in selected.get("mappings", {}).values()
+            if m["source_host"] == origin_host and m.get("additional_root")]
+
+def inherited_source(registry, origin_host):
+    """L'unique source approuvée ailleurs et encore conforme sur ce disque, sinon rien.
+
+    Une déclaration périmée ou deux sources possibles ne doivent ni bloquer une
+    mission, ni conduire à un choix arbitraire.
+    """
+    found = []
+    for extra in approved_elsewhere(registry, origin_host):
+        extra = {k: extra.get(k) for k in ("source_root", "source_uid", "source_mode", "access")}
+        try:
+            # lstat : un lien ou un fichier mis à la place du dossier ne vaut pas accord.
+            info = absolute(extra["source_root"]).lstat()
+        except OSError:
+            continue
+        if (extra not in found and stat.S_ISDIR(info.st_mode) and info.st_uid == extra["source_uid"]
+                and stat.S_IMODE(info.st_mode) == extra["source_mode"]):
+            found.append(extra)
+    return found[0] if len(found) == 1 else None
+
 def repaired_mapping(selected, request, key, mapping):
     """Compléter seulement une autorisation additionnelle déjà approuvée."""
     if mapping.get("additional_root") is not None or mapping["source_host"] != request["origin_host"]:
         return mapping
     requested = request.get("additional_root")
-    if not requested:
+    # Deux racines qui se recouvrent rendraient tout le registre illisible.
+    if not requested or overlapping(mapping["source_root"], requested["source_root"]):
         return mapping
     fields = ("source_root", "source_uid", "source_mode", "access")
     allowed = {json.dumps(m["additional_root"], sort_keys=True) for m in selected.get("mappings", {}).values()
@@ -233,15 +281,18 @@ def repaired_mapping(selected, request, key, mapping):
                and all(m["additional_root"].get(k) == requested.get(k) for k in fields)}
     if not allowed:
         return mapping
-    # Une même source avec des droits ou identités cibles différents reste ambiguë.
+    # Plusieurs destinations possibles : ne pas choisir, et ne pas refuser un projet
+    # qui fonctionne sans cette déclaration.
     candidates = [json.loads(value) for value in sorted(allowed)]
-    require(len({(e["remote_root"], e["remote_uid"], e["remote_mode"]) for e in candidates}) == 1,
-            "project_preparation_additional_root_changed")
+    if len({(e["remote_root"], e["remote_uid"], e["remote_mode"]) for e in candidates}) != 1:
+        return mapping
     revision = mapping.get("mapping_revision")
     require(type(revision) is int and revision > 0, "project_preparation_mapping_changed")
     # Reprendre exactement une destination déjà approuvée sur cette machine,
     # sans créer une racine ni élargir un chemin à partir du nom du projet.
     extra = dict(candidates[0])
+    if overlapping(mapping["remote_root"], extra["remote_root"]):
+        return mapping
     return dict(mapping, additional_root=extra, mapping_revision=revision + 1)
 
 
@@ -302,7 +353,8 @@ def select_mapping(selected, request, registry=None):
                    remote_root=str(base / "repository"),
                    expected_git_identity=str(base / "mirror.git"), mapping_revision=1)
     extra = request.get("additional_root")
-    if extra:
+    # Deux racines qui se recouvrent rendraient tout le registre illisible.
+    if extra and not overlapping(source, extra["source_root"]):
         mapping["additional_root"] = dict(extra, remote_root=str(base / "attachments"),
                                           remote_uid=os.geteuid(), remote_mode=0o700)
     return key, mapping
@@ -469,6 +521,8 @@ def publish_mapping(registry_path, request, key, mapping):
                 out.flush()
                 os.fsync(out.fileno())
     if previous is None or repair:
+        require(not mapping.get("additional_root") or readable_additional_root(mapping),
+                "project_preparation_additional_root_changed")
         mappings[key] = mapping
         atomic_json(registry_path, registry, raw)
 
@@ -492,10 +546,8 @@ def publish_prepared(request):
             # La destination privée change avec le projet ; l'autorisation
             # existante porte sur la source, son propriétaire et son accès.
             source_fields = ("source_root", "source_uid", "source_mode", "access")
-            require(extra is None or any(m.get("additional_root") is not None
-                    and all(m["additional_root"].get(k) == extra.get(k) for k in source_fields)
-                    and m["source_host"] == request["origin_host"]
-                    for m in selected.get("mappings", {}).values()),
+            require(extra is None or any(all(known.get(k) == extra.get(k) for k in source_fields)
+                    for known in approved_elsewhere(registry, mapping["source_host"])),
                     "project_preparation_additional_root_changed")
         publish_mapping(path, request, key, mapping)
         return dict(project_id=key, mapping=mapping)
@@ -727,8 +779,13 @@ def prepare(request):
                   (mapping_for_origin(value, request["machine_id"], request["origin_host"])
                    for value in selected.get("mappings", {}).values())
                   if m is not None and m.get("additional_root")}
+        if not extras and request["machine_id"] != request["origin_host"]:
+            inherited = inherited_source(registry, request["origin_host"])
+            if inherited:
+                request["additional_root"] = inherited
         if extras:
-            roots = {json.loads(e)["source_root"] for e in extras}
+            roots = {tuple(json.loads(e).get(k) for k in ("source_root", "source_uid", "source_mode", "access"))
+                     for e in extras}
             if len(roots) == 1:
                 extra = json.loads(next(iter(extras)))
                 info = absolute(extra["source_root"]).stat()

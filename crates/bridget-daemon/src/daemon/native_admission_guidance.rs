@@ -106,7 +106,7 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
         ),
         "project_preparation_additional_root_changed" => (
             "Faire vérifier l'autorisation de la racine additionnelle déjà utilisée par ce projet.",
-            "La source, son propriétaire, son mode ou son accès diffère de l'autorisation connue, ou cette autorisation manque au maître. Une nouvelle destination privée seule ne change pas ce droit. Le responsable Bridget doit comparer ces champs dans les registres source et maître pour la même machine cible. Conserver les dépôts préparés, la clé et l'enveloppe. Ne pas ajouter un accès pour contourner le refus ; si un nouveau périmètre est réellement nécessaire, demander à l'utilisateur cette seule décision. Ce refus concerne cette admission ; les autres travaux autorisés suivent leur propre état.",
+            "La source, son propriétaire, son mode ou son accès diffère de l'autorisation connue, ou cette autorisation manque au maître. Une nouvelle destination privée seule ne change pas ce droit. Le responsable Bridget doit comparer ces champs dans les trois registres : machine source, maître et machine cible. Une source approuvée pour une autre machine active vaut aussi pour un projet neuf. Conserver les dépôts préparés, la clé et l'enveloppe. Ne pas ajouter un accès pour contourner le refus ; si un nouveau périmètre est réellement nécessaire, demander à l'utilisateur cette seule décision. Ce refus concerne cette admission ; les autres travaux autorisés suivent leur propre état.",
             None,
         ),
         "reply_timeout_out_of_range" => (

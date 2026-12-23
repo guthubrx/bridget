@@ -256,6 +256,11 @@ fn spec221_c06_claude_native_profile_isolates_both_stores_without_settings_overr
         ("PATH".into(), OsString::from("/usr/bin:/bin")),
         ("ANTHROPIC_CONFIG_DIR".into(), OsString::from("/principal")),
     ]);
+    // Un profil connecté hors de Bridget n'a pas ce sous-dossier : il se crée, privé.
+    let anthropic = profile.join("anthropic");
+    fs::remove_dir(&anthropic).unwrap();
+    crate::lifecycle::build_environment(definition, &source).unwrap();
+    assert_eq!(anthropic.symlink_metadata().unwrap().mode() & 0o777, 0o700);
     let env = crate::lifecycle::build_environment(definition, &source).unwrap();
     assert_eq!(env["CLAUDE_CONFIG_DIR"], profile.as_os_str());
     assert_eq!(
