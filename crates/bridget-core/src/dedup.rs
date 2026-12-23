@@ -48,6 +48,13 @@ impl Deduplicator {
         self.enforce_capacity();
     }
 
+    /// Oublie un contenu dont la non-remise est prouvée : le même texte peut
+    /// repartir. La file garde sa marque, sans effet sur une nouvelle entrée.
+    pub fn forget(&mut self, content_key: &str, target: &str) {
+        self.entries
+            .remove(&(content_key.to_string(), target.to_string()));
+    }
+
     pub fn window_secs(&self) -> u64 {
         self.window.as_secs()
     }
@@ -102,6 +109,18 @@ mod tests {
     #[test]
     fn test_duplicate_second_time() {
         let mut d = Deduplicator::new(60);
+        d.mark_sent("key1", "codex-1");
+        assert!(d.is_duplicate("key1", "codex-1"));
+    }
+
+    #[test]
+    fn test_forget_only_releases_one_target() {
+        let mut d = Deduplicator::new(60);
+        d.mark_sent("key1", "codex-1");
+        d.mark_sent("key1", "codex-2");
+        d.forget("key1", "codex-1");
+        assert!(!d.is_duplicate("key1", "codex-1"));
+        assert!(d.is_duplicate("key1", "codex-2"));
         d.mark_sent("key1", "codex-1");
         assert!(d.is_duplicate("key1", "codex-1"));
     }

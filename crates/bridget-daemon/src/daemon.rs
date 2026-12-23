@@ -13526,7 +13526,7 @@ fn prepare_dispatch(
             return Err((
                 "duplicate_content",
                 format!(
-                    "doublon de contenu : le même texte est déjà parti vers ce destinataire il y a moins de {} s. S'il attend encore, ne pas le renvoyer. S'il a expiré sans être remis (bridget_ledger, state=timed_out), attendre la fin de ce délai puis le renvoyer avec une nouvelle clé et un reply_timeout plus long.",
+                    "doublon de contenu : le même texte est déjà parti vers ce destinataire il y a moins de {} s. S'il attend encore, ne pas le renvoyer. S'il a expiré (bridget_ledger, state=timed_out), sa non-remise n'est pas encore prouvée : attendre la fin de ce délai, relire son sort, puis le renvoyer avec une nouvelle clé et un reply_timeout plus long.",
                     st.deduplicator.window_secs()
                 ),
             ));

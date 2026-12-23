@@ -26440,6 +26440,21 @@ fn expiration_avant_demarrage_sans_injection_distingue_le_recu_d_outcome_unknown
             .unwrap()
             .delivery_generation
     };
+    let resend = |key: &str| {
+        let answer = handle_wrapper_message(
+            "peer-client",
+            WrapperToDaemon::SendIdempotent {
+                message: message.clone(),
+                message_id: key.into(),
+                issued_at: unix_now_secs(),
+            },
+            &shared,
+        );
+        serde_json::to_string(&answer).unwrap()
+    };
+    // Sort encore inconnu : le même texte reste un doublon.
+    let early = resend("expired-before-start-early");
+    assert!(early.contains("duplicate_content"), "{early}");
     // Le pont rapporte DeliveryIndeterminate puis DeliveryRejected attestant la non-injection.
     assert!(
         handle_wrapper_message(
@@ -26470,7 +26485,7 @@ fn expiration_avant_demarrage_sans_injection_distingue_le_recu_d_outcome_unknown
     let replay = handle_wrapper_message(
         "peer-client",
         WrapperToDaemon::SendIdempotent {
-            message,
+            message: message.clone(),
             message_id: "expired-before-start-1".into(),
             issued_at,
         },
@@ -26505,6 +26520,12 @@ fn expiration_avant_demarrage_sans_injection_distingue_le_recu_d_outcome_unknown
         .find(|m| m.id == "expired-before-start-1")
         .expect("message présent au ledger");
     assert_eq!(entry.delivery_status, None);
+    // Non-remise prouvée : le même texte repart sous une nouvelle clé, une fois.
+    let again = resend("expired-before-start-2");
+    assert!(!again.contains("duplicate_content"), "{again}");
+    assert!(again.contains("delivery_id"), "{again}");
+    let twice = resend("expired-before-start-3");
+    assert!(twice.contains("duplicate_content"), "{twice}");
     drop(shared);
     let _ = std::fs::remove_file(config.db_path);
 }

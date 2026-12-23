@@ -1224,11 +1224,15 @@ pub(super) fn on_delivery_rejected(
                 && reason.contains("ne l'a pas injectée")
                 && let Some(recipient_instance_id) = st.conn_instances.get(conn_id).cloned()
             {
-                let _ = st.idempotency.settle_delivery_expired_before_start(
+                let settled = st.idempotency.settle_delivery_expired_before_start(
                     &recipient_instance_id,
                     &id,
                     "échéance dépassée avant démarrage : remise non injectée par le pont ; la même clé reste close, utiliser une nouvelle clé si une suite est décidée",
                 );
+                // Jamais remis : le même texte peut repartir aussitôt.
+                for (content_key, target) in settled.unwrap_or_default() {
+                    st.deduplicator.forget(&content_key, &target);
+                }
             }
         }
         let writer = st

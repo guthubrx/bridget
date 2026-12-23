@@ -1352,19 +1352,20 @@ impl IdempotencyStore {
 
     /// Clôture une remise dont l'échéance a expiré avant démarrage et dont le
     /// pont atteste la non-injection certaine : distincte de `indeterminate` /
-    /// `outcome_unknown`. Ne touche jamais une remise déjà `acked`.
+    /// `outcome_unknown`. Ne touche jamais une remise déjà `acked`. Rend les
+    /// empreintes de contenu closes, avec leur cible, pour permettre un renvoi.
     pub fn settle_delivery_expired_before_start(
         &mut self,
         recipient_instance_id: &str,
         message_id: &str,
         reason: &str,
-    ) -> Result<usize, IdempotencyError> {
+    ) -> Result<Vec<(String, String)>, IdempotencyError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows: Vec<(String, String, String)> = {
+        let rows: Vec<(String, String, String, Option<Vec<u8>>)> = {
             let mut stmt = tx.prepare(
-                "SELECT delivery_id, issuer_scope, idempotency_key
+                "SELECT delivery_id, issuer_scope, idempotency_key, message_bytes
                  FROM send_deliveries
                  WHERE recipient_instance_id = ?1
                    AND operation_kind = 'send'
@@ -1372,12 +1373,12 @@ impl IdempotencyStore {
                    AND phase IN ('dispatching', 'indeterminate')",
             )?;
             stmt.query_map(params![recipient_instance_id, message_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
-        let mut settled = 0usize;
-        for (delivery_id, issuer_scope, idempotency_key) in rows {
+        let mut settled = Vec::new();
+        for (delivery_id, issuer_scope, idempotency_key, bytes) in rows {
             let updated = tx.execute(
                 "UPDATE send_deliveries
                  SET phase = 'cancelled', turn_gate = 0
@@ -1397,7 +1398,14 @@ impl IdempotencyStore {
                        AND state = 'dispatching'",
                     params![issuer_scope, idempotency_key, reason],
                 )?;
-                settled += 1;
+                if let Some(message) = bytes.and_then(|bytes| {
+                    serde_json::from_slice::<bridget_core::BridgetMessage>(&bytes).ok()
+                }) {
+                    settled.push((
+                        format!("{issuer_scope}:{}", message.content_key()),
+                        message.to,
+                    ));
+                }
             }
         }
         tx.commit()?;
