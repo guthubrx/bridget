@@ -86,6 +86,7 @@ struct DaemonGuard {
 impl DaemonGuard {
     fn start(binary: &Path, home: &Path) -> Self {
         let mut guard = Self { child: None };
+        let log = home.join("daemon.log");
         guard.child = Some(
             Command::new(binary)
                 .arg("daemon")
@@ -99,17 +100,25 @@ impl DaemonGuard {
                 .env("PATH", env::var("PATH").unwrap_or_default())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(fs::File::create(&log).expect("journal du daemon"))
                 .spawn()
                 .expect("lancer le daemon réel"),
         );
 
         let socket = home.join("state/bridget.sock");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Machine GitHub chargée : 5 s ne suffisaient pas toujours (23/12). Un
+        // daemon déjà arrêté échoue aussitôt, avec sa sortie.
+        let started = Instant::now();
         while UnixStream::connect(&socket).is_err() {
+            let exited = guard
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten());
             assert!(
-                Instant::now() < deadline,
-                "daemon réel non joignable: {socket:?}"
+                exited.is_none() && started.elapsed() < Duration::from_secs(30),
+                "daemon réel non joignable après {:?}, arrêt {exited:?}: {socket:?}\n{}",
+                started.elapsed(),
+                fs::read_to_string(&log).unwrap_or_default()
             );
             thread::sleep(Duration::from_millis(10));
         }
