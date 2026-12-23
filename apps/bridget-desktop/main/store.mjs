@@ -19,7 +19,7 @@ const empty = () => ({text:'',files:[]})
 const decode = row => {
   if (!row) return row
   const result={...row}
-  for(const key of ['pilot','favorite','archived','collapsed','manual','seen','manual_label_override','quick_access']) if (key in result) result[key]=Boolean(row[key])
+  for(const key of ['pilot','favorite','archived','collapsed','manual','seen','manual_label_override','manual_name_override','quick_access']) if (key in result) result[key]=Boolean(row[key])
   for(const key of ['options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn']) {
     if(typeof row[key]==='string') result[key]=JSON.parse(row[key])
   }
@@ -127,6 +127,8 @@ export class Store {
       this.db.exec('ALTER TABLE agents ADD COLUMN root_order INTEGER DEFAULT NULL')
     if(!hasCol('agents','t3_pin'))
       this.db.exec('ALTER TABLE agents ADD COLUMN t3_pin INTEGER DEFAULT NULL')
+    if(!hasCol('agents','manual_name_override'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN manual_name_override INTEGER NOT NULL DEFAULT 0')
     if(!hasCol('agents','voice'))
       this.db.exec("ALTER TABLE agents ADD COLUMN voice TEXT NOT NULL DEFAULT ''")
     if(!hasCol('agents','auto_speak'))
@@ -376,12 +378,29 @@ export class Store {
       return {updated:uniqueAgents.length}
     })
   }
-  syncAgentLabelFromT3(agentId,groupName,pinned){
+  syncAgentLabelFromT3(agentId,groupName,pinned,{threadId=null,title=null}={}){
     if(custody(this,agentId).state!=='active')return false
     const a=this.must('agents',agentId)
     const parts=String(groupName||'').split('/').map(x=>x.replace(/\p{Cc}/gu,' ').trim().slice(0,180)).filter(Boolean).slice(0,12)
+    const cleanTitle=typeof title==='string'?title.replace(/\p{Cc}/gu,' ').trim().slice(0,175):''
     return this.transaction(()=>{
       let changed=false
+      if(cleanTitle){
+        const f=threadId?this.one('SELECT id,title,manual FROM threads WHERE id=?',threadId):null
+        const threadWasManual=Boolean(f?.manual)
+        if(f&&!threadWasManual&&f.title!==cleanTitle){
+          this.run('UPDATE threads SET title=? WHERE id=?',cleanTitle,f.id)
+          changed=true
+        }
+        if(!a.manual_name_override&&!threadWasManual&&a.name!==cleanTitle){
+          const otherActive=threadId?this.one('SELECT 1 FROM threads WHERE agent=? AND id!=? AND archived=0 LIMIT 1',agentId,threadId):null
+          if(!otherActive||(f&&a.name===f.title)){
+            const pilot=cleanTitle.startsWith('★')?1:(a.name.startsWith('★')?0:bit(a.pilot))
+            this.run('UPDATE agents SET name=?, pilot=? WHERE id=?',cleanTitle,pilot,agentId)
+            changed=true
+          }
+        }
+      }
       const pinBit=bit(pinned)
       if(!a.manual_label_override){
         // B1 : au premier passage (t3_pin IS NULL), ne jamais effacer une épingle déjà posée dans Bridget v2.
@@ -567,6 +586,9 @@ export class Store {
       favorite=excluded.favorite,mandate=excluded.mandate,options=excluded.options,lifetime=excluded.lifetime`,
       old.id,project,line(row.name),row.kind,address,row.groupId||null,bit(row.pilot),bit(row.favorite),row.mandate??'',json(row.options??{}),row.lifetime)
     // M1 : un changement manuel d'épingle protège contre l'écrasement par T3 et remonte l'agent en tête de ses dossiers.
+    if(data.id&&'name' in data&&line(row.name)!==old.name){
+      this.run('UPDATE agents SET manual_name_override=1 WHERE id=?',old.id)
+    }
     if(data.id&&'favorite' in data&&Boolean(old.favorite)!==Boolean(row.favorite)){
       this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',old.id)
       if(row.favorite){

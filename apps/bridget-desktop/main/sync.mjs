@@ -153,7 +153,7 @@ export class ArchiveSync {
       this.checked=now
       return
     }
-    const index=new Map((await reader.index()).map(r=>[r.thread_id,r.updated_at+'|'+r.project_id+'|'+(r.groupName||'')+'|'+(r.pin?'1':'0')]))
+    const index=new Map((await reader.index()).map(r=>[r.thread_id,r.updated_at+'|'+r.project_id+'|'+(r.groupName||'')+'|'+(r.pin?'1':'0')+'|'+(r.title||'')]))
     const ids=this.index&&!reset?[...index.keys()].filter(id=>this.index.get(id)!==index.get(id)):undefined
     const rows=ids?.length===0?[]:await this.archive.catalog(reader,null,{ids,known:this.entries})
     const replacing=ids?new Set(ids):null
@@ -224,7 +224,7 @@ export class ArchiveSync {
     if(!entry.target){
       entry.target=await this.archive.syncTarget(entry.row)
       this.dirty=true
-    }else if(this.s.syncAgentLabelFromT3(entry.target.f.agent,entry.row.group,!!entry.row.pin)){
+    }else if(this.s.syncAgentLabelFromT3(entry.target.f.agent,entry.row.group,!!entry.row.pin,{threadId:entry.target.f.id,title:entry.row.hasTitle?entry.row.title:null})){
       this.dirty=true
     }
     writable(this.s,entry.target.f.agent)

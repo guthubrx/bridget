@@ -90,7 +90,7 @@ export class Reader {
   close(){this.db.close()}
   version(){return this.read('PRAGMA data_version')[0].data_version}
   index(){
-    return this.read(`SELECT t.thread_id,t.updated_at,t.project_id,
+    return this.read(`SELECT t.thread_id,t.updated_at,t.project_id,t.title,
       json_extract(t.payload_json,'$.group.name') AS groupName,
       json_extract(t.payload_json,'$.pinnedAt') AS pin
       FROM @pthreads t
@@ -256,12 +256,13 @@ export class Archive {
       for(const [j,row] of slice.entries()){
         const address=ids[j]
         if(wanted&&!wanted.has(address))continue
+        const hasTitle=Boolean(String(row.title||'').replace(/\p{Cc}/gu,' ').trim())
         const title=name(row.title)
         const group=typeof row.groupName==='string'?row.groupName:''
         const root=row.workspace_root
         if(search&&!fold([title,group,root,address].join(' ')).includes(search))continue
         const link=taken.get(row.thread_id)
-        visible.push({...row,address,title,group,root,projectTitle:name(row.projectTitle,basename(root)||'Projet'),archived:!!row.archived_at,existing:existing.get(address),
+        visible.push({...row,address,title,hasTitle,group,root,projectTitle:name(row.projectTitle,basename(root)||'Projet'),archived:!!row.archived_at,existing:existing.get(address),
           imported:link?.thread,updated:date(row.updated_at),fetched:link?.fetched,forkedFrom:safely(row.fork,null)})
       }
     }
@@ -311,7 +312,7 @@ export class Archive {
         const f=s.getThread(row.imported)
         const a=s.must('agents',f.agent)
         requireThat(f.project===project&&a.address===row.address,'Le rattachement ne correspond plus à la source.')
-        s.syncAgentLabelFromT3(a.id,row.group,!!row.pin)
+        s.syncAgentLabelFromT3(a.id,row.group,!!row.pin,{threadId:f.id,title:row.hasTitle?row.title:null})
         return f
       }
       const groupId=row.existing?null:this.classify(project,row)

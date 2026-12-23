@@ -587,3 +587,33 @@ test('la synchro continue suit les déplacements de groupe et épingles T3 sans 
   await drain(sync)
   assert.deepEqual(s.all('SELECT label FROM agent_labels WHERE agent=?',agentId).map(r=>r.label),[perso.id])
 })
+
+test('la synchro continue suit les renommages de fils dans T3 sans écraser un renommage manuel dans Bridget',async t=>{
+  const {s,sync,db,threadOf}=sample(t)
+  await sync.control('start')
+  await drain(sync)
+  const f=threadOf('a')
+  const a0=s.must('agents',f.agent)
+
+  // Renommer dans T3 sans changer updated_at ni ajouter de message -> agent + fil mis à jour automatiquement
+  db.prepare(`UPDATE ${prefix}threads SET title=? WHERE thread_id='a'`).run('★ bridget desktop voice')
+  await drain(sync)
+  assert.equal(s.must('agents',a0.id).name,'★ bridget desktop voice')
+  assert.equal(s.must('agents',a0.id).pilot,true)
+  assert.equal(threadOf('a').title,'★ bridget desktop voice')
+
+  // Retirer ★ dans T3 -> nom et statut pilote suivent
+  db.prepare(`UPDATE ${prefix}threads SET title=? WHERE thread_id='a'`).run('bridget desktop beaute')
+  await drain(sync)
+  assert.equal(s.must('agents',a0.id).name,'bridget desktop beaute')
+  assert.equal(s.must('agents',a0.id).pilot,false)
+  assert.equal(threadOf('a').title,'bridget desktop beaute')
+
+  // Renommer manuellement l'agent dans Bridget -> manual_name_override=1, T3 ne l'écrase plus
+  s.agent(a0.project,{id:a0.id,name:'Nom choisi dans Bridget'})
+  assert.equal(s.must('agents',a0.id).manual_name_override,true)
+  db.prepare(`UPDATE ${prefix}threads SET title=? WHERE thread_id='a'`).run('Autre titre T3')
+  await drain(sync)
+  assert.equal(s.must('agents',a0.id).name,'Nom choisi dans Bridget')
+  assert.equal(threadOf('a').title,'Autre titre T3')
+})
