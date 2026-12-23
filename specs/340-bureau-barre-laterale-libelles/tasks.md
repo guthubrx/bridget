@@ -19,4 +19,4 @@
 
 ## Phase D : Vérification complète, audit et livraison
 - [x] **T309** Exécuter `npm run lint`, `npm test` (tous les tests existants + nouveaux), tests navigateur (`test/browser.mjs` et scénarios DnD/multi-sélection dans Chrome headless) et `audit_ecran.py` (mode étendu + rail, sombre + clair).
-- [ ] **T310** Exécuter Converge, contre-revue adverse (fournisseur différent), commit + push vérifié sur `github/br-338-bureau-unifie`, assemblage et déploiement du Bureau sur Cartae, Mac principal et M1 avec vérification visuelle sur données réelles + mise à jour Kairn et ménage Phase 9.
+- [x] **T310** Exécuter Converge, contre-revue adverse (fournisseur différent), commit + push vérifié sur `github/br-338-bureau-unifie`, assemblage et déploiement du Bureau sur Cartae, Mac principal et M1 avec vérification visuelle sur données réelles + mise à jour Kairn et ménage Phase 9.

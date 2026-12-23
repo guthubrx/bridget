@@ -21,7 +21,7 @@ import { connectPeers, stationId } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
 
 const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','draft','changeTarget','back',
-  'send','intervene','attachIncoming','settings','link','transform','spawn','archiveImport','confirm'])
+  'send','intervene','attachIncoming','settings','voicePrefs','link','transform','spawn','archiveImport','confirm'])
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
 // le statut et les notifications restent disponibles, sans différer un envoi.

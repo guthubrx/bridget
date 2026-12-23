@@ -29,7 +29,8 @@
 .answerActions .audioBtn svg{fill:currentColor;width:12px}
 .audioPlayer{display:flex;align-items:center;gap:4px;padding:1px 6px;border:var(--line);background:var(--surface);border-radius:16px}
 .audioPlayer input{width:92px;height:7px;cursor:pointer}
-.audioPlayer time{font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted)}
+.audioPlayer time,.audioPlayer .audioPart{font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted)}
+.audioPlayer .audioPart{padding:0 2px}
 .transcript article{margin-bottom:25px}
 .transcript>.mine+article{margin-top:8px}
 .responseText,.progressNote,.partial,.verbatim{overflow-wrap:anywhere;line-height:1.68}

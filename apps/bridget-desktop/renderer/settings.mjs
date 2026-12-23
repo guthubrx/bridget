@@ -120,28 +120,71 @@ async function refreshChoices(control,read,empty){
   }finally{info.setAttribute('aria-busy','false')}
 }
 
+async function refreshVoices(control){
+  const info=$('.sources',control.closest('label').parentElement)
+  try{
+    const raw=await api.voices()
+    if(!control.isConnected)return
+    const list=Array.isArray(raw)?raw.map(v=>typeof v==='string'?{id:v,label:v}:v):
+      Array.isArray(raw?.voices)?raw.voices:[]
+    const value=control.value
+    const defaultLabel=raw?.engine==='kyutai'?'Par défaut · Estelle (Kyutai, FR)':'Par défaut'
+    const map=new Map(list.map(v=>[v.id,v.label||v.id]))
+    const rows=[['',defaultLabel]]
+    if(value&&!map.has(value))rows.push([value,value+' · indisponible'])
+    for(const v of list)rows.push([v.id,v.label||v.id])
+    control.innerHTML=options(rows,value)
+    if(!list.length){
+      info.innerHTML=note('Aucune voix locale disponible sur ce poste.')
+    }else if(raw?.pendingCustomVoices?.length){
+      info.innerHTML=note('Voix personnelles prêtes ('+raw.pendingCustomVoices.join(', ')+') : acceptez les conditions sur huggingface.co/kyutai/pocket-tts puis rouvrez cet écran pour les activer.')
+    }else if(raw?.engine==='kyutai'){
+      info.innerHTML=note('Moteur actif : Kyutai Pocket TTS (lecture progressive sans Ollama).')
+    }else{
+      info.innerHTML=note('Moteur actif : voix système macOS.')
+    }
+  }catch(error){
+    if(control.isConnected)info.innerHTML=errorHtml(error)
+  }finally{info.setAttribute('aria-busy','false')}
+}
+
 function generation(host){
   const prefs=s.prefs
-  host.innerHTML='<form class="stack">'+head('Rédaction locale','Seules la question et la réponse finale sont fournies au modèle installé sur le Mac. La version courte reste distincte de l’original.')+
+  const isRemote=remote()
+  const ollamaBlock=isRemote?'':
+    head('Rédaction locale facultative (Ollama)','Uniquement pour le bouton Résumer et les titres automatiques. Non requis pour écouter une réponse.')+
     '<div class="models">'+choiceField('writer','Modèle de rédaction','Utiliser celui du fil local',prefs.writer,'Lecture des modèles locaux')+'</div>'+
     check('autoTitle','Proposer automatiquement un titre au premier résultat',prefs.autoTitle,'Un titre saisi à la main ne sera pas remplacé.')+
     check('autoSummary','Préparer une réponse courte à chaque résultat',prefs.autoSummary,'La génération utilise le Mac. Aucun son n’est joué automatiquement.')+
     check('brief','Afficher la version courte en premier',prefs.brief,'La réponse complète reste dépliable dans le fil.')+
     '<details class="instructions"><summary>Consignes de rédaction</summary><div class="stack">'+
       area('summaryInstructions','Pour la réponse orale',prefs.summaryInstructions,'maxlength="800" placeholder="Phrases courtes, tutoiement, préserver les réserves…"')+
-      area('titleInstructions','Pour les titres',prefs.titleInstructions,'maxlength="800" placeholder="Six mots au maximum…"')+'</div></details>'+
-    '<div class="bar"><h3>Lecture sur le Mac</h3>'+icon('Volume2')+'</div><div class="voices">'+choiceField('voice','Voix française','Par défaut',prefs.voice,'Lecture des voix françaises')+'</div>'+
-    '<label class="speed">Débit <input type="range" min="100" max="240" step="5" name="speed" value="'+esc(prefs.speed||175)+'"><output></output></label>'+
-    footer('Appliquer au bureau')+'</form>'
+      area('titleInstructions','Pour les titres',prefs.titleInstructions,'maxlength="800" placeholder="Six mots au maximum…"')+'</div></details>'
+  host.innerHTML='<form class="stack">'+
+    '<div class="bar"><h3>Lecture vocale</h3>'+icon('Volume2')+'</div>'+
+    note('La lecture progressive démarre dès la première phrase et ne dépend pas d’Ollama. Les blocs de code et les liens bruts sont ignorés.')+
+    '<div class="voices">'+choiceField('voice','Voix','Par défaut',prefs.voice,'Lecture des voix disponibles')+'</div>'+
+    '<label class="speed">Vitesse de lecture <input type="range" min="125" max="260" step="5" name="speed" value="'+esc(prefs.speed||175)+'"><output></output></label>'+
+    ollamaBlock+
+    footer(isRemote?'Enregistrer la voix':'Appliquer au bureau')+'</form>'
   const form=$('form',host)
-  const speed=()=>{$('output',form).textContent=form.elements.speed.value+' mots par minute'}
+  const speed=()=>{
+    const rate=Math.round((Number(form.elements.speed.value)||175)/175*100)/100
+    $('output',form).textContent=rate.toFixed(2).replace('.',',')+'×'+(Math.abs(rate-1)<0.02?' · normal':'')
+  }
   form.elements.speed.oninput=speed
   speed()
-  refreshChoices(form.elements.writer,()=>api.models(),'Aucun modèle conversationnel dans Ollama.')
-  refreshChoices(form.elements.voice,()=>api.voices(),'Aucune voix française installée dans macOS.')
+  refreshVoices(form.elements.voice)
+  if(!isRemote)refreshChoices(form.elements.writer,()=>api.models(),'Aucun modèle conversationnel dans Ollama.')
   actForm(form,async v=>{
-    await write({...v,autoTitle:!!v.autoTitle,autoSummary:!!v.autoSummary,brief:!!v.brief,speed:Number(v.speed)})
-    toast('Réglages de rédaction et de lecture enregistrés.')
+    if(isRemote){
+      s.prefs=await api.voicePrefs({voice:v.voice||'',speed:Number(v.speed)})
+      await go('refresh')
+      toast('Voix et vitesse enregistrées sur '+(current?.label||'ce poste')+'.')
+    }else{
+      await write({...v,autoTitle:!!v.autoTitle,autoSummary:!!v.autoSummary,brief:!!v.brief,speed:Number(v.speed)})
+      toast('Réglages de rédaction et de lecture enregistrés.')
+    }
   })
 }
 
@@ -348,7 +391,7 @@ function settings(id=''){
           '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form>'
       }:devices),
       section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),
-    section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','titres','audio'],generation),
+    section('responses',remote()?'Lecture vocale':'Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','titres','audio','vitesse'],generation),
     notices(),
     section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation'],execution),
@@ -367,7 +410,7 @@ function settings(id=''){
     })
   ]
   if(remote()){
-    sections=sections.filter(x=>x===appearance||['accounts','machines','service','about','devices','sync'].includes(x.id))
+    sections=sections.filter(x=>x===appearance||['accounts','machines','service','about','devices','sync','responses'].includes(x.id))
     if(!sections.some(x=>x.id===id))id=appearance.id
   }
   s.settings?.detruire()
