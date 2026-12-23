@@ -73,3 +73,5 @@ L'intégration, les installations et leurs preuves de fonctionnement suivent les
 - [x] T032 (FR19) Vérifier un mot de passe refusé, accepté, conservé et oublié, sur ordinateur et téléphone, avec des machines fictives.
 
 - [x] T033 (FR20) Vérifier dans le navigateur un compte déjà connecté, deux connexions pour une adresse et un refus expliqué par le service.
+
+- [x] T034 (FR21) Vérifier une machine joignable sans relevé, une machine injoignable, un programme absent et une durée retirée par Codex.

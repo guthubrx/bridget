@@ -68,3 +68,5 @@ Réutiliser les mesures (318), les missions et les graphes (319), la répartitio
 - FR19. Déverrouiller le trousseau d’un Mac distant depuis le Bureau. Conserver son mot de passe sur ce Mac uniquement après accord explicite et permettre de le faire oublier.
 
 - FR20. Nommer la cause de chaque refus de connexion, annoncer un compte déjà connecté et permettre de choisir la connexion à remplacer quand une adresse en a plusieurs sur une machine.
+
+- FR21. Déclarer une machine hors ligne seulement si elle ne répond pas à la vérification des connexions. Un relevé de quota manqué ne suffit pas. Distinguer un programme absent et retirer les durées que Codex ne publie plus.

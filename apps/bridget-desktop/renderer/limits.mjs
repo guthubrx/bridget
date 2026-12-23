@@ -150,7 +150,7 @@ function accountButton(r,m,action){
 }
 function showPlacements(r){
   if(!r?.placements?.length)return null
-  const names={offline:'Hors ligne',unavailable:'Connexion indisponible',unknown:'État non vérifié'}
+  const names={offline:'Hors ligne',unavailable:'Connexion indisponible',missing:'Non installé',unknown:'État non vérifié'}
   const replace=r.placements.filter(m=>m.replace)
   return '<ul class="ovAccountStations" aria-label="Connexions par machine">'+r.placements.map(m=>
     '<li><span>'+esc(labelOfMachine(m.id))+'</span>'+(m.state==='connected'?

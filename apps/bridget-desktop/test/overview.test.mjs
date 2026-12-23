@@ -207,7 +207,7 @@ test('les connexions par machine vérifient le vrai compte et le droit de gestio
   const c=(machine_id,connection_id,extra)=>({machine_id,engine:'codex',connection_id,auth_state:'authenticated',...extra})
   const status={known_machines:['mac','berges','atelier','ailleurs'],connections:[
     c('mac','principal-mac',{account_email:email}),c('berges','codex-berges',{account_email:'autre@example.test'}),
-    c('atelier','codex-atelier',{account_email:email})]}
+    c('atelier','codex-atelier',{account_email:email,auth_state:'machine_unreachable'})]}
   const full=publicLimits(data,1,true,status)
   assert.equal(full.placementsAvailable,true)
   assert.deepEqual(full.accounts[0].placements,[
@@ -223,6 +223,27 @@ test('les connexions par machine vérifient le vrai compte et le droit de gestio
   assert.equal(publicLimits(data,1,true,status).accounts[0].placements[0].state,'connect')
   Object.assign(status.connections[1],{auth_state:'keychain_locked',account_email:null})
   assert.equal(publicLimits(data,1,true,status).accounts[0].placements[1].state,'locked')
+})
+
+test('une machine joignable sans mesure de quota garde son vrai état',()=>{
+  const email='studio@example.test'
+  const sub={engine:'codex',account_email:email,machines:[],connection_ids:[],windows:[]}
+  const c=(machine_id,auth_state,engine='codex',account_email=null)=>({machine_id,engine,connection_id:engine+'-'+machine_id,auth_state,account_email})
+  const data={subscriptions:[sub],machines:['a','b','d','e'].map(machine_id=>({machine_id,online:false}))}
+  const status={known_machines:['a','b','d','e'],connections:[c('a','authenticated','codex',email),
+    c('b','authenticated','codex','autre@example.test'),c('d','binary_missing'),c('d','authenticated','claude')]}
+  assert.deepEqual(publicLimits(data,1,true,status).accounts[0].placements.map(p=>p.state),['connected','connect','missing','offline'])
+})
+
+test('une durée que Codex ne publie plus disparaît, sauf si elle bloque',()=>{
+  const w=(window,label,age,extra)=>({window,label,remaining_percent:98,observed_at:now-age,resets_at:now+9000,...extra})
+  const sub={engine:'codex',account_label:'pro',logged_in:true,observed_at:now,source_state:'live_probe',
+    windows:[w('primary/300m','5h',9000),w('primary/10080m','7j',5),w('secondary/10080m','7j',9000)]}
+  const labels=s=>publicLimits({subscriptions:[s],cache_ttl_secs:300},now).accounts[0].windows.map(v=>v.label)
+  assert.deepEqual(labels(sub),['7j'])
+  assert.equal(labels({...sub,source_state:'cached'}).length,3)
+  assert.equal(labels({...sub,engine:'claude'}).length,3)
+  assert.equal(labels({...sub,windows:[w('primary/300m','5h',9000,{status:'rejected'}),sub.windows[1]]}).length,2)
 })
 
 test('les quotas du parc restent distincts des comptes du projet, sans nom personnel ni adresse',()=>{

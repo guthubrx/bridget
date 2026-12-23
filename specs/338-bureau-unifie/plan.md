@@ -84,3 +84,5 @@ Utiliser un détail natif sur la jauge et conserver les alertes visibles quand i
 Le Bureau transmet la saisie au service sans la conserver ni la journaliser. Le service la vérifie sur le Mac concerné avant de l’y enregistrer. Une saisie déjà envoyée n’est jamais répétée.
 
 Reprendre l’explication rendue par le service pour un refus. Une panne garde un résultat incertain.
+
+L’état d’une machine vient de la vérification des connexions. L’indicateur des quotas sert seulement quand cette vérification ne la connaît pas.

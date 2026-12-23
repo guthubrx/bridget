@@ -284,11 +284,18 @@ const manageableEngine=engine=>['antigravity','claude','codex'].includes(engine)
 const machineId=id=>typeof id==='string'&&/^[a-z0-9._-]{1,80}$/i.test(id)
 const accountKey=(engine,email)=>`${engine}/${email.toLowerCase()}`
 
+// L'indicateur `online` des quotas dit seulement qu'une mesure a réussi.
+// L'état des connexions, lui, interroge réellement chaque machine.
+export function machineOnline(data,status,id){
+  const probes=list(status?.connections).filter(c=>c?.machine_id===id)
+  if(probes.length)return probes.some(c=>c.auth_state!=='machine_unreachable')
+  return list(data?.machines).find(m=>m?.machine_id===id)?.online
+}
 function connectionView(data,status){
   if(!Array.isArray(status?.known_machines)||!Array.isArray(status.connections))return null
   const machines=[...new Set(status.known_machines.filter(machineId))]
   if(!machines.length||machines.length>100||status.connections.length>5000)return null
-  const online=new Map(list(data.machines).filter(m=>machineId(m?.machine_id)).map(m=>[m.machine_id,m.online]))
+  const online=new Map(machines.map(id=>[id,machineOnline(data,status,id)]))
   const records=Map.groupBy(status.connections.filter(c=>machineId(c?.machine_id)&&typeof c.engine==='string'),c=>`${c.engine}/${c.machine_id}`)
   const subscriptionKeys=Map.groupBy(data.subscriptions.filter(r=>typeof r.account_email==='string'),r=>accountKey(r.engine,r.account_email))
   return (r,email)=>{
@@ -299,7 +306,8 @@ function connectionView(data,status){
       const matching=current.filter(c=>email&&c.account_email?String(c.account_email).toLowerCase()===email.toLowerCase():
         ids.has(c.connection_id)||list(c.covered_connections).some(alias=>ids.has(alias)))
       const connected=matching.filter(c=>c.auth_state==='authenticated')
-      if(online.get(id)===false||current.length&&current.every(c=>c.auth_state==='machine_unreachable'))return {id,state:'offline'}
+      if(online.get(id)===false)return {id,state:'offline'}
+      if(current.length&&current.every(c=>c.auth_state==='binary_missing'))return {id,state:'missing'}
       if(connected.length)return {id,state:'connected',replace:actionable}
       const locked=rows=>rows.some(c=>c.auth_state==='keychain_locked')
       if(locked(matching))return {id,state:'locked'}
@@ -324,10 +332,14 @@ export function publicLimits(data,now=seconds(),withAccountEmail=false,status){
   const accounts=data.subscriptions.map(r=>{
     const listed=list(r.machines)
     const machines=[...new Set((listed.length?listed:[r.machine_id]).map(m=>clean(m)).filter(Boolean))]
-    const windows=quotaWindows(r,r.engine,undefined,data).map(w=>({...w,
+    const ttl=data.cache_ttl_secs||300
+    // Un relevé Codex est complet : une durée absente du dernier n'est plus publiée.
+    const latest=r.engine==='codex'&&r.source_state==='live_probe'?Math.max(0,...list(r.windows).map(w=>count(w?.observed_at))):0
+    const published=latest?{...r,windows:r.windows.filter(w=>!count(w?.observed_at)||latest-w.observed_at<=ttl||
+      ['rejected','rate_limit_reached'].includes(w.status))}:r
+    const windows=quotaWindows(published,r.engine,undefined,data).map(w=>({...w,
       label:r.engine==='antigravity'&&/^Claude\/GPT · (5h|7j)$/.test(w.label)?w.label:clean(w.label,60)||'Durée non précisée'}))
     const observed=count(r.observed_at)
-    const ttl=data.cache_ttl_secs||300
     const observationsStale=!observed||now-observed>ttl||r.source_state!=='live_probe'
     const current=windows.filter(w=>!w.passed&&(!w.resets||w.resets>now)&&w.observed&&now-w.observed<=ttl)
     const stale=observationsStale||windows.length>0&&current.length===0

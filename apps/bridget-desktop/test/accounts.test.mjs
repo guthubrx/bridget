@@ -153,6 +153,13 @@ test('un compte déjà connecté est annoncé, même avec deux connexions, sans 
   assert.deepEqual(await call('a',{op:'connect',machine,...subject}),{connected:true})
   assert.equal(writes.length,0)
 })
+test('une mesure de quota manquée ne rend pas la machine hors ligne',async()=>{
+  const {call,usage,writes}=fixture()
+  usage.machines[0].online=false
+  assert.deepEqual((await call('a',{op:'hosts',engine})).machines,[machine])
+  await call('a',{op:'connect',machine,...subject})
+  assert.equal(writes[0].path,'accounts/prepare-fleet')
+})
 test('chaque refus de connexion nomme sa cause',async()=>{
   const q={op:'connect',machine,...subject}
   const limite='atelier : le registre contient 506 modèles, la limite est 512.'
@@ -163,7 +170,7 @@ test('chaque refus de connexion nomme sa cause',async()=>{
   const panne=fixture(path=>{if(path==='accounts/prepare-fleet')throw Error('interne')})
   await assert.rejects(panne.call('a',q),/Action non confirmée/)
   const absente=fixture()
-  absente.usage.machines[0].online=false
+  absente.status.connections[0].auth_state='machine_unreachable'
   await assert.rejects(absente.call('a',q),/hors ligne/)
   await assert.rejects(fixture().call('a',{...q,machine:'ailleurs'}),/pas connue/)
   const vide=fixture()

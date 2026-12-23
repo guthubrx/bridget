@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { requireThat as check } from './store.mjs'
 import { resolveSubscriptionMachineTargets,verifyPreparedConnections } from './vendor/targets.mjs'
 import { providerURL } from '../renderer/billing.mjs'
+import { machineOnline } from './overview.mjs'
 
 const engines=['codex','claude','antigravity','cursor']
 const email=v=>typeof v==='string'&&v.length<=254&&/^[a-z0-9.!#$%&'*+=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(v)
@@ -44,7 +45,7 @@ function valid(p,engine){
     (!p.cancelled||p.at)&&typeof p.url==='string'&&(!p.url||providerURL(engine,p.url))
 }
 const hostList=(data,status,engine)=>status.known_machines.filter(id=>machineId(id)&&
-  data.machines.some(m=>m.machine_id===id&&m.online===true)&&status.connections.some(c=>c.machine_id===id&&
+  machineOnline(data,status,id)===true&&status.connections.some(c=>c.machine_id===id&&
   c.engine===engine&&!c.managed&&!/^(?:detected-)|glm/i.test(c.connection_id)&&['authenticated','unauthenticated'].includes(c.auth_state)))
 
 const isolated=c=>c.managed||c.connection_id.startsWith('account-')
@@ -60,7 +61,7 @@ async function loginTarget(call,q,data,sub){
   const status=await call('status')
   check(engine!=='cursor','Le Bureau ne gère pas encore la connexion des comptes Cursor.')
   check(machineId(machine)&&status.known_machines.includes(machine),'Cette machine n’est pas connue de Bridget.')
-  check(data.machines.some(m=>m.machine_id===machine&&m.online===true),'Cette machine est hors ligne. Allumez-la, puis recommencez.')
+  check(machineOnline(data,status,machine)===true,'Cette machine est hors ligne. Allumez-la, puis recommencez.')
   const conns=status.connections
   const here=conns.filter(c=>c.machine_id===machine&&c.engine===engine)
   let slot=q.slot,proof=''
