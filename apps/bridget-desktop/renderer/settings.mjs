@@ -139,7 +139,7 @@ async function refreshVoices(control){
     }else if(raw?.pendingCustomVoices?.length){
       info.innerHTML=note('Voix personnelles prêtes ('+raw.pendingCustomVoices.join(', ')+') : acceptez les conditions sur huggingface.co/kyutai/pocket-tts puis rouvrez cet écran pour les activer.')
     }else if(raw?.engine==='kyutai'){
-      info.innerHTML=note('Moteur actif : Kyutai Pocket TTS (lecture progressive sans Ollama).')
+      info.innerHTML=note('Moteur actif : Kyutai Pocket TTS.')
     }else{
       info.innerHTML=note('Moteur actif : voix système macOS.')
     }
@@ -162,7 +162,6 @@ function generation(host){
       area('titleInstructions','Pour les titres',prefs.titleInstructions,'maxlength="800" placeholder="Six mots au maximum…"')+'</div></details>'
   host.innerHTML='<form class="stack">'+
     '<div class="bar"><h3>Lecture vocale</h3>'+icon('Volume2')+'</div>'+
-    note('La lecture progressive démarre dès la première phrase et ne dépend pas d’Ollama. Les blocs de code et les liens bruts sont ignorés.')+
     '<div class="voices">'+choiceField('voice','Voix','Par défaut',prefs.voice,'Lecture des voix disponibles')+'</div>'+
     '<label class="speed">Vitesse de lecture <input type="range" min="125" max="260" step="5" name="speed" value="'+esc(prefs.speed||175)+'"><output></output></label>'+
     ollamaBlock+
