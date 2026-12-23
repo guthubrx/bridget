@@ -41,15 +41,31 @@ const key=join(dir,'key'),cert=join(dir,'cert')
 execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=localhost'],{stdio:'ignore'})
 let station,browser,page
 const failures=[]
+const lockedMac={machine_id:'atelier',is_local:false,reachable:true,ssh_configured:true,os:'Darwin',arch:'arm64',hostname:'atelier',
+  bridget_version:'1.0',worker_state:'running',macos_keychain_state:'locked',clients:[],suggested_repairs:[
+    {action:'macos_keychain_unlock_guide',label:'Déverrouiller le trousseau macOS',detail:''},
+    {action:'macos_keychain_forget',label:'Oublier le mot de passe du trousseau',detail:'Supprime le mot de passe conservé sur ce Mac. Bridget le redemandera à la prochaine connexion.'}]}
+const keychainCalls=[]
 const gateway=createServer({key:readFileSync(key),cert:readFileSync(cert)},(req,res)=>{
   if(req.url.startsWith('/api/')){
     const u=new URL(req.url,'https://example.test')
+    if(u.pathname==='/api/machines/keychain'){
+      assert.equal(req.method,'POST')
+      let raw=''
+      req.on('data',part=>{raw+=part}).on('end',()=>{
+        const body=JSON.parse(raw)
+        keychainCalls.push(body)
+        res.writeHead(200,{'Content-Type':'application/json'})
+        res.end(JSON.stringify({status:!('password' in body)?'forgotten':body.password==='erreur'?'refused':'saved'}))
+      })
+      return
+    }
     assert.equal(req.method,u.pathname==='/api/usage/refresh'?'POST':'GET')
     if(u.pathname!=='/api/session')assert.equal(req.headers['x-bridget-token'],'session-test')
     const data={
       '/api/session':{client_token:'session-test'},'/api/activity':{items:[]},
       '/api/activity/detail':{kind:'task',task:{task_id:u.searchParams.get('id'),title:'Mission du journal',state:'completed'}},
-      '/api/machines':{machines:[]},'/api/usage':{subscriptions:[],trajectories:[],headroom:{batch_allowed:false}},
+      '/api/machines':{machines:[lockedMac]},'/api/usage':{subscriptions:[],trajectories:[],headroom:{batch_allowed:false}},
       '/api/incidents':{tickets:[]},'/api/status':{connections:[]},'/api/settings/instance':{settings:{}}
     }
     res.writeHead(200,{'Content-Type':'application/json'})
@@ -160,7 +176,18 @@ try{
     assert.equal(new URL(page.url()).pathname,'/bureau/')
     if(output)await evidence(page,output,'gestion-connexion')
     await page.click('#modal [type=submit]')
-    await page.getByText(/Bridget ne peut pas accéder au trousseau de berges/).waitFor()
+    const password=page.locator('#modal [name=password]')
+    await password.waitFor()
+    assert.equal(await password.getAttribute('type'),'password')
+    assert.equal(await page.locator('#modal [name=remember]').isChecked(),false)
+    await password.fill('erreur')
+    await page.check('#modal [name=remember]')
+    if(output)await evidence(page,output,'gestion-trousseau')
+    await page.click('#modal [type=submit]')
+    await page.getByText(/Mot de passe refusé par berges/).waitFor()
+    await password.fill('essai')
+    await page.check('#modal [name=remember]')
+    await page.click('#modal [type=submit]')
     await page.getByText('TEST',{exact:true}).waitFor()
     assert.equal(await page.locator('#modal [data-act=providerPage]').count(),1)
     const refreshed=page.waitForResponse(res=>{
@@ -171,6 +198,46 @@ try{
     await page.keyboard.press('Escape')
     await refreshed
     await page.waitForSelector('.ovAccountStations')
+    // Même saisie sans passer par une connexion, sur une machine dont le trousseau est fermé.
+    readings.typed.length=0
+    const open=page.getByRole('button',{name:'Déverrouiller ksstore'})
+    await open.click()
+    if(output)await evidence(page,output,'gestion-deverrouiller')
+    await password.fill('essai')
+    await page.click('#modal [type=submit]')
+    assert.equal(readings.typed.length,0,'Sans accord coché, rien ne part.')
+    await page.check('#modal [name=remember]')
+    await page.setViewportSize({width:390,height:844})
+    if(output)await evidence(page,output,'gestion-deverrouiller-mobile')
+    await page.setViewportSize({width:1420,height:900})
+    await page.click('#modal [type=submit]')
+    await page.waitForSelector('#modal',{state:'detached'})
+    assert.deepEqual(readings.typed,[{path:'machines/keychain',machine_id:'ksstore',password:'essai'}])
+    await page.waitForSelector('.ovAccountStations')
+  },async()=>{
+    const dialog=page.locator('#modalBackdrop')
+    const choose=async name=>{
+      await page.locator('[data-repair-m]').filter({hasText:name}).first().click()
+      await dialog.waitFor()
+    }
+    await page.locator('#accountsRoot').getByText('atelier',{exact:true}).first().click()
+    await choose('Déverrouiller le trousseau macOS')
+    const go=dialog.getByRole('button',{name:'Déverrouiller',exact:true})
+    await page.fill('#kcPassword','erreur')
+    await go.click()
+    await dialog.getByText(/Cochez la case/).waitFor()
+    await page.check('#kcConsent')
+    await go.click()
+    await dialog.getByText(/Mot de passe refusé/).waitFor()
+    if(output)await evidence(page,output,'gestion-trousseau-machine')
+    await page.fill('#kcPassword','essai')
+    await go.click()
+    await dialog.waitFor({state:'hidden'})
+    await choose('Oublier le mot de passe du trousseau')
+    if(output)await evidence(page,output,'gestion-trousseau-oubli')
+    await dialog.getByRole('button',{name:'Exécuter'}).click()
+    await dialog.waitFor({state:'hidden'})
+    assert.deepEqual(keychainCalls,[{machine_id:'atelier',password:'erreur'},{machine_id:'atelier',password:'essai'},{machine_id:'atelier'}])
   })
   await panel('kairn')
   await page.getByText('Profil en travers coté',{exact:true}).first().waitFor()

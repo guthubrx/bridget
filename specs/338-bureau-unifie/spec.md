@@ -64,3 +64,5 @@ Réutiliser les mesures (318), les missions et les graphes (319), la répartitio
 - FR17. Montrer la part consommée et le temps écoulé au dernier relevé. Placer chaque réinitialisation avec sa période. En cas de coupure, indiquer comment vérifier le résultat sans rejouer une action.
 
 - FR18. Garder les alertes courtes et rendre les calculs accessibles au survol, au clavier et au toucher sans ajouter de rubrique.
+
+- FR19. Déverrouiller le trousseau d’un Mac distant depuis le Bureau. Conserver son mot de passe sur ce Mac uniquement après accord explicite et permettre de le faire oublier.

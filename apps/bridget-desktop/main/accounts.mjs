@@ -10,6 +10,8 @@ const email=v=>typeof v==='string'&&v.length<=254&&/^[a-z0-9.!#$%&'*+=?^_`{|}~-]
 const machineId=v=>typeof v==='string'&&/^[a-z0-9][a-z0-9._-]{0,79}$/i.test(v)
 const conflict='Le compte ou le réglage a changé. Actualisez les abonnements avant de poursuivre.'
 const blocked='Connexion non confirmée pour cette adresse sur cette machine. Actualisez ses connexions.'
+const secret=v=>typeof v==='string'&&v.length>0&&v.length<=1024&&!/\p{Cc}/u.test(v)
+const unread='Mot de passe vide ou illisible.'
 const same=(a,b)=>email(a)&&email(b)&&a.toLowerCase()===b.toLowerCase()
 function exact(data,engine,address){
   const found=data.subscriptions.filter(s=>s.engine===engine&&same(s.account_email,address))
@@ -83,13 +85,13 @@ async function loginTarget(call,q,data,sub){
 
 export function accountManager(request){
   const sessions=new Map(),pending=new Set()
-  async function call(path,body){
+  async function call(path,body,failure){
     try{return await request(path,body)}
-    catch{throw Error(body?'Action non confirmée. Vérifiez le compte avant de recommencer.':'Lecture impossible. Actualisez pour vérifier le compte.')}
+    catch{throw Error(failure||(body?'Action non confirmée. Vérifiez le compte avant de recommencer.':'Lecture impossible. Actualisez pour vérifier le compte.'))}
   }
   async function execute(owner,q){
     const {op,engine,ticket}=q
-    if(['poll','code','cancel'].includes(op)){
+    if(['poll','code','cancel','unlock'].includes(op)){
       const s=sessions.get(ticket)
       check(s&&s.owner===owner,'Connexion expirée ou ouverte depuis un autre appareil.')
       if(op==='cancel'){
@@ -103,11 +105,24 @@ export function accountManager(request){
         await call('login/input',{session_id:s.id,text:q.text})
         return {}
       }
+      if(op==='unlock'){
+        check(s.locked&&!s.unlocking,'Le trousseau n’attend plus de mot de passe.')
+        check(secret(q.password),unread)
+        // Bloque un second envoi, qui serait lu comme la réponse suivante du terminal.
+        s.unlocking=true
+        try{
+          const {status}=await call('login/input',{session_id:s.id,text:q.password,keychain:true,remember_password:q.remember===true},
+            'Déverrouillage non confirmé. Vérifiez que ce Mac est allumé, puis recommencez.')
+          check(['sent','refused'].includes(status),'Déverrouillage non confirmé.')
+          s.unlocking=status==='sent'
+          return {refused:status==='refused'}
+        }catch(e){s.unlocking=false;throw e}
+      }
       const result=await call('login/poll?session='+encodeURIComponent(s.id)+'&offset='+s.offset)
       s.offset=Number.isSafeInteger(result.next_offset)?result.next_offset:s.offset
       if(result.running===false){
         sessions.delete(ticket)
-        return {done:true,success:result.exit_code===0,mismatch:!!(s.email&&result.logged_in_as&&!same(result.logged_in_as,s.email))}
+        return {done:true,success:result.exit_code===0,refused:result.keychain_failed===true,mismatch:!!(s.email&&result.logged_in_as&&!same(result.logged_in_as,s.email))}
       }
       check(result.running===true,'Session non confirmée.')
       if(result.auth_url){
@@ -115,8 +130,18 @@ export function accountManager(request){
         check(s.url,'Adresse du fournisseur non reconnue. Fermez la fenêtre et vérifiez la connexion.')
       }
       if(result.device_code)s.code=result.device_code
+      s.locked=result.keychain_locked===true
       s.input=!!s.url&&s.engine!=='codex'&&!s.sent&&!result.code_auto_sent&&!result.keychain_locked
-      return {url:s.url||'',code:s.code||'',locked:!!result.keychain_locked,input:s.input}
+      return {url:s.url||'',code:s.code||'',locked:s.locked&&!s.unlocking,input:s.input}
+    }
+    if(op==='keychain'){
+      check(machineId(q.machine)&&(await call('status')).known_machines.includes(q.machine),'Machine inconnue.')
+      check(secret(q.password),unread)
+      check(q.remember===true,'Cochez la conservation du mot de passe pour que Bridget puisse rouvrir ce trousseau.')
+      const {status}=await call('machines/keychain',{machine_id:q.machine,password:q.password},
+        'Mot de passe non conservé. Vérifiez que ce Mac est allumé, puis recommencez.')
+      check(['saved','refused'].includes(status),'Déverrouillage non confirmé.')
+      return {refused:status==='refused'}
     }
     check(engines.includes(engine),'Fournisseur non pris en charge.')
     const data=await call('usage')

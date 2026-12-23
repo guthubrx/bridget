@@ -69,3 +69,5 @@ L'intégration, les installations et leurs preuves de fonctionnement suivent les
 - [x] T030 (FR17) Contrôler 29 % consommés en cinq heures et 52 % sur la semaine, avec une pause récente. Simuler une coupure pendant la lecture de la réponse et vérifier le message et le retour du bouton.
 
 - [x] T031 (FR18) Vérifier un cycle normal et un épuisement anticipé, le dépliage sur mobile et le refus simulé du trousseau distant.
+
+- [x] T032 (FR19) Vérifier un mot de passe refusé, accepté, conservé et oublié, sur ordinateur et téléphone, avec des machines fictives.

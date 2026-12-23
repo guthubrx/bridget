@@ -52,10 +52,12 @@ export async function measures(owner,relay,p,ids){
   const engine='codex',machine_id='berges',account_email='studio@example.test'
   const renewalAt=Math.floor(Date.now()/1000)+8*86400
   const usage={machines:[{machine_id,online:true}],subscriptions:[{id:'studio',engine,logged_in:true,account_email,connection_ids:['source'],plan_type:'Plus'}]}
-  const status={known_machines:[machine_id],connections:[{engine,machine_id,connection_id:'base',auth_state:'authenticated',account_email:'autre@example.test'}]}
+  const status={known_machines:[machine_id,'ksstore'],connections:[{engine,machine_id,connection_id:'base',auth_state:'authenticated',account_email:'autre@example.test'}]}
   const arb={machines:[machine_id],policies:{},subscription_profiles:{['codex:'+account_email]:{plan_label:'Plus',renewal_at:renewalAt}},
     plan_presets:{codex:[{label:'Plus',monthly_price:20,currency:'$'}]}}
   let locked=true
+  const typed=[]
+  source.typed=typed
   relay.accountRequest=async(path,body)=>{
     if(path==='usage')return usage
     if(path==='usage/refresh')return usage
@@ -75,7 +77,13 @@ export async function measures(owner,relay,p,ids){
       assert.equal(body.logout_first,false)
       return {session_id:'test'}
     }
-    if(path.startsWith('login/poll?')&&locked){locked=false;return {running:true,keychain_locked:true}}
+    if(path.startsWith('login/poll?')&&locked)return {running:true,keychain_locked:true}
+    if(path==='login/input'||path==='machines/keychain'){
+      typed.push({path,...body})
+      if((body.text||body.password)==='erreur')return {status:'refused'}
+      if(path==='login/input')locked=false
+      return {status:path==='login/input'?'sent':'saved'}
+    }
     if(path.startsWith('login/poll?'))return {running:true,auth_url:'https://auth.openai.com/device',device_code:'TEST'}
     if(path==='login/cancel')return {}
     throw Error('Appel inattendu')
@@ -110,7 +118,7 @@ export async function measures(owner,relay,p,ids){
         {engine:'claude',family:'Claude',mode:'relay',account:null}
       ],accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',plan:source.plan||'Plus',resets:2,expirations:[observed+86400,observed+4*86400],machines:['atelier','maison'],fresh:true,
         ...(connections?{placements:[{id:'atelier',state:'connected',replace:true},{id:'berges',state:'connect'},
-          {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'unavailable'},{id:'maison',state:'connected'}]}:{}),
+          {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'locked'},{id:'maison',state:'connected'}]}:{}),
         renewal:{at:renewalAt,cancelled:false},windows:[
           {i:0,label:'5h',percent:71,observed,resets:observed+5400,duration:18000},
           {i:1,label:'7j',percent:48,observed,resets:observed+5*86400,duration:604800,
@@ -134,7 +142,7 @@ export async function measures(owner,relay,p,ids){
   }
   return source
 }
-export async function journey(page,owner,ids,output,source,verifyConnection){
+export async function journey(page,owner,ids,output,source,verifyConnection,verifyMachines){
   const before=await owner.call('thread',{id:ids.f})
   const draft=await page.inputValue('#msg')
   const side=id=>page.click('#links [data-id="'+id+'"]')
@@ -466,6 +474,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
       await page.waitForSelector('#usageForceRefreshBtn:enabled')
     }
     await save('gestion-'+view)
+    if(view==='fleet')await verifyMachines?.()
   }
   await act('backToSource')
   await act('activityFilters')

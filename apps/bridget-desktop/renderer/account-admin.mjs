@@ -114,6 +114,23 @@ function login(q){
     'Validez la connexion chez le fournisseur. Les autres comptes et machines restent inchangés.'),
     replace?'Déconnecter et remplacer':'Connecter',()=>{startLogin(title,q);return false})
 }
+const wrongPassword=machine=>Error('Mot de passe refusé par '+labelOfMachine(machine)+'. Rien n’a été conservé.')
+const keychainFields=machine=>input('password','Mot de passe de session · '+labelOfMachine(machine),'','type="password" required autocomplete="off" maxlength="1024"')+
+  check('remember','Conserver le mot de passe sur '+labelOfMachine(machine),false)+
+  note('macOS referme le trousseau après chaque connexion à distance. Conservé, le mot de passe reste sur '+labelOfMachine(machine)+', lisible par votre seul compte. Vous pourrez le faire oublier dans Gérer les machines.')
+function clearSecret(form){
+  form.elements.password.value=''
+  $('#toast').hidden=true // Un refus précédent ne décrit plus cette tentative.
+}
+function unlock(machine){
+  const form=formDialog('Déverrouiller le trousseau',keychainFields(machine),'Déverrouiller',async v=>{
+    clearSecret(form)
+    const {refused}=await send({op:'keychain',machine,password:v.password,remember:!!v.remember})
+    if(refused)throw wrongPassword(machine)
+    updated('Trousseau accessible. Vérification des comptes…')
+  })
+  form.elements.remember.required=true
+}
 async function startLogin(title,q){
   let timer,ticket,last='',finished=false
   const stop=async()=>{
@@ -132,19 +149,26 @@ async function startLogin(title,q){
     if(r.done){
       finished=true
       closeDialog()
-      updated(!r.success?'Connexion non confirmée. Vérifiez le relevé.':r.mismatch?'Une autre adresse a été connectée. Vérifiez les comptes.':'Identification terminée. Vérification des connexions…')
+      updated(r.refused?wrongPassword(q.machine).message:!r.success?'Connexion non confirmée. Vérifiez le relevé.':r.mismatch?'Une autre adresse a été connectée. Vérifiez les comptes.':'Identification terminée. Vérification des connexions…')
       return
     }
     const key=JSON.stringify(r)
     if(last!==key){
       last=key
-      body.innerHTML=r.locked?note('Bridget ne peut pas accéder au trousseau de '+labelOfMachine(q.machine)+'. Fermez cette fenêtre et vérifiez le trousseau de session sur ce Mac. Si le message revient, la connexion à distance reste bloquée.'):
+      body.innerHTML=r.locked?'<form class="stack"><strong>Trousseau verrouillé</strong>'+keychainFields(q.machine)+submit('Déverrouiller')+'</form>':
         !r.url?waiting('En attente du fournisseur…'):'<div class="stack">'+note('Identifiez-vous dans le navigateur'+(q.op==='connect'?' avec '+q.email:'')+'. Revenez ici après validation.')+
         (r.code?'<div>Code à saisir chez le fournisseur</div><strong class="deviceValue">'+esc(r.code)+'</strong>':'')+
         external(q.engine,r.url,'Ouvrir '+labelOfEngine(q.engine))+
         (r.input?'<form class="stack">'+input('text','Si le fournisseur vous donne un code, collez-le ici','','required autocomplete="off" maxlength="4096"')+submit('Valider le code')+'</form>':'')+'</div>'
       const form=$('form',body)
-      if(form)actForm(form,async v=>{
+      if(r.locked){
+        actForm(form,async v=>{
+          clearSecret(form)
+          const {refused}=await send({op:'unlock',ticket,password:v.password,remember:!!v.remember})
+          if(refused)throw wrongPassword(q.machine)
+        })
+        form.elements.password.focus()
+      }else if(form)actForm(form,async v=>{
         await send({op:'code',ticket,text:v.text.trim()})
         form.remove()
       })
@@ -175,7 +199,7 @@ function add(){
 }
 export function startAccounts(){
   register({
-    accountEdit:edit,accountReset:recharge,accountPolicy:routing,accountAdd:add,
+    accountEdit:edit,accountReset:recharge,accountPolicy:routing,accountAdd:add,accountUnlock:unlock,
     accountLogin(id){
       const {action,...a}=JSON.parse(id)
       login({...a,op:action==='changer'?'replace':'connect'})

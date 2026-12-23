@@ -86,11 +86,11 @@ writeFileSync(join(vendor,'efficiency.mjs'),panel
 // Les règles de préparation ciblée proviennent de la révision qualifiée du service.
 // Le dépôt privé a été créé avant cette correction du service public.
 const {execFileSync}=await import('node:child_process')
-const app=execFileSync('git',['show','f27408b125870874414a2d85a99873c59753c699:crates/bridget-daemon/assets/console/app.js'],{cwd:root,encoding:'utf8'})
+const app=execFileSync('git',['show','bc222fb968929c27f64fce14fdb6c28de4626eca:crates/bridget-daemon/assets/console/app.js'],{cwd:root,encoding:'utf8'})
 const targets=app.slice(app.indexOf('function resolveSubscriptionMachineTargets('),app.indexOf('async function handleManageUsageAccount('))
 if(!targets.startsWith('function resolveSubscriptionMachineTargets(')||!targets.includes('function verifyPreparedConnections('))
   throw Error('Règles de connexion ciblée introuvables.')
 writeFileSync(join(root,'main/vendor/targets.mjs'),targets+'\nexport {resolveSubscriptionMachineTargets,verifyPreparedConnections}\n')
 
 const {services}=await import('./services.mjs')
-services(vendor,file=>file==='app.js'?app:execFileSync('git',['show','f27408b125870874414a2d85a99873c59753c699:crates/bridget-daemon/assets/console/'+file],{cwd:root,encoding:'utf8'}))
+services(vendor,file=>file==='app.js'?app:execFileSync('git',['show','bc222fb968929c27f64fce14fdb6c28de4626eca:crates/bridget-daemon/assets/console/'+file],{cwd:root,encoding:'utf8'}))

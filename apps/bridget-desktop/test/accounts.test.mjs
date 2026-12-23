@@ -5,13 +5,15 @@ import { stations } from './stations.mjs'
 
 const email='contact@example.test',engine='codex',machine='atelier'
 const subject={email,engine}
-function fixture(){
+function fixture(reply=()=>undefined){
   const writes=[]
   const account={engine,id:'source',account_email:email,logged_in:true,connection_ids:['source']}
   const usage={machines:[{machine_id:machine,online:true}],subscriptions:[account,{...account,id:'ancien',logged_in:false}]}
   const status={known_machines:[machine],connections:[{machine_id:machine,connection_id:'base',engine,auth_state:'authenticated',account_email:'autre@example.test'}]}
   const arb={machines:[machine],policies:{},subscription_profiles:{}}
   const request=async (path,body)=>{
+    const own=reply(path,body)
+    if(own)return own
     if(!body)return ({usage,status,'accounts/arbitrage':arb})[path]??{running:true,auth_url:'https://auth.openai.com/device',device_code:'test'}
     writes.push({path,body})
     if(path==='accounts/switch'){
@@ -56,6 +58,38 @@ test('connexion isolée sans déconnexion préalable, session réservée au dema
   assert.equal((await call('a',{op:'poll',ticket})).code,'test')
   await call('a',{op:'cancel',ticket})
   await assert.rejects(call('a',{op:'poll',ticket}))
+})
+test('mot de passe du trousseau vérifié, conservé sur demande et jamais rejoué',async()=>{
+  const sent=[]
+  let phase='locked'
+  const {call}=fixture((path,body)=>{
+    if(path.startsWith('login/poll?'))return phase==='failed'?{running:false,exit_code:1,keychain_failed:true}:{running:true,keychain_locked:phase==='locked'}
+    if(path!=='login/input'&&path!=='machines/keychain')return
+    sent.push({path,...body})
+    if((body.text||body.password)==='faux')return {status:'refused'}
+    return {status:path==='login/input'?'sent':'saved'}
+  })
+  const {ticket}=await call('a',{op:'connect',machine,...subject})
+  const unlock={op:'unlock',ticket,password:'bon',remember:true}
+  await assert.rejects(call('a',unlock),/n’attend plus/)
+  assert.equal((await call('a',{op:'poll',ticket})).locked,true)
+  await assert.rejects(call('b',unlock),/autre appareil/)
+  for(const password of ['','a\nb',null])await assert.rejects(call('a',{...unlock,password}),/illisible/)
+  assert.equal((await call('a',{...unlock,password:'faux'})).refused,true)
+  assert.equal((await call('a',{op:'poll',ticket})).locked,true)
+  assert.equal((await call('a',{...unlock,remember:'oui'})).refused,false)
+  assert.equal((await call('a',{op:'poll',ticket})).locked,false)
+  await assert.rejects(call('a',unlock),/n’attend plus/)
+  assert.deepEqual(sent.map(r=>r.remember_password),[true,false])
+  phase='failed'
+  assert.equal((await call('a',{op:'poll',ticket})).refused,true)
+  const direct={op:'keychain',machine,password:'bon',remember:true}
+  await assert.rejects(call('a',{...direct,remember:false}),/conservation/)
+  await assert.rejects(call('a',{...direct,machine:'ailleurs'}),/inconnue/)
+  assert.equal(sent.length,2)
+  assert.equal((await call('a',{...direct,password:'faux'})).refused,true)
+  assert.equal((await call('a',direct)).refused,false)
+  assert.deepEqual(sent.at(-1),{path:'machines/keychain',machine_id:machine,password:'bon'})
 })
 test('le mode manuel exige un compte connecté et le parc relu',async()=>{
   const {call,writes}=fixture()

@@ -155,6 +155,7 @@ function showPlacements(r){
   return '<ul class="ovAccountStations" aria-label="Connexions par machine">'+r.placements.map(m=>
     '<li><span>'+esc(labelOfMachine(m.id))+'</span>'+(m.state==='connected'?
       '<span class="ovAccountOnline">Connecté</span>':m.state==='connect'?accountButton(r,m,'connecter'):
+      m.state==='locked'?button('accountUnlock','LockKeyhole','Déverrouiller','Le trousseau de '+labelOfMachine(m.id)+' est verrouillé.','small outlined',m.id,'','Déverrouiller '+labelOfMachine(m.id)):
       '<span class="ovQuiet">'+esc(names[m.state]||names.unknown)+'</span>')+'</li>').join('')+'</ul>'+
     (replace.length?'<details class="ovAccountChange"><summary>Changer de compte</summary><div class="ovFlex">'+
       replace.map(m=>accountButton(r,m,'changer')).join('')+'</div></details>':'')

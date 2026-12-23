@@ -218,6 +218,8 @@ test('les connexions par machine vérifient le vrai compte et le droit de gestio
   assert.equal(publicLimits({subscriptions:[sub,sub]},1,true,status).accounts[0].placements[1].state,'unavailable')
   status.connections[0].account_email='different@example.test'
   assert.equal(publicLimits(data,1,true,status).accounts[0].placements[0].state,'connect')
+  Object.assign(status.connections[1],{auth_state:'keychain_locked',account_email:null})
+  assert.equal(publicLimits(data,1,true,status).accounts[0].placements[1].state,'locked')
 })
 
 test('les quotas du parc restent distincts des comptes du projet, sans nom personnel ni adresse',()=>{

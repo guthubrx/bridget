@@ -301,10 +301,12 @@ function connectionView(data,status){
       const connected=matching.filter(c=>c.auth_state==='authenticated')
       if(online.get(id)===false||current.length&&current.every(c=>c.auth_state==='machine_unreachable'))return {id,state:'offline'}
       if(connected.length)return {id,state:'connected',replace:actionable&&connected.length===1}
+      const locked=rows=>rows.some(c=>c.auth_state==='keychain_locked')
+      if(locked(matching))return {id,state:'locked'}
       const canPrepare=current.some(c=>!c.managed&&typeof c.connection_id==='string'&&
         !/^(?:detected-)|glm/i.test(c.connection_id)&&['authenticated','unauthenticated'].includes(c.auth_state))
       const canResume=matching.length===1&&matching[0].auth_state==='unauthenticated'
-      return {id,state:actionable&&(canResume||canPrepare)?'connect':current.length?'unavailable':'unknown'}
+      return {id,state:actionable&&(canResume||canPrepare)?'connect':locked(current)?'locked':current.length?'unavailable':'unknown'}
     })
   }
 }
