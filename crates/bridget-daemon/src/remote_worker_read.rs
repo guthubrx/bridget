@@ -117,6 +117,10 @@ impl ReadTrace {
     fn at(&self, stage: &'static str) {
         self.stage.set(stage);
     }
+    /// Dernier contrôle atteint et cause bornée, sans chemin ni valeur.
+    pub(super) fn summary(&self) -> (&'static str, Option<String>) {
+        (self.stage.get(), self.cause.borrow().clone())
+    }
     fn permission(&self, code: &str) {
         *self.cause.borrow_mut() = Some(permission_diagnostic_code(code).to_owned());
     }
@@ -528,7 +532,11 @@ impl WorkerReadView<'_> {
         view_report: Option<&crate::delegation::WorkspaceRecord>,
     ) -> Result<AgentRegistry, WorkerRefusal> {
         *workspace_report = None;
-        let mut operation = crate::native_permissions::PermissionReadOperation::default();
+        let mut operation = if before_release {
+            crate::native_permissions::PermissionReadOperation::default()
+        } else {
+            crate::native_permissions::PermissionReadOperation::for_running()
+        };
         trace.at("registry");
         let registry = self
             .registry()?

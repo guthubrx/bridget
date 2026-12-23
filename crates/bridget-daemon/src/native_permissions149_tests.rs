@@ -1353,6 +1353,63 @@ fn native149_recheck_detecte_la_mutation_du_settings_utilisateur() {
 }
 
 #[test]
+fn running_mission_survives_a_cli_update_but_never_a_rights_change() {
+    // inc-20261223-29704b59 : programme mis à jour entre l'admission et la ronde 3.
+    let (root, env) = fixture_root("cli-update");
+    let mut definition = claude_definition(&root, &[]);
+    let program = |name: &str, body: &str| {
+        let path = root.join(name);
+        let mut binary = fs::read("/bin/echo").unwrap();
+        binary.extend_from_slice(body.as_bytes());
+        fs::write(&path, binary).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.canonicalize().unwrap()
+    };
+    let old = program("claude-2.1.356", "356");
+    let new = program("claude-2.1.357", "357");
+    let link = root.join("claude-current");
+    std::os::unix::fs::symlink(&old, &link).unwrap();
+    definition.command = link.to_string_lossy().into_owned();
+    let cwd = root.join("project");
+    fs::create_dir_all(&cwd).unwrap();
+    let context = capture_native_target_context(&definition, &cwd, &env).unwrap();
+    let policy = json!({"launch_context": context});
+    let private = root.join("worker-private");
+    fs::create_dir(&private).unwrap();
+    let protected = [private];
+    let check = |mut operation: PermissionReadOperation| {
+        recheck_remote_child_permissions_in_operation(
+            &policy,
+            &definition,
+            &cwd,
+            &env,
+            &protected,
+            None,
+            None,
+            &mut operation,
+        )
+    };
+    check(PermissionReadOperation::default()).unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&new, &link).unwrap();
+    // Avant un lancement, la version doit rester celle de l'admission.
+    assert!(check(PermissionReadOperation::default()).is_err());
+    check(PermissionReadOperation::for_running()).unwrap();
+    // Un droit modifié refuse toujours, même mission en cours.
+    let settings = cwd.join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, r#"{"permissions":{"deny":["Bash"]}}"#).unwrap();
+    assert!(check(PermissionReadOperation::for_running()).is_err());
+    fs::remove_file(&settings).unwrap();
+    check(PermissionReadOperation::for_running()).unwrap();
+    // Programme de l'admission modifié sur place, puis absent : refus.
+    fs::write(&old, "autre").unwrap();
+    assert!(check(PermissionReadOperation::for_running()).is_err());
+    fs::remove_file(&old).unwrap();
+    assert!(check(PermissionReadOperation::for_running()).is_err());
+}
+
+#[test]
 fn native149_snapshot_fige_et_deduplique_les_contextes() {
     let (root, env) = fixture_root("snapshot");
     let fact = codex_fact(

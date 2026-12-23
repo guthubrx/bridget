@@ -722,8 +722,17 @@ pub(crate) struct PermissionReadOperation {
         std::sync::Arc<bridget_transport::protocol::VerifiedGuardedHookProfile>,
         Value,
     )>,
+    /// Mission déjà lancée : son programme reste celui de l'admission, même si
+    /// une mise à jour automatique a changé celui de la machine depuis.
+    running: bool,
 }
 impl PermissionReadOperation {
+    pub(crate) fn for_running() -> Self {
+        Self {
+            running: true,
+            ..Self::default()
+        }
+    }
     fn profile(
         &mut self,
         context: &Value,
@@ -984,7 +993,11 @@ pub(crate) fn recheck_remote_child_permissions_in_operation(
         if context.get("hook_execution").is_none() {
             check_native_target_directories(context, protected)?;
             bridget_transport::protocol::recheck_permission_context_sources(context)?;
-            if *context != capture_native_target_context(definition, cwd, source)? {
+            let mut captured = capture_native_target_context(definition, cwd, source)?;
+            if operation.running {
+                keep_admitted_cli(context, &mut captured);
+            }
+            if *context != captured {
                 return Err(changed());
             }
         } else {
@@ -1362,6 +1375,23 @@ fn configured_absolute_claude171(command: &str, launcher: &Path) -> Result<bool,
         return Err(unavailable());
     }
     Ok(true)
+}
+
+/// Reprend dans la capture du jour l'identité du programme déjà lancé. Seule la
+/// version peut différer : sources, dossiers et réglages restent comparés. Le
+/// programme de l'admission est relu à part et doit être présent et intact
+/// (`recheck_permission_context_sources`).
+fn keep_admitted_cli(context: &Value, captured: &mut Value) {
+    for key in [
+        "cli_path",
+        "cli_revision",
+        "resolved_cli_path",
+        "resolved_cli_revision",
+    ] {
+        if let Some(admitted) = context.get(key) {
+            captured[key] = admitted.clone();
+        }
+    }
 }
 
 fn executable_revision(path: &Path) -> Result<String, String> {
@@ -2246,6 +2276,9 @@ fn recheck_context_with_sdk171(
     let legacy = context.get("attestation_version").is_none();
     if legacy && captured.get("hook_execution").is_some() {
         return Err(changed());
+    }
+    if operation.running {
+        keep_admitted_cli(context, &mut captured);
     }
     for key in [
         "cli_path",

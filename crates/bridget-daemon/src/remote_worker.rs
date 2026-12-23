@@ -10099,20 +10099,31 @@ impl WorkerRuntime {
                 return Ok(response);
             }
             let mut workspace_report = None;
+            let trace = read::ReadTrace::default();
             // Un seul rapport frais sert au contrôle et à la réponse. Aucune
             // preuve n'est conservée entre deux Reconcile.
-            let permitted = observation.phase == WorkerCommandPhase::Released
-                && observation.native_ready
-                && self
-                    .read_view()
-                    .recheck_at_with_workspace(
-                        &retained,
-                        false,
-                        anchor.as_ref(),
-                        &read::ReadTrace::default(),
-                        &mut workspace_report,
-                    )
-                    .is_ok();
+            let ready =
+                observation.phase == WorkerCommandPhase::Released && observation.native_ready;
+            let checked = ready.then(|| {
+                self.read_view().recheck_at_with_workspace(
+                    &retained,
+                    false,
+                    anchor.as_ref(),
+                    &trace,
+                    &mut workspace_report,
+                )
+            });
+            let permitted = matches!(checked, Some(Ok(_)));
+            if let Some(Err(refusal)) = &checked {
+                // Le maître ne reçoit que l'absence de preuve : garder ici la
+                // cause, sinon chaque refus reste inexpliqué.
+                let (stage, cause) = trace.summary();
+                eprintln!(
+                    "bridget_worker_continue_refused {}",
+                    serde_json::json!({"task_id": command.task_id, "stage": stage,
+                        "refusal": format!("{refusal:?}"), "cause": cause})
+                );
+            }
             // Une clôture ou un refus précoce des droits garde son observation
             // technique, sans devenir une autorisation de remise.
             if workspace_report.is_none()
