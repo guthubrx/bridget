@@ -1060,6 +1060,16 @@ fn effective_remaining(win: &YieldWindowSample, now: i64) -> u8 {
     }
 }
 
+/// Profil déclaré dont aucune sonde n'a rendu ni mesure, ni identité, ni forfait.
+/// L'absence de réponse n'atteste pas une connexion : il ne passe jamais devant un
+/// compte vérifié (inc-20261223-b640b946).
+fn never_verified(input: &AccountYieldInput) -> bool {
+    input.windows.is_empty()
+        && input.account_email.is_none()
+        && input.plan_type.is_none()
+        && !input.credits_unlimited
+}
+
 fn matches_account_selector(input: &AccountYieldInput, selector: &str) -> bool {
     let sel = selector.trim();
     if sel.is_empty() {
@@ -1119,6 +1129,7 @@ pub(crate) fn score_account_snapshots(
         rem_5h: Option<u8>,
         reset_5h: Option<i64>,
         eligible: bool,
+        unverified: bool,
         penalize_5h: bool,
         next_banked_exp: Option<i64>,
         banked_ready: bool,
@@ -1159,7 +1170,13 @@ pub(crate) fn score_account_snapshots(
         }
 
         let exhausted_7d = rem_7d == Some(0) && !input.credits_unlimited;
-        let eligible = input.logged_in && !exhausted_7d;
+        let unverified = never_verified(input)
+            && !(policy.mode == ArbitrageMode::Manual
+                && policy
+                    .pinned_account
+                    .as_deref()
+                    .is_some_and(|sel| matches_account_selector(input, sel)));
+        let eligible = input.logged_in && !exhausted_7d && !unverified;
         let penalize_5h = rem_5h.is_some_and(|r| r < policy.min_5h_remaining_percent);
         if eligible && !penalize_5h {
             any_healthy_5h = true;
@@ -1184,6 +1201,7 @@ pub(crate) fn score_account_snapshots(
             rem_5h,
             reset_5h,
             eligible,
+            unverified,
             penalize_5h,
             next_banked_exp,
             banked_ready,
@@ -1201,6 +1219,8 @@ pub(crate) fn score_account_snapshots(
 
         let (score, reason) = if !ex.input.logged_in {
             (0_u16, "Hors session active (non connecté)".to_string())
+        } else if ex.unverified {
+            (0_u16, "Connexion non vérifiée (aucune mesure)".to_string())
         } else if !ex.eligible {
             let r = match ex.reset_7d {
                 Some(at) => format!(
@@ -2202,6 +2222,50 @@ mod tests {
         assert_eq!(stats[0].first_pass_rate_pct, Some(100));
         assert_eq!(stats[0].avg_iterations_tenths, Some(10));
         assert!(!stats[0].drain_blocked);
+    }
+
+    /// inc-20261223-b640b946 : quatre profils jamais mesurés passaient devant le
+    /// seul compte connecté, presque épuisé.
+    #[test]
+    fn never_verified_profile_ranks_after_verified_accounts() {
+        let now = 1_800_000_000;
+        let blank = |key: &str| {
+            let mut input = mk_account(key, 100, 100, 100, 0, None, None, now);
+            input.account_email = None;
+            input.windows.clear();
+            input
+        };
+        let low = mk_account("reel@ex.com", 11, 103, 60, 0, None, Some("Pro"), now);
+        let spent = mk_account("epuise@ex.com", 0, 90, 60, 0, None, Some("Pro"), now);
+        // Connecté sans quota exposé : son identité est connue, il garde son rang.
+        let mut silent = blank("discret@ex.com");
+        silent.account_email = Some("discret@ex.com".into());
+        let inputs = [blank("vide-a"), blank("vide-b"), spent, low, silent];
+        let auto = EngineArbitragePolicy::default();
+        let rec = score_account_snapshots("codex", "default", &inputs, &auto, None, now);
+        let order: Vec<&str> = rec.ranking.iter().map(|r| r.account_key.as_str()).collect();
+        assert_eq!(order[0], "discret@ex.com");
+        assert_eq!(order[1], "reel@ex.com");
+        assert_eq!(rec.eligible_count, 2);
+        for row in rec
+            .ranking
+            .iter()
+            .filter(|r| r.account_key.starts_with("vide"))
+        {
+            assert_eq!(
+                (row.eligible, row.score, row.is_recommended),
+                (false, 0, false)
+            );
+            assert!(row.reason.contains("non vérifiée"), "{}", row.reason);
+        }
+        // Le choix explicite de François reste prioritaire.
+        let pinned = EngineArbitragePolicy {
+            mode: ArbitrageMode::Manual,
+            pinned_account: Some("vide-b".into()),
+            ..EngineArbitragePolicy::default()
+        };
+        let rec = score_account_snapshots("codex", "default", &inputs, &pinned, None, now);
+        assert_eq!(rec.recommended_account_key.as_deref(), Some("vide-b"));
     }
 
     #[test]
