@@ -5458,6 +5458,45 @@ fn deduplicate_shared_accounts(
     passthrough
 }
 
+/// Une sonde de quota refusée ne dit rien de la machine : avant d'annoncer
+/// « hors ligne », lui demander directement. Une question par machine muette,
+/// en parallèle.
+fn confirm_offline_machines(
+    machine_online: &mut BTreeMap<String, bool>,
+    answers: impl Fn(&str) -> bool + Sync,
+) {
+    let answers = &answers;
+    std::thread::scope(|scope| {
+        let pending: Vec<_> = machine_online
+            .iter_mut()
+            .filter(|(_, online)| !**online)
+            .map(|(machine, online)| scope.spawn(move || *online = answers(machine)))
+            .collect();
+        for handle in pending {
+            let _ = handle.join();
+        }
+    });
+}
+
+fn machine_answers(machine: &str) -> bool {
+    Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=4",
+            "--",
+            machine,
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .and_then(|child| crate::accounts_connect::wait_child_output_bounded(child, None, 8))
+        .is_ok_and(|output| output.status.success())
+}
+
 fn build_machine_matrix(
     local_machine: &str,
     fleet_machines: &[String],
@@ -6596,6 +6635,7 @@ fn collect_usage_targeted_inner(
             glm_results.insert(gid, res);
         }
     }
+    confirm_offline_machines(&mut machine_online, machine_answers);
 
     let mut raw_subscriptions = Vec::new();
     for group in groups.into_values() {
@@ -8379,6 +8419,20 @@ mod tests {
         assert!(merge_cached_entry(&mut previous, &current));
         assert_eq!(previous.account_email.as_deref(), Some("b@example.org"));
         assert!(!previous.windows.contains_key("primary/10080m"));
+    }
+
+    #[test]
+    fn only_a_silent_machine_is_announced_offline() {
+        let mut online = BTreeMap::from([
+            ("probed".to_string(), true),
+            ("refused-probe".to_string(), false),
+            ("silent".to_string(), false),
+        ]);
+        confirm_offline_machines(&mut online, |machine| {
+            assert_ne!(machine, "probed", "déjà prouvée : aucune question de plus");
+            machine == "refused-probe"
+        });
+        assert!(online["probed"] && online["refused-probe"] && !online["silent"]);
     }
 
     #[test]
