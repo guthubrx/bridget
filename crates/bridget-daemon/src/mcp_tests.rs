@@ -8028,6 +8028,23 @@ fn hot_reload_relink_backoff_covers_only_readonly_tools_and_transient_causes() {
             message: "permission_attestation_unavailable {\"cause\":\"origin_proof_busy\"}".into(),
         }
     ));
+    assert!(is_transient_hot_reload_relink_error(
+        "bridget_task_status",
+        &ToolError::Technical {
+            code: "native_delegation_refused",
+            message: "permission_attestation_unavailable {\"cause\":\"session_rebinding\"}".into(),
+        }
+    ));
+    // Une identité différente n'a pas de cause : aucun nouvel essai.
+    assert!(!is_transient_hot_reload_relink_error(
+        "bridget_task_status",
+        &ToolError::Technical {
+            code: "native_delegation_refused",
+            message:
+                "permission_attestation_unavailable {\"verification\":\"current_session_binding\"}"
+                    .into(),
+        }
+    ));
     assert!(!is_transient_hot_reload_relink_error(
         "bridget_task_status",
         &ToolError::Technical {

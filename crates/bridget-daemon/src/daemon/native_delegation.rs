@@ -10984,23 +10984,34 @@ pub(super) fn handle_attested(
             };
         }
     };
-    let valid = {
+    // Absente : la session se raccroche, par exemple après une livraison. Une
+    // identité différente reste un refus sans nouvel essai.
+    let (valid, rebinding) = {
         let st = state.lock().recover_poison();
         let expected = (
             crate::t3code::stable_uuid(&proof.thread_id),
             crate::t3code::stable_uuid(&format!("instance:{}", proof.thread_id)),
         );
-        live_connection_identity(&st, conn) == Some(expected.clone())
+        let bound = live_connection_identity(&st, conn);
+        let rebinding = bound.is_none();
+        let valid = bound == Some(expected.clone())
             && human_authority_guard(
                 &st,
                 &proof.thread_id,
                 &agent_communication_project(&st, &expected.0),
             )
-            .is_ok()
+            .is_ok();
+        (valid, rebinding)
     };
     if !valid {
         let mut result = failure("permission_attestation_unavailable");
         result["detail"]["verification"] = json!("current_session_binding");
+        if rebinding {
+            result["detail"]["cause"] = json!("session_rebinding");
+            result["message"] = json!(
+                "Votre session se raccroche à Bridget, le plus souvent après une mise à jour du service. Attendez une minute, puis relisez avec les mêmes identifiants. Vos missions continuent. Ce refus concerne cet appel, pas vos droits."
+            );
+        }
         return DaemonToWrapper::NativeDelegationResult { result };
     }
     handle_with_fact(

@@ -308,7 +308,7 @@ fn t3_read_status_recovers_from_transient_origin_binding_or_worker_relink() {
     let listener = UnixListener::bind(&socket).unwrap();
     crate::mcp_identity::mock_private_identity(&socket, "owner", "instance");
     let backend = std::thread::spawn(move || {
-        for attempt in 0..3 {
+        for attempt in 0..4 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -346,6 +346,15 @@ fn t3_read_status_recovers_from_transient_origin_binding_or_worker_relink() {
                     "detail": {
                         "cause": "origin_worker_unavailable",
                         "verification": "origin_session_reattest"
+                    }
+                }),
+                // inc-20261223-cab312e4 : lecture tombée pendant une livraison.
+                2 => json!({
+                    "status": "refused",
+                    "code": "permission_attestation_unavailable",
+                    "detail": {
+                        "cause": "session_rebinding",
+                        "verification": "current_session_binding"
                     }
                 }),
                 _ => json!({"task_id":"task-555","status":"result_available","result":"ok"}),

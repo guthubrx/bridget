@@ -135,6 +135,7 @@ fn is_resumable_wait_disruption(response: &Result<DaemonToWrapper, ClientError>)
                             | "origin_worker_unavailable"
                             | "origin_proof_unavailable"
                             | "origin_proof_busy"
+                            | "session_rebinding"
                     )
                 )
         }
@@ -3439,6 +3440,7 @@ fn execute_with_proof(
                                         | "origin_worker_unavailable"
                                         | "origin_proof_unavailable"
                                         | "origin_proof_busy"
+                                        | "session_rebinding"
                                 )
                             )
                 );

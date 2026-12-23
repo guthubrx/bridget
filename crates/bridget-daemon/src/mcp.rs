@@ -886,6 +886,7 @@ fn is_transient_hot_reload_relink_error(name: &str, err: &ToolError) -> bool {
                 || message.contains("origin_worker_unavailable")
                 || message.contains("origin_proof_unavailable")
                 || message.contains("origin_proof_busy")
+                || message.contains("session_rebinding")
         }
         ToolError::Technical {
             code: "daemon_unreachable",
