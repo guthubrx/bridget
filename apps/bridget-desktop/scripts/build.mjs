@@ -64,3 +64,21 @@ if (process.platform === 'darwin') {
   chmodSync(join(deps, 'node-pty/prebuilds/darwin-' + process.arch, 'spawn-helper'), 0o755)
 }
 console.log('Distributions locales vérifiées et prêtes pour le bureau.')
+
+// Même graphique, mêmes interactions et mêmes calculs que dans la console.
+// Seuls la barre de navigation et le thème sont fournis par le Bureau.
+const consoleAssets=resolve(root,'../../crates/bridget-daemon/assets/console')
+const panel=readFileSync(join(consoleAssets,'views/efficiency_cockpit.js'),'utf8')
+const style=readFileSync(join(consoleAssets,'styles.css'),'utf8')
+const start=style.indexOf('.ef-controls-bar {')
+const end=style.indexOf('}',style.indexOf('.ef-sim-note {',start))
+if(start<0||end<=start||!panel.includes('from "./usage_analytics.js"')||!panel.includes('getAttribute("data-theme")'))
+  throw Error('Vérifier la compatibilité des graphiques de la console avec le Bureau.')
+writeFileSync(join(vendor,'efficiency.css'),style.slice(start,end+1))
+writeFileSync(join(vendor,'efficiency.mjs'),panel
+  .replace('from "./usage_analytics.js"','from "../efficiency-bar.mjs"')
+  .replace('getAttribute("data-theme")','getAttribute("data-mode")')
+  // Les deux séries gardent les couleurs de la légende pour chaque classe.
+  .replace('const col = cols[c.class_code] || cols.other;', 'const col = cols.S;')
+  .replace(/\$\{(r\.cls_[sabc]|s\.tasks|d\.events_count|d\.buckets_count)\}/g,(_,key)=>'${esc('+key+')}')
+  .replace('qRows.slice(0, 12).map','qRows.map'))

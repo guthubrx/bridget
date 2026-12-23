@@ -57,7 +57,12 @@ function updateButtons(){
 export function controls(){
   if(!editor||editor.id!==s.f?.id)return
   const f=s.f
-  $('.routebox').innerHTML=route()
+  // Une actualisation du fil ne doit pas détacher l’ancre du sélecteur ouvert.
+  const box=$('.routebox'),markup=route()
+  if(editor.route!==markup||!box.firstElementChild){
+    box.innerHTML=markup
+    editor.route=markup
+  }
   prepareQuota()
   const delegate=$('#delegate')
   delegate.hidden=!enabled('bridget')

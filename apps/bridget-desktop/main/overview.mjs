@@ -17,7 +17,20 @@ const list=v=>Array.isArray(v)?v:[]
 const unknown='indisponible'
 const seconds=()=>Math.floor(Date.now()/1000)
 
+const knobs=['produce_s_to_a_pct','standalone_s_to_a_pct','verify_s_to_a_pct','escalation_to_s_pct']
 export function checkOverview(q){
+  if(q?.efficiency){
+    const e=q.efficiency,p=q.simulation
+    const filter=v=>typeof v==='string'&&/^[\p{L}\p{N}_. +()-]{1,120}$/u.test(v)
+    requireThat(Object.keys(q).every(k=>['days','refresh','efficiency','simulation'].includes(k))&&periods.includes(q.days)&&
+      (q.refresh===undefined||typeof q.refresh==='boolean')&&Object.keys(e).length===5&&
+      ['hour','day','month'].includes(e.step)&&[e.machine,e.provider,e.project].every(filter)&&
+      Number.isInteger(e.offset)&&e.offset>=-720&&e.offset<=840,'Vérifiez la période et les filtres d’efficacité.')
+    requireThat(p===undefined||p&&Object.keys(p).length===5&&typeof p.preverify_a_to_b==='boolean'&&
+      knobs.every(k=>Number.isInteger(p[k])&&p[k]>=0&&p[k]<=(k==='escalation_to_s_pct'?60:100)),
+      'Vérifiez les pourcentages de la simulation.')
+    return
+  }
   requireThat(q&&Object.keys(q).every(k=>['days','refresh','fleet','limits','connections'].includes(k))&&periods.includes(q.days)&&
     (q.refresh===undefined||typeof q.refresh==='boolean')&&(q.fleet===undefined||typeof q.fleet==='boolean')&&
     (q.limits===undefined||typeof q.limits==='boolean')&&!(q.limits&&q.fleet)&&
@@ -327,14 +340,15 @@ function privateFile(path){
   const st=lstatSync(path)
   requireThat(st.isFile()&&st.uid===process.getuid()&&!(st.mode&0o077),'Source de mesure non protégée.')
 }
-async function consoleRead(home,name){
+async function consoleRead(home,name,simulation){
   const file=join(home,'console-session.json')
   privateFile(file)
   const auth=JSON.parse(readFileSync(file,'utf8'))
   requireThat(auth.port===4747&&/^[a-z0-9-]+$/i.test(auth.client_token||'')&&/^[a-z0-9-]+$/i.test(auth.session_id||''),
     'La console locale ne fournit pas de lecture.')
   const response=await fetch('http://127.0.0.1:4747/api/'+name,{redirect:'error',signal:AbortSignal.timeout(12000),
-    headers:{cookie:'bridget_console_sid_4747='+auth.session_id,'x-bridget-token':auth.client_token}})
+    ...(simulation?{method:'POST',body:JSON.stringify(simulation)}:{}),
+    headers:{...(simulation?{origin:'http://127.0.0.1:4747','content-type':'application/json'}:{}),cookie:'bridget_console_sid_4747='+auth.session_id,'x-bridget-token':auth.client_token}})
   if(!response.ok||!response.body)throw Error('Lecture indisponible.')
   return JSON.parse((await bytes({headers:{},[Symbol.asyncIterator]:()=>response.body[Symbol.asyncIterator]()},24*1024*1024)).toString())
 }
@@ -342,6 +356,23 @@ async function consoleRead(home,name){
 async function obtain(settings){
   const {path,kind,args,withAccountEmail}=settings
   const read=name=>consoleRead(path,name)
+  if(kind==='efficiency'){
+    checkOverview(args)
+    const {machine,provider,project,step,offset}=args.efficiency
+    const filters={window_days:args.days,machine,provider,project}
+    if(args.simulation){
+      // La console limite elle-même le détail horaire à 14 jours.
+      const window_days=step==='hour'?Math.min(14,args.days):args.days
+      const simulation=await consoleRead(path,'usage/efficiency/simulate',{...filters,...args.simulation,window_days})
+      requireThat(simulation?.window_days===window_days&&Number.isFinite(simulation.simulated_api_usd),'Simulation incomplète.')
+      return {now:seconds(),simulation}
+    }
+    const query=new URLSearchParams({...filters,step,tz_offset_min:offset})
+    const data=await read('usage/efficiency?'+query)
+    requireThat(data?.window_days===args.days&&data.step===step&&Array.isArray(data.series)&&
+      Number.isSafeInteger(data.kpis?.total_tasks),'Rapport d’efficacité incomplet.')
+    return data
+  }
   if(kind==='fleet')return fleetStatus(read)
   if(kind==='limits'){
     const [data,status]=await Promise.all([read('usage'),args.connections&&withAccountEmail?read('status'):null])

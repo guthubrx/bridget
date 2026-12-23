@@ -1,5 +1,6 @@
 import { $,state as s,esc,icon,button,go,register,empty,formDialog,select,check,closeDialog,note,stamp } from './ui.mjs'
 import { stations } from './client.mjs'
+import { canReadEfficiency,drawEfficiency } from './efficiency.mjs'
 import { provider } from './picker.mjs'
 import { hourly,amount,dimension,totals,split,filtered,series,peak } from './stats.mjs'
 import { number,money,share,plural,labelOfEngine,dimensionLabel,periodLabel,groupButtons,periods,reach,describeMission,proof } from './metrics.mjs'
@@ -136,8 +137,7 @@ function analysis(d,u,rows,graph){
     cost&&rows.length?'Estimation en dollars au tarif des moteurs, distincte du prix de vos abonnements.':''
   ].filter(Boolean)
   const info='<footer class="ovTop ovQuiet"><span data-tip="Fenêtre glissante. Les jours et heures de la courbe sont en UTC. L’heure de lecture est celle de votre appareil.">'+
-    'Relevé de Bridget · '+esc(stamp(d.now*1000))+'</span>'+(stations?.tools||stations?.toolsOrigin?button('routingTools','ChartSpline','Comparer les routages',
-      'Ouvrir les outils de simulation et d’efficacité de Bridget. Aucune modification du prochain envoi.','small'):'')+'</footer>'
+    'Relevé de Bridget · '+esc(stamp(d.now*1000))+'</span></footer>'
   return chips(d,u)+warnings.map(note).join('')+(rows.length?
     hero(d,rows,graph,whole,selected,cost)+insight(d,selected,whole,cost,!!chosen)+
     (sample.length?breakdown(subtotal,chosen)+table(d,u,sample,subtotal,cost):''):
@@ -147,7 +147,8 @@ function analysis(d,u,rows,graph){
 function drawUsage(ctx){
   const {data:d,put,problem,area}=ctx
   const u=s.usage
-  const tabs=groupButtons('usageTab',{tokens:'Jetons',cost:'Coût estimé',limits:'Limites'},u.tab,'Consommation')
+  const tabs=groupButtons('usageTab',{tokens:'Jetons',cost:'Coût estimé',limits:'Limites',...(canReadEfficiency()||u.tab==='efficiency'?{efficiency:'Efficacité'}:{})},u.tab,'Consommation')
+  if(u.tab==='efficiency')return drawEfficiency({...ctx,tabs})
   if(u.tab==='limits')return go('drawLimits',{...ctx,tabs})
   const tools=periods()+(d?button('usageFilters','SlidersHorizontal','Filtres','Choisir les projets, agents, moteurs, modèles et machines à compter.','outlined small'):'')
   const rows=d?filtered(d,u.filters):[],graph=d&&series(d,rows)
@@ -217,7 +218,7 @@ export function startUsage(){
         return same()
       })
     },
-    routingTools:()=>go('manage',{view:'energy',tab:'efficiency',window:s.period}),
+    efficiencyReset(){delete s.usage.efficiency;return go('paintOverview')},
     showConsumption(tasks){
       Object.assign(s.usage,{filters:{tasks},day:'',limit:12,tab:'tokens',group:'model'})
       closeDialog()

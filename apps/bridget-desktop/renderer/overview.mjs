@@ -124,7 +124,7 @@ async function paint({refresh=false,top=0,focus}={}){
   if(!screen)return
   const active=()=>ticket===revision&&s.screen===screen
   const put=html=>{if(active())area.innerHTML=html}
-  const limits=screen==='usage'&&s.usage.tab==='limits'
+  const limits=screen==='usage'&&['limits','efficiency'].includes(s.usage.tab)
   const fleet=screen==='activity'&&['machines','incidents'].includes(s.activity.tab)
   const need=screen==='activity'||screen==='usage'&&!limits
   let data,problem
@@ -241,6 +241,9 @@ export function restoreDestination(){
 }
 export function startOverview(){
   machineNames(stations?.stations)
+  document.addEventListener('appearance',()=>{
+    if(s.screen==='usage'&&s.usage.tab==='efficiency')doAction('paintOverview',{top:viewport().scrollTop})
+  })
   startUsage()
   startLimits()
   startActivity()

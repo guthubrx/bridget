@@ -50,7 +50,7 @@ test('les anciens favoris rejoignent la fonction demandée, sans accepter une ci
   assert.equal(read('view=fleet&section=atelier').tool,'fleet')
   assert.equal(toolPath(new URLSearchParams('view=settings&tab=incidents&ticket=inc-12&token=secret')),'/outils?view=settings&tab=incidents&ticket=inc-12')
   assert.equal(read('view=graphs').tab,'missions')
-  assert.equal(read('view=energy&tab=efficiency').tool,'energy')
+  assert.deepEqual(read('view=energy&tab=efficiency&window=30'),{screen:'usage',tab:'efficiency',days:30})
   assert.equal(read('view=settings&sub=quotas').tool,'settings')
   assert.equal(read('task=abc-1').tool,'activity')
   assert.equal(read('graph=g1&step=2').tool,'activity')

@@ -220,6 +220,12 @@ try{
   await page.waitForSelector('#popup')
   await page.waitForFunction(()=>document.querySelector('.pickBody')&&!document.querySelector('.pickTop .loading'))
   await capture('web-04-choix')
+  await page.evaluate(async()=>{
+    const {controls}=await import(new URL('composer.mjs',location.href).href)
+    const anchor=document.querySelector('.route')
+    controls()
+    if(document.querySelector('.route')!==anchor)throw Error('Le sélecteur a perdu son bouton.')
+  })
   for(const width of [320,375,430,390]){
     await page.setViewportSize({width,height:844})
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))

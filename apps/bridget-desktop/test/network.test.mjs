@@ -385,6 +385,8 @@ test('les adresses de quota restent réservées à la fenêtre locale et au port
   }
   assert.equal((await owner('autre')).status,401)
   assert.equal((await simple('titulaire',{params:{...params,withAccountEmail:true}})).status,400)
+  const efficiency={step:'day',machine:'all',provider:'all',project:'all',offset:60}
+  assert.equal((await simple('titulaire',{params:{days:7,efficiency}})).status,400)
   const directed={params:{...params,connections:true}}
   assert.equal((await simple('titulaire',directed)).status,400)
   assert.equal((await (await owner('titulaire',directed)).json()).value.accounts[0].placements[0].id,'poste-cible')
@@ -554,4 +556,29 @@ test('un autre poste peut entrer et consulter le suivi pendant la recopie du jou
   assert.ok(!result.offline)
   assert.equal(result.id,f.id)
   assert.equal(result.messages.length,0)
+})
+
+test('les lectures Efficacité partagent le cache par filtre, sans confondre période, actualisation et simulation',async t=>{
+  const [a]=await stations(t,['centre'])
+  a.config.measurements=a.id
+  let calls=0
+  a.measure=({efficiency,days,simulation})=>{
+    calls++
+    if(simulation)return {now:1234,simulation:{simulated_api_usd:2,window_days:days}}
+    return {now:1234,window_days:days,step:efficiency.step,series:[],kpis:{total_tasks:0}}
+  }
+  await a.open()
+  const efficiency={step:'day',machine:'all',provider:'all',project:'all',offset:60}
+  const read=(extra={})=>a.call('overview',{days:7,efficiency,...extra})
+  await Promise.all([read(),read()])
+  await read()
+  assert.equal(calls,1)
+  await read({days:30})
+  await read({efficiency:{...efficiency,project:'studio'}})
+  await read({refresh:true})
+  assert.equal(calls,4)
+  const simulation={produce_s_to_a_pct:80,standalone_s_to_a_pct:50,verify_s_to_a_pct:100,escalation_to_s_pct:20,preverify_a_to_b:true}
+  assert.equal((await read({simulation})).simulation.simulated_api_usd,2)
+  assert.equal((await read()).kpis.total_tasks,0)
+  assert.equal(calls,5)
 })

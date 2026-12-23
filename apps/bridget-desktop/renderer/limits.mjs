@@ -50,31 +50,36 @@ export function quotaPace(w,row,now){
   // Le repère de l’ancienne console compare la part utilisée à la part
   // écoulée du cycle. On le calcule à la date du relevé affiché.
   const gap=w.duration?Math.round(used-100*elapsed/w.duration):null
-  const recent=Number.isFinite(w.recentRate)&&w.projectionAt&&
+  const recent=Number.isFinite(w.recentRate)&&w.recentRate>=0&&w.projectionAt&&
     Math.abs(w.projectionAt-w.observed)<=(row.ttl||300)&&w.projectionAt<=now+60
   const rate=recent?w.recentRate:elapsed>=1800&&used>=3?used*3600/elapsed:null
   const eta=rate>0?(recent?w.projectionAt:w.observed)+3600*w.percent/rate:null
-  return {past,stale,gap,recent,rate,eta,atRisk:eta!==null&&eta<w.resets}
+  return {past,stale,gap,reference:w.duration?100*(1-elapsed/w.duration):null,recent,rate,eta,atRisk:eta!==null&&eta<w.resets}
 }
 
-function quotaMeter(label,value,state,gap){
-  if(state==='stop')return '<div class="ovQuotaTrack quotaStop" aria-hidden="true"></div>'
-  if(!Number.isFinite(value))return ''
+function quotaMeter(label,value,state,reference){
+  if(state==='quotaStop'||!Number.isFinite(value))return ''
   const actual=quotaPercent(value)
-  const reference=Number.isFinite(gap)?quotaPercent(actual+gap):actual
-  const delta=Math.abs(reference-actual)
-  const pattern=delta>=2?'<span class="ovQuotaGap" style="inset-inline-start:'+Math.min(actual,reference)+'%;width:'+delta+'%"></span>':''
-  return '<div class="ovQuotaTrack '+state+'" role="meter" aria-label="'+esc(label+' restant')+
+  const mark=Number.isFinite(reference)?'<span class="ovQuotaMark" style="left:'+quotaPercent(reference)+'%"></span>':''
+  return '<div class="ovQuotaTrack" role="meter" aria-label="'+esc(label+' restant')+
     '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+actual+'"'+
-    (pattern?' data-tip="Les hachures montrent l’écart entre le quota restant et le rythme régulier du cycle."':'')+
-    '><span class="ovQuotaFill" style="width:'+actual+'%"></span>'+pattern+'</div>'
+    (mark?' data-tip="La barre indique le solde mesuré. Le trait indique ce qu’il resterait si la consommation était régulière depuis le début du cycle."':'')+
+    '><span class="ovQuotaFill" style="width:'+actual+'%"></span>'+mark+'</div>'
+}
+
+function leadTime(seconds){
+  const n=Math.floor(seconds/60)
+  if(n<1)return 'moins d’une minute'
+  const h=Math.floor(n/60),d=Math.floor(h/24)
+  if(d)return d+' j'+(h%24?' '+h%24+' h':'')
+  return [h?h+' h':'',n%60?n%60+' min':''].filter(Boolean).join(' ')
 }
 
 export function quotaDetails(row,now=Date.now()/1000){
   if(!row.windows?.length)return '<div class="ovQuiet">Quota non communiqué</div>'
   return '<div class="ovQuotaWindows">'+row.windows.map(w=>{
     const label=String(w.label||'').replace(/(\d)([hj])\b/g,'$1 $2')
-    const {past,stale,gap,recent,rate,eta,atRisk}=quotaPace(w,row,now)
+    const {past,stale,gap,reference,recent,rate,eta,atRisk}=quotaPace(w,row,now)
     const stopped=!past&&!stale&&(w.blocked||w.percent===0)
     const alert=!past&&!stale&&!stopped&&(atRisk||Number.isFinite(w.percent)&&w.percent<=10)
     const state=stopped?'quotaStop':alert?'quotaWarn':stale?'quotaStale':''
@@ -83,18 +88,21 @@ export function quotaDetails(row,now=Date.now()/1000){
       percentFormat.format(w.percent)+' % '+(stale?'au dernier relevé':'restants')
     const date=w.resets?(past?'Remise à zéro passée le ':'Remise à zéro le ')+quotaDate(w.resets):''
     const observed=w.observed?'Relevé du '+quotaDate(w.observed):''
-    const pace=!Number.isFinite(gap)?'':gap>=2?'Consommation en avance de '+gap+' pts':
-      gap<=-2?'Consommation en retard de '+(-gap)+' pts':'Consommation au rythme du cycle'
-    const forecast=rate===0?'Aucune baisse au rythme observé':!eta?'':
-      (atRisk?'Épuisement estimé '+(eta<=now?'imminent':'le '+quotaDate(eta)):'Marge estimée jusqu’à la remise à zéro')+
-      (recent?' · rythme récent':' · moyenne du cycle')
-    const meter=past||w.blocked&&!stopped?'':quotaMeter(label,w.percent,state,gap)
-    const badge=stopped?'Arrêt':alert?(w.percent<=10?'Quota bas':'Alerte'):''
+    const pace=!Number.isFinite(reference)?'':'À rythme régulier, il resterait '+percentFormat.format(reference)+' %. '+
+      (Math.abs(gap)<2?'Le solde suit ce rythme.':'Il vous reste '+Math.abs(gap)+' points de '+(gap>0?'moins.':'plus.'))
+    const basis=Number.isFinite(rate)?' · '+(recent?'rythme récent':'moyenne du cycle')+' de '+
+      (rate>0&&rate<.05?'moins de 0,1':percentFormat.format(rate))+' pt/h':''
+    const forecast=past||stopped?'':stale?'Relevé ancien, prévision suspendue':
+      rate===0?'Aucune baisse récente':!eta?'Données insuffisantes pour prévoir l’épuisement':
+      (atRisk?'Épuisement estimé '+(eta<=now?'imminent':'le '+quotaDate(eta)+', '+leadTime(w.resets-eta)+' avant la remise à zéro'):
+        'Le quota devrait tenir jusqu’à la remise à zéro')+basis
+    const meter=past?'':quotaMeter(label,w.percent,state,reference)
+    const badge=stopped?'Arrêt':alert&&w.percent<=10?'Quota bas':''
     return '<div class="ovQuotaWindow '+state+'"><div class="ovQuotaValue"><span>'+esc(label)+'</span><span class="ovQuotaRemaining">'+
       (badge?'<span class="ovQuotaBadge">'+badge+'</span>':'')+'<strong>'+esc(remaining)+'</strong></span></div>'+meter+
-      '<div class="ovQuiet">'+esc([date,observed].filter(Boolean).join(' · ')||'Date du relevé non communiquée')+'</div>'+
-      (pace?'<div class="ovQuiet" data-tip="Écart en points entre la consommation et le temps écoulé dans cette fenêtre. Une avance signifie que le quota se vide plus vite que le cycle.">'+esc(pace)+'</div>':'')+
-      (forecast?'<div class="ovQuiet'+(atRisk?' quotaAlert':'')+'">'+esc(forecast)+'</div>':'')+'</div>'
+      (pace?'<div class="ovQuiet">'+esc(pace)+'</div>':'')+
+      (forecast?'<div class="ovQuiet'+(atRisk?' quotaAlert':'')+'">'+esc(forecast)+'</div>':'')+
+      '<div class="ovQuiet">'+esc([date,observed].filter(Boolean).join(' · ')||'Date du relevé non communiquée')+'</div></div>'
   }).join('')+(row.empty&&row.hasCredits?note('Des crédits sont signalés en plus du quota inclus.'):'')+'</div>'
 }
 

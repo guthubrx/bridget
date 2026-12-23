@@ -485,3 +485,16 @@ test('un détail incohérent, une réponse trop large ou une lecture interrompue
   assert.ok(!(await read())[0].message)
   assert.equal(memo.calls.size,0)
 })
+
+test('Efficacité accepte uniquement les filtres définis et une simulation bornée',async()=>{
+  const {checkOverview}=await import('../main/overview.mjs')
+  const efficiency={machine:'macbook-m1',provider:'all',project:'projet-test',step:'day',offset:60}
+  const simulation={produce_s_to_a_pct:80,standalone_s_to_a_pct:50,verify_s_to_a_pct:100,escalation_to_s_pct:20,preverify_a_to_b:true}
+  checkOverview({days:7,efficiency})
+  checkOverview({days:90,efficiency,simulation})
+  for(const extra of [{limits:true},{connections:true},{fleet:true},{days:14},{simulation:{...simulation,extra:true}},
+    {simulation:{...simulation,escalation_to_s_pct:61}},{simulation:{...simulation,verify_s_to_a_pct:-1}},
+    {efficiency:{...efficiency,offset:999}},{efficiency:{...efficiency,project:'../../autre'}},{efficiency:{...efficiency,step:'year'}}])
+    assert.throws(()=>checkOverview({days:7,efficiency,...extra}))
+  assert.throws(()=>checkOverview({days:7,simulation}))
+})

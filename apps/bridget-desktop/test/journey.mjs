@@ -49,7 +49,29 @@ export async function measures(owner,relay,p,ids){
   relay.config.measurements=relay.id
   relay.config.tools=true
   const source={mode:'active',refusals:0,tracked:missions.find(m=>m.id===remote)}
-  relay.measure=async({days,fleet,limits,connections})=>{
+  relay.measure=async({days,fleet,limits,connections,efficiency,simulation})=>{
+    if(simulation)return {now,simulation:{window_days:days,total_tasks_analyzed:140,baseline_api_usd:48,simulated_api_usd:36,
+      saved_api_usd:12,saved_pct:25,baseline_s_task_pct:30,simulated_s_task_pct:12,migrated_tasks_count:24,escalated_back_to_s_count:3,
+      observed_a_over_s_ratio:.4,observed_b_over_a_ratio:.3,assumptions_note:'Estimation sur les tâches mesurées.'}}
+    if(efficiency){
+      source.effCalls=(source.effCalls||0)+1
+      const series=[12,19,25,16,31,21,16].map((total,i)=>({
+        label:(15+i)+' déc.',total,ok:total-2,failed:2,cancelled:0,running:0,yield_pct:(total-2)*100/total,
+        cls_s:6,cls_a:total-9,cls_b:3,cls_c:0,cls_other:0,api_usd:[5,6,9,6,10,7,5][i],wasted_usd:0.6,
+        builds_deployed:i===2?[{build_id:'test'}]:[],diagnostics:[],signals_count:0,fallback_count:2
+      }))
+      const empty=efficiency.project==='studio'
+      return {now,window_days:days,effective_window_days:days,step:efficiency.step,
+        filters_available:{projects:['twinz','studio'],machines:['atelier'],providers:['codex']},series:empty?[]:series,
+        kpis:empty?{total_tasks:0}:{total_tasks:140,completed_ok:126,failed:14,cancelled:0,useful_yield_pct:90,
+          throughput_per_step:20,throughput_unit:'/j',median_duration_secs:90,waste_pct:8.75,wasted_api_usd:4.2,total_api_usd:48,
+          class_s_task_pct:30,class_s_cost_pct:60,fallback_pct:10,autonomy_pct:90,first_pass_pct:85,convergence_steps:20,signals_count:0},
+        by_class:[['S',30,60],['A',55,35],['B',15,5]].map(([class_code,task_share_pct,cost_share_pct])=>({
+          class_code,task_share_pct,cost_share_pct,models_label:'Studio '+class_code,yield_pct:90})),
+        quota_coverage_days:7,quota_burn:[{engine:'Codex',account_label:'Studio',window:'5 h',current_remaining_pct:64,
+          burn_per_hour:2,burn_per_day:48,estimated_hours_left:32}],role_class_matrix:[{role:'produce',role_label:'Production',
+          cls_s:42,cls_a:77,cls_b:21,cls_c:0,s_share_pct:30,yield_pct:90,api_usd:48}],top_s_consumers:[],drift_alerts:[],period_diagnostics:[]}
+    }
     if(limits){
       const observed=Math.floor(Date.now()/1000)-10
       return {now:observed,...(connections?{placementsAvailable:true}:{}),routing:[
@@ -238,13 +260,13 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   assert.match(await page.innerText('.ovBalances'),/Relais/)
   assert.match(await page.innerText('.ovBalances'),/1 entrée sans relevé/)
   assert.doesNotMatch(await page.innerText('.ovBalances'),/Quota non communiqué|Abonnement \d+/)
-  assert.equal(await studio.locator('.ovQuotaGap').count(),2)
+  assert.equal(await studio.locator('.ovQuotaMark').count(),2)
   assert.equal(await studio.locator('.ovQuotaWindow.quotaWarn').count(),2,'Deux fenêtres sont en alerte.')
   assert.match(await studio.innerText(),/64 % restants/)
   assert.match(await studio.innerText(),/Renouvellement prévu le/)
   assert.match(await studio.innerText(),/Remise à zéro le.+Relevé du/)
-  assert.match(await studio.innerText(),/Consommation en avance de 16 pts/)
-  assert.match(await studio.innerText(),/Consommation en retard de 11 pts/)
+  assert.match(await studio.innerText(),/16 points de moins/)
+  assert.match(await studio.innerText(),/11 points de plus/)
   assert.match(await studio.innerText(),/Épuisement estimé.+rythme récent/)
   assert.equal(await studio.locator('.ovAccountStations li').count(),6)
   assert.equal(await studio.locator('.ovAccountOnline').count(),2)
@@ -256,10 +278,46 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   assert.equal(await production.locator('.ovQuotaWindow.quotaStop').count(),1)
   assert.equal(await production.locator('.ovQuotaWindow.quotaStale').count(),1)
   assert.match(await production.innerText(),/84 % au dernier relevé/)
-  assert.doesNotMatch(await production.innerText(),/Consommation en (avance|retard)|Épuisement estimé/)
+  assert.doesNotMatch(await production.innerText(),/points de (plus|moins)|Épuisement estimé/)
   await save('unifie-09-parc')
+  await act('usageTab','efficiency')
+  await page.waitForSelector('#efMirrorSvg')
+  assert.equal(await page.locator('iframe:visible').count(),0)
+  const bars=await page.locator('.ef-dual-bar').evaluateAll(rows=>rows.map(row=>
+    Array.from(row.querySelectorAll('rect[fill]'),r=>r.getAttribute('fill'))))
+  assert.equal(bars.length,3)
+  assert.ok(bars.every(([tasks,cost])=>tasks!==cost&&tasks===bars[0][0]&&cost===bars[0][1]))
+  await save('efficacite')
+  await page.click('[data-ef-task-mode=outcome]')
+  await page.click('[data-ef-cost-mode=unit]')
+  await page.hover('#efMirrorHitbox')
+  await page.waitForSelector('#efMirrorPop.is-visible')
+  await page.click('#efRunSimBtn')
+  await page.waitForSelector('.ef-sim-kpis')
+  await save('efficacite-simulation')
+  assert.match(await page.innerText('.ef-sim-kpis'),/36,00/)
+  await page.selectOption('#efProjectSelect','studio')
+  await page.waitForSelector('.ovEfficiencyEmpty')
+  assert.equal(await page.locator('.ef-sim-result').count(),0)
+  await save('efficacite-vide')
+  await act('theme')
+  await save('efficacite-vide-sombre')
+  await act('theme')
+  await page.selectOption('#efProjectSelect','all')
+  await page.waitForSelector('#efMirrorSvg')
+  assert.equal(source.effCalls,2)
+  await act('usageTab','limits')
+  await studio.locator('.ovAccountStations').waitFor()
   await act('theme')
   await save('unifie-09-parc-sombre')
+  await act('usageTab','efficiency')
+  await page.waitForSelector('#efMirrorSvg')
+  await save('efficacite-sombre')
+  await page.setViewportSize({width:390,height:844})
+  await save('efficacite-mobile')
+  assert.ok(await page.locator('#overview').evaluate(e=>e.scrollWidth<=e.clientWidth))
+  await act('usageTab','limits')
+  await studio.locator('.ovAccountStations').waitFor()
   await page.setViewportSize({width:390,height:844})
   await save('unifie-09-parc-mobile')
   await page.setViewportSize({width:1420,height:900})

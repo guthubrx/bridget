@@ -35,8 +35,8 @@ export function favorite(src){
   // L'ancien « Mes incidents » désigne les tickets de support du titulaire.
   // Les signalements techniques sont dans Activité et ont un autre périmètre.
   if(view==='incidents')return special
-  if(view==='energy')return tab==='efficiency'||p.has('sub')?special:
-    {screen:'usage',tab:['cost','limits'].includes(tab)?tab:'tokens',days}
+  if(view==='energy')return p.has('sub')?special:
+    {screen:'usage',tab:['cost','limits','efficiency'].includes(tab)?tab:'tokens',days}
   if(view==='settings'||view==='actions')return special
   if(view==='attention')return {screen:'attention'}
   return null

@@ -113,10 +113,21 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       if(q.action==='measures'){
         requireThat(control&&id===config.measurements,'Lecture réservée au poste de contrôle.')
         checkOverview(q.params)
-        const kind=q.params.fleet?'fleet':q.params.limits?'limits':'measures'
+        const e=q.params.efficiency
+        if(e&&q.params.simulation)return measure?measure(q.params):readIsolated('efficiency',q.params)
+        const kind=e?'efficiency':q.params.fleet?'fleet':q.params.limits?'limits':'measures'
         const withAccountEmail=kind==='limits'&&q.withAccountEmail===true
         requireThat(!q.params.connections||withAccountEmail,'Connexions réservées au bureau de gestion.')
-        const key=q.params.connections?'limits-connections':kind==='limits'&&withAccountEmail?'limits-management':kind==='measures'?q.params.days:kind
+        const key=e?JSON.stringify([q.params.days,e.step,e.machine,e.provider,e.project,e.offset]):q.params.connections?'limits-connections':kind==='limits'&&withAccountEmail?'limits-management':kind==='measures'?q.params.days:kind
+        // Les filtres libres ne doivent pas accumuler indéfiniment des rapports.
+        if(e&&!reports.has(key)){
+          const keys=[...reports.keys()].filter(k=>typeof k==='string'&&k.startsWith('['))
+          if(keys.length>=12){
+            const victim=keys.find(k=>reports.get(k).done)
+            requireThat(victim,'Plusieurs lectures sont en cours. Actualisez dans un instant.')
+            reports.delete(victim)
+          }
+        }
         const saved=reports.get(key)
         if(saved&&(!saved.done||!q.params.refresh&&Date.now()-saved.at<45000))return saved.promise
         const entry={at:Date.now(),done:false}
@@ -193,6 +204,8 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         let report
         // Le portail de gestion exige à la fois l’identité du site et un
         // appareil associé. Un navigateur pairé en accès simple n’y accède pas.
+        requireThat(!params.efficiency||!device||config.tools===true&&portal?.requireSSO===true,
+          'Efficacité est réservée au bureau de gestion.')
         const withAccountEmail=params.limits===true&&(!device||config.tools===true&&portal?.requireSSO===true)
         requireThat(!params.connections||withAccountEmail,'Connexions réservées au bureau de gestion.')
         try{report=await manage(config.measurements,{action:'measures',params,withAccountEmail})}
@@ -202,6 +215,12 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         if(params.limits&&!withAccountEmail&&Array.isArray(report.accounts)){
           const {placementsAvailable:_available,...rest}=report
           return {...rest,accounts:report.accounts.map(({email:_email,placements:_placements,...account})=>account)}
+        }
+        if(params.efficiency){
+          requireThat(params.simulation?Number.isFinite(report.simulation?.simulated_api_usd):
+            report.step===params.efficiency.step&&report.window_days===params.days&&Array.isArray(report.series)&&
+            Number.isSafeInteger(report.kpis?.total_tasks),outdated)
+          return report
         }
         if(params.fleet||params.limits)return report
         requireThat(Array.isArray(report.missions)&&Array.isArray(report.samples)&&
