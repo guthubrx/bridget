@@ -42,9 +42,18 @@ execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',ke
 let station,browser,page
 const failures=[]
 const gateway=createServer({key:readFileSync(key),cert:readFileSync(cert)},(req,res)=>{
-  if(req.url.startsWith('/outils?')){
-    res.writeHead(200,{'Content-Type':'text/html;charset=utf-8','Content-Security-Policy':"frame-ancestors 'self'"})
-    return res.end('<html><head><title>Gestion</title></head><body><aside id="mainSidebar">Navigation</aside><main id="mainPane">Consultation autorisée</main></body></html>')
+  if(req.url.startsWith('/api/')){
+    const u=new URL(req.url,'https://example.test')
+    assert.equal(req.method,u.pathname==='/api/usage/refresh'?'POST':'GET')
+    if(u.pathname!=='/api/session')assert.equal(req.headers['x-bridget-token'],'session-test')
+    const data={
+      '/api/session':{client_token:'session-test'},'/api/activity':{items:[]},
+      '/api/activity/detail':{kind:'task',task:{task_id:u.searchParams.get('id'),title:'Mission du journal',state:'completed'}},
+      '/api/machines':{machines:[]},'/api/usage':{subscriptions:[],trajectories:[],headroom:{batch_allowed:false}},
+      '/api/incidents':{tickets:[]},'/api/status':{connections:[]},'/api/settings/instance':{settings:{}}
+    }
+    res.writeHead(200,{'Content-Type':'application/json'})
+    return res.end(JSON.stringify(data[u.pathname==='/api/usage/refresh'?'/api/usage':u.pathname]||{}))
   }
   const up=request({hostname:'127.0.0.1',port:station.portal.address().port,path:req.url,method:req.method,
     headers:{...req.headers,'x-authenticated-sub':'test'}},response=>{
@@ -99,15 +108,18 @@ try{
   const fragment='#compte=studio%40example.test&moteur=codex&machine=berges&action=connecter'
   const limits='?view=energy&tab=limits'
   await page.goto(origin+'/bureau/'+limits+fragment)
-  await page.waitForURL(origin+'/outils'+limits+fragment)
-  await page.locator('#mainPane').waitFor()
-  assert.equal(await page.locator('input[name=code]').count(),0)
+  await page.waitForURL(origin+'/bureau/'+limits)
+  assert.equal(await page.locator('input[name=code]').count(),1)
   await page.goto(origin+'/bureau/?view=energy&tab=cost&window=30')
-  assert.equal(await page.locator('a[href^="/outils"]').getAttribute('href'),'/outils?view=energy&tab=cost&window=30')
+  assert.equal(await page.locator('a[href^="/outils"]').count(),0)
   assert.equal(await page.locator('#appShell').count(),0)
   assert.ok((await page.locator('main').innerText()).includes('ligne '+relay.config.label))
   await page.locator('main img[src="vendor/bridget-logo.svg"]').evaluate(el=>el.decode())
   if(output)await evidence(page,output,'web-00-accueil')
+  await page.click('#manageOnly')
+  await page.locator('.serviceRoot #accountsRoot').waitFor()
+  assert.equal(await page.locator('#appShell,iframe,input[name=code]').count(),0)
+  await page.click('#pairDevice')
   await page.fill('input[name=name]','Mobile de test')
   await page.fill('input[name=code]',(await call('deviceCode',{station:relay.id})).code.match(/.{3}/g).join(' '))
   await page.click('[type=submit]')
@@ -145,6 +157,8 @@ try{
   await journey(page,owner,ids,output,readings,async button=>{
     await button.click()
     assert.match(await page.innerText('#modal'),/berges/)
+    assert.equal(new URL(page.url()).pathname,'/bureau/')
+    if(output)await evidence(page,output,'gestion-connexion')
     await page.click('#modal [type=submit]')
     await page.getByText('TEST',{exact:true}).waitFor()
     assert.equal(await page.locator('#modal [data-act=providerPage]').count(),1)

@@ -34,7 +34,9 @@
 .ovFine{color:var(--good)}
 .ovIssue{color:var(--err)}
 .ovTools{display:flex;flex-direction:column;height:100%}
-.ovTools iframe{display:block;width:100%;border:0;flex:1;min-height:0}
+.ovTools .serviceRoot{flex:1;min-height:0;overflow:auto;padding:16px clamp(10px,2vw,28px);color:var(--text);background:var(--panel)}
+.ovTools .serviceRoot #accountsRoot{padding:0;max-width:none;overflow:visible}
+.ovTools .serviceRoot.is-activity #accountsRoot{height:100%}
 .ovTools .ovTop{padding:8px 18px;border-bottom:var(--line)}
 .ovTools a,.ovPage a{color:var(--accent)}
 @container overview (max-width:640px){

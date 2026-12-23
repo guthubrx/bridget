@@ -30,12 +30,12 @@ export function favorite(src){
   const p=normalize(src),view=p.get('view'),tab=p.get('tab')
   const days=Number(p.get('window'))||7
   const special={screen:'tools',tool:view}
-  if(view==='activity')return p.has('graph')||p.has('task')||p.has('q')?special:{screen:'activity',tab:'missions'}
+  if(view==='activity')return p.has('graph')||p.has('task')||p.has('q')||p.has('section')?special:{screen:'activity',tab:'missions'}
   if(view==='fleet')return ['sub','layer','tab','section'].some(k=>p.has(k))?special:{screen:'activity',tab:'machines'}
   // L'ancien « Mes incidents » désigne les tickets de support du titulaire.
   // Les signalements techniques sont dans Activité et ont un autre périmètre.
   if(view==='incidents')return special
-  if(view==='energy')return p.has('sub')?special:
+  if(view==='energy')return p.get('sub')==='trajectoires'?special:
     {screen:'usage',tab:['cost','limits','efficiency'].includes(tab)?tab:'tokens',days}
   if(view==='settings'||view==='actions')return special
   if(view==='attention')return {screen:'attention'}
@@ -44,10 +44,4 @@ export function favorite(src){
 export function returnPath(src){
   const q=normalize(src)
   return '/bureau/'+(q.has('view')?'?'+q:'')
-}
-export function toolPath(src){
-  const q=normalize(src)
-  if(q.get('view')==='attention')q.set('view','actions')
-  if(q.get('view')==='activity'&&(q.has('graph')||q.has('task')))q.set('embed','drawer')
-  return '/outils'+(q.has('view')?'?'+q:'')
 }

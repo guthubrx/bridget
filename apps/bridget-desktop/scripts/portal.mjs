@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const before='    redir /bureau /bureau/ 308'
-const rule=`    # Entrée commune Bridget
+const previous=`    # Entrée commune Bridget
     @accueil_bridget {
         path /
         method GET HEAD
@@ -22,15 +22,36 @@ const rule=`    # Entrée commune Bridget
     }
     # Fin de l'entrée commune Bridget`
 
+const rule=`    # Entrée commune Bridget
+    @accueil_sans_secret {
+        path / /index.html /outils /outils/ /bureau
+        query token=*
+    }
+    @accueil_bridget {
+        path / /index.html /outils /outils/ /bureau
+        method GET HEAD
+        not query token=*
+    }
+    redir @accueil_sans_secret /bureau/ 302
+    redir @accueil_bridget /bureau/?{query} 302
+    @anciens_fichiers path /assets/* /vendor/*
+    handle @anciens_fichiers {
+        respond 404
+    }
+    handle /outils/* {
+        respond 404
+    }
+    # Fin de l'entrée commune Bridget`
+
 export function transform(input,undo=false){
   const sites=[...input.matchAll(/^bridget\.cartae\.app \{\n[\s\S]*?^\}/gm)]
   if(sites.length!==1)throw Error('Adresse absente ou répétée.')
   const [site]=sites[0]
   if(!['import tailscale_seul','handle /bureau/*','reverse_proxy 127.0.0.1:9468','reverse_proxy 127.0.0.1:9469'].every(t=>site.includes(t)))
     throw Error('Vérifier la protection et les deux services avant de poursuivre.')
-  const from=undo?rule:before,to=undo?before:rule
+  const from=undo?rule:site.includes(previous)?previous:before,to=undo?before:rule
   if(site.includes(to)&&!site.includes(from))return input
-  if(site.split(from).length!==2||site.includes(to)||!undo&&/accueil_bridget|handle \/outils/.test(site))
+  if(site.split(from).length!==2||site.includes(to)||from===before&&/accueil_bridget|handle \/outils/.test(site))
     throw Error('Le site a changé. Comparer les règles à la sauvegarde.')
   return input.replace(site,()=>site.replace(from,to))
 }

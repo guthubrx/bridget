@@ -53,3 +53,8 @@ Réutiliser les mesures (318), les missions et les graphes (319), la répartitio
 - FR11. Dans Consommation, Limites, Tout le parc, regrouper les comptes par fournisseur. Distinguer visuellement le mode de répartition du fournisseur, chaque adresse et ses machines. Ouvrir la gestion depuis la vue projet. Garder les quotas et l'efficacité accessibles.
 - FR12. Éditer le forfait, le prix et la date suivis par Bridget. La résiliation et l'utilisation d'une recharge se confirment chez le fournisseur. Relire le solde à la demande. Le mode manuel requiert un compte connecté. Le relais requiert un ordre explicite et sans doublon.
 - FR13. Ajouter un profil distinct ou connecter une adresse sur une machine. Réserver la déconnexion au remplacement confirmé. Une preuve ambiguë, une cible hors ligne ou un formulaire périmé interdisent la modification. Les essais utilisent des identités fictives.
+
+## Interface unique de gestion
+
+- FR14. Dans le Bureau, ouvrir la connexion sur le compte et la machine nommés. Une ancienne adresse rejoint le Bureau, sans second document de gestion, activation implicite ni reprise d'un jeton dans le navigateur.
+- FR15. Garder les lectures et interventions sur les machines, les missions, les vérifications, la maintenance, le support et les prévisions. Le service vérifie toujours ses propres droits. Le navigateur sans association ne reçoit aucune donnée des fils du Bureau.

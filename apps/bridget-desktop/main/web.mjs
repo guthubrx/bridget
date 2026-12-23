@@ -7,7 +7,7 @@ import guard from './vendor/http-guard-kit.cjs'
 import { line, requireThat, uuid } from './store.mjs'
 import { bytes, json, Problem, readRequest, replyFailure, whileListening } from './network.mjs'
 import { esc } from '../renderer/escape.mjs'
-import { returnPath,toolPath } from '../renderer/routes.mjs'
+import { returnPath } from '../renderer/routes.mjs'
 import { logoPath, mark } from '../renderer/mark.mjs'
 
 const renderer=fileURLToPath(new URL('../renderer/',import.meta.url))
@@ -65,8 +65,9 @@ const pairingPage=label=>`<!doctype html><html lang="fr"><head><meta charset="ut
 <style>html{font:16px/1.5 system-ui;color-scheme:light dark}body{display:grid;place-items:center;margin:0;min-height:100dvh;background:light-dark(#f5f6fb,#161722);color:light-dark(#25283b,#fafaff)}
 main{margin:18px;padding:clamp(20px,5vw,36px);max-width:350px;border:1px solid #878aa440;background:light-dark(white,#202230);border-radius:20px;box-shadow:0 12px 40px #1312320c}
 h1{display:flex;align-items:center;gap:6px;font-size:clamp(20px,5.1vw,23px);margin:0}h1 img{flex:none}p{font-size:15px;overflow-wrap:anywhere}p[role=alert]{color:light-dark(#a32331,#ffb6b6)}label{display:block;font-size:14px;font-weight:550;margin-top:18px}
-input,button{box-sizing:border-box;width:100%;border:1px solid #8585a456;border-radius:10px;padding:12px 14px;font:inherit;margin-top:6px}button{background:#5546ce;color:white;cursor:pointer;margin-top:22px;font-weight:600;padding:5px 14px;min-height:36px}
-input::placeholder{color:light-dark(#65677a,#c7c7d4);opacity:1}input[name=code]{font-variant-numeric:tabular-nums;letter-spacing:3px}input:focus{outline:2px solid #8678eb;outline-offset:1px}</style>
+main input,main button{box-sizing:border-box;width:100%;border:1px solid #8585a456;border-radius:10px;padding:12px 14px;font:inherit;margin-top:6px}main button{background:#5546ce;color:white;cursor:pointer;margin-top:22px;font-weight:600;padding:5px 14px;min-height:36px}
+#manageOnly{background:transparent;color:inherit;font-weight:500;margin-top:12px}
+main input::placeholder{color:light-dark(#65677a,#c7c7d4);opacity:1}input[name=code]{font-variant-numeric:tabular-nums;letter-spacing:3px}main input:focus{outline:2px solid #8678eb;outline-offset:1px}</style>
 </head><body><main><h1>${mark}Ouvrir mon bureau Bridget</h1><p>Sur le Mac, ouvrez <strong>Bridget Desktop</strong>, puis <strong>Paramètres › Appareils</strong>.</p>
 <p>Sur la ligne <strong>${esc(label)}</strong>, cliquez sur <strong>Afficher un code</strong>. Saisissez ici les neuf chiffres dans les cinq minutes.</p>
 <form method="post" action="./pair"><label>Nom au choix pour cet appareil<input name="name" required maxlength="64" placeholder="Mon téléphone" autocomplete="off"></label>
@@ -86,8 +87,12 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
     const p=new URLSearchParams(query)
     const value=returnPath(p).split('?')[1]||''
     const hidden=value?'<input type="hidden" name="favorite" value="'+esc(value)+'">':''
-    const help=shared?'<p><a href="'+esc(toolPath(p))+'">Accéder aux outils de gestion</a> sans associer ce navigateur aux conversations.</p>':''
-    return page.replace('<label>Nom',()=>hidden+'<label>Nom').replace('</main>',()=>help+'</main>')
+    const form=page.replace('<label>Nom',()=>hidden+'<label>Nom')
+    if(!shared)return form
+    // Le service conserve son contrôle SSO. Aucune commande du Bureau
+    // (conversations ou abonnements) sans association du navigateur.
+    return form.replace('</main>',`<button id="manageOnly" type="button">Gérer le service sans ouvrir mes fils</button></main>
+      <script type="module" src="./service-access.mjs"></script>`)
   }
   const limiter=new guard.LimiteurDebit(guard.creerCompteurDebitMemoire())
   const limit=(nom,valeur,max)=>limiter.verifier([{nom,valeur,max,fenetreSecondes:60}])
@@ -97,7 +102,7 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
     // Ne jamais accepter une origine opaque ou communiquer l'adresse à un autre site.
     res.setHeader('Referrer-Policy','same-origin')
     res.setHeader('Cache-Control','private, no-store')
-    res.setHeader('Content-Security-Policy',shared?policy+'; frame-src '+origin+'/outils':policy)
+    res.setHeader('Content-Security-Policy',policy+"; frame-src 'none'")
     res.setHeader('Cross-Origin-Resource-Policy','same-origin')
     res.setHeader('Permissions-Policy','camera=(), microphone=(), geolocation=()')
     const principal=requireSSO?req.headers['x-authenticated-sub']:'private-device'
@@ -141,7 +146,8 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
       res.writeHead(303,{'Set-Cookie':cookie+'='+token+'; Max-Age='+lifetime+scope,Location:returnPath(new URLSearchParams(target))})
       return res.end()
     }
-    if(!id){
+    const component=shared&&!writing&&(path==='service-access.mjs'||/^vendor\/service-[a-z_-]+\.(?:mjs|css)$/.test(path))
+    if(!id&&!component){
       if(!writing&&!path)return send(res,types['.html'],access(raw))
       if(!writing&&path===logoPath)return send(res,types['.svg'],await readFile(join(renderer,logoPath)))
       throw new Problem(401,'Cet appareil doit être associé depuis les paramètres du bureau.')
@@ -167,12 +173,13 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
       return json(res,200,{ok:true,value})
     }
     const file=path||'index.html'
+    if(!shared&&file.startsWith('vendor/service-'))throw new Problem(404,'Ressource introuvable.')
     const type=types[extname(file)]
     if(!type||! /^(?:vendor\/)?[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(file))throw new Problem(404,'Ressource introuvable.')
     let data=await readFile(join(renderer,file)).catch(()=>null)
     if(!data)throw new Problem(404,'Ressource introuvable.')
     if(file==='index.html')data=data.toString().replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
-      .replace("frame-src 'none'",shared?"frame-src "+origin+"/outils":"frame-src 'none'").replace('</head>',redirect+'</head>')
+      .replace('</head>',redirect+(shared?'<link rel="stylesheet" href="vendor/service-styles.css">':'')+'</head>')
     send(res,type,data)
   }
   return createServer({requestTimeout:30000,headersTimeout:12000},whileListening((req,res)=>handle(req,res).catch(e=>replyFailure(res,e))))

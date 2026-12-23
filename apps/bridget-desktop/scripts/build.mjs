@@ -91,3 +91,6 @@ const targets=app.slice(app.indexOf('function resolveSubscriptionMachineTargets(
 if(!targets.startsWith('function resolveSubscriptionMachineTargets(')||!targets.includes('function verifyPreparedConnections('))
   throw Error('Règles de connexion ciblée introuvables.')
 writeFileSync(join(root,'main/vendor/targets.mjs'),targets+'\nexport {resolveSubscriptionMachineTargets,verifyPreparedConnections}\n')
+
+const {services}=await import('./services.mjs')
+services(vendor,file=>file==='app.js'?app:execFileSync('git',['show','f27408b125870874414a2d85a99873c59753c699:crates/bridget-daemon/assets/console/'+file],{cwd:root,encoding:'utf8'}))

@@ -15,7 +15,7 @@ export function bridgeProblem(message,code='') {
   const text=cut(message,2100).trim()
   const status=text.split(/[ :{]/,1)[0]
   const known={
-    task_unavailable:'Bridget ne retrouve pas cette mission pour ce bureau. Vérifiez le projet et la mission dans la console avant toute intervention.',
+    task_unavailable:'Bridget ne retrouve pas cette mission pour ce bureau. Vérifiez le projet et la mission dans le journal avant toute intervention.',
     quota_exhausted:'Le quota est épuisé. Vérifiez les abonnements disponibles avant de poursuivre.',
     provider_quota_exhausted:'Quota épuisé. Consultez les comptes disponibles dans le sélecteur. Aucun autre compte n’a été demandé par le bureau.',
     delegation_grant_required:'Autorisation de déléguer absente. Ouvrez Répertoire Bridget puis Autorisations du bureau pour vérifier le dossier.',
@@ -30,7 +30,7 @@ export function bridgeProblem(message,code='') {
   }
   for(const key of [status,code])if(Object.hasOwn(known,key))return known[key]
   if(!text||/[{[]["{[]|\b[a-z]+_[a-z_]+\b|\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/i.test(text))
-    return 'Bridget n’a pas confirmé cette opération. Consultez le reçu et la console avant de poursuivre.'
+    return 'Bridget n’a pas confirmé cette opération. Consultez le reçu et le journal avant de poursuivre.'
   return text
 }
 const axes={engine:'engine',machine:'machine_id',account:'connection_id',model:'model',effort:'effort',service:'service_tier'}

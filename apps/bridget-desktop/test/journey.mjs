@@ -396,10 +396,29 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   await page.locator('.ovStep').filter({hasText:'Mesure des pentes'}).locator('[data-act=missionDetails]').click()
   assert.match(await page.innerText('#modal'),/Étapes nécessaires/)
   await act('missionTools')
-  const tools=page.frameLocator('iframe')
-  await tools.locator('#mainPane').waitFor()
-  await tools.locator('#mainSidebar').waitFor({state:'hidden'})
-  assert.match(await page.locator('iframe').getAttribute('src'),/^\/outils\?view=activity&task=.+embed=drawer/)
+  await page.getByText('Mission du journal',{exact:true}).first().waitFor()
+  assert.equal(await page.locator('iframe').count(),0)
+  await page.click('.serviceSearch')
+  await page.fill('#cmdkInput','stockage')
+  await page.locator('#cmdkList .cmdk-item').first().waitFor()
+  await page.keyboard.press('Escape')
+  await save('gestion-journal')
+  for(const view of ['fleet','actions','settings','incidents','energy']){
+    await page.evaluate(async key=>(await import('./ui.mjs')).go('manage',key),view)
+    await page.waitForFunction(()=>document.querySelector('#accountsRoot')?.innerText.trim()&&!document.querySelector('#accountsRoot').innerText.includes('Chargement…'))
+    assert.equal(await page.locator('iframe, a[href^="/outils"]').count(),0)
+    assert.ok(new URL(page.url()).pathname.startsWith('/bureau/'))
+    if(view==='settings'){
+      await page.click('[data-settings-tab="fleet_kairn"]')
+      await page.click('[data-fleet-sub="routing"]')
+      await page.click('[data-settings-tab="appearance"]')
+    }
+    if(view==='energy'){
+      await page.click('#usageForceRefreshBtn')
+      await page.waitForSelector('#usageForceRefreshBtn:enabled')
+    }
+    await save('gestion-'+view)
+  }
   await act('backToSource')
   await act('activityFilters')
   await page.selectOption('#modal [name=state]','pause')

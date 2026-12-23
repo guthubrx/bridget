@@ -70,3 +70,7 @@ La première correction déplace la recopie. La lecture du même fichier pendant
 Les deux Mac et le portail associé utilisent la même commande de gestion. Seul le poste de mesure habilité parle à la console locale. Il vérifie les droits, relit la cible, puis utilise une opération autorisée. Ni les identifiants de session internes ni le journal de connexion ne circulent dans la page. La consultation du fournisseur reste dans le navigateur. Les règles de préparation ciblée sont extraites à la construction de la révision qualifiée et conservées dans le dépôt privé.
 
 Contrôler la séparation des comptes en clair, en sombre et sur téléphone. Comparer les fiches et les quotas en lecture seule. Après installation, vérifier les services et les droits des deux Mac et du portail. Au besoin restaurer le code précédent, en conservant les profils et les reçus.
+
+### Retrait des pages historiques
+
+Réutiliser les composants de gestion de la révision qualifiée et les assembler à la fabrication dans le paquet privé. Écarter le démarrage, la navigation et la page des comptes de la console autonome. Monter les composants dans le Bureau et fermer les minuteries au départ. Conserver les contrôles du service pour chaque appel. Retirer le routage Web historique seulement après validation du paquet. Sauvegarder la règle de façade et la version précédente du code indépendamment des données.

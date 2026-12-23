@@ -61,3 +61,5 @@ L'intégration, les installations et leurs preuves de fonctionnement suivent les
 - [x] T024 (FR11) Hiérarchiser fournisseur, abonnement et connexions par machine. Contrôler les fenêtres de quota, les largeurs réduites et les deux thèmes.
 - [x] T025 (FR12) Intégrer la fiche, le relevé ciblé et les modes de répartition. Tester le refus d'une écriture périmée, les doublons et la relecture.
 - [x] T026 (FR13) Vérifier le poste demandeur et la cible, isoler la connexion, réserver le remplacement à la confirmation et tester la fermeture de la fenêtre sur des données fictives.
+- [x] T027 (FR14) Supprimer la fenêtre intégrée et les raccourcis vers la console. Vérifier la connexion fictive, un favori après association et le refus des cibles ambiguës.
+- [x] T028 (FR15) Composer les six rubriques à partir des composants du service et tester la consultation séparée des droits sur les fils.

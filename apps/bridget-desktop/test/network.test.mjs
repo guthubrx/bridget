@@ -424,7 +424,11 @@ test('un favori survit à la première association sans élargir le droit de lec
   assert.equal((await request('overview.mjs',{method:'HEAD'})).status,401)
   const html=await (await request(target+'&token=SECRET&return=https://ailleurs')).text()
   assert.match(html,/Ouvrir mon bureau/)
-  assert.match(html,/href="\/outils\?view=energy&amp;tab=cost&amp;window=30"/)
+  assert.doesNotMatch(html,/outils/)
+  assert.match(html,/manageOnly/)
+  assert.equal((await request('vendor/service-controls.mjs')).status,200)
+  assert.equal((await request('vendor/service-../overview.mjs')).status,401)
+  assert.equal((await request('account-admin.mjs')).status,401)
   assert.doesNotMatch(html,/SECRET|ailleurs|app\.mjs/)
   assert.equal((await request('portal-entry.js')).status,200)
   assert.equal((await request('overview.mjs')).status,401)
@@ -433,7 +437,7 @@ test('un favori survit à la première association sans élargir le droit de lec
   const cookie=response.headers.get('set-cookie').split(';')[0]
   const inbox=await request(target,{},{cookie})
   assert.equal(inbox.status,200)
-  assert.match(inbox.headers.get('content-security-policy'),/frame-src https:\/\/[^/]+\/outils/)
+  assert.ok(inbox.headers.get('content-security-policy').includes("frame-src 'none'"))
   assert.match(await inbox.text(),/portal-entry\.js/)
   assert.equal((await request('index.html?view=energy',{},{cookie})).status,404)
   assert.equal((await post('api?view=energy','{}',{cookie})).status,404)
@@ -441,7 +445,9 @@ test('un favori survit à la première association sans élargir le droit de lec
 test('un autre portail ne donne pas accès aux outils de gestion',async t=>{
   const {request,pair}=await portal(t,{tools:true,requireSSO:false})
   assert.doesNotMatch(await (await request('?view=settings')).text(),/outils\?|portal-entry\.js/)
-  const auth=await request('?view=settings',{},{cookie:(await pair()).cookie})
+  const {cookie}=await pair()
+  assert.equal((await request('vendor/service-controls.mjs',{},{cookie})).status,404)
+  const auth=await request('?view=settings',{},{cookie})
   assert.match(await auth.text(),/frame-src 'none'/)
 })
 

@@ -78,9 +78,9 @@ function permissions(j){
     if(h?!remote()&&h.options.includes('decline'):r.verdict==='parent')buttons.push(cmd('decline','Refuser',i,'X'))
     return '<section class="askSection"><h3>'+esc(r.summary||'Demande de permission')+'</h3>'+
       (r.deadline_at?note('Avant le '+stamp(r.deadline_at*1000)):'')+
-      (h?facts(h):note(j.details.attentionWarning||'Le reçu ne précise pas tous les effets. Consultez la demande complète dans la console avant tout accord.'))+
+      (h?facts(h):note(j.details.attentionWarning||'Le reçu ne précise pas tous les effets. Consultez la demande complète dans le journal avant tout accord.'))+
       (remote()?note('Pour donner votre accord, ouvrez ce reçu dans l’application sur '+current.label+'.'):'')+
-      '<div class="line wrap">'+buttons.join('')+(remote()?'':button('console','ExternalLink','Console','Ouvrir les missions et les demandes dans la console Bridget.','small','activity'))+'</div></section>'
+      '<div class="line wrap">'+buttons.join('')+(remote()?'':button('serviceView','List','Journal','Ouvrir les missions et les demandes dans le journal Bridget.','small','activity'))+'</div></section>'
   }).join('')
 }
 
@@ -238,7 +238,7 @@ async function directory({host,p,f}){
   const [roster,inbox]=await Promise.allSettled([api.directory({id:p.id,all:true}),api.inbox({id:p.id})])
   host.innerHTML=heading('Répertoire Bridget','Bridget indique les agents annoncés et leur projet. Le rattachement ne donne aucun droit d’envoi supplémentaire.')+
     (remote()?note('Les agents déjà rattachés s’ouvrent ici. Pour en ajouter, utilisez l’application sur '+current.label+'.'):
-    '<div class="line wrap">'+button('console','ExternalLink','Console Bridget','Ouvrir les missions et les graphes dans la console web locale.','small outlined','activity')+
+    '<div class="line wrap">'+button('serviceView','List','Journal complet','Ouvrir les missions et les graphes dans le Bureau.','small outlined','activity')+
       (api.archiveList?button('archiveList','History','Récupérer des conversations','Choisir des agents et leurs échanges dans les archives du poste.','small outlined',p.id):'')+
       button('newAgent','UserRoundPlus','Ajouter','Rattacher un agent ou préparer un nouveau profil dans ce projet.','small outlined',p.id)+'</div>'+
     button('rights','ShieldCheck','Autorisations du bureau','Consulter le droit de déléguer pour ce dossier, le changer ou le retirer après confirmation.','small',p.id))+
@@ -290,7 +290,7 @@ async function subagent({host,p,t}){
     (found.address&&remote()&&!contact(p,found.address)?note('Pour écrire directement à ce sous-agent, rattachez-le sur '+current.label+'.'):
       found.address?button('openChild','MessageSquareText','Écrire au sous-agent','Rattacher la session existante sans nouvel agent ni message automatique.','primary',found.id):'')+
     button('agent','MessagesSquare','Ouvrir le fil de '+parent.name,'Retrouver votre dernier échange avec cet agent.','outlined',parent.id)+
-    button('console','ExternalLink','Missions dans la console','Consulter le détail dans la console Bridget du poste.','small','activity')
+    button('serviceView','List','Journal des missions','Consulter le détail dans le Bureau.','small','activity')
 }
 export function startReceipts(){
   document.addEventListener('native',event=>confirmed(event.detail))

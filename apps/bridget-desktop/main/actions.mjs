@@ -287,10 +287,10 @@ export class Actions {
         const {rows,truncated}=await bridge.attention(p,j.task)
         progress.details.human=rows.filter(x=>human.some(r=>x.request===r.request_id))
         if(truncated&&human.some(r=>!rows.some(x=>x.request===r.request_id))){
-          progress.details.attentionWarning='La boîte contient plus de 500 demandes ouvertes. Consultez la console Bridget pour retrouver cette décision.'
+          progress.details.attentionWarning='La boîte contient plus de 500 demandes ouvertes. Consultez le journal des missions pour retrouver cette décision.'
         }
       }catch{
-        progress.details.attentionWarning='Le détail des autorisations est indisponible. Utilisez Vérifier ou consultez la console Bridget avant de décider.'
+        progress.details.attentionWarning='Le détail des autorisations est indisponible. Utilisez Vérifier ou consultez le journal des missions avant de décider.'
       }
     }
     const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)

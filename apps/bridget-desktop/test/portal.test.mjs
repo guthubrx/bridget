@@ -2,24 +2,27 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
-import { favorite,toolPath,returnPath } from '../renderer/routes.mjs'
+import { favorite,returnPath } from '../renderer/routes.mjs'
 import { transform } from '../scripts/portal.mjs'
 
-test('le retour d’identification préserve la connexion ciblée vers la console',()=>{
+test('le retour d’identification propose la cible dans le Bureau sans action automatique',()=>{
   const source=readFileSync(new URL('../renderer/portal-entry.js',import.meta.url),'utf8')
   const origin='https://gestion.example.test'
   const url=new URL('/outils?view=energy&tab=limits#compte=studio%2Bdev%40example.test&moteur=codex&machine=berges&action=connecter',origin)
   const returned=new URL('/bureau/?view=energy&tab=limits'+url.hash,origin)
   function follow(hash,path=returned.pathname){
-    let dest
-    runInNewContext(source,{URLSearchParams,location:{pathname:path,search:returned.search,hash,replace:value=>{dest=value}}})
-    return dest
+    const window={},location={pathname:path,search:returned.search,hash}
+    let cleaned
+    runInNewContext(source,{URLSearchParams,window,location,history:{replaceState:(_,__,value)=>{cleaned=value}}})
+    if(path==='/bureau/')assert.equal(cleaned,'/bureau/'+limits)
+    return window.bridgetAccountTarget
   }
-  assert.equal(follow(returned.hash),url.pathname+url.search+url.hash)
+  const limits=returned.search
+  assert.deepEqual({...follow(returned.hash)},{email:'studio+dev@example.test',machine:'berges',engine:'codex',action:'connecter'})
   assert.equal(follow(returned.hash+'&machine=cartae'),undefined)
   assert.equal(follow(returned.hash.replace('action=connecter','action=logout')),undefined)
   assert.equal(follow(returned.hash,'/outils'),undefined)
-  assert.equal(follow('#bt=jeton-fictif'),'/outils'+returned.search+'#bt=jeton-fictif')
+  assert.equal(follow('#bt=jeton-fictif'),undefined)
 })
 
 test('les anciens favoris rejoignent la fonction demandée, sans accepter une cible externe',()=>{
@@ -34,7 +37,7 @@ test('les anciens favoris rejoignent la fonction demandée, sans accepter une ci
   assert.equal(read('view=verify').tool,'actions')
   for(const name of ['incidents','mes-incidents'])assert.equal(read('view='+name).tool,'incidents')
   assert.equal(read('view=fleet&section=atelier').tool,'fleet')
-  assert.equal(toolPath(new URLSearchParams('view=settings&tab=incidents&ticket=inc-12&token=secret')),'/outils?view=settings&tab=incidents&ticket=inc-12')
+  assert.equal(returnPath(new URLSearchParams('view=settings&tab=incidents&ticket=inc-12&token=secret')),'/bureau/?view=settings&tab=incidents&ticket=inc-12')
   assert.equal(read('view=graphs').tab,'missions')
   assert.deepEqual(read('view=energy&tab=efficiency&window=30'),{screen:'usage',tab:'efficiency',days:30})
   assert.equal(read('view=settings&sub=quotas').tool,'settings')
@@ -44,11 +47,10 @@ test('les anciens favoris rejoignent la fonction demandée, sans accepter une ci
   assert.equal(read('view=constructor'),null)
   assert.equal(read('view=usage&window=40').days,7)
   const q=new URLSearchParams('task=id-1&url=https://autre&token=non&view=activity&k=1&step=3')
-  assert.equal(toolPath(q),'/outils?view=activity&task=id-1&step=3&embed=drawer')
   assert.equal(returnPath(q),'/bureau/?view=activity&task=id-1&step=3')
   assert.equal(returnPath(new URLSearchParams('action=send&view=javascript:alert(1)')),'/bureau/')
   assert.equal(returnPath(new URLSearchParams('view=energy&window=90&tab=cost&token=non')),'/bureau/?view=energy&tab=cost&window=90')
-  assert.doesNotMatch(toolPath(new URLSearchParams('view=settings&sub=//cible&redirect_uri=evil')),/cible|evil/)
+  assert.doesNotMatch(returnPath(new URLSearchParams('view=settings&sub=//cible&redirect_uri=evil')),/cible|evil/)
 })
 
 test('la règle de façade est idempotente et réversible, sans toucher aux autres applications ou services',()=>{
@@ -57,10 +59,10 @@ test('la règle de façade est idempotente et réversible, sans toucher aux autr
   assert.equal(transform(updated),updated)
   assert.equal(transform(updated,true),base)
   assert.match(updated,/method GET HEAD/)
-  assert.match(updated,/path \/\n/)
+  assert.ok(updated.includes("path / /index.html /outils /outils/ /bureau"))
   assert.match(updated,/not query token=/)
-  assert.match(updated,/not query embed=/)
-  assert.match(updated,/handle \/outils /)
+  assert.doesNotMatch(updated,/not query embed=/)
+  assert.doesNotMatch(updated,/handle \/outils /)
   assert.equal(updated.split('autre.site')[1].split('bridget.cartae.app')[0],base.split('autre.site')[1].split('bridget.cartae.app')[0])
   assert.throws(()=>transform(base.replace('tailscale_seul','inconnu')))
   assert.throws(()=>transform(base+base))

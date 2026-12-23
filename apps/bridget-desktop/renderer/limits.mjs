@@ -177,6 +177,7 @@ async function drawLimits({put,area,active,refresh,tabs}){
   const choices=[...(canRead?[['all','Tout le parc']]:[]),...projects.map(p=>[p.id,p.name])]
   const scope=choices.length>1?select('scope','Périmètre',choices,p?.id||'all','aria-label="Périmètre des abonnements"'):''
   const shell='<div class="ovPage"><div class="ovTop">'+tabs+'<div class="ovFlex ovQuotaScope">'+scope+
+    (!p&&accountOrigin()?button('manage','ChartLine','Prévisions et marges','Voir les trajectoires, la réserve disponible et les paliers de qualité.','small outlined','energy'):'')+
     (accountOrigin()&&canRead?(p?button('poolLimits','Settings2','Gérer les abonnements','Voir les comptes de tout le parc.','small outlined'):button('accountAdd','Plus','Ajouter un compte','Créer un profil distinct sur une première machine.','small outlined')):'')+'</div></div>'
   const warning=offline?note('Poste des conversations hors ligne. Les choix du projet et ses brouillons ne peuvent pas être vérifiés.'):''
   put(shell+warning+'<div class="ovBalances">'+waiting('Consultation des abonnements…')+'</div></div>')
@@ -258,6 +259,19 @@ async function drawLimits({put,area,active,refresh,tabs}){
         if(!html)continue
         $('.ovAccountReportedMachines',field.closest('.ovAccount'))?.remove()
         field.innerHTML=html
+      }
+      const target=window.bridgetAccountTarget
+      delete window.bridgetAccountTarget
+      if(target){
+        const matches=[...host.querySelectorAll('[data-act=accountLogin]')].filter(el=>{
+          const row=JSON.parse(el.dataset.id)
+          return Object.keys(target).every(k=>target[k]===row[k])
+        })
+        if(matches.length!==1){
+          notice.textContent='Ce compte et cette machine ne correspondent plus à une action disponible. Vérifiez les connexions ci-dessous.'
+          return
+        }
+        await go('accountLogin',matches[0].dataset.id)
       }
       notice.remove()
     }catch{

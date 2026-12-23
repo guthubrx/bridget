@@ -1,13 +1,13 @@
 // Une seule fenêtre. L'espace de travail reste monté, y compris le terminal,
 // la position du fil et la sélection du texte. Seule la destination est remplacée.
-import { $,state as s,esc,theme,api,register,go,doAction,button,waiting,empty,errorHtml,dismiss,closeDialog } from './ui.mjs'
+import { $,state as s,theme,api,register,go,doAction,button,waiting,empty,errorHtml,dismiss,closeDialog } from './ui.mjs'
 import { stations,browser } from './client.mjs'
 import { machineNames } from './subscriptions.mjs'
 import { markWork } from './mission.mjs'
 import { startActivity } from './activity.mjs'
 import { startLimits } from './limits.mjs'
 import { startUsage } from './usage.mjs'
-import { favorite,toolPath } from './routes.mjs'
+import { favorite,returnPath } from './routes.mjs'
 import { fit } from './layout.mjs'
 import { navigation,header } from './navigation.mjs'
 
@@ -23,7 +23,13 @@ function locate(){
   return {top:feed.scrollTop,end:feed.scrollHeight-feed.clientHeight-feed.scrollTop<35,
     start:msg?.selectionStart,stop:msg?.selectionEnd,focus:document.activeElement}
 }
+let detachService
+function unmount(){
+  detachService?.()
+  detachService=null
+}
 export function leaveOverview(){
+  unmount()
   revision++
   const area=viewport()
   area.hidden=true
@@ -120,6 +126,7 @@ function failure(e){
     'Relire la source. Aucune commande ne sera répétée.','outlined')+'</div>'
 }
 async function paint({refresh=false,top=0,focus}={}){
+  unmount()
   const screen=s.screen,area=viewport(),ticket=++revision
   if(!screen)return
   const active=()=>ticket===revision&&s.screen===screen
@@ -189,45 +196,50 @@ async function visit({link,id,receipt,choose=false}){
   if(!receipt&&choose)await go('picker')
 }
 const toolLabels={fleet:'Gestion des machines',settings:'Réglages du service',activity:'Détail des missions',
-  actions:'Vérifications du service',incidents:'Suivi des incidents',energy:'Routage et abonnements'}
+  actions:'Vérifications du service',incidents:'Suivi des incidents',energy:'Prévisions et marges'}
 async function manage(input){
   const q=input instanceof URLSearchParams?input:new URLSearchParams(typeof input==='string'?{view:input}:input)
-  if(input==='energy'&&s.usage.tab==='limits')q.set('tab','limits')
-  q.set('theme',theme.etat().estSombre?'dark':'light')
-  const path=toolPath(q)
+  if(q.get('view')==='energy'&&q.get('tab')==='limits')return go('poolLimits')
+  if(input==='energy')q.set('sub','trajectoires')
+  if(['activity','fleet'].includes(q.get('view')))q.set('section','gestion')
+  const path=returnPath(q)
   if(browser&&stations?.tools){
-    s.toolTitle=toolLabels[new URL(path,location.origin).searchParams.get('view')]||'Outils de gestion'
-    s.toolPath=path
-    s.toolBack=s.screen&&s.screen!=='tools'?{id:s.screen,title:s.screenTitle,top:viewport().scrollTop}:null
+    const params=new URL(path,location.origin).searchParams
+    const view=params.get('view')
+    if(!Object.hasOwn(toolLabels,view))throw Error('Rubrique de gestion inconnue.')
+    s.toolTitle=toolLabels[view]
+    s.serviceParams=params
+    if(s.screen!=='tools')s.toolBack=s.screen?{id:s.screen,title:s.screenTitle,top:viewport().scrollTop}:null
     return destination('tools')
   }
   if(!stations?.toolsOrigin)throw Error('Le poste de gestion n’est pas raccordé à ce bureau.')
   const url=new URL(path,stations.toolsOrigin)
   if(url.protocol!=='https:'||url.origin!==stations.toolsOrigin)throw Error('Adresse de gestion indisponible.')
-  if(browser||s.settingsOpen||s.prefs.externalLinks)return api.external({url:url.href})
-  return go('link',url.href)
+  return api.external({url:url.href})
 }
-function drawTools({area,put}){
+async function drawTools({area,put,active}){
   const back=s.toolBack
   put('<div class="ovTools"><div class="ovTop">'+
-    (back?button('backToSource','ArrowLeft',back.title,'Retrouver la sélection et les filtres.','small'):'')+
-    '<a class="ovQuiet" target="_blank" rel="noopener noreferrer" href="'+esc(s.toolPath)+'">Ouvrir séparément ou se reconnecter</a></div>'+
-    '<iframe title="'+esc(s.toolTitle)+'" referrerpolicy="same-origin"></iframe></div>')
-  const frame=$('iframe',area)
-  frame.onload=()=>{
-    // Garder les contrôles et boîtes de confirmation du service. Dans le
-    // bureau, une seule navigation principale accompagne l'outil spécialisé.
-    const doc=frame.contentDocument
-    if(!doc||!doc.getElementById('mainPane'))return
-    const style=doc.createElement('style')
-    style.textContent='#appShell{grid-template-columns: minmax(0,1fr)!important}#mainSidebar,#sidebarResizer,#mobileMenuBtn,#mobileNavBackdrop,#mainTopbar .hist-btns{display:none!important}#mainPane{grid-column:1!important;min-width:0!important}'
-    doc.head.append(style)
-  }
-  frame.src=s.toolPath
+    button('backToSource','ArrowLeft',back?.title||'Conversations','Retrouver la sélection et les filtres.','small')+
+    '<div class="ovFlex"><button type="button" class="bt small serviceSearch">Rechercher une action</button>'+
+    '<button type="button" class="bt small outlined" id="refreshBtn">Actualiser</button></div></div>'+
+    '<section class="serviceRoot" data-theme="'+(theme.etat().estSombre?'dark':'light')+'">'+waiting('Chargement…')+'</section></div>')
+  const {mount}=await import('./vendor/service-controls.mjs')
+  if(!active())return
+  const root=$('.serviceRoot',area)
+  const sync=()=>{root.dataset.theme=theme.etat().estSombre?'dark':'light'}
+  const release=mount(root,s.serviceParams,(view,opts)=>doAction('manage',{view,...opts}),conn=>{
+    if(conn?.account_email&&conn.machine_id&&conn.engine)
+      window.bridgetAccountTarget={email:conn.account_email,machine:conn.machine_id,engine:conn.engine,action:'connecter'}
+    doAction('poolLimits')
+  })
+  document.addEventListener('appearance',sync)
+  detachService=()=>{document.removeEventListener('appearance',sync);release()}
 }
 function openFavorite(){
   if(!browser)return
   const p=new URLSearchParams(location.search)
+  if(window.bridgetAccountTarget&&stations?.tools)return go('poolLimits')
   const dest=favorite(p)
   if(!dest)return
   if(dest.screen==='tools')return manage(p)

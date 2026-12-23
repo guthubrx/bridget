@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { Store, line, requireThat, uuid } from './store.mjs'
 import { Bridge, enabled } from './bridge.mjs'
@@ -9,7 +8,6 @@ import { Workspace,humanTerminal } from './workspace.mjs'
 import { Local } from './local.mjs'
 import { Actions, recentContext } from './actions.mjs'
 import { Links,suggest } from './links.mjs'
-import { environment, program } from './system.mjs'
 
 const withoutIdentity=({identity:_identity,...row})=>row
 function publicJob(job){
@@ -257,13 +255,6 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       const p=project(id)
       const session=await bridge.session(p)
       return {connected:!session.closed}
-    },
-    console:async({id,tab})=>{
-      const p=project(id);bridge.assert(p)
-      requireThat(['activity','accounts','machines','settings','usage'].includes(tab),'Section de console inconnue.')
-      const child=spawn(program('bridget'),['ui',tab],{cwd:p.root,env:environment(),detached:true,stdio:'ignore'})
-      child.on('error',()=>safeEmit({type:'issue',message:'La console Bridget n’a pas pu démarrer.'}))
-      child.unref()
     },
     questions,
     async decision(data){

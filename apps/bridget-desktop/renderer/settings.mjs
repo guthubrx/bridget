@@ -53,7 +53,7 @@ function clearOffline(){
 }
 function general(host){
   switcher(host,'Aide au survol','Afficher la source et l’effet des commandes lorsque la souris s’arrête dessus.',s.prefs.hints!==false,v=>write({hints:v}))
-  switcher(host,'Ouvrir les liens dans le navigateur habituel','Sinon les liens web s’ouvrent dans le volet droit isolé. La console Bridget gère elle-même sa connexion.',!!s.prefs.externalLinks,v=>write({externalLinks:v}))
+  switcher(host,'Ouvrir les liens dans le navigateur habituel','Sinon les liens web s’ouvrent dans le volet droit isolé.',!!s.prefs.externalLinks,v=>write({externalLinks:v}))
   host.insertAdjacentHTML('beforeend',head('Liaisons par défaut','Les projets qui ont leur propre réglage le conservent. Le modèle local reste disponible indépendamment des liaisons.'))
   for(const [key,name] of Object.entries(names))switcher(host,name,captions[key],!!s.prefs[key],async v=>{
     await write({[key]:v})
@@ -184,14 +184,14 @@ async function execution(host){
   await draw()
 }
 async function accountView(host,machines=false,force=false){
-  const destination=button('settingsOverview',machines?'Server':'Gauge',machines?'Voir le parc':'Voir les limites',
+  const destination=button('settingsOverview',machines?'Server':'Gauge',machines?'Voir le parc':'Gérer les abonnements',
     machines?'État des machines, incidents et activité.':'Voir les réserves du parc et les profils concernés dans Consommation.','outlined small',machines?'machines':'accounts')
   if(!enabled('bridget')){
     host.innerHTML=(stations?.measurements?destination:'')+note('Les choix du projet dépendent de sa liaison avec Bridget.')+
       (!remote()&&s.p?button('settings','Plug','Liaisons du projet','Voir les liaisons et leur portée.','outlined','project'):'')
     return
   }
-  host.innerHTML='<div class="ovFlex">'+destination+button('console','ExternalLink',machines?'Gérer les machines':'Gérer les comptes','Ouvrir la console locale de Bridget dans le navigateur habituel pour gérer les connexions.','outlined',machines?'machines':'accounts')+
+  host.innerHTML='<div class="ovFlex">'+destination+(machines&&(stations?.tools||stations?.toolsOrigin)?button('serviceView','SlidersHorizontal','Gérer les machines','Parc et diagnostics.','outlined','fleet'):'')+
     '<button type="button" class="bt small refresh">'+icon('RefreshCw',15)+'Actualiser</button></div>'+
     note(machines?'Machines et moteurs signalés à Bridget. La disponibilité est revérifiée au lancement.':
       'Part restante par abonnement. Les relevés anciens sont indiqués. Avec le choix automatique, Bridget sélectionne le compte à l’admission de la mission.')+
@@ -202,7 +202,7 @@ async function accountView(host,machines=false,force=false){
     const rows=await api.catalogue({id:s.p.id,force})
     const accounts=subscriptionSummary(rows)
     const groups=unique(rows.map(a=>a.machine)).sort()
-    if(!accounts.length){list.innerHTML=note('Aucun compte annoncé. Ouvrez la console pour vérifier les connexions.');return}
+    if(!accounts.length){list.innerHTML=note('Aucun compte annoncé. Vérifiez les connexions dans Consommation, onglet Limites.');return}
     if(machines)list.innerHTML=groups.map(m=>{
       const services=unique(rows.filter(r=>r.machine===m&&!r.disabled).map(r=>r.engine))
       return '<div class="subscription"><h3 class="line">'+icon(m==='monordinateur'?'Laptop':'Server')+esc(m)+'</h3>'+
@@ -347,15 +347,20 @@ function settings(id=''){
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation'],execution),
     section('accounts','Comptes et quotas','Bridget','key',20,['abonnements','limites','usage'],host=>accountView(host),p),
     section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
+    ...(stations?.tools||stations?.toolsOrigin?[section('service','Gestion du service','Bridget','sliders',22,
+      ['répartition','maintenance','autorisations','incidents','modèles','Kairn'],host=>{
+        host.innerHTML='<h3>Gestion du service</h3>'+note('Ces réglages concernent tout le parc.')+
+          '<div class="ovFlex">'+button('settingsOverview','SlidersHorizontal','Réglages du service','Modèles, quotas, maintenance et liaisons.','outlined','settings')+
+          button('settingsOverview','ListChecks','Vérifications','Incidents et actions à effectuer.','outlined','actions')+
+          button('settingsOverview','MessagesSquare','Mes demandes au support','Consulter les réponses ou signaler un problème.','outlined','incidents')+'</div>'
+      })]:[]),
     section('about','À propos','Bridget','info',30,['version','données','stockage'],async host=>{
       host.innerHTML='<h3>Bridget Desktop '+esc(await api.version())+'</h3>'+
-        note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')+
-        (stations?.tools||stations?.toolsOrigin?button('settingsOverview','SlidersHorizontal','Réglages du service','Gérer la répartition des travaux, les modèles et les autorisations du service.','outlined','settings'):
-          enabled('bridget')&&!remote()?button('console','ExternalLink','Console Bridget','Ouvrir les activités et graphes dans la console web de Bridget.','outlined','activity'):'')
+        note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')
     })
   ]
   if(remote()){
-    sections=sections.filter(x=>x===appearance||['accounts','machines','about','devices','sync'].includes(x.id))
+    sections=sections.filter(x=>x===appearance||['accounts','machines','service','about','devices','sync'].includes(x.id))
     if(!sections.some(x=>x.id===id))id=appearance.id
   }
   s.settings?.detruire()
@@ -383,17 +388,13 @@ export function startSettings(){
     settingsOverview(tab){
       s.settings?.fermer()
       if(tab==='machines'){s.activity.tab='machines';return go('destination','activity')}
-      if(tab==='settings')return go('manage','settings')
-      s.usage.tab='limits'
-      s.usage.scope=enabled('bridget')?'project':'all'
-      return go('destination','usage')
+      if(['settings','incidents','actions'].includes(tab))return go('manage',tab)
+      return go('poolLimits')
     },
-    console:tab=>{
-      if(stations?.tools||stations?.toolsOrigin){
-        s.settings?.fermer()
-        return go('manage',tab==='accounts'?{view:'energy',tab:'limits'}:tab)
-      }
-      return api.console({id:s.p.id,tab})
+    serviceView:tab=>{
+      s.settings?.fermer()
+      if(tab==='activity'&&!stations?.tools&&!stations?.toolsOrigin)return go('destination','activity')
+      return go('manage',tab)
     }
   })
 }
