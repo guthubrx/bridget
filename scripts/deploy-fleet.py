@@ -480,6 +480,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -558,6 +559,65 @@ def qualify_recovery():
     )
     if decision.returncode or json.loads(decision.stdout).get("valid") is not True:
         raise RuntimeError("Le secours ne sait pas relire les formats du candidat.")
+
+
+def unsafe_namespace_entry():
+    # Même règle que validate_existing_tree (environment.rs) : le démon refuse de
+    # démarrer si un seul élément la viole. Le constater avant toute coupure.
+    uid = os.getuid()
+    pending = [(cache, 0)]
+    while pending:
+        path, depth = pending.pop()
+        try:
+            meta = path.lstat()
+            if stat.S_ISLNK(meta.st_mode):
+                return path, "lien interdit"
+            if meta.st_uid != uid:
+                return path, "propriétaire différent"
+            if meta.st_mode & 0o077:
+                return path, "droits trop ouverts"
+            if not stat.S_ISDIR(meta.st_mode):
+                if not (stat.S_ISREG(meta.st_mode) or stat.S_ISSOCK(meta.st_mode)):
+                    return path, "type interdit"
+                continue
+            # Profils des fournisseurs : contenu géré par leurs propres programmes.
+            if depth == 3 and path.relative_to(cache).parts[0] == "provider-accounts":
+                continue
+            pending.extend((child, depth + 1) for child in path.iterdir())
+        except FileNotFoundError:
+            continue
+    return None
+
+
+def refuse_unsafe_namespace():
+    found = unsafe_namespace_entry() if is_master else None
+    if found:
+        print(f"NAMESPACE_NON_PRIVE:{{found[0]}} ({{found[1]}}). Le démon refuserait de redémarrer ; "
+              "rien n'a été arrêté ici. Identifier cet élément, le déplacer hors de ce dossier "
+              "ou corriger ses droits (0600, dossier 0700), puis reprendre la même version.", file=sys.stderr)
+        sys.exit(25)
+
+
+def starting_missions():
+    starting = []
+    now_epoch = int(time.time())
+    for cmd_file in (home / ".local" / "share" / "bridget-worker").glob("*/store/commands/*.json"):
+        try:
+            rec = json.loads(cmd_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            print("Reçu de démarrage illisible, vérifier le worker avant de reprendre.", file=sys.stderr)
+            sys.exit(25)
+        phase = rec.get("phase")
+        if phase in ("reserved", "marked", "release_authorized") or (
+            phase == "released"
+            and not rec.get("native_ready")
+            and not rec.get("startup_failed")
+            and now_epoch - int(rec.get("created_at") or 0) < 600
+        ):
+            starting.append(cmd_file.stem[:12])
+    return starting
 
 
 def write_state(data):
@@ -731,6 +791,7 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
             time.sleep(0.1)
 
     qualify_recovery()
+    refuse_unsafe_namespace()
     # 3. Drainage borne via le Gate natif (`bridget updates prepare <token>`) si disponible.
     gate_token = str(uuid.uuid4())
     gate_acquired = False
@@ -800,24 +861,7 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
     start_wait_deadline = time.monotonic() + 120
     start_wait_reason = "none"
     while True:
-        starting = []
-        now_epoch = int(time.time())
-        for cmd_file in (home / ".local" / "share" / "bridget-worker").glob("*/store/commands/*.json"):
-            try:
-                rec = json.loads(cmd_file.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                continue
-            except (OSError, ValueError):
-                print("Reçu de démarrage illisible, vérifier le worker avant de reprendre.", file=sys.stderr)
-                sys.exit(25)
-            phase = rec.get("phase")
-            if phase in ("reserved", "marked", "release_authorized") or (
-                phase == "released"
-                and not rec.get("native_ready")
-                and not rec.get("startup_failed")
-                and now_epoch - int(rec.get("created_at") or 0) < 600
-            ):
-                starting.append(cmd_file.stem[:12])
+        starting = starting_missions()
         if not starting and is_master and not gate_acquired:
             # La préparation précède la création du reçu de commande.
             # Réserver la bascule côté coordinateur avant le dernier contrôle.
@@ -861,17 +905,6 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
     state_backed_up = state_written = False
     bak_path = Path(str(state_path) + ".bak")
     try:
-        data = {{}}
-        if state_path.exists():
-            data = json.loads(state_path.read_text(encoding="utf-8"))
-            shutil.copy2(state_path, bak_path)
-            os.chmod(bak_path, 0o600)
-            state_backed_up = True
-        if not preserve_existing_rollback:
-            data["rollback"] = rollback_target
-        write_state(data)
-        state_written = True
-
         if use_macos_app:
             apps_dir.mkdir(parents=True, exist_ok=True)
             stage_dir = apps_dir / f".Bridget.stage.{{uuid.uuid4().hex}}"
@@ -887,6 +920,26 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
             cs_pre = run_cmd(["codesign", "--verify", "--deep", "--strict", str(staged_app)], timeout=15)
             if cs_pre.returncode != 0:
                 raise RuntimeError(f"STAGED_APP_CODESIGN_INVALID:{{(cs_pre.stderr or cs_pre.stdout).strip()}}")
+        # Une mission a pu arriver pendant cette préparation (inc-20261223-dc63368e).
+        # Le coordinateur, lui, tient déjà le bail : aucun lancement n'y est admis.
+        last_check_deadline = time.monotonic() + 60
+        while not gate_acquired and starting_missions():
+            if time.monotonic() >= last_check_deadline:
+                print("Démarrage de mission non confirmé. Attendre la confirmation du lancement avant de reprendre sur cette machine.", file=sys.stderr)
+                sys.exit(25)
+            time.sleep(1)
+        data = {{}}
+        if state_path.exists():
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            shutil.copy2(state_path, bak_path)
+            os.chmod(bak_path, 0o600)
+            state_backed_up = True
+        if not preserve_existing_rollback:
+            data["rollback"] = rollback_target
+        write_state(data)
+        state_written = True
+
+        if use_macos_app:
             if app_bundle_path.exists() or app_bundle_path.is_symlink():
                 prev_app_backup = apps_dir / f".Bridget.app.prev.{{uuid.uuid4().hex}}"
                 os.rename(app_bundle_path, prev_app_backup)

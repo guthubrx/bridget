@@ -5,6 +5,7 @@ import os
 import subprocess
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -198,6 +199,60 @@ exit 1
             self.assertIn("start bridget-updates.service", calls)
             self.assertNotIn("restart bridget-core", calls)
 
+    def test_master_refuses_unsafe_namespace_before_any_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            bindir = home / ".local/bin"
+            bindir.mkdir(parents=True)
+            old = home / "old"
+            old.write_text("""#!/bin/sh
+echo "$@" >> "$HOME/bridget-calls"
+echo '{"status":"refused","code":"update_missions_active_or_unconfirmed"}'
+exit 1
+""")
+            old.chmod(0o700)
+            link = bindir / "bridget"
+            link.symlink_to(old)
+            systemctl = bindir / "systemctl"
+            systemctl.write_text('#!/bin/sh\necho "$@" >> "$HOME/calls"\n')
+            systemctl.chmod(0o700)
+            cache = home / ".cache/bridget-core"
+            profile = cache / "provider-accounts/slot/codex/cache"
+            profile.mkdir(parents=True)
+            for directory in (cache, *cache.glob("provider-accounts"), *cache.glob("provider-accounts/*"),
+                              *cache.glob("provider-accounts/*/*")):
+                directory.chmod(0o700)
+            profile.chmod(0o750)
+            script = deploy_fleet.build_activation_script(
+                os_name="Linux", remote_bin=str(home / "new"), previous_bin=str(old),
+                services=["bridget-core.service"], rollback_target=None,
+                preserve_existing_rollback=False, is_master=True, drain_timeout_secs=0,
+            )
+            env = dict(os.environ, HOME=str(home), PATH=str(bindir) + ":" + os.environ["PATH"])
+
+            def run():
+                return subprocess.run(["sh"], input=script, text=True, capture_output=True, env=env)
+
+            # Le contenu des profils de fournisseurs reste toléré, comme dans le démon.
+            result = run()
+            self.assertNotIn("NAMESPACE_NON_PRIVE", result.stderr)
+            self.assertIn("updates prepare", (home / "bridget-calls").read_text())
+
+            trace = cache / "incident-evidence/trace.json"
+            trace.parent.mkdir(mode=0o700)
+            trace.write_text("{}")
+            trace.chmod(0o644)
+            (home / "bridget-calls").unlink()
+            for reason in ("droits trop ouverts", "lien interdit"):
+                result = run()
+                self.assertEqual(result.returncode, 25, result.stderr)
+                self.assertIn(f"NAMESPACE_NON_PRIVE:{trace} ({reason})", result.stderr)
+                self.assertEqual(link.resolve(), old.resolve())
+                self.assertFalse((home / "bridget-calls").exists())
+                self.assertNotIn("restart bridget-core", (home / "calls").read_text())
+                trace.unlink()
+                trace.symlink_to(old)
+
     def test_master_short_restart_requires_socket_and_protected_children(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
@@ -345,9 +400,10 @@ esac
             (proc / "exe").symlink_to(link)
             link.symlink_to(old)
             state = home / ".cache/bridget-core/update-host-state.json"
-            state.parent.mkdir(parents=True)
+            state.parent.mkdir(mode=0o700, parents=True)
             previous = {"rollback": str(old), "counter": 9}
             state.write_text(json.dumps(previous))
+            state.chmod(0o600)
             calls = home / "calls"
             env = dict(os.environ, HOME=tmp, PATH=str(bindir) + ":" + os.environ["PATH"])
 
@@ -429,6 +485,51 @@ esac
         self.assertIn("BridgetBuildName", script)
         self.assertIn("APP_ROLLBACK_FAILED", script)
         self.assertLess(script.index("fcntl.flock("), script.index("os.rename(staged_app, app_bundle_path)"))
+
+    def test_darwin_rechecks_mission_starts_after_preparing_the_app(self):
+        # inc-20261223-dc63368e : un lancement arrivé pendant la préparation de l'application.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            bindir = home / ".local/bin"
+            bindir.mkdir(parents=True)
+            old = home / "old"
+            old.write_text("#!/bin/sh\n")
+            old.chmod(0o700)
+            link = bindir / "bridget"
+            link.symlink_to(old)
+            source = home / "src/Bridget.app/Contents/MacOS"
+            source.mkdir(parents=True)
+            (source / "bridget").write_text("#!/bin/sh\n")
+            bundle = home / "app.tar.gz"
+            with tarfile.open(bundle, "w:gz") as archive:
+                archive.add(home / "src/Bridget.app", arcname="Bridget.app")
+            commands = home / ".local/share/bridget-worker/mac/store/commands"
+            commands.mkdir(parents=True)
+            receipt = commands / "new.json"
+            for name, body in (("launchctl", 'echo "$@" >> "$HOME/calls"'),
+                               ("codesign", f"""echo '{{"phase":"reserved"}}' > "{receipt}" """)):
+                (bindir / name).write_text(f"#!/bin/sh\n{body}\n")
+                (bindir / name).chmod(0o700)
+            script = deploy_fleet.build_activation_script(
+                os_name="Darwin", remote_bin=str(home / "new"), previous_bin=str(old),
+                services=["com.bridget.worker.mac"], rollback_target=str(old),
+                preserve_existing_rollback=False, is_master=False,
+                macos_app_tar_remote=str(bundle),
+                macos_app_exec=str(home / "Applications/Bridget.app/Contents/MacOS/bridget"),
+            )
+            delay = "last_check_deadline = time.monotonic() + 60"
+            self.assertEqual(script.count(delay), 1)
+            result = subprocess.run(
+                ["sh"], input=script.replace(delay, delay[:-2] + "0"), text=True, capture_output=True,
+                env=dict(os.environ, HOME=str(home), PATH=str(bindir) + ":" + os.environ["PATH"]))
+            self.assertTrue(receipt.exists(), result.stderr)
+            self.assertEqual(result.returncode, 25, result.stderr)
+            self.assertIn("Démarrage de mission non confirmé", result.stderr)
+            self.assertNotIn("kickstart", (home / "calls").read_text())
+            self.assertEqual(link.resolve(), old)
+            self.assertFalse((home / "Applications/Bridget.app").exists())
+            self.assertEqual(list((home / "Applications").iterdir()), [])
+            self.assertFalse((home / ".cache/bridget-core/update-host-state.json").exists())
 
     def test_rollback_compatible_checks_subset_of_required_formats(self):
         base = {"workspace.worktree.v1", "delegation.model_options.v1"}
