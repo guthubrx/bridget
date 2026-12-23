@@ -22,7 +22,7 @@ export function speechText(raw){
   text=text.replace(/^\s*\|\s*|\s*\|\s*$/gm,'')
   text=text.replace(/\s*\|\s*/g,', ')
   text=text.replace(/\b(?:https?|file):\/\/\S+/gi,'')
-  text=text.replace(/(?:^|[\s(])\/(?:Users|Volumes|home|opt|private|tmp|var|etc)\/[^\s),;]+/g,' ')
+  text=text.replace(/(^|[\s(['"«`])\/(?:Users|Volumes|home|opt|private|tmp|var|etc)\/[^\s),;\]'"»`]+/g,'$1')
   text=text.replace(/^\s{0,3}#{1,6}\s+/gm,'')
   text=text.replace(/^\s*>\s?/gm,'')
   text=text.replace(/^\s*[-*•+]\s+/gm,'')
@@ -60,14 +60,19 @@ export function speechSegments(raw){
   for(const p of paragraphs){
     for(const s of p.split(/(?<=[.!?…])\s+/)){
       const trimmed=s.trim()
-      if(trimmed)sentences.push(...splitLong(trimmed,260))
+      if(trimmed)sentences.push(...splitLong(trimmed,160))
     }
   }
   if(!sentences.length)return [clean]
+  // Premier passage court (~90 car.) pour démarrer sous 0,6 s, suivants <= 160 car. (< 50 jetons Kyutai).
+  if(sentences[0].length>95){
+    const firstParts=splitLong(sentences[0],90)
+    sentences.splice(0,1,...firstParts)
+  }
   const segments=[]
   let current=''
   for(const s of sentences){
-    const limit=segments.length===0?160:240
+    const limit=segments.length===0?90:155
     if(!current){
       current=s
     }else if(current.length+1+s.length<=limit){

@@ -289,6 +289,13 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     models:()=>local.models(),
     voices:()=>local.voices(),
+    voicePrefs:({voice,speed}={})=>{
+      const current=s.pref('prefs')||{}
+      const patch={}
+      if(typeof voice==='string')patch.voice=voice.trim().slice(0,120)
+      if(speed!=null)patch.speed=Math.min(260,Math.max(125,Number(speed)||175))
+      return s.setPref('prefs',{...current,...patch})
+    },
     transform:({id,kind})=>local.transform(s,id,kind),
     speak:({id,segment,source,voice})=>local.speak(s,id,{segment,source,voice}),
     items:({id,offset})=>links.items(id,offset),

@@ -11,11 +11,14 @@ import { Store } from '../main/store.mjs'
 import { Workspace } from '../main/workspace.mjs'
 import { Local, shortRequest, speechText, speechSegments } from '../main/local.mjs'
 
+import { allowedRemote } from '../main/network.mjs'
+
 test('speechText nettoie le code, les liens bruts et les chemins longs',()=>{
-  const raw='### Titre\nVoici **le bilan** avec [Kairn](https://roadmap.cartae.app) et /Users/moi/secret/fichier.txt.\n```js\nconst x = 1\n```\nSuite après le code.'
+  const raw='### Titre\nVoici **le bilan** avec [Kairn](https://roadmap.cartae.app), `/Volumes/8TB2/projet/a.txt` et /Users/moi/secret/fichier.txt.\n```js\nconst x = 1\n```\nSuite après le code.'
   const cleaned=speechText(raw)
   assert.ok(!cleaned.includes('const x'))
   assert.ok(!cleaned.includes('/Users/moi'))
+  assert.ok(!cleaned.includes('/Volumes/8TB2'))
   assert.ok(!cleaned.includes('https://'))
   assert.ok(cleaned.includes('le bilan'))
   assert.ok(cleaned.includes('Kairn'))
@@ -24,12 +27,17 @@ test('speechText nettoie le code, les liens bruts et les chemins longs',()=>{
 })
 
 test('speechSegments découpe une longue réponse avec un premier passage court',()=>{
-  const long='Première phrase claire sur le déploiement. '.repeat(2)+
-    'Deuxième paragraphe plus long qui détaille les six machines, le contrôle de version et la vérification finale. '.repeat(5)
+  const long='Première phrase claire sur le déploiement complet des trois postes et du service vocal local. '+
+    'Deuxième paragraphe plus long qui détaille les six machines, le contrôle de version et la vérification finale. '.repeat(4)
   const segments=speechSegments(long)
-  assert.ok(segments.length>=3)
-  assert.ok(segments[0].length<=160)
-  assert.ok(segments.every(s=>s.length<=320))
+  assert.ok(segments.length>=4)
+  assert.ok(segments[0].length<=95)
+  assert.ok(segments.every(s=>s.length<=170))
+})
+
+test('voicePrefs reste autorisé à distance sans ouvrir settings',()=>{
+  assert.equal(allowedRemote('voicePrefs',{}),true)
+  assert.equal(allowedRemote('settings',{}),false)
 })
 
 test('la voix utilise Kyutai en priorité par segments sans Ollama, avec repli macOS',async t=>{
