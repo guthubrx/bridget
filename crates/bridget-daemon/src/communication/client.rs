@@ -1525,24 +1525,61 @@ pub(crate) fn registered_connection_until(
     }
 }
 
+/// Attentes avant de relire la preuve locale. Après une coupure du lien, la session
+/// reçoit une preuve neuve ; son fichier est réécrit un instant plus tard. Total de
+/// 1,2 s : une preuve falsifiée doit rester refusée en moins de 2 s (SPEC147).
+const PROOF_REFRESH_DELAYS_MS: [u64; 3] = if cfg!(test) {
+    [10, 20, 30]
+} else {
+    [150, 350, 700]
+};
+/// Temps à garder pour l'échange qui suit une attente.
+const PROOF_REFRESH_MARGIN: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(1)
+};
+const STALE_PROOF_REFUSAL: &str = "auxiliary_identity_unproven : credential_mismatch";
+
+/// Rien n'est transmis avant la réussite de cet échange : un refus de preuve périmée
+/// peut être suivi d'un essai avec la preuve relue. Tout autre refus et toute autre
+/// erreur sont rendus tels quels, à chaque essai.
 pub(crate) fn authenticate_auxiliary(
     connection: &mut DaemonConnection,
     identity: &str,
     instance_id: &str,
     socket: &Path,
 ) -> Result<(), ClientError> {
-    let registration = crate::mcp_identity::auxiliary_registration(identity, instance_id, socket)
-        .map_err(|message| ClientError::Technical {
-        code: "auxiliary_credential_required",
-        message,
-    })?;
-    match connection.exchange(&registration)? {
-        DaemonToWrapper::Registered { agent_id, .. } if agent_id == identity => Ok(()),
-        DaemonToWrapper::Nack { reason, .. } => Err(ClientError::Technical {
-            code: "auxiliary_identity_unproven",
-            message: reason,
-        }),
-        other => unexpected_response(other),
+    let mut delays = PROOF_REFRESH_DELAYS_MS.iter();
+    loop {
+        let registration =
+            crate::mcp_identity::auxiliary_registration(identity, instance_id, socket).map_err(
+                |message| ClientError::Technical {
+                    code: "auxiliary_credential_required",
+                    message,
+                },
+            )?;
+        let reason = match connection.exchange(&registration)? {
+            DaemonToWrapper::Registered { agent_id, .. } if agent_id == identity => return Ok(()),
+            DaemonToWrapper::Nack { reason, .. } => reason,
+            other => return unexpected_response(other),
+        };
+        let remaining = connection
+            .deadline
+            .saturating_duration_since(Instant::now());
+        match delays.next().map(|ms| Duration::from_millis(*ms)) {
+            Some(delay)
+                if reason == STALE_PROOF_REFUSAL && remaining > delay + PROOF_REFRESH_MARGIN =>
+            {
+                crate::mcp::sleep_interruptible_mcp(delay)?;
+            }
+            _ => {
+                return Err(ClientError::Technical {
+                    code: "auxiliary_identity_unproven",
+                    message: reason,
+                });
+            }
+        }
     }
 }
 
