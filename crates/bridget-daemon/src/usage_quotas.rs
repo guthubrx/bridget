@@ -1758,6 +1758,11 @@ fn merge_cached_entry(dst: &mut CachedQuotaEntry, src: &CachedQuotaEntry) -> boo
         dst.windows.retain(|_, w| !is_undated_zombie(w, ref_now));
         return true;
     }
+    // Relevé plus ancien d'un autre compte (disque ou autre machine) : ses
+    // fenêtres épuisées bloqueraient le compte actuel jusqu'à leur retour.
+    if entries_have_conflicting_identity(dst, src) {
+        return false;
+    }
     let merge_ref_now = dst.observed_at.max(src.observed_at);
     let mut changed = false;
     for (wkey, sw) in &src.windows {
@@ -8332,6 +8337,48 @@ mod tests {
         probe.auth_checked_at = Some(2000);
         assert!(merge_cached_entry(&mut master, &probe));
         assert_eq!(master.account_email.as_deref(), Some("b@example.org"));
+    }
+
+    #[test]
+    fn older_reading_of_another_account_never_blocks_the_current_one() {
+        // 23/12 : compte rechargé, refusé avec la date de retour du précédent.
+        let entry = |email: &str, id: &str, window: &str, used: u8, at: i64| CachedQuotaEntry {
+            engine: "codex".into(),
+            machine_id: "laptop".into(),
+            account_email: Some(email.into()),
+            account_id: Some(id.into()),
+            logged_in: Some(true),
+            observed_at: at,
+            windows: BTreeMap::from([(
+                window.to_string(),
+                CachedWindow {
+                    window: window.into(),
+                    pool: None,
+                    used_percent: Some(used),
+                    resets_at: Some(900_000),
+                    status: if used == 100 { "rejected" } else { "available" }.into(),
+                    observed_at: at,
+                    own_used_percent: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let old = entry("a@example.org", "id-a", "primary/10080m", 100, 1_000);
+        let mut current = entry("b@example.org", "id-b", "secondary/10080m", 0, 2_000);
+        assert!(!merge_cached_entry(&mut current, &old));
+        assert_eq!(
+            current.windows.keys().collect::<Vec<_>>(),
+            ["secondary/10080m"]
+        );
+        // Même compte : un relevé plus ancien complète toujours les fenêtres.
+        let same = entry("b@example.org", "id-b", "primary/300m", 10, 1_500);
+        assert!(merge_cached_entry(&mut current, &same));
+        assert_eq!(current.windows.len(), 2);
+        // Le changement de compte dans l'autre sens remplace tout.
+        let mut previous = old.clone();
+        assert!(merge_cached_entry(&mut previous, &current));
+        assert_eq!(previous.account_email.as_deref(), Some("b@example.org"));
+        assert!(!previous.windows.contains_key("primary/10080m"));
     }
 
     #[test]
