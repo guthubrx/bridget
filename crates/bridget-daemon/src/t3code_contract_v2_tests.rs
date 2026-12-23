@@ -705,6 +705,34 @@ fn spec165_v2_relation_reelle_est_portee_et_inconnue_refusee() {
 }
 
 #[test]
+fn mid_turn_steer_requires_true_active_run_and_no_open_question() {
+    let read = |patch: Value| {
+        let mut value = shell();
+        for (key, field) in patch.as_object().unwrap() {
+            value["threads"][0][key] = field.clone();
+        }
+        parse_snapshot(&value.to_string()).unwrap().threads[0].mid_turn_steer
+    };
+    let key = "supportsNonInterruptingSteer";
+    assert_eq!(read(json!({})), None, "T3 plus ancien");
+    assert_eq!(read(json!({ key: null })), None);
+    assert_eq!(read(json!({ key: true })), Some(true));
+    assert_eq!(
+        read(json!({ key: true, "pendingRuntimeRequest": null })),
+        Some(true)
+    );
+    for refused in [
+        json!({ key: false }),
+        json!({ key: "true" }),
+        json!({ key: true, "activeRunId": null }),
+        json!({ key: true, "pendingRuntimeRequest": {"kind": "user_input"} }),
+        json!({ "pendingRuntimeRequest": {"kind": "user_input"} }),
+    ] {
+        assert_eq!(read(refused.clone()), Some(false), "{refused}");
+    }
+}
+
+#[test]
 fn spec147_v2_unknown_status_and_incomplete_shell_refuse() {
     for (field, value) in [("schemaVersion", json!(3)), ("schemaVersion", Value::Null)] {
         let mut shell = shell();

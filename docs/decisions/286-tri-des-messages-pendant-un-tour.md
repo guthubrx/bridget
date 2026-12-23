@@ -19,7 +19,9 @@ Un message ordinaire attend la fin du tour de son destinataire. Certains tours d
 
 ## Portée
 
-Le service central décide à chaque remise et à chaque reprise. Le pont T3 en place applique ce choix à Claude et à Codex. Les autres moteurs attendent la capacité publiée par T3 et un redémarrage du pont, donc l'accord de François.
+Le service central décide à chaque remise et à chaque reprise. Le pont T3 suit la capacité que T3 publie pour le tour en cours (`supportsNonInterruptingSteer`), quel que soit le moteur. Seul `true` autorise la remise, avec un tour actif et aucune question ouverte. Si T3 ne publie pas cette capacité, le pont garde la règle précédente : Claude et Codex reçoivent, les autres attendent. Une question ouverte fait toujours attendre le message. Un pont démarré avant ce changement garde aussi cette règle jusqu'à son redémarrage, soumis à l'accord de François.
+
+La même capacité vaut pour tout message déjà autorisé pendant un tour, comme un réveil programmé ou un message entre parent et enfant. Le guidage explicite (`steer`) ne change pas.
 
 Une urgence entre deux projets suit la même règle : son motif hors projet est déjà exigé à l'envoi. Un parent et son enfant du même projet entrent déjà dans le tour sans la déclarer et ne consomment pas de place.
 

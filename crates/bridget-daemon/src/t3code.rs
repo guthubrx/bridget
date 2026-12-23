@@ -3197,7 +3197,12 @@ impl LinkWorker {
         let index = match guidance {
             Some(i) => i,
             None if busy => {
-                return pick_busy_deliverable_index(&self.queue, v2, provider.as_deref());
+                return pick_busy_deliverable_index(
+                    &self.queue,
+                    v2,
+                    provider.as_deref(),
+                    summary.mid_turn_steer,
+                );
             }
             None => 0,
         };
@@ -4658,7 +4663,8 @@ pub(crate) fn batch_envelope(messages: &[bridget_core::BridgetMessage]) -> Strin
 /// n'a rien à relier. Chez les fournisseurs dont T3 pilote le tour en cours
 /// (Claude, donc GLM, et Codex enV2), il est remis aussitôt si mid_turn_ok vaut true.
 /// Les demandes suivies, sollicitations de fil et notifications non groupables
-/// attendent la fin du tour. Cursor149 sait seulement relancer.
+/// attendent la fin du tour. Pour les autres moteurs, T3 atteste la capacité
+/// du tour en cours (`mid_turn_steer`).
 // Le guidage explicite V2 est distinct du regroupement automatique des notifications.
 fn explicit_steering_supported(provider: Option<&str>) -> bool {
     matches!(provider, Some("claude" | "codex"))
@@ -4681,8 +4687,14 @@ fn summary_is_actively_busy(summary: &ThreadSummary) -> bool {
             .is_some_and(|turn| matches!(turn.state.as_str(), "preparing" | "starting" | "waiting"))
 }
 
-fn deliverable_while_busy(provider: Option<&str>, groupable_front: bool) -> bool {
-    groupable_front && matches!(provider, Some("claude" | "codex"))
+/// L'attestation de T3 décide pour tous les moteurs, dans les deux sens. Sans
+/// elle, seuls les deux moteurs déjà éprouvés reçoivent pendant leur tour.
+fn deliverable_while_busy(
+    provider: Option<&str>,
+    attested: Option<bool>,
+    groupable_front: bool,
+) -> bool {
+    groupable_front && attested.unwrap_or(matches!(provider, Some("claude" | "codex")))
 }
 
 /// Sur un fil occupé, évite l'effet bouchon (head-of-line blocking) : un réveil
@@ -4692,13 +4704,18 @@ fn pick_busy_deliverable_index(
     queue: &VecDeque<(DaemonToWrapper, Instant)>,
     v2: bool,
     provider: Option<&str>,
+    attested: Option<bool>,
 ) -> Option<usize> {
     if !v2 {
         return None;
     }
     queue.iter().position(|(frame, _)| {
         let message = delivery_message(frame);
-        deliverable_while_busy(provider, groupable(message) && delivery_mid_turn_ok(frame))
+        deliverable_while_busy(
+            provider,
+            attested,
+            groupable(message) && delivery_mid_turn_ok(frame),
+        )
     })
 }
 
@@ -5374,6 +5391,7 @@ mod mobile183_compaction_projection_tests {
                 },
                 active_turn_id: active_turn_id.map(str::to_owned),
             }),
+            mid_turn_steer: None,
         };
 
         assert!(summary_is_actively_busy(&make(
@@ -5427,24 +5445,34 @@ mod mobile183_compaction_projection_tests {
         ));
 
         assert_eq!(
-            pick_busy_deliverable_index(&queue, true, Some("codex")),
+            pick_busy_deliverable_index(&queue, true, Some("codex"), None),
             Some(1),
             "un reveil mid_turn_ok=true doit depasser un message pair bloque en tete sur codex"
         );
         assert_eq!(
-            pick_busy_deliverable_index(&queue, true, Some("claude")),
+            pick_busy_deliverable_index(&queue, true, Some("claude"), None),
             Some(1),
             "un reveil mid_turn_ok=true doit depasser un message pair bloque en tete sur claude"
         );
         assert_eq!(
-            pick_busy_deliverable_index(&queue, true, Some("gemini")),
+            pick_busy_deliverable_index(&queue, true, Some("gemini"), None),
             None,
             "sur gemini, la livraison en cours de tour reste desactivee"
         );
         assert_eq!(
-            pick_busy_deliverable_index(&queue, false, Some("codex")),
+            pick_busy_deliverable_index(&queue, false, Some("codex"), Some(true)),
             None,
             "sans protocole T3 v2, la livraison en cours de tour reste desactivee"
+        );
+        // L'attestation de T3 l'emporte sur la liste, dans les deux sens ; le
+        // message ordinaire en tête attend toujours la pause.
+        assert_eq!(
+            pick_busy_deliverable_index(&queue, true, Some("gemini"), Some(true)),
+            Some(1)
+        );
+        assert_eq!(
+            pick_busy_deliverable_index(&queue, true, Some("claude"), Some(false)),
+            None
         );
     }
 }

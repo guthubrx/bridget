@@ -328,6 +328,21 @@ pub struct ThreadSummary {
     pub updated_at: String,
     pub latest_turn: Option<LatestTurn>,
     pub session: Option<SessionSummary>,
+    /// T3 atteste que le tour en cours accepte un message sans être coupé.
+    /// `None` : T3 ne se prononce pas (version ancienne ou aucun tour actif).
+    pub mid_turn_steer: Option<bool>,
+}
+
+/// Une question ouverte refuse toujours, même si T3 ne se prononce pas : un
+/// message arrivé à ce moment peut bloquer le fil. Sinon, seul `true`
+/// autorise, avec un tour actif ; une valeur inattendue vaut refus.
+fn mid_turn_steer(thread: &Value) -> Option<bool> {
+    let set = |key: &str| thread.get(key).is_some_and(|value| !value.is_null());
+    if set("pendingRuntimeRequest") {
+        return Some(false);
+    }
+    set("supportsNonInterruptingSteer")
+        .then(|| thread["supportsNonInterruptingSteer"] == Value::Bool(true) && set("activeRunId"))
 }
 
 impl ThreadSummary {
@@ -454,6 +469,7 @@ pub fn parse_snapshot(text: &str) -> Result<Snapshot, ContractError> {
             updated_at: str_field(thread, SRC, "threads[].updatedAt")?.to_string(),
             latest_turn: parse_latest_turn(thread.get("latestTurn"), SRC)?,
             session,
+            mid_turn_steer: mid_turn_steer(thread),
         });
     }
     Ok(Snapshot {

@@ -2657,6 +2657,7 @@ fn summary(latest: Option<(&str, &str)>) -> ThreadSummary {
             assistant_message_id: None,
         }),
         session: None,
+        mid_turn_steer: None,
     }
 }
 
@@ -3877,18 +3878,18 @@ fn spec125_tour_suivi_de_pres_fin_observable_si_origine_connue() {
 
 #[test]
 fn spec129_remise_pendant_un_tour_seulement_si_pilotable_et_sans_reponse() {
-    assert!(deliverable_while_busy(Some("claude"), true));
+    assert!(deliverable_while_busy(Some("claude"), None, true));
     assert!(
-        !deliverable_while_busy(Some("cursor"), true),
+        !deliverable_while_busy(Some("cursor"), None, true),
         "Cursor149 ne guide pas nativement"
     );
     assert!(
-        deliverable_while_busy(Some("codex"), true),
+        deliverable_while_busy(Some("codex"), None, true),
         "CodexV2 sait guider le tour actif"
     );
-    assert!(!deliverable_while_busy(None, true));
+    assert!(!deliverable_while_busy(None, None, true));
     assert!(
-        !deliverable_while_busy(Some("claude"), false),
+        !deliverable_while_busy(Some("claude"), None, false),
         "demande suivie, sollicitation ou notification en tête : attente"
     );
     // Un fil GLM est servi par le pilote Claude de T3.
@@ -4400,7 +4401,7 @@ fn mobile180_t3_codex_explicit_guidance_keeps_intent_while_busy() {
         Some(bridget_core::MessageIntent::SteerCurrent)
     );
     assert!(
-        deliverable_while_busy(Some("codex"), true),
+        deliverable_while_busy(Some("codex"), None, true),
         "comptes rendus autorisés pendant le tourV2"
     );
     worker.journal.stop();
