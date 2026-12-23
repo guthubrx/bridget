@@ -12,10 +12,56 @@ export { prose }
 const versions=new Map()
 const imageCache=new Map()
 const streamTimers=new Map()
+const audioNotices=new Map()
+const preparedBriefs=new Set()
+const seenLastAssistant=new Map()
+const autoSpokenIds=new Set()
+const BRIEF_LABELS={essentiel:'Essentiel',court:'Court',detaille:'Détaillé',complet:'Texte complet'}
 let player=null,preparing=null
 const openStates=new Set()
 const message=id=>s.f?.messages.find(m=>m.id===Number(id))
 const job=id=>s.f?.jobs.find(j=>j.key===id)
+function activeBriefLevel(){
+  if(s.p?.settings?.spokenBriefDisabled)return 'complet'
+  const level=s.prefs?.briefLevel
+  return ['essentiel','court','detaille','complet'].includes(level)?level:'court'
+}
+function maybePrepareBrief(){
+  const f=s.f
+  if(!f||s.offline||f.hasNewer||!api.prepareBrief)return
+  let last=null
+  for(let i=f.messages.length-1;i>=0;i--){
+    const m=f.messages[i]
+    if(m.role==='assistant'&&!m.meta?.partial){last=m;break}
+  }
+  const prev=seenLastAssistant.get(f.id)
+  if(!last){
+    if(prev==null)seenLastAssistant.set(f.id,0)
+    return
+  }
+  const arrived=prev!=null&&last.id>prev
+  seenLastAssistant.set(f.id,Math.max(prev||0,last.id))
+  const owner=agent(f.agent)
+  const shouldAutoSpeak=arrived&&Boolean(owner?.auto_speak)&&!s.settingsOpen&&!autoSpokenIds.has(last.id)
+  if(shouldAutoSpeak){
+    autoSpokenIds.add(last.id)
+    if(autoSpokenIds.size>200)autoSpokenIds.clear()
+    speakMessage(last.id,{auto:true}).catch(error=>{
+      const msg=String(error?.message||'')
+      if(/autoris|autoplay|notallowed/i.test(msg))toast('Cliquez dans la page pour autoriser la lecture automatique.')
+    })
+    return
+  }
+  const level=activeBriefLevel()
+  if(level==='complet')return
+  const recent=Date.now()-Number(last.time||0)<5*60*1000
+  if(!arrived&&!recent)return
+  const key=[last.id,level,s.prefs?.briefModel||'auto',last.body?.length||0].join('|')
+  if(preparedBriefs.has(key))return
+  if(preparedBriefs.size>200)preparedBriefs.clear()
+  preparedBriefs.add(key)
+  api.prepareBrief({id:last.id}).catch(()=>{})
+}
 const pendingText={
   prepared:'Enregistré sur le poste du fil, en attente d’envoi.',emitted:'Envoi en cours. Aucun reçu pour l’instant.',
   unknown:'Issue inconnue. Vérifiez le reçu sans renvoyer la demande.',delivered:'Message remis. La réponse n’est pas encore arrivée.',
@@ -121,17 +167,34 @@ function files(list=[]){
   return thumbs+rest
 }
 const activeVersion=m=>m.summary&&(versions.get(m.id)??s.prefs.brief)
+function audioModeLabel(current,briefActive){
+  if(current.mode==='brief')return 'Résumé · '+(BRIEF_LABELS[current.briefLevel]||'Court')
+  if(current.mode==='short')return 'Texte court'
+  if(current.mode==='fallback'||current.mode==='full'&&briefActive)return 'Texte complet'
+  return ''
+}
 function playerControls(m){
   if(m.meta.partial)return ''
-  if(preparing?.id===m.id)return button('stop','X','Préparation…','Annuler la lecture avant le début du son.','audioBtn small',m.id)
+  const level=activeBriefLevel()
+  const briefActive=level!=='complet'&&!activeVersion(m)
+  if(preparing?.id===m.id){
+    const label=preparing.mode==='brief'?'Résumé vocal…':'Préparation…'
+    return button('stop','X',label,'Annuler la lecture avant le début du son.','audioBtn small',m.id)
+  }
   if(player?.id===m.id){
     const part=player.total>1?'<span class="audioPart">'+(player.segment+1)+'/'+player.total+'</span>':''
+    const modeLabel=audioModeLabel(player,briefActive)
+    const modeTag=modeLabel?'<span class="audioMode">'+esc(modeLabel)+'</span>':''
     const next=player.total>1&&player.segment+1<player.total?button('nextSegment','SkipForward','','Passer au passage suivant.','small',m.id):''
+    const fullBtn=briefActive&&player.mode==='brief'?button('listenFull','BookOpen','Tout lire','Lire la réponse complète à voix haute, sans résumé.','small',m.id):''
     return '<div class="audioPlayer">'+button('play',player.audio.paused?'Play':'Pause','','Lire ou suspendre la lecture vocale.','small',m.id)+
       '<input type="range" min="0" max="1000" value="0" aria-label="Position de lecture" data-tip="Se déplacer dans le passage en cours.">'+
-      part+'<time></time>'+next+button('stop','X','','Arrêter la lecture et libérer le son temporaire.','small')+'</div>'
+      modeTag+part+'<time></time>'+next+button('stop','X','','Arrêter la lecture et libérer le son temporaire.','small')+'</div>'+fullBtn
   }
-  return button('listen','Play','Écouter',activeVersion(m)?'Lire la version courte à voix haute.':'Lire cette réponse à voix haute (lecture progressive).','audioBtn small',m.id)
+  const tip=briefActive?'Lire le résumé vocal ('+BRIEF_LABELS[level]+') à voix haute.':
+    activeVersion(m)?'Lire la version courte à voix haute.':'Lire cette réponse à voix haute (lecture progressive).'
+  const fullBtn=briefActive?button('listenFull','BookOpen','Tout lire','Lire toute la réponse à voix haute, sans résumé.','small',m.id):''
+  return button('listen','Play','Écouter',tip,'audioBtn small',m.id)+fullBtn
 }
 function assistant(m,j){
   const a=agent(m.meta.target)||{name:s.agents.find(a=>a.address===m.meta.sender)?.name||'Correspondant Bridget'}
@@ -140,15 +203,17 @@ function assistant(m,j){
   const canWrite=!!(s.prefs.writer||j?.kind==='local')
   const text=brief?m.summary:m.body
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
+  const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
   return '<article data-message="'+m.id+'"><div class="by">'+avatar({...a,name})+'<b>'+esc(name)+'</b><time data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time></div>'+
     '<div class="answer">'+publicActivity(j)+priorActivity(m)+sourceNotice(m)+scope+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
-      !m.meta.partial?button('shorten','AlignLeft','Résumer',canWrite?'Demander au modèle local une réponse brève à partir de la question et de la réponse finale.':'Choisir un modèle de rédaction dans les paramètres.','small',m.id):'')+
+      !m.meta.partial&&!remote()&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
     (j?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',j.key):'')+
     '<span class="gap"></span>'+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
     (s.f.archived?'':button('quote','CornerDownLeft','','Ajouter cette version au brouillon sans l’envoyer.','small',m.id))+
-    '</div></div></article>'
+    '</div>'+(fallbackNotice?'<div class="audioFallback" role="status">'+icon('Info',14)+'<span>'+esc(fallbackNotice)+'</span></div>':'')+
+    '</div></article>'
 }
 function active(j){
   const reason=j.details.reason||j.details.error||j.details.quota||''
@@ -203,6 +268,7 @@ export function renderConversation({end=false,earlier=false}={}){
   })
   if(player)wirePlayer()
   host.scrollTop=earlier?host.scrollHeight-old+previous:end||near?host.scrollHeight:previous
+  maybePrepareBrief()
 }
 function wireInteractiveProse(host,projectId){
   if(host._proseWired)return
@@ -344,7 +410,7 @@ function wirePlayer(){
 }
 // play() peut rester en attente pendant que la personne suspend déjà le son.
 // Seul le démarrage encore demandé peut annoncer un échec au fil.
-async function playVoice(current){
+async function playVoice(current,{auto=false}={}){
   const attempt=Symbol()
   current.attempt=attempt
   try{await current.audio.play()}
@@ -352,6 +418,7 @@ async function playVoice(current){
     if(player!==current||current.attempt!==attempt)return
     stopVoice()
     renderConversation()
+    if(auto&&cause?.name==='NotAllowedError')throw Error('Lecture automatique bloquée sans autorisation du navigateur.',{cause})
     throw Error('Le Mac ne peut pas lire ce son. Vérifiez la sortie audio ou choisissez une autre voix. Le texte reste disponible.',{cause})
   }
 }
@@ -381,7 +448,45 @@ function textOf(id){
   if(!m)throw Error('Message absent de la page actuelle.')
   return activeVersion(m)?m.summary:m.body
 }
-async function withWriter(id,b,listen){
+async function speakMessage(id,{full=false,auto=false}={}){
+  const m=message(id)
+  if(!m)return
+  stopVoice()
+  audioNotices.delete(m.id)
+  const level=activeBriefLevel()
+  const requestedSource=full?'body':activeVersion(m)?'summary':undefined
+  const request={id:m.id,mode:!full&&level!=='complet'&&!activeVersion(m)?'brief':'full'}
+  preparing=request
+  renderConversation()
+  let voice
+  try{
+    voice=await api.speak({id:m.id,segment:0,...(requestedSource?{source:requestedSource}:{})})
+  }catch(error){
+    if(preparing!==request)return
+    preparing=null
+    renderConversation()
+    throw error
+  }
+  if(preparing!==request||s.f?.id!==m.thread)return
+  preparing=null
+  const actualSource=voice.actualSource||requestedSource||'body'
+  const mode=voice.mode||(actualSource==='brief'?'brief':actualSource==='summary'?'summary':'full')
+  if(voice.fallbackReason){
+    const cleanReason=String(voice.fallbackReason).replace(/\.+$/,'')
+    const notice='Résumé indisponible ('+cleanReason+') : lecture du texte complet.'
+    if(audioNotices.size>30)audioNotices.clear()
+    audioNotices.set(m.id,notice)
+    toast(notice)
+  }
+  const {audio,url}=buildAudio(voice)
+  const total=Math.max(1,Number(voice.total)||1)
+  const segment=Math.max(0,Number(voice.segment)||0)
+  player={id:m.id,thread:m.thread,source:actualSource,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
+  renderConversation()
+  if(segment+1<total)prefetchSegment(player,segment+1)
+  if(player?.audio===audio)await playVoice(player,{auto})
+}
+async function withWriter(id,b,listen,{full=false}={}){
   const m=message(id)
   const owner=job(m.job)
   if(!listen&&!m.summary&&!s.prefs.writer&&owner?.kind!=='local')return go('settings','responses')
@@ -394,29 +499,7 @@ async function withWriter(id,b,listen){
       versions.set(m.id,true)
       if(s.f?.id===m.thread)await go('reload')
     }else{
-      stopVoice()
-      const request={id:m.id}
-      const source=activeVersion(m)?'summary':'body'
-      preparing=request
-      renderConversation()
-      let voice
-      try{
-        voice=await api.speak({id:m.id,segment:0,source})
-      }catch(error){
-        if(preparing!==request)return
-        preparing=null
-        renderConversation()
-        throw error
-      }
-      if(preparing!==request||s.f?.id!==m.thread)return
-      preparing=null
-      const {audio,url}=buildAudio(voice)
-      const total=Math.max(1,Number(voice.total)||1)
-      const segment=Math.max(0,Number(voice.segment)||0)
-      player={id:m.id,thread:m.thread,source,segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
-      renderConversation()
-      if(segment+1<total)prefetchSegment(player,segment+1)
-      if(player?.audio===audio)await playVoice(player)
+      await speakMessage(m.id,{full})
     }
   }finally{if(b.isConnected){b.innerHTML=before;b.disabled=false}}
 }
@@ -460,6 +543,7 @@ export function startConversation(){
     recover:key=>go('insert',job(key).payload.question),
     shorten:(id,b)=>withWriter(id,b,false),
     listen:(id,b)=>withWriter(id,b,true),
+    listenFull:(id,b)=>withWriter(id,b,true,{full:true}),
     play:toggleVoice,
     nextSegment(){if(player)advanceSegment(player)},
     stop(){stopVoice();renderConversation()},

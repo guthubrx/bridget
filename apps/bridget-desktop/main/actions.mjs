@@ -208,6 +208,7 @@ export class Actions {
   afterResult(job){
     this.activity(job)
     if(job.result&&this.local) {
+      this.local.prepareBrief(this.store,job.result).catch(()=>{})
       this.local.automatic(this.store,job).then(changed=>{
         if(changed)this.emit({type:'text',thread:job.thread})
       }).catch(e=>this.emit({type:'issue',message:'Réponse intégrale conservée. '+e.message}))

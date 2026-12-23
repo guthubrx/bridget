@@ -75,6 +75,7 @@ async function project(host,ctx){
     input('kairnProject','Projet Kairn',p.settings.kairnProject,'placeholder="Détecté dans le dossier ou hérité du projet métier" maxlength="160"')+
     input('kairnUrl','Adresse web de Kairn',p.settings.kairnUrl,'type="url" placeholder="Facultatif, sans identifiant ni mot de passe"')+
     '</div>'+check('readOnly','Limiter les nouvelles missions à la lecture',p.settings.readOnly,'Cette restriction s’applique aux missions demandées depuis ce bureau. Elle ne modifie pas le terminal ni les sessions existantes.')+
+    check('spokenBriefDisabled','Désactiver le résumé vocal pour ce projet',Boolean(p.settings.spokenBriefDisabled),'Les réponses de ce projet seront toujours lues en texte complet, sans envoi au fournisseur du modèle de résumé.')+
     footer('Enregistrer le projet')+'</form>'+
     button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier et partager Kairn.','outlined')+
     (api.archiveList?button('archiveList','History','Récupérer des conversations','Lire une archive locale et choisir les agents à reprendre. Aucune commande ne sera envoyée.','outlined',p.id):'')+
@@ -85,7 +86,7 @@ async function project(host,ctx){
   form.elements.kairn.onchange=more
   more()
   actForm(form,async v=>{
-    const settings={...s.p.settings,kairnProject:v.kairnProject,kairnUrl:v.kairnUrl,readOnly:!!v.readOnly}
+    const settings={...s.p.settings,kairnProject:v.kairnProject,kairnUrl:v.kairnUrl,readOnly:!!v.readOnly,spokenBriefDisabled:!!v.spokenBriefDisabled}
     for(const k of Object.keys(names)){
       if(v[k])settings[k]=v[k]==='on'
       else delete settings[k]
@@ -120,6 +121,23 @@ async function refreshChoices(control,read,empty){
   }finally{info.setAttribute('aria-busy','false')}
 }
 
+const voiceLabelCache=new Map()
+const briefModelLabelCache=new Map()
+
+function humanVoiceFallback(id){
+  if(!id)return 'Par défaut'
+  if(voiceLabelCache.has(id))return voiceLabelCache.get(id)
+  const clean=String(id).replace(/^kyutai:(?:custom:)?/,'').trim()
+  return clean?clean.charAt(0).toUpperCase()+clean.slice(1):'Voix enregistrée'
+}
+
+function humanBriefModelFallback(id){
+  if(!id||id==='auto')return 'Automatique'
+  if(briefModelLabelCache.has(id))return briefModelLabelCache.get(id)
+  if(id.startsWith('ollama:'))return id.slice('ollama:'.length)+' · Ollama local'
+  return 'Modèle sélectionné…'
+}
+
 async function refreshVoices(control){
   const info=$('.sources',control.closest('label').parentElement)
   try{
@@ -130,8 +148,9 @@ async function refreshVoices(control){
     const value=control.value
     const defaultLabel=raw?.engine==='kyutai'?'Par défaut · Estelle (Kyutai, FR)':'Par défaut'
     const map=new Map(list.map(v=>[v.id,v.label||v.id]))
+    for(const [k,v] of map)voiceLabelCache.set(k,v)
     const rows=[['',defaultLabel]]
-    if(value&&!map.has(value))rows.push([value,value+' · indisponible'])
+    if(value&&!map.has(value))rows.push([value,humanVoiceFallback(value)+' · indisponible'])
     for(const v of list)rows.push([v.id,v.label||v.id])
     control.innerHTML=options(rows,value)
     if(!list.length){
@@ -148,11 +167,55 @@ async function refreshVoices(control){
   }finally{info.setAttribute('aria-busy','false')}
 }
 
+const BRIEF_STOPS=[
+  {id:'essentiel',label:'Essentiel',detail:'≤ 30 mots'},
+  {id:'court',label:'Court',detail:'~80 mots'},
+  {id:'detaille',label:'Détaillé',detail:'~180 mots'},
+  {id:'complet',label:'Texte complet',detail:'Intégral'}
+]
+
+async function refreshBriefModels(control,onReady){
+  const info=$('.sources',control.closest('label').parentElement)
+  try{
+    const data=await api.briefModels()
+    if(!control.isConnected)return
+    const list=Array.isArray(data?.options)?data.options:[]
+    const value=control.value||'auto'
+    const rows=[]
+    const seen=new Set()
+    for(const item of list){
+      if(!item?.id||seen.has(item.id))continue
+      seen.add(item.id)
+      const label=item.displayLabel||item.label||item.id
+      briefModelLabelCache.set(item.id,label)
+      rows.push([item.id,label])
+    }
+    if(!seen.has('auto'))rows.unshift(['auto','Automatique'])
+    if(value&&!seen.has(value))rows.push([value,humanBriefModelFallback(value)+' · indisponible'])
+    control.innerHTML=options(rows,value)
+    info.innerHTML=data?.reason?note(data.reason):''
+    onReady?.()
+  }catch(error){
+    if(control.isConnected)info.innerHTML=errorHtml(error)
+  }finally{info.setAttribute('aria-busy','false')}
+}
+
 function generation(host){
   const prefs=s.prefs
   const isRemote=remote()
+  const activeProject=s.p
+  const currentLevel=['essentiel','court','detaille','complet'].includes(prefs.briefLevel)?prefs.briefLevel:'court'
+  const currentModel=prefs.briefModel||'auto'
+  const gauge='<fieldset class="briefField"><legend>Niveau du résumé lu</legend><div class="briefGauge" role="radiogroup" aria-label="Niveau du résumé lu">'+
+    BRIEF_STOPS.map(stop=>'<label class="briefStop"><input type="radio" name="briefLevel" value="'+stop.id+'" '+(currentLevel===stop.id?'checked':'')+'><span><strong>'+stop.label+'</strong><small>'+stop.detail+'</small></span></label>').join('')+
+    '</div></fieldset>'
+  const modelField='<div class="briefModelWrap">'+select('briefModel','Modèle du résumé',[['auto','Automatique'],...(currentModel&&currentModel!=='auto'?[[currentModel,humanBriefModelFallback(currentModel)]]:[])],currentModel)+
+    '<div class="sources" aria-live="polite" aria-busy="true">'+waiting('Lecture des modèles de résumé')+'</div>'+
+    '<p class="note briefPrivacy"></p></div>'
+  const projectToggle=activeProject?check('projectBriefDisabled','Désactiver le résumé vocal pour « '+activeProject.name+' »',
+    Boolean(activeProject.settings?.spokenBriefDisabled),'Les réponses de ce projet seront toujours lues en texte complet.'):''
   const ollamaBlock=isRemote?'':
-    head('Rédaction locale facultative (Ollama)','Uniquement pour le bouton Résumer et les titres automatiques. Non requis pour écouter une réponse.')+
+    head('Rédaction locale facultative (Ollama)','Pour le bouton Résumer et les titres automatiques sur ce Mac.')+
     '<div class="models">'+choiceField('writer','Modèle de rédaction','Utiliser celui du fil local',prefs.writer,'Lecture des modèles locaux')+'</div>'+
     check('autoTitle','Proposer automatiquement un titre au premier résultat',prefs.autoTitle,'Un titre saisi à la main ne sera pas remplacé.')+
     check('autoSummary','Préparer une réponse courte à chaque résultat',prefs.autoSummary,'La génération utilise le Mac. Aucun son n’est joué automatiquement.')+
@@ -160,13 +223,40 @@ function generation(host){
     '<details class="instructions"><summary>Consignes de rédaction</summary><div class="stack">'+
       area('summaryInstructions','Pour la réponse orale',prefs.summaryInstructions,'maxlength="800" placeholder="Phrases courtes, tutoiement, préserver les réserves…"')+
       area('titleInstructions','Pour les titres',prefs.titleInstructions,'maxlength="800" placeholder="Six mots au maximum…"')+'</div></details>'
+  const voiceInitial=prefs.voice?[[prefs.voice,humanVoiceFallback(prefs.voice)]]:[]
+  const voiceField=select('voice','Voix',[['','Par défaut'],...voiceInitial],prefs.voice)+
+    '<div class="sources" aria-live="polite" aria-busy="true">'+waiting('Lecture des voix disponibles')+'</div>'
   host.innerHTML='<form class="stack">'+
-    '<div class="bar"><h3>Lecture vocale</h3>'+icon('Volume2')+'</div>'+
-    '<div class="voices">'+choiceField('voice','Voix','Par défaut',prefs.voice,'Lecture des voix disponibles')+'</div>'+
+    (isRemote?'':'<div class="bar"><h3>Lecture vocale</h3>'+icon('Volume2')+'</div>')+
+    gauge+
+    modelField+
+    projectToggle+
+    '<div class="voices">'+voiceField+'</div>'+
     '<label class="speed">Vitesse de lecture <input type="range" min="125" max="260" step="5" name="speed" value="'+esc(prefs.speed||175)+'"><output></output></label>'+
     ollamaBlock+
-    footer(isRemote?'Enregistrer la voix':'Appliquer au bureau')+'</form>'
+    footer(isRemote?'Enregistrer':'Appliquer au bureau')+'</form>'
   const form=$('form',host)
+  const updateBriefState=()=>{
+    const level=form.elements.briefLevel.value||'court'
+    const disabled=Boolean(form.elements.projectBriefDisabled?.checked)
+    const model=form.elements.briefModel.value||'auto'
+    const privacy=$('.briefPrivacy',form)
+    const modelWrap=$('.briefModelWrap',form)
+    const active=level!=='complet'&&!disabled
+    modelWrap.classList.toggle('isMuted',!active)
+    if(!active){
+      privacy.textContent=disabled?'Le résumé vocal est désactivé pour ce projet : lecture en texte complet, aucun envoi à un modèle.':
+        'Lecture en texte complet : aucun envoi de texte à un modèle de résumé.'
+    }else if(model.startsWith('ollama:')){
+      privacy.textContent='Le résumé vocal est préparé en local sur ce poste avec Ollama.'
+    }else{
+      privacy.textContent='Pour préparer le résumé vocal, le texte de la réponse est envoyé au fournisseur du modèle choisi.'
+    }
+  }
+  for(const r of all('input[name=briefLevel]',form))r.onchange=updateBriefState
+  form.elements.briefModel.onchange=updateBriefState
+  if(form.elements.projectBriefDisabled)form.elements.projectBriefDisabled.onchange=updateBriefState
+  updateBriefState()
   const speed=()=>{
     const rate=Math.round((Number(form.elements.speed.value)||175)/175*100)/100
     $('output',form).textContent=rate.toFixed(2).replace('.',',')+'×'+(Math.abs(rate-1)<0.02?' · normal':'')
@@ -174,14 +264,23 @@ function generation(host){
   form.elements.speed.oninput=speed
   speed()
   refreshVoices(form.elements.voice)
+  refreshBriefModels(form.elements.briefModel,updateBriefState)
   if(!isRemote)refreshChoices(form.elements.writer,()=>api.models(),'Aucun modèle conversationnel dans Ollama.')
   actForm(form,async v=>{
+    const briefLevel=v.briefLevel||'court'
+    const briefModel=v.briefModel||'auto'
+    const proj=s.p
+    const projectBriefDisabled=proj?Boolean(v.projectBriefDisabled):undefined
     if(isRemote){
-      s.prefs=await api.voicePrefs({voice:v.voice||'',speed:Number(v.speed)})
+      s.prefs=await api.voicePrefs({voice:v.voice||'',speed:Number(v.speed),briefLevel,briefModel,
+        ...(proj?{project:proj.id,projectBriefDisabled}:{})})
       await go('refresh')
-      toast('Voix et vitesse enregistrées sur '+(current?.label||'ce poste')+'.')
+      toast('Réglages de lecture vocale enregistrés sur '+(current?.label||'ce poste')+'.')
     }else{
-      await write({...v,autoTitle:!!v.autoTitle,autoSummary:!!v.autoSummary,brief:!!v.brief,speed:Number(v.speed)})
+      if(proj&&Boolean(proj.settings?.spokenBriefDisabled)!==Boolean(projectBriefDisabled)){
+        await api.editProject({id:proj.id,name:proj.name,settings:{...proj.settings,spokenBriefDisabled:Boolean(projectBriefDisabled)}})
+      }
+      await write({...v,briefLevel,briefModel,autoTitle:!!v.autoTitle,autoSummary:!!v.autoSummary,brief:!!v.brief,speed:Number(v.speed)})
       toast('Réglages de rédaction et de lecture enregistrés.')
     }
   })
@@ -390,7 +489,7 @@ function settings(id=''){
           '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form>'
       }:devices),
       section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),
-    section('responses',remote()?'Lecture vocale':'Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','titres','audio','vitesse'],generation),
+    section('responses',remote()?'Lecture vocale':'Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse'],generation),
     notices(),
     section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation'],execution),

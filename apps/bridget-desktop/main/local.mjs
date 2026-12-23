@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { run } from './system.mjs'
 import { requireThat } from './store.mjs'
 import { spokenFrench } from './spoken-french.mjs'
+import { SpokenBriefService } from './spoken-brief.mjs'
 
 const api='http://127.0.0.1:11434/api/'
 const ttsApi=()=>process.env.BRIDGET_TTS_URL||'http://127.0.0.1:9472'
@@ -148,7 +149,14 @@ async function request(path,body,signal){
 }
 
 export class Local {
-  constructor(workspace){this.workspace=workspace;this.active=new Map();this.voiceLangs=new Map()}
+  constructor(workspace,{cli,env,briefRunner}={}){
+    this.workspace=workspace
+    this.active=new Map()
+    this.voiceLangs=new Map()
+    this.brief=new SpokenBriefService({local:this,cli,env,runner:briefRunner})
+  }
+  briefModels(){return this.brief.listOptions()}
+  prepareBrief(store,id){return this.brief.prepare(store,id)}
   async models(){
     const reply=await request('tags',null,AbortSignal.timeout(6000))
     const {models}=await reply.json()
@@ -307,26 +315,65 @@ export class Local {
     const m=store.must('messages',id)
     requireThat(m.role==='assistant','Sélectionnez une réponse.')
     const prefs=store.pref('prefs')||{}
-    const raw=opts.source==='summary'&&m.summary?m.summary:opts.source==='body'?m.body:(m.summary||m.body)
+    let spokenSource=m.body
+    let mode='full'
+    let briefLevel=''
+    let briefEngine=''
+    let briefModel=''
+    let fallbackReason=''
+    if(opts.source==='summary'&&m.summary){
+      spokenSource=m.summary
+      mode='summary'
+    }else if(opts.source==='body'){
+      spokenSource=m.body
+      mode='full'
+    }else{
+      const resolved=await this.brief.resolve(store,id)
+      spokenSource=resolved.text
+      mode=resolved.mode
+      briefLevel=resolved.level||''
+      briefEngine=resolved.engine||''
+      briefModel=resolved.model||''
+      fallbackReason=resolved.fallbackReason||''
+    }
+    let agentVoice=''
+    if(m.thread&&typeof store.getThread==='function'&&typeof store.must==='function'){
+      try{
+        const thread=store.getThread(m.thread)
+        const owner=thread?.agent?store.must('agents',thread.agent):null
+        if(typeof owner?.voice==='string')agentVoice=owner.voice.trim()
+      }catch{ /* Mock minimal sans table threads/agents. */ }
+    }
     const requested=typeof opts.voice==='string'&&opts.voice.trim()?opts.voice.trim():
-      typeof prefs.voice==='string'?prefs.voice.trim():''
+      agentVoice||(typeof prefs.voice==='string'?prefs.voice.trim():'')
     const knownLang=this.voiceLangs.get(requested)
     const lang=(typeof opts.lang==='string'&&/^en\b/i.test(opts.lang))||knownLang==='en'||ENGLISH_VOICES.has(requested.toLowerCase())?'en':'fr'
-    const segments=speechSegments(raw,lang)
+    const segments=speechSegments(spokenSource,lang)
     const index=opts.segment==null?0:Number(opts.segment)
     requireThat(Number.isInteger(index)&&index>=0&&index<segments.length,'Passage audio introuvable.')
     const chunk=segments[index]
     const wantKyutai=!requested||requested.startsWith('kyutai:')
+    const meta={
+      text:m.body,
+      segment:index,
+      total:segments.length,
+      mode,
+      briefLevel,
+      briefEngine,
+      briefModel,
+      fallbackReason,
+      actualSource:mode==='brief'?'brief':mode==='summary'?'summary':'body'
+    }
     if(wantKyutai){
       try{
         const out=await this.speakWithKyutai(chunk,requested||'kyutai:estelle')
-        return {...out,text:raw,segment:index,total:segments.length}
+        return {...out,...meta}
       }catch(error){
         if(error?.fatal)throw error
         if(process.platform!=='darwin')throw Error('Le service vocal Kyutai ne répond pas sur ce poste. Le texte reste disponible.',{cause:error})
       }
     }
     const out=await this.speakWithMac(chunk,wantKyutai?'':requested,prefs.speed)
-    return {...out,text:raw,segment:index,total:segments.length}
+    return {...out,...meta}
   }
 }

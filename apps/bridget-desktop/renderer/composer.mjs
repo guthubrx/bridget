@@ -1,13 +1,37 @@
 import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
-  area,actForm,submit,dialog,closeDialog,note,check,fail,clamp } from './ui.mjs'
+  area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
 import { browser,remote,stations } from './client.mjs'
 import { fit } from './layout.mjs'
 import { displayMachine } from './subscriptions.mjs'
 import { engineName,effortName,provider,modelLabel,prepareQuota } from './picker.mjs'
-import { hydrateImageThumbs,openImageLightbox } from './conversation.mjs'
+import { hydrateImageThumbs,openImageLightbox,stopVoice } from './conversation.mjs'
 import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
 
 let editor=null
+let cachedVoices=null
+function shortVoiceName(id){
+  if(!id)return ''
+  const hit=cachedVoices?.find(v=>v.id===id)
+  if(hit?.label)return hit.label.split(' (')[0].trim()
+  const clean=String(id).replace(/^kyutai:(?:custom:)?/,'').trim()
+  return clean?clean.charAt(0).toUpperCase()+clean.slice(1):''
+}
+function voiceControlsMarkup(){
+  const owner=agent(s.f?.agent)
+  if(!owner)return ''
+  const autoOn=Boolean(owner.auto_speak)
+  const autoTip=autoOn?'Lecture automatique activée : les résumés des nouvelles réponses de cette discussion seront lus à leur arrivée. Cliquer pour désactiver.':
+    'Activer la lecture automatique des résumés des nouvelles réponses de cette discussion.'
+  const voiceId=owner.voice||''
+  const voiceShort=shortVoiceName(voiceId)
+  const globalShort=shortVoiceName(s.prefs?.voice)||'Estelle'
+  const voiceTip=voiceId?'Voix de « '+owner.name+' » : '+voiceShort+'. Cliquer pour choisir une autre voix pour cette discussion.':
+    'Voix de « '+owner.name+' » : par défaut ('+globalShort+'). Cliquer pour attribuer une voix propre à cet agent.'
+  return '<button class="bt voiceToggle'+(autoOn?' isActive':'')+'" type="button" data-act="toggleAutoSpeak" aria-pressed="'+autoOn+'" aria-label="'+esc(autoOn?'Désactiver la lecture automatique':'Activer la lecture automatique')+'" data-tip="'+esc(autoTip)+'">'+
+    icon(autoOn?'Volume2':'VolumeX',15)+'<span class="voiceLbl">Auto</span></button>'+
+    '<button class="bt voicePick'+(voiceId?' hasVoice':'')+'" type="button" aria-haspopup="true" data-act="voiceMenu" data-popup="true" aria-label="Choisir la voix pour cette discussion" data-tip="'+esc(voiceTip)+'">'+
+    icon('AudioLines',15)+'<span class="voiceName">'+esc(voiceShort||'Voix')+'</span>'+icon('ChevronDown',13)+'</button>'
+}
 export function clearEditor(){
   editor?.rich?.destroy()
   editor?.resize?.disconnect()
@@ -52,7 +76,11 @@ function updateButtons(){
   const disabled=locked()||s.sending||edConflict()||target()?.kind!=='local'&&!enabled('bridget')||(!$('#msg').value.trim()&&!editor.files.length)
   $('#send').disabled=disabled
   $('#msg').readOnly=locked()||!!s.sending||edConflict()
-  for(const el of document.querySelectorAll('.foot [data-act]:not(#send)'))el.disabled=!!s.sending||locked()&&!['transfer','follow'].includes(el.dataset.act)
+  for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
+    const act=el.dataset.act
+    if(act==='toggleAutoSpeak'||act==='voiceMenu')el.disabled=!!s.offline||!!s.sending
+    else el.disabled=!!s.sending||locked()&&!['transfer','follow'].includes(act)
+  }
   $('.composer').classList.toggle('writing',Boolean($('#msg').value||editor.files.length))
   const a=agent(f.agent)
   a.hasDraft=$('#msg').value.length>0||editor.files.length>0
@@ -65,6 +93,11 @@ export function controls(){
   if(editor.route!==markup||!box.firstElementChild){
     box.innerHTML=markup
     editor.route=markup
+  }
+  const vbar=$('.voiceBar'),vmark=voiceControlsMarkup()
+  if(vbar&&(editor.voiceBar!==vmark||!vbar.firstElementChild)){
+    vbar.innerHTML=vmark
+    editor.voiceBar=vmark
   }
   prepareQuota()
   const delegate=$('#delegate')
@@ -121,7 +154,7 @@ export function mountComposer(){
     '<textarea id="msg" rows="2" placeholder="Écrire un message… ($ compétence, @ fichier, coller une image)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre message reste dans le brouillon de ce fil jusqu’à l’envoi. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
     '<div class="line footbar">'+button('attach','Paperclip','','Joindre une copie locale d’un fichier. Les messages Bridget acceptent du texte. Les images nécessitent un modèle local compatible.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
-    '<span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
+    '<span class="voiceBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
     button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
   const field=$('#msg')
   field.value=f.draft.text
@@ -315,10 +348,71 @@ async function delegate(){
   })
 }
 
+async function toggleAutoSpeak(){
+  const owner=agent(s.f?.agent)
+  if(!owner||s.offline)return
+  const next=!owner.auto_speak
+  const saved=await api.agentVoice({id:owner.id,autoSpeak:next})
+  owner.auto_speak=saved?.auto_speak??(next?1:0)
+  controls()
+  toast(next?'Lecture automatique des résumés activée pour cette discussion.':'Lecture automatique désactivée pour cette discussion.')
+}
+function placeAbove(menu,anchor){
+  const r=anchor.getBoundingClientRect()
+  const h=menu.offsetHeight
+  const top=r.top-h-6>=8?r.top-h-6:clamp(r.bottom+6,8,Math.max(8,innerHeight-h-8))
+  menu.style.left=clamp(r.left,8,Math.max(8,innerWidth-menu.offsetWidth-8))+'px'
+  menu.style.top=top+'px'
+}
+async function openVoiceMenu(_id,el){
+  const owner=agent(s.f?.agent)
+  if(!owner||!el)return
+  if($('#popup')?.trigger===el){dismiss();return}
+  const menu=popup(el,'<div class="voiceMenuHead">Voix de « '+esc(owner.name)+' »</div>'+waiting('Lecture des voix disponibles'),'voiceMenu')
+  menu.reposition=()=>placeAbove(menu,el)
+  placeAbove(menu,el)
+  try{
+    const raw=await api.voices()
+    if(!menu.isConnected)return
+    const list=Array.isArray(raw)?raw.map(v=>typeof v==='string'?{id:v,label:v}:v):
+      Array.isArray(raw?.voices)?raw.voices:[]
+    cachedVoices=list
+    const currentVoice=owner.voice||''
+    const globalLabel=shortVoiceName(s.prefs?.voice)||(raw?.engine==='kyutai'?'Estelle':'système')
+    const item=(id,label,selected)=>'<button type="button" class="bt fill voiceOpt'+(selected?' isSelected':'')+'" data-voice-pick="'+esc(id)+'">'+
+      '<span class="voiceCheck">'+(selected?icon('Check',14):'')+'</span><span class="voiceOptLbl">'+esc(label)+'</span></button>'
+    const rows=[item('','Par défaut ('+globalLabel+')',!currentVoice)]
+    if(currentVoice&&!list.some(v=>v.id===currentVoice))rows.push(item(currentVoice,shortVoiceName(currentVoice)+' · indisponible',true))
+    for(const v of list)rows.push(item(v.id,v.label||v.id,v.id===currentVoice))
+    menu.innerHTML='<div class="voiceMenuHead">Voix de « '+esc(owner.name)+' »</div>'+
+      '<div class="voiceMenuList">'+rows.join('')+'</div>'+
+      '<div class="voiceMenuFoot">'+button('settings','SlidersHorizontal','Réglages de lecture vocale…','Régler la jauge du résumé, le modèle et la vitesse de lecture.','fill','responses')+'</div>'
+    placeAbove(menu,el)
+    for(const btn of menu.querySelectorAll('[data-voice-pick]')){
+      btn.onclick=async()=>{
+        const chosen=btn.dataset.voicePick||''
+        dismiss()
+        try{
+          const saved=await api.agentVoice({id:owner.id,voice:chosen})
+          owner.voice=saved?.voice??chosen
+          stopVoice()
+          controls()
+          toast(chosen?'Voix de '+owner.name+' : '+(shortVoiceName(chosen)||chosen)+'.':'Voix par défaut rétablie pour '+owner.name+'.')
+        }catch(e){fail(e)}
+      }
+    }
+  }catch(error){
+    if(menu.isConnected){
+      menu.innerHTML='<div class="voiceMenuHead">Voix de « '+esc(owner.name)+' »</div>'+errorHtml(error)
+      placeAbove(menu,el)
+    }
+  }
+}
+
 export function startComposer(){
   window.addEventListener('resize',size)
   register({
-    save,send,delegate,resolveDraft,
+    save,send,delegate,resolveDraft,toggleAutoSpeak,voiceMenu:openVoiceMenu,
     async attach(){
       if(!editor)throw Error('Ouvrez une conversation pour joindre une pièce.')
       const ed=editor,files=await api.openFiles({id:s.p.id})

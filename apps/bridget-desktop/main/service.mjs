@@ -6,6 +6,7 @@ import { Bridge, enabled } from './bridge.mjs'
 import { Archive } from './archive.mjs'
 import { Workspace,humanTerminal } from './workspace.mjs'
 import { Local } from './local.mjs'
+import { normalizeBriefLevel, normalizeBriefModel } from './spoken-brief.mjs'
 import { Actions, recentContext } from './actions.mjs'
 import { Links,suggest } from './links.mjs'
 
@@ -31,12 +32,14 @@ function runtimeFields(data={}){
 }
 function safeSettings(value={}) {
   const o={}
-  for(const k of ['bridget','kairn','iris','readOnly','autoSummary','autoTitle','brief','hints','notify','externalLinks','desktopNotifications']){
+  for(const k of ['bridget','kairn','iris','readOnly','autoSummary','autoTitle','brief','hints','notify','externalLinks','desktopNotifications','spokenBriefDisabled']){
     if(typeof value[k]==='boolean')o[k]=value[k]
   }
   for(const k of ['writer','voice','summaryInstructions','titleInstructions','kairnProject','kairnUrl','consoleUrl']){
     if(typeof value[k]==='string')o[k]=value[k].trim().slice(0,800)
   }
+  if(typeof value.briefLevel==='string')o.briefLevel=normalizeBriefLevel(value.briefLevel)
+  if(typeof value.briefModel==='string')o.briefModel=normalizeBriefModel(value.briefModel)
   if(value.speed)o.speed=Math.min(260,Math.max(100,Number(value.speed)||175))
   if(value.runtime)o.runtime=runtimeFields(value.runtime)
   if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
@@ -71,7 +74,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   const s=new Store(join(dir,'desktop.db'))
   const workspace=new Workspace(s,join(dir,'pieces'))
   const archive=new Archive({store:s,workspace,binary})
-  const local=new Local(workspace)
+  const local=new Local(workspace,{cli,env})
   const links=new Links(s)
   let stopping=false,prompt=null,preparing=null,draining=null
   const safeEmit=msg=>{if(!stopping) emit(msg)}
@@ -296,11 +299,20 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     models:()=>local.models(),
     voices:()=>local.voices(),
-    voicePrefs:({voice,speed}={})=>{
+    briefModels:()=>local.briefModels(),
+    prepareBrief:({id})=>local.prepareBrief(s,id),
+    agentVoice:({id,voice,autoSpeak}={})=>s.agentVoice(id,{voice,autoSpeak}),
+    voicePrefs:({voice,speed,briefLevel,briefModel,project:projectId,projectBriefDisabled}={})=>{
       const current=s.pref('prefs')||{}
       const patch={}
       if(typeof voice==='string')patch.voice=voice.trim().slice(0,120)
       if(speed!=null)patch.speed=Math.min(260,Math.max(125,Number(speed)||175))
+      if(typeof briefLevel==='string')patch.briefLevel=normalizeBriefLevel(briefLevel)
+      if(typeof briefModel==='string')patch.briefModel=normalizeBriefModel(briefModel)
+      if(projectId&&typeof projectBriefDisabled==='boolean'){
+        const p=project(projectId)
+        s.editProject(p.id,{settings:{...p.settings,spokenBriefDisabled:projectBriefDisabled}})
+      }
       return s.setPref('prefs',{...current,...patch})
     },
     transform:({id,kind})=>local.transform(s,id,kind),

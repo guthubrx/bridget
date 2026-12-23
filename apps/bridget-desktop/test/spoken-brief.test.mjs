@@ -1,0 +1,352 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { Store } from '../main/store.mjs'
+import { Local } from '../main/local.mjs'
+import { SpokenBriefService, spokenWordCount } from '../main/spoken-brief.mjs'
+import { allowedRemote } from '../main/network.mjs'
+
+function makeLongText(wordCount){
+  const words=['Livraison','terminée','sur','les','six','machines','actives','avec','contrôle','complet','et','zéro','défaut','visible']
+  const out=[]
+  for(let i=0;i<wordCount;i++)out.push(words[i%words.length])
+  return out.join(' ')+'.'
+}
+
+function createFakeBriefBin(dir,logFile,modeFile){
+  writeFileSync(logFile,'')
+  const script=join(dir,'bridget-mock')
+  writeFileSync(script,`#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const mode = fs.existsSync(${JSON.stringify(modeFile)}) ? fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim() : 'ok';
+let stdin = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => { stdin += chunk; });
+process.stdin.on('end', () => {
+  fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, stdinLen: stdin.length, stdinHead: stdin.slice(0, 60) }) + '\\n');
+  if (mode === 'unknown') {
+    process.stderr.write('sous-commande inconnue: brief\\n');
+    process.exit(2);
+  }
+  if (args[0] === 'brief' && args[1] === '--list') {
+    process.stdout.write(JSON.stringify({
+      version: 1,
+      options: [
+        { id: 'auto', label: 'Automatique' },
+        { id: 'claude-pro/claude-haiku-4-5', label: 'Haiku', engine: 'claude', account: 'compte-f@example.com', remaining_percent: 57, available: true },
+        { id: 'codex-mac/gpt-6-luna', label: 'GPT-6 Luna', engine: 'codex', account: 'compte-b@example.com', remaining_percent: 82, available: true },
+        { id: 'agy-1/gemini-3-flash', label: 'Gemini Flash', engine: 'antigravity', account: 'compte-g@example.com', remaining_percent: 0, available: false }
+      ]
+    }));
+    return;
+  }
+  if (args[0] === 'brief') {
+    const level = args[args.indexOf('--level') + 1] || 'court';
+    const model = args[args.indexOf('--model') + 1] || 'auto';
+    if (mode === 'unavailable') {
+      process.stdout.write(JSON.stringify({ version: 1, status: 'unavailable', reason: 'Aucun abonnement disponible pour ce modèle.' }));
+      process.exit(1);
+    }
+    if (mode === 'slow') {
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({
+          version: 1,
+          status: 'ok',
+          text: 'Résumé ' + level + ' par ' + model + ' à 15 h 57 sur 19 postes avec Gemini.',
+          engine: 'codex',
+          model: model === 'auto' ? 'gpt-6-luna' : model,
+          duration_ms: 120
+        }));
+      }, 120);
+      return;
+    }
+    process.stdout.write(JSON.stringify({
+      version: 1,
+      status: 'ok',
+      text: 'Résumé ' + level + ' par ' + model + ' à 15 h 57 sur 19 postes avec Gemini.',
+      engine: 'codex',
+      model: model === 'auto' ? 'gpt-6-luna' : model,
+      duration_ms: 5600
+    }));
+    return;
+  }
+  process.exit(1);
+});
+`)
+  chmodSync(script,0o755)
+  return script
+}
+
+async function startFakeTts(t){
+  const fakeWav=Buffer.concat([Buffer.from('RIFF'),Buffer.alloc(4),Buffer.from('WAVEfmt '),Buffer.alloc(48)])
+  const calls=[]
+  const server=createServer((req,res)=>{
+    if(req.url==='/voices'){
+      res.writeHead(200,{'Content-Type':'application/json'})
+      res.end(JSON.stringify({
+        ok:true,engine:'kyutai-pocket-tts',defaultVoice:'kyutai:estelle',cloning:true,pendingCustomVoices:[],
+        voices:[
+          {id:'kyutai:custom:sophie',label:'Sophie (voix personnelle)',lang:'fr',kind:'custom'},
+          {id:'kyutai:alba',label:'Alba (Kyutai, EN)',lang:'en',kind:'builtin'}
+        ]
+      }))
+      return
+    }
+    if(req.url==='/synthesize'){
+      let body=''
+      req.on('data',c=>{body+=c})
+      req.on('end',()=>{
+        const parsed=JSON.parse(body)
+        calls.push(parsed)
+        res.writeHead(200,{'Content-Type':'audio/wav','X-TTS-Voice':parsed.voice,'X-TTS-Duration-Ms':'1200'})
+        res.end(fakeWav)
+      })
+      return
+    }
+    res.writeHead(404);res.end()
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>server.close())
+  const prevUrl=process.env.BRIDGET_TTS_URL
+  process.env.BRIDGET_TTS_URL='http://127.0.0.1:'+server.address().port
+  t.after(()=>{if(prevUrl===undefined)delete process.env.BRIDGET_TTS_URL;else process.env.BRIDGET_TTS_URL=prevUrl})
+  return calls
+}
+
+function addAssistantMessage(store,f,a,body){
+  const key=randomUUID()
+  const version=store.getThread(f.id).version
+  store.begin({thread:f.id,key,text:'Question',kind:'local',payload:{target:a.id,question:'Question'},version})
+  store.claim(key)
+  return store.progress(key,'finished',{body}).result
+}
+
+function seedAssistantMessage(store,body,{projectSettings}={}){
+  const p=store.project('/tmp/projet-brief')
+  if(projectSettings)store.editProject(p.id,{settings:{...p.settings,...projectSettings}})
+  const a=store.agent(p.id,{name:'Assistant',kind:'local'})
+  const f=store.newThread(a.id)
+  const id=addAssistantMessage(store,f,a,body)
+  return {p,a,f,id}
+}
+
+test('contrat CLI bridget brief --list inclut tous les abonnements et Ollama facultatif',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-brief-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const logFile=join(dir,'calls.jsonl')
+  const modeFile=join(dir,'mode.txt')
+  const bin=createFakeBriefBin(dir,logFile,modeFile)
+  const brief=new SpokenBriefService({cli:bin,local:{models:async()=>['qwen3:8b']}})
+  const listed=await brief.listOptions()
+  assert.equal(listed.engineReady,true)
+  assert.equal(listed.defaultLevel,'court')
+  assert.equal(listed.defaultModel,'auto')
+  assert.ok(listed.options.some(o=>o.id==='auto'&&o.displayLabel==='Automatique'))
+  assert.ok(listed.options.some(o=>o.id==='claude-pro/claude-haiku-4-5'&&o.displayLabel.includes('Claude')&&o.displayLabel.includes('57 %')))
+  assert.ok(listed.options.some(o=>o.id==='codex-mac/gpt-6-luna'&&o.displayLabel.includes('Codex')&&o.displayLabel.includes('82 %')))
+  assert.ok(listed.options.some(o=>o.id==='agy-1/gemini-3-flash'&&o.available===false&&o.displayLabel.includes('indisponible')))
+  assert.ok(listed.options.some(o=>o.id==='ollama:qwen3:8b'&&o.source==='ollama'))
+})
+
+test('résumé vocal : court par défaut, réponse courte sans appel, cache, invalidation, Tout lire et spokenFrench',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-brief-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const logFile=join(dir,'calls.jsonl')
+  const modeFile=join(dir,'mode.txt')
+  const bin=createFakeBriefBin(dir,logFile,modeFile)
+  const ttsCalls=await startFakeTts(t)
+
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const local=new Local(null,{cli:bin})
+  const longBody=makeLongText(140)
+  const shortBody='C’est en service sur les six machines.'
+  assert.ok(spokenWordCount(longBody)>80)
+  assert.ok(spokenWordCount(shortBody)<=30)
+
+  const {p,a,f,id:longId}=seedAssistantMessage(store,longBody)
+  const shortId=addAssistantMessage(store,f,a,shortBody)
+  store.setPref('prefs',{voice:'kyutai:custom:sophie'})
+
+  // 1. Réponse déjà plus courte que le cran (court = 80 mots) : lue telle quelle, zéro appel CLI.
+  const shortRes=await local.speak(store,shortId,{segment:0})
+  assert.equal(shortRes.mode,'short')
+  assert.equal(shortRes.actualSource,'body')
+  assert.equal(readFileSync(logFile,'utf8').trim(),'')
+
+  // 2. Réponse longue : résumé préparé avec court + auto, texte envoyé par stdin uniquement, spokenFrench appliqué.
+  const first=await local.speak(store,longId,{segment:0})
+  assert.equal(first.mode,'brief')
+  assert.equal(first.briefLevel,'court')
+  assert.equal(first.briefEngine,'codex')
+  assert.equal(first.briefModel,'gpt-6-luna')
+  assert.equal(first.actualSource,'brief')
+  assert.equal(first.text,longBody) // Texte affiché intact.
+  assert.ok(ttsCalls.at(-1).text.includes('quinze heures cinquante-sept'))
+  assert.ok(ttsCalls.at(-1).text.includes('dix-neuf'))
+  assert.ok(ttsCalls.at(-1).text.includes('Gémini'))
+  const logs1=readFileSync(logFile,'utf8').trim().split('\n').map(l=>JSON.parse(l))
+  assert.equal(logs1.length,1)
+  assert.deepEqual(logs1[0].args,['brief','--level','court','--model','auto'])
+  assert.equal(logs1[0].stdinLen,longBody.length)
+
+  // 3. Deuxième lecture même cran + même modèle : cache SQLite, zéro appel CLI supplémentaire.
+  const cached=await local.speak(store,longId,{segment:0})
+  assert.equal(cached.mode,'brief')
+  assert.equal(readFileSync(logFile,'utf8').trim().split('\n').length,1)
+
+  // 4. Voix anglaise : spokenFrench non appliqué sur le résumé.
+  await local.speak(store,longId,{segment:0,voice:'kyutai:alba'})
+  assert.ok(ttsCalls.at(-1).text.includes('15 h 57'))
+  assert.ok(ttsCalls.at(-1).text.includes('Gemini'))
+
+  // 5. Changement de cran (essentiel) : régénère un nouveau résumé.
+  store.setPref('prefs',{voice:'kyutai:custom:sophie',briefLevel:'essentiel',briefModel:'auto'})
+  const ess=await local.speak(store,longId,{segment:0})
+  assert.equal(ess.mode,'brief')
+  assert.equal(ess.briefLevel,'essentiel')
+  assert.equal(readFileSync(logFile,'utf8').trim().split('\n').length,2)
+
+  // 6. Changement de modèle : régénère aussi.
+  store.setPref('prefs',{voice:'kyutai:custom:sophie',briefLevel:'essentiel',briefModel:'claude-pro/claude-haiku-4-5'})
+  await local.speak(store,longId,{segment:0})
+  const logs3=readFileSync(logFile,'utf8').trim().split('\n').map(l=>JSON.parse(l))
+  assert.equal(logs3.length,3)
+  assert.deepEqual(logs3[2].args,['brief','--level','essentiel','--model','claude-pro/claude-haiku-4-5'])
+
+  // 7. Bouton « Tout lire » (source: 'body') : lit le texte complet sans appel CLI.
+  const full=await local.speak(store,longId,{segment:0,source:'body'})
+  assert.equal(full.mode,'full')
+  assert.equal(full.actualSource,'body')
+  assert.equal(readFileSync(logFile,'utf8').trim().split('\n').length,3)
+
+  // 8. Désactivation par projet : lit le texte complet sans appel CLI.
+  store.editProject(p.id,{settings:{...p.settings,spokenBriefDisabled:true}})
+  const disabled=await local.speak(store,longId,{segment:0})
+  assert.equal(disabled.mode,'full')
+  assert.equal(disabled.briefLevel,'complet')
+  assert.equal(readFileSync(logFile,'utf8').trim().split('\n').length,3)
+})
+
+test('préparation anticipée dédupliquée et repli propre sur échec ou commande absente',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-brief-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const logFile=join(dir,'calls.jsonl')
+  const modeFile=join(dir,'mode.txt')
+  const bin=createFakeBriefBin(dir,logFile,modeFile)
+  await startFakeTts(t)
+
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const local=new Local(null,{cli:bin})
+  const {a,f,id}=seedAssistantMessage(store,makeLongText(130))
+
+  // Déduplication entre prepareBrief et speak simultanés.
+  writeFileSync(modeFile,'slow')
+  const [prep,spoken]=await Promise.all([local.prepareBrief(store,id),local.speak(store,id,{segment:0})])
+  assert.equal(prep.status,'ready')
+  assert.equal(spoken.mode,'brief')
+  assert.equal(readFileSync(logFile,'utf8').trim().split('\n').length,1)
+
+  // Repli sur status: unavailable -> lit le texte complet et expose la raison.
+  const id2=addAssistantMessage(store,f,a,makeLongText(130))
+  writeFileSync(modeFile,'unavailable')
+  const fb=await local.speak(store,id2,{segment:0})
+  assert.equal(fb.mode,'fallback')
+  assert.equal(fb.actualSource,'body')
+  assert.equal(fb.fallbackReason,'Aucun abonnement disponible pour ce modèle.')
+  assert.ok(fb.total>=2)
+  // Segment suivant avec actualSource='body' ne relance pas le CLI en échec.
+  const countBefore=readFileSync(logFile,'utf8').trim().split('\n').length
+  await local.speak(store,id2,{segment:1,source:fb.actualSource})
+  assert.equal(readFileSync(logFile,'utf8').trim().split('\n').length,countBefore)
+
+  // Commande bridget brief pas encore installée : message lisible en --list et repli en lecture.
+  writeFileSync(modeFile,'unknown')
+  const listUnknown=await local.briefModels()
+  assert.equal(listUnknown.engineReady,false)
+  assert.match(listUnknown.reason,/pas encore installée/i)
+  const id3=addAssistantMessage(store,f,a,makeLongText(130))
+  const fbUnknown=await local.speak(store,id3,{segment:0})
+  assert.equal(fbUnknown.mode,'fallback')
+  assert.match(fbUnknown.fallbackReason,/pas encore installée/i)
+})
+
+test('délai dépassé (25 s) et service voicePrefs Mac/Web',async t=>{
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const {p,id}=seedAssistantMessage(store,makeLongText(130))
+  const brief=new SpokenBriefService({
+    cli:'/fake/bridget',
+    runner:async()=>({ok:false,data:null,timedOut:true,stderr:''})
+  })
+  const res=await brief.resolve(store,id)
+  assert.equal(res.mode,'fallback')
+  assert.match(res.fallbackReason,/25 s/)
+  // Vérifier que les réglages par projet et globaux se combinent correctement.
+  assert.equal(brief.effectiveConfig(store,store.must('messages',id)).level,'court')
+  store.setPref('prefs',{briefLevel:'detaille',briefModel:'claude-pro/claude-haiku-4-5'})
+  assert.deepEqual(brief.effectiveConfig(store,store.must('messages',id)),{
+    level:'detaille',
+    modelPref:'claude-pro/claude-haiku-4-5',
+    projectDisabled:false
+  })
+  store.editProject(p.id,{settings:{...p.settings,spokenBriefDisabled:true}})
+  assert.deepEqual(brief.effectiveConfig(store,store.must('messages',id)),{
+    level:'complet',
+    modelPref:'claude-pro/claude-haiku-4-5',
+    projectDisabled:true
+  })
+})
+
+test('voix dédiée et lecture automatique par agent (Mac et Web)',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-brief-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const logFile=join(dir,'calls.jsonl')
+  const modeFile=join(dir,'mode.txt')
+  const bin=createFakeBriefBin(dir,logFile,modeFile)
+  const ttsCalls=await startFakeTts(t)
+
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const local=new Local(null,{cli:bin})
+  const p=store.project('/tmp/projet-voix')
+  const a1=store.agent(p.id,{name:'Agent Sophie',kind:'local'})
+  const a2=store.agent(p.id,{name:'Agent Yves',kind:'local'})
+  const a3=store.agent(p.id,{name:'Agent Défaut',kind:'local'})
+  store.setPref('prefs',{voice:'kyutai:estelle',briefLevel:'complet'})
+
+  store.agentVoice(a1.id,{voice:'kyutai:custom:sophie',autoSpeak:true})
+  store.agentVoice(a2.id,{voice:'kyutai:custom:yves',autoSpeak:false})
+  const tree=store.tree()
+  assert.equal(tree.agents.find(x=>x.id===a1.id).voice,'kyutai:custom:sophie')
+  assert.equal(tree.agents.find(x=>x.id===a1.id).auto_speak,1)
+  assert.equal(tree.agents.find(x=>x.id===a2.id).voice,'kyutai:custom:yves')
+  assert.equal(tree.agents.find(x=>x.id===a2.id).auto_speak,0)
+
+  const f1=store.newThread(a1.id),m1=addAssistantMessage(store,f1,a1,'Bonjour depuis le premier agent.')
+  const f2=store.newThread(a2.id),m2=addAssistantMessage(store,f2,a2,'Bonjour depuis le second agent.')
+  const f3=store.newThread(a3.id),m3=addAssistantMessage(store,f3,a3,'Bonjour depuis le troisième agent.')
+
+  await local.speak(store,m1,{segment:0})
+  assert.equal(ttsCalls.at(-1).voice,'kyutai:custom:sophie')
+  await local.speak(store,m2,{segment:0})
+  assert.equal(ttsCalls.at(-1).voice,'kyutai:custom:yves')
+  await local.speak(store,m3,{segment:0})
+  assert.equal(ttsCalls.at(-1).voice,'kyutai:estelle')
+})
+
+test('commandes distantes autorisées pour Web sans exposer settings',()=>{
+  assert.equal(allowedRemote('briefModels',{}),true)
+  assert.equal(allowedRemote('prepareBrief',{id:1}),true)
+  assert.equal(allowedRemote('voicePrefs',{briefLevel:'detaille',briefModel:'auto'}),true)
+  assert.equal(allowedRemote('agentVoice',{id:'a',voice:'kyutai:custom:yves',autoSpeak:true}),true)
+  assert.equal(allowedRemote('settings',{}),false)
+})

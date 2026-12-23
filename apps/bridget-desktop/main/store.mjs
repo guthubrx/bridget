@@ -75,6 +75,18 @@ export class Store {
       CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, name TEXT NOT NULL,
         mime TEXT NOT NULL, size INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, thread TEXT REFERENCES threads, body TEXT NOT NULL, time INTEGER NOT NULL, seen INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS spoken_briefs(
+        message INTEGER NOT NULL REFERENCES messages ON DELETE CASCADE,
+        level TEXT NOT NULL,
+        model_pref TEXT NOT NULL,
+        body_hash TEXT NOT NULL,
+        text TEXT NOT NULL,
+        engine TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL,
+        PRIMARY KEY(message, level, model_pref, body_hash)
+      );
       UPDATE jobs SET phase='failed',ended=unixepoch()*1000,details='{"error":"Réponse interrompue sur ce poste. Votre question reste dans le fil."}' WHERE kind='local' AND phase IN ('working','emitted');
       UPDATE jobs SET phase='unknown' WHERE phase='emitted';
       UPDATE jobs SET phase='refused', details='{"error":"Fermeture avant transmission. Le texte est récupérable."}' WHERE phase='prepared';
@@ -115,6 +127,10 @@ export class Store {
       this.db.exec('ALTER TABLE agents ADD COLUMN root_order INTEGER DEFAULT NULL')
     if(!hasCol('agents','t3_pin'))
       this.db.exec('ALTER TABLE agents ADD COLUMN t3_pin INTEGER DEFAULT NULL')
+    if(!hasCol('agents','voice'))
+      this.db.exec("ALTER TABLE agents ADD COLUMN voice TEXT NOT NULL DEFAULT ''")
+    if(!hasCol('agents','auto_speak'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN auto_speak INTEGER NOT NULL DEFAULT 0')
 
     // Rattachement 1:1 par défaut pour tout répertoire sans projet métier
     const orphanProjects=this.all('SELECT * FROM projects WHERE business_project IS NULL ORDER BY rowid')
@@ -194,6 +210,14 @@ export class Store {
   setPref(key,settings) {
     this.run('INSERT OR REPLACE INTO prefs(key,settings) VALUES (?,?)',key,json(settings))
     return settings
+  }
+  getSpokenBrief(message,level,modelPref,bodyHash){
+    return this.one('SELECT text,engine,model,duration_ms,created FROM spoken_briefs WHERE message=? AND level=? AND model_pref=? AND body_hash=?',
+      message,level,modelPref,bodyHash)||null
+  }
+  saveSpokenBrief({message,level,modelPref,bodyHash,text,engine='',model='',durationMs=0}){
+    this.run(`INSERT OR REPLACE INTO spoken_briefs(message,level,model_pref,body_hash,text,engine,model,duration_ms,created)
+      VALUES(?,?,?,?,?,?,?,?,?)`,message,level,modelPref,bodyHash,text,engine,model,durationMs,Date.now())
   }
   project(root,common=root,name=basename(root)||root){
     const previous=this.one('SELECT * FROM projects WHERE root=?',root)
@@ -553,6 +577,13 @@ export class Store {
       }
     }
     return this.must('agents',old.id)
+  }
+  agentVoice(id,patch={}){
+    const prev=this.must('agents',id)
+    const nextVoice=typeof patch.voice==='string'?patch.voice.trim().slice(0,120):(prev.voice||'')
+    const nextAuto=typeof patch.autoSpeak==='boolean'?bit(patch.autoSpeak):bit(prev.auto_speak)
+    this.run('UPDATE agents SET voice=?,auto_speak=? WHERE id=?',nextVoice,nextAuto,id)
+    return this.must('agents',id)
   }
   tree() {
     return {

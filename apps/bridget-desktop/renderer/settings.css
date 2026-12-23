@@ -30,6 +30,23 @@
 .preferences .formEnd{padding-top:6px}
 .preferences .speed{display:flex;align-items:center;font-size:12px;gap:18px}
 .speed input{flex:1}
+.briefField{border:0;margin:0;padding:0;display:grid;gap:8px;min-width:0}
+.briefField legend{font-weight:550;font-size:13px;padding:0}
+.briefGauge{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;padding:4px;background:var(--surface);border:var(--line);border-radius:11px}
+.briefStop{position:relative;cursor:pointer;margin:0}
+.briefStop input{position:absolute;opacity:0;inset:0;margin:0;cursor:pointer}
+.briefStop span{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:7px 6px;border-radius:8px;border:1px solid transparent;text-align:center;min-height:46px;transition:background .12s,border-color .12s}
+.briefStop strong{font-size:12.5px;font-weight:560;line-height:1.2}
+.briefStop small{font-size:11px;color:var(--muted);line-height:1.2}
+.briefStop input:checked+span{background:var(--panel);border-color:var(--accent-border,var(--accent));box-shadow:0 1px 4px #00000010}
+.briefStop input:checked+span strong{color:var(--accent)}
+.briefStop input:focus-visible+span{outline:2px solid var(--accent);outline-offset:1px}
+.briefModelWrap{display:grid;gap:6px}
+.briefModelWrap.isMuted select{opacity:.65}
+.briefPrivacy{margin:0;font-size:12px}
+@media (max-width:560px){
+  .briefGauge{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 .instructions summary{font-weight:540;cursor:pointer}
 .instructions .stack{margin-top:12px}
 #desktop .nk-stack{margin-top:18px}
