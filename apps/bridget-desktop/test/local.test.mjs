@@ -24,6 +24,8 @@ test('speechText nettoie le code, les liens bruts et les chemins longs',()=>{
   assert.ok(cleaned.includes('Kairn'))
   assert.ok(cleaned.includes('Suite après le code.'))
   assert.equal(speechText('```sh\necho ok\n```'),'Réponse technique uniquement.')
+  assert.equal(speechText('En service depuis 15 h 57 sur `gemini-4-neon`.'),'En service depuis quinze heures cinquante-sept sur Gémini quatre néon.')
+  assert.equal(speechText('Build 1.4.12 at 15:57.','en'),'Build 1.4.12 at 15:57.')
 })
 
 test('speechSegments découpe une longue réponse avec un premier passage court',()=>{
@@ -94,6 +96,14 @@ test('la voix utilise Kyutai en priorité par segments sans Ollama, avec repli m
   assert.equal(second.segment,1)
   assert.equal(calls.length,2)
   assert.notEqual(calls[0].text,calls[1].text)
+  const frStore={must:()=>({role:'assistant',body:'À 15 h 57 sur 19 endroits avec Gemini.'}),pref:()=>({voice:'kyutai:estelle'})}
+  const frRes=await local.speak(frStore,1,{segment:0,source:'body'})
+  assert.equal(frRes.text,'À 15 h 57 sur 19 endroits avec Gemini.')
+  assert.equal(calls.at(-1).text,'À quinze heures cinquante-sept sur dix-neuf endroits avec Gémini.')
+  const enStore={must:()=>({role:'assistant',body:'Build 1.4.12 ready at 15:57.'}),pref:()=>({voice:'kyutai:alba'})}
+  const enRes=await local.speak(enStore,1,{segment:0,source:'body'})
+  assert.equal(enRes.text,'Build 1.4.12 ready at 15:57.')
+  assert.equal(calls.at(-1).text,'Build 1.4.12 ready at 15:57.')
   await assert.rejects(local.speak({must:()=>({role:'assistant',body:'Bonjour.'}),pref:()=>({voice:'kyutai:custom:sophie'})},1),/Clonage non activé/)
 })
 

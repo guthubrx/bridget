@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { run } from './system.mjs'
 import { requireThat } from './store.mjs'
+import { spokenFrench } from './spoken-french.mjs'
 
 const api='http://127.0.0.1:11434/api/'
 const ttsApi=()=>process.env.BRIDGET_TTS_URL||'http://127.0.0.1:9472'
+const ENGLISH_VOICES=new Set(['kyutai:alba','kyutai:george','kyutai:jane','kyutai:michael','alba','george','jane','michael'])
 const MAX_TEXT=1000000
 const MAX_SEGMENTS=120
 const instruction={
@@ -13,7 +15,7 @@ const instruction={
   summary:'Formule la réponse orale en français comme si tu parlais directement à la personne que tu tutoies. Deux phrases, trente mots au maximum. Donne uniquement la conclusion et ce que tu attends de la personne. Conserve les mesures décisives en chiffres, les négations et les réserves. Si une personne doit donner son accord, formule clairement la demande à la première personne, par exemple « J’ai besoin de ton accord pour continuer. » N’utilise ni impératif ni abréviation. Oublie les détails secondaires et les titres. Ne confirme jamais une action qui attend un accord.'
 }
 
-export function speechText(raw){
+export function speechText(raw,lang='fr'){
   let text=String(raw||'')
   text=text.replace(/```[\s\S]*?```/g,'\n')
   text=text.replace(/!\[([^\]]*)\]\([^)]*\)/g,'$1')
@@ -31,6 +33,7 @@ export function speechText(raw){
   text=text.replace(/(?<!\w)\*([^*\n]+)\*(?!\w)/g,'$1')
   text=text.replace(/~~([^~]+)~~/g,'$1')
   text=text.replace(/\r\n?/g,'\n').replace(/[ \t]+/g,' ').replace(/\n{2,}/g,'\n').trim()
+  if(lang!=='en')text=spokenFrench(text)
   return text||'Réponse technique uniquement.'
 }
 
@@ -53,8 +56,8 @@ function splitLong(sentence,limit){
   return parts
 }
 
-export function speechSegments(raw){
-  const clean=speechText(raw)
+export function speechSegments(raw,lang='fr'){
+  const clean=speechText(raw,lang)
   const paragraphs=clean.split('\n').map(p=>p.trim()).filter(Boolean)
   const sentences=[]
   for(const p of paragraphs){
@@ -145,7 +148,7 @@ async function request(path,body,signal){
 }
 
 export class Local {
-  constructor(workspace){this.workspace=workspace;this.active=new Map()}
+  constructor(workspace){this.workspace=workspace;this.active=new Map();this.voiceLangs=new Map()}
   async models(){
     const reply=await request('tags',null,AbortSignal.timeout(6000))
     const {models}=await reply.json()
@@ -248,7 +251,11 @@ export class Local {
       const res=await fetchKyutai('/voices',null,1800)
       if(!res.ok)return null
       const data=await res.json()
-      return data?.ok&&Array.isArray(data.voices)?data:null
+      if(data?.ok&&Array.isArray(data.voices)){
+        for(const v of data.voices)if(v?.id&&v?.lang)this.voiceLangs.set(v.id,v.lang)
+        return data
+      }
+      return null
     }catch{return null}
   }
   async voices(){
@@ -301,12 +308,14 @@ export class Local {
     requireThat(m.role==='assistant','Sélectionnez une réponse.')
     const prefs=store.pref('prefs')||{}
     const raw=opts.source==='summary'&&m.summary?m.summary:opts.source==='body'?m.body:(m.summary||m.body)
-    const segments=speechSegments(raw)
+    const requested=typeof opts.voice==='string'&&opts.voice.trim()?opts.voice.trim():
+      typeof prefs.voice==='string'?prefs.voice.trim():''
+    const knownLang=this.voiceLangs.get(requested)
+    const lang=(typeof opts.lang==='string'&&/^en\b/i.test(opts.lang))||knownLang==='en'||ENGLISH_VOICES.has(requested.toLowerCase())?'en':'fr'
+    const segments=speechSegments(raw,lang)
     const index=opts.segment==null?0:Number(opts.segment)
     requireThat(Number.isInteger(index)&&index>=0&&index<segments.length,'Passage audio introuvable.')
     const chunk=segments[index]
-    const requested=typeof opts.voice==='string'&&opts.voice.trim()?opts.voice.trim():
-      typeof prefs.voice==='string'?prefs.voice.trim():''
     const wantKyutai=!requested||requested.startsWith('kyutai:')
     if(wantKyutai){
       try{
