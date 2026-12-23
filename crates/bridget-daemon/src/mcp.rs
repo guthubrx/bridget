@@ -4308,7 +4308,7 @@ pub(crate) fn tools() -> Vec<Value> {
                     "task_ids":{"type":"array","maxItems":32,"items":{"type":"string","minLength":36,"maxLength":36},"description":"UUID de tâches précises à surveiller."},
                     "graph_ids":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":128},"description":"Identifiants de graphes précis à surveiller."},
                     "paths":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Chemins absolus (fichiers/dossiers) observés en lecture seule (stat/mtime/taille) sur host (défaut : votre machine)."},
-                    "host":{"type":"string","minLength":1,"maxLength":128,"description":"Machine où lire paths (défaut : votre machine d'origine, ex. monordinateur)."},
+                    "host":{"type":"string","minLength":1,"maxLength":128,"description":"Machine où lire paths (défaut : celle où tourne votre session ; le reçu l'indique)."},
                     "stale_after_secs":{"type":"integer","minimum":60,"maximum":86400,"default":600,"description":"Durée maximale (s) sans progression mission ni changement fichier avant réveil pour inactivité."},
                     "fallback_after_secs":{"type":"integer","minimum":300,"maximum":86400,"description":"Double détente : réveil de secours périodique si aucun réveil depuis ce délai (s), même si tout progresse."},
                     "wake_on_path_change":{"type":"boolean","default":false,"description":"false (défaut) : un fichier qui bouge prouve le progrès (0 jeton). true : réveille dès qu'un chemin change (marqueur/jalon)."},

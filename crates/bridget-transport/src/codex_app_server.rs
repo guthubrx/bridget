@@ -869,6 +869,33 @@ impl CodexAppServerTransport {
         })
     }
 
+    /// Retire de la file sous le verrou déjà tenu par l'appelant.
+    fn remove_queued(
+        &self,
+        mut queue: std::sync::MutexGuard<'_, QueueState>,
+        message_id: &str,
+        reason: &str,
+    ) -> bool {
+        let Some(position) = queue
+            .messages
+            .iter()
+            .position(|message| message.id == message_id)
+        else {
+            return false;
+        };
+        let message = queue
+            .messages
+            .remove(position)
+            .expect("message Codex présent");
+        self.queue.1.notify_one();
+        drop(queue);
+        self.push_internal(ManagedEventKind::DeliveryRejected {
+            message_id: message.id,
+            reason: reason.to_string(),
+        });
+        true
+    }
+
     fn push_internal(&self, kind: ManagedEventKind) {
         let raw = serde_json::to_vec(&json!({ "kind": "codex_internal" }))
             .expect("fait interne Codex sérialisable");
@@ -1449,8 +1476,13 @@ impl ManagedSession for CodexAppServerTransport {
             .collect()
     }
 
+    /// O(n), borné par la file. Un tour déjà commencé n'est jamais touché.
+    fn cancel_queued(&self, message_id: &str, reason: &str) -> bool {
+        let queue = self.queue.0.lock().recover_poison();
+        self.remove_queued(queue, message_id, reason)
+    }
     fn cancel_delivery(&self, message_id: &str, reason: &str) -> bool {
-        let (queue, wake) = &*self.queue;
+        let (queue, _) = &*self.queue;
         let mut queue = queue.lock().recover_poison();
         if let Some(active) = queue
             .active
@@ -1465,24 +1497,8 @@ impl ManagedSession for CodexAppServerTransport {
             queue.steering_open = false;
             return true;
         }
-        let Some(position) = queue
-            .messages
-            .iter()
-            .position(|message| message.id == message_id)
-        else {
-            return false;
-        };
-        let message = queue
-            .messages
-            .remove(position)
-            .expect("message Codex présent");
-        wake.notify_one();
-        drop(queue);
-        self.push_internal(ManagedEventKind::DeliveryRejected {
-            message_id: message.id,
-            reason: reason.to_string(),
-        });
-        true
+        // Même verrou : le message ne peut pas devenir actif entre les deux.
+        self.remove_queued(queue, message_id, reason)
     }
 
     fn stop(&self) {

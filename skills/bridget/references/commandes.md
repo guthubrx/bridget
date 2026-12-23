@@ -440,7 +440,7 @@ approbation MCP globale et n'inclut pas automatiquement les outils du guichet.
 - `bridget_task_respond` — contrat155 : répondre aux questions de son enfant avec `task_id`, `request_id`, `decision` et `answer` facultatif ; aucune approbation par le parent.
 - `bridget_task_cancel` — annuler sa tâche et ses descendants actifs, avec `task_id` ; sur un résultat disponible avec garde, finir avec l'enfant en conservant l'état et le résultat.
 - `bridget_task_wait` — attendre de 1 à 16 tâches distinctes du parent, avec `task_ids` ; `wait_timeout` entier de 1 à 3600 secondes, défaut 600. Lecture pure, retour dès qu'une tâche termine.
-- `bridget_request_wait` — attendre sa demande suivie, avec `request_id` égal à l'`id` rendu par `bridget_send` avec `reply:true` ; mêmes bornes de `wait_timeout`. Lecture pure, sans nouvel envoi.
+- `bridget_request_wait` — attendre sa demande suivie, avec `request_id` égal à l'`id` rendu par `bridget_send` avec `reply:true` ; mêmes bornes de `wait_timeout`. Sans nouvel envoi ; une réponse rendue en entier quitte votre file, un extrait y reste.
 - `bridget_task_ack` — déclarer la lecture de 1 à 16 tâches distinctes du parent, avec `task_ids`, en `result_available` ou `failed`. Accusé informatif, sans effet sur la remise ou la purge.
 
 Les outils de délégation native utilisent le moteur Bridget. Le profil
@@ -768,8 +768,9 @@ remplacée. Sans résumé conservé, une demande `answered` rend `reply: null` e
 `reply_reason: "reply_unavailable"` (guichet, ancienne ligne, enveloppe indisponible).
 Une réponse tardive après clôture du guichet garde ce `null`.
 
-La réponse est aussi injectée par le chemin normal et peut être vue deux fois
-(FR-030). Après une coupure, rappeler l'attente avec le même `request_id`, sans
+La réponse suit aussi le chemin normal. Si l'attente l'a rendue en entier, sa copie
+encore en file est retirée. Un extrait (`summary_truncated: true`) garde sa copie
+complète, et une remise déjà commencée peut encore être vue deux fois (FR-030). Après une coupure, rappeler l'attente avec le même `request_id`, sans
 renvoyer la demande ni changer sa clé.
 
 `bridget_task_ack` écrit `acknowledged_at` une fois. Sa réponse porte `version: 1`,

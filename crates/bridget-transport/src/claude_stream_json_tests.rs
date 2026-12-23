@@ -1107,6 +1107,12 @@ fn interruption_active_coupe_le_tour_sans_tuer_l_agent_claude() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(transport.is_busy());
+    // Retrait d'un message en file : le tour en cours continue.
+    transport.deliver(&message("claude-queued")).unwrap();
+    assert!(!transport.cancel_queued("claude-cancel", "tour actif"));
+    assert!(transport.cancel_queued("claude-queued", "réponse déjà lue"));
+    assert!(!transport.cancel_queued("claude-queued", "déjà retiré"));
+    assert!(transport.is_busy(), "le tour actif n'est jamais interrompu");
     assert!(transport.cancel_delivery("claude-cancel", "annulé par le daemon"));
 
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -1092,8 +1092,9 @@ Une demande `answered` sans résumé conservé rend `reply: null` et
 à 151 et une enveloppe indisponible. Si le guichet clôture d'abord, une réponse de
 message tardive ne remplace pas ce `null`. Hors de ce cas, `reply_reason` vaut `null`.
 
-La réponse arrive aussi par le chemin normal d'injection. Elle peut donc être visible
-deux fois : cette limite est FR-030. Après une coupure de l'hôte, rappeler
+La réponse arrive aussi par le chemin normal d'injection. Si l'attente l'a rendue en
+entier, sa copie encore en file est retirée. Un extrait garde sa copie complète, et une
+remise déjà commencée peut être visible deux fois : cette limite est FR-030. Après une coupure de l'hôte, rappeler
 `bridget_request_wait` avec le même `request_id`. Cet appel n'envoie aucun message.
 
 ### Délais, disponibilité et refus

@@ -26542,6 +26542,103 @@ fn message_ordinaire_vers_pair_busy_annonce_la_mise_en_file() {
 }
 
 #[test]
+fn reponse_lue_en_entier_quitte_la_file_et_un_extrait_y_reste() {
+    let label = "read-reply-withdrawal";
+    let (mut st, config) = state_with_registered_agent(label);
+    let (writer, mut reader) = control_socket(label);
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    st.connections.insert("conn-1".into(), writer);
+    let agent = "89000000-0000-4000-8000-000000000102";
+    let instance = st.conn_instances["conn-1"].clone();
+    {
+        // Combinaison réelle d'un enfant distant : pilote natif, mode CLI.
+        let presence = st.presences.get_mut(&instance).unwrap();
+        presence.transport = "claude_stream_json".into();
+        presence.mode = Some(PresenceMode::Cli);
+    }
+    let answered = |st: &mut DaemonState, request: &str, reply: &str, body: &str| {
+        st.store
+            .create_request(request, agent, "repondeur", 60)
+            .unwrap();
+        let mut message = bridget_core::BridgetMessage::new("repondeur", agent, body);
+        message.id = reply.into();
+        st.store
+            .mark_answered(
+                request,
+                "repondeur",
+                agent,
+                Some(&crate::store::request_reply_summary(&message)),
+            )
+            .unwrap();
+    };
+    answered(&mut st, "d-courte", "t3-courte", "oui");
+    answered(&mut st, "d-longue", "t3-longue", &"é".repeat(2_000));
+    answered(&mut st, "d-mission", "native-result-1", "fini");
+    let shared = Arc::new(Mutex::new(st));
+    let mut withdrawn = Vec::new();
+    for request in ["d-courte", "d-longue", "d-mission"] {
+        let answer = handle_wrapper_message(
+            "conn-1",
+            WrapperToDaemon::RequestWait {
+                request_id: request.into(),
+                wait_timeout: 1,
+            },
+            &shared,
+        );
+        assert!(
+            matches!(&answer, Some(DaemonToWrapper::RequestWaitResult { state, .. }) if state == "answered"),
+            "{answer:?}"
+        );
+    }
+    let mut line = String::new();
+    while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+        if let DaemonToWrapper::CancelDelivery {
+            id,
+            interrupt_active,
+            ..
+        } = decode::<DaemonToWrapper>(line.trim()).unwrap()
+        {
+            assert_eq!(interrupt_active, Some(false), "jamais d'interruption");
+            withdrawn.push(id);
+        }
+        line.clear();
+    }
+    assert_eq!(
+        withdrawn,
+        ["t3-courte"],
+        "un extrait de 1024 octets ou un résultat de mission garde sa copie"
+    );
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
+fn un_reveil_surveille_la_machine_de_sa_session() {
+    let (mut st, config) = state_with_registered_agent("watch-host");
+    let agent = "89000000-0000-4000-8000-000000000102";
+    let instance = st.conn_instances["conn-1"].clone();
+    st.presences.get_mut(&instance).unwrap().host = "cartae".into();
+    let pinned = |st: &DaemonState, value: serde_json::Value| {
+        let mut watch: bridget_transport::protocol::WakeWatchSpec =
+            serde_json::from_value(value).unwrap();
+        pin_watch_host(st, agent, Some(&mut watch));
+        watch.host
+    };
+    let paths = serde_json::json!({"paths": ["/tmp/a"]});
+    assert_eq!(pinned(&st, paths.clone()).as_deref(), Some("cartae"));
+    let explicit = serde_json::json!({"paths": ["/tmp/a"], "host": "berges"});
+    assert_eq!(pinned(&st, explicit).as_deref(), Some("berges"));
+    assert_eq!(pinned(&st, serde_json::json!({"missions": true})), None);
+    // Hôte non attesté : aucun choix, l'ancien repli s'applique.
+    st.presences.get_mut(&instance).unwrap().host = "inconnu".into();
+    assert_eq!(pinned(&st, paths), None);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
 fn envoi_vers_un_agent_a_court_de_quota_annonce_son_retour() {
     let label = "recipient-usage-limit";
     let (mut st, config) = state_with_registered_agent(label);

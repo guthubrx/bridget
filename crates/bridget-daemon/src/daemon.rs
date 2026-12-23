@@ -262,6 +262,25 @@ fn wait_request(
                             .filter(serde_json::Value::is_object)
                     })
                     .flatten();
+                if let Some(reply_id) = reply.as_ref().and_then(fully_read_reply)
+                    && !wait_client_gone(peer)
+                {
+                    let withdrawal = {
+                        let st = state.lock().recover_poison();
+                        // Une réponse qui pose elle-même une question suivie doit
+                        // être remise : son auteur attend un retour.
+                        match st.store.get_request(reply_id) {
+                            Ok(None) => queued_withdrawal(
+                                &st,
+                                &identity.0,
+                                reply_id,
+                                "réponse déjà lue par l'attente de cette demande",
+                            ),
+                            _ => None,
+                        }
+                    };
+                    push_withdrawal(withdrawal);
+                }
                 let reply_reason = (current == "answered" && reply.is_none())
                     .then(|| "reply_unavailable".to_string());
                 return Ok(DaemonToWrapper::RequestWaitResult {
@@ -284,6 +303,57 @@ fn wait_request(
     result.unwrap_or_else(|code| DaemonToWrapper::NativeDelegationResult {
         result: serde_json::json!({"status":"refused","code":code}),
     })
+}
+
+/// Réponse rendue entière par l'attente : sa copie en file reviendrait plus
+/// tard, après des messages plus récents (23/12/2026). Un extrait garde sa
+/// copie ; un résultat de mission relève de `bridget_task_ack`.
+fn fully_read_reply(reply: &serde_json::Value) -> Option<&str> {
+    let id = reply["id"].as_str()?;
+    (reply["summary_truncated"] == false
+        && !id.starts_with("native-result-")
+        && !id.starts_with("native-failure-"))
+    .then_some(id)
+}
+
+/// Retire chez son destinataire un message encore en file, devenu inutile :
+/// réponse déjà lue par une attente, occurrence d'un réveil annulé. Un tour
+/// commencé n'est jamais interrompu. Émission hors verrou, par l'appelant.
+fn queued_withdrawal(
+    st: &DaemonState,
+    recipient: &str,
+    message_id: &str,
+    reason: &str,
+) -> Option<(Arc<Mutex<BufWriter<UnixStream>>>, DaemonToWrapper)> {
+    let connection = &st.router.get_agent(recipient)?.connection_id;
+    let presence = st.presences.get(st.conn_instances.get(connection)?)?;
+    // Transports qui retirent un message de leur file sans toucher au tour.
+    if !matches!(
+        presence.transport.as_str(),
+        "acp" | "claude_stream_json" | "codex_app_server" | "t3code"
+    ) {
+        return None;
+    }
+    Some((
+        Arc::clone(st.connections.get(connection)?),
+        DaemonToWrapper::CancelDelivery {
+            id: message_id.to_string(),
+            reason: reason.to_string(),
+            interrupt_active: Some(false),
+        },
+    ))
+}
+
+fn push_withdrawal(withdrawal: Option<(Arc<Mutex<BufWriter<UnixStream>>>, DaemonToWrapper)>) {
+    if let Some((writer, message)) = withdrawal
+        && let Err(error) = push_control_message_until(
+            &writer,
+            &message,
+            Instant::now() + CANCEL_NOTIFICATION_BUDGET,
+        )
+    {
+        warn!("retrait d'un message en file non transmis : {error}");
+    }
 }
 
 const PRESENCE_RETENTION: Duration = Duration::from_secs(300);
@@ -2121,6 +2191,20 @@ fn wake_target_guard(
 }
 
 /// Calcul civil hors mutex ; la décision est revalidée avant sa seule écriture.
+/// Fixe la machine des chemins surveillés à celle où travaille la session. Un
+/// enfant distant garde le projet de son parent, donc une autre machine. Le
+/// choix est enregistré et rendu à l'appelant.
+fn pin_watch_host(
+    st: &DaemonState,
+    owner: &str,
+    watch: Option<&mut bridget_transport::protocol::WakeWatchSpec>,
+) {
+    if let Some(watch) = watch.filter(|watch| !watch.paths.is_empty() && watch.host.is_none()) {
+        // Hôte non attesté : rester sans choix, l'ancien repli s'applique.
+        watch.host = origin_proof::host_for_owner(st, owner).ok();
+    }
+}
+
 fn handle_wake_request(
     conn_id: &str,
     request: bridget_transport::protocol::WakeRequest,
@@ -2213,6 +2297,8 @@ fn handle_wake_request(
                 {
                     return Err("probe_not_on_master");
                 }
+                let mut watch = watch;
+                pin_watch_host(&state.lock().recover_poison(), &owner, watch.as_mut());
                 let mut schedule = WakeSchedule {
                     schedule_id: uuid::Uuid::new_v4().to_string(),
                     owner: owner.clone(),
@@ -2330,7 +2416,8 @@ fn handle_wake_request(
                 if let Some(label) = label {
                     schedule.label = label;
                 }
-                if let Some(watch) = watch {
+                if let Some(mut watch) = watch {
+                    pin_watch_host(&state.lock().recover_poison(), &owner, Some(&mut watch));
                     schedule.watch = Some(watch);
                 }
                 if let Some(cadence) = cadence {
@@ -2416,6 +2503,14 @@ fn handle_wake_request(
                         "wake_cancelled",
                         "rappel annulé avant la remise de cette occurrence",
                     );
+                    let withdrawal = queued_withdrawal(
+                        &st,
+                        &recipient,
+                        &occurrence_id,
+                        "rappel annulé avant la remise de cette occurrence",
+                    );
+                    drop(st);
+                    push_withdrawal(withdrawal);
                 }
                 Ok(
                     serde_json::json!({"status":if changed{"cancelled"}else{"already_cancelled"},"schedule_id":schedule_id}),

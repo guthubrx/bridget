@@ -484,8 +484,9 @@ ou annulée a `mailbox: null`. Une tâche purgée donne `task_unavailable`.
 `id`, `from`, `summary` (1024 octets UTF-8 au plus) et `summary_truncated`.
 Le premier passage à `answered` fige ce résumé, indépendamment du ledger.
 Sans résumé conservé, `answered` donne `reply: null`, `reply_reason: "reply_unavailable"`
-(guichet, ancienne ligne, enveloppe absente). Le chemin normal injecte aussi la réponse :
-elle peut être vue deux fois (FR-030). Après une coupure, rappeler l'attente avec
+(guichet, ancienne ligne, enveloppe absente). La réponse suit aussi le chemin normal :
+si l'attente l'a rendue en entier, sa copie encore en file est retirée ; un extrait garde
+sa copie complète, et une remise déjà commencée peut être vue deux fois (FR-030). Après une coupure, rappeler l'attente avec
 le même id ; aucun nouvel envoi.
 
 Après lecture du contenu, `bridget_task_ack` accepte 1 à 16 `task_ids` distincts,

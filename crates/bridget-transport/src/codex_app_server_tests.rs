@@ -5970,9 +5970,22 @@ fn spec185_workspace_repair_uncertain_stop_is_bounded_and_never_claims_success()
         false,
     )
     .unwrap();
-    transport.drain_events();
-    let start = Instant::now();
-    let result = transport.stop_for_workspace_repair(Duration::from_millis(60));
+    // Le démarrage tient brièvement les verrous : « busy » est un refus sans
+    // effet, à réessayer comme dans les tests voisins. Seul l'arrêt est mesuré.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (start, result) = loop {
+        transport.drain_events();
+        let start = Instant::now();
+        let result = transport.stop_for_workspace_repair(Duration::from_millis(60));
+        match &result {
+            Err(TransportError::DeliveryFailed(code))
+                if code == "workspace_repair_busy" && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => break (start, result),
+        }
+    };
     assert!(
         matches!(result,Err(TransportError::DeliveryFailed(ref code))
             if code=="workspace_repair_stop_unconfirmed"),
