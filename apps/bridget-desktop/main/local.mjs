@@ -155,7 +155,7 @@ export class Local {
     this.voiceLangs=new Map()
     this.brief=new SpokenBriefService({local:this,cli,env,runner:briefRunner})
   }
-  briefModels(){return this.brief.listOptions()}
+  briefModels(opts){return this.brief.listOptions(opts)}
   prepareBrief(store,id){return this.brief.prepare(store,id)}
   async models(){
     const reply=await request('tags',null,AbortSignal.timeout(6000))

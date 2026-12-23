@@ -299,7 +299,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     models:()=>local.models(),
     voices:()=>local.voices(),
-    briefModels:()=>local.briefModels(),
+    briefModels:({all}={})=>local.briefModels({all:all===true}),
     prepareBrief:({id})=>local.prepareBrief(s,id),
     agentVoice:({id,voice,autoSpeak}={})=>s.agentVoice(id,{voice,autoSpeak}),
     voicePrefs:({voice,speed,briefLevel,briefModel,project:projectId,projectBriefDisabled}={})=>{

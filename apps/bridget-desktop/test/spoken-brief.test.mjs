@@ -279,29 +279,74 @@ test('préparation anticipée dédupliquée et repli propre sur échec ou comman
   assert.match(fbUnknown.fallbackReason,/pas encore installée/i)
 })
 
-test('délai dépassé (25 s) et service voicePrefs Mac/Web',async t=>{
+test('délai dépassé (28 s), Cursor lent, --list --all, engine null et une seule préparation par conversation',async t=>{
   const store=new Store(':memory:')
   t.after(()=>store.close())
-  const {p,id}=seedAssistantMessage(store,makeLongText(130))
+  const {p,a,f,id}=seedAssistantMessage(store,makeLongText(130))
+  const seenArgs=[]
   const brief=new SpokenBriefService({
     cli:'/fake/bridget',
-    runner:async()=>({ok:false,data:null,timedOut:true,stderr:''})
+    runner:async(_bin,args)=>{
+      seenArgs.push(args)
+      if(args[1]==='--list'){
+        return {ok:true,data:{version:1,options:[
+          {id:'auto',label:'Automatique',available:true},
+          {id:'cursor/composer-2.5',label:'Cursor Composer',engine:'cursor',account:null,remaining_percent:73,available:true},
+          {id:'glm/glm-5.4',label:'GLM 5.4',engine:'glm',account:null,remaining_percent:99,available:true},
+          ...(args.includes('--all')?[{id:'antigravity/claude-opus-5-5-high@compte-b@example.com',label:'claude-opus-5-5-high',engine:'antigravity',account:'compte-b@example.com',remaining_percent:100,available:true}]:[])
+        ]}}
+      }
+      return {ok:false,data:null,timedOut:true,stderr:''}
+    }
   })
+  const shortList=await brief.listOptions()
+  assert.ok(shortList.options.some(o=>o.id==='cursor/composer-2.5'&&o.slow===true&&o.displayLabel.includes('lent')))
+  assert.ok(shortList.options.some(o=>o.id==='glm/glm-5.4'&&o.account===''))
+  const fullList=await brief.listOptions({all:true})
+  assert.ok(seenArgs.some(a=>a.includes('--all')))
+  assert.ok(fullList.options.some(o=>o.id==='antigravity/claude-opus-5-5-high@compte-b@example.com'))
+
   const res=await brief.resolve(store,id)
   assert.equal(res.mode,'fallback')
-  assert.match(res.fallbackReason,/25 s/)
+  assert.match(res.fallbackReason,/28 s/)
+
+  // Réponse engine: null et duration_ms: 0 (texte déjà court côté Bridget)
+  const shortEngineBrief=new SpokenBriefService({
+    cli:'/fake/bridget',
+    runner:async()=>({ok:true,data:{version:1,status:'ok',text:'Déjà court.',engine:null,model:null,duration_ms:0}})
+  })
+  const shortRes=await shortEngineBrief.resolve(store,id)
+  assert.equal(shortRes.mode,'short')
+
+  // Une seule préparation à la fois par conversation
+  let releaseFirst
+  const id2=addAssistantMessage(store,f,a,makeLongText(130))
+  const serialBrief=new SpokenBriefService({
+    cli:'/fake/bridget',
+    runner:()=>new Promise(resolve=>{
+      releaseFirst=()=>resolve({ok:true,data:{version:1,status:'ok',text:'Résumé prêt.',engine:'claude',model:'claude-haiku-5-5',label:'Claude Haiku',account:'compte-e@example.com',id:'claude/claude-haiku-5-5@compte-e@example.com',duration_ms:3000}})
+    })
+  })
+  const firstPrep=serialBrief.prepare(store,id)
+  const secondPrep=await serialBrief.prepare(store,id2)
+  assert.equal(secondPrep.status,'skipped')
+  assert.equal(secondPrep.mode,'busy')
+  releaseFirst()
+  const doneFirst=await firstPrep
+  assert.equal(doneFirst.status,'ready')
+
   // Vérifier que les réglages par projet et globaux se combinent correctement.
   assert.equal(brief.effectiveConfig(store,store.must('messages',id)).level,'court')
-  store.setPref('prefs',{briefLevel:'detaille',briefModel:'claude-pro/claude-haiku-4-5'})
+  store.setPref('prefs',{briefLevel:'detaille',briefModel:'claude/claude-haiku-5-5@compte-e@example.com'})
   assert.deepEqual(brief.effectiveConfig(store,store.must('messages',id)),{
     level:'detaille',
-    modelPref:'claude-pro/claude-haiku-4-5',
+    modelPref:'claude/claude-haiku-5-5@compte-e@example.com',
     projectDisabled:false
   })
   store.editProject(p.id,{settings:{...p.settings,spokenBriefDisabled:true}})
   assert.deepEqual(brief.effectiveConfig(store,store.must('messages',id)),{
     level:'complet',
-    modelPref:'claude-pro/claude-haiku-4-5',
+    modelPref:'claude/claude-haiku-5-5@compte-e@example.com',
     projectDisabled:true
   })
 })

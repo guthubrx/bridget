@@ -6,7 +6,7 @@ export const BRIEF_LEVELS=['essentiel','court','detaille','complet']
 export const DEFAULT_BRIEF_LEVEL='court'
 export const DEFAULT_BRIEF_MODEL='auto'
 export const BRIEF_WORD_LIMITS={essentiel:30,court:80,detaille:180}
-const BRIEF_TIMEOUT_MS=25000
+const BRIEF_TIMEOUT_MS=28000
 const LIST_TIMEOUT_MS=8000
 
 const ENGINE_LABELS={
@@ -14,6 +14,7 @@ const ENGINE_LABELS={
   codex:'Codex',
   antigravity:'Antigravity',
   gemini:'Gemini',
+  glm:'GLM',
   cursor:'Cursor',
   ollama:'Ollama local'
 }
@@ -103,10 +104,12 @@ export function formatBriefOption(opt){
   const remaining=Number.isFinite(opt.remaining_percent)&&opt.remaining_percent>=0&&opt.remaining_percent<=100
     ?Math.round(opt.remaining_percent):null
   const available=opt.available!==false
+  const slow=opt.slow===true||engineKey==='cursor'
   const parts=[label]
   if(engine&&!label.toLowerCase().includes(engine.toLowerCase()))parts.push(engine)
   if(account)parts.push(account)
   if(remaining!=null)parts.push(remaining+' %')
+  if(slow&&available)parts.push('lent (~19 s)')
   if(!available)parts.push('indisponible')
   return {
     id,
@@ -116,6 +119,7 @@ export function formatBriefOption(opt){
     account,
     remaining_percent:remaining,
     available,
+    slow,
     source:opt.source||'bridget'
   }
 }
@@ -159,14 +163,16 @@ export class SpokenBriefService {
     this.env=env
     this.runner=runner||execBriefCli
     this.inflight=new Map()
+    this.threadPrep=new Map()
   }
-  async listOptions(){
+  async listOptions({all=false}={}){
     const bin=resolveCli(this.cli)
     let engineReady=false
     let reason=''
     const options=[]
     if(bin){
-      const res=await this.runner(bin,['brief','--list'],{env:this.env||environment(),timeout:LIST_TIMEOUT_MS})
+      const args=all?['brief','--list','--all']:['brief','--list']
+      const res=await this.runner(bin,args,{env:this.env||environment(),timeout:LIST_TIMEOUT_MS})
       if(res.data&&Array.isArray(res.data.options)){
         engineReady=true
         for(const raw of res.data.options){
@@ -244,18 +250,24 @@ export class SpokenBriefService {
       input:String(text||'')
     })
     if(res.data?.status==='ok'&&typeof res.data.text==='string'&&res.data.text.trim()){
+      const engine=res.data.engine?String(res.data.engine):''
+      const durationMs=Number(res.data.duration_ms)||0
       return {
         ok:true,
         text:res.data.text.trim(),
-        engine:String(res.data.engine||''),
-        model:String(res.data.model||''),
-        durationMs:Number(res.data.duration_ms)||0
+        engine,
+        model:res.data.model?String(res.data.model):'',
+        label:res.data.label?String(res.data.label):'',
+        account:res.data.account?String(res.data.account):'',
+        usedId:res.data.id?String(res.data.id):'',
+        durationMs,
+        short:!engine&&durationMs===0
       }
     }
     if(res.data?.status==='unavailable'){
       return {ok:false,reason:String(res.data.reason||'Résumé indisponible.').trim().slice(0,240)}
     }
-    if(res.timedOut)return {ok:false,reason:'Délai dépassé (25 s).'}
+    if(res.timedOut)return {ok:false,reason:'Délai dépassé (28 s).'}
     if(/sous-commande inconnue|unknown subcommand|unrecognized subcommand/i.test(res.stderr||'')){
       return {ok:false,reason:'Commande bridget brief pas encore installée.'}
     }
@@ -281,7 +293,7 @@ export class SpokenBriefService {
     let job=this.inflight.get(key)
     if(!job){
       job=this.generate(m.body,level,modelPref).then(res=>{
-        if(res.ok&&typeof store.saveSpokenBrief==='function'){
+        if(res.ok&&!res.short&&typeof store.saveSpokenBrief==='function'){
           try{
             store.saveSpokenBrief({
               message:m.id,level,modelPref,bodyHash:hash,
@@ -295,7 +307,8 @@ export class SpokenBriefService {
     }
     const res=await job
     if(res.ok){
-      return {text:res.text,mode:'brief',level,modelPref,engine:res.engine,model:res.model,cached:false}
+      if(res.short)return {text:res.text,mode:'short',level,modelPref,cached:false}
+      return {text:res.text,mode:'brief',level,modelPref,engine:res.engine,model:res.model,label:res.label||'',account:res.account||'',usedId:res.usedId||'',cached:false}
     }
     return {text:m.body,mode:'fallback',level,modelPref,fallbackReason:res.reason}
   }
@@ -306,13 +319,21 @@ export class SpokenBriefService {
     if(level==='complet')return {status:'skipped',mode:'full',projectDisabled}
     const limit=BRIEF_WORD_LIMITS[level]
     if(spokenWordCount(m.body)<=limit)return {status:'skipped',mode:'short',level}
-    const res=await this.resolve(store,id)
-    return {
-      status:res.mode==='brief'?'ready':'fallback',
-      mode:res.mode,
-      level:res.level,
-      cached:Boolean(res.cached),
-      reason:res.fallbackReason||''
+    const threadKey=m.thread||('msg:'+m.id)
+    const activeId=this.threadPrep.get(threadKey)
+    if(activeId!=null&&activeId!==m.id)return {status:'skipped',mode:'busy',level}
+    this.threadPrep.set(threadKey,m.id)
+    try{
+      const res=await this.resolve(store,id)
+      return {
+        status:res.mode==='brief'||res.mode==='short'?'ready':'fallback',
+        mode:res.mode,
+        level:res.level,
+        cached:Boolean(res.cached),
+        reason:res.fallbackReason||''
+      }
+    }finally{
+      if(this.threadPrep.get(threadKey)===m.id)this.threadPrep.delete(threadKey)
     }
   }
 }

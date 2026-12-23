@@ -174,13 +174,18 @@ const BRIEF_STOPS=[
   {id:'complet',label:'Texte complet',detail:'Intégral'}
 ]
 
-async function refreshBriefModels(control,onReady){
-  const info=$('.sources',control.closest('label').parentElement)
+async function refreshBriefModels(control,{all:showAll=false,allToggle=null,onReady}={}){
+  const info=$('.sources',control.closest('.briefModelWrap'))
+  info.setAttribute('aria-busy','true')
   try{
-    const data=await api.briefModels()
+    const data=await api.briefModels({all:showAll})
     if(!control.isConnected)return
     const list=Array.isArray(data?.options)?data.options:[]
     const value=control.value||'auto'
+    if(!showAll&&value&&value!=='auto'&&!value.startsWith('ollama:')&&data?.engineReady&&!list.some(i=>i?.id===value)){
+      if(allToggle)allToggle.checked=true
+      return refreshBriefModels(control,{all:true,allToggle,onReady})
+    }
     const rows=[]
     const seen=new Set()
     for(const item of list){
@@ -188,10 +193,10 @@ async function refreshBriefModels(control,onReady){
       seen.add(item.id)
       const label=item.displayLabel||item.label||item.id
       briefModelLabelCache.set(item.id,label)
-      rows.push([item.id,label])
+      rows.push([item.id,label,item.available===false&&item.id!==value])
     }
-    if(!seen.has('auto'))rows.unshift(['auto','Automatique'])
-    if(value&&!seen.has(value))rows.push([value,humanBriefModelFallback(value)+' · indisponible'])
+    if(!seen.has('auto'))rows.unshift(['auto','Automatique',false])
+    if(value&&!seen.has(value))rows.push([value,humanBriefModelFallback(value)+' · indisponible',false])
     control.innerHTML=options(rows,value)
     info.innerHTML=data?.reason?note(data.reason):''
     onReady?.()
@@ -210,6 +215,7 @@ function generation(host){
     BRIEF_STOPS.map(stop=>'<label class="briefStop"><input type="radio" name="briefLevel" value="'+stop.id+'" '+(currentLevel===stop.id?'checked':'')+'><span><strong>'+stop.label+'</strong><small>'+stop.detail+'</small></span></label>').join('')+
     '</div></fieldset>'
   const modelField='<div class="briefModelWrap">'+select('briefModel','Modèle du résumé',[['auto','Automatique'],...(currentModel&&currentModel!=='auto'?[[currentModel,humanBriefModelFallback(currentModel)]]:[])],currentModel)+
+    check('showAllBriefModels','Afficher tous les modèles (choix avancé)',false,'Par défaut, seuls les cinq modèles rapides sont proposés.')+
     '<div class="sources" aria-live="polite" aria-busy="true">'+waiting('Lecture des modèles de résumé')+'</div>'+
     '<p class="note briefPrivacy"></p></div>'
   const projectToggle=activeProject?check('projectBriefDisabled','Désactiver le résumé vocal pour « '+activeProject.name+' »',
@@ -264,7 +270,9 @@ function generation(host){
   form.elements.speed.oninput=speed
   speed()
   refreshVoices(form.elements.voice)
-  refreshBriefModels(form.elements.briefModel,updateBriefState)
+  const allToggle=form.elements.showAllBriefModels
+  allToggle.onchange=()=>refreshBriefModels(form.elements.briefModel,{all:allToggle.checked,allToggle,onReady:updateBriefState})
+  refreshBriefModels(form.elements.briefModel,{all:false,allToggle,onReady:updateBriefState})
   if(!isRemote)refreshChoices(form.elements.writer,()=>api.models(),'Aucun modèle conversationnel dans Ollama.')
   actForm(form,async v=>{
     const briefLevel=v.briefLevel||'court'
