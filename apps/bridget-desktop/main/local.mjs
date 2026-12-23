@@ -5,10 +5,98 @@ import { run } from './system.mjs'
 import { requireThat } from './store.mjs'
 
 const api='http://127.0.0.1:11434/api/'
+const ttsApi=()=>process.env.BRIDGET_TTS_URL||'http://127.0.0.1:9472'
 const MAX_TEXT=1000000
+const MAX_SEGMENTS=120
 const instruction={
   title:'Nomme cet échange en français en six mots au maximum. Donne un titre précis sans guillemets ni ponctuation finale.',
   summary:'Formule la réponse orale en français comme si tu parlais directement à la personne que tu tutoies. Deux phrases, trente mots au maximum. Donne uniquement la conclusion et ce que tu attends de la personne. Conserve les mesures décisives en chiffres, les négations et les réserves. Si une personne doit donner son accord, formule clairement la demande à la première personne, par exemple « J’ai besoin de ton accord pour continuer. » N’utilise ni impératif ni abréviation. Oublie les détails secondaires et les titres. Ne confirme jamais une action qui attend un accord.'
+}
+
+export function speechText(raw){
+  let text=String(raw||'')
+  text=text.replace(/```[\s\S]*?```/g,'\n')
+  text=text.replace(/!\[([^\]]*)\]\([^)]*\)/g,'$1')
+  text=text.replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
+  text=text.replace(/^\s*\|[\s:-]+\|\s*$/gm,'')
+  text=text.replace(/^\s*\|\s*|\s*\|\s*$/gm,'')
+  text=text.replace(/\s*\|\s*/g,', ')
+  text=text.replace(/\b(?:https?|file):\/\/\S+/gi,'')
+  text=text.replace(/(?:^|[\s(])\/(?:Users|Volumes|home|opt|private|tmp|var|etc)\/[^\s),;]+/g,' ')
+  text=text.replace(/^\s{0,3}#{1,6}\s+/gm,'')
+  text=text.replace(/^\s*>\s?/gm,'')
+  text=text.replace(/^\s*[-*•+]\s+/gm,'')
+  text=text.replace(/`([^`]+)`/g,'$1')
+  text=text.replace(/\*\*([^*]+)\*\*/g,'$1').replace(/__([^_]+)__/g,'$1')
+  text=text.replace(/(?<!\w)\*([^*\n]+)\*(?!\w)/g,'$1')
+  text=text.replace(/~~([^~]+)~~/g,'$1')
+  text=text.replace(/\r\n?/g,'\n').replace(/[ \t]+/g,' ').replace(/\n{2,}/g,'\n').trim()
+  return text||'Réponse technique uniquement.'
+}
+
+function splitLong(sentence,limit){
+  if(sentence.length<=limit)return [sentence]
+  const parts=[]
+  let rest=sentence
+  while(rest.length>limit){
+    let cut=-1
+    for(const sep of ['; ',': ',', ',' ']){
+      const pos=rest.lastIndexOf(sep,limit)
+      if(pos>=Math.floor(limit*0.45)){cut=pos+sep.length;break}
+    }
+    if(cut<0)cut=limit
+    const head=rest.slice(0,cut).trim()
+    if(head)parts.push(head)
+    rest=rest.slice(cut).trim()
+  }
+  if(rest)parts.push(rest)
+  return parts
+}
+
+export function speechSegments(raw){
+  const clean=speechText(raw)
+  const paragraphs=clean.split('\n').map(p=>p.trim()).filter(Boolean)
+  const sentences=[]
+  for(const p of paragraphs){
+    for(const s of p.split(/(?<=[.!?…])\s+/)){
+      const trimmed=s.trim()
+      if(trimmed)sentences.push(...splitLong(trimmed,260))
+    }
+  }
+  if(!sentences.length)return [clean]
+  const segments=[]
+  let current=''
+  for(const s of sentences){
+    const limit=segments.length===0?160:240
+    if(!current){
+      current=s
+    }else if(current.length+1+s.length<=limit){
+      current+=' '+s
+    }else{
+      segments.push(current)
+      current=s
+      if(segments.length>=MAX_SEGMENTS-1)break
+    }
+  }
+  if(current&&segments.length<MAX_SEGMENTS)segments.push(current)
+  return segments
+}
+
+function safeTtsUrl(path){
+  const url=new URL(path,ttsApi())
+  requireThat(url.protocol==='http:'&&(url.hostname==='127.0.0.1'||url.hostname==='localhost'),'Service vocal local invalide.')
+  return url.href
+}
+
+async function fetchKyutai(path,body,timeoutMs){
+  const response=await fetch(safeTtsUrl(path),{
+    method:body?'POST':'GET',
+    headers:body?{'Content-Type':'application/json'}:undefined,
+    body:body?JSON.stringify(body):undefined,
+    signal:AbortSignal.timeout(timeoutMs),
+    redirect:'error'
+  })
+  return response
 }
 // Conserver les deux côtés d'une comparaison courte. Un chiffre isolé peut inverser la conclusion.
 function pairedMeasures(answer){
@@ -145,30 +233,86 @@ export class Local {
     }
     return changed
   }
-  async voices(){
-    const list=await run('/usr/bin/say',['-v','?']).catch(()=>{
-      throw Error('macOS n’a pas rendu la liste des voix. Rouvrez Réponses et écoute pour vérifier leur disponibilité.')
-    })
+  async macVoices(){
+    if(process.platform!=='darwin')return []
+    const list=await run('/usr/bin/say',['-v','?']).catch(()=>'')
     return list.split('\n').map(l=>/^(.+?)\s+fr_[A-Z]{2}\s+#/.exec(l)?.[1]).filter(Boolean)
   }
-  async speak(store,id){
-    const m=store.must('messages',id)
-    requireThat(m.role==='assistant','Sélectionnez une réponse.')
-    const prefs=store.pref('prefs')
-    const text=m.summary||(m.body.length<=500?m.body:await this.transform(store,id,'summary'))
-    const voices=await this.voices()
-    requireThat(voices.length,'Aucune voix française installée dans macOS.')
-    const voice=voices.includes(prefs.voice)?prefs.voice:voices.includes('Thomas')?'Thomas':voices[0]
+  async kyutaiVoices(){
+    try{
+      const res=await fetchKyutai('/voices',null,1800)
+      if(!res.ok)return null
+      const data=await res.json()
+      return data?.ok&&Array.isArray(data.voices)?data:null
+    }catch{return null}
+  }
+  async voices(){
+    const [kyutai,mac]=await Promise.all([this.kyutaiVoices(),this.macVoices()])
+    const voices=[]
+    if(kyutai){
+      for(const v of kyutai.voices)voices.push({id:v.id,label:v.label,lang:v.lang||'fr',kind:v.kind||'builtin',engine:'kyutai'})
+    }
+    for(const name of mac)voices.push({id:name,label:name+' (macOS)',lang:'fr',kind:'system',engine:'macos'})
+    requireThat(voices.length,'Aucune voix locale disponible. Vérifiez le service vocal Kyutai ou les voix macOS.')
+    return {
+      engine:kyutai?'kyutai':'macos',
+      defaultVoice:kyutai?.defaultVoice||(mac.includes('Thomas')?'Thomas':mac[0]),
+      cloning:Boolean(kyutai?.cloning),
+      pendingCustomVoices:Array.isArray(kyutai?.pendingCustomVoices)?kyutai.pendingCustomVoices:[],
+      voices
+    }
+  }
+  async speakWithKyutai(text,voice){
+    const res=await fetchKyutai('/synthesize',{text,voice:voice||'kyutai:estelle'},25000)
+    if(!res.ok){
+      let detail=''
+      try{detail=(await res.json())?.error||''}catch{detail=''}
+      if(res.status===403||res.status===400)throw Object.assign(Error(detail||'Voix Kyutai indisponible.'),{fatal:true})
+      throw Error(detail||'Le service vocal Kyutai a refusé la synthèse.')
+    }
+    const bytes=Buffer.from(await res.arrayBuffer())
+    requireThat(bytes.length>44,'Son vide reçu du service vocal Kyutai.')
+    const usedVoice=res.headers.get('x-tts-voice')||voice||'kyutai:estelle'
+    const durationMs=Number(res.headers.get('x-tts-duration-ms'))||0
+    return {audio:bytes.toString('base64'),voice:usedVoice,engine:'kyutai',durationMs}
+  }
+  async speakWithMac(text,requestedVoice,speed){
+    const voices=await this.macVoices()
+    requireThat(voices.length,'Aucune voix locale disponible sur ce poste.')
+    const voice=voices.includes(requestedVoice)?requestedVoice:voices.includes('Thomas')?'Thomas':voices[0]
     const dir=await mkdtemp(join(tmpdir(),'bridget-parole-'))
     try{
       const aiff=join(dir,'voix.aiff'),wave=join(dir,'voix.wav')
-      await run('/usr/bin/say',['-v',voice,'-r',String(Math.min(240,Math.max(100,Number(prefs.speed)||175))),'-o',aiff,'-f','-'],
+      await run('/usr/bin/say',['-v',voice,'-r',String(Math.min(260,Math.max(100,Number(speed)||175))),'-o',aiff,'-f','-'],
         {input:text.replaceAll('[[','(').replaceAll(']]',')'),timeout:30000})
       await run('/usr/bin/afconvert',['-f','WAVE','-d','LEI16',aiff,wave])
-      // Les trois clients reçoivent le même contenu après le transport JSON.
-      return {audio:await readFile(wave,'base64'),text,voice}
+      return {audio:await readFile(wave,'base64'),voice,engine:'macos',durationMs:0}
     }catch(error){
       throw Error('Le Mac n’a pas pu préparer le son. Vérifiez la voix dans Réponses et écoute. Le texte reste disponible.',{cause:error})
     }finally{await rm(dir,{recursive:true,force:true})}
+  }
+  async speak(store,id,opts={}){
+    const m=store.must('messages',id)
+    requireThat(m.role==='assistant','Sélectionnez une réponse.')
+    const prefs=store.pref('prefs')||{}
+    const raw=opts.source==='summary'&&m.summary?m.summary:opts.source==='body'?m.body:(m.summary||m.body)
+    const segments=speechSegments(raw)
+    const index=opts.segment==null?0:Number(opts.segment)
+    requireThat(Number.isInteger(index)&&index>=0&&index<segments.length,'Passage audio introuvable.')
+    const chunk=segments[index]
+    const requested=typeof opts.voice==='string'&&opts.voice.trim()?opts.voice.trim():
+      typeof prefs.voice==='string'?prefs.voice.trim():''
+    const wantKyutai=!requested||requested.startsWith('kyutai:')
+    if(wantKyutai){
+      try{
+        const out=await this.speakWithKyutai(chunk,requested||'kyutai:estelle')
+        return {...out,text:raw,segment:index,total:segments.length}
+      }catch(error){
+        if(error?.fatal)throw error
+        if(process.platform!=='darwin')throw Error('Le service vocal Kyutai ne répond pas sur ce poste. Le texte reste disponible.',{cause:error})
+      }
+    }
+    const out=await this.speakWithMac(chunk,wantKyutai?'':requested,prefs.speed)
+    return {...out,text:raw,segment:index,total:segments.length}
   }
 }

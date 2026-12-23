@@ -97,12 +97,13 @@ function playerControls(m){
   if(m.meta.partial)return ''
   if(preparing?.id===m.id)return button('stop','X','Préparation…','Annuler la lecture avant le début du son.','audioBtn small',m.id)
   if(player?.id===m.id){
-    return '<div class="audioPlayer">'+button('play',player.audio.paused?'Play':'Pause','','Lire ou suspendre la version orale.','small',m.id)+
-      '<input type="range" min="0" max="1000" value="0" aria-label="Position de lecture" data-tip="Revenir à un passage du fichier vocal préparé par macOS.">'+
-      '<time></time>'+button('stop','X','','Fermer le lecteur et effacer le son temporaire.','small')+'</div>'
+    const part=player.total>1?'<span class="audioPart">'+(player.segment+1)+'/'+player.total+'</span>':''
+    const next=player.total>1&&player.segment+1<player.total?button('nextSegment','SkipForward','','Passer au passage suivant.','small',m.id):''
+    return '<div class="audioPlayer">'+button('play',player.audio.paused?'Play':'Pause','','Lire ou suspendre la lecture vocale.','small',m.id)+
+      '<input type="range" min="0" max="1000" value="0" aria-label="Position de lecture" data-tip="Se déplacer dans le passage en cours.">'+
+      part+'<time></time>'+next+button('stop','X','','Arrêter la lecture et libérer le son temporaire.','small')+'</div>'
   }
-  return button('listen','Play','Écouter',m.summary?'Lire la version courte avec la voix du Mac.':
-    m.body.length>500?'Produire une réponse orale courte avec le modèle local puis la lire avec la voix du Mac.':'Lire cette réponse avec la voix du Mac.','audioBtn small',m.id)
+  return button('listen','Play','Écouter',activeVersion(m)?'Lire la version courte à voix haute.':'Lire cette réponse à voix haute (lecture progressive).','audioBtn small',m.id)
 }
 function assistant(m,j){
   const a=agent(m.meta.target)||{name:s.agents.find(a=>a.address===m.meta.sender)?.name||'Correspondant Bridget'}
@@ -180,10 +181,67 @@ export function chunk(e){
   if(near)host.scrollTop=host.scrollHeight
 }
 
+function speedRate(){
+  return clamp((Number(s.prefs.speed)||175)/175,0.7,1.5)
+}
+function buildAudio(voice){
+  // Une autre machine peut encore transmettre l'ancien Buffer sérialisé.
+  const bytes=typeof voice.audio==='string'?Uint8Array.from(atob(voice.audio),c=>c.charCodeAt(0)):
+    new Uint8Array(voice.audio?.data??voice.audio)
+  const url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}))
+  const audio=new Audio(url)
+  audio.playbackRate=speedRate()
+  audio.preservesPitch=true
+  return {audio,url}
+}
+function prefetchSegment(current,index){
+  if(!current||player!==current||index>=current.total||current.cache.has(index))return
+  const promise=api.speak({id:current.id,segment:index,source:current.source}).then(voice=>{
+    if(player!==current)return null
+    return buildAudio(voice)
+  })
+  promise.catch(()=>{})
+  current.cache.set(index,promise)
+}
+async function advanceSegment(current){
+  if(!current||player!==current||current.advancing||current.segment+1>=current.total)return
+  current.advancing=true
+  const nextIndex=current.segment+1
+  if(!current.cache.has(nextIndex))prefetchSegment(current,nextIndex)
+  const pending=current.cache.get(nextIndex)
+  current.cache.delete(nextIndex)
+  try{
+    const next=await pending
+    if(!next||player!==current){
+      if(next)URL.revokeObjectURL(next.url)
+      return
+    }
+    const oldAudio=current.audio,oldUrl=current.url
+    oldAudio.onended=oldAudio.ontimeupdate=oldAudio.onloadedmetadata=oldAudio.onpause=oldAudio.onplay=null
+    oldAudio.pause()
+    oldAudio.removeAttribute('src')
+    URL.revokeObjectURL(oldUrl)
+    current.audio=next.audio
+    current.url=next.url
+    current.segment=nextIndex
+    current.advancing=false
+    if(s.f?.id!==current.thread){stopVoice();return}
+    renderConversation()
+    prefetchSegment(current,nextIndex+1)
+    await playVoice(current)
+  }catch(error){
+    if(player===current){
+      stopVoice()
+      renderConversation()
+      toast(error?.message||'La suite de la lecture audio a été interrompue.',true)
+    }
+  }
+}
 function wirePlayer(){
   const rail=$('.audioPlayer')
   if(!rail||!player)return
-  const {audio}=player
+  const current=player
+  const {audio}=current
   const slider=$('input',rail)
   slider.oninput=()=>{if(audio.duration)audio.currentTime=audio.duration*Number(slider.value)/1000}
   const tick=()=>{
@@ -200,7 +258,11 @@ function wirePlayer(){
       b.setAttribute('aria-label',audio.paused?'Reprendre la lecture':'Mettre en pause')
     }
   }
-  audio.ontimeupdate=audio.onloadedmetadata=audio.onpause=audio.onplay=audio.onended=tick
+  audio.ontimeupdate=audio.onloadedmetadata=audio.onpause=audio.onplay=tick
+  audio.onended=()=>{
+    tick()
+    if(player===current&&current.segment+1<current.total)advanceSegment(current)
+  }
   tick()
 }
 // play() peut rester en attente pendant que la personne suspend déjà le son.
@@ -225,10 +287,17 @@ function toggleVoice(){
 export function stopVoice(){
   preparing=null
   if(!player)return
-  player.audio.pause()
-  player.audio.removeAttribute('src')
-  URL.revokeObjectURL(player.url)
+  const current=player
   player=null
+  current.attempt=null
+  current.audio.onended=current.audio.ontimeupdate=current.audio.onloadedmetadata=current.audio.onpause=current.audio.onplay=null
+  current.audio.pause()
+  current.audio.removeAttribute('src')
+  URL.revokeObjectURL(current.url)
+  for(const promise of current.cache.values()){
+    promise.then(item=>{if(item?.url)URL.revokeObjectURL(item.url)}).catch(()=>{})
+  }
+  current.cache.clear()
 }
 function textOf(id){
   const m=message(id)
@@ -238,7 +307,7 @@ function textOf(id){
 async function withWriter(id,b,listen){
   const m=message(id)
   const owner=job(m.job)
-  if(!m.summary&&(!listen||m.body.length>500)&&!s.prefs.writer&&owner?.kind!=='local')return go('settings','responses')
+  if(!listen&&!m.summary&&!s.prefs.writer&&owner?.kind!=='local')return go('settings','responses')
   const before=b.innerHTML
   b.disabled=true
   b.innerHTML='<i class="spinning">'+icon('LoaderCircle',14)+'</i>'+(listen?'Préparation':'Résumé en cours')
@@ -250,11 +319,12 @@ async function withWriter(id,b,listen){
     }else{
       stopVoice()
       const request={id:m.id}
+      const source=activeVersion(m)?'summary':'body'
       preparing=request
       renderConversation()
       let voice
       try{
-        voice=await api.speak({id:m.id})
+        voice=await api.speak({id:m.id,segment:0,source})
       }catch(error){
         if(preparing!==request)return
         preparing=null
@@ -263,16 +333,12 @@ async function withWriter(id,b,listen){
       }
       if(preparing!==request||s.f?.id!==m.thread)return
       preparing=null
-      // Une autre machine peut encore transmettre l'ancien Buffer sérialisé.
-      const bytes=typeof voice.audio==='string'?Uint8Array.from(atob(voice.audio),c=>c.charCodeAt(0)):
-        new Uint8Array(voice.audio?.data??voice.audio)
-      const url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}))
-      const audio=new Audio(url)
-      player={id:m.id,audio,url}
-      if(voice.text!==m.body){
-        versions.set(m.id,true)
-        await go('reload')
-      }else renderConversation()
+      const {audio,url}=buildAudio(voice)
+      const total=Math.max(1,Number(voice.total)||1)
+      const segment=Math.max(0,Number(voice.segment)||0)
+      player={id:m.id,thread:m.thread,source,segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
+      renderConversation()
+      if(segment+1<total)prefetchSegment(player,segment+1)
       if(player?.audio===audio)await playVoice(player)
     }
   }finally{if(b.isConnected){b.innerHTML=before;b.disabled=false}}
@@ -318,6 +384,7 @@ export function startConversation(){
     shorten:(id,b)=>withWriter(id,b,false),
     listen:(id,b)=>withWriter(id,b,true),
     play:toggleVoice,
+    nextSegment(){if(player)advanceSegment(player)},
     stop(){stopVoice();renderConversation()},
     receipt:key=>go('panel',{type:'receipts',id:key,label:'Reçu'}),
     async job(key){

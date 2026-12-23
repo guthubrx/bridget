@@ -37,7 +37,7 @@ function safeSettings(value={}) {
   for(const k of ['writer','voice','summaryInstructions','titleInstructions','kairnProject','kairnUrl','consoleUrl']){
     if(typeof value[k]==='string')o[k]=value[k].trim().slice(0,800)
   }
-  if(value.speed)o.speed=Math.min(240,Math.max(100,Number(value.speed)||175))
+  if(value.speed)o.speed=Math.min(260,Math.max(100,Number(value.speed)||175))
   if(value.runtime)o.runtime=runtimeFields(value.runtime)
   if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
   if(value.savedModels)o.savedModels=value.savedModels.filter(v=>typeof v==='string').slice(0,40)
@@ -290,7 +290,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     models:()=>local.models(),
     voices:()=>local.voices(),
     transform:({id,kind})=>local.transform(s,id,kind),
-    speak:({id})=>local.speak(s,id),
+    speak:({id,segment,source,voice})=>local.speak(s,id,{segment,source,voice}),
     items:({id,offset})=>links.items(id,offset),
     link:({id,item,share})=>links.link(id,item,share),
     knowledge:({id})=>links.context(id),

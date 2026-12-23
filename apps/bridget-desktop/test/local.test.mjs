@@ -5,9 +5,89 @@ import {randomUUID} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {execFileSync} from 'node:child_process'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { Store } from '../main/store.mjs'
 import { Workspace } from '../main/workspace.mjs'
-import { Local, shortRequest } from '../main/local.mjs'
+import { Local, shortRequest, speechText, speechSegments } from '../main/local.mjs'
+
+test('speechText nettoie le code, les liens bruts et les chemins longs',()=>{
+  const raw='### Titre\nVoici **le bilan** avec [Kairn](https://roadmap.cartae.app) et /Users/moi/secret/fichier.txt.\n```js\nconst x = 1\n```\nSuite après le code.'
+  const cleaned=speechText(raw)
+  assert.ok(!cleaned.includes('const x'))
+  assert.ok(!cleaned.includes('/Users/moi'))
+  assert.ok(!cleaned.includes('https://'))
+  assert.ok(cleaned.includes('le bilan'))
+  assert.ok(cleaned.includes('Kairn'))
+  assert.ok(cleaned.includes('Suite après le code.'))
+  assert.equal(speechText('```sh\necho ok\n```'),'Réponse technique uniquement.')
+})
+
+test('speechSegments découpe une longue réponse avec un premier passage court',()=>{
+  const long='Première phrase claire sur le déploiement. '.repeat(2)+
+    'Deuxième paragraphe plus long qui détaille les six machines, le contrôle de version et la vérification finale. '.repeat(5)
+  const segments=speechSegments(long)
+  assert.ok(segments.length>=3)
+  assert.ok(segments[0].length<=160)
+  assert.ok(segments.every(s=>s.length<=320))
+})
+
+test('la voix utilise Kyutai en priorité par segments sans Ollama, avec repli macOS',async t=>{
+  const fakeWav=Buffer.concat([Buffer.from('RIFF'),Buffer.alloc(4),Buffer.from('WAVEfmt '),Buffer.alloc(48)])
+  const calls=[]
+  const server=createServer((req,res)=>{
+    if(req.url==='/voices'){
+      res.writeHead(200,{'Content-Type':'application/json'})
+      res.end(JSON.stringify({ok:true,engine:'kyutai-pocket-tts',defaultVoice:'kyutai:estelle',cloning:false,
+        pendingCustomVoices:['Sophie'],voices:[{id:'kyutai:estelle',label:'Estelle (Kyutai, FR)',lang:'fr',kind:'builtin'}]}))
+      return
+    }
+    if(req.url==='/synthesize'){
+      let body=''
+      req.on('data',c=>{body+=c})
+      req.on('end',()=>{
+        const parsed=JSON.parse(body)
+        calls.push(parsed)
+        if(parsed.voice==='kyutai:custom:sophie'){
+          res.writeHead(403,{'Content-Type':'application/json'})
+          res.end(JSON.stringify({ok:false,error:'Clonage non activé.'}))
+          return
+        }
+        res.writeHead(200,{'Content-Type':'audio/wav','X-TTS-Voice':parsed.voice,'X-TTS-Duration-Ms':'1800'})
+        res.end(fakeWav)
+      })
+      return
+    }
+    res.writeHead(404);res.end()
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>server.close())
+  const prevUrl=process.env.BRIDGET_TTS_URL
+  process.env.BRIDGET_TTS_URL='http://127.0.0.1:'+server.address().port
+  t.after(()=>{if(prevUrl===undefined)delete process.env.BRIDGET_TTS_URL;else process.env.BRIDGET_TTS_URL=prevUrl})
+
+  const local=new Local()
+  const catalog=await local.voices()
+  assert.equal(catalog.engine,'kyutai')
+  assert.equal(catalog.defaultVoice,'kyutai:estelle')
+  assert.deepEqual(catalog.pendingCustomVoices,['Sophie'])
+  assert.ok(catalog.voices.some(v=>v.id==='kyutai:estelle'))
+
+  const longBody=('Voici un bilan complet de la livraison sur les six machines actives. ').repeat(12)
+  const fakeStore={must:()=>({role:'assistant',body:longBody}),pref:()=>({})}
+  const first=await local.speak(fakeStore,1,{segment:0,source:'body'})
+  assert.equal(first.engine,'kyutai')
+  assert.equal(first.voice,'kyutai:estelle')
+  assert.equal(first.segment,0)
+  assert.ok(first.total>=2)
+  assert.equal(Buffer.from(first.audio,'base64').toString('ascii',0,4),'RIFF')
+  const second=await local.speak(fakeStore,1,{segment:1,source:'body'})
+  assert.equal(second.segment,1)
+  assert.equal(calls.length,2)
+  assert.notEqual(calls[0].text,calls[1].text)
+  await assert.rejects(local.speak({must:()=>({role:'assistant',body:'Bonjour.'}),pref:()=>({voice:'kyutai:custom:sophie'})},1),/Clonage non activé/)
+})
 
 test('la voix garde son format WAV sur la liaison du bureau et du navigateur',{skip:process.platform!=='darwin'},async()=>{
   const voice=await new Local().speak({must:()=>({role:'assistant',body:'Bonjour.'}),pref:()=>({})},1)
