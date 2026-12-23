@@ -218,8 +218,8 @@ function generation(host){
     check('showAllBriefModels','Afficher tous les modèles (choix avancé)',false,'Par défaut, seuls les cinq modèles rapides sont proposés.')+
     '<div class="sources" aria-live="polite" aria-busy="true">'+waiting('Lecture des modèles de résumé')+'</div>'+
     '<p class="note briefPrivacy"></p></div>'
-  const projectToggle=activeProject?check('projectBriefDisabled','Désactiver le résumé vocal pour « '+activeProject.name+' »',
-    Boolean(activeProject.settings?.spokenBriefDisabled),'Les réponses de ce projet seront toujours lues en texte complet.'):''
+  const projectToggle=activeProject?check('projectBriefDisabled','Désactiver le résumé vocal pour le projet « '+activeProject.name+' »',
+    Boolean(activeProject.settings?.spokenBriefDisabled),'Les réponses du projet « '+activeProject.name+' » seront toujours lues en texte complet.'):''
   const ollamaBlock=isRemote?'':
     head('Rédaction locale facultative (Ollama)','Pour le bouton Résumer et les titres automatiques sur ce Mac.')+
     '<div class="models">'+choiceField('writer','Modèle de rédaction','Utiliser celui du fil local',prefs.writer,'Lecture des modèles locaux')+'</div>'+

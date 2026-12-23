@@ -58,7 +58,7 @@ button:active:not(:disabled){filter:brightness(.95)}
 .waiting svg,.spinning{animation:spin 1.4s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 #hint,#toast{position:fixed;max-width:min(360px,calc(100vw - 20px));font-size:12px;line-height:1.55;white-space:pre-line;overflow-wrap:anywhere;box-shadow:var(--shadow);border-radius:9px;pointer-events:none;padding:9px 12px;color:#fafaff;background:#252a3d;z-index:2000;letter-spacing:-.006em}
-#toast{bottom:22px;left:50%;transform:translateX(-50%);max-width:min(530px,85vw);font-size:13px;z-index:1900}
+#toast{top:56px;right:18px;bottom:auto;left:auto;transform:none;max-width:min(420px,calc(100vw - 36px));font-size:13px;z-index:1900}
 #toast.bad{background:#772e34;color:white}
 html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;background:#eeeff6}
 .menu{position:fixed;min-width:218px;width:max-content;max-width:min(400px,95vw);max-height:calc(100dvh - 16px);overflow:auto;padding:5px;background:var(--panel);border:var(--line);border-radius:11px;box-shadow:var(--shadow);z-index:900}
