@@ -344,7 +344,7 @@ impl DelegationStore {
             .optional()
             .map_err(|e| e.to_string())?;
         payload
-            .map(|p| serde_json::from_str(&p).map_err(|e| e.to_string()))
+            .map(|p| crate::delegation::parse_task(&p))
             .transpose()
     }
 
@@ -389,7 +389,7 @@ impl DelegationStore {
         let result: Vec<Task> = rows
             .map(|r| {
                 r.map_err(|e| e.to_string())
-                    .and_then(|p| serde_json::from_str(&p).map_err(|e| e.to_string()))
+                    .and_then(|p| crate::delegation::parse_task(&p))
             })
             .collect::<Result<_, _>>()?;
         if result.len() > 4096 {
@@ -405,9 +405,10 @@ impl DelegationStore {
         let roots: Vec<Task> = statement
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?
-            .map(|r| {
+            .filter_map(|r| {
                 r.map_err(|e| e.to_string())
-                    .and_then(|p| serde_json::from_str(&p).map_err(|e| e.to_string()))
+                    .and_then(|p| crate::delegation::known_task(&p))
+                    .transpose()
             })
             .collect::<Result<_, _>>()?;
         // Une racine qui n'est le parent de personne est un arbre d'une tâche : pas de requête récursive.
@@ -416,7 +417,12 @@ impl DelegationStore {
         let mut trees = Vec::new();
         for root in roots {
             let mut tree = if parents.contains(&root.task_id) {
-                self.descendants(&root.task_id)?
+                match self.descendants(&root.task_id) {
+                    Ok(tree) => tree,
+                    // Un descendant illisible ici : l'arbre entier est conservé.
+                    Err(code) if code == crate::delegation::TASK_FORMAT_NEWER => continue,
+                    Err(error) => return Err(error),
+                }
             } else {
                 Vec::new()
             };

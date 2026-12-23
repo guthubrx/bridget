@@ -1479,6 +1479,57 @@ pub fn validate_task_quality(
     }
 }
 
+/// Refus d'une mission écrite par une version plus récente de Bridget.
+pub(crate) const TASK_FORMAT_NEWER: &str = "task_format_newer";
+
+/// Lecture d'une mission enregistrée. Un champ ou une valeur inconnus viennent
+/// d'une version plus récente : `TASK_FORMAT_NEWER`. Toute autre anomalie reste
+/// l'erreur de lecture d'origine.
+pub(crate) fn parse_task(payload: &str) -> Result<Task, String> {
+    serde_json::from_str(payload).map_err(|error| {
+        let detail = error.to_string();
+        if error.is_data()
+            && (detail.starts_with("unknown field") || detail.starts_with("unknown variant"))
+        {
+            TASK_FORMAT_NEWER.into()
+        } else {
+            detail
+        }
+    })
+}
+
+/// Pour les lectures groupées après un retour de version : une seule mission au
+/// format plus récent arrêtait le démarrage de tout le service. Elle est laissée
+/// intacte, jamais relancée ni convertie, et signalée une fois.
+pub(crate) fn known_task(payload: &str) -> Result<Option<Task>, String> {
+    match parse_task(payload) {
+        Ok(task) => Ok(Some(task)),
+        Err(code) if code == TASK_FORMAT_NEWER => {
+            static WARNED: std::sync::LazyLock<
+                std::sync::Mutex<std::collections::BTreeSet<String>>,
+            > = std::sync::LazyLock::new(Default::default);
+            let task_id = serde_json::from_str::<serde_json::Value>(payload)
+                .ok()
+                .and_then(|value| value["task_id"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            if WARNED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(task_id.clone())
+            {
+                log::warn!(
+                    "bridget_task_format_newer {}",
+                    serde_json::json!({"task_id":task_id,"scope":"this_task",
+                        "effect":"left_untouched",
+                        "next_action":"Revenir à une version de Bridget au moins aussi récente que celle qui a écrit cette mission. Les autres missions continuent."})
+                );
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 const PENDING_DELEGATIONS_WHERE: &str = "json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available') OR (json_extract(payload,'$.state')='result_available' AND (json_extract(payload,'$.result_sent')=0 OR coalesce(json_extract(payload,'$.cleanup_done'),0)=0)) OR (json_extract(payload,'$.state')='failed' AND coalesce(json_extract(payload,'$.cleanup_done'),0)=0) OR (json_extract(payload,'$.state')='cancelled' AND (json_extract(payload,'$.workspace') IS NOT NULL OR json_extract(payload,'$.commit_view_prepare') IS NOT NULL) AND coalesce(json_extract(payload,'$.cleanup_done'),0)=0)";
 
 impl DelegationStore {
@@ -3093,7 +3144,9 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
                 .map_err(|error| error.to_string())?;
             for row in rows {
                 let (payload, request_id) = row.map_err(|error| error.to_string())?;
-                let task = decode(payload)?;
+                let Some(task) = known_task(&payload)? else {
+                    continue;
+                };
                 if seen.insert(task.task_id.clone()) {
                     out.push((task, request_id));
                 }
@@ -3132,9 +3185,7 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        payload
-            .map(|payload| serde_json::from_str(&payload).map_err(|error| error.to_string()))
-            .transpose()
+        payload.map(|payload| parse_task(&payload)).transpose()
     }
 
     /// Recherche exacte du `task_id` par `(owner, request_id)` via l'index unique
@@ -3261,6 +3312,28 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         Ok(out)
     }
 
+    /// Enfants des missions au format plus récent : la reprise ne les relance pas
+    /// comme agents ordinaires et l'entretien garde leur entrée de flotte.
+    pub(crate) fn newer_children(&self) -> Result<Vec<String>, String> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT payload, json_extract(payload,'$.child') FROM native_delegations ORDER BY task_id")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|error| error.to_string())?;
+        let mut children = Vec::new();
+        for row in rows {
+            let (payload, child) = row.map_err(|error| error.to_string())?;
+            if matches!(parse_task(&payload), Err(code) if code == TASK_FORMAT_NEWER) {
+                children.push(child.ok_or(TASK_FORMAT_NEWER)?);
+            }
+        }
+        Ok(children)
+    }
+
     pub fn tasks(&self) -> Result<Vec<Task>, String> {
         let mut statement = self
             .conn
@@ -3269,10 +3342,10 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|error| error.to_string())?
-            .map(|row| {
-                row.map_err(|error| error.to_string()).and_then(|payload| {
-                    serde_json::from_str(&payload).map_err(|error| error.to_string())
-                })
+            .filter_map(|row| {
+                row.map_err(|error| error.to_string())
+                    .and_then(|payload| known_task(&payload))
+                    .transpose()
             })
             .collect()
     }
@@ -3357,10 +3430,10 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|error| error.to_string())?
-            .map(|row| {
-                row.map_err(|error| error.to_string()).and_then(|payload| {
-                    serde_json::from_str(&payload).map_err(|error| error.to_string())
-                })
+            .filter_map(|row| {
+                row.map_err(|error| error.to_string())
+                    .and_then(|payload| known_task(&payload))
+                    .transpose()
             })
             .collect()
     }
@@ -3409,8 +3482,9 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
                 .map_err(|error| error.to_string())?;
             for row in rows {
                 let payload = row.map_err(|error| error.to_string())?;
-                let task: Task =
-                    serde_json::from_str(&payload).map_err(|error| error.to_string())?;
+                let Some(task) = known_task(&payload)? else {
+                    continue;
+                };
                 let count = per_owner.entry(task.owner.clone()).or_insert(0);
                 if *count < 16 {
                     *count += 1;
@@ -3466,8 +3540,9 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
                 .map_err(|error| error.to_string())?;
             for row in rows {
                 let payload = row.map_err(|error| error.to_string())?;
-                let task: Task =
-                    serde_json::from_str(&payload).map_err(|error| error.to_string())?;
+                let Some(task) = known_task(&payload)? else {
+                    continue;
+                };
                 found.insert(task.mission.clone(), task);
             }
         }

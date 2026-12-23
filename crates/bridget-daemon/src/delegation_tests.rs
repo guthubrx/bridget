@@ -3393,3 +3393,61 @@ fn for_missions_filtre_les_echecs_sans_resultat_non_closables() {
     assert!(found.contains_key("m-remote-end"));
     assert!(found.contains_key("m-result"));
 }
+
+/// Retour de version : une mission écrite avec un champ inconnu arrêtait tout le
+/// démarrage. Elle reste intacte et invisible, les autres restent lisibles.
+#[test]
+fn newer_task_format_never_blocks_the_other_missions() {
+    let root = std::env::temp_dir().join(format!("bridget-newer-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let store = DelegationStore::open(&root.join("state.db")).unwrap();
+    let mut ordinary = legacy_task151();
+    ordinary.task_id = "00000000-0000-4000-8000-000000000001".into();
+    ordinary.state = "working".into();
+    store.insert(&ordinary, "connue", b"canonical").unwrap();
+    let mut newer = legacy_task151();
+    newer.task_id = "00000000-0000-4000-8000-000000000002".into();
+    newer.mission = uuid::Uuid::new_v4().to_string();
+    newer.child = uuid::Uuid::new_v4().to_string();
+    newer.owner = "autre".into();
+    newer.state = "working".into();
+    store.insert(&newer, "recente", b"canonical").unwrap();
+    let write = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut payload = serde_json::to_value(&newer).unwrap();
+        edit(&mut payload);
+        store
+            .conn
+            .execute(
+                "UPDATE native_delegations SET payload=?1 WHERE task_id=?2",
+                rusqlite::params![payload.to_string(), newer.task_id],
+            )
+            .unwrap();
+        payload.to_string()
+    };
+    let ids = |tasks: Vec<Task>| tasks.into_iter().map(|t| t.task_id).collect::<Vec<_>>();
+    for edit in [
+        (&|p: &mut serde_json::Value| p["request"]["context"] = "neutral".into())
+            as &dyn Fn(&mut serde_json::Value),
+        &|p| p["request"]["posture"] = "posture_future".into(),
+    ] {
+        let written = write(edit);
+        assert_eq!(ids(store.tasks().unwrap()), [ordinary.task_id.clone()]);
+        assert_eq!(ids(store.pending().unwrap()), [ordinary.task_id.clone()]);
+        assert_eq!(store.get(&newer.task_id).unwrap_err(), TASK_FORMAT_NEWER);
+        let kept: String = store
+            .conn
+            .query_row(
+                "SELECT payload FROM native_delegations WHERE task_id=?1",
+                [&newer.task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, written, "la mission récente reste intacte");
+    }
+    // Une donnée abîmée reste bloquante : elle ne vient pas d'une version plus récente.
+    write(&|p| p["created_at"] = "hier".into());
+    assert!(store.tasks().is_err());
+    assert!(store.pending().is_err());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}

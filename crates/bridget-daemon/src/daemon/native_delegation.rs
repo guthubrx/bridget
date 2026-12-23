@@ -18976,7 +18976,7 @@ pub(super) fn fail_restart(st: &DaemonState, task: &mut Task, reason: &str) -> R
 /// sur-compter. La fermeture des groupes précède cette décision au démarrage.
 pub(super) fn prepare_restart(st: &mut DaemonState) -> Result<HashSet<String>, String> {
     super::native_child_requests::prepare_restart(st)?;
-    let mut children = HashSet::new();
+    let mut children: HashSet<String> = st.delegation_store.newer_children()?.into_iter().collect();
     let now = unix_timestamp();
     let mut tasks = st.delegation_store.tasks()?;
     tasks.sort_by_key(|task| task.state == "queued");
@@ -24240,6 +24240,11 @@ pub(super) fn prune_decommissioned_fleet_children(st: &DaemonState) -> usize {
 ///
 /// Les agents nommés (non-UUID), les tâches actives/gardées et les présences vivantes restent toujours protégés.
 pub(super) fn prune_stopped_fleet_children(st: &DaemonState, now: i64) -> usize {
+    if !matches!(st.delegation_store.newer_children(), Ok(children) if children.is_empty()) {
+        // Le sort de ces enfants n'est pas lisible par cette version.
+        warn!("entretien: mission au format plus récent, purge fleet.json (stopped) suspendue");
+        return 0;
+    }
     let (tasks, launching) = match (
         st.delegation_store.tasks(),
         st.idempotency.spawn_commands(&st.fleet.supervisor_scope()),

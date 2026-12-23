@@ -13274,6 +13274,46 @@ fn native152_rouge_identite_frontiere_instance_neuve_flotte_ancienne() {
     cleanup(&config);
 }
 
+/// Retour de version avec une mission locale encore en cours, écrite par une
+/// version plus récente : le démarrage continue, sans relancer ni modifier l'enfant.
+#[test]
+fn newer_running_local_mission_does_not_stop_the_restart() {
+    let (shared, config, task, _parent, _child) = mission_152(false);
+    let st = &mut *shared.lock().unwrap();
+    let payload = || {
+        rusqlite::Connection::open(&config.db_path)
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM native_delegations WHERE task_id=?1",
+                [&task.task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    rusqlite::Connection::open(&config.db_path)
+        .unwrap()
+        .execute(
+            "UPDATE native_delegations SET payload=json_set(payload,'$.request.context','neutral') WHERE task_id=?1",
+            [&task.task_id],
+        )
+        .unwrap();
+    let written = payload();
+    reouvrir_flotte_152(st, &config);
+    let before = serde_json::to_value(st.fleet.desired_fleet().unwrap()).unwrap();
+    assert!(before["equipiers"].get(&task.child).is_some());
+    let recoveries =
+        super::super::reserve_managed_recoveries(st, unix_timestamp()).expect("le service démarre");
+    assert!(recoveries.iter().all(|r| r.0.lease.name != task.child));
+    assert_eq!(
+        serde_json::to_value(st.fleet.desired_fleet().unwrap()).unwrap()["equipiers"][&task.child],
+        before["equipiers"][&task.child],
+        "entrée de flotte inchangée"
+    );
+    assert_eq!(payload(), written, "mission inchangée");
+    assert_eq!(prune_stopped_fleet_children(st, unix_timestamp()), 0);
+    cleanup(&config);
+}
+
 #[test]
 fn native152_panne_echeance_et_identite_refusees() {
     for (case, expected) in [
