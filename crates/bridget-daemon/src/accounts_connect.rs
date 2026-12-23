@@ -276,6 +276,8 @@ pub(crate) struct ConnectionTarget {
     pub command: String,
     pub profile_dir: Option<String>,
     pub registry_path: String,
+    /// Machine qui tient ce registre : un même chemin existe sur plusieurs machines.
+    pub registry_host: String,
     pub is_local: bool,
 }
 
@@ -291,6 +293,8 @@ pub(crate) struct ConnectionStatus {
     pub profile_dir: Option<String>,
     #[serde(default)]
     pub registry_path: String,
+    #[serde(default)]
+    pub registry_host: String,
     pub is_local: bool,
     pub auth_state: String,
     pub detail: String,
@@ -610,6 +614,7 @@ fn extract_connections_from_registry(
             command: def.command.clone(),
             profile_dir,
             registry_path: path.to_string_lossy().into_owned(),
+            registry_host: default_machine.to_string(),
             is_local: machine_id == local_machine,
         });
     }
@@ -978,7 +983,7 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                        email=$(printf '%s' \"$out\" | sed -n 's/.*\"email\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n\
                        printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"${{email:-connecte}}\" \"$email\"\n\
                      else\n\
-                       printf '%s\\tunauthenticated\\tnon connecte\\n' {id}\n\
+                       printf '%s\\tunknown\\tetat non reconnu, a verifier\\n' {id}\n\
                      fi; fi\n"
                 ));
             }
@@ -994,7 +999,7 @@ fn build_probe_script(targets: &[ConnectionTarget]) -> String {
                        {email_sh}\n\
                        printf '%s\\tauthenticated\\t%s\\t%s\\n' {id} \"$line\" \"$_cem\"\n\
                      else\n\
-                       printf '%s\\tunauthenticated\\tnon connecte\\n' {id}\n\
+                       printf '%s\\tunknown\\tetat non reconnu, a verifier\\n' {id}\n\
                      fi; fi\n"
                 ));
             }
@@ -1320,6 +1325,7 @@ pub(crate) fn synthetic_detected_target(
         command: binary.to_string(),
         profile_dir: None,
         registry_path: String::new(),
+        registry_host: String::new(),
         is_local: machine_id == local_machine,
     })
 }
@@ -1346,6 +1352,7 @@ fn probe_machine(
                 command: bin.to_string(),
                 profile_dir: None,
                 registry_path: String::new(),
+                registry_host: String::new(),
                 is_local,
             });
         }
@@ -1422,6 +1429,7 @@ fn probe_machine(
                 managed: t.managed,
                 profile_dir: t.profile_dir,
                 registry_path: t.registry_path,
+                registry_host: t.registry_host,
                 is_local: t.is_local,
                 auth_state,
                 detail,
@@ -1456,6 +1464,7 @@ fn probe_machine(
                     managed: false,
                     profile_dir: None,
                     registry_path: String::new(),
+                    registry_host: String::new(),
                     is_local: cand.is_local,
                     auth_state,
                     detail,
@@ -2140,6 +2149,7 @@ mod tests {
             command: command.into(),
             profile_dir: None,
             registry_path: String::new(),
+            registry_host: String::new(),
             is_local: false,
         };
         assert_eq!(exposed_engine(&target("/home/u/.local/bin/gclaude")), "glm");
@@ -2361,6 +2371,7 @@ mod tests {
             command: cmd.into(),
             profile_dir: profile.map(str::to_string),
             registry_path: "/home/moi/.cache/bridget-core/agents.json".into(),
+            registry_host: String::new(),
             is_local: false,
         };
 
@@ -2454,6 +2465,7 @@ mod tests {
             command: cmd.into(),
             profile_dir: profile.map(str::to_string),
             registry_path: "/home/moi/.config/bridget/agents.json".into(),
+            registry_host: String::new(),
             is_local: false,
         };
         let grouped = group_machine_accounts(vec![
@@ -2519,6 +2531,7 @@ mod tests {
             command: "gemini".into(),
             profile_dir: None,
             registry_path: String::new(),
+            registry_host: String::new(),
             is_local: false,
         };
         let cmd = build_login_shell_command(&target, false);
@@ -2704,6 +2717,7 @@ mod tests {
             command: "codex".into(),
             profile_dir: None,
             registry_path: "/home/alice/.cache/bridget-core/agents.json".into(),
+            registry_host: String::new(),
             is_local: true,
         };
         // Console distante ou serveur Linux sans navigateur -> --device-auth obligatoire.

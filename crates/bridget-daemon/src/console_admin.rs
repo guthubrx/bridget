@@ -3267,6 +3267,17 @@ pub(crate) struct AccountsPrepareFleetRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct AccountsRemoveFleetRequest {
+    pub connections: Vec<String>,
+    /// Faux ou absent : aperçu seulement, rien n'est modifié.
+    #[serde(default)]
+    pub apply: bool,
+    /// Pour appliquer : l'empreinte `sha256` montrée par l'aperçu, par connexion.
+    #[serde(default)]
+    pub expected: std::collections::BTreeMap<String, Option<String>>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct ModelTierSetRequest {
     pub model: String,
     pub tier: u8,
@@ -3612,6 +3623,272 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
             "prepare_fleet_interrupted",
             &e.to_string(),
             "Préparation interrompue",
+        ),
+    }
+}
+
+/// Motif lu tel quel par l'utilisateur. Le code reste dans le journal du service.
+/// Un aperçu n'écrit jamais : son échec le dit.
+pub(crate) fn remove_refusal_text(error: &str, applying: bool) -> String {
+    for (code, text) in [
+        (
+            "account_profile_in_use",
+            "Ce profil contient une connexion ou des conversations. Il est conservé.",
+        ),
+        (
+            "account_profile_shared",
+            "Une autre connexion utilise encore ce profil. Il est conservé.",
+        ),
+        (
+            "account_not_managed",
+            "Cette connexion n'est pas un profil ajouté par Bridget. Elle est conservée.",
+        ),
+        (
+            "worker_registry_not_found",
+            "Le service Bridget de cette machine ne répond pas. Relancez-le, puis recommencez.",
+        ),
+        (
+            "account_unregistered",
+            "Ce profil ne figure dans aucun registre que cette console peut modifier. Rien n'a été modifié.",
+        ),
+        (
+            "account_machine_mismatch",
+            "Ce nom de profil désigne aussi un compte d'une autre machine. Il est conservé.",
+        ),
+        (
+            "account_still_referenced",
+            "Une règle de choix des comptes nomme encore ce profil. Modifiez d'abord cette règle.",
+        ),
+        (
+            "account_registry_changed",
+            "Ce profil a changé depuis l'aperçu. Actualisez la liste, puis recommencez.",
+        ),
+        (
+            "account_registry_busy",
+            "Une autre modification des comptes est en cours. Recommencez dans un instant.",
+        ),
+    ] {
+        if error.contains(code) {
+            return text.to_string();
+        }
+    }
+    log::warn!("retrait de compte refusé : {error}");
+    if !applying {
+        return "La vérification de ce profil n'a pas abouti. Rien n'a été modifié. Vérifiez que sa machine répond, puis recommencez.".to_string();
+    }
+    "Le retrait n'a pas pu être confirmé. Actualisez la liste pour voir l'état réel. Le détail est dans le journal de Bridget.".to_string()
+}
+
+/// Un registre à interroger, sur la machine qui le tient.
+pub(crate) struct RemoveStep {
+    pub host: String,
+    pub args: Vec<String>,
+}
+
+/// Les registres à interroger pour ce profil : celui du service de sa machine,
+/// celui où la liste l'a lu, puis la liste commune. Un même chemin sur deux
+/// machines désigne deux fichiers.
+pub(crate) fn remove_steps(
+    row: &crate::accounts_connect::ConnectionStatus,
+    profile: &str,
+    master_host: &str,
+    shared: &str,
+) -> Vec<RemoveStep> {
+    let id = row.connection_id.as_str();
+    let step = |host: &str, registry: &[&str]| {
+        let mut args = vec![
+            "remove-slot",
+            "--slot",
+            id.strip_prefix("account-").unwrap_or(id),
+            "--machine",
+            &row.machine_id,
+        ];
+        args.extend(registry);
+        // Le dossier se contrôle sur sa machine, même si ce registre ignore le profil.
+        if host == row.machine_id {
+            args.extend(["--check-profile", "--profile-dir", profile]);
+        }
+        RemoveStep {
+            host: host.to_string(),
+            args: args.into_iter().map(str::to_string).collect(),
+        }
+    };
+    let mut steps = vec![step(&row.machine_id, &["--worker-registry"])];
+    let listed = (row.registry_host.as_str(), row.registry_path.as_str());
+    if !listed.0.is_empty() && !listed.1.is_empty() && listed != (master_host, shared) {
+        steps.push(step(listed.0, &["--registry", listed.1]));
+    }
+    steps.push(step(master_host, &["--registry", shared]));
+    steps
+}
+
+/// Interroge tous les registres avant d'écrire, puis retire le profil de ceux qui
+/// le connaissent, la liste commune en dernier : tant qu'elle garde la ligne, une
+/// relance retrouve le profil et reprend. L'empreinte montrée est celle du dernier
+/// registre qui connaît le profil. Rend vrai si le retrait s'est arrêté en route.
+pub(crate) fn run_remove_steps(
+    steps: &[RemoveStep],
+    shown: Option<&str>,
+    apply: bool,
+    run: &mut dyn FnMut(&RemoveStep, Option<&str>) -> Result<Value, String>,
+) -> Result<(Value, bool), String> {
+    let mut known = Vec::new();
+    for step in steps {
+        let view = run(step, None)?;
+        if view["status"] != "absent" {
+            known.push((step, view));
+        }
+    }
+    let (_, last) = known.last().ok_or("account_unregistered")?;
+    let last = last.clone();
+    if !apply {
+        return Ok((last, false));
+    }
+    if shown.is_none() || shown != last["sha256"].as_str() {
+        return Err("account_registry_changed".into());
+    }
+    for (rank, (step, view)) in known.iter().enumerate() {
+        let sha = view["sha256"].as_str().ok_or("account_registry_changed")?;
+        if let Err(error) = run(step, Some(sha)) {
+            if rank == 0 {
+                return Err(error);
+            }
+            log::warn!("retrait de compte incomplet : {error}");
+            return Ok((last, true));
+        }
+    }
+    Ok((last, false))
+}
+
+/// Seul un profil constaté déconnecté se retire : un état inconnu, une machine
+/// muette ou un trousseau verrouillé ne prouvent rien.
+pub(crate) fn remove_state_refusal(
+    row: Option<&crate::accounts_connect::ConnectionStatus>,
+) -> Option<String> {
+    let Some(row) = row else {
+        return Some(
+            "Cette connexion n'apparaît plus dans la liste de cette console. Actualisez-la.".into(),
+        );
+    };
+    if !row.managed || !row.connection_id.starts_with("account-") {
+        return Some(remove_refusal_text("account_not_managed", false));
+    }
+    match row.auth_state.as_str() {
+        "unauthenticated" => None,
+        "authenticated" => Some(
+            "Ce compte est connecté sur cette machine. Déconnectez-le avant de le retirer.".into(),
+        ),
+        _ => Some("L'état de cette connexion n'a pas pu être vérifié. Elle est conservée.".into()),
+    }
+}
+
+/// Retire des profils inutilisés de leur machine, puis du maître. Un aperçu
+/// refait exactement les mêmes contrôles ; l'application les refait tous.
+pub(crate) async fn route_api_accounts_remove_fleet(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(req): Json<AccountsRemoveFleetRequest>,
+) -> Response {
+    if let Err((status, code, msg)) = check_private_auth(&state, &headers, true) {
+        return error_response(status, code, msg, &format!("Refusé : {msg}"));
+    }
+    let reg = state.registry_override_ref();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        if req.connections.is_empty() || req.connections.len() > 16 {
+            return Err("Choisissez entre 1 et 16 profils à retirer.".into());
+        }
+        let local_machine = crate::accounts_connect::local_machine_name();
+        let master = crate::accounts_connect::resolve_federation_master()
+            .ok_or_else(|| "Aucun maître de fédération détecté.".to_string())?;
+        let status = crate::accounts_connect::collect_fleet_status(reg.as_deref())?;
+        let arbitrage = load_master_arbitrage(&local_machine);
+        let shared = master.registry_path().display().to_string();
+        let mut items = Vec::new();
+        let mut freed = 0u64;
+        for id in req.connections.iter().collect::<std::collections::BTreeSet<_>>() {
+            let row = status.connections.iter().find(|c| c.connection_id == *id);
+            // Une ligne peut représenter plusieurs connexions du même dossier.
+            let holders = status
+                .connections
+                .iter()
+                .filter(|c| c.connection_id == *id || c.covered_connections.contains(id))
+                .count();
+            let grouped = row.is_none() && holders > 0;
+            // La console épingle un profil jamais vérifié par moteur, machine et dossier.
+            let place = row.map(|row| {
+                let folder = row.profile_dir.as_deref().unwrap_or("default");
+                format!("{}:{}:{folder}", row.engine, row.machine_id)
+            });
+            let ruled = arbitrage.policies.values().any(|policy| {
+                policy
+                    .pinned_account
+                    .iter()
+                    .chain(&policy.relay_order)
+                    .any(|named| {
+                        named.trim().eq_ignore_ascii_case(id) || Some(named.trim()) == place.as_deref()
+                    })
+            });
+            let refusal = if holders > 1 {
+                Some("Ce nom de profil existe sur plusieurs machines. Bridget ne sait pas encore choisir lequel retirer : ils sont conservés.".to_string())
+            } else if grouped {
+                Some(remove_refusal_text("account_profile_shared", false))
+            } else if ruled {
+                Some(remove_refusal_text("account_still_referenced", false))
+            } else {
+                remove_state_refusal(row)
+            };
+            if let Some(reason) = refusal {
+                let status = if row.is_some() || grouped { "kept" } else { "absent" };
+                items.push(json!({"connection_id": id, "status": status, "reason": reason}));
+                continue;
+            }
+            let row = row.expect("refus rendu si la connexion est absente");
+            let Some(profile) = row.profile_dir.as_deref().filter(|dir| !dir.is_empty()) else {
+                items.push(json!({"connection_id": id, "machine_id": row.machine_id, "status": "kept",
+                    "reason": remove_refusal_text("account_not_managed", false)}));
+                continue;
+            };
+            let steps = remove_steps(row, profile, &master.host, &shared);
+            let shown = req.expected.get(id).and_then(|sha| sha.as_deref());
+            let outcome = run_remove_steps(&steps, shown, req.apply, &mut |step, sha| {
+                let mut args = step.args.clone();
+                if let Some(sha) = sha {
+                    args.extend(["--expected".into(), sha.into()]);
+                }
+                run_bridget_accounts_on_host(&step.host, &local_machine, &args)
+            });
+            items.push(match outcome {
+                Ok((view, partial)) => {
+                    let models = view["freed_models"].as_u64().unwrap_or(0);
+                    if !partial {
+                        freed += models;
+                    }
+                    json!({"connection_id": id, "machine_id": row.machine_id,
+                        "status": if partial { "partial" } else if req.apply { "removed" } else { "removable" },
+                        "freed_models": models, "sha256": view["sha256"],
+                        "reason": partial.then_some("Retiré de sa machine, mais pas encore partout. Relancez le retrait : il reprend où il s'est arrêté.")})
+                }
+                Err(error) => json!({"connection_id": id, "machine_id": row.machine_id,
+                    "status": "kept", "reason": remove_refusal_text(&error, req.apply)}),
+            });
+        }
+        Ok(json!({"applied": req.apply, "items": items, "freed_models": freed,
+            "files": "preserved"}))
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_with_headers(StatusCode::OK, val),
+        Ok(Err(e)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "remove_fleet_failed",
+            &e,
+            &format!("Retrait refusé : {e}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "remove_fleet_interrupted",
+            &e.to_string(),
+            "Retrait interrompu",
         ),
     }
 }

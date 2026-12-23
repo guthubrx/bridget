@@ -560,6 +560,89 @@ fn spec321_prepare_fleet_slot_and_switch_scoped_machines() {
     .unwrap();
     assert_eq!(auto["changed"], 1);
 
+    // Retrait : un profil utilisé reste, un aperçu n'écrit rien, un second appel
+    // ne trouve plus rien, et la connexion d'origine n'est pas touchée.
+    let profile = PathBuf::from(slot_res["profile_dir"].as_str().unwrap());
+    let remove = |expected: Option<&str>| {
+        remove_fleet_slot_in_registry(&reg_path, "agy-b-cartae", "cartae", true, expected)
+    };
+    // Rangement réel d'Antigravity, relevé sur la flotte.
+    let app = profile.join("antigravity-bridget");
+    fs::create_dir_all(app.join("conversations")).unwrap();
+    for used in [
+        "conversations/a",
+        "jetski_state.pbtxt",
+        "antigravity-oauth-token",
+    ] {
+        fs::write(app.join(used), "x").unwrap();
+        assert_eq!(
+            remove(None).unwrap_err(),
+            "account_profile_in_use",
+            "{used}"
+        );
+        fs::remove_file(app.join(used)).unwrap();
+    }
+    let untouched = fs::read_to_string(&reg_path).unwrap();
+    let preview = remove(None).unwrap();
+    let shown = preview["sha256"].as_str().unwrap();
+    assert_eq!(preview["status"], "removable");
+    assert_eq!(preview["freed_models"], 1);
+    assert_eq!(fs::read_to_string(&reg_path).unwrap(), untouched);
+    assert_eq!(
+        remove_fleet_slot_in_registry(
+            &reg_path,
+            "agy-b-cartae",
+            "monordinateur",
+            false,
+            Some(shown)
+        )
+        .unwrap_err(),
+        "account_machine_mismatch"
+    );
+    // Une synchronisation des modèles ne périme pas l'aperçu.
+    let mut synced: Value = serde_json::from_str(&untouched).unwrap();
+    synced["agents"]["account-agy-b-cartae"]["capabilities"]["models"]["nouveau"] =
+        json!({"efforts": []});
+    fs::write(&reg_path, serde_json::to_vec(&synced).unwrap()).unwrap();
+    assert_eq!(remove(None).unwrap()["sha256"], shown);
+    fs::write(&reg_path, &untouched).unwrap();
+    // Un profil modifié depuis l'aperçu, ou encore nommé par une règle, reste.
+    assert_eq!(
+        remove(Some("autre")).unwrap_err(),
+        "account_registry_changed"
+    );
+    assert_eq!(fs::read_to_string(&reg_path).unwrap(), untouched);
+    assert!(names_value(
+        &json!({"profiles": [{"agent_type": "account-agy-b-cartae"}]}),
+        "account-agy-b-cartae"
+    ));
+    assert_eq!(remove(Some(shown)).unwrap()["status"], "removed");
+    let after = fs::read_to_string(&reg_path).unwrap();
+    assert!(!after.contains("account-agy-b-cartae"));
+    assert!(after.contains("antigravity-cartae") && profile.is_dir());
+    assert_eq!(remove(Some(shown)).unwrap()["status"], "absent");
+    // Un registre qui ignore le profil n'empêche pas de contrôler son dossier.
+    let folder = |profile: &Path| {
+        execute_fleet_subcommand(
+            &[
+                "remove-slot",
+                "--slot",
+                "agy-b-cartae",
+                "--machine",
+                "cartae",
+                "--registry",
+                reg_path.to_str().unwrap(),
+                "--profile-dir",
+                profile.to_str().unwrap(),
+            ]
+            .map(String::from),
+        )
+    };
+    assert_eq!(folder(&profile).unwrap()["status"], "absent");
+    fs::write(app.join("conversations/a"), "x").unwrap();
+    assert_eq!(folder(&profile).unwrap_err(), "account_profile_in_use");
+    fs::write(&reg_path, untouched).unwrap();
+
     // 3. Liste pleine : motif nommé, consigne utile, registre inchangé.
     let mut full: Value = serde_json::from_str(&fs::read_to_string(&reg_path).unwrap()).unwrap();
     full["routing_policy"]["model_catalog"]["antigravity-cartae"] = (0..300)

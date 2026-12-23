@@ -435,6 +435,150 @@ fn spec320_describe_and_remove_ssh_config_host_multi_alias_with_backup() {
 }
 
 #[test]
+fn seul_un_profil_ajoute_et_constate_deconnecte_se_retire() {
+    let row = |id: &str, managed: bool, auth: &str| {
+        serde_json::from_value::<crate::accounts_connect::ConnectionStatus>(serde_json::json!({
+            "connection_id": id, "machine_id": "macbook-m1", "engine": "codex",
+            "agent_type": id, "enabled": true, "display_name": null, "managed": managed,
+            "profile_dir": null, "is_local": false, "auth_state": auth, "detail": ""
+        }))
+        .unwrap()
+    };
+    let refusal = crate::console_admin::remove_state_refusal;
+    assert_eq!(
+        refusal(Some(&row("account-vide", true, "unauthenticated"))),
+        None
+    );
+    for kept in [
+        row("account-actif", true, "authenticated"),
+        row("account-muet", true, "machine_unreachable"),
+        row("account-inconnu", true, "unknown"),
+        row("account-trousseau", true, "keychain_locked"),
+        row("codex-macbook-m1", false, "unauthenticated"),
+    ] {
+        assert!(refusal(Some(&kept)).is_some(), "{}", kept.connection_id);
+    }
+    assert!(refusal(None).is_some());
+    // Aucun code interne ne s'affiche, même pour une erreur inconnue.
+    for error in ["account_profile_in_use", "ssh: secret /home/x"] {
+        let text = crate::console_admin::remove_refusal_text(error, true);
+        assert!(
+            !text.contains("account_") && !text.contains("/home"),
+            "{text}"
+        );
+    }
+    let preview = crate::console_admin::remove_refusal_text("ssh: délai", false);
+    assert!(preview.contains("Rien n'a été modifié"), "{preview}");
+    let request: crate::console_admin::AccountsRemoveFleetRequest = serde_json::from_value(
+        serde_json::json!({"connections": ["account-x"], "expected": {"account-x": null}}),
+    )
+    .unwrap();
+    assert!(!request.apply && request.expected["account-x"].is_none());
+}
+
+#[test]
+fn un_meme_chemin_sur_deux_machines_designe_deux_registres() {
+    let shared = "/home/moi/.cache/bridget-core/agents.json";
+    let hosts = |machine: &str, registry_host: &str, registry_path: &str| {
+        let row: crate::accounts_connect::ConnectionStatus =
+            serde_json::from_value(serde_json::json!({
+                "connection_id": "account-vide", "machine_id": machine, "engine": "codex",
+                "agent_type": "account-vide", "enabled": true, "display_name": null,
+                "managed": true, "profile_dir": "/p", "is_local": false,
+                "registry_host": registry_host, "registry_path": registry_path,
+                "auth_state": "unauthenticated", "detail": ""
+            }))
+            .unwrap();
+        crate::console_admin::remove_steps(&row, "/p", "cartae", shared)
+            .into_iter()
+            .map(|step| {
+                // Le dossier se contrôle seulement sur la machine du compte.
+                assert_eq!(
+                    step.args.contains(&"--profile-dir".to_string()),
+                    step.host == machine
+                );
+                step.host
+            })
+            .collect::<Vec<_>>()
+    };
+    // Lu dans la liste commune : rien à interroger de plus.
+    assert_eq!(hosts("ksstore", "cartae", shared), ["ksstore", "cartae"]);
+    // Même chemin, autre machine : c'est un troisième fichier.
+    assert_eq!(
+        hosts("ksstore", "ksstore", shared),
+        ["ksstore", "ksstore", "cartae"]
+    );
+    // Registre choisi sur la machine de la console pour un compte d'ailleurs.
+    assert_eq!(
+        hosts("ksstore", "monordinateur", "/x/agents.json"),
+        ["ksstore", "monordinateur", "cartae"]
+    );
+    assert_eq!(hosts("cartae", "cartae", shared), ["cartae", "cartae"]);
+}
+
+#[test]
+fn le_retrait_suit_chaque_registre_qui_connait_le_profil() {
+    use crate::console_admin::{RemoveStep, run_remove_steps};
+    let steps: Vec<RemoveStep> = ["machine", "liste", "maitre"]
+        .iter()
+        .map(|host| RemoveStep {
+            host: host.to_string(),
+            args: Vec::new(),
+        })
+        .collect();
+    // `known` : registres qui connaissent le profil ; `broken` : écriture refusée.
+    let play = |known: &[&str], shown: Option<&str>, apply: bool, broken: &str| {
+        let mut written = Vec::new();
+        let outcome = run_remove_steps(&steps, shown, apply, &mut |step, sha| {
+            if sha.is_some() {
+                assert_eq!(sha, Some(format!("sha-{}", step.host).as_str()));
+                if step.host == broken {
+                    return Err("account_registry_busy".into());
+                }
+                written.push(step.host.clone());
+                return Ok(serde_json::json!({"status": "removed"}));
+            }
+            Ok(if known.contains(&step.host.as_str()) {
+                serde_json::json!({"status": "removable", "sha256": format!("sha-{}", step.host)})
+            } else {
+                serde_json::json!({"status": "absent", "sha256": null})
+            })
+        });
+        (outcome, written)
+    };
+    // Un aperçu n'écrit rien et montre l'empreinte de la liste commune.
+    let (preview, written) = play(&["machine", "maitre"], None, false, "");
+    assert_eq!(preview.unwrap().0["sha256"], "sha-maitre");
+    assert!(written.is_empty());
+    // Inscrit seulement sur sa machine, ou seulement dans le registre listé.
+    for only in ["machine", "liste", "maitre"] {
+        let sha = format!("sha-{only}");
+        assert_eq!(play(&[only], None, false, "").0.unwrap().0["sha256"], sha);
+        let (done, written) = play(&[only], Some(&sha), true, "");
+        assert!(!done.unwrap().1);
+        assert_eq!(written, [only]);
+    }
+    // Inconnu partout : jamais annoncé retirable.
+    assert_eq!(
+        play(&[], None, false, "").0.unwrap_err(),
+        "account_unregistered"
+    );
+    // Sans l'empreinte montrée, rien n'est écrit.
+    for wrong in [None, Some("autre")] {
+        let (refused, written) = play(&["machine", "maitre"], wrong, true, "");
+        assert_eq!(refused.unwrap_err(), "account_registry_changed");
+        assert!(written.is_empty());
+    }
+    // La machine d'abord ; un arrêt avant le maître est dit partiel.
+    let (partial, written) = play(&["machine", "maitre"], Some("sha-maitre"), true, "maitre");
+    assert!(partial.unwrap().1);
+    assert_eq!(written, ["machine"]);
+    let (refused, written) = play(&["machine", "maitre"], Some("sha-maitre"), true, "machine");
+    assert_eq!(refused.unwrap_err(), "account_registry_busy");
+    assert!(written.is_empty());
+}
+
+#[test]
 fn worker_prepare_error_hint_dit_que_rien_n_est_inscrit_et_quoi_faire() {
     let hint = crate::console_admin::worker_prepare_error_hint(
         "macbook-m1",

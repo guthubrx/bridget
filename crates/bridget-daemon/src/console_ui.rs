@@ -1802,6 +1802,10 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             post(crate::console_admin::route_api_accounts_prepare_fleet),
         )
         .route(
+            "/api/accounts/remove-fleet",
+            post(crate::console_admin::route_api_accounts_remove_fleet),
+        )
+        .route(
             "/api/accounts/tier",
             post(crate::console_admin::route_api_accounts_tier_set),
         )

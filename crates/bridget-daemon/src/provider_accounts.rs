@@ -576,6 +576,7 @@ pub(crate) fn run(args: &[String]) {
         Some(
             "switch"
                 | "prepare-slot"
+                | "remove-slot"
                 | "arbitrage-get"
                 | "arbitrage-set"
                 | "tier-set"
@@ -589,10 +590,11 @@ pub(crate) fn run(args: &[String]) {
         match execute_fleet_subcommand(args) {
             Ok(view) => println!("{view}"),
             Err(error) => {
-                println!(
-                    "{}",
-                    json!({"status":"refused","code":"account_fleet_operation_failed","detail":error})
-                );
+                let mut view = json!({"status":"refused","code":"account_fleet_operation_failed","detail":error});
+                if args.first().is_some_and(|sub| sub == "remove-slot") {
+                    view["next_action"] = json!(guidance(&error));
+                }
+                println!("{view}");
                 crate::cli_table::exit(1);
             }
         }
@@ -612,6 +614,12 @@ pub(crate) fn run(args: &[String]) {
 }
 fn guidance(code: &str) -> &'static str {
     match code {
+        "account_profile_in_use" => {
+            "Ce profil contient une connexion ou des conversations. Il n'a pas été retiré. Déconnectez-le d'abord et vérifiez avec son propriétaire que ses conversations ne servent plus."
+        }
+        "account_still_referenced" => {
+            "Une règle de choix des comptes nomme encore ce profil. Il n'a pas été retiré. Modifiez d'abord cette règle avec l'utilisateur."
+        }
         "account_registry_full" => {
             "La liste des modèles de tous les comptes a atteint sa limite de 512. Ce compte n'a pas été ajouté ; les autres continuent. Demander à l'utilisateur quels comptes inutilisés retirer (accounts list, puis accounts remove), puis recommencer. Un compte déjà connecté ailleurs garde le même quota."
         }
@@ -856,7 +864,8 @@ fn acquire_registry_lock(parent: &Path) -> std::result::Result<File, String> {
         .write(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(parent.join(".project-prepare.lock"))
+        // Verrou commun à tous les écrivains du registre.
+        .open(parent.join("project-preparation.lock"))
         .map_err(|_| "account_registry_lock_unavailable".to_string())?;
     let m = lock
         .metadata()
@@ -1047,16 +1056,7 @@ pub(crate) fn switch_fleet_connections_in_registry(
     if changed > 0 {
         advance(&mut next).map_err(str::to_string)?;
         validate_next(&next, registry_path).map_err(str::to_string)?;
-        let _backup = save_rolling_backup(parent, &original)?;
-        let bytes =
-            serde_json::to_vec_pretty(&next).map_err(|_| "account_registry_invalid".to_string())?;
-        let temporary = parent.join(format!(".accounts-switch-{}.tmp", uuid::Uuid::new_v4()));
-        write_new(&temporary, &bytes).map_err(str::to_string)?;
-        fs::rename(&temporary, registry_path)
-            .map_err(|_| "account_registry_publish_failed".to_string())?;
-        File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|_| "account_registry_publish_unconfirmed".to_string())?;
+        publish_slot_registry(parent, registry_path, &original, &next)?;
     }
 
     let reread = crate::registry::read_private_registry(registry_path)
@@ -1289,16 +1289,7 @@ pub(crate) fn prepare_fleet_slot_in_registry(
 
     advance(&mut next).map_err(str::to_string)?;
     validate_next(&next, registry_path).map_err(str::to_string)?;
-    let _backup = save_rolling_backup(parent, &original)?;
-    let bytes =
-        serde_json::to_vec_pretty(&next).map_err(|_| "account_registry_invalid".to_string())?;
-    let temporary = parent.join(format!(".accounts-slot-{}.tmp", uuid::Uuid::new_v4()));
-    write_new(&temporary, &bytes).map_err(str::to_string)?;
-    fs::rename(&temporary, registry_path)
-        .map_err(|_| "account_registry_publish_failed".to_string())?;
-    File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| "account_registry_publish_unconfirmed".to_string())?;
+    publish_slot_registry(parent, registry_path, &original, &next)?;
 
     Ok(json!({
         "status": "prepared",
@@ -1310,6 +1301,225 @@ pub(crate) fn prepare_fleet_slot_in_registry(
         "registry": registry_path,
         "enabled": true,
     }))
+}
+
+/// Sauvegarde puis remplace le registre d'un seul geste, sous le verrou de l'appelant.
+fn publish_slot_registry(
+    parent: &Path,
+    registry_path: &Path,
+    original: &str,
+    next: &Value,
+) -> std::result::Result<(), String> {
+    let _backup = save_rolling_backup(parent, original)?;
+    let bytes =
+        serde_json::to_vec_pretty(next).map_err(|_| "account_registry_invalid".to_string())?;
+    let temporary = parent.join(format!(".accounts-slot-{}.tmp", uuid::Uuid::new_v4()));
+    write_new(&temporary, &bytes).map_err(str::to_string)?;
+    // Un écrivain sans verrou garde la priorité : rien n'est effacé en silence.
+    if !crate::registry::read_private_registry(registry_path)
+        .is_ok_and(|current| current == original)
+    {
+        let _ = fs::remove_file(&temporary);
+        return Err("account_registry_changed".to_string());
+    }
+    fs::rename(&temporary, registry_path)
+        .map_err(|_| "account_registry_publish_failed".to_string())?;
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| "account_registry_publish_unconfirmed".to_string())
+}
+
+/// Un profil qui porte une connexion ou des conversations ne se retire jamais
+/// ici. Les noms suffisent : aucun contenu n'est lu. Antigravity range tout
+/// sous le dossier d'application choisi au lancement, Claude Console sous
+/// `anthropic`.
+fn profile_in_use(profile: &Path) -> std::result::Result<bool, String> {
+    let present = |path: PathBuf| match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("account_directory_unavailable".to_string()),
+    };
+    for area in [
+        "",
+        "anthropic",
+        "antigravity-bridget",
+        "antigravity-cli",
+        ".gemini",
+        ".gemini/antigravity-bridget",
+        ".gemini/antigravity-cli",
+    ] {
+        let base = profile.join(area);
+        for name in [
+            "auth.json",
+            ".credentials.json",
+            "credentials.json",
+            "oauth_creds.json",
+            "antigravity-oauth-token",
+            "antigravity-oauth-token-unified",
+            "jetski_state.pbtxt",
+            // Sur macOS le jeton est au trousseau : cette base trahit l'usage.
+            "conversation_summaries.db",
+            "history.jsonl",
+        ] {
+            if present(base.join(name))? {
+                return Ok(true);
+            }
+        }
+        for name in [
+            "sessions",
+            "archived_sessions",
+            "projects",
+            "conversations",
+            "credentials",
+        ] {
+            match fs::read_dir(base.join(name)) {
+                Ok(mut entries) => {
+                    if entries.next().is_some() {
+                        return Ok(true);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("account_directory_unavailable".into()),
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn names_value(value: &Value, name: &str) -> bool {
+    match value {
+        Value::String(text) => text == name,
+        Value::Array(items) => items.iter().any(|item| names_value(item, name)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| key == name || names_value(item, name)),
+        _ => false,
+    }
+}
+
+/// Miroir de `prepare_fleet_slot_in_registry`. `check_profile` se demande sur la
+/// machine du compte. `expected` porte l'empreinte du profil rendue par l'aperçu :
+/// sans elle, rien n'est écrit. Elle couvre la connexion et son lanceur, pas les
+/// modèles, que la synchronisation change seule, ni les autres comptes. Le dossier du profil est toujours conservé, et un
+/// second appel ne trouve plus rien à retirer.
+pub(crate) fn remove_fleet_slot_in_registry(
+    registry_path: &Path,
+    slot_id: &str,
+    machine_id: &str,
+    check_profile: bool,
+    expected: Option<&str>,
+) -> std::result::Result<Value, String> {
+    if !label(slot_id) {
+        return Err("account_id_invalid".to_string());
+    }
+    let parent = registry_path
+        .parent()
+        .filter(|_| registry_path.is_absolute())
+        .ok_or_else(|| "account_registry_unsafe".to_string())?;
+    let _lock = acquire_registry_lock(parent)?;
+    let original = crate::registry::read_private_registry(registry_path)
+        .map_err(|_| "account_registry_unsafe".to_string())?;
+    let registry = AgentRegistry::from_json(&original, registry_path)
+        .map_err(|_| "account_registry_invalid".to_string())?;
+    let policy = registry
+        .routing_policy()
+        .ok_or_else(|| "account_routing_unavailable".to_string())?;
+    let connection_id = format!("account-{slot_id}");
+    let view = |status: &str, models: usize, sha256: Option<&str>| {
+        json!({"status": status, "connection_id": connection_id, "machine_id": machine_id,
+            "freed_models": models, "files": "preserved", "registry": registry_path,
+            "sha256": sha256})
+    };
+    let Some(connection) = policy
+        .connections
+        .iter()
+        .find(|c| c.connection_id == connection_id)
+    else {
+        return Ok(view("absent", 0, None));
+    };
+    // « local » désigne la machine qui tient ce registre, jamais une autre.
+    let own_row = connection.machine_id == "local"
+        && (check_profile || machine_id == crate::accounts_connect::local_machine_name());
+    if connection.machine_id != machine_id && !own_row {
+        return Err("account_machine_mismatch".to_string());
+    }
+    if connection.agent_type != connection_id {
+        return Err("account_not_managed".to_string());
+    }
+    let profile_of = |agent_type: &str| {
+        let definition = registry.get(agent_type).ok()?;
+        definition
+            .codex_home
+            .as_ref()
+            .or(definition.claude_config_dir.as_ref())
+            .or(definition.antigravity_home.as_ref())
+            .cloned()
+    };
+    let profile = profile_of(&connection_id).ok_or_else(|| "account_not_managed".to_string())?;
+    if policy.connections.iter().any(|other| {
+        other.connection_id != connection_id
+            && other.machine_id == connection.machine_id
+            && (other.agent_type == connection_id
+                || profile_of(&other.agent_type).as_ref() == Some(&profile))
+    }) {
+        return Err("account_profile_shared".to_string());
+    }
+    if check_profile && profile_in_use(Path::new(&profile))? {
+        return Err("account_profile_in_use".to_string());
+    }
+    let models = policy
+        .model_catalog
+        .get(&connection_id)
+        .map_or(0, |models| models.len());
+    let mut next: Value =
+        serde_json::from_str(&original).map_err(|_| "account_registry_invalid".to_string())?;
+    let mut launcher = next["agents"][&connection_id].clone();
+    if let Some(capabilities) = launcher
+        .get_mut("capabilities")
+        .and_then(Value::as_object_mut)
+    {
+        capabilities.remove("models");
+    }
+    let mut removed = vec![launcher];
+    if let Some(rows) = next["routing_policy"]["connections"].as_array_mut() {
+        rows.retain(|row| {
+            let keep = row["connection_id"] != connection_id;
+            if !keep {
+                removed.push(row.clone());
+            }
+            keep
+        });
+    }
+    let sha256 = digest(Value::Array(removed).to_string().as_bytes());
+    for pointer in ["/routing_policy/model_catalog", "/agents"] {
+        if let Some(map) = next.pointer_mut(pointer).and_then(Value::as_object_mut) {
+            map.remove(&connection_id);
+        }
+    }
+    if let Some(machines) = next.get_mut("machines").and_then(Value::as_object_mut) {
+        for machine in machines.values_mut() {
+            if let Some(allowed) = machine
+                .get_mut("allowed_agent_types")
+                .and_then(Value::as_array_mut)
+            {
+                allowed.retain(|agent| agent != &json!(connection_id));
+            }
+        }
+    }
+    // Une règle qui nomme encore ce compte resterait orpheline : la montrer.
+    if names_value(&next, &connection_id) {
+        return Err("account_still_referenced".to_string());
+    }
+    advance(&mut next).map_err(str::to_string)?;
+    validate_next(&next, registry_path).map_err(str::to_string)?;
+    let Some(expected) = expected else {
+        return Ok(view("removable", models, Some(&sha256)));
+    };
+    if expected != sha256 {
+        return Err("account_registry_changed".to_string());
+    }
+    publish_slot_registry(parent, registry_path, &original, &next)?;
+    Ok(view("removed", models, Some(&sha256)))
 }
 
 fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, String> {
@@ -1341,6 +1551,8 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
     let mut cancelled: Option<bool> = None;
     let mut email = String::new();
     let mut force = false;
+    let mut check_profile = false;
+    let mut expected: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -1362,10 +1574,14 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                 force = true;
                 i += 1;
             }
+            "--check-profile" => {
+                check_profile = true;
+                i += 1;
+            }
             k @ ("--registry" | "--path" | "--engine" | "--machines" | "--targets" | "--slot"
             | "--from" | "--machine" | "--profile-dir" | "--mode" | "--pinned" | "--relay"
             | "--model" | "--tier" | "--account" | "--plan" | "--price" | "--currency"
-            | "--reset-url" | "--email" | "--renewal-at" | "--cancelled") => {
+            | "--reset-url" | "--email" | "--renewal-at" | "--cancelled" | "--expected") => {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| format!("argument manquant pour {k}"))?
@@ -1431,6 +1647,7 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                         };
                     }
                     "--email" => email = val,
+                    "--expected" => expected = Some(val),
                     _ => {}
                 }
                 i += 2;
@@ -1469,6 +1686,28 @@ fn execute_fleet_subcommand(args: &[String]) -> std::result::Result<Value, Strin
                 &machine,
                 profile_dir.as_deref(),
                 create_dir,
+            )
+        }
+        "remove-slot" => {
+            if slot.is_empty() || machine.is_empty() {
+                return Err("--slot et --machine requis".to_string());
+            }
+            if worker_registry {
+                registry_path = local_worker_registry_path(&machine)?;
+            }
+            // Un registre peut ignorer ce profil : le dossier annoncé se contrôle quand même.
+            if let Some(profile) = profile_dir.as_deref()
+                && profile_in_use(profile)?
+            {
+                return Err("account_profile_in_use".to_string());
+            }
+            // Le registre d'une machine connaît le dossier : le vérifier toujours.
+            remove_fleet_slot_in_registry(
+                &registry_path,
+                &slot,
+                &machine,
+                check_profile || worker_registry,
+                expected.as_deref(),
             )
         }
         "arbitrage-get" => {

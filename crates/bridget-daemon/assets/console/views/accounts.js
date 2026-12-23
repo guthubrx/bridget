@@ -56,6 +56,20 @@ export function computeActionItems(statusData, machinesData, snoozes, lang) {
         conn: c,
         tech: `machine=${c.machine_id} · conn=${c.connection_id} · ${c.detail || c.cli_hint || ""}`,
       });
+    } else if (c.auth_state === "unknown" && (c.engine === "claude" || c.engine === "codex")) {
+      items.push({
+        key,
+        severity: "warn",
+        machineId: c.machine_id,
+        title: en ? `Check ${provider} on ${c.machine_id}` : `Vérifier ${provider} sur ${c.machine_id}`,
+        body: en
+          ? `Bridget did not understand the sign-in status of ${provider} (${c.account_label || c.connection_id}) on ${c.machine_id}. The account may still work.`
+          : `Bridget n'a pas compris l'état de connexion de ${provider} (${c.account_label || c.connection_id}) sur ${c.machine_id}. Le compte fonctionne peut-être encore.`,
+        primaryLabel: en ? "Sign in again" : "Se reconnecter",
+        actionKind: "login",
+        conn: c,
+        tech: `machine=${c.machine_id} · conn=${c.connection_id} · state=unknown · ${c.detail || ""}`,
+      });
     } else if (c.auth_state === "binary_missing") {
       items.push({
         key,
