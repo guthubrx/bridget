@@ -17128,6 +17128,49 @@ fn spec172_remote_result_reservation_error_messages_wait_for_cleanup() {
     cleanup(&config);
 }
 
+/// Tâche 6fd12f32 du 23/12/2026 : contrôle d'origine perdu pendant un redémarrage.
+#[test]
+fn controle_origine_perdu_avant_lancement_clot_la_tache() {
+    let (state, config, _rx, _reader, request, _root) = routing168_fixture(1);
+    let admitted = admit_auto_routing("conn-1", &request, None, None, None, None, &state).unwrap();
+    let task_id = admitted["task_id"].as_str().unwrap().to_owned();
+    let play = |launched: bool, code: &str| {
+        {
+            let st = state.lock().unwrap();
+            let mut task = st.delegation_store.get(&task_id).unwrap().unwrap();
+            task.state = "queued".into();
+            task.error = None;
+            task.completed_at = None;
+            task.child_instance = None;
+            task.launch_issued_at = launched.then_some(1);
+            task.mission_issued_at = None;
+            st.delegation_store.save(&task).unwrap();
+        }
+        remote_admission_outcome(&state, &task_id, Err(code.into())).unwrap()
+    };
+    for code in ["origin_proof_unavailable", "origin_worker_unavailable"] {
+        let lost = play(false, code);
+        assert_eq!(lost["status"], "failed");
+        assert_eq!(lost["error"], format!("remote_start_failed:{code}"));
+        assert!(
+            lost["error_message"]
+                .as_str()
+                .unwrap()
+                .contains("n’a pas commencé")
+        );
+        assert!(
+            lost["error_recovery"]
+                .as_str()
+                .unwrap()
+                .contains("nouvelle request_id")
+        );
+        // Un lancement possible garde son état : son issue reste inconnue.
+        assert_eq!(play(true, code)["status"], "queued");
+    }
+    drop(state);
+    cleanup(&config);
+}
+
 #[test]
 fn spec174_remote_release_uncertain_message_preserves_task_and_replay() {
     let (state, config, rx, _reader, request, _root) = routing168_fixture(1);

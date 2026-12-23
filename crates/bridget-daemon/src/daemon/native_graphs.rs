@@ -7577,17 +7577,19 @@ fn task_produced_no_commit(task: &crate::delegation::Task) -> bool {
 }
 
 fn current_quota_failover_count(request_id: &str) -> u8 {
-    let Some((_, tail)) = request_id.rsplit_once("-qfb") else {
-        return 0;
-    };
-    tail.parse::<u8>().unwrap_or(0)
+    split_failover_suffix(request_id).map_or(0, |(_, attempt)| attempt)
+}
+
+/// `base-qfb1` ou `base-qfb1-w2` : une attente de place ajoute `-wN` après le compteur.
+fn split_failover_suffix(request_id: &str) -> Option<(&str, u8)> {
+    let (base, tail) = request_id.rsplit_once("-qfb")?;
+    let (count, wait) = tail.split_once("-w").unwrap_or((tail, "0"));
+    wait.parse::<u16>().ok()?;
+    Some((base, count.parse().ok()?))
 }
 
 fn next_quota_failover_request_id(request_id: &str, attempt: u8) -> String {
-    let base = match request_id.rsplit_once("-qfb") {
-        Some((prefix, tail)) if tail.parse::<u8>().is_ok() => prefix,
-        _ => request_id,
-    };
+    let base = split_failover_suffix(request_id).map_or(request_id, |(base, _)| base);
     let suffix = format!("-qfb{attempt}");
     if base.len() + suffix.len() <= 128 {
         return format!("{base}{suffix}");
@@ -7692,7 +7694,44 @@ fn requested_free_producer(graph: &NativeGraphRecord, step_id: &str) -> Option<A
         })
 }
 
-/// Relance ailleurs une étape au choix libre dont le premier producteur a été refusé
+/// Lancement coupé par une liaison ou un service qui redémarre, à un moment où la
+/// consigne n'a pas pu partir. Les étapes `remote_start` et `remote_release` en sont
+/// exclues : sans réponse, l'agent distant a pu commencer.
+fn is_interrupted_start_failure(err: Option<&str>) -> bool {
+    let Some(code) = err.and_then(|code| code.strip_prefix("remote_start_failed")) else {
+        return false;
+    };
+    if matches!(
+        code,
+        "" | ":origin_proof_unavailable"
+            | ":origin_proof_busy"
+            | ":origin_worker_unavailable"
+            | ":origin_binding_unavailable"
+    ) {
+        return true;
+    }
+    let mut parts = code.trim_start_matches(':').splitn(2, ':');
+    matches!(
+        parts.next(),
+        Some("remote_result_slot" | "remote_prepare" | "remote_workspace_prepare")
+    ) && matches!(parts.next(), Some("WorkerUnavailable" | "StaleConnection"))
+}
+
+/// Attente de l'arrêt confirmé de l'agent d'origine avant toute relance.
+const INTERRUPTED_START_STOP_GRACE_SECS: i64 = 120;
+
+enum BeforeWork {
+    /// Rien à relancer : l'étape suit son cours normal.
+    Unchanged,
+    /// L'arrêt de l'agent d'origine n'est pas encore confirmé.
+    AwaitStop,
+    /// Étape remise en attente ; la tâche citée reste à annuler.
+    Requeued { cancel: Option<String> },
+}
+
+/// Relance une étape dont le lancement a été coupé avant la remise de sa consigne,
+/// avec le même choix de modèle et de machine (inc-20261223-24ca5b84). Sinon,
+/// relance ailleurs une étape au choix libre dont le premier producteur a été refusé
 /// avant tout travail (modèle refusé, programme absent, quota épuisé) : au plus deux
 /// fois, sous une clé neuve. Le modèle refusé est déjà écarté du routage.
 fn try_requeue_free_step_before_work(
@@ -7700,7 +7739,7 @@ fn try_requeue_free_step_before_work(
     graph: &mut NativeGraphRecord,
     idx: usize,
     now: i64,
-) -> bool {
+) -> BeforeWork {
     let step = &graph.steps[idx];
     let first_production = step.convergence_state.as_ref().is_none_or(|cs| {
         cs.phase == "producing"
@@ -7713,7 +7752,7 @@ fn try_requeue_free_step_before_work(
         .as_deref()
         .and_then(|id| st.delegation_store.get(id).ok().flatten())
     else {
-        return false;
+        return BeforeWork::Unchanged;
     };
     let refused = is_deterministic_verifier_engine_failure(task.error.as_deref())
         && !super::native_delegation::workspace_trust_failure(
@@ -7729,43 +7768,90 @@ fn try_requeue_free_step_before_work(
                 .workspace
                 .as_ref()
                 .is_some_and(|ws| ws.commit_count == Some(0) && ws.dirty == Some(false)));
-    if !first_production
-        || task.state != "failed"
-        || !(refused || exhausted)
-        || !untouched
-        || !terminal_workspace_report_ready_or_expired(&task, now)
+    // Une branche nommée existe peut-être déjà : garder alors l'échec visible.
+    let interrupted = is_interrupted_start_failure(task.error.as_deref())
+        && task.mission_issued_at.is_none()
+        && !matches!(
+            step.delegation.workspace,
+            Some(WorkspaceRequest::Worktree {
+                branch: Some(_),
+                ..
+            })
+        );
+    // Jamais lancée mais restée en file : personne d'autre ne la reprendra.
+    let stalled = interrupted && super::native_delegation::task_remote_start_stalled(&task);
+    if first_production
+        && interrupted
+        && task.state == "failed"
+        && !task.cleanup_done
+        && task
+            .completed_at
+            .is_some_and(|at| now.saturating_sub(at) < INTERRUPTED_START_STOP_GRACE_SECS)
     {
-        return false;
+        return BeforeWork::AwaitStop;
     }
-    let Some(requested) = requested_free_producer(graph, &step.step_id) else {
-        return false;
+    if !first_production
+        || !(task.state == "failed" || stalled)
+        || (interrupted && !stalled && !task.cleanup_done)
+        || !(refused || exhausted || interrupted)
+        || !untouched
+        || !(stalled || terminal_workspace_report_ready_or_expired(&task, now))
+    {
+        return BeforeWork::Unchanged;
+    }
+    let requested = if interrupted {
+        None
+    } else {
+        let Some(requested) = requested_free_producer(graph, &step.step_id) else {
+            return BeforeWork::Unchanged;
+        };
+        Some(requested)
     };
-    let step = &mut graph.steps[idx];
-    let attempts = current_quota_failover_count(&step.delegation.request_id);
+    let attempts = current_quota_failover_count(&graph.steps[idx].delegation.request_id);
     if attempts >= MAX_STEP_QUOTA_FAILOVERS {
-        return false;
+        return BeforeWork::Unchanged;
     }
+    if interrupted {
+        // Aucun tour n'a eu lieu : rendre la ronde comptée au lancement.
+        let step = &graph.steps[idx];
+        let frontier = step_is_frontier_launch(step.model_tier, 0, &step.delegation);
+        let used = &mut graph.budget_usage;
+        used.total_rounds_used = used.total_rounds_used.saturating_sub(1);
+        if frontier {
+            used.frontier_rounds_used = used.frontier_rounds_used.saturating_sub(1);
+        }
+    }
+    let step = &mut graph.steps[idx];
     let base = if step.delegation.request_id.trim().is_empty() {
         step.step_id.clone()
     } else {
         step.delegation.request_id.clone()
     };
     step.delegation.request_id = next_quota_failover_request_id(&base, attempts + 1);
-    step.delegation.engine = None;
-    step.delegation.model = None;
-    step.delegation.effort = requested.effort;
+    if let Some(requested) = requested {
+        step.delegation.engine = None;
+        step.delegation.model = None;
+        step.delegation.effort = requested.effort;
+    }
     if let Some(cs) = step.convergence_state.as_mut() {
         cs.phase = "waiting".into();
         cs.producer_task_id = None;
         cs.iterations.clear();
     }
+    if interrupted {
+        // Laisser revenir les liaisons : deux relances immédiates seraient perdues.
+        step.start_not_before = Some(now.saturating_add(20 * i64::from(attempts + 1)));
+    }
     step.task_id = None;
     step.error = None;
     step.error_detail = None;
     step.factual_summary = None;
+    step.started_at = None;
     step.finished_at = None;
     step.state = "waiting_dependencies".into();
-    true
+    BeforeWork::Requeued {
+        cancel: stalled.then_some(task.task_id),
+    }
 }
 
 fn enrich_step_terminal_error(
@@ -7844,9 +7930,14 @@ fn sync_steps_from_tasks(
             }
             continue;
         }
-        if try_requeue_free_step_before_work(st, graph, idx, now) {
-            changed = true;
-            continue;
+        match try_requeue_free_step_before_work(st, graph, idx, now) {
+            BeforeWork::Unchanged => {}
+            BeforeWork::AwaitStop => continue,
+            BeforeWork::Requeued { cancel } => {
+                to_cancel.extend(cancel);
+                changed = true;
+                continue;
+            }
         }
         if graph.steps[idx].convergence.is_some() {
             let prev_state = graph.steps[idx].state.clone();
@@ -8112,7 +8203,10 @@ fn is_transient_worker_refusal(result: &Value) -> bool {
         .as_str()
         .or_else(|| result["error"].as_str())
         .unwrap_or("");
-    if code == "worker_unavailable" {
+    // Le graphe a déjà annulé la tâche restée en file : rien n'a été lancé.
+    if code == "worker_unavailable"
+        || (code != "remote_start_failed" && is_interrupted_start_failure(Some(code)))
+    {
         return true;
     }
     if code != "routing_candidate_unavailable" {
@@ -22505,6 +22599,17 @@ mod verifier_capacity_wait_tests {
         assert!(is_transient_worker_refusal(
             &json!({"status":"refused","code":"worker_unavailable"})
         ));
+        assert!(is_transient_worker_refusal(
+            &json!({"status":"refused","code":"remote_start_failed:remote_result_slot:WorkerUnavailable"})
+        ));
+        for kept in [
+            "remote_start_failed",
+            "remote_start_failed:remote_release:WorkerUnavailable",
+        ] {
+            assert!(!is_transient_worker_refusal(
+                &json!({"status":"refused","code":kept})
+            ));
+        }
         // Un autre motif mêlé (compte, capacité) garde l'échec immédiat.
         let mixte = json!({"status":"refused","code":"routing_candidate_unavailable","detail":{
             "reasons":[{"kind":"worker","code":"worker_unavailable","candidates":1},
@@ -22539,6 +22644,10 @@ mod verifier_capacity_wait_tests {
         let sha = "9a96924e1fc0df77d4b4f7f679a919b0f4e8c7ce";
         let mut serial = 0;
         // Rend l'état de l'étape après synchronisation d'un producteur en échec.
+        // État et arrêt confirmé de la tâche ; ronde rendue ; tâches à annuler.
+        let stage = std::cell::Cell::new(("failed", true));
+        let refunded = std::cell::Cell::new(false);
+        let cancelled = std::cell::Cell::new(0);
         let mut run = |requested: Value, converge: bool, key: &str, error: &str, worked: bool| {
             serial += 1;
             let tid = format!("tache-libre-{serial}");
@@ -22553,7 +22662,8 @@ mod verifier_capacity_wait_tests {
                 100,
             );
             task.error = Some(error.into());
-            task.cleanup_done = true;
+            task.state = stage.get().0.into();
+            task.cleanup_done = stage.get().1;
             task.mission_issued_at = worked.then_some(110);
             task.completed_at = Some(120);
             st.delegation_store.insert(&task, &tid, b"c").unwrap();
@@ -22600,8 +22710,11 @@ mod verifier_capacity_wait_tests {
             }))
             .unwrap();
             graph.canonical = serde_json::to_vec(&request).unwrap();
-            let (changed, _) = sync_steps_from_tasks(&st, &mut graph, 200);
-            assert!(changed, "{error}");
+            graph.budget_usage.total_rounds_used = 1;
+            let (changed, cancels) = sync_steps_from_tasks(&st, &mut graph, 200);
+            assert!(changed || stage.get() == ("failed", false), "{error}");
+            refunded.set(graph.budget_usage.total_rounds_used == 0);
+            cancelled.set(cancels.len());
             graph.steps.remove(0)
         };
         for converge in [false, true] {
@@ -22635,6 +22748,53 @@ mod verifier_capacity_wait_tests {
                 let step = run(imposed, converge, "g:s", REFUSED, false);
                 assert_eq!(step.state, "failed");
                 assert_eq!(step.delegation.model.as_deref(), Some("gemini-4-neon-high"));
+            }
+            // Lancement coupé par un redémarrage : même choix, clé neuve, deux fois au plus.
+            for error in [
+                "remote_start_failed",
+                "remote_start_failed:origin_proof_unavailable",
+                "remote_start_failed:remote_result_slot:WorkerUnavailable",
+            ] {
+                let imposed = || json!({"model": "gemini-4-neon-high"});
+                let step = run(imposed(), converge, "g:s", error, false);
+                assert_eq!(step.state, "waiting_dependencies", "{converge} {error}");
+                assert_eq!(step.delegation.request_id, "g:s-qfb1");
+                assert_eq!(step.delegation.model.as_deref(), Some("gemini-4-neon-high"));
+                assert!(step.task_id.is_none() && step.error.is_none());
+                assert!(refunded.get() && step.start_not_before.is_some_and(|at| at > 200));
+                for spent in ["g:s-qfb2", "g:s-qfb2-w4"] {
+                    let step = run(imposed(), converge, spent, error, false);
+                    assert_eq!(step.state, "failed", "{spent}");
+                }
+                // Une attente de place ne remet pas le compteur à zéro.
+                let step = run(imposed(), converge, "g:s-qfb1-w3", error, false);
+                assert_eq!(step.delegation.request_id, "g:s-qfb2");
+                // Arrêt de l'agent d'origine non confirmé : attendre, sans relancer.
+                stage.set(("failed", false));
+                let step = run(imposed(), converge, "g:s", error, false);
+                assert_eq!((step.state.as_str(), cancelled.get()), ("running", 0));
+                stage.set(("failed", true));
+                assert_eq!(run(imposed(), converge, "g:s", error, true).state, "failed");
+                let named = json!({"workspace": {"strategy": "worktree", "branch": "lot-nomme"}});
+                assert_eq!(run(named, converge, "g:s", error, false).state, "failed");
+            }
+            // Restée en file sans lancement : l'annuler et relancer.
+            let lost = "remote_start_failed:remote_result_slot:WorkerUnavailable";
+            stage.set(("queued", false));
+            let step = run(json!({}), converge, "g:s", lost, false);
+            assert_eq!(
+                (step.state.as_str(), cancelled.get()),
+                ("waiting_dependencies", 1)
+            );
+            stage.set(("failed", true));
+            // L'agent distant a pu commencer, ou le refus est explicite.
+            for kept in [
+                "remote_start_failed:origin_proof_rejected:permissions_changed",
+                "remote_start_failed:remote_release:WorkerUnavailable",
+                "remote_start_failed:remote_start:StaleConnection",
+            ] {
+                let step = run(json!({}), converge, "g:s", kept, false);
+                assert_eq!(step.state, "failed", "{kept}");
             }
         }
         std::fs::remove_dir_all(dir).unwrap();

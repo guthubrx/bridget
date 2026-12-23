@@ -9637,6 +9637,20 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         }
     } else if let Some(message) = task.projected_error().and_then(remote_start_error_message) {
         view["error_message"] = json!(message);
+        if task.state == "failed"
+            && task.launch_issued_at.is_none()
+            && task
+                .projected_error()
+                .and_then(|error| error.strip_prefix("remote_start_failed:"))
+                .is_some_and(origin_check_lost)
+        {
+            view["error_message"] = json!(
+                "La mission n’a pas commencé : le lien avec votre machine s’est coupé pendant sa préparation, par exemple lors d’un redémarrage de Bridget. Aucun agent n’a été lancé et aucun droit n’a changé."
+            );
+            view["error_recovery"] = json!(
+                "Relancez la même demande sous une nouvelle request_id. Rejouer l’ancienne clé rend ce même échec. Les autres travaux autorisés suivent leur propre état."
+            );
+        }
         if result_reservation_failed {
             if remote_result_slot_error_reason(task.error.as_deref().unwrap_or(""))
                 == Some("ResourceLimit")
@@ -12840,6 +12854,29 @@ fn remote_worker_identity(
     }
 }
 
+/// Le dossier distant est prêt : une liaison qui redémarre ne doit pas le perdre.
+/// Même contrôle, retenté environ 40 s ; tout autre refus est rendu aussitôt.
+fn remote_parent_proof_after_prepare(
+    state: &Arc<Mutex<DaemonState>>,
+    owner: &str,
+    parent: &bridget_transport::protocol::ProviderPermissions,
+) -> Result<String, String> {
+    const DELAYS_MS: &[u64] = if cfg!(test) {
+        &[5, 5]
+    } else {
+        &[1000, 2000, 4000, 8000, 12000, 12000]
+    };
+    for delay in DELAYS_MS {
+        match remote_parent_proof(state, owner, parent, None) {
+            Err(code) if origin_check_lost(&code) => {
+                std::thread::sleep(Duration::from_millis(*delay));
+            }
+            outcome => return outcome,
+        }
+    }
+    remote_parent_proof(state, owner, parent, None)
+}
+
 fn remote_parent_proof(
     state: &Arc<Mutex<DaemonState>>,
     owner: &str,
@@ -13303,7 +13340,7 @@ fn delegate_remote_with_routing(
             };
             prepared = isolated;
         }
-        if remote_parent_proof(state, &owner, &parent, None)? != proof {
+        if remote_parent_proof_after_prepare(state, &owner, &parent)? != proof {
             return Err(permission_change::code(
                 "after_workspace",
                 &["permission_sources"],
@@ -13438,6 +13475,16 @@ fn delegate_remote_with_routing(
     remote_admission_outcome(state, &task_id, outcome)
 }
 
+fn origin_check_lost(code: &str) -> bool {
+    matches!(
+        code,
+        "origin_proof_busy"
+            | "origin_proof_unavailable"
+            | "origin_worker_unavailable"
+            | "origin_binding_unavailable"
+    )
+}
+
 fn remote_admission_outcome(
     state: &Arc<Mutex<DaemonState>>,
     task_id: &str,
@@ -13454,9 +13501,15 @@ fn remote_admission_outcome(
         // L’admission et la clé sont déjà durables. Rendre leur reçu avec
         // l’erreur de démarrage, comme au rejeu ; aucun nouveau lancement.
         let commit_view_failed = code.starts_with("remote_commit_view_prepare:");
+        // Contrôle d'origine perdu avant tout lancement (redémarrage de Bridget) :
+        // rien ne reprendra cette tâche, la laisser en file ferait attendre sans fin.
+        let never_launched = origin_check_lost(&code)
+            && task.launch_issued_at.is_none()
+            && task.child_instance.is_none();
         if remote_spawn_quota_limit(&code).is_some()
             || code == REMOTE_SPAWN_CHILD_LIMIT
             || commit_view_failed
+            || never_launched
         {
             task.state = "failed".into();
             if task.completed_at.is_none() {
