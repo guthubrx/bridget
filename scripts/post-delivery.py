@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 import shlex
 import shutil
@@ -101,6 +102,16 @@ def parse_worktree_list(porcelain: str) -> list[dict[str, str]]:
     return entries
 
 
+FRESH_WORKTREE_SECS = 24 * 3600
+
+
+def worktree_age_secs(path: Path) -> float:
+    try:
+        return time.time() - (path / ".git").lstat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def check_and_clean_local_git(
     repo_root: Path,
     *,
@@ -180,6 +191,15 @@ def check_and_clean_local_git(
             if not wt_head or anc.returncode != 0:
                 report["preserved_worktrees"].append(
                     {"path": str(wt_path), "reason": "non_integre_dans_main"}
+                )
+                if short_branch:
+                    checked_out_branches.add(short_branch)
+                continue
+            # Sans commit, un dossier tout neuf ressemble à un travail intégré : le lot
+            # vient d'être pris. Son fichier .git date de sa création.
+            if worktree_age_secs(wt_path) < FRESH_WORKTREE_SECS:
+                report["preserved_worktrees"].append(
+                    {"path": str(wt_path), "reason": "cree_recemment"}
                 )
                 if short_branch:
                     checked_out_branches.add(short_branch)

@@ -548,6 +548,7 @@ fn run_with_args(args: Vec<String>) {
         "mobile" => crate::mobile::run(&args[2..]),
         "updates" => crate::updates::run(&args[2..]),
         "usage" => crate::usage_quotas::run_cli(&args[2..]),
+        "brief" => crate::spoken_brief::run(&args[2..]),
         "ui" => {
             if let Err(error) = crate::console_ui::cmd_ui(&args[2..]) {
                 eprintln!("bridget ui : {error}");

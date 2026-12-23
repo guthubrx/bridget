@@ -1117,6 +1117,11 @@ class IncidentSentinelTests(unittest.TestCase):
             (fixed + " Le second lien reste bloqué.", True, 1),
             (fixed + " Pouvez-vous corriger le daemon ?", True, 1),
             ("J'ai corrigé le lien mais le daemon renvoie une erreur.", True, 1),
+            ("Lot livré et activé en Bureau 1.4.14. JSON status ok/unavailable, 233 tests verts.", True, 0),
+            ("Une fois livré et activé, le daemon renvoie une erreur.", True, 1),
+            ("Lot livré et activé, oxlint 0 erreur, status unavailable géré.", True, 0),
+            ("Lot livré et activé, mais la commande reste indisponible.", True, 1),
+            ("Lot livré et activé : status unavailable.", False, 1),
             ("Le lien est refusé par le daemon.", True, 1),
         ):
             con = sqlite3.connect(":memory:")

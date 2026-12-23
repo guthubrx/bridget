@@ -196,6 +196,69 @@ pub(crate) fn routing_quota_from_cache_at(
     )
 }
 
+/// Adresse du compte et part de quota restante déjà mesurées, sans aucune sonde.
+/// `Err` : connexion constatée déconnectée. Un quota jamais mesuré rend `None`.
+pub(crate) fn measured_account(
+    path: &Path,
+    target: &ConnectionTarget,
+    model: &str,
+    now: i64,
+) -> Result<(Option<String>, Option<u8>), ()> {
+    let engine = if is_glm_target(target) {
+        "glm"
+    } else {
+        target.engine.as_str()
+    };
+    let Some(cache) = load_routing_cache_cached(path) else {
+        return Ok((None, None));
+    };
+    let entries = collect_identity_safe_entries(
+        &cache,
+        engine,
+        &target.connection_id,
+        &target.machine_id,
+        target.profile_dir.as_deref(),
+    );
+    let profile = normalized_profile_key(target.profile_dir.as_deref());
+    let own: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry.connection_id.as_deref() == Some(&target.connection_id)
+                || (entry.machine_id == target.machine_id
+                    && normalized_profile_key(entry.profile_dir.as_deref()) == profile)
+        })
+        .collect();
+    if !own.is_empty() && own.iter().all(|entry| entry.logged_in == Some(false)) {
+        return Err(());
+    }
+    let pool = crate::account_yield::pool_for_model(engine, Some(model));
+    // Un même compte est relevé sur plusieurs machines : le relevé le plus récent vaut.
+    let mut latest: BTreeMap<&str, &CachedWindow> = BTreeMap::new();
+    for (key, window) in entries.iter().flat_map(|entry| &entry.windows) {
+        // Quota d'outils, sans rapport avec les réponses.
+        if key == "mcp_monthly"
+            || is_cached_window_expired(window, now)
+            || !window_matches_routing_pool(engine, key, window.pool.as_deref(), pool)
+        {
+            continue;
+        }
+        let known = latest.entry(key).or_insert(window);
+        if window.observed_at > known.observed_at {
+            *known = window;
+        }
+    }
+    let used = latest
+        .values()
+        .filter_map(|window| match window.status.as_str() {
+            "rejected" | "rate_limit_reached" => Some(100),
+            _ => window.used_percent,
+        })
+        .max();
+    let used = used.filter(|used| *used < 100 || !entries.iter().any(|e| entry_credits_usable(e)));
+    let email = entries.iter().find_map(|entry| entry.account_email.clone());
+    Ok((email, used.map(|used| 100 - used.min(100))))
+}
+
 fn is_weekly_window_key(wkey: &str) -> bool {
     wkey.starts_with("seven_day")
         || wkey == "weekly"

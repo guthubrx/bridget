@@ -65,11 +65,16 @@ _SILENT_NON_BLOCKING_RE = re.compile(
 )
 # Compte rendu d'une correction faite par l'auteur lui-même (inc-20261222-8df4cdc2),
 # sauf s'il ajoute qu'un problème demeure ou demande quelque chose.
-_SILENT_SELF_FIXED_RE = re.compile(r"(?i)\bj.ai (?:déjà )?corrig[eé]")
+_SILENT_SELF_FIXED_RE = re.compile(
+    # « livré et activé » : compte rendu de livraison (inc-20261223-89641892), même s'il
+    # cite un état technique comme « unavailable ».
+    r"(?i)(\bj.ai (?:déjà )?corrig[eé]|\blivrée?s? et activée?s?\b)"
+)
 _SILENT_STILL_OPEN_RE = re.compile(
     r"(?i)(persist|récidiv|\bmais\b|\bpas (?:encore )?(?:actif|activ|livr|corrig|résolu)|"
     r"\b(?:reste|toujours|encore)\s+(?:\w+\s+)?(?:bloqu|en panne|en échec|indisponible|refus|à )|"
-    r"\b(?:peux-tu|pouvez-vous|merci de|il faut|à corriger|à vérifier)\b|\?)"
+    r"\b(?:peux-tu|pouvez-vous|merci de|il faut|à corriger|à vérifier)\b|"
+    r"(?<!0 )(?<!aucune )(?<!sans )\berreur|\béchou|(?<!aucun )\béchec|(?<!aucune )\bpanne|\bcrash|\?)"
 )
 _SILENT_INCIDENT_MARKER_RE = re.compile(
     r"(?i)\b("

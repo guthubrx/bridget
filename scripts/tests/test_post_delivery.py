@@ -84,7 +84,14 @@ class PostDeliveryTests(unittest.TestCase):
             _git(repo, "worktree", "add", "-b", "br-dirty", str(wt_dirty), "main")
             (wt_dirty / "untracked.txt").write_text("ne pas supprimer\n", encoding="utf-8")
 
+            wt_fresh = base / "wt-fresh"
+            _git(repo, "worktree", "add", "-b", "br-fresh", str(wt_fresh), "main")
+            os.utime(wt_clean / ".git", (1, 1))
+
             report = post_delivery.check_and_clean_local_git(repo, prune_remotes=False)
+            # Lot pris à l'instant, encore sans commit : ni dossier ni branche retirés.
+            self.assertTrue(wt_fresh.exists())
+            self.assertNotIn("br-fresh", report["removed_branches"])
             self.assertFalse(wt_clean.exists())
             self.assertTrue(wt_dirty.exists())
             self.assertIn(str(wt_clean.resolve()), [str(Path(p).resolve()) for p in report["removed_worktrees"]])

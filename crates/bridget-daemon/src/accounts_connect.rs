@@ -563,7 +563,7 @@ fn read_remote_home_file(machine: &str, rel_path: &str) -> Option<(PathBuf, Stri
     Some((PathBuf::from(first_line.trim()), rest.to_string()))
 }
 
-fn extract_connections_from_registry(
+pub(crate) fn extract_connections_from_registry(
     raw: &str,
     path: &Path,
     default_machine: &str,

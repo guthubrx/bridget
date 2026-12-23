@@ -84,6 +84,7 @@ pub mod runtime;
 pub(crate) mod sentinel;
 mod service_limits;
 pub(crate) mod socket_activation;
+mod spoken_brief;
 mod storage_compatibility;
 pub mod store;
 pub mod store_schema;
