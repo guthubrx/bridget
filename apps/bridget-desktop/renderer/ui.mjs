@@ -65,14 +65,19 @@ export const check=(key,label,checked,tip='')=>'<label class="check" data-tip="'
 export const submit=text=>'<button type="submit" class="bt primary">'+esc(text)+'</button>'
 export const note=text=>'<p class="note">'+esc(text)+'</p>'
 export const row=(name,value)=>value||value===0?'<div class="detail"><span>'+esc(name)+'</span><strong>'+esc(value)+'</strong></div>':''
-export const errorHtml=error=>'<div class="problem" role="alert">'+icon('CircleAlert')+'<span>'+esc(error.message||error)+'</span></div>'
+function readableError(error){
+  const message=String(error?.message||error)
+  return /^(?:TypeError: )?(?:Failed to fetch|fetch failed|Load failed|NetworkError when attempting to fetch resource\.?)$/i.test(message.trim())?
+    'Réponse de Bridget indisponible. Vérifiez la connexion et actualisez la vue pour contrôler le résultat avant de répéter une action.':message
+}
+export const errorHtml=error=>'<div class="problem" role="alert">'+icon('CircleAlert')+'<span>'+esc(readableError(error))+'</span></div>'
 export const waiting=label=>'<div class="waiting">'+icon('LoaderCircle')+esc(label)+'</div>'
 let timer
 export function toast(text,error=false){
   const host=$('#toast')
   const container=$('#modal')||$('#desktop')
   container.append(host)
-  host.textContent=text
+  host.textContent=error?readableError(text):text
   host.classList.toggle('bad',!!error)
   host.hidden=false
   clearTimeout(timer)

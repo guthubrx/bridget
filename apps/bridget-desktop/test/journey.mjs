@@ -110,9 +110,9 @@ export async function measures(owner,relay,p,ids){
         ...(connections?{placements:[{id:'atelier',state:'connected',replace:true},{id:'berges',state:'connect'},
           {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'unavailable'},{id:'maison',state:'connected'}]}:{}),
         renewal:{at:renewalAt,cancelled:false},windows:[
-          {i:0,label:'5h',percent:64,observed,resets:observed+4*3600,duration:18000},
-          {i:1,label:'7j',percent:82,observed,resets:observed+5*86400,duration:604800,
-            recentRate:5,projectionAt:observed}]},
+          {i:0,label:'5h',percent:71,observed,resets:observed+5400,duration:18000},
+          {i:1,label:'7j',percent:48,observed,resets:observed+5*86400,duration:604800,
+            recentRate:0,projectionAt:observed}]},
         {engine:'codex',label:'Atelier',email:'atelier@example.test',plan:'Pro',price:200,currency:'$',machines:['maison'],fresh:true,
           ...(connections?{placements:[{id:'atelier',state:'connect'},{id:'berges',state:'connect'},{id:'cartae',state:'connect'},
             {id:'ines',state:'offline'},{id:'ksstore',state:'offline'},{id:'maison',state:'connected'}]}:{}),
@@ -294,29 +294,34 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   assert.match(await page.innerText('.ovBalances'),/1 entrée sans relevé/)
   assert.doesNotMatch(await page.innerText('.ovBalances'),/Quota non communiqué|Abonnement \d+/)
   assert.equal(await studio.locator('.ovQuotaMark').count(),2)
-  assert.equal(await studio.locator('.ovQuotaWindow.quotaWarn').count(),2,'Deux fenêtres sont en alerte.')
-  assert.match(await studio.innerText(),/64 % restants/)
+  const windows=studio.locator('.ovQuotaWindow')
+  assert.equal(await studio.locator('.ovQuotaWindow.quotaWarn').count(),1)
+  assert.match(await windows.first().innerText(),/29 % consommés/)
+  assert.match(await windows.last().innerText(),/52 % consommés/)
+  assert.deepEqual(await studio.getByRole('meter').evaluateAll(nodes=>nodes.map(el=>el.ariaValueNow)),['29','52'])
+  assert.deepEqual(await studio.locator('.ovQuotaMark').evaluateAll(nodes=>nodes.map(el=>Math.round(parseFloat(el.style.left)))),[70,29])
   assert.match(await studio.innerText(),/Renouvellement prévu le/)
-  assert.match(await studio.locator('.ovResetKnown').innerText(),/Prochaine remise à zéro · 5 h\s+.+[0-9]{2}:[0-9]{2}/)
+  assert.equal(await studio.locator('.ovIdentity .ovResetDate').count(),0)
+  assert.match(await windows.first().locator('.ovResetDate').innerText(),/Réinitialisation .*à \d\d:\d\d/)
+  assert.match(await windows.last().locator('.ovResetDate').innerText(),/Réinitialisation \p{L}+ \d+ .*à \d\d:\d\d/u)
   assert.match(await studio.locator('.ovBank').innerText(),/2 recharges en réserve\s+Première expiration le/)
   await studio.locator('.ovBank summary').click()
   assert.match(await studio.locator('.ovBank').innerText(),/Expire le/)
   await studio.locator('.ovBank summary').click()
   assert.doesNotMatch(await studio.innerText(),/Relevé du/)
-  assert.match(await studio.locator('.ovLaterReset').innerText(),/Remise à zéro le/)
   await studio.locator('.ovReadings summary').click()
   assert.match(await studio.locator('.ovReadings').innerText(),/5 h, 7 j/)
   await studio.locator('.ovReadings summary').click()
   const atelier=page.locator('.ovAccount').filter({hasText:'atelier@example.test'})
-  assert.match(await atelier.locator('.ovResetKnown').innerText(),/7 j/)
+  assert.equal(await atelier.locator('.ovResetDate').count(),1)
   assert.match(await atelier.innerText(),/Aucun relevé pour ce cycle/)
   assert.doesNotMatch(await atelier.innerText(),/cycle terminé le|recharge en réserve/)
   await atelier.locator('.ovReadings summary').click()
   assert.match(await atelier.innerText(),/5 h · cycle terminé le/)
   await atelier.locator('.ovReadings summary').click()
-  assert.match(await studio.innerText(),/16 points de moins/)
-  assert.match(await studio.innerText(),/11 points de plus/)
-  assert.match(await studio.innerText(),/Épuisement estimé.+rythme récent/)
+  assert.match(await studio.innerText(),/41 points de marge/)
+  assert.match(await studio.innerText(),/Consommation trop rapide de 23 points/)
+  assert.match(await studio.innerText(),/Épuisement estimé.+moyenne du cycle/)
   assert.equal(await studio.locator('.ovAccountStations li').count(),6)
   assert.equal(await studio.locator('.ovAccountOnline').count(),2)
   await studio.locator('.ovAccountChange summary').click()
@@ -326,10 +331,24 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   const production=page.locator('.ovAccount').filter({hasText:'Production'})
   assert.equal(await production.locator('.ovQuotaWindow.quotaStop').count(),1)
   assert.equal(await production.locator('.ovQuotaWindow.quotaStale').count(),1)
-  assert.match(await production.innerText(),/84 % au dernier relevé/)
+  assert.match(await production.innerText(),/16 % consommés au dernier relevé/)
   assert.doesNotMatch(await production.innerText(),/points de (plus|moins)|Épuisement estimé/)
   await save('unifie-09-parc')
   if(verifyConnection){
+    await page.evaluate(()=>{
+      const original=window.fetch
+      window.fetch=async(path,init)=>{
+        if(typeof init?.body==='string'&&init.body.includes('"subscription"')){
+          window.fetch=original
+          return new Response(new ReadableStream({start(c){c.error(new TypeError('Failed to fetch'))}}),
+            {headers:{'Content-Type':'application/json'}})
+        }
+        return original(path,init)
+      }
+    })
+    await studio.locator('[data-act=accountRefresh]').click()
+    await page.locator('#toast').filter({hasText:'Impossible de récupérer les données du Bureau'}).waitFor()
+    assert.equal(await studio.locator('[data-act=accountRefresh]').isEnabled(),true)
     await studio.locator('[data-act=accountReset]').click()
     await page.getByText('Actualiser le solde',{exact:true}).click()
     await studio.locator('[data-act=accountEdit]').click()
@@ -391,7 +410,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection){
   await act('usageTab','limits')
   await studio.locator('.ovAccountStations').waitFor()
   await page.setViewportSize({width:390,height:844})
-  assert.ok(await studio.locator('.ovReset').evaluateAll(nodes=>nodes.length===2&&nodes.every(el=>{
+  assert.ok(await studio.locator('.ovResetDate').evaluateAll(nodes=>nodes.length===2&&nodes.every(el=>{
     const rect=el.getBoundingClientRect()
     return rect.left>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth
   })))

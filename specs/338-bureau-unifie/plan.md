@@ -77,4 +77,4 @@ Réutiliser les composants de gestion de la révision qualifiée et les assemble
 
 ### Calendrier du compte
 
-Prendre la première échéance future des cycles non terminés. Regrouper les périodes qui partagent cette date. Marquer une date ancienne à confirmer et conserver les heures de mesure dans un détail accessible au toucher. Distinguer une réserve explicitement vide de la valeur par défaut du classement.
+Associer chaque échéance à sa jauge. Comparer la part consommée au temps écoulé au dernier relevé. Si le rythme récent est nul, indiquer explicitement quand la prévision repose sur la moyenne du cycle. Marquer une date ancienne à confirmer et conserver les heures de mesure dans un détail accessible au toucher. Distinguer une réserve explicitement vide de la valeur par défaut du classement.

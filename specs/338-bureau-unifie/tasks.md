@@ -65,3 +65,5 @@ L'intégration, les installations et leurs preuves de fonctionnement suivent les
 - [x] T028 (FR15) Composer les six rubriques à partir des composants du service et tester la consultation séparée des droits sur les fils.
 
 - [x] T029 (FR16) Vérifier le cycle expiré à côté du cycle courant, deux échéances de recharge, le zéro confirmé et le détail des relevés. Contrôler les deux thèmes et la visibilité des deux repères sur 390 pixels.
+
+- [x] T030 (FR17) Contrôler 29 % consommés en cinq heures et 52 % sur la semaine, avec une pause récente. Simuler une coupure pendant la lecture de la réponse et vérifier le message et le retour du bouton.

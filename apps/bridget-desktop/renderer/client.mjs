@@ -36,9 +36,12 @@ const safeURL=address=>{
   return u.href
 }
 const denied=()=>{throw Error('Cette action se confirme sur le poste qui détient le fil.')}
-async function post(path,body,headers){
+async function post(path,body,headers,reading=false){
+  const interrupted=()=>{throw Error(reading?
+    'Impossible de récupérer les données du Bureau. Vérifiez la connexion puis actualisez la vue.':
+    'Réponse interrompue. Vérifiez le résultat dans le Bureau avant de répéter cette action.')}
   const res=await fetch('./'+path,{method:'POST',credentials:'same-origin',redirect:'error',headers:{...headers,Accept:'application/json'},body,cache:'no-store'})
-    .catch(()=>{throw Error('Liaison interrompue. Vérifiez le reçu avant toute nouvelle demande.')})
+    .catch(interrupted)
   if(res.status===401){
     // Une navigation ferme aussi les lectures, délais et composants de la session.
     // Ne pas retirer les nœuds pendant que ses autres réponses sont encore en vol.
@@ -48,13 +51,14 @@ async function post(path,body,headers){
     throw Error('Cet appareil n’est plus autorisé.')
   }
   if(!res.headers.get('content-type')?.startsWith('application/json'))throw Error('Réponse incomplète du poste. Vérifiez le reçu avant de poursuivre.')
-  const result=await res.json()
+  const result=await res.json().catch(interrupted)
   if(!res.ok||!result.ok)throw Error(result.error||'Demande refusée par le poste.')
   return result.value
 }
 const call=(name,params={},station='')=>native?
   (station?native.remote(name,params,station):native[name](params)):
-  post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'})
+  post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
+    name==='overview'||name==='subscription'&&['refresh','details','policy'].includes(params.op))
 export async function initialize(){
   stations=await call('stations')
   if(stations){

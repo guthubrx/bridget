@@ -177,28 +177,28 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
 .deviceValue{user-select:text;font-size:20px;letter-spacing:.08em;overflow-wrap:anywhere}
 .ovQuotaWindows,.ovQuotaWindow{display:grid;min-width:0;gap:4px}
 .ovQuotaValue{display:flex;justify-content:space-between;align-items:baseline;gap:4px 12px;flex-wrap:wrap;font-size:13px}
-.ovQuotaRemaining{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 9px}
+.ovQuotaUsage{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 9px}
 .ovQuotaBadge{font-size:11px;font-weight:650;border:1px solid currentColor;border-radius:4px;padding:0 5px}
 .ovQuotaWindows{--quota-bar:#4c79ba;gap:18px}
 html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 .ovQuotaWindow.quotaStale{--quota-bar:var(--muted)}
 .ovQuotaWindow.quotaWarn .ovQuotaBadge,#overview .ovQuotaWindow .quotaAlert{color:var(--warn);font-weight:620}
-.ovQuotaWindow.quotaStop .ovQuotaRemaining{color:var(--err)}
+.ovQuotaWindow.quotaStop .ovQuotaUsage{color:var(--err)}
 .ovQuotaTrack{position:relative;background:var(--border);height:7px;margin:5px 1px;border-radius:6px}
 .ovQuotaFill{position:absolute;inset-block:0;left:0;background:var(--quota-bar);border-radius:6px}
 .ovQuotaMark{position:absolute;inset-block:-4px;width:2px;transform:translateX(-1px);background:var(--text);outline:1px solid var(--panel);border-radius:1px}
 .ovQuotaName{overflow-wrap:anywhere;user-select:text}
-.ovReset{display:flex;align-items:center;gap:9px;margin:9px 0 0;padding:7px 10px;border-radius:9px;background:color-mix(in srgb,var(--text) 6%,transparent);font-size:12px;line-height:1.45}
-.ovReset svg{flex-shrink:0}
-.ovReset b{display:block;font-size:14px;font-weight:650;font-variant-numeric:tabular-nums}
-.ovResetKnown{background:color-mix(in srgb,var(--accent) 12%,transparent)}
-.ovResetKnown svg,.ovResetKnown b{color:color-mix(in srgb,var(--accent) 70%,var(--text))}
-.ovBank{background:color-mix(in srgb,var(--good) 10%,transparent);margin-top:5px}
+.ovResetDate{font-size:13px;font-weight:580;color:color-mix(in srgb,var(--accent) 62%,var(--text))}
+.ovQuotaWindow.quotaStale .ovResetDate{color:var(--muted)}
+.ovQuotaWindow.quotaStop{--quota-bar:var(--err)}
+.ovQuotaWindow.quotaWarn{--quota-bar:var(--warn)}
+.ovBank{display:flex;align-items:center;gap:9px;margin-top:12px;padding:7px 10px;border-radius:9px;background:color-mix(in srgb,var(--good) 10%,transparent);font-size:12px;line-height:1.45}
+.ovBank svg{flex-shrink:0}
+.ovBank b{display:block;font-size:14px;font-weight:650}
 .ovBank svg,.ovBank b{color:color-mix(in srgb,var(--good) 65%,var(--text))}
-.ovReset summary,.ovReadings summary{cursor:pointer;width:fit-content}
+.ovBank summary,.ovReadings summary{cursor:pointer;width:fit-content}
 .ovReadings{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
 .ovReadings summary{color:color-mix(in srgb,var(--text) 45%,var(--muted))}
-.ovLaterReset{font-size:12px;font-weight:550}
 .ovQuotaPriority{margin:5px 0}
 .ovQuotaMissing{padding-left:12px}
 .ovAccountConnection{grid-column:1/-1;border-top:var(--line);padding-top:10px}
