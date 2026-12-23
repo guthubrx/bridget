@@ -631,7 +631,7 @@ fn guidance(code: &str) -> &'static str {
             "Une règle de choix des comptes nomme encore ce profil. Il n'a pas été retiré. Modifiez d'abord cette règle avec l'utilisateur."
         }
         "account_registry_full" => {
-            "La liste des modèles de tous les comptes a atteint sa limite de 512. Ce compte n'a pas été ajouté ; les autres continuent. Demander à l'utilisateur quels comptes inutilisés retirer (accounts list, puis accounts remove), puis recommencer. Un compte déjà connecté ailleurs garde le même quota."
+            "La liste des modèles de tous les comptes a atteint sa limite de 1024. Ce compte n'a pas été ajouté ; les autres continuent. Demander à l'utilisateur quels comptes inutilisés retirer (accounts list, puis accounts remove), puis recommencer. Un compte déjà connecté ailleurs garde le même quota."
         }
         "account_registry_changed" => {
             "Relire l'aperçu du même compte. Le registre a changé ; aucune publication n'est autorisée avec l'ancien SHA. Conserver tout dossier ou fichier déjà préparé."

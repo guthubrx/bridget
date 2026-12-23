@@ -34,9 +34,9 @@ const ROUTING_POLICY_VERSION: u16 = 2;
 /// Lignes acceptées en lecture dans la liste commune, tous comptes réunis.
 /// Une mission garde sa propre borne (`decision_service::MAX_ROUTING_CANDIDATES`).
 pub(crate) const MAX_CATALOGUE_ROWS: usize = 1024;
-/// Lignes que Bridget écrit lui-même. Reste à l'ancienne borne tant que la version
-/// de retour ne lit pas 1024 lignes ; à relever à la livraison suivante.
-pub(crate) const MAX_CATALOGUE_ROWS_WRITTEN: usize = 512;
+/// Lignes que Bridget écrit lui-même. Pour les relever encore : livrer d'abord la
+/// lecture seule, puis l'écriture, afin que la version de retour sache relire.
+pub(crate) const MAX_CATALOGUE_ROWS_WRITTEN: usize = MAX_CATALOGUE_ROWS;
 
 /// Nombre de lignes de la liste commune, tous comptes réunis.
 pub(crate) fn catalogue_rows(registry: &serde_json::Value) -> usize {

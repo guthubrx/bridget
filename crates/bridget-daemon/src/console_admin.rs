@@ -3593,7 +3593,7 @@ pub(crate) async fn route_api_accounts_prepare_fleet(
                 Ok(mres) => prepared.push(mres),
                 // Lu tel quel par l'utilisateur dans le Bureau et la console.
                 Err(me) if me.contains("account_registry_full") => errors.push(format!(
-                    "{machine} : la liste des comptes de Bridget est pleine (512 modèles, tous comptes réunis). Ce compte n'a pas été ajouté sur cette machine ; les autres continuent de fonctionner. Retirez un compte que vous n'utilisez plus, puis recommencez. S'il est déjà connecté sur une autre machine, son quota reste utilisable là-bas."
+                    "{machine} : la liste des comptes de Bridget est pleine (1024 modèles, tous comptes réunis). Ce compte n'a pas été ajouté sur cette machine ; les autres continuent de fonctionner. Retirez un compte que vous n'utilisez plus, puis recommencez. S'il est déjà connecté sur une autre machine, son quota reste utilisable là-bas."
                 )),
                 Err(me) => errors.push(format!(
                     "{machine} : préparé sur la machine, mais pas inscrit sur le maître {} ({me}). Relancez la préparation : elle reprend sans doublon.",

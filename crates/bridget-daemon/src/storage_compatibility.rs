@@ -40,6 +40,8 @@ const FORMATS: &[&str] = &[
     "worker.store.capacity.v3",
     "agents.dormancy.v1",
     "auto_admission.metadata_v2_512k.v1",
+    // Jusqu'à 1024 lignes de modèles, au lieu de 512, tous comptes réunis.
+    "registry.model_catalog_1024.v1",
     SPECIALIST_REQUESTS,
     WORKER_CAPACITY,
     WORKTREE,
@@ -48,10 +50,6 @@ const FORMATS: &[&str] = &[
     MODEL_OPTIONS,
     PROVIDER_ACCOUNTS,
 ];
-
-/// Lus par cette version, pas encore écrits ni exigés d'une version de retour. La
-/// livraison qui écrira plus de 512 lignes de modèles déplacera ce nom dans FORMATS.
-const READS_AHEAD: &[&str] = &["registry.model_catalog_1024.v1"];
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,11 +120,7 @@ fn report(nonce: &str) -> Result<Report, String> {
         version: 1,
         nonce: nonce.into(),
         image_sha256: format!("{:x}", hash.finalize()),
-        reads: FORMATS
-            .iter()
-            .chain(READS_AHEAD)
-            .map(|f| (*f).into())
-            .collect(),
+        reads: FORMATS.iter().map(|f| (*f).into()).collect(),
         writes: FORMATS.iter().map(|f| (*f).into()).collect(),
     })
 }

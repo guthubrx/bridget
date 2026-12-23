@@ -650,7 +650,7 @@ fn spec321_prepare_fleet_slot_and_switch_scoped_machines() {
 
     // 3. Liste pleine : motif nommé, consigne utile, registre inchangé.
     let mut full: Value = serde_json::from_str(&fs::read_to_string(&reg_path).unwrap()).unwrap();
-    full["routing_policy"]["model_catalog"]["antigravity-cartae"] = (0..300)
+    full["routing_policy"]["model_catalog"]["antigravity-cartae"] = (0..600)
         .map(|i| {
             json!({"model": format!("modele-{i}"), "supported_efforts": [],
                 "default_effort": null, "provenance": "declared", "observed_at": null})
@@ -668,7 +668,7 @@ fn spec321_prepare_fleet_slot_and_switch_scoped_machines() {
     );
     assert_eq!(refused.unwrap_err(), "account_registry_full");
     assert_eq!(fs::read_to_string(&reg_path).unwrap(), before);
-    assert!(guidance_message("account_registry_full").contains("512"));
+    assert!(guidance_message("account_registry_full").contains("1024"));
 }
 
 #[test]
