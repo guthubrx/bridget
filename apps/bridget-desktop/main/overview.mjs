@@ -402,7 +402,9 @@ async function obtain(settings){
   }
   if(kind==='fleet')return fleetStatus(read)
   if(kind==='limits'){
-    const [data,status]=await Promise.all([read('usage'),args.connections&&withAccountEmail?read('status'):null])
+    // L'état des comptes interroge chaque machine et ralentit sur un serveur chargé.
+    const [data,status]=await Promise.all([consoleRead(path,'usage',undefined,30000),
+      args.connections&&withAccountEmail?consoleRead(path,'status',undefined,30000):null])
     return publicLimits(data,seconds(),withAccountEmail,status)
   }
   let analytics
