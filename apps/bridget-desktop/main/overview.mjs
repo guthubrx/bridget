@@ -300,7 +300,7 @@ function connectionView(data,status){
         ids.has(c.connection_id)||list(c.covered_connections).some(alias=>ids.has(alias)))
       const connected=matching.filter(c=>c.auth_state==='authenticated')
       if(online.get(id)===false||current.length&&current.every(c=>c.auth_state==='machine_unreachable'))return {id,state:'offline'}
-      if(connected.length)return {id,state:'connected',replace:actionable&&connected.length===1}
+      if(connected.length)return {id,state:'connected',replace:actionable}
       const locked=rows=>rows.some(c=>c.auth_state==='keychain_locked')
       if(locked(matching))return {id,state:'locked'}
       const canPrepare=current.some(c=>!c.managed&&typeof c.connection_id==='string'&&
@@ -376,7 +376,11 @@ async function consoleRead(home,name,body,timeout=12000){
   const response=await fetch('http://127.0.0.1:4747/api/'+name,{redirect:'error',signal:AbortSignal.timeout(timeout),
     ...(body?{method:'POST',body:JSON.stringify(body)}:{}),
     headers:{...(body?{origin:'http://127.0.0.1:4747','content-type':'application/json'}:{}),cookie:'bridget_console_sid_4747='+auth.session_id,'x-bridget-token':auth.client_token}})
-  if(!response.ok||!response.body)throw Error('Lecture indisponible.')
+  if(!response.ok||!response.body){
+    // Un refus d'écriture (4xx) porte sa cause. Une panne (5xx) laisse le résultat incertain.
+    const refusal=body&&response.status>=400&&response.status<500?(await response.json().catch(()=>null))?.message:undefined
+    throw Object.assign(Error('Lecture indisponible.'),{refusal})
+  }
   return JSON.parse((await bytes({headers:{},[Symbol.asyncIterator]:()=>response.body[Symbol.asyncIterator]()},24*1024*1024)).toString())
 }
 

@@ -110,7 +110,7 @@ try{
   page=await ctx.newPage()
   page.setDefaultTimeout(7500)
   page.on('pageerror',err=>failures.push(err.message))
-  let conflicts=0,disconnecting=false,cutting=false,interruptedReads=0
+  let explained=0,conflicts=0,disconnecting=false,cutting=false,interruptedReads=0
   page.on('response',res=>{
     if(res.status()===409&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='draft')conflicts++
     else if(readings.mode==='offline'&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='overview')readings.refusals++
@@ -118,6 +118,7 @@ try{
     else if(cutting&&!owner.store.db.isOpen&&res.status()===400&&res.url().endsWith('/api')&&
       res.request().postDataJSON().name==='subagents'&&res.request().postDataJSON().station===owner.id)interruptedReads++
     else if(disconnecting&&res.status()===401&&res.url().endsWith('/api'))return
+    else if(readings.refusal&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='subscription')explained++
     else if(res.status()>=400&&!res.url().includes('favicon')&&!(res.request().postDataJSON()?.name==='changes'&&!owner.station.service.store.db.isOpen))
       failures.push(res.status()+' '+res.url()+' '+res.request().postDataJSON()?.name+' · poste des fils '+(owner.station.service.store.db.isOpen?'ouvert':'fermé'))
   })
@@ -213,6 +214,39 @@ try{
     await page.click('#modal [type=submit]')
     await page.waitForSelector('#modal',{state:'detached'})
     assert.deepEqual(readings.typed,[{path:'machines/keychain',machine_id:'ksstore',password:'essai'}])
+    await page.waitForSelector('.ovAccountStations')
+    // Les trois refus autrefois confondus.
+    const {connections}=readings.status
+    const known={engine:'codex',account_email:'studio@example.test',auth_state:'authenticated'}
+    connections.push({...known,machine_id:'cartae',connection_id:'codex-cartae'},{...known,machine_id:'cartae',connection_id:'doublon'},
+      {...known,machine_id:'atelier',connection_id:'codex-atelier'},{...known,machine_id:'atelier',connection_id:'account-codex-studio-atelier',managed:true})
+    const settled=()=>page.waitForSelector('.ovConnectionsNotice',{state:'detached'})
+    await settled()
+    await page.getByRole('button',{name:'Connecter studio@example.test sur cartae'}).click()
+    await page.click('#modal [type=submit]')
+    await page.getByText('studio@example.test est déjà connecté sur cartae.').waitFor()
+    assert.equal(await page.locator('#modal').count(),0)
+    if(output)await evidence(page,output,'gestion-deja-connecte')
+    await settled()
+    const card=page.locator('.ovAccount').filter({hasText:'studio@example.test'})
+    await card.locator('.ovAccountChange summary').click()
+    await card.getByRole('button',{name:/Changer le compte/}).click()
+    await page.click('#modal [type=submit]')
+    const choice=page.locator('#modal [name=connection]')
+    await choice.waitFor()
+    assert.deepEqual(await choice.locator('option').allTextContents(),['Connexion principale','Profil studio'])
+    if(output)await evidence(page,output,'gestion-choix-connexion')
+    await page.keyboard.press('Escape')
+    connections.splice(connections.findIndex(c=>c.managed&&c.machine_id==='berges'),1)
+    readings.refusal='berges : rien n’a été inscrit. Préparation refusée sur la machine : le registre contient 506 modèles, la limite est 512 et cette connexion en ajoute 9.'
+    await page.getByRole('button',{name:'Connecter studio@example.test sur berges'}).click()
+    await page.click('#modal [type=submit]')
+    await page.locator('#modal [role=alert]').getByText(/la limite est 512/).waitFor()
+    if(output)await evidence(page,output,'gestion-refus-explique')
+    await page.keyboard.press('Escape')
+    delete readings.refusal
+    assert.equal(explained,1)
+    connections.splice(connections.findIndex(c=>c.connection_id==='codex-cartae'))
     await page.waitForSelector('.ovAccountStations')
   },async()=>{
     const dialog=page.locator('#modalBackdrop')

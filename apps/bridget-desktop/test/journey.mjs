@@ -51,13 +51,14 @@ export async function measures(owner,relay,p,ids){
   const source={mode:'active',refusals:0,tracked:missions.find(m=>m.id===remote)}
   const engine='codex',machine_id='berges',account_email='studio@example.test'
   const renewalAt=Math.floor(Date.now()/1000)+8*86400
-  const usage={machines:[{machine_id,online:true}],subscriptions:[{id:'studio',engine,logged_in:true,account_email,connection_ids:['source'],plan_type:'Plus'}]}
-  const status={known_machines:[machine_id,'ksstore'],connections:[{engine,machine_id,connection_id:'base',auth_state:'authenticated',account_email:'autre@example.test'}]}
+  const usage={machines:[{machine_id,online:true},{machine_id:'atelier',online:true},{machine_id:'cartae',online:true}],subscriptions:[{id:'studio',engine,logged_in:true,account_email,connection_ids:['source'],plan_type:'Plus'}]}
+  const status={known_machines:[machine_id,'ksstore','atelier','cartae'],connections:[{engine,machine_id,connection_id:'base',auth_state:'authenticated',account_email:'autre@example.test'}]}
   const arb={machines:[machine_id],policies:{},subscription_profiles:{['codex:'+account_email]:{plan_label:'Plus',renewal_at:renewalAt}},
     plan_presets:{codex:[{label:'Plus',monthly_price:20,currency:'$'}]}}
   let locked=true
   const typed=[]
   source.typed=typed
+  source.status=status
   relay.accountRequest=async(path,body)=>{
     if(path==='usage')return usage
     if(path==='usage/refresh')return usage
@@ -69,6 +70,7 @@ export async function measures(owner,relay,p,ids){
       return {}
     }
     if(path==='accounts/prepare-fleet'){
+      if(source.refusal)return {prepared:[],errors:[source.refusal]}
       const connection_id='account-codex-'+body.slot+'-berges'
       status.connections.push({engine,machine_id,connection_id,managed:true,auth_state:'unauthenticated'})
       return {prepared:[{connection_id,machine_id,status:'prepared'}]}

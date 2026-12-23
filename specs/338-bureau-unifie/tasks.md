@@ -71,3 +71,5 @@ L'intégration, les installations et leurs preuves de fonctionnement suivent les
 - [x] T031 (FR18) Vérifier un cycle normal et un épuisement anticipé, le dépliage sur mobile et le refus simulé du trousseau distant.
 
 - [x] T032 (FR19) Vérifier un mot de passe refusé, accepté, conservé et oublié, sur ordinateur et téléphone, avec des machines fictives.
+
+- [x] T033 (FR20) Vérifier dans le navigateur un compte déjà connecté, deux connexions pour une adresse et un refus expliqué par le service.

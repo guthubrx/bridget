@@ -82,3 +82,5 @@ Associer chaque échéance à sa jauge. Comparer la part consommée au temps éc
 Utiliser un détail natif sur la jauge et conserver les alertes visibles quand il est fermé. En cas de refus du trousseau, indiquer la machine concernée sans recueillir de secret.
 
 Le Bureau transmet la saisie au service sans la conserver ni la journaliser. Le service la vérifie sur le Mac concerné avant de l’y enregistrer. Une saisie déjà envoyée n’est jamais répétée.
+
+Reprendre l’explication rendue par le service pour un refus. Une panne garde un résultat incertain.

@@ -176,8 +176,21 @@ async function startLogin(title,q){
     timer=setTimeout(()=>poll().catch(problem),1250)
   }
   try{
-    ticket=(await send(q)).ticket
+    const opened=await send(q)
+    ticket=opened.ticket
     if(!d.isConnected){await stop();return}
+    if(opened.connected){
+      finished=true
+      closeDialog()
+      updated(q.email+' est déjà connecté sur '+labelOfMachine(q.machine)+'.')
+      return
+    }
+    if(opened.choices){
+      finished=true
+      formDialog(title,'<strong>'+esc(q.email)+'</strong>'+note('Cette adresse a plusieurs connexions sur '+labelOfMachine(q.machine)+'. Choisissez celle à remplacer. Les autres restent connectées.')+
+        select('connection','Connexion à remplacer',opened.choices),'Déconnecter et remplacer',v=>{startLogin(title,{...q,connection:v.connection});return false})
+      return
+    }
     await poll()
   }catch(e){problem(e)}
 }

@@ -124,15 +124,52 @@ test('le relais exige un ordre complet sans doublon et relit le résultat',async
   assert.deepEqual(writes.map(r=>r.body.relay_order),[[other,email]])
   await assert.rejects(call('a',{...q,order:[email,other]}))
 })
-test('un remplacement exige une connexion unique et le bon compte',async()=>{
+test('un remplacement vise une seule connexion, choisie quand l’adresse en a plusieurs',async()=>{
   const {call,writes,status}=fixture()
   const q={op:'replace',machine,...subject}
+  await assert.rejects(call('a',q),/n’est plus connecté/)
   const link={machine_id:machine,engine,auth_state:'authenticated',account_email:email}
-  status.connections.push({...link,connection_id:'source'},{...link,connection_id:'doublon'})
-  await assert.rejects(call('a',q))
-  status.connections.pop()
-  const {ticket}=await call('a',q)
+  status.connections.push({...link,connection_id:'source'},{...link,connection_id:'account-codex-studio-'+machine,managed:true})
+  assert.deepEqual(await call('a',q),{choices:[['source','Connexion principale'],['account-codex-studio-'+machine,'Profil studio']]})
+  await assert.rejects(call('a',{...q,connection:'base'}),/a changé/)
+  assert.equal(writes.length,0,'Aucune déconnexion avant le choix.')
+  const {ticket}=await call('a',{...q,connection:'account-codex-studio-'+machine})
   assert.equal(writes.length,1)
   assert.equal(writes[0].body.logout_first,true)
+  assert.equal(writes[0].body.connection_id,'account-codex-studio-'+machine)
   await assert.rejects(call('a',{op:'code',ticket,text:'test'}))
+})
+test('une connexion mise de côté ne demande pas de choix',async()=>{
+  const {call,writes,status}=fixture()
+  const link={machine_id:machine,engine,auth_state:'authenticated',account_email:email}
+  status.connections.push({...link,connection_id:'source',enabled:true},{...link,connection_id:'reserve',enabled:false})
+  assert.ok((await call('a',{op:'replace',machine,...subject})).ticket)
+  assert.equal(writes[0].body.connection_id,'source')
+})
+test('un compte déjà connecté est annoncé, même avec deux connexions, sans rien ouvrir',async()=>{
+  const {call,writes,status}=fixture()
+  const link={machine_id:machine,engine,auth_state:'authenticated',account_email:email}
+  status.connections.push({...link,connection_id:'source'},{...link,connection_id:'doublon'})
+  assert.deepEqual(await call('a',{op:'connect',machine,...subject}),{connected:true})
+  assert.equal(writes.length,0)
+})
+test('chaque refus de connexion nomme sa cause',async()=>{
+  const q={op:'connect',machine,...subject}
+  const limite='atelier : le registre contient 506 modèles, la limite est 512.'
+  const refus=fixture(path=>path==='accounts/prepare-fleet'?{prepared:[],errors:[limite+'\n']}:undefined)
+  await assert.rejects(refus.call('a',q),new Error(limite))
+  const http=fixture(path=>{if(path==='accounts/prepare-fleet')throw Object.assign(Error('Lecture indisponible.'),{refusal:'Nom de compte invalide.'})})
+  await assert.rejects(http.call('a',q),new Error('Nom de compte invalide.'))
+  const panne=fixture(path=>{if(path==='accounts/prepare-fleet')throw Error('interne')})
+  await assert.rejects(panne.call('a',q),/Action non confirmée/)
+  const absente=fixture()
+  absente.usage.machines[0].online=false
+  await assert.rejects(absente.call('a',q),/hors ligne/)
+  await assert.rejects(fixture().call('a',{...q,machine:'ailleurs'}),/pas connue/)
+  const vide=fixture()
+  vide.status.connections[0].auth_state='binary_missing'
+  await assert.rejects(vide.call('a',q),/connexion principale/)
+  const verrou=fixture()
+  verrou.status.connections.push({machine_id:machine,engine,connection_id:'source',auth_state:'keychain_locked',account_email:email})
+  await assert.rejects(verrou.call('a',q),/trousseau/)
 })

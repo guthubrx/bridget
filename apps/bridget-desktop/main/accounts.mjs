@@ -9,7 +9,11 @@ const engines=['codex','claude','antigravity','cursor']
 const email=v=>typeof v==='string'&&v.length<=254&&/^[a-z0-9.!#$%&'*+=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(v)
 const machineId=v=>typeof v==='string'&&/^[a-z0-9][a-z0-9._-]{0,79}$/i.test(v)
 const conflict='Le compte ou le réglage a changé. Actualisez les abonnements avant de poursuivre.'
-const blocked='Connexion non confirmée pour cette adresse sur cette machine. Actualisez ses connexions.'
+const noBase='Cette machine n’a pas de connexion principale utilisable pour ce fournisseur. Vérifiez que son programme est installé.'
+const unprepared='Bridget n’a pas confirmé la préparation du profil. Actualisez les connexions avant de recommencer.'
+const unopened='Bridget n’a pas confirmé l’ouverture de la connexion. Actualisez les connexions avant de recommencer.'
+// Explication rendue par le service, seule à connaître la cause d'un refus.
+const reason=v=>typeof v==='string'?v.replace(/[\p{Cc}\s]+/gu,' ').trim().slice(0,600):''
 const secret=v=>typeof v==='string'&&v.length>0&&v.length<=1024&&!/\p{Cc}/u.test(v)
 const unread='Mot de passe vide ou illisible.'
 const same=(a,b)=>email(a)&&email(b)&&a.toLowerCase()===b.toLowerCase()
@@ -43,51 +47,75 @@ const hostList=(data,status,engine)=>status.known_machines.filter(id=>machineId(
   data.machines.some(m=>m.machine_id===id&&m.online===true)&&status.connections.some(c=>c.machine_id===id&&
   c.engine===engine&&!c.managed&&!/^(?:detected-)|glm/i.test(c.connection_id)&&['authenticated','unauthenticated'].includes(c.auth_state)))
 
+const isolated=c=>c.managed||c.connection_id.startsWith('account-')
+// Le nom montré quand une adresse a plusieurs connexions sur la même machine.
+function connectionLabel(c){
+  const prefix='account-'+c.engine+'-',suffix='-'+c.machine_id,id=c.connection_id
+  return !isolated(c)?'Connexion principale':'Profil '+(id.startsWith(prefix)&&id.endsWith(suffix)&&id.length>prefix.length+suffix.length?
+    id.slice(prefix.length,-suffix.length):id)
+}
+// Choisit la connexion à ouvrir. Chaque refus nomme sa cause et la suite utile.
 async function loginTarget(call,q,data,sub){
   const {engine,machine,op}=q
   const status=await call('status')
-  check(engine!=='cursor'&&machineId(machine)&&status.known_machines.includes(machine)&&
-    data.machines.some(m=>m.machine_id===machine&&m.online===true),blocked)
+  check(engine!=='cursor','Le Bureau ne gère pas encore la connexion des comptes Cursor.')
+  check(machineId(machine)&&status.known_machines.includes(machine),'Cette machine n’est pas connue de Bridget.')
+  check(data.machines.some(m=>m.machine_id===machine&&m.online===true),'Cette machine est hors ligne. Allumez-la, puis recommencez.')
   const conns=status.connections
+  const here=conns.filter(c=>c.machine_id===machine&&c.engine===engine)
   let slot=q.slot,proof=''
   if(op==='add'){
     check(typeof slot==='string'&&/^[a-z0-9][a-z0-9_-]{0,23}$/.test(slot),'Nom de profil invalide.')
     check(!conns.some(c=>c.connection_id==='account-'+engine+'-'+slot+'-'+machine),'Ce profil existe déjà sur cette machine.')
   }else{
+    const named=here.filter(c=>same(c.account_email,q.email))
+    const open=named.filter(c=>c.auth_state==='authenticated')
+    if(op==='replace'){
+      check(open.length,'Ce compte n’est plus connecté sur cette machine. Actualisez ses connexions.')
+      // Une connexion mise de côté ne sert à aucune mission : ne la proposer qu'à défaut d'une autre.
+      const active=open.filter(c=>c.enabled!==false)
+      const usable=active.length?active:open
+      if(q.connection===undefined&&usable.length>1){
+        const names=usable.map(connectionLabel)
+        return {choices:usable.map((c,n)=>[c.connection_id,names.filter(l=>l===names[n]).length>1?names[n]+' · '+c.connection_id:names[n]])}
+      }
+      const chosen=q.connection===undefined?usable:usable.filter(c=>c.connection_id===q.connection)
+      check(chosen.length===1,'La connexion choisie a changé. Recommencez le remplacement.')
+      return {connection:chosen[0]}
+    }
+    if(open.length)return {connected:true}
+    check(!named.some(c=>c.auth_state==='keychain_locked'),'Le trousseau de cette machine est verrouillé. Déverrouillez-le, puis recommencez.')
     const target=resolveSubscriptionMachineTargets(sub,conns,status.known_machines,
       {targetMachine:machine,strictTarget:true,mode:'connect'})
-    const matches=target.primaryList
-    const exactOnHost=conns.filter(c=>c.machine_id===machine&&c.engine===engine&&same(c.account_email,q.email))
-    check(exactOnHost.length<=1&&(!exactOnHost.length||matches[0]===exactOnHost[0]),blocked)
-    if(matches.length){
-      const c=matches[0]
-      check(matches.length===1&&!target.extraList.length&&c.machine_id===machine&&c.engine===engine&&
-        (op==='replace'?c.auth_state==='authenticated'&&same(c.account_email,q.email):
-          c.auth_state==='unauthenticated'&&(!c.account_email||same(c.account_email,q.email))),blocked)
-      return c
+    const c=target.primaryList[0]
+    if(c){
+      check(!c.account_email||same(c.account_email,q.email),'La connexion prévue sert déjà à une autre adresse sur cette machine.')
+      check(c.auth_state==='unauthenticated','L’état de cette connexion n’a pas pu être vérifié. Actualisez, puis recommencez.')
+      return {connection:c}
     }
-    check(op==='connect'&&target.addable.includes(machine),blocked)
+    check(target.addable.includes(machine),noBase)
     slot=target.chooseIsolatedSlot([machine])
     proof=target.provenSlot
-    check(slot&&/^[a-z0-9_-]{1,24}$/.test(slot),blocked)
+    check(slot&&/^[a-z0-9_-]{1,24}$/.test(slot),'Aucun nom de profil libre pour cette adresse sur cette machine.')
   }
-  check(hostList(data,status,engine).includes(machine),blocked)
+  check(hostList(data,status,engine).includes(machine),noBase)
   const result=await call('accounts/prepare-fleet',{slot,engine,machines:[machine]})
   const id='account-'+engine+'-'+slot+'-'+machine
-  check(!result.errors?.length&&result.prepared?.length===1&&result.prepared[0].connection_id===id&&
-    (op!=='add'||result.prepared[0].status==='prepared'),blocked)
+  check(!result.errors?.length,reason(result.errors?.[0])||unprepared)
+  check(result.prepared?.length===1&&result.prepared[0].connection_id===id,unprepared)
+  check(op!=='add'||result.prepared[0].status==='prepared','Ce profil existe déjà sur cette machine.')
   const fresh=(await call('status')).connections
   const {verified,rejected}=verifyPreparedConnections(result.prepared,fresh,[machine],sub||{engine},proof)
   check(!rejected.length&&verified.length===1&&verified[0].managed===true&&verified[0].auth_state==='unauthenticated'&&
-    (op!=='add'||!verified[0].account_email),blocked)
-  return verified[0]
+    (op!=='add'||!verified[0].account_email),'Le profil est préparé, mais son état n’est pas encore confirmé. Actualisez, puis recommencez.')
+  return {connection:verified[0]}
 }
 
 export function accountManager(request){
   const sessions=new Map(),pending=new Set()
   async function call(path,body,failure){
     try{return await request(path,body)}
-    catch{throw Error(failure||(body?'Action non confirmée. Vérifiez le compte avant de recommencer.':'Lecture impossible. Actualisez pour vérifier le compte.'))}
+    catch(e){throw Error(reason(e.refusal)||failure||(body?'Action non confirmée. Vérifiez le compte avant de recommencer.':'Lecture impossible. Actualisez pour vérifier le compte.'))}
   }
   async function execute(owner,q){
     const {op,engine,ticket}=q
@@ -187,11 +215,13 @@ export function accountManager(request){
     check(['add','connect','replace'].includes(op),'Action inconnue.')
     const subject=engine+'/'+q.machine
     check(![...sessions.values()].some(s=>s.subject===subject),'Une connexion est déjà ouverte sur cette machine.')
-    const c=await loginTarget(call,q,data,sub)
-    check(typeof c.connection_id==='string'&&c.connection_id,blocked)
+    const target=await loginTarget(call,q,data,sub)
+    if(target.connected||target.choices)return target
+    const c=target.connection
+    check(typeof c.connection_id==='string'&&c.connection_id,unopened)
     const result=await call('login/start',{machine_id:q.machine,connection_id:c.connection_id,
       logout_first:op==='replace',enable_on_success:false,open_in_browser:false})
-    check(typeof result.session_id==='string'&&result.session_id,blocked)
+    check(typeof result.session_id==='string'&&result.session_id,unopened)
     const token=randomUUID()
     sessions.set(token,{id:result.session_id,engine,subject,owner,offset:0,expires:Date.now()+900000,email:op==='connect'?q.email:null})
     return {ticket:token}
