@@ -180,7 +180,7 @@ Ne pas décrire le produit par comparaison avec un client externe.
 
 <!-- SPECKIT START -->
 
-Bureau privé, travail multiposte. Suivre le plan de la session 334 dans /Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-334-multiposte/specs/334-bureau-multiposte/plan.md. Les sources de cette branche restent privées.
+Bureau privé, travail multiposte. Suivre le plan de la session 334 dans /Users/moi/Nextcloud/10.Scripts/64.bridget/.worktrees/br-334-multiposte/specs/334-bureau-multiposte/plan.md. Décision de François du 24 décembre 2026 : les sources du Bureau peuvent rester sur le dépôt public. Les modules privés, le paquet Mac et les données personnelles n'y vont pas.
 
 ## Règles permanentes issues des reçus
 
