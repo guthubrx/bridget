@@ -181,6 +181,21 @@ class PremiereVue(unittest.TestCase):
             self.assertEqual(res["mapping"]["remote_root"], str(repo))
             self.assertEqual(res["mapping"]["expected_git_identity"], "https://github.com/guthubrx/75.roadmap.git")
 
+            # Sans adresse distante, le dépôt est reconnu par son chemin, puis
+            # retrouvé tel quel même si une adresse est ajoutée plus tard.
+            local = root / "local"
+            subprocess.run(["git", "clone", "-q", str(repo), str(local)], check=True)
+            subprocess.run(["git", "remote", "remove", "origin"], cwd=local, check=True)
+            request = {
+                "registry": str(reg_path), "machine_id": "monordinateur", "origin_host": "monordinateur",
+                "source_root": str(local), "cwd": str(local), "commit": head, "project_id": None,
+                "origin_worker_registry": True, "objects_only": True,
+            }
+            first = prep.prepare(request)
+            self.assertEqual(first["mapping"]["expected_git_identity"], str(local))
+            subprocess.run(["git", "remote", "add", "origin", "https://example.invalid/local.git"], cwd=local, check=True)
+            self.assertEqual(prep.prepare(request)["mapping"], first["mapping"])
+
 
 if __name__ == "__main__":
     unittest.main()

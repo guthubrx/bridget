@@ -1721,3 +1721,33 @@ fn spec234_read_only_compact_plan_on_operator_repository() {
         "head_and_worktrees_unchanged":true})
     );
 }
+
+#[test]
+fn un_depot_sans_adresse_distante_est_reconnu_par_son_chemin() {
+    let origin = |code: i32, stdout: &str| GitOutput {
+        code: Some(code),
+        stdout: stdout.into(),
+        stderr: String::new(),
+        truncated: false,
+    };
+    let root = Path::new("/projets/local");
+    assert!(identity_matches(&origin(1, ""), root, "/projets/local"));
+    // Une adresse ajoutée après coup ne change pas le dépôt déjà rattaché.
+    assert!(identity_matches(
+        &origin(0, "https://exemple.invalid/a.git\n"),
+        root,
+        "/projets/local"
+    ));
+    assert!(!identity_matches(&origin(1, ""), root, "/projets/autre"));
+    assert!(!identity_matches(&origin(1, ""), root, ""));
+    assert!(identity_matches(
+        &origin(0, "https://exemple.invalid/a.git\n"),
+        root,
+        "https://exemple.invalid/a.git"
+    ));
+    assert!(!identity_matches(
+        &origin(0, "https://exemple.invalid/b.git\n"),
+        root,
+        "https://exemple.invalid/a.git"
+    ));
+}

@@ -758,6 +758,15 @@ pub(crate) fn resolve_source_commit(
     Ok(base_commit)
 }
 
+// L'identité d'un dépôt est son adresse distante. Un dépôt qui n'en a pas ne
+// quitte pas son poste : son propre chemin le désigne.
+pub(crate) fn identity_matches(origin: &GitOutput, root: &Path, expected: &str) -> bool {
+    root.to_str() == Some(expected)
+        || origin.success()
+            && !origin.truncated
+            && origin.stdout.trim_end_matches(['\r', '\n']) == expected
+}
+
 // Le miroir configuré est lu sans modifier le checkout pendant Probe.
 // Un origin réseau reste un prérequis explicite : aucune connexion cachée.
 fn local_origin(cwd: &Path) -> Result<PathBuf, String> {

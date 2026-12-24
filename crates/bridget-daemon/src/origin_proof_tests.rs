@@ -656,7 +656,7 @@ fn spec412q_same_host_new_git_repo_prepares_without_ssh() {
     )
     .unwrap();
 
-    // 1) Dépôt Git local sans remote.origin.url -> refus fermé explicite, registre intact.
+    // 1) Dépôt Git local sans remote.origin.url -> rattaché par son propre chemin.
     let parent_no_remote = ProviderPermissions {
         version: 1,
         source: "provider_turn".into(),
@@ -687,19 +687,22 @@ fn spec412q_same_host_new_git_repo_prepares_without_ssh() {
         return_context: true,
     };
     assert!(envelope.validate_shape().is_ok());
-    let refused =
+    let prepared =
         execute_with_context(&envelope, || 10_000, |_| panic!("no provider"), Some(&path));
-    assert!(
-        matches!(
-            refused,
-            OriginProofResult::ProjectPrepared {
-                preparation_error: Some(ref code),
-                project: None,
-                ..
-            } if code == "project_preparation_git_remote_missing"
-        ),
-        "{refused:?}"
-    );
+    let OriginProofResult::ProjectPrepared {
+        preparation_error: None,
+        project: Some(project),
+        ..
+    } = prepared
+    else {
+        panic!("same-host git prepare without remote failed: {prepared:?}");
+    };
+    for field in ["remote_root", "expected_git_identity"] {
+        assert_eq!(
+            project.mapping[field].as_str().unwrap(),
+            repo_without_remote.to_string_lossy()
+        );
+    }
 
     // 2) Dépôt Git local neuf avec remote.origin.url -> auto-rattaché sans SSH.
     let parent_ok = ProviderPermissions {

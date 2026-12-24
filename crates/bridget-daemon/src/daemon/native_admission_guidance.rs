@@ -135,8 +135,8 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             Some("expected_base_commit"),
         ),
         "project_preparation_git_remote_missing" => (
-            "Configurer une adresse remote.origin.url sur ce dépôt Git local ou déclarer sa correspondance avant de relancer.",
-            "La préparation automatique sur la machine source requiert une identité Git locale explicite (git config --local --get remote.origin.url) pour attester le dépôt auprès du worker. Ajoutez une origine Git (par exemple git remote add origin ...) ou demandez au responsable Bridget une correspondance explicite. Conserver la clé et lire detail.admission avant toute reprise.",
+            "Corriger l’adresse remote.origin.url de ce dépôt Git local ou déclarer sa correspondance avant de relancer.",
+            "L’adresse remote.origin.url de ce dépôt est vide, trop longue ou contient des caractères interdits. Corrigez-la avec git remote set-url origin, ou retirez-la : un dépôt sans adresse distante est reconnu par son chemin sur son propre poste. Conserver la clé et lire detail.admission avant toute reprise.",
             Some("cwd"),
         ),
         "project_preparation_mapping_changed" => (

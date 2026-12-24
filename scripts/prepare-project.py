@@ -473,7 +473,8 @@ def remote_inspect(request, registry_path):
         if request.get("commit"):
             origin = git(root, "config", "--local", "--no-includes",
                          "--get", "remote.origin.url", check=False)
-            require(origin.returncode == 0
+            # Un dépôt sans adresse distante est reconnu par son propre chemin.
+            require(mapping["expected_git_identity"] == str(root) or origin.returncode == 0
                     and origin.stdout.decode().strip() == mapping["expected_git_identity"],
                     "project_preparation_destination_occupied")
         missing = bool(request.get("commit") and not commit_present(root, request["commit"]))
@@ -870,7 +871,11 @@ def prepare(request):
                         "project_preparation_path_protected")
                     origin = git(source, "config", "--local", "--no-includes",
                                  "--get", "remote.origin.url", check=False)
-                    origin_url = origin.stdout.decode().strip() if origin.returncode == 0 else ""
+                    # git rend 1 quand la clé est absente : le dépôt reste sur ce poste
+                    # et son chemin suffit à le reconnaître.
+                    require(origin.returncode in (0, 1), "project_preparation_git_failed")
+                    origin_url = (origin.stdout.decode().strip() if origin.returncode == 0
+                                  else str(source))
                     require(bool(origin_url) and len(origin_url) <= 2048
                             and not any(ord(c) < 32 for c in origin_url),
                             "project_preparation_git_remote_missing")
