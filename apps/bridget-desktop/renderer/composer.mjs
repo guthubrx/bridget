@@ -21,8 +21,8 @@ function voiceControlsMarkup(){
   const owner=agent(s.f?.agent)
   if(!owner)return ''
   const autoOn=Boolean(owner.auto_speak)
-  const autoTip=autoOn?'Lecture automatique activée : les résumés des nouvelles réponses de cette discussion seront lus à leur arrivée. Cliquer pour désactiver.':
-    'Activer la lecture automatique des résumés des nouvelles réponses de cette discussion.'
+  const autoTip=autoOn?'Les réponses aux messages envoyés ici sont lues automatiquement dans cette fenêtre. Cliquer pour désactiver.':
+    'Lire automatiquement ici les réponses aux messages envoyés depuis cette fenêtre.'
   const voiceId=owner.voice||''
   const voiceShort=shortVoiceName(voiceId)
   const globalShort=shortVoiceName(s.prefs?.voice)||'Estelle'
@@ -237,9 +237,23 @@ export function mountComposer(){
 }
 export function reconcileDraft(f){
   const ed=editor
-  if(!f||!ed||ed.id!==f.id||ed.version===f.version&&ed.generation===f.generation)return
+  if(!f||!ed||ed.id!==f.id||f.version<=ed.version&&ed.generation===f.generation)return
   if(ed.saved===ed.count&&!ed.error){
-    mountComposer()
+    const field=$('#msg')
+    if(!field||f.archived){mountComposer();return}
+    // Garder le même champ pour que le clavier mobile reste ouvert.
+    ed.version=f.version
+    ed.generation=f.generation
+    ed.files=f.draft.files.slice()
+    ed.refs=(f.draft.refs||[]).slice()
+    if(field.value!==f.draft.text){
+      const {selectionStart,selectionEnd,selectionDirection}=field
+      field.value=f.draft.text
+      field.setSelectionRange(selectionStart,selectionEnd,selectionDirection)
+      ed.rich.refreshTokens()
+    }
+    controls()
+    size()
     return
   }
   if(ed.saved!==ed.count&&!ed.error&&!ed.conflict){

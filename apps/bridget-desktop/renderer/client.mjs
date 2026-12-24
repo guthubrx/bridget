@@ -9,6 +9,10 @@ export let current=null
 export const remote=()=>browser||!!current&&!current.local
 const key='bridget.poste'
 const generations=new Map(),threads=new Map(),jobs=new Map(),messages=new Map()
+const requestsSentHere=new Map()
+export function takeSentRequest(thread,request){
+  return Boolean(request)&&requestsSentHere.get(request)===thread&&requestsSentHere.delete(request)
+}
 const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','attachIncoming','intervene','decision','fork','held'])
 function remember(name,data){
   if(name==='tree')for(const a of data.agents)generations.set(a.id,a.generation||0)
@@ -78,10 +82,16 @@ async function post(path,body,headers,reading=false){
   if(!res.ok||!result.ok)throw Error(result.error||'Demande refusée par le poste.')
   return result.value
 }
-const call=(name,params={},station='')=>native?
-  (station?native.remote(name,params,station):native[name](params)):
-  post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
-    name==='overview'||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op))
+function call(name,params={},station=''){
+  // La clé de l’envoi reste dans la fenêtre émettrice, même si le reçu tarde.
+  if(name==='send'&&params.key&&params.thread){
+    requestsSentHere.set(params.key,params.thread)
+    if(requestsSentHere.size>200)requestsSentHere.delete(requestsSentHere.keys().next().value)
+  }
+  return native?(station?native.remote(name,params,station):native[name](params)):
+    post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
+      name==='overview'||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op))
+}
 export async function initialize(){
   stations=await call('stations')
   if(stations){

@@ -56,7 +56,7 @@ Déplier la durée pour lire les étapes publiques. La première lecture porte s
 
 ## Réponse courte et écoute
 
-Dans **Réponses et écoute**, choisir un modèle local, les consignes et une voix du Mac. La rédaction facultative reçoit la question et la réponse publique. La réponse intégrale reste consultable. Vérifier l’original avant une décision importante. Une reformulation peut se tromper, même si les nombres ont été vérifiés. Si le moteur ne répond pas ou si le texte court est refusé, la réponse d’origine reste disponible. L’écoute utilise les voix installées sur le Mac. Pendant la préparation, cliquer sur la croix empêche le démarrage du son. En cours de lecture, la pause, la reprise et le déplacement dans le texte audio restent accessibles.
+Dans **Réponses et écoute**, choisir un modèle local, les consignes et une voix du Mac. La rédaction facultative reçoit la question et la réponse publique. La réponse intégrale reste consultable. Vérifier l’original avant une décision importante. Une reformulation peut se tromper, même si les nombres ont été vérifiés. Si le moteur ne répond pas ou si le texte court est refusé, la réponse d’origine reste disponible. L’écoute utilise les voix installées sur le Mac. Le réglage **Auto** lit la réponse dans la fenêtre qui a envoyé la demande, tant qu’elle reste ouverte. Le bouton **Écouter** reste disponible sur les autres appareils. Pendant la préparation, cliquer sur la croix empêche le démarrage du son. En cours de lecture, la pause, la reprise et le déplacement dans le texte audio restent accessibles.
 
 ## Liaisons et données
 
