@@ -136,7 +136,7 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
         ),
         "project_preparation_git_remote_missing" => (
             "Corriger l’adresse remote.origin.url de ce dépôt Git local ou déclarer sa correspondance avant de relancer.",
-            "L’adresse remote.origin.url de ce dépôt est vide, trop longue ou contient des caractères interdits. Corrigez-la avec git remote set-url origin, ou retirez-la : un dépôt sans adresse distante est reconnu par son chemin sur son propre poste. Conserver la clé et lire detail.admission avant toute reprise.",
+            "L’adresse remote.origin.url de ce dépôt est vide, trop longue ou contient des caractères interdits, ou le dépôt n’en a pas et son chemin dépasse 256 octets. Corrigez l’adresse avec git remote set-url origin, ou ajoutez-en une avec git remote add origin. Conserver la clé et lire detail.admission avant toute reprise.",
             Some("cwd"),
         ),
         "project_preparation_mapping_changed" => (

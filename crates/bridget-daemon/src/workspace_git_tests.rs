@@ -1730,24 +1730,44 @@ fn un_depot_sans_adresse_distante_est_reconnu_par_son_chemin() {
         stderr: String::new(),
         truncated: false,
     };
-    let root = Path::new("/projets/local");
-    assert!(identity_matches(&origin(1, ""), root, "/projets/local"));
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("identite-{}", uuid::Uuid::new_v4().simple()));
+    let (root, other) = (base.join("local"), base.join("autre"));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let path = root.to_str().unwrap().to_owned();
+    let url = "https://exemple.invalid/a.git";
+    let added = origin(0, "https://exemple.invalid/a.git\n");
+    assert!(identity_matches(&origin(1, ""), &root, &path));
     // Une adresse ajoutée après coup ne change pas le dépôt déjà rattaché.
+    assert!(identity_matches(&added, &root, &path));
+    // La même racine écrite avec une barre finale reste la même racine.
     assert!(identity_matches(
-        &origin(0, "https://exemple.invalid/a.git\n"),
-        root,
-        "/projets/local"
+        &origin(1, ""),
+        Path::new(&format!("{path}/")),
+        &path
     ));
-    assert!(!identity_matches(&origin(1, ""), root, "/projets/autre"));
-    assert!(!identity_matches(&origin(1, ""), root, ""));
-    assert!(identity_matches(
-        &origin(0, "https://exemple.invalid/a.git\n"),
-        root,
-        "https://exemple.invalid/a.git"
-    ));
+    // Un dossier qui n'est plus un dépôt lisible, une sortie coupée, une autre racine.
+    assert!(!identity_matches(&origin(128, ""), &root, &path));
+    let cut = GitOutput {
+        truncated: true,
+        ..origin(0, "")
+    };
+    assert!(!identity_matches(&cut, &root, &path));
+    assert!(!identity_matches(&origin(1, ""), &other, &path));
+    assert!(!identity_matches(&origin(1, ""), &root, ""));
+    // Un lien symbolique mis à la place du dépôt désigne un autre dépôt.
+    fs::remove_dir(&root).unwrap();
+    std::os::unix::fs::symlink(&other, &root).unwrap();
+    assert!(!identity_matches(&origin(1, ""), &root, &path));
+    // Avec une adresse, le contrôle d'origine est inchangé.
+    assert!(identity_matches(&added, &other, url));
     assert!(!identity_matches(
         &origin(0, "https://exemple.invalid/b.git\n"),
-        root,
-        "https://exemple.invalid/a.git"
+        &other,
+        url
     ));
+    fs::remove_dir_all(&base).unwrap();
 }
