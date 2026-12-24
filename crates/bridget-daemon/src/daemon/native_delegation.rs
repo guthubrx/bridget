@@ -14057,6 +14057,13 @@ pub(super) fn remote_mission_message(task: &Task) -> Result<bridget_core::Bridge
 
 // Le canal partage ses sondes ; garder une marge bornée dans le bail de démarrage de 60 s.
 const REMOTE_RESULT_SLOT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Une machine surchargée peut taire son signe de vie plus de 30 s puis revenir
+/// (Mac, 24/12/2026). Rien n'est encore remis et la réservation est idempotente :
+/// redemander la même place, sans dépasser cette attente.
+const REMOTE_RESULT_SLOT_RETRY_WINDOW: Duration =
+    Duration::from_secs(if cfg!(test) { 1 } else { 40 });
+const REMOTE_RESULT_SLOT_RETRY_PAUSE: Duration =
+    Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 
 fn reserve_remote_result_slot(
     state: &Arc<Mutex<DaemonState>>,
@@ -14152,26 +14159,34 @@ fn reserve_remote_result_slot(
     if existing {
         return Ok(proof);
     }
-    let deadline = Instant::now() + REMOTE_RESULT_SLOT_TIMEOUT;
-    let operation = if deadline_supported {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
-            .unwrap_or(0);
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
-        WorkerRequestOperation::ReserveResultSlotUntil {
-            slot: slot.clone(),
-            expires_at_ms: now_ms.saturating_add(remaining),
-        }
-    } else {
-        WorkerRequestOperation::ReserveResultSlot { slot: slot.clone() }
-    };
     let started = Instant::now();
-    let response_result = remote_worker_roundtrip(state, &worker, &command, operation, deadline)
-        .map_err(|e| format!("remote_result_slot:{e:?}"));
+    let response_result = loop {
+        let deadline = Instant::now() + REMOTE_RESULT_SLOT_TIMEOUT;
+        let operation = if deadline_supported {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            WorkerRequestOperation::ReserveResultSlotUntil {
+                slot: slot.clone(),
+                expires_at_ms: now_ms.saturating_add(remaining),
+            }
+        } else {
+            WorkerRequestOperation::ReserveResultSlot { slot: slot.clone() }
+        };
+        match remote_worker_roundtrip(state, &worker, &command, operation, deadline) {
+            Err(WorkerRefusal::WorkerUnavailable)
+                if started.elapsed() < REMOTE_RESULT_SLOT_RETRY_WINDOW =>
+            {
+                std::thread::sleep(REMOTE_RESULT_SLOT_RETRY_PAUSE);
+            }
+            result => break result.map_err(|e| format!("remote_result_slot:{e:?}")),
+        }
+    };
     if let Err(error) = &response_result {
         // Trace du maître : sans elle, un silence du worker à cette étape restait sans
         // cause observable (inc. Parix 13/12/2026, tâche 9431cb96).
