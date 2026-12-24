@@ -20,7 +20,8 @@ const lost='Le service du poste ne répond plus. Vérifiez le reçu avant toute 
 export function sendLocal(dir,q){
   return new Promise((resolve,reject)=>{
     const data=JSON.stringify(q)
-    const req=request({method:'POST',socketPath:socketPath(dir),path:'/call',
+    // Connexion neuve : une connexion gardée peut être fermée par le service au moment où on la réutilise.
+    const req=request({method:'POST',socketPath:socketPath(dir),path:'/call',agent:false,
       headers:{'content-type':'application/json','content-length':Buffer.byteLength(data)}},res=>{
       const parts=[]
       res.on('data',v=>parts.push(v))
