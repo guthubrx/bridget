@@ -132,3 +132,20 @@ test('un passage surligné est lu tel quel, sans résumé, même dans un message
   await assert.rejects(local.speak(store,mine,{segment:0}),/Sélectionnez une réponse/)
   store.close()
 })
+
+test('un mot nouveau est appris pendant le résumé, avant la première lecture',async()=>{
+  const {store,id}=conversation('Le workflow est prêt et tout le monde peut continuer son travail. '.repeat(20))
+  const order=[],said=[]
+  const local=new Local(null,{cli:'/faux',briefRunner:async(_bin,args)=>{
+    const kind=args.includes('--pronounce')?'mots':'résumé'
+    order.push(kind+' demandé')
+    await new Promise(resolve=>setTimeout(resolve,kind==='mots'?60:40))
+    order.push(kind+' reçu')
+    return {data:kind==='mots'?{status:'ok',words:{workflow:'weurk-flo'}}:{status:'ok',text:'Le workflow est prêt.',engine:'claude',model:'x',duration_ms:40}}
+  }})
+  local.speakWithKyutai=async text=>{order.push('voix');said.push(text);return {audio:'',voice:'kyutai:estelle',engine:'kyutai',speedApplied:true}}
+  await local.speak(store,id,{segment:0})
+  assert.deepEqual(order,['mots demandé','résumé demandé','résumé reçu','mots reçu','voix'])
+  assert.deepEqual(said,['Le weurk-flo est prêt.'])
+  store.close()
+})

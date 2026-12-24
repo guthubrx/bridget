@@ -14,7 +14,7 @@ const ttsApi=()=>process.env.BRIDGET_TTS_URL||'http://127.0.0.1:9472'
 const ENGLISH_VOICES=new Set(['kyutai:alba','kyutai:george','kyutai:jane','kyutai:michael','alba','george','jane','michael'])
 const MAX_TEXT=1000000
 const MAX_SEGMENTS=120
-const LEARN_WAIT_MS=1500
+const LEARN_WAIT_MS=4000
 const MAX_SELECTION=20000
 const instruction={
   title:'Nomme cet échange en français en six mots au maximum. Donne un titre précis sans guillemets ni ponctuation finale.',
@@ -363,6 +363,24 @@ export class Local {
     requireThat(selection.length<=MAX_SELECTION,'Le passage surligné est trop long. Choisissez une partie plus courte.')
     requireThat(selection||m.role==='assistant','Sélectionnez une réponse.')
     const prefs=store.pref('prefs')||{}
+    let agentVoice=''
+    let ownerId='_default'
+    if(m.thread&&typeof store.getThread==='function'&&typeof store.must==='function'){
+      try{
+        const thread=store.getThread(m.thread)
+        if(thread?.agent)ownerId=thread.agent
+        const owner=thread?.agent?store.must('agents',thread.agent):null
+        if(typeof owner?.voice==='string')agentVoice=owner.voice.trim()
+      }catch{ /* Mock minimal sans table threads/agents. */ }
+    }
+    const requested=typeof opts.voice==='string'&&opts.voice.trim()?opts.voice.trim():
+      agentVoice||(typeof prefs.voice==='string'?prefs.voice.trim():'')
+    const knownLang=this.voiceLangs.get(requested)
+    const lang=(typeof opts.lang==='string'&&/^en\b/i.test(opts.lang))||knownLang==='en'||ENGLISH_VOICES.has(requested.toLowerCase())?'en':'fr'
+    const index=opts.segment==null?0:Number(opts.segment)
+    // En même temps que le résumé : les mots nouveaux sont prêts avant la voix.
+    const first=index===0&&lang==='fr'
+    if(first)this.learnWords(store,m,selection||m.body)
     let spokenSource=m.body
     let mode='full'
     let briefLevel=''
@@ -387,23 +405,8 @@ export class Local {
       briefModel=resolved.model||''
       fallbackReason=resolved.fallbackReason||''
     }
-    let agentVoice=''
-    let ownerId='_default'
-    if(m.thread&&typeof store.getThread==='function'&&typeof store.must==='function'){
-      try{
-        const thread=store.getThread(m.thread)
-        if(thread?.agent)ownerId=thread.agent
-        const owner=thread?.agent?store.must('agents',thread.agent):null
-        if(typeof owner?.voice==='string')agentVoice=owner.voice.trim()
-      }catch{ /* Mock minimal sans table threads/agents. */ }
-    }
-    const requested=typeof opts.voice==='string'&&opts.voice.trim()?opts.voice.trim():
-      agentVoice||(typeof prefs.voice==='string'?prefs.voice.trim():'')
-    const knownLang=this.voiceLangs.get(requested)
-    const lang=(typeof opts.lang==='string'&&/^en\b/i.test(opts.lang))||knownLang==='en'||ENGLISH_VOICES.has(requested.toLowerCase())?'en':'fr'
-    const index=opts.segment==null?0:Number(opts.segment)
-    if(index===0&&lang==='fr'){
-      // Au premier passage seulement, et sans retenir la lecture plus d'un instant.
+    if(first){
+      // Seulement s'il reste un mot inconnu, et sans retenir la lecture au-delà de ce délai.
       const learning=this.learnWords(store,m,spokenSource)
       let timer
       await Promise.race([learning,new Promise(resolve=>{timer=setTimeout(resolve,LEARN_WAIT_MS)})])
