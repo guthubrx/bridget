@@ -149,6 +149,7 @@ try{
   await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
   await page.waitForSelector('#msg')
   await checkReading(page)
+  await checkRateLimitRecovery(ctx,origin,output)
   await page.locator('.as-brand-logo img[src="vendor/bridget-logo.svg"]').evaluate(el=>el.decode())
   if(process.platform==='darwin'){
     await page.locator('[data-act=listen]').first().click()
@@ -494,7 +495,7 @@ async function checkReading(page){
         renderConversation()
         const gap=feed.scrollHeight-feed.clientHeight-feed.scrollTop
         return passage.isConnected&&selection.toString().includes('Vérification')&&
-          (up?feed.scrollTop===y:gap<1)
+          (up>1?feed.scrollTop===y:gap<1)
       })
       const block={type:'work',id:1,from:1,to:2,counts:{image:1},images:[{id:'essai',name:'Aperçu'}]}
       messages.at(-1).meta={partial:true,status:'running',turn:'essai',story:[block],started:Date.now()}
@@ -514,4 +515,26 @@ async function checkReading(page){
     }
   })
   assert.deepEqual(checks,[true,true,true,true,true,true])
+}
+
+async function checkRateLimitRecovery(ctx,origin,output){
+  const page=await ctx.newPage()
+  await page.clock.install()
+  const requests=[]
+  try{
+    await page.route('**/bureau/api',route=>{
+      requests.push(route.request().postDataJSON().name)
+      return requests.length===1?route.fulfill({status:429,json:{ok:false,error:'Limite atteinte.'}}):route.continue()
+    })
+    await page.goto(origin+'/bureau/')
+    await page.getByRole('heading',{name:'Reprise de la lecture dans un instant'}).waitFor()
+    if(output)await evidence(page,output,'web-reprise-debit-attente')
+    await page.clock.fastForward(59000)
+    assert.deepEqual(requests,['stations'])
+    await page.clock.fastForward(2000)
+    await page.locator('.person').first().waitFor()
+    assert.deepEqual(requests.slice(0,2),['stations','stations'])
+    assert.ok(!requests.some(name=>name==='send'||name==='upload'))
+    if(output)await evidence(page,output,'web-reprise-debit-retour')
+  }finally{await page.close()}
 }

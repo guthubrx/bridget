@@ -1,5 +1,6 @@
-// Les hauteurs sont arrondies au pixel, mais scrollTop peut être fractionnaire.
-export const atBottom=host=>host.scrollHeight-host.clientHeight-host.scrollTop<1
+// Selon la taille du fil et le zoom, le navigateur peut atteindre le bas
+// en laissant un pixel entre les hauteurs arrondies et la position réelle.
+export const atBottom=host=>host.scrollHeight-host.clientHeight-host.scrollTop<=1
 
 // Conserver les nœuds en place, y compris les sélections, images et journaux
 // chargés après le rendu. Comparer le HTML demandé, pas le DOM enrichi.
