@@ -282,11 +282,14 @@ async function addFiles(files,ed=editor){
   await save()
   $('#msg').focus()
 }
-async function contactScope(a,project){
+const nearby=new Map()
+async function contactScope(a,project,fresh=false){
   if(a.kind!=='contact')return
+  // Déjà vérifié dans ce projet : ne pas faire attendre chaque envoi.
+  if(!fresh&&Date.now()-(nearby.get(project+a.address)||0)<10*60000)return
   const to=(await api.directory({id:project,all:true})).find(v=>v.address===a.address)
   if(!to)throw Error('Cet agent n’est plus annoncé. Le brouillon reste ici. Vérifiez le répertoire Bridget.')
-  if(!to.external)return
+  if(!to.external){nearby.set(project+a.address,Date.now());return}
   return new Promise(resolve=>{
     const d=dialog('Écrire dans un autre projet',
       '<form class="stack"><strong>'+esc(a.name)+'</strong>'+note(to.projectHost+' · '+to.root)+
@@ -310,11 +313,29 @@ async function send(){
   try{
     await save()
     if(s.f?.id!==ed.id)throw Error('La conversation a changé avant l’envoi.')
-    const scope=await contactScope(agent(f.target),f.project)
-    if(scope===null)return
-    if(s.f?.id!==ed.id||s.f.target!==f.target)throw Error('Le destinataire a changé. Vérifiez le brouillon.')
-    const key=crypto.randomUUID()
-    await api.send({key,thread:f.id,target:f.target,generation:ed.generation,version:ed.version,text:$('#msg').value,scope})
+    const key=crypto.randomUUID(),field=$('#msg'),text=field.value
+    const post=scope=>api.send({key,thread:f.id,target:f.target,generation:ed.generation,version:ed.version,text,scope})
+    // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
+    await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})
+    field.value=''
+    size()
+    const giveBack=async()=>{
+      if(s.f?.id===f.id&&field.isConnected&&!field.value){field.value=text;size()}
+      await go('hideSending')
+    }
+    try{
+      const scope=await contactScope(agent(f.target),f.project)
+      if(scope===null)return giveBack()
+      if(s.f?.id!==ed.id||s.f.target!==f.target)throw Error('Le destinataire a changé. Vérifiez le brouillon.')
+      try{await post(scope)}
+      catch(error){
+        if(scope||!/autre projet/.test(error.message))throw error
+        nearby.clear()
+        const chosen=await contactScope(agent(f.target),f.project,true)
+        if(!chosen)return giveBack()
+        await post(chosen)
+      }
+    }catch(error){await giveBack();throw error}
     if(s.f?.id===f.id){
       await go('reload',{resetDraft:true,end:true})
     }

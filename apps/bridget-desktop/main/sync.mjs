@@ -7,6 +7,9 @@ import { writable } from './custody.mjs'
 import { requireThat } from './store.mjs'
 
 const interval=2000
+// Pendant un échange, regarder plus souvent. Une vérification coûte environ
+// 7 ms pour 600 fils, dans le fil de lecture séparé.
+const liveInterval=350
 const retry=30000
 const pref='synchronisation:t3'
 // Préserver le seuil de travail de 15 Gio du Mac, avec de la marge pour les
@@ -47,6 +50,14 @@ export class ArchiveSync {
   }
   get pending(){return this.priority.size+this.backlog.size>0}
   get checkpoint(){return this.journal?.pending}
+  get live(){return Date.now()<(this.liveUntil||0)}
+  // Une personne regarde ce travail ou vient d'écrire : réduire l'attente.
+  follow(ms=20000){
+    if(this.stopped||this.mode!=='on')return
+    const resting=!this.live
+    this.liveUntil=Math.max(this.liveUntil||0,Date.now()+ms)
+    if(resting&&!this.task&&!this.error)this.schedule(liveInterval)
+  }
   // La lecture d’un fil déjà retenu peut changer l’ordre du rattrapage,
   // jamais son périmètre ni le droit d’activer la copie depuis un navigateur.
   opening(thread){
@@ -131,7 +142,7 @@ export class ArchiveSync {
       // Suspendre ce cycle de copie sans monopoliser la boucle du service.
       await this.journal.check?.()
       this.task=null
-      this.schedule(this.error?retry:this.reset?0:this.pending?12:interval)
+      this.schedule(this.error?retry:this.reset?0:this.pending?12:this.live?liveInterval:interval)
     })
     return this.task
   }
@@ -300,7 +311,7 @@ export class ArchiveSync {
   async work(force){
     if(this.archive.busy)return
     const now=Date.now()
-    if(force||this.reset||!this.reader||now-this.checked>=interval)await this.scan()
+    if(force||this.reset||!this.reader||now-this.checked>=(this.live?liveInterval-50:interval))await this.scan()
     if(this.stopped||this.mode!=='on'||this.archive.busy)return
     if(this.pending&&(!this.spaceAt||now-this.spaceAt>3000)){
       const blocked=this.available()<reserve
@@ -335,7 +346,7 @@ export class ArchiveSync {
         }
       }
     }
-    if(this.dirty&&(!this.pending||!this.published||now-this.published>1600)){
+    if(this.dirty&&(!this.pending||!this.published||now-this.published>(this.live?250:1600))){
       this.published=now
       this.dirty=false
       this.notify()

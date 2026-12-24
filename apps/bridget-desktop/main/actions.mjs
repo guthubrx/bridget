@@ -131,7 +131,8 @@ export class Actions {
       requireThat(enabled(store,project,'bridget'),'Bridget est désactivé pour ce projet. Votre texte est conservé.')
       if(kind==='message'){
         requireThat(uuid(agent.address),'Adresse complète requise.')
-        const recipient=(await this.bridge.directory(project,true)).find(a=>a.address===agent.address)
+        const find=async age=>(await this.bridge.directory(project,true,age)).find(a=>a.address===agent.address)
+        const recipient=await find(60000)||await find(0)
         requireThat(recipient,'Bridget ne confirme plus ce destinataire. Actualisez le répertoire. Votre message est conservé.')
         const body=compose(text,agent,f.handoff,parts,refText)
         requireThat(Buffer.byteLength(body)<=65536,'Le message est trop long. Réduisez le texte ou les pièces.')
@@ -148,7 +149,11 @@ export class Actions {
           payload.args.cross_project_reason=reason.trim()
         }else requireThat(!q.scope,'Le projet de cet agent a changé. Vérifiez le destinataire avant d’envoyer.')
       }else{
-        await this.bridge.authorize?.(project,opts)
+        const checks=this.bridge.authorize?.(project,opts)
+        // Ces trois lectures sont indépendantes. Un refus de droits passe d'abord.
+        const reads=Promise.all([this.bridge.catalogue(project),this.workspace.head(project)])
+        reads.catch(()=>{})
+        await checks
         const linked=f.kairn?.share&&enabled(store,project,'kairn')
         const share=delegating?Boolean(q.reference):linked
         if(share){
@@ -165,16 +170,18 @@ export class Actions {
           payload.call='bridget_task_continue'
           payload.args={task_id:continuing,request_id:key,task}
         }else{
-          const models=await this.bridge.catalogue(project)
-          const head=await this.workspace.head(project)
+          const [models,head]=await reads
           payload.call='bridget_auto_delegate'
           payload.args=missionArgs({root:project.root,text:task,head,key,lifetime:delegating?'temporary':agent.lifetime},opts,models,project.settings)
           if(payload.reference)payload.args.roadmap_ref=payload.reference
         }
       }
       if(this.bridge.session) await this.bridge.session(project)
-      if(kind==='message'&&this.bridge.cursor)payload.cursor=await this.bridge.cursor(project,agent.address).catch(()=>null)
+      // Un fil synchronisé reçoit son récit par la synchronisation, pas par ce repère.
+      if(kind==='message'&&this.bridge.cursor&&!store.one('SELECT 1 FROM origins WHERE thread=?',f.id))payload.cursor=await this.bridge.cursor(project,agent.address).catch(()=>null)
     }
+    // Deux messages rapprochés partent dans l'ordre, sans refuser le second.
+    if(kind==='message')await Promise.allSettled([...this.running].filter(([k])=>store.job(k)?.thread===f.id).map(([,sent])=>sent))
     const fresh=read()
     requireThat(f.handoff===fresh.handoff&&JSON.stringify(f.kairn)===JSON.stringify(fresh.kairn),'Le contexte a changé. Vérifiez le destinataire et la tâche liée avant d’envoyer.')
     const current=runtime(store,fresh)

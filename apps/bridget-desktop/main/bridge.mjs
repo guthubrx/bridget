@@ -434,8 +434,12 @@ export class Bridge {
       throw e
     }
   }
-  async directory(p,all=false) {
-    const rows=await this.read(p,['agents','--global','--json'])
+  // maxAge évite une relecture au moment d'écrire. Le service vérifie de toute
+  // façon le destinataire à la réception du message.
+  async directory(p,all=false,maxAge=0) {
+    const saved=this.roster
+    const rows=maxAge&&saved&&Date.now()-saved.time<maxAge?saved.rows:await this.read(p,['agents','--global','--json'])
+    if(rows!==saved?.rows)this.roster={rows,time:Date.now()}
     const roots=[p.root,p.common,p.common?.replace(/\/\.git$/,'')].filter(Boolean)
     return projectAgents(rows,roots,hostname().split('.')[0],all)
   }

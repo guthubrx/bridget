@@ -292,3 +292,5 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 @media(hover:none){.transcript .bridgeCard .cardLine>time{opacity:1}}
 @container(max-width:550px){.transcript .bridgeCard .cardLine>time,.transcript .bridgeCard .cardLine>span{display:none}.transcript .bridgeCard .cardLine>b{flex:1;max-width:none}}
 .bridgeCard details[open]>.cardLine>span,.cardMember[open]>summary>span{visibility:hidden}
+.mine.isSending{animation:storyIn .16s ease-out}
+@media(prefers-reduced-motion:reduce){.mine.isSending{animation:none}}

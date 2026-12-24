@@ -191,7 +191,9 @@ function poll(){
       navigation()
       if(s.screen&&s.screen!=='tools')doAction('paintOverview',{top:$('#overview').scrollTop})
     })
-    setTimeout(poll,document.hidden?6000:2500)
+    // Plus souvent quand un travail affiché avance ou qu'une réponse est attendue.
+    const live=s.f?.messages.some(m=>['running','queued','pending'].includes(m.meta?.status))||s.f?.jobs.some(j=>!done(j)&&Date.now()-j.started<10*60000)
+    setTimeout(poll,document.hidden?6000:live?700:2500)
     return
   }
   const jobs=s.jobs.filter(j=>j.kind!=='local'&&enabled('bridget',project(j.project))&&j.phase!=='emitted')

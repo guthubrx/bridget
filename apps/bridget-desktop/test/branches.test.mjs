@@ -304,3 +304,19 @@ test('seul un vrai contenu d’image est copié',()=>{
   assert.ok(isImage(Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),Buffer.alloc(8)])))
   assert.equal(isImage(Buffer.from('Notes personnelles renommées en .png')),false)
 })
+
+test('deux messages rapprochés à un agent partent tous les deux, dans l’ordre',async t=>{
+  const {s,f}=setup(t,{kind:'contact'}),sent=[]
+  const address=s.must('agents',f.agent).address
+  const bridge={directory:async()=>[{address}],call:async(_p,_n,args)=>{
+    await new Promise(r=>setTimeout(r,20))
+    sent.push(args.body)
+    return {id:args.id,status:'accepted'}
+  }}
+  const actions=new Actions({store:s,bridge,workspace:{head:async()=>head,content:async()=>[]},emit:()=>{}})
+  const send=text=>actions.send({key:randomUUID(),thread:f.id,target:f.target,text,version:s.getThread(f.id).version},false)
+  await send('Un')
+  await send('Deux')
+  await until(()=>sent.length===2)
+  assert.deepEqual(sent,['Un','Deux'])
+})

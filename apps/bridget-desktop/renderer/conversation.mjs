@@ -308,6 +308,14 @@ function display(m){
     button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+priorActivity(m,openStates)+
     (j&&!j.result&&!m.meta?.during?j.kind==='message'?sentState(j):active(j):'')
 }
+// Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
+let sending=null
+function outgoing(f){
+  if(sending?.thread!==f.id)return ''
+  const {key,text,refs}=sending
+  if(f.messages.some(m=>m.job===key)||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
+  return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'</div>'
+}
 const follow=host=>host.scrollHeight-host.scrollTop-host.clientHeight<70
 export function renderConversation({end=false,earlier=false}={}){
   const host=$('.feed'),f=s.f
@@ -315,9 +323,11 @@ export function renderConversation({end=false,earlier=false}={}){
   const near=follow(host),previous=host.scrollTop,old=host.scrollHeight
   const a=target()
   echo=echoes(f)
-  host.innerHTML=f.messages.length?'<div class="transcript">'+
+  const leaving=outgoing(f)
+  host.innerHTML=f.messages.length||leaving?'<div class="transcript">'+
     (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')+
     f.messages.map(m=>display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')).join('')+
+    leaving+
     (f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')+'</div>':
     f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
@@ -801,6 +811,11 @@ export function startConversation(){
     }
   },1000)
   register({
+    showSending(message){
+      sending=message
+      renderConversation({end:true})
+    },
+    hideSending(){sending=null;renderConversation()},
     showPassage(id,focus){
       renderConversation()
       const m=$('[data-message="'+id+'"]')
