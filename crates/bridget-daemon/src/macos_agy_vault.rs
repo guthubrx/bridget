@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn validate_email_accepts_normal_and_rejects_injection() {
         assert_eq!(
-            validate_email("  compte-d+test@example.com ").unwrap(),
+            validate_email("  Compte-D+test@Example.com ").unwrap(),
             "compte-d+test@example.com"
         );
         assert!(validate_email("").is_err());

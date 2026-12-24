@@ -2460,7 +2460,10 @@ mod tests {
             .unwrap();
         assert_eq!(pro.renewal_at, None);
         assert!(!pro.subscription_cancelled);
-        assert_eq!(gem.recommended_account_key.as_deref(), Some("b@example.com"));
+        assert_eq!(
+            gem.recommended_account_key.as_deref(),
+            Some("b@example.com")
+        );
         assert!(gem.ranking[0].score > gem.ranking[1].score);
 
         // Hystérésis : correspondance même si `last_chosen` a enregistré un `connection_id`.
@@ -2640,8 +2643,16 @@ mod tests {
             now,
         );
         // Compte B : 41 % restants, reset 7j dans 28 h, 2 resets en banque (3,5 j et 77 j).
-        let mut with_banked =
-            mk_account("compte-e@example.com", 41, 28, 100, 2, None, Some("Ultra"), now);
+        let mut with_banked = mk_account(
+            "compte-e@example.com",
+            41,
+            28,
+            100,
+            2,
+            None,
+            Some("Ultra"),
+            now,
+        );
         with_banked.manual_reset_expirations = vec![now + 84 * 3600, now + 77 * 86_400];
         let last = LastAccountChoice {
             account_key: "compte-e@example.com".into(),
@@ -2664,7 +2675,7 @@ mod tests {
             "le quota 7j expirant dans 12 h doit passer devant des resets en banque à 3,5 j / 77 j"
         );
 
-        // En revanche, quand compte-ab vient de réinitialiser (86 %, reset dans 160 h),
+        // En revanche, quand ce compte vient de réinitialiser (86 %, reset dans 160 h),
         // compte-e@example.com (41 %, reset dans 28 h + reset en banque dans 3,5 j) garde la priorité.
         let fresh_7d = mk_account(
             "compte-b@example.com",
@@ -2676,7 +2687,16 @@ mod tests {
             Some("Ultra"),
             now,
         );
-        let mut moi_near = mk_account("compte-e@example.com", 41, 28, 100, 2, None, Some("Ultra"), now);
+        let mut moi_near = mk_account(
+            "compte-e@example.com",
+            41,
+            28,
+            100,
+            2,
+            None,
+            Some("Ultra"),
+            now,
+        );
         moi_near.manual_reset_expirations = vec![now + 84 * 3600, now + 77 * 86_400];
         let rec_fresh = score_account_snapshots(
             "claude",
@@ -2702,8 +2722,16 @@ mod tests {
             Some("Ultra"),
             now,
         );
-        let mut urgent_banked =
-            mk_account("compte-e@example.com", 35, 80, 100, 1, None, Some("Ultra"), now);
+        let mut urgent_banked = mk_account(
+            "compte-e@example.com",
+            35,
+            80,
+            100,
+            1,
+            None,
+            Some("Ultra"),
+            now,
+        );
         urgent_banked.manual_reset_expirations = vec![now + 18 * 3600];
         let rec_urgent_banked = score_account_snapshots(
             "claude",
