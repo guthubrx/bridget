@@ -9960,7 +9960,11 @@ mod tests {
                 None,
                 &["ksstore", "macbook-m1", "monordinateur"],
             ),
-            mk("compte-e@example.com", Some("compte-e@example.com"), &["cartae"]),
+            mk(
+                "compte-e@example.com",
+                Some("compte-e@example.com"),
+                &["cartae"],
+            ),
             mk("autre", None, &["ines"]),
         ];
         subs[2].connection_ids = vec!["conn-claude-ines".into()];
@@ -10155,7 +10159,10 @@ __BRIDGET_AGY_ACC_END__
 __BRIDGET_AGY_RC__0
 "#;
         let parsed = parse_antigravity_probe_output(raw, now).unwrap();
-        assert_eq!(parsed.account_email.as_deref(), Some("compte-a@example.com"));
+        assert_eq!(
+            parsed.account_email.as_deref(),
+            Some("compte-a@example.com")
+        );
         assert!(parsed.account_fingerprint.is_none());
         assert!(parsed.windows.is_empty());
         assert!(parsed.account_error.is_none());

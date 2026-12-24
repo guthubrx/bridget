@@ -2341,7 +2341,10 @@ mod tests {
             .unwrap();
         assert_eq!(pro.renewal_at, None);
         assert!(!pro.subscription_cancelled);
-        assert_eq!(gem.recommended_account_key.as_deref(), Some("b@example.com"));
+        assert_eq!(
+            gem.recommended_account_key.as_deref(),
+            Some("b@example.com")
+        );
         assert!(gem.ranking[0].score > gem.ranking[1].score);
 
         // Hystérésis : correspondance même si `last_chosen` a enregistré un `connection_id`.
