@@ -23334,14 +23334,11 @@ fn healthy_family_picks_for_routing(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default")
                 .to_string();
-            let in_mem_blocked = st
-                .provider_limits
-                .quota_for_model(&cand.agent_type, Some(cand.model.as_str()), now)
-                .is_some_and(|q| q.launch_blocked || q.exhausted)
-                || st
-                    .provider_limits
-                    .quota_for_model(fam, Some(cand.model.as_str()), now)
-                    .is_some_and(|q| q.launch_blocked || q.exhausted);
+            let in_mem_blocked = |agent_type: &str| {
+                st.provider_limits
+                    .quota_for_model(agent_type, Some(cand.model.as_str()), now)
+                    .is_some_and(|q| q.launch_blocked || q.exhausted)
+            };
             let scope = st
                 .registry
                 .routing_connection_scope(&cand.connection_id)
@@ -23377,7 +23374,10 @@ fn healthy_family_picks_for_routing(
                 )
             });
             let merged = merge_routing_quota(rq, cached);
-            let quota_blocked = in_mem_blocked
+            // Le nom de famille est aussi celui du compte par défaut (« claude »,
+            // « codex ») : son épuisement ne dit rien d'un autre compte déjà mesuré.
+            let quota_blocked = in_mem_blocked(&cand.agent_type)
+                || (merged.is_none() && in_mem_blocked(fam))
                 || merged
                     .as_ref()
                     .is_some_and(|q| q.launch_blocked || q.exhausted || q.limit_reached);
@@ -23839,19 +23839,11 @@ pub(super) fn resolve_capability_class_excluding_pub(
                 .unwrap_or("default")
                 .to_string();
             let pool = crate::account_yield::pool_for_model(&base_eng, Some(&rc.model));
-            let in_mem_blocked = st
-                .provider_limits
-                .quota_for_model(&rc.agent_type, Some(rc.model.as_str()), now)
-                .is_some_and(|q| q.launch_blocked || q.exhausted)
-                || st
-                    .provider_limits
-                    .quota_for_model(&rc.connection_id, Some(rc.model.as_str()), now)
+            let in_mem_blocked = |agent_type: &str| {
+                st.provider_limits
+                    .quota_for_model(agent_type, Some(rc.model.as_str()), now)
                     .is_some_and(|q| q.launch_blocked || q.exhausted)
-                || (!eff_fam.is_empty()
-                    && st
-                        .provider_limits
-                        .quota_for_model(eff_fam, Some(rc.model.as_str()), now)
-                        .is_some_and(|q| q.launch_blocked || q.exhausted));
+            };
             let scope = st
                 .registry
                 .routing_connection_scope(&rc.connection_id)
@@ -23887,7 +23879,10 @@ pub(super) fn resolve_capability_class_excluding_pub(
                 )
             });
             let merged = merge_routing_quota(rq, cached);
-            let quota_blocked = in_mem_blocked
+            // Même règle que `healthy_family_picks_for_routing` pour la famille.
+            let quota_blocked = in_mem_blocked(&rc.agent_type)
+                || in_mem_blocked(&rc.connection_id)
+                || (merged.is_none() && !eff_fam.is_empty() && in_mem_blocked(eff_fam))
                 || merged
                     .as_ref()
                     .is_some_and(|q| q.launch_blocked || q.exhausted || q.limit_reached);

@@ -20714,6 +20714,122 @@ mod tests {
         assert_eq!(s_del.model.as_deref(), Some("gemini-4-carbon-high"));
     }
 
+    /// Incident du 24/12/2026 : sur une machine sans GLM, le compte par défaut épuisé
+    /// écartait les autres comptes de la famille et l'étape réussie échouait.
+    #[test]
+    fn exhausted_default_account_does_not_hide_another_measured_account() {
+        let dir = std::env::temp_dir().join(format!("bg-acc-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg_path = dir.join("agents.json");
+        let agent = json!({
+            "command": "/bin/sh", "protocol": "codex_app_server", "forbidden_env": [], "pass_env": []
+        });
+        // Chaque compte a son propre dossier de profil, comme sur les vraies machines.
+        let profile_b = dir.join("profil-b").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&profile_b).unwrap();
+        let mut agent_b = agent.clone();
+        agent_b["codex_home"] = json!(profile_b);
+        agent_b["capabilities"] = json!({ "account_profiles": true });
+        let connection = |id: &str, agent_type: &str| {
+            json!({
+                "connection_id": id, "machine_id": "berges", "engine": "codex",
+                "agent_type": agent_type, "enabled": true
+            })
+        };
+        let models = json!([{
+            "model": "gpt-6.2-sol", "supported_efforts": ["high"],
+            "default_effort": "high", "provenance": "declared"
+        }]);
+        let registry = json!({
+            "agents": { "codex": agent, "account-codex-b": agent_b },
+            "machines": { "berges": {
+                "worker_id": "worker-berges", "enabled": true, "provisioning_revision": 1,
+                "credential_fingerprint": "0000000000000000000000000000000000000000000000000000000000000001",
+                "allowed_agent_types": ["codex", "account-codex-b"], "mappings": {}
+            } },
+            "routing_policy": {
+                "version": 2, "revision": 1, "enabled": true,
+                "machine_policies": { "berges": { "enabled": true } },
+                "connections": [connection("conn-codex", "codex"), connection("conn-b", "account-codex-b")],
+                "model_catalog": { "conn-codex": models, "conn-b": models }
+            }
+        });
+        std::fs::write(&reg_path, registry.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&profile_b, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&reg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let label = format!("acc-{}", &uuid::Uuid::new_v4().to_string()[..4]);
+        let (mut st, _config) = super::super::presence_tests::state_with_registered_agent(&label);
+        st.host = "berges".into();
+        st.registry = crate::registry::AgentRegistry::load_from_path(reg_path).unwrap();
+        let now = unix_timestamp();
+        // Les deux choix automatiques : vérificateur orthogonal, puis classe de modèle.
+        let picks = |st: &DaemonState| {
+            let excluded = ["cursor", "antigravity"];
+            let family =
+                super::super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
+                    st,
+                    &excluded,
+                    Some("berges"),
+                )
+                .map(|p| p.family);
+            let mut del = sample_auto("choix");
+            del.engine = None;
+            del.model = None;
+            del.machine_id = Some("berges".into());
+            let found = super::super::native_delegation::resolve_capability_class_excluding_pub(
+                st,
+                &mut del,
+                bridget_transport::protocol::CapabilityClass::A,
+                &excluded,
+            );
+            (family, found)
+        };
+        st.provider_limits.record(
+            "codex",
+            bridget_transport::protocol::RateLimitFact {
+                window: "primary/10080m".into(),
+                status: "rejected".into(),
+                resets_at: Some(now + 86_400),
+                used_percent: Some(100),
+                credits: None,
+            },
+            bridget_transport::protocol::RateLimitSource::CodexAppServer,
+            now,
+        );
+        assert_eq!(
+            picks(&st),
+            (None, false),
+            "autre compte jamais mesuré : prudence"
+        );
+        let usage = |percent: u8| {
+            json!({ "version": 1, "entries": { "codex:berges:conn-b": {
+                "engine": "codex", "machine_id": "berges", "connection_id": "conn-b", "profile_dir": profile_b,
+                "observed_at": now - 60,
+                "windows": { "primary/10080m": {
+                    "window": "primary/10080m", "pool": null, "used_percent": percent,
+                    "resets_at": now + 86_400,
+                    "status": if percent >= 100 { "rate_limit_reached" } else { "available" },
+                    "observed_at": now - 60
+                } }
+            } } })
+            .to_string()
+        };
+        std::fs::write(dir.join("usage-quotas.json"), usage(13)).unwrap();
+        assert_eq!(picks(&st), (Some("codex"), true));
+        std::fs::write(dir.join("usage-quotas.json"), usage(100)).unwrap();
+        assert_eq!(
+            picks(&st),
+            (None, false),
+            "un compte épuisé n'est jamais choisi"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn incident463_resolve_capability_class_skips_exhausted_usage_cache_on_target_machine() {
         let label = format!("i463-{}", &uuid::Uuid::new_v4().to_string()[..4]);
