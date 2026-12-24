@@ -49,6 +49,43 @@ class DeployFleetTests(unittest.TestCase):
         self.assertTrue(calls["cartae"]["backup_db"])
         self.assertFalse(report["delivery_complete"])  # contrôles de santé désactivés
 
+    def test_only_relays_older_than_the_installed_binary_are_reloaded(self):
+        for start, kick, expected in (
+            ("02-03:00:00", "echo 00:01 > \"$HOME/age\"", "reloaded"),
+            ("02-03:00:00", "true", "stale"),
+            ("00:00", "echo appel-interdit > \"$HOME/age\"", "current"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                (home / ".local/bin").mkdir(parents=True)
+                (home / ".local/bin/bridget").write_text("programme")
+                (home / "age").write_text(start)
+                fake = home / "outils"
+                fake.mkdir()
+                # Le numéro de processus change avec l'âge, comme après une vraie relance.
+                tools = {
+                    "ps": 'A=$(cat "$HOME/age"); P=999999001; [ "$A" = 00:01 ] && P=999999002\n'
+                          'echo " $P $A /x/bridget federation relay-client --socket /s"\n'
+                          'echo " 7 $A ssh h bridget federation relay-client"',
+                    "launchctl": 'if [ "$1" = list ]; then printf "999999001\\t0\\tcom.bridget.federation.a\\n'
+                                 '999999002\\t0\\tcom.bridget.federation.a\\n"; else sleep 2; ' + kick + "; fi",
+                    "sleep": "exec /bin/sleep $1",
+                }
+                for name, body in tools.items():
+                    (fake / name).write_text("#!/bin/bash\n" + body + "\n")
+                    (fake / name).chmod(0o700)
+                runner = mock.Mock(machine_id="m")
+                script = deploy_fleet.RELAY_RELOAD_SCRIPT.replace("range(10)", "range(2)")
+                runner.run.return_value = subprocess.run(
+                    ["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                    env={"HOME": tmp, "PATH": f"{fake}:{os.environ['PATH']}"},
+                )
+                self.assertEqual(
+                    deploy_fleet.reload_stale_relays(runner),
+                    [{"machine_id": "m", "state": expected, "relay": "com.bridget.federation.a"}],
+                    runner.run.return_value.stderr,
+                )
+
     def test_missing_machine_never_finishes_delivery(self):
         for kind in ("absent", "Darwin"):
             with self.subTest(kind=kind):

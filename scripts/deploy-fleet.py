@@ -1377,6 +1377,71 @@ def parse_ssh_map(entries: list[str]) -> dict[str, str]:
     return mapping
 
 
+# Un relais entre machines garde son programme en mémoire : sans relance, un
+# correctif du relais reste sans effet (berges, 24/12/2026 : trois jours de retard).
+# Relancer seulement ceux partis avant l'installation, puis relire leur âge.
+RELAY_RELOAD_SCRIPT = r"""python3 - <<'PY'
+import os, re, subprocess, time
+from pathlib import Path
+
+def run(*cmd):
+    env = {**os.environ, "LC_ALL": "C"}
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env)
+
+def service_of(pid):
+    cgroup = Path(f"/proc/{pid}/cgroup")
+    if cgroup.exists():
+        found = re.search(r"/(bridget-federation-[A-Za-z0-9@._-]+[.]service)", cgroup.read_text())
+        return found[1] if found else None
+    for line in run("launchctl", "list").stdout.splitlines():
+        part = line.split()
+        if len(part) == 3 and part[0] == str(pid) and part[2].startswith("com.bridget.federation."):
+            return part[2]
+    return None
+
+def relays():
+    rows = {}
+    for line in run("ps", "-axo", "pid=,etime=,args=").stdout.splitlines():
+        m = re.match(r"\s*(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+\S*bridget federation relay-client(?:\s|$)", line)
+        if m:
+            d, h, mn, s = (int(x or 0) for x in m.groups()[1:])
+            rows[int(m[1])] = time.time() - (((d * 24 + h) * 60 + mn) * 60 + s)
+    return {pid: (service_of(pid), start) for pid, start in rows.items()}
+
+installed = os.stat(os.path.realpath(Path.home() / ".local/bin/bridget")).st_ctime
+for pid, (svc, start) in relays().items():
+    if start >= installed:
+        print(f"RELAY:current:{svc or pid}")
+        continue
+    if svc is None:
+        print(f"RELAY:stale:processus {pid} sans service connu")
+        continue
+    cmd = (["systemctl", "--user", "restart", svc] if svc.endswith(".service")
+           else ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{svc}"])
+    failure = run(*cmd)
+    fresh = False
+    for _ in range(10):
+        time.sleep(1)
+        fresh = any(name == svc and new != pid and at >= installed for new, (name, at) in relays().items())
+        if fresh:
+            break
+    print(f"RELAY:{'reloaded' if fresh and failure.returncode == 0 else 'stale'}:{svc}")
+PY
+"""
+
+
+def reload_stale_relays(runner: HostRunner) -> list[dict[str, str]]:
+    """Relancer les relais d'une machine restés sur l'ancienne version."""
+    try:
+        res = runner.run(RELAY_RELOAD_SCRIPT, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [{"machine_id": runner.machine_id, "state": "unknown", "relay": type(exc).__name__}]
+    found = [line.split(":", 2) for line in res.stdout.splitlines() if line.startswith("RELAY:")]
+    if res.returncode != 0:
+        found.append(["RELAY", "unknown", f"contrôle interrompu, code {res.returncode}"])
+    return [{"machine_id": runner.machine_id, "state": state, "relay": relay} for _, state, relay in found]
+
+
 def host_already_up_to_date(
     info: dict[str, Any],
     expected_sha: str,
@@ -1599,6 +1664,12 @@ def main(argv: list[str] | None = None) -> int:
     full_run = phase_ok and not report["remaining_machines"] and not args.dry_run and not args.canary_only
     smoke_ok = False
     if full_run and not args.no_smoke:
+        # Avant les contrôles de santé : ils prouvent aussi le retour des liaisons.
+        report["relays"] = [
+            relay
+            for mid in sorted(seen)
+            for relay in reload_stale_relays(HostRunner(mid, ssh_map.get(mid, mid), mid == local_machine))
+        ]
         import importlib.util as _ilu_smoke
 
         smoke_path = Path(__file__).resolve().parent / "post-deploy-smoke.py"
@@ -1694,6 +1765,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  IGNORE (binaire absent) {item['machine_id']} ({item['os']}/{item['arch']})")
         for item in report["failed"]:
             print(f"  ECHEC [{item['phase']}] {item['machine_id']} : {item['error']}")
+        for relay in report.get("relays", []):
+            label = {
+                "reloaded": "relancé avec la nouvelle version",
+                "current": "déjà à jour",
+                "stale": "RESTÉ ANCIEN, à relancer",
+            }.get(relay["state"], "ÉTAT INCONNU, à vérifier")
+            print(f"  RELAIS {relay['machine_id']} {relay['relay']} : {label}")
         if "smoke" in report:
             sm = report["smoke"]
             label = "OK" if sm.get("ok") else f"ECHEC ({', '.join(sm.get('failed') or [])})"
