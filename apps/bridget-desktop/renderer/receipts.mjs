@@ -205,9 +205,8 @@ function messageRow(entry,p,f){
     '<p class="verbatim">'+esc(entry.payload.text)+'</p>'+
     (f?button('attachIncoming','Link','Classer dans ce fil','Associer le message à la conversation ouverte. Ce classement ne confirme pas la fin d’une mission.','small outlined',entry.id):note('Ouvrez une conversation de ce projet pour y rattacher le message.'))+'</details>'
 }
-// Une seule décision par poste, confirmée au clavier dans l'application de ce poste.
+// Une seule décision par poste, pour tous ses projets.
 function launchAccess(choice='full'){
-  if(remote())throw Error('Donnez cet accord dans l’application Bridget Desktop sur '+current.label+'.')
   const full=choice!=='off'
   return nativeConfirmation({kind:'access',choice:full?'full':'off'},full?
     'Les agents lancés depuis Bridget Desktop pourront modifier les fichiers, lancer des commandes et utiliser le réseau sans demander.\n\nCet accord vaut pour tous vos projets sur ce poste. Vous pourrez le retirer dans Paramètres.':

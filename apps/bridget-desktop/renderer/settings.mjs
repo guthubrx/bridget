@@ -4,7 +4,7 @@ import { reserveInfo } from './limits.mjs'
 import { allowance,connections,engineName,launchNote,provider } from './picker.mjs'
 import { accountName,displayMachine,subscriptionSummary } from './subscriptions.mjs'
 import { stopVoice } from './conversation.mjs'
-import { browser,current,stations,remote } from './client.mjs'
+import { browser,current,stations } from './client.mjs'
 import { fit } from './layout.mjs'
 import { pronunciationList } from './pronunciation.mjs'
 
@@ -313,7 +313,7 @@ async function execution(host){
   host.innerHTML='<div class="linkSetting launchSetting"><div><strong>Lancer des agents depuis Bridget Desktop</strong><small>'+
     (s.launch?'Accès complet autorisé sur ce poste, pour tous les projets. Les agents travaillent sans demander d’autorisation.':
       'Aucun agent ne peut démarrer tant que l’accès complet n’est pas autorisé. Un seul accord vaut pour tous les projets de ce poste.')+'</small></div>'+
-    (!s.launch?launchNote():remote()?'':button('launchAccess','ShieldOff','Retirer l’accès','Bridget Desktop ne pourra plus lancer d’agent sur ce poste.','outlined small','off'))+'</div>'+
+    (!s.launch?launchNote():button('launchAccess','ShieldOff','Retirer l’accès','Bridget Desktop ne pourra plus lancer d’agent sur ce poste.','outlined small','off'))+'</div>'+
     select('scope','Appliquer aux nouvelles missions',[['all','Tous les projets'],...(p?[['project',p.name]]:[])],p?'project':'all')+
     note('Un agent peut avoir ses propres valeurs dans sa fiche. Le choix au-dessus de la saisie ne s’applique qu’au prochain envoi.')+
     '<div class="stack defaults"></div>'
@@ -376,7 +376,9 @@ async function devices(host){
     '<div class="stack"><h3>Appareils associés</h3>'+(data.devices.length?data.devices.map((r,i)=>
       '<div class="line wrap device"><span class="grow"><b>'+esc(r.name)+'</b><small>'+esc(r.stationLabel||current.label)+' · '+esc(stamp(r.last))+'</small></span>'+
       '<button class="bt danger" data-revoke="'+i+'">Retirer</button></div>').join(''):note('Aucun navigateur associé.'))+'</div>'+
-    (data.unavailable?.length?note('Appareils non vérifiés sur '+data.unavailable.join(', ')+'.'):'')
+    (data.unavailable?.length?note('Appareils non vérifiés sur '+data.unavailable.join(', ')+'.'):'')+
+    (browser?'<div class="stack"><h3>Ce navigateur</h3>'+note('Il ouvre votre bureau par '+window.location.host+'. Après déconnexion, il faudra un nouveau code. Vos fils et les brouillons enregistrés restent sur leurs postes.')+
+      '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form></div>':'')
   for(const el of host.querySelectorAll('[data-code]'))el.onclick=async()=>{
     el.disabled=true
     const box=$('.pairCode',el.closest('.device'))
@@ -486,12 +488,8 @@ function settings(id=''){
   const appearance=window.ThemeKit.creerSectionApparence(theme,{groupe:'Bureau',ordre:2,description:'Choisir les thèmes clair et sombre et la présentation des icônes.'})
   let sections=[
     section('general','Général','Bureau','gear',1,['liens','dossiers','ouverture','survol','liaisons'],general),appearance,
-    ...(stations?[section('devices',browser?'Cet appareil':'Appareils','Bureau','key',5,
-      ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],browser?host=>{
-        host.innerHTML=note('Ce navigateur ouvre votre bureau par '+window.location.host+'.')+
-          note('Après déconnexion, il faudra un nouveau code depuis l’application. Vos fils et les brouillons enregistrés restent sur leurs postes.')+
-          '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form>'
-      }:devices),
+    ...(stations?[section('devices','Appareils','Bureau','key',5,
+      ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],devices),
       section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),
     section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse','prononciation','dictionnaire','mot'],generation),
     notices(),

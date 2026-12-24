@@ -14,7 +14,7 @@ import { ArchiveSync } from '../main/sync.mjs'
 import { connectWindow, sendLocal } from '../main/connection.mjs'
 import { Store } from '../main/store.mjs'
 import { createPortal, Devices } from '../main/web.mjs'
-import { allowedRemote, handleRemote, exclusive } from '../main/network.mjs'
+import { allowedRemote, deviceCommands, handleRemote, exclusive } from '../main/network.mjs'
 
 const origin='https://bureau.example.test'
 function fixture(t){
@@ -132,6 +132,7 @@ test('portail, accès aux ressources et aux données, code à usage unique et r�
   assert.equal(retry.includes(token.code),false)
   assert.equal((await request('app.mjs',{},{cookie})).status,200)
   const auth=await request('',{},{cookie})
+  assert.match(auth.headers.get('set-cookie'),/Max-Age=2592000/,'chaque visite prolonge l’association')
   assert.match(auth.headers.get('cache-control'),/no-store/)
   assert.match(await auth.text(),/connect-src 'self'/)
   assert.equal((await request('main/server.mjs',{},{cookie})).status,404)
@@ -192,14 +193,15 @@ test('accès expiré, taille des requêtes, cadence et aucun contournement par u
   assert.match(await response.text(),/une minute/)
 })
 
-test('le navigateur a les commandes de la fenêtre, sauf le terminal, l’accès complet et les appareils',async()=>{
+test('le navigateur a les commandes de la fenêtre, sauf le terminal',async()=>{
   for(const name of ['terminal','input','openFiles','console','page','deviceCode','deviceRevoke','devices','peer','constructor','__proto__',
     'transferInfo','prepareTransfer','commitTransfer','abortTransfer']){
     assert.equal(allowedRemote(name,{}),false,name)
     await assert.rejects(handleRemote({commands:{[name]:()=>true}},{name,params:{}}),/poste/)
   }
-  assert.equal(allowedRemote('decision',{kind:'access',choice:'full'}),false)
-  for(const kind of ['advisor','permission','answer'])assert.equal(allowedRemote('decision',{kind}),true,kind)
+  assert.equal(allowedRemote('decision'),true)
+  // Un pair ne gère jamais les appareils d'un autre poste par ce chemin.
+  assert.deepEqual([...deviceCommands].sort(),['deviceCode','deviceRevoke','devices'])
   for(const name of ['confirm','decisionResult','agent','project','folders','editProject','settings','spawn','preview','folder','diff','link','syncControl','pieceData'])
     assert.equal(allowedRemote(name,{}),true,name)
   // Toute commande de la fenêtre absente du navigateur est un choix écrit ici.
@@ -624,7 +626,27 @@ test('depuis un navigateur : ouvrir un projet, arrêter avec accord, relire une 
   await web('intervene',{key:'k',operation:'cancel',confirmed:true})
   assert.equal(stopped,1)
   assert.equal(await web('decisionResult',{id:'inconnue'}),null)
-  await assert.rejects(web('decision',{kind:'access',choice:'full'}),/poste/)
   await web('group',{project:p.id,data:{name:'Façades'}})
   assert.ok((await web('tree')).groups.some(g=>g.name==='Façades'))
+})
+
+test('un navigateur associé gère les appareils et reste associé tant qu’il sert',async t=>{
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'bureau-')))
+  const station=await startStation({dir,config:{id:'atelier',label:'Atelier',portal:{port:0,origin,requireSSO:false}}})
+  t.after(async()=>{await station.stop();rmSync(dir,{recursive:true,force:true})})
+  const web=(name,params={})=>station.invoke({name,params},'téléphone')
+  const {code}=await web('deviceCode')
+  assert.match(code,/^\d{9}$/)
+  const url='http://127.0.0.1:'+station.portal.address().port+'/bureau/pair',day=86400000
+  const paired=await fetch(url,{method:'POST',redirect:'manual',headers:{origin},body:new URLSearchParams({code,name:'Tablette'})})
+  const cookie=paired.headers.get('set-cookie').split(';')[0]
+  const [device]=(await web('devices')).devices
+  assert.equal(device.name,'Tablette')
+  // Vingt-neuf jours plus tard, une visite rend un mois entier.
+  station.service.store.run('UPDATE devices SET last=?,expires=? WHERE id=?',Date.now()-29*day,Date.now()+day,device.id)
+  assert.equal((await fetch(url.replace(/pair$/,''),{headers:{cookie}})).status,200)
+  assert.ok((await web('devices')).devices[0].expires>Date.now()+29*day)
+  await web('deviceRevoke',{id:device.id})
+  assert.deepEqual((await web('devices')).devices,[])
+  assert.throws(()=>station.invoke({name:'deviceCode',params:{},station:'ailleurs'},'téléphone'),/inaccessible/)
 })

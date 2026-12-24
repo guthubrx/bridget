@@ -28,8 +28,10 @@ function scoped(name,params){
 }
 const localOnly=new Set(['stations','devices','deviceCode','deviceRevoke','ready','copy','version','closeReady','listen',
   'pageBounds','page','external','savePiece'])
-// Ces gestes ouvrent ou accordent tout sur un poste : ils se font dans son application.
-const forbidden=new Set(['input','terminal','deviceCode','deviceRevoke','devices'])
+// Le terminal s'ouvre seulement dans l'application du poste.
+const forbidden=new Set(['input','terminal'])
+// Le portail qui a ouvert la page gère les appareils de tous les postes.
+const deviceCommands=new Set(['devices','deviceCode','deviceRevoke'])
 // Questions posées par le système dans la fenêtre du Mac, posées ici par la page.
 const questions=(name,p)=>name==='spawn'?['Lancer cet agent dans Bridget ?',(p.data?.name||'Cet agent')+' travaillera en lecture dans le projet choisi.','Lancer']:
   name==='intervene'&&p.operation==='cancel'?['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt']:
@@ -149,7 +151,8 @@ export const client=new Proxy({},{
     if(remote()){
       if(name==='openFiles')return upload
       if(name==='savePiece')return save
-      if(forbidden.has(name)&&!(native&&localOnly.has(name)))return denied
+      if(forbidden.has(name))return denied
+      if(deviceCommands.has(name))return (args={})=>call(name,args)
       return async(args={})=>{
         const question=questions(name,args)
         if(question&&!await ask(...question))return null

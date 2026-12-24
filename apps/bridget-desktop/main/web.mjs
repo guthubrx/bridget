@@ -43,12 +43,14 @@ export class Devices {
       randomUUID(),sum(token),sum(principal),label,time,time+lifetime*1000,time)
     return token
   }
+  token(headers){return (headers.cookie||'').split(';').map(x=>x.trim()).find(v=>v.startsWith(cookie+'='))?.slice(cookie.length+1)}
   lookup(headers,principal){
-    const value=(headers.cookie||'').split(';').map(x=>x.trim()).find(v=>v.startsWith(cookie+'='))?.slice(cookie.length+1)
+    const value=this.token(headers)
     if(!value||value.length!==43)return null
     const now=Date.now()
     const device=this.s.one('SELECT id,last FROM devices WHERE hash=? AND principal=? AND expires>?',sum(value),sum(principal),now)
-    if(device&&now-device.last>60000)this.s.run('UPDATE devices SET last=? WHERE id=?',now,device.id)
+    // Un navigateur utilisé reste associé : seul un mois sans visite redemande un code.
+    if(device&&now-device.last>60000)this.s.run('UPDATE devices SET last=?,expires=? WHERE id=?',now,now+lifetime*1000,device.id)
     return device?.id
   }
   list(){return this.s.all('SELECT id,name,created,last,expires FROM devices WHERE expires>? ORDER BY last DESC',Date.now())}
@@ -68,7 +70,7 @@ h1{display:flex;align-items:center;gap:6px;font-size:clamp(20px,5.1vw,23px);marg
 main input,main button{box-sizing:border-box;width:100%;border:1px solid #8585a456;border-radius:10px;padding:12px 14px;font:inherit;margin-top:6px}main button{background:#5546ce;color:white;cursor:pointer;margin-top:22px;font-weight:600;padding:5px 14px;min-height:36px}
 #manageOnly{background:transparent;color:inherit;font-weight:500;margin-top:12px}
 main input::placeholder{color:light-dark(#65677a,#c7c7d4);opacity:1}input[name=code]{font-variant-numeric:tabular-nums;letter-spacing:3px}main input:focus{outline:2px solid #8678eb;outline-offset:1px}</style>
-</head><body><main><h1>${mark}Ouvrir mon bureau Bridget</h1><p>Sur le Mac, ouvrez <strong>Bridget Desktop</strong>, puis <strong>Paramètres › Appareils</strong>.</p>
+</head><body><main><h1>${mark}Ouvrir mon bureau Bridget</h1><p>Dans <strong>Bridget Desktop</strong> ou sur un navigateur déjà associé, ouvrez <strong>Paramètres › Appareils</strong>.</p>
 <p>Sur la ligne <strong>${esc(label)}</strong>, cliquez sur <strong>Afficher un code</strong>. Saisissez ici les neuf chiffres dans les cinq minutes.</p>
 <form method="post" action="./pair"><label>Nom au choix pour cet appareil<input name="name" required maxlength="64" placeholder="Mon téléphone" autocomplete="off"></label>
 <label>Code à neuf chiffres<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="11" required></label><button type="submit">Autoriser cet appareil</button></form></main></body></html>`
@@ -127,6 +129,7 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
       return send(res,types['.html'],locked)
     }
     const id=devices.lookup(headers,principal)
+    if(id&&!writing&&!path)res.setHeader('Set-Cookie',cookie+'='+devices.token(headers)+'; Max-Age='+lifetime+scope)
     if(shared&&!writing&&path==='portal-entry.js')return send(res,types['.js'],await readFile(join(renderer,path)))
     if(writing&&path==='pair'){
       let token,target=''

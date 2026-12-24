@@ -508,7 +508,7 @@ export class Bridge {
     const rights=await this.patientRights(p)
     if(rights.full)return rights
     requireThat(!rights.pending,'Une autorisation reste à vérifier. Consultez le reçu. Le brouillon est conservé.')
-    requireThat(rights.scope!=='none','Bridget Desktop n’a pas encore le droit de lancer des agents sur ce poste. Donnez-lui l’accès complet une seule fois, dans l’application de ce poste. Votre texte est conservé.')
+    requireThat(rights.scope!=='none','Bridget Desktop n’a pas encore le droit de lancer des agents sur ce poste. Donnez-lui l’accès complet une seule fois, dans Paramètres › Exécution. Votre texte est conservé.')
     requireThat(rights.scope==='project'&&rights.root===p.root&&['read','edit'].includes(rights.mandate),
       'Le bureau n’a pas de mandat pour ce dossier. Vérifiez Autorisations du bureau dans le répertoire Bridget. Le brouillon est conservé. Vous pouvez écrire aux agents rattachés.')
     if(options.access==='edit')requireThat(rights.mandate==='edit','Ce mandat autorise la lecture seule. Choisissez Lecture ou vérifiez les autorisations du bureau.')

@@ -4,8 +4,8 @@ import { chmodSync } from 'node:fs'
 import { requireThat } from './store.mjs'
 
 // Le navigateur agit par le même service que la fenêtre du Mac : il a les mêmes
-// commandes, avec les mêmes confirmations. Restent sur le poste : le terminal,
-// l'accès complet et l'association des appareils. Un pair n'offre aucun deuxième saut.
+// commandes, avec les mêmes confirmations. Seul le terminal reste sur le poste.
+// Un pair n'offre aucun deuxième saut.
 const remote=new Set([
   'tree','thread','list','findMessages','steps','story','shownImages','stepDetail','receipt','inspect','context','piece',
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
@@ -16,10 +16,9 @@ const remote=new Set([
   'editProject','businessProject','assignBusinessProject','settings','attach','preview','folder','diff','pieceData','link',
   'archiveList','archiveImport','syncControl'
 ])
-export function allowedRemote(name,params){
-  if(name==='decision')return params?.kind!=='access'
-  return remote.has(name)
-}
+export const allowedRemote=name=>remote.has(name)
+// Appareils de tous les postes : seul le portail qui répond au navigateur les demande aux pairs.
+export const deviceCommands=new Set(['devices','deviceCode','deviceRevoke'])
 export function checkRequest(q){
   requireThat(q&&Object.getPrototypeOf(q)===Object.prototype&&typeof q.name==='string'&&q.params&&
     Object.getPrototypeOf(q.params)===Object.prototype,'Demande incomplète.')
@@ -34,7 +33,7 @@ export async function handleRemote(service,q,device=''){
   checkRequest(q)
   requireThat(!q.station,'Le relais entre plusieurs postes est interdit.')
   const {name,params}=q
-  requireThat(allowedRemote(name,params)&&Object.hasOwn(service.commands,name),
+  requireThat(allowedRemote(name)&&Object.hasOwn(service.commands,name),
     'Cette action requiert la fenêtre du poste propriétaire. Aucune commande n’a été transmise.')
   const key='view:'+device
   if(name==='view')return service.store.setPref(key,{thread:params.thread,project:params.project})

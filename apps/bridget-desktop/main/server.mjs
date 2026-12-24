@@ -11,7 +11,7 @@ import { desktopService } from './service.mjs'
 import { requireThat } from './store.mjs'
 import { enabled } from './bridge.mjs'
 import { createReceiptReader } from '../renderer/checks.mjs'
-import { readRequest, checkRequest, checkAnchors, json, replyFailure, handleRemote, exclusive, whileListening } from './network.mjs'
+import { readRequest, checkRequest, checkAnchors, json, replyFailure, handleRemote, deviceCommands, exclusive, whileListening } from './network.mjs'
 import { Devices, createPortal } from './web.mjs'
 import { anchorScope,localReferences,verifiedLinks } from './anchors.mjs'
 import { accountManager } from './accounts.mjs'
@@ -265,6 +265,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         return manage(config.measurements,{action:'subscription',params:q.params,device:device||''})
       }
       if(q.name==='overview')return overview(q.station,q.params,device)
+      if(device&&deviceCommands.has(q.name)&&(!q.station||q.station===id))return service.commands[q.name](q.params)
       if(q.station&&q.station!==id){
         requireThat(mesh,'Poste inaccessible.')
         if(!device&&transferCommands.includes(q.name))return mesh.manage(q.station,{action:'control',name:q.name,params:q.params})

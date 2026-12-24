@@ -1,6 +1,5 @@
 import { $,all,state as s,api,esc,icon,button,defaults,enabled,runtime,target,go,register,toast,clamp,fold,unique,
   waiting,popup,dismiss,stamp,options,check,area,note,errorHtml,formDialog,fail,hideHint,webVisibility } from './ui.mjs'
-import { remote,current as station } from './client.mjs'
 import { accountName,displayMachine,subscriptionSummary,suggestion } from './subscriptions.mjs'
 
 const engines={codex:'Codex',claude:'Claude',cursor:'Cursor',antigravity:'Antigravity',ollama:'Ollama',glm:'GLM',gemini:'Gemini'}
@@ -265,10 +264,9 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
   await load()
   if(isLive())$('[name=query]',root)?.focus({preventScroll:true})
 }
-// L'accès complet se donne une fois par poste, dans l'application de ce poste.
+// L'accès complet se donne une fois par poste, depuis l'application ou un navigateur associé.
 export function launchNote(){
-  return '<div class="launchNote">'+(remote()?note('À autoriser une fois dans l’application Bridget Desktop sur '+(station?.label||'le poste du projet')+'.'):
-    button('launchAccess','ShieldOff','Autoriser l’accès complet','Donner une fois ce droit à Bridget Desktop, pour tous les projets de ce poste.','outlined small'))+'</div>'
+  return '<div class="launchNote">'+button('launchAccess','ShieldOff','Autoriser l’accès complet','Donner une fois ce droit à Bridget Desktop, pour tous les projets de ce poste.','outlined small')+'</div>'
 }
 async function passOn(id){
   if(s.f?.id!==id)await go('thread',id)
