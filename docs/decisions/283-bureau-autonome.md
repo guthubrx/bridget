@@ -16,4 +16,14 @@ La distribution macOS inclut sa liaison, sans remplacement du daemon. Les mises 
 
 Un profil d'installation conserve une identité de bureau par dépôt Git commun ou dossier indépendant. Un verrou exclut les connexions concurrentes à la même adresse. L'identité et les reçus de la liaison restent sur le poste. Une panne entre la remise et la confirmation de réception se résout par relecture des reçus. Une admission non prouvée laisse une issue à vérifier, sans remise automatique. L'effacement des données privées du poste fait perdre ces possibilités de reprise.
 
-Le consentement à une passation et celui au partage de la référence Kairn restent distincts. La fenêtre externe du navigateur et les détails de travail d'un agent ne peuvent pas décider à la place de l'utilisateur. La confirmation d'une permission concerne une commande et des effets précis, relus au moment du choix.
+Le consentement à une passation et celui au partage de la référence Kairn restent distincts. Les détails de travail d'un agent ne peuvent pas décider à la place de l'utilisateur. La confirmation d'une permission concerne une commande et des effets précis, relus au moment du choix.
+
+## Navigateur et application Mac (24 décembre 2026)
+
+Décision de l'utilisateur : le navigateur doit permettre la même chose que l'application Mac. Les deux passent par le même service, sur le même poste. La liste des commandes distantes était un choix de prudence, pas une limite technique.
+
+- Un navigateur associé peut arrêter un agent, nommer un conseiller, accorder une autorisation, changer de compte, gérer les projets, les agents et les réglages.
+- Chaque geste qui arrête, autorise ou lance demande une confirmation dans la page. Une question laissée ouverte est annulée après trois minutes.
+- Le choix d'un dossier passe par une liste limitée aux dossiers personnels et aux volumes du poste.
+- Restent dans l'application du poste, en attente d'un choix de l'utilisateur : le terminal, l'accès complet et l'association des appareils.
+- Un test compare la liste de la fenêtre à celle du navigateur. Une nouvelle commande absente du navigateur le fait échouer.
