@@ -40,6 +40,19 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_thread_receipt_requires_proven_mismatch_and_successful_ack(self):
+        code = "receipt_obsolete"
+        action = "bridget_thread"
+        facts = ("thread_receipt_differs", "thread_ack_confirmed")
+        for partial in ((), facts[:1], facts[1:]):
+            self.assertEqual(evaluate(code, action, facts=partial)["verdict"], "send")
+        result = evaluate(code, action, facts=facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("recopiez la valeur exacte", result["next_action"])
+        self.assertEqual(evaluate(code, action, facts=facts, blocking=True)["verdict"], "send")
+        self.assertEqual(evaluate(code, action, facts=facts, unexpected=True)["verdict"], "send")
+        self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
+
     def test_launcher_update_needs_exact_evidence_without_blockage(self):
         action = "bridget_auto_delegate"
         code = "routing_connection_changed"

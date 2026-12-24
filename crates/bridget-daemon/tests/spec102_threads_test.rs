@@ -2208,6 +2208,21 @@ fn spec102_v16_matrice_ack() {
     let wrong = ack(&mut q.b, &other_thread, &r2);
     assert_eq!(wrong["code"], "receipt_invalid");
     assert_eq!(own_acked(&mut q.b, &thread_id), 10);
+    // Un caractère mal recopié ne remplace ni le reçu ni la page active.
+    let mut mistyped = r2.clone();
+    mistyped.replace_range(..1, if r2.starts_with('0') { "1" } else { "0" });
+    let mismatch = ack(&mut q.b, &thread_id, &mistyped);
+    assert_eq!(mismatch["code"], "receipt_obsolete", "{mismatch}");
+    assert!(
+        mismatch["detail"]
+            .as_str()
+            .unwrap()
+            .contains("recopiez exactement")
+    );
+    assert_eq!(own_acked(&mut q.b, &thread_id), 10);
+    let replayed = read(&mut q.b, &thread_id, 10);
+    assert_eq!(replayed["notices"], json!(["pending_receipt_replayed"]));
+    assert_eq!(replayed["receipt"], r2);
     // Reçu tardif (réservation échue) mais non remplacé : accepté.
     {
         let db = q.root.join("state/bridget.db");

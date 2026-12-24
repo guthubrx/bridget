@@ -63,6 +63,8 @@ FACTS = (
     "cross_project_authorized",
     "refused_without_delivery",
     "corrected_send_confirmed",
+    "thread_receipt_differs",
+    "thread_ack_confirmed",
     "commit_missing_locally",
     "source_head_unresolved",
 )
