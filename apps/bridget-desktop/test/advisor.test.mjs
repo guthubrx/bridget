@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
 import { Bridge } from '../main/bridge.mjs'
 import { refusalText } from '../main/workspace.mjs'
+import { advisorMessage } from '../main/service.mjs'
 
 test('le rôle de conseiller suit la session actuelle de chaque agent',async t=>{
   const s=new Store(':memory:')
@@ -41,4 +42,12 @@ test('un refus écrit en toutes lettres est rendu tel quel, jamais l’invite',(
   assert.equal(refusalText(ask+'Mettez Bridget à jour sur ce poste, puis recommencez.\r\n'),'Mettez Bridget à jour sur ce poste, puis recommencez.')
   assert.equal(refusalText(ask),'')
   assert.equal(refusalText(ask+'bridget desktop-access : résultat non confirmé\r\n'),'')
+})
+test('l’avis de nomination porte la référence et la date exigées par la liaison',()=>{
+  const to=randomUUID(),message=advisorMessage(to,'project')
+  assert.deepEqual(Object.keys(message).sort(),['body','id','issued_at','reply','to'])
+  assert.match(message.id,/^[0-9a-f-]{36}$/)
+  assert.ok(Number.isSafeInteger(message.issued_at)&&message.issued_at>1.7e9&&message.issued_at<1e11,'en secondes')
+  assert.match(message.body,/agents de ce projet/)
+  assert.match(advisorMessage(to,'all').body,/tous les agents/)
 })

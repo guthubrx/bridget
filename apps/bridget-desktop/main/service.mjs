@@ -47,6 +47,8 @@ function safeSettings(value={}) {
   return o
 }
 
+// La liaison native exige une référence et une date pour chaque message.
+export const advisorMessage=(to,scope)=>({to,body:advisorNotice(scope),reply:false,id:randomUUID(),issued_at:Math.floor(Date.now()/1000)})
 const advisorNotice=scope=>'Je te nomme conseiller. '+(scope==='all'?'Tu peux agir sur tous les agents.':'Tu peux agir sur les agents de ce projet.')+
   ' Tu peux leur écrire en plein travail (bridget_send, intent=steer), changer l’ordre de leur file et arrêter leur mission (bridget_task_cancel avec l’identifiant de l’agent). Ils verront que tu parles en mon nom. N’interviens que si c’est utile, explique toujours pourquoi, et demande-moi avant un choix qui me revient. Tu ne peux nommer personne ni élargir des droits. Aucune réponse attendue.'
 
@@ -198,7 +200,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
           prompt=null
           // L'agent apprend son rôle de la bouche de l'utilisateur, une seule fois.
           if(kind==='advisor'&&stage==='submitted'&&choice!=='revoke'&&!stopping)
-            bridge.call(p,'bridget_send',{to:request.address,body:advisorNotice(choice),reply:false}).catch(()=>safeEmit({type:'issue',message:'Le rôle est donné. L’agent n’a pas pu en être averti : dites-le-lui dans la conversation.'}))
+            bridge.call(p,'bridget_send',advisorMessage(request.address,choice)).catch(()=>safeEmit({type:'issue',message:'Le rôle est donné. L’agent n’a pas pu en être averti : dites-le-lui dans la conversation.'}))
         }
         safeEmit(data)
       })
