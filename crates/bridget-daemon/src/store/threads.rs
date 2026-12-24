@@ -853,9 +853,7 @@ fn apply_ack(
         return Ok(AckApplied::Refused(ThreadRefusal::ReceiptInvalid));
     };
     if receipt_id != receipt {
-        // Un reçu remplacé par une lecture plus récente n'a plus d'effet ;
-        // un reçu inconnu de ce membre non plus. Le premier cas est le seul
-        // que la ligne courante permette d'attester comme « obsolète ».
+        // La ligne courante prouve la différence, pas l'origine du reçu fourni.
         return Ok(AckApplied::Refused(ThreadRefusal::ReceiptObsolete));
     }
     if u64_of(base_seq) != member.acked_seq {

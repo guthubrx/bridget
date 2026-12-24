@@ -428,7 +428,11 @@ fn refusal_result(refusal: ThreadRefusal) -> Value {
         ),
         ThreadRefusal::ReceiptObsolete => error(
             "receipt_obsolete",
-            "Reçu remplacé par une lecture plus récente ; aucun changement.",
+            concat!(
+                "Relisez ce fil avec read, puis recopiez exactement le champ receipt dans ack. ",
+                "Le reçu fourni diffère du reçu courant et votre repère n’a pas avancé. ",
+                "Si le reçu exact est encore refusé, signalez le problème avec le fil et l’heure des appels.",
+            ),
             false,
         ),
         ThreadRefusal::CursorConflict => error(
